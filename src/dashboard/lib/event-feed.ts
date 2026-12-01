@@ -84,6 +84,8 @@ export function startFeed(deps: FeedDeps): () => void {
 
   const fail = () => {
     if (stopped || timer !== null) return;
+    // Anything still pending from the attempt that failed must not touch the feed or the delay
+    attempt++;
     closeSource();
     deps.onStatus('reconnecting');
     timer = setTimer(() => {
@@ -97,7 +99,9 @@ export function startFeed(deps: FeedDeps): () => void {
     if (stopped) return;
     const mine = ++attempt;
     const live = () => !stopped && mine === attempt;
-    // Open the stream first, then fetch, so no event falls in between; duplicates merge away by id
+    // The server starts listening before it answers the stream request, so loading the history
+    // once the stream is open leaves no gap: an event is either in the history or on the stream.
+    // Duplicates merge away by id.
     try {
       source = deps.createSource();
     } catch {
@@ -106,7 +110,19 @@ export function startFeed(deps: FeedDeps): () => void {
     }
     const opened = source;
     opened.onopen = () => {
-      if (live()) deps.onStatus('live');
+      if (!live()) return;
+      deps.onStatus('live');
+      deps
+        .fetchEvents(INITIAL_EVENTS)
+        .then((events) => {
+          if (!live()) return;
+          // Both the stream and the history worked for this attempt, so the backoff starts over
+          delay = RETRY_MIN_MS;
+          deps.onEvents((cur) => mergeEvents(cur, events));
+        })
+        .catch(() => {
+          if (live()) fail();
+        });
     };
     opened.onmessage = (ev) => {
       if (!live()) return;
@@ -116,16 +132,6 @@ export function startFeed(deps: FeedDeps): () => void {
     opened.onerror = () => {
       if (live()) fail();
     };
-    deps
-      .fetchEvents(INITIAL_EVENTS)
-      .then((events) => {
-        if (!live()) return;
-        delay = RETRY_MIN_MS;
-        deps.onEvents((cur) => mergeEvents(cur, events));
-      })
-      .catch(() => {
-        if (live()) fail();
-      });
   };
 
   deps.onStatus('connecting');

@@ -82,20 +82,33 @@ function harness({ fetchEvents } = {}) {
 const tick = () => new Promise((r) => setImmediate(r));
 
 describe('startFeed', () => {
-  test('loads the last 20 events, then appends streamed ones on top', async () => {
+  test('loads the last 20 events once the stream is open, then appends streamed ones on top', async () => {
     const h = harness({ fetchEvents: async () => [ev(2), ev(1)] });
     feed.startFeed(h.deps);
     await tick();
-    assert.deepEqual(h.fetchCalls, [20]);
+    assert.deepEqual(h.fetchCalls, [], 'no history is requested before the stream is open');
     h.sources[0].onopen();
+    await tick();
+    assert.deepEqual(h.fetchCalls, [20]);
     h.sources[0].onmessage({ data: JSON.stringify(ev(3)) });
     assert.deepEqual(h.list.map((e) => e.id), ['id-3', 'id-2', 'id-1']);
     assert.deepEqual(h.statuses, ['connecting', 'live']);
   });
 
-  test('a streamed event that the fetch also returned appears once', async () => {
+  test('an event committed while connecting is in the history or on the stream, never lost', async () => {
+    const h = harness({ fetchEvents: async () => [ev(1)] });
+    feed.startFeed(h.deps);
+    h.sources[0].onopen();
+    // ev(2) was committed after the history query ran, so only the stream carries it
+    h.sources[0].onmessage({ data: JSON.stringify(ev(2)) });
+    await tick();
+    assert.deepEqual(h.list.map((e) => e.id), ['id-2', 'id-1']);
+  });
+
+  test('a streamed event that the history also returned appears once', async () => {
     const h = harness({ fetchEvents: async () => [ev(2)] });
     feed.startFeed(h.deps);
+    h.sources[0].onopen();
     h.sources[0].onmessage({ data: JSON.stringify(ev(2)) });
     await tick();
     assert.equal(h.list.length, 1);
@@ -111,6 +124,7 @@ describe('startFeed', () => {
   test('a stream error closes it, then reconnects and refetches after a delay', async () => {
     const h = harness();
     feed.startFeed(h.deps);
+    h.sources[0].onopen();
     await tick();
     h.sources[0].onerror();
     assert.equal(h.sources[0].closed, true);
@@ -118,6 +132,7 @@ describe('startFeed', () => {
     assert.equal(h.timers.length, 1);
     assert.equal(h.timers[0].ms, 1000);
     h.timers[0].fn();
+    h.sources[1].onopen();
     await tick();
     assert.equal(h.sources.length, 2);
     assert.deepEqual(h.fetchCalls, [20, 20]);
@@ -126,6 +141,7 @@ describe('startFeed', () => {
   test('a failed fetch also triggers a reconnect', async () => {
     const h = harness({ fetchEvents: async () => { throw new Error('boom'); } });
     feed.startFeed(h.deps);
+    h.sources[0].onopen();
     await tick();
     assert.equal(h.statuses.at(-1), 'reconnecting');
     assert.equal(h.sources[0].closed, true);
@@ -137,6 +153,7 @@ describe('startFeed', () => {
     feed.startFeed(h.deps);
     const delays = [];
     for (let i = 0; i < 8; i++) {
+      h.sources.at(-1).onopen();
       await tick();
       const t = h.timers.at(-1);
       delays.push(t.ms);
@@ -145,25 +162,52 @@ describe('startFeed', () => {
     assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
   });
 
-  test('a successful fetch resets the delay', async () => {
-    let fail = true;
-    const h = harness({ fetchEvents: async () => { if (fail) throw new Error('x'); return []; } });
+  test('the delay keeps growing while the history loads but the stream never opens', async () => {
+    const h = harness();
     feed.startFeed(h.deps);
+    const delays = [];
+    for (let i = 0; i < 4; i++) {
+      h.sources.at(-1).onerror();
+      delays.push(h.timers.at(-1).ms);
+      h.timers.at(-1).fn();
+    }
+    assert.deepEqual(delays, [1000, 2000, 4000, 8000]);
+    assert.deepEqual(h.fetchCalls, [], 'history is never loaded without an open stream');
+  });
+
+  test('a history fetch that finishes after the stream failed does not reset the delay', async () => {
+    let resolve;
+    const h = harness({ fetchEvents: () => new Promise((r) => (resolve = r)) });
+    feed.startFeed(h.deps);
+    h.sources[0].onopen();
+    h.sources[0].onerror(); // stream drops while the history is still loading
+    assert.equal(h.timers[0].ms, 1000);
+    resolve([ev(1)]);
     await tick();
+    assert.equal(h.list.length, 0, 'the failed attempt adds nothing');
     h.timers[0].fn();
-    await tick();
+    h.sources[1].onerror();
+    assert.equal(h.timers[1].ms, 2000, 'backoff was not reset by the failed attempt');
+  });
+
+  test('a successful attempt resets the delay', async () => {
+    const h = harness();
+    feed.startFeed(h.deps);
+    h.sources[0].onerror();
+    h.timers[0].fn();
+    h.sources[1].onerror();
     assert.equal(h.timers[1].ms, 2000);
-    fail = false;
     h.timers[1].fn();
+    h.sources[2].onopen();
     await tick();
-    fail = true;
-    h.sources.at(-1).onerror();
-    assert.equal(h.timers.at(-1).ms, 1000);
+    h.sources[2].onerror();
+    assert.equal(h.timers[2].ms, 1000);
   });
 
   test('an error and a failed fetch together schedule one reconnect', async () => {
     const h = harness({ fetchEvents: async () => { throw new Error('x'); } });
     feed.startFeed(h.deps);
+    h.sources[0].onopen();
     h.sources[0].onerror();
     await tick();
     assert.equal(h.timers.length, 1);
@@ -173,6 +217,7 @@ describe('startFeed', () => {
     let resolve;
     const h = harness({ fetchEvents: () => new Promise((r) => (resolve = r)) });
     const stop = feed.startFeed(h.deps);
+    h.sources[0].onopen();
     stop();
     assert.equal(h.sources[0].closed, true);
     resolve([ev(1)]);
