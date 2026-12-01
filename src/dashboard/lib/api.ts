@@ -40,6 +40,7 @@ export const api = {
   createIdea: (data: { title: string; raw_description: string }) =>
     apiFetch('/api/ideas', { method: 'POST', body: JSON.stringify({ ...data, source: 'dashboard' }) }),
   getIdeas: () => apiFetch('/api/ideas'),
+  getEvents: (limit = 20) => apiFetch(`/api/events?limit=${limit}`),
 };
 
 export type Project = {

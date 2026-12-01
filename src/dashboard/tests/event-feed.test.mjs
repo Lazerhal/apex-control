@@ -1,0 +1,189 @@
+// Tests for lib/event-feed.ts: merging, parsing, and the reconnect behavior of startFeed.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const modulePath = fileURLToPath(new URL('../lib/event-feed.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const feed = compiled.exports;
+
+const ev = (n, extra = {}) => ({
+  id: `id-${n}`,
+  created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, n)).toISOString(),
+  kind: 'k',
+  source: 's',
+  project_id: null,
+  ...extra,
+});
+
+describe('mergeEvents', () => {
+  test('puts the newest first', () => {
+    assert.deepEqual(feed.mergeEvents([ev(1), ev(3)], [ev(2)]).map((e) => e.id), ['id-3', 'id-2', 'id-1']);
+  });
+  test('drops duplicates by id', () => {
+    assert.equal(feed.mergeEvents([ev(1), ev(2)], [ev(2), ev(3)]).length, 3);
+  });
+  test('caps the list, keeping the newest', () => {
+    const merged = feed.mergeEvents([ev(1), ev(2), ev(3)], [ev(4)], 2);
+    assert.deepEqual(merged.map((e) => e.id), ['id-4', 'id-3']);
+  });
+});
+
+describe('parseEvent and labels', () => {
+  test('parses a valid event and ignores junk', () => {
+    assert.equal(feed.parseEvent(JSON.stringify(ev(1))).id, 'id-1');
+    assert.equal(feed.parseEvent('not json'), null);
+    assert.equal(feed.parseEvent('{"id": 1}'), null);
+  });
+  test('projectName handles missing and unknown projects', () => {
+    assert.equal(feed.projectName(null, {}), '—');
+    assert.equal(feed.projectName('p1', { p1: 'Alpha' }), 'Alpha');
+    assert.equal(feed.projectName('p2', { p1: 'Alpha' }), 'Unknown project');
+  });
+  test('formatTime survives a bad date', () => {
+    assert.equal(feed.formatTime('nope'), '—');
+  });
+});
+
+function harness({ fetchEvents } = {}) {
+  const h = {
+    sources: [],
+    timers: [],
+    statuses: [],
+    list: [],
+    fetchCalls: [],
+    fetchEvents: fetchEvents ?? (async (limit) => (h.fetchCalls.push(limit), [])),
+  };
+  h.deps = {
+    fetchEvents: (limit) => {
+      h.fetchCalls.push(limit);
+      return fetchEvents ? fetchEvents(limit) : Promise.resolve([]);
+    },
+    createSource: () => {
+      const s = { onopen: null, onmessage: null, onerror: null, closed: false, close() { this.closed = true; } };
+      h.sources.push(s);
+      return s;
+    },
+    onEvents: (update) => { h.list = update(h.list); },
+    onStatus: (s) => h.statuses.push(s),
+    setTimer: (fn, ms) => { const t = { fn, ms, cleared: false }; h.timers.push(t); return t; },
+    clearTimer: (t) => { t.cleared = true; },
+  };
+  return h;
+}
+const tick = () => new Promise((r) => setImmediate(r));
+
+describe('startFeed', () => {
+  test('loads the last 20 events, then appends streamed ones on top', async () => {
+    const h = harness({ fetchEvents: async () => [ev(2), ev(1)] });
+    feed.startFeed(h.deps);
+    await tick();
+    assert.deepEqual(h.fetchCalls, [20]);
+    h.sources[0].onopen();
+    h.sources[0].onmessage({ data: JSON.stringify(ev(3)) });
+    assert.deepEqual(h.list.map((e) => e.id), ['id-3', 'id-2', 'id-1']);
+    assert.deepEqual(h.statuses, ['connecting', 'live']);
+  });
+
+  test('a streamed event that the fetch also returned appears once', async () => {
+    const h = harness({ fetchEvents: async () => [ev(2)] });
+    feed.startFeed(h.deps);
+    h.sources[0].onmessage({ data: JSON.stringify(ev(2)) });
+    await tick();
+    assert.equal(h.list.length, 1);
+  });
+
+  test('ignores a malformed message', async () => {
+    const h = harness();
+    feed.startFeed(h.deps);
+    h.sources[0].onmessage({ data: 'garbage' });
+    assert.equal(h.list.length, 0);
+  });
+
+  test('a stream error closes it, then reconnects and refetches after a delay', async () => {
+    const h = harness();
+    feed.startFeed(h.deps);
+    await tick();
+    h.sources[0].onerror();
+    assert.equal(h.sources[0].closed, true);
+    assert.equal(h.statuses.at(-1), 'reconnecting');
+    assert.equal(h.timers.length, 1);
+    assert.equal(h.timers[0].ms, 1000);
+    h.timers[0].fn();
+    await tick();
+    assert.equal(h.sources.length, 2);
+    assert.deepEqual(h.fetchCalls, [20, 20]);
+  });
+
+  test('a failed fetch also triggers a reconnect', async () => {
+    const h = harness({ fetchEvents: async () => { throw new Error('boom'); } });
+    feed.startFeed(h.deps);
+    await tick();
+    assert.equal(h.statuses.at(-1), 'reconnecting');
+    assert.equal(h.sources[0].closed, true);
+    assert.equal(h.timers.length, 1);
+  });
+
+  test('retry delay doubles and stops at 30 seconds', async () => {
+    const h = harness({ fetchEvents: async () => { throw new Error('boom'); } });
+    feed.startFeed(h.deps);
+    const delays = [];
+    for (let i = 0; i < 8; i++) {
+      await tick();
+      const t = h.timers.at(-1);
+      delays.push(t.ms);
+      t.fn();
+    }
+    assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  });
+
+  test('a successful fetch resets the delay', async () => {
+    let fail = true;
+    const h = harness({ fetchEvents: async () => { if (fail) throw new Error('x'); return []; } });
+    feed.startFeed(h.deps);
+    await tick();
+    h.timers[0].fn();
+    await tick();
+    assert.equal(h.timers[1].ms, 2000);
+    fail = false;
+    h.timers[1].fn();
+    await tick();
+    fail = true;
+    h.sources.at(-1).onerror();
+    assert.equal(h.timers.at(-1).ms, 1000);
+  });
+
+  test('an error and a failed fetch together schedule one reconnect', async () => {
+    const h = harness({ fetchEvents: async () => { throw new Error('x'); } });
+    feed.startFeed(h.deps);
+    h.sources[0].onerror();
+    await tick();
+    assert.equal(h.timers.length, 1);
+  });
+
+  test('stop closes the stream, cancels a pending retry and ignores late results', async () => {
+    let resolve;
+    const h = harness({ fetchEvents: () => new Promise((r) => (resolve = r)) });
+    const stop = feed.startFeed(h.deps);
+    stop();
+    assert.equal(h.sources[0].closed, true);
+    resolve([ev(1)]);
+    await tick();
+    assert.equal(h.list.length, 0);
+
+    const h2 = harness();
+    const stop2 = feed.startFeed(h2.deps);
+    await tick();
+    h2.sources[0].onerror();
+    stop2();
+    assert.equal(h2.timers[0].cleared, true);
+  });
+});

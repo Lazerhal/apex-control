@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, type Project, type DashboardSummary } from '@/lib/api';
+import ActivityFeed from '@/components/activity-feed';
 
 const STAGE_COLORS: Record<string, string> = {
   live: '#10B981',
@@ -112,6 +113,7 @@ export default function DashboardPage() {
         <StatCard label="Monthly Cost" value={"$" + (summary?.financials.monthly_cost_usd.toFixed(2) ?? "0")} />
         <StatCard label="Monthly P&L" value={(profit >= 0 ? "+" : "") + "$" + profit.toFixed(2)} sub={profit < 0 ? "pre-revenue" : "profitable"} />
       </div>
+      <ActivityFeed projectNames={Object.fromEntries(projects.map(p => [p.id, p.name]))} />
       <div>
         <h2 style={{ fontSize: '14px', fontWeight: '600', color: 'var(--text-secondary)', margin: '0 0 14px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
           Active Projects
