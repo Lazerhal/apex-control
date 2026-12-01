@@ -1,5 +1,17 @@
 const API_BASE = '/api/proxy';
 
+export class ApiError extends Error {
+  status: number;
+  // Seconds the server asked the client to wait (Retry-After), if it said
+  retryAfter: number | null;
+  constructor(status: number, retryAfter: number | null = null) {
+    super(`API error: ${status}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
 export async function apiFetch(path: string, options: RequestInit = {}) {
   const token = typeof window !== 'undefined' ? localStorage.getItem('apex_token') : null;
   const res = await fetch(`${API_BASE}${path}`, {
@@ -18,7 +30,8 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
         window.location.href = '/login';
       }
     }
-    throw new Error(`API error: ${res.status}`);
+    const header = Number(res.headers.get('retry-after'));
+    throw new ApiError(res.status, Number.isFinite(header) && header > 0 ? header : null);
   }
   return res.json();
 }

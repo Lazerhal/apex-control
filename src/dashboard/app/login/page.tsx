@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api } from '@/lib/api';
+import { loginErrorMessage } from '@/lib/login-error';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -18,8 +19,8 @@ export default function LoginPage() {
       const res = await api.login(username, password);
       localStorage.setItem('apex_token', res.access_token);
       router.replace('/dashboard');
-    } catch {
-      setError('Invalid credentials');
+    } catch (err) {
+      setError(loginErrorMessage(err));
     } finally {
       setLoading(false);
     }
