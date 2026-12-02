@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -H 127.0.0.1",
     "build": "next build",
-    "start": "next start",
+    "start": "next start -H 127.0.0.1",
     "lint": "eslint",
-    "test": "node --test tests/proxy-route.test.mjs tests/event-feed.test.mjs"
+    "test": "node --test tests/proxy-route.test.mjs tests/event-feed.test.mjs tests/login-error.test.mjs"
   },
   "dependencies": {
     "next": "16.2.10",

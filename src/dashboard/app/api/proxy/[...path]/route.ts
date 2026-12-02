@@ -21,6 +21,10 @@ async function handler(request: NextRequest, { params }: { params: Promise<{ pat
   // The API limits failed logins per client address, which it only learns from this header
   const clientIp = request.headers.get('cf-connecting-ip');
   if (clientIp) headers['CF-Connecting-IP'] = clientIp;
+  // Without it, pass on X-Forwarded-For. The API trusts both only because this server listens
+  // on 127.0.0.1 and so is reached through the tunnel or this machine alone.
+  const forwardedFor = request.headers.get('x-forwarded-for');
+  if (forwardedFor) headers['X-Forwarded-For'] = forwardedFor;
 
   const init: RequestInit = {
     method: request.method,

@@ -246,8 +246,22 @@ describe('login rate limit', () => {
     assert.equal(hits[0].headers['cf-connecting-ip'], '203.0.113.9');
   });
 
-  test('sends no address when there is none, and no other client address headers', async () => {
-    await call('POST', 'auth/login', { headers: { 'x-forwarded-for': '203.0.113.9' } });
+  test('falls back to X-Forwarded-For when Cloudflare reports no address', async () => {
+    await call('POST', 'auth/login', { headers: { 'x-forwarded-for': '198.51.100.1, 203.0.113.9' } });
+    assert.equal(hits[0].headers['cf-connecting-ip'], undefined);
+    assert.equal(hits[0].headers['x-forwarded-for'], '198.51.100.1, 203.0.113.9');
+  });
+
+  test('sends the Cloudflare address ahead of X-Forwarded-For when both are present', async () => {
+    await call('POST', 'auth/login', {
+      headers: { 'cf-connecting-ip': '203.0.113.9', 'x-forwarded-for': '198.51.100.1' },
+    });
+    assert.equal(hits[0].headers['cf-connecting-ip'], '203.0.113.9');
+    assert.equal(hits[0].headers['x-forwarded-for'], '198.51.100.1');
+  });
+
+  test('sends no address headers when there are none', async () => {
+    await call('POST', 'auth/login');
     assert.equal(hits[0].headers['cf-connecting-ip'], undefined);
     assert.equal(hits[0].headers['x-forwarded-for'], undefined);
   });

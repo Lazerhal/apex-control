@@ -79,6 +79,40 @@ async def test_remote_connections_cannot_choose_their_address(app):
     assert statuses == [401] * 5 + [429]
 
 
+async def test_x_forwarded_for_is_used_when_there_is_no_cloudflare_header(anon):
+    for _ in range(5):
+        await login(anon, **{"X-Forwarded-For": "203.0.113.5"})
+    assert (await login(anon, **{"X-Forwarded-For": "203.0.113.5"})).status_code == 429
+    assert (await login(anon, GOOD, **{"X-Forwarded-For": "203.0.113.6"})).status_code == 200
+
+
+async def test_only_the_last_x_forwarded_for_entry_counts(anon):
+    # A client can put anything first; the nearest proxy appends the real address last
+    statuses = [(await login(anon, **{"X-Forwarded-For": f"198.51.100.{n}, 203.0.113.5"})).status_code
+                for n in range(6)]
+    assert statuses == [401] * 5 + [429]
+
+
+async def test_cloudflare_header_wins_over_x_forwarded_for(anon):
+    for n in range(5):
+        await login(anon, **{"CF-Connecting-IP": "203.0.113.1", "X-Forwarded-For": f"198.51.100.{n}"})
+    res = await login(anon, **{"CF-Connecting-IP": "203.0.113.1", "X-Forwarded-For": "198.51.100.99"})
+    assert res.status_code == 429
+
+
+async def test_x_forwarded_for_that_is_not_an_address_falls_back_to_the_peer(anon):
+    statuses = [(await login(anon, **{"X-Forwarded-For": f"junk-{n}"})).status_code for n in range(6)]
+    assert statuses == [401] * 5 + [429]
+
+
+async def test_remote_connections_cannot_choose_their_address_with_x_forwarded_for(app):
+    transport = httpx.ASGITransport(app=app, client=("198.51.100.7", 1234))
+    async with httpx.AsyncClient(transport=transport, base_url="https://test") as remote:
+        statuses = [(await login(remote, **{"X-Forwarded-For": f"203.0.113.{n}"})).status_code
+                    for n in range(6)]
+    assert statuses == [401] * 5 + [429]
+
+
 async def test_a_header_that_is_not_an_address_is_ignored(anon):
     statuses = [(await login(anon, **{"CF-Connecting-IP": f"junk-{n}"})).status_code
                 for n in range(6)]
