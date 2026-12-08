@@ -57,6 +57,10 @@ if "--body-file" in sys.argv:
     call["body"] = pathlib.Path(sys.argv[sys.argv.index("--body-file") + 1]).read_text()
 with open(here / "gh_calls.jsonl", "a") as f:
     f.write(json.dumps(call) + "\\n")
+if sys.argv[1:3] == ["pr", "list"] and "all" in sys.argv:
+    sys.stdout.write(json.dumps(plan.get("prs", [])))
+    sys.stderr.write(plan.get("prs_err", ""))
+    sys.exit(plan.get("prs_exit", 0))
 if sys.argv[1:3] == ["pr", "create"]:
     sys.stdout.write(plan.get("create_out", "https://github.com/Lazerhal/apex-control/pull/7\\n"))
     sys.stderr.write(plan.get("create_err", ""))
@@ -1161,3 +1165,171 @@ def test_worker_imports_without_the_apps_settings(tmp_path):
                           env={"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT)})
     assert done.returncode == 0, done.stderr
     assert worker_module.SOURCE == "forge_worker"
+
+
+# ── PRs in review: merged or closed on GitHub ─────────────────────
+
+async def built_into_review(client, worker, settings, db, key="APX-1"):
+    """A request the worker built into review; returns its worktree and the PR's head commit."""
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db, key))["status"] == "review"
+    worktree = settings.worktree_root / key
+    return worktree, git("rev-parse", "HEAD", cwd=worktree)
+
+
+def owner_record(settings, key="APX-1"):
+    return settings.worktree_root / ".owners" / f"{key}.json"
+
+
+def prs(state, head, url=PR[0]["url"]):
+    return [{"url": url, "state": state, "headRefOid": head}]
+
+
+@pytest.mark.parametrize("state,status", [("MERGED", "merged"), ("CLOSED", "cancelled")])
+async def test_a_finished_pr_ends_the_request_and_cleans_up(client, apx, worker, fakes, repo,
+                                                            settings, db, state, status):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs(state, head))
+    assert await worker.run_once() is False  # nothing queued; the PR check still ran
+    row = await cr_row(db)
+    assert row["status"] == status and row["finished_at"] is not None
+    assert row["pr_url"] == PR[0]["url"]
+    if status == "cancelled":
+        assert row["error"] == "its PR was closed without being merged"
+    assert not worktree.exists() and not owner_record(settings).exists()
+    assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) == ""
+    assert "APX-1" not in git("worktree", "list", cwd=repo["local"])
+    listed = [c for c in fakes.calls("gh") if "all" in c["argv"]]
+    assert listed[-1]["argv"] == ["pr", "list", "--state", "all", "--limit", "200",
+                                  "--json", "url,state,headRefOid"]
+    assert listed[-1]["cwd"] == str(repo["local"])
+    kinds = [(e["kind"], e["payload"].get("to")) for e in await worker_events(db)]
+    assert kinds[-3:] == [("change_request.status_changed", status),
+                          ("forge.pr_merged" if state == "MERGED" else "forge.pr_closed", None),
+                          ("forge.worktree_removed", None)]
+
+
+async def test_an_open_pr_is_left_alone(client, apx, worker, fakes, settings, db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs("OPEN", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review" and worktree.exists()
+
+
+async def test_an_approved_request_whose_pr_merged_is_merged(client, apx, worker, fakes, settings,
+                                                             db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    await db.execute("update change_requests set status = 'approved'")
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "merged" and not worktree.exists()
+
+
+async def test_cleanup_leaves_uncommitted_work_alone(client, apx, worker, fakes, repo, settings,
+                                                     db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    (worktree / "notes.txt").write_text("not on GitHub")
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "merged"  # GitHub decides the status
+    assert (worktree / "notes.txt").exists() and owner_record(settings).exists()
+    assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) != ""
+    skipped = (await worker_events(db))[-1]
+    assert skipped["kind"] == "forge.cleanup_skipped" and "uncommitted" in skipped["payload"]["reason"]
+
+
+async def test_cleanup_leaves_a_branch_that_is_not_the_prs_head_alone(client, apx, worker, fakes,
+                                                                     settings, db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    (worktree / "more.txt").write_text("a later local commit")
+    git("add", ".", cwd=worktree)
+    git("commit", "-q", "-m", "local only", cwd=worktree)
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "merged"
+    assert worktree.exists()
+    assert "not the PR's head" in (await worker_events(db))[-1]["payload"]["reason"]
+
+
+async def test_cleanup_needs_the_workers_ownership_record(client, apx, worker, fakes, settings, db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    owner_record(settings).unlink()
+    fakes.gh(prs=prs("CLOSED", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "cancelled" and worktree.exists()
+    assert "no record of making" in (await worker_events(db))[-1]["payload"]["reason"]
+
+
+async def test_cleanup_when_the_worktree_is_already_gone(client, apx, worker, fakes, repo,
+                                                         settings, db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) == ""
+    assert not owner_record(settings).exists()
+
+
+async def test_a_pr_check_failure_does_not_stop_building(client, apx, worker, fakes, settings, db,
+                                                         caplog):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    worktree, head = await built_into_review(client, worker, settings, db)
+    token = "ghp_" + "Q" * 36
+    fakes.gh(prs_exit=1, prs_err=f"HTTP 502 with token {token}")
+    await new_cr(client, text="second")
+    assert await worker.run_once() is True  # APX-2 still built
+    assert (await cr_row(db))["status"] == "review" and worktree.exists()
+    assert (await cr_row(db, "APX-2"))["status"] == "review"
+    assert "could not check the PRs of APX (APX-1): gh pr list failed (exit 1)" in caplog.text
+    assert token not in caplog.text
+
+
+async def test_a_request_changed_meanwhile_is_not_overwritten(client, apx, worker, fakes, settings,
+                                                              db, monkeypatch):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs("MERGED", head))
+    real_prs = worker.project_prs
+
+    async def cancelled_meanwhile(project):
+        await db.execute("update change_requests set status = 'cancelled'")
+        return await real_prs(project)
+    monkeypatch.setattr(worker, "project_prs", cancelled_meanwhile)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "cancelled" and worktree.exists()
+
+
+async def test_a_failed_cleanup_is_retried_on_later_polls(client, apx, worker, fakes, repo,
+                                                          settings, db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    (worktree / "notes.txt").write_text("in the way")
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    await worker.run_once()  # still in the way: the same reason is not reported twice
+    assert (await cr_row(db))["status"] == "merged" and worktree.exists()
+    kinds = [e["kind"] for e in await worker_events(db)]
+    assert kinds.count("forge.cleanup_skipped") == 1
+    (worktree / "notes.txt").unlink()
+    await worker.run_once()
+    assert not worktree.exists() and not owner_record(settings).exists()
+    assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) == ""
+    assert (await worker_events(db))[-1]["kind"] == "forge.worktree_removed"
+    calls = len(fakes.calls("gh"))
+    await worker.run_once()  # done: no record left, so nothing more to ask GitHub
+    assert len(fakes.calls("gh")) == calls
+
+
+async def test_a_pr_not_listed_is_left_alone(client, apx, worker, fakes, settings, db):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs("MERGED", head, url="https://github.com/Lazerhal/apex-control/pull/99"))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review" and worktree.exists()
+
+
+async def test_the_failed_event_carries_its_reason(client, apx, worker, fakes, db):
+    await new_cr(client)
+    fakes.gh(create_exit=1, create_err="boom")
+    await worker.run_once()
+    changed = [e for e in await worker_events(db) if e["kind"] == "change_request.status_changed"]
+    assert changed[-1]["payload"]["to"] == "failed"
+    assert "boom" in changed[-1]["payload"]["error"]
