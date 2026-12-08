@@ -149,6 +149,38 @@ async def worker_events(db):
     return [e for e in await forge_events(db) if e["source"] == "forge_worker"]
 
 
+# ── The Claude command line ───────────────────────────────────────
+
+# Flags that would start plugins or channels. One of them in a headless run once took the
+# Telegram plugin, and with it the live Telegram connection, down.
+PLUGIN_FLAGS = ("--channels", "--dangerously-load-development-channels", "--plugin-dir",
+                "--plugin-url", "--ide", "--chrome", "--remote-control")
+
+
+def test_claude_command_line_is_exact(worker, settings):
+    assert worker.claude_args() == [
+        settings.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "acceptEdits",
+        "--permission-prompts", "none",
+        "--setting-sources", "user", "--settings", str(settings.rules_file),
+        "--strict-mcp-config", '--mcp-config={"mcpServers":{}}',
+        "--max-turns", "40"]
+
+
+def test_claude_command_line_with_a_model(settings, engine):
+    args = Worker(settings.model_copy(update={"claude_model": "sonnet"}), engine).claude_args()
+    assert args[-2:] == ["--model", "sonnet"]
+    assert args[:-2] == Worker(settings, engine).claude_args()
+
+
+def test_claude_gets_no_mcp_servers_plugins_or_channels(worker):
+    args = worker.claude_args()
+    assert "--strict-mcp-config" in args
+    (mcp,) = [a for a in args if a.startswith("--mcp-config")]
+    assert json.loads(mcp.split("=", 1)[1]) == {"mcpServers": {}}
+    assert not [a for a in args if a.split("=", 1)[0] in PLUGIN_FLAGS]
+
+
 # ── The happy path ────────────────────────────────────────────────
 
 async def test_builds_a_request_into_a_pr(client, apx, worker, fakes, repo, settings, db):
@@ -177,7 +209,7 @@ async def test_builds_a_request_into_a_pr(client, apx, worker, fakes, repo, sett
     assert pairs["--setting-sources"] == "user"
     assert pairs["--max-turns"] == "40"
     assert pairs["--output-format"] == "stream-json"
-    assert "--strict-mcp-config" in argv
+    assert argv == worker.claude_args()[1:]  # exactly the command tested below, nothing added
     prompt = call["stdin"]
     for expected in ("APX-1", "Add a health check button", "forge/APX-1", "Always run the tests.",
                      "Built the queue", "Write the worker", "gh pr create", "Never merge"):

@@ -28,6 +28,8 @@ LOCK_KEY = 0x464F524745  # "FORGE"
 SUPPORTED_MODELS = frozenset({"claude"})
 MAX_ERROR_LENGTH = 4000
 MAX_CLAUDE_MD_LENGTH = 50_000
+# The only MCP configuration Claude gets: no servers
+EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
 
 
 @dataclass
@@ -263,8 +265,12 @@ class Worker:
                 "--permission-prompts", "none",
                 # Only the user's settings plus the Forge rules: a repo cannot widen its own rules
                 "--setting-sources", "user", "--settings", str(s.rules_file),
-                # No MCP servers or channel plugins (a second Telegram poller breaks the live one)
-                "--strict-mcp-config",
+                # No MCP servers at all, plugin ones included: a headless run that started the
+                # Telegram plugin would poll the same bot and knock out the live connection.
+                # --strict-mcp-config skips servers from .mcp.json, ~/.claude.json and plugins,
+                # and the empty --mcp-config is the only source left. Never add --channels,
+                # --plugin-dir or --plugin-url here.
+                "--strict-mcp-config", f"--mcp-config={EMPTY_MCP_CONFIG}",
                 "--max-turns", str(s.max_turns)]
         if s.claude_model:
             args += ["--model", s.claude_model]
