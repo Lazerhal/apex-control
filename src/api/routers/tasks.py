@@ -35,7 +35,7 @@ async def create_task(project_id: uuid.UUID, data: TaskCreate, db: AsyncSession 
     db.add(task)
     await db.commit()
     await db.refresh(task)
-    await emit("task.created", "api", project_id=project_id,
+    await emit("task.created", "api", module="core", project_id=project_id,
                payload={"task_id": str(task.id), "apex_task_id": task.apex_task_id, "title": task.title})
     return task
 
@@ -53,7 +53,7 @@ async def update_task(project_id: uuid.UUID, task_id: uuid.UUID, data: TaskUpdat
         task.completed_at = datetime.now(timezone.utc) if changes["status"] == "done" else None
     await db.commit()
     await db.refresh(task)
-    await emit("task.updated", "api", project_id=project_id,
+    await emit("task.updated", "api", module="core", project_id=project_id,
                payload={"task_id": str(task.id), "apex_task_id": task.apex_task_id,
                         "fields": sorted(changes),
                         "task_status": task.status})

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import math
 from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, events
+from src.api.routers import change_requests
 from src.api.routers import auth as auth_router
 from src.auth import get_current_user, get_current_user_or_bot
 
@@ -71,6 +72,7 @@ app.include_router(handoffs.router, dependencies=[Depends(get_current_user_or_bo
 app.include_router(ideas.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(events.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(change_requests.router, dependencies=[Depends(get_current_user_or_bot)])
 
 @app.get("/health")
 async def health():

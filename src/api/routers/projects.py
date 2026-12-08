@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.exc import IntegrityError
 from src.db.session import get_db
 from src.db.models import Project, DocSyncState
 from src.api.schemas import ProjectCreate, ProjectUpdate, ProjectResponse, MessageResponse, SafeText
@@ -9,6 +10,16 @@ from datetime import datetime, timezone
 import uuid
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+async def _write_or_key_taken(db: AsyncSession, key: str | None, flush: bool = False) -> None:
+    """Commits (or flushes); a key another live project already has is a 409."""
+    try:
+        await (db.flush() if flush else db.commit())
+    except IntegrityError as e:
+        await db.rollback()
+        if "uq_projects_key_live" in str(e.orig):
+            raise HTTPException(status_code=409, detail=f"Project key {key} is already in use")
+        raise
 
 def generate_apex_id(project_type: str) -> str:
     type_codes = {
@@ -39,12 +50,12 @@ async def list_projects(stage: SafeText | None = None, type: SafeText | None = N
 async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_db)):
     project = Project(apex_id=generate_apex_id(data.type), **data.model_dump())
     db.add(project)
-    await db.flush()
+    await _write_or_key_taken(db, data.key, flush=True)
     doc_sync = DocSyncState(project_id=project.id, sync_status="in_sync", last_db_write=datetime.now(timezone.utc))
     db.add(doc_sync)
     await db.commit()
     await db.refresh(project)
-    await emit("project.created", "api", project_id=project.id,
+    await emit("project.created", "api", module="core", project_id=project.id,
                payload={"apex_id": project.apex_id, "name": project.name})
     return project
 
@@ -66,16 +77,22 @@ async def get_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_db))
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
 async def update_project(project_id: uuid.UUID, data: ProjectUpdate, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Project).where(Project.id == project_id, Project.deleted_at.is_(None)))
+    # Locked, so two updates cannot both see the key as unset
+    result = await db.execute(select(Project).where(Project.id == project_id, Project.deleted_at.is_(None))
+                              .with_for_update())
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     changes = data.model_dump(exclude_unset=True)
+    # A key is fixed once set: the nemotron rule and change request numbers rely on it
+    if "key" in changes and project.key is not None and changes["key"] != project.key:
+        raise HTTPException(status_code=409,
+                            detail=f"Project key {project.key} cannot be changed once set")
     for field, value in changes.items():
         setattr(project, field, value)
-    await db.commit()
+    await _write_or_key_taken(db, changes.get("key"))
     await db.refresh(project)
-    await emit("project.updated", "api", project_id=project.id,
+    await emit("project.updated", "api", module="core", project_id=project.id,
                payload={"apex_id": project.apex_id, "fields": sorted(changes)})
     return project
 
@@ -87,6 +104,6 @@ async def delete_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_d
         raise HTTPException(status_code=404, detail="Project not found")
     project.deleted_at = datetime.now(timezone.utc)
     await db.commit()
-    await emit("project.deleted", "api", project_id=project.id,
+    await emit("project.deleted", "api", module="core", project_id=project.id,
                payload={"apex_id": project.apex_id, "name": project.name})
     return {"message": f"Project {project.name} deleted"}

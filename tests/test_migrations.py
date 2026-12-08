@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import pytest
@@ -16,7 +17,8 @@ def test_single_head():
 async def test_events_trigger_and_indexes_exist(db):
     assert await db.fetchval("select count(*) from pg_trigger where tgname = 'events_notify_insert'") == 1
     indexes = {r[0] for r in await db.fetch("select indexname from pg_indexes where tablename = 'events'")}
-    assert {"idx_events_created_at", "idx_events_project_created", "idx_events_kind"} <= indexes
+    assert {"idx_events_created_at", "idx_events_project_created", "idx_events_kind",
+            "idx_events_module_created"} <= indexes
 
 
 async def test_downgrade_to_base_and_upgrade_again(db):
@@ -29,6 +31,66 @@ async def test_downgrade_to_base_and_upgrade_again(db):
     assert up.returncode == 0, up.stderr
     from src.db.session import engine
     await engine.dispose()  # pooled connections must not reuse plans for dropped tables
+
+
+BEFORE_FORGE = "00ee6ed71560"
+
+
+async def run_forge_migration(db, projects=(), deleted=(), sources=()):
+    """Steps back to before the forge migration, adds rows, and migrates again."""
+    down = alembic("downgrade", BEFORE_FORGE)
+    try:
+        assert down.returncode == 0, down.stderr
+        rows = [(name, None) for name in projects] + [
+            (name, datetime.now(timezone.utc)) for name in deleted]
+        for i, (name, deleted_at) in enumerate(rows):
+            await db.execute(
+                "insert into projects (id, apex_id, name, type, stage, owner, deleted_at) "
+                "values (gen_random_uuid(), $1, $2, 'saas', 'live', 'o', $3)",
+                f"APEX-T-{i}", name, deleted_at)
+        for source in sources:
+            await db.execute("insert into events (id, kind, source) values (gen_random_uuid(), 'k', $1)",
+                             source)
+    finally:
+        up = alembic("upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    from src.db.session import engine
+    await engine.dispose()
+    return dict(await db.fetch("select name, key from projects where deleted_at is null"))
+
+
+# The real projects, written with other cases and spacing
+REAL_NAMES = {"Gear Game Daily": "GGD", "diy cut list": "DCL", "VOLTFORGE": "VLF",
+              "Batch": "BAT"}
+
+
+async def test_every_live_project_gets_a_key(db):
+    # A deleted VoltForge too: only the live one gets the key
+    keys = await run_forge_migration(db, projects=REAL_NAMES, deleted=["VoltForge"])
+    assert keys == {**REAL_NAMES, "APEX": "APX"}
+    assert None not in keys.values()
+    apex = await db.fetchrow("select * from projects where key = 'APX'")
+    assert (apex["name"], apex["type"], apex["stage"], apex["github_repo"]) == (
+        "APEX", "infrastructure", "active-development", "https://github.com/Lazerhal/apex-control")
+    assert (apex["monthly_cost_usd"], apex["deleted_at"]) == (0, None)
+    assert await db.fetchval("select count(*) from doc_sync_states where project_id = $1",
+                             apex["id"]) == 1
+
+
+async def test_an_existing_apex_project_is_not_duplicated(db):
+    keys = await run_forge_migration(db, projects=["apex control", "GearGameDaily"])
+    assert keys == {"apex control": "APX", "GearGameDaily": "GGD"}
+
+
+async def test_ambiguous_or_unknown_names_get_no_key(db):
+    keys = await run_forge_migration(db, projects=["BATCH", "batch", "Unrelated"])
+    assert keys == {"BATCH": None, "batch": None, "Unrelated": None, "APEX": "APX"}
+
+
+async def test_forge_migration_backfills_event_modules(db):
+    await run_forge_migration(db, sources=["bot", "api", "forge"])
+    modules = dict(await db.fetch("select source, module from events"))
+    assert modules == {"bot": "austin", "api": "core", "forge": "core"}
 
 
 def with_encoded_password(url: str) -> str:

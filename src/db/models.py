@@ -3,13 +3,14 @@ from datetime import datetime, date
 from sqlalchemy import (
     Column, String, Text, Boolean, Integer, Numeric,
     DateTime, Date, ForeignKey, ARRAY, Enum as SAEnum,
-    UniqueConstraint, Index, text
+    UniqueConstraint, CheckConstraint, Index, text
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import enum
 from src.db.base import Base
+from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
 
 
 # ── Enums ─────────────────────────────────────────────────────────
@@ -68,6 +69,8 @@ class Project(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     apex_id = Column(String(30), unique=True, nullable=False)
+    # Short project key such as APX or GGD; change requests are numbered under it
+    key = Column(String(5))
     name = Column(String(60), nullable=False)
     type = Column(String(20), nullable=False)
     stage = Column(String(30), nullable=False, default="planning")
@@ -105,6 +108,13 @@ class Project(Base):
     experiments = relationship("Experiment", back_populates="project", cascade="all, delete-orphan")
     doc_sync_state = relationship("DocSyncState", back_populates="project", uselist=False, cascade="all, delete-orphan")
     approval_requests = relationship("ApprovalRequest", back_populates="project", cascade="all, delete-orphan")
+    change_requests = relationship("ChangeRequest", back_populates="project", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        CheckConstraint(f"key ~ '{PROJECT_KEY_PATTERN}'", name="ck_projects_key_format"),
+        # A deleted project's key may be reused
+        Index("uq_projects_key_live", "key", unique=True, postgresql_where=text("deleted_at IS NULL")),
+    )
 
 
 class Idea(Base):
@@ -502,6 +512,7 @@ class Event(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     kind = Column(String(50), nullable=False)
     source = Column(String(30), nullable=False)
+    module = Column(String(20), nullable=False, default="core", server_default="core")
     target = Column(String(50))
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
     actor = Column(String(50))
@@ -514,6 +525,42 @@ class Event(Base):
         Index("idx_events_created_at", "created_at"),
         Index("idx_events_project_created", "project_id", "created_at"),
         Index("idx_events_kind", "kind"),
+        Index("idx_events_module_created", "module", "created_at"),
+        CheckConstraint(f"module IN {sql_list(MODULES)}", name="ck_events_module"),
+    )
+
+
+class ChangeRequest(Base):
+    """A change Forge is asked to make to one project, from request to merged PR."""
+    __tablename__ = "change_requests"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    key = Column(String(20), nullable=False, unique=True)  # e.g. GGD-14
+    number = Column(Integer, nullable=False)  # the 14 in GGD-14, counted per project
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    requested_by = Column(String(100), nullable=False)
+    text = Column(Text, nullable=False)
+    model = Column(String(20), nullable=False, default="claude", server_default="claude")
+    status = Column(String(20), nullable=False, default="queued", server_default="queued")
+    branch = Column(String(200))
+    worktree_path = Column(String(500))
+    pr_url = Column(String(500))
+    pr_number = Column(Integer)
+    turns_used = Column(Integer, nullable=False, default=0, server_default="0")
+    error = Column(Text)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+    finished_at = Column(DateTime(timezone=True))
+
+    project = relationship("Project", back_populates="change_requests")
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "number", name="uq_change_requests_project_number"),
+        CheckConstraint(f"model IN {sql_list(CR_MODELS)}", name="ck_change_requests_model"),
+        CheckConstraint(f"status IN {sql_list(CR_STATUSES)}", name="ck_change_requests_status"),
+        CheckConstraint("turns_used >= 0", name="ck_change_requests_turns_used"),
+        Index("idx_change_requests_status_created", "status", "created_at"),
+        Index("idx_change_requests_project_created", "project_id", "created_at"),
     )
 
 

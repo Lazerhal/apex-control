@@ -32,7 +32,7 @@ async def create_handoff(project_id: uuid.UUID, data: HandoffCreate, db: AsyncSe
         sync_state.sync_status = "db_ahead"
     await db.commit()
     await db.refresh(handoff)
-    await emit("handoff.created", "api", project_id=project_id,
+    await emit("handoff.created", "api", module="core", project_id=project_id,
                payload={"handoff_id": str(handoff.id), "session_tool": handoff.session_tool})
     handoff.session_date = str(handoff.session_date)
     return handoff

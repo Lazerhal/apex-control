@@ -25,7 +25,7 @@ async def login(data: LoginRequest, request: Request, response: Response):
     ip = client_ip(request)
     retry_after = login_limiter.retry_after(ip)
     if retry_after:
-        await emit("auth.login_rate_limited", "api", status="error", payload={"ip": ip})
+        await emit("auth.login_rate_limited", "api", module="core", status="error", payload={"ip": ip})
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many failed logins. Try again later.",
@@ -36,7 +36,7 @@ async def login(data: LoginRequest, request: Request, response: Response):
     if data.username != settings.apex_dashboard_username:
         login_limiter.record_failure(ip)
         # The submitted username is not recorded: it could be a mistyped password
-        await emit("auth.login_failure", "api", status="error",
+        await emit("auth.login_failure", "api", module="core", status="error",
                    payload={"reason": "unknown_username"})
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -46,7 +46,7 @@ async def login(data: LoginRequest, request: Request, response: Response):
     # Validate password
     if not verify_password(data.password, settings.apex_dashboard_password_hash):
         login_limiter.record_failure(ip)
-        await emit("auth.login_failure", "api", actor=settings.apex_dashboard_username[:50],
+        await emit("auth.login_failure", "api", module="core", actor=settings.apex_dashboard_username[:50],
                    status="error", payload={"reason": "bad_password"})
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -65,7 +65,7 @@ async def login(data: LoginRequest, request: Request, response: Response):
         max_age=86400  # 24 hours
     )
     
-    await emit("auth.login_success", "api", actor=data.username[:50])
+    await emit("auth.login_success", "api", module="core", actor=data.username[:50])
     
     return LoginResponse(access_token=token, username=data.username)
 

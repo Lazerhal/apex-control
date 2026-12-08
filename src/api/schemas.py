@@ -1,7 +1,8 @@
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
-from typing import Annotated, Optional
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from typing import Annotated, Literal, Optional
 from datetime import datetime
 from src.db.models import ProjectStage, ProjectType
+from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN
 import math
 import uuid
 
@@ -32,6 +33,14 @@ def _check_text(value):
 # For path and query parameters
 SafeText = Annotated[str, AfterValidator(_check_text)]
 
+Module = Literal[MODULES]
+CRModel = Literal[CR_MODELS]
+CRStatus = Literal[CR_STATUSES]
+ProjectKey = Annotated[str, Field(pattern=PROJECT_KEY_PATTERN)]
+# Where a key names an existing project, lower case is accepted too
+ProjectKeyRef = Annotated[str, BeforeValidator(lambda v: v.upper() if isinstance(v, str) else v),
+                          Field(pattern=PROJECT_KEY_PATTERN)]
+
 
 class RequestModel(BaseModel):
     """Base for request bodies: no field may hold text the database cannot store."""
@@ -46,6 +55,7 @@ class ProjectCreate(RequestModel):
     model_config = ConfigDict(use_enum_values=True)
 
     name: str = Field(max_length=60)
+    key: Optional[ProjectKey] = None
     type: ProjectType
     stage: ProjectStage = "planning"
     short_description: Optional[str] = None
@@ -63,6 +73,7 @@ class ProjectUpdate(RequestModel):
     model_config = ConfigDict(use_enum_values=True)
 
     name: Optional[str] = Field(default=None, max_length=60)
+    key: Optional[ProjectKey] = None
     stage: Optional[ProjectStage] = None
     short_description: Optional[str] = None
     goal: Optional[str] = None
@@ -87,6 +98,7 @@ class ProjectUpdate(RequestModel):
 class ProjectResponse(BaseModel):
     id: uuid.UUID
     apex_id: str
+    key: Optional[str]
     name: str
     type: str
     stage: str
@@ -213,6 +225,8 @@ class IdeaResponse(BaseModel):
 class EventCreate(RequestModel):
     kind: str = Field(min_length=1, max_length=50)
     source: str = Field(min_length=1, max_length=30)
+    # Left out: austin when source is bot, otherwise core
+    module: Optional[Module] = None
     target: Optional[str] = Field(default=None, max_length=50)
     project_id: Optional[uuid.UUID] = None
     actor: Optional[str] = Field(default=None, max_length=50)
@@ -241,6 +255,7 @@ class EventResponse(BaseModel):
     created_at: datetime
     kind: str
     source: str
+    module: str
     target: Optional[str]
     project_id: Optional[uuid.UUID]
     actor: Optional[str]
@@ -250,6 +265,58 @@ class EventResponse(BaseModel):
     payload: dict
     class Config:
         from_attributes = True
+
+class ChangeRequestCreate(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project: ProjectKeyRef
+    text: str = Field(min_length=1, max_length=20_000)
+    model: CRModel = "claude"
+
+    @field_validator("text")
+    @classmethod
+    def not_blank(cls, value):
+        if not value.strip():
+            raise ValueError("cannot be blank")
+        return value
+
+class ChangeRequestUpdate(RequestModel):
+    """A status change, and the run details Forge records along the way."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Optional[CRStatus] = None
+    branch: Optional[str] = Field(default=None, max_length=200)
+    worktree_path: Optional[str] = Field(default=None, max_length=500)
+    pr_url: Optional[str] = Field(default=None, max_length=500)
+    pr_number: Optional[int] = Field(default=None, ge=1, le=2_147_483_647)
+    turns_used: Optional[int] = Field(default=None, ge=0, le=2_147_483_647)
+    error: Optional[str] = Field(default=None, max_length=20_000)
+
+    @field_validator("status", "turns_used")
+    @classmethod
+    def not_null(cls, value):
+        if value is None:
+            raise ValueError("cannot be null")
+        return value
+
+class ChangeRequestResponse(BaseModel):
+    id: uuid.UUID
+    key: str
+    project_id: uuid.UUID
+    project_key: str
+    requested_by: str
+    text: str
+    model: str
+    status: str
+    branch: Optional[str]
+    worktree_path: Optional[str]
+    pr_url: Optional[str]
+    pr_number: Optional[int]
+    turns_used: int
+    error: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    finished_at: Optional[datetime]
 
 class MessageResponse(BaseModel):
     message: str

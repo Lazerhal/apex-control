@@ -23,7 +23,7 @@ async def create_idea(data: IdeaCreate, db: AsyncSession = Depends(get_db)):
     db.add(idea)
     await db.commit()
     await db.refresh(idea)
-    await emit("idea.created", "api",
+    await emit("idea.created", "api", module="core",
                payload={"idea_id": str(idea.id), "title": idea.title, "idea_source": idea.source})
     return idea
 
