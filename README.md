@@ -36,6 +36,18 @@ user needs `git config --global user.name` and `user.email`; the worker checks t
 next to the Claude Code version, and the repo's git hooks run on its commit. Claims, Claude starts, outcomes and failures are logged to the journal with the
 request key.
 
+Every poll it also checks the PRs of requests in `review` or `approved`, with one `gh pr list`
+per project. A merged PR makes the request `merged`, and a PR closed without merging makes it
+`cancelled`. Either way the worker removes its own worktree and deletes the local `forge/<KEY>`
+branch, but only with its ownership record, on the right branch, with a clean worktree and the
+branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and tries again on
+later polls until the ownership record is gone.
+
+From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request) and `/forge
+status` (the last 5). It tells Hunter when a request moves to `building`, `review` (with the PR
+link) or `failed` (with the reason, redacted), by polling the API's Forge events every 15
+seconds. Changes made while the bot is down are not sent afterwards.
+
 It reads only its own `FORGE_*` settings (see `infra/forge-worker.env.example`), never `.env`.
 Its worktrees go in `~/forge-worktrees/worker/`, apart from interactive Forge worktrees, and it
 removes only worktrees it made itself, and only when they are clean and hold no commits beyond

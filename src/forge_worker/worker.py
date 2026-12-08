@@ -53,6 +53,11 @@ PR_URL = re.compile(r"https://[^\s/@]+/[^\s@]+/pull/(\d+)")
 MARKDOWN_LEAD = re.compile(r"^(#+\s+|[-*+>]\s+|\d+[.)]\s+)+")
 MARKDOWN_INLINE = re.compile(r"\*\*|__|`")
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
+# Requests whose PR may still be open, and what a finished PR makes of them
+PR_OPEN_STATUSES = ("review", "approved")
+PR_OUTCOMES = {"MERGED": "merged", "CLOSED": "cancelled"}
+PR_LIST_LIMIT = 200
+PR_CHECK_TIMEOUT_SECONDS = 60
 MAX_TITLE_SUMMARY = 72
 
 
@@ -83,6 +88,7 @@ class Worker:
         self.engine = engine
         self.sessions = async_sessionmaker(engine, expire_on_commit=False)
         self.recovered = False
+        self.cleanup_problems: dict[str, str] = {}  # key -> why its cleanup last failed
 
     # ── The loop ──────────────────────────────────────────────────
 
@@ -141,6 +147,11 @@ class Worker:
                 if not self.recovered:
                     await self.recover()
                     self.recovered = True
+                try:
+                    await self.sync_reviews()
+                except Exception as e:  # a GitHub or database hiccup must not stop building
+                    logger.warning("Forge worker could not check PRs in review: %s",
+                                   type(e).__name__)
                 job = await self.claim()
                 if job is None:
                     return False
@@ -157,6 +168,125 @@ class Worker:
             finally:
                 await conn.execute(text("select pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
                 await conn.commit()
+
+    # ── PRs in review ─────────────────────────────────────────────
+
+    async def sync_reviews(self) -> None:
+        """Requests whose PR was merged become merged, and those whose PR was closed without
+        merging become cancelled. Either way the worker's own worktree and branch go; a cleanup
+        that could not finish is tried again on later polls while the ownership record lasts.
+
+        One gh pr list per project, not a gh call per PR: GitHub's rate limit, and the queue
+        waits for this."""
+        owned = [path.stem for path in (self.settings.worktree_root / OWNERS_DIR).glob("*.json")]
+        async with self.sessions() as session:
+            rows = (await session.execute(
+                select(ChangeRequest, Project)
+                .join(Project, Project.id == ChangeRequest.project_id)
+                .where(ChangeRequest.pr_url.is_not(None),
+                       ChangeRequest.status.in_(PR_OPEN_STATUSES)
+                       | (ChangeRequest.status.in_(tuple(PR_OUTCOMES.values()))
+                          & ChangeRequest.key.in_(owned)))
+                .order_by(ChangeRequest.created_at))).all()
+        by_project: dict = {}
+        for cr, project in rows:
+            by_project.setdefault(project.id, (project, []))[1].append(cr)
+        for project, crs in by_project.values():
+            prs = await self.project_prs(project)
+            if isinstance(prs, str):
+                logger.warning("Forge: could not check the PRs of %s (%s): %s", project.key,
+                               ", ".join(cr.key for cr in crs), redact(prs))
+                continue
+            for cr in crs:
+                state, head = prs.get(cr.pr_url, ("", ""))
+                if state not in PR_OUTCOMES:
+                    continue  # still open, or not among the PRs gh listed
+                job = Job(id=cr.id, key=cr.key, text="", model=cr.model, status=cr.status,
+                          project_id=project.id, project_key=project.key,
+                          local_path=project.local_path,
+                          base_branch=project.primary_branch or "main", branch=f"forge/{cr.key}",
+                          worktree=self.settings.worktree_root / cr.key, handoff=None)
+                if cr.status in PR_OPEN_STATUSES and not await self.close(job, cr.pr_url,
+                                                                          PR_OUTCOMES[state]):
+                    continue
+                await self.clean_up(job, head)
+
+    async def project_prs(self, project) -> dict[str, tuple[str, str]] | str:
+        """The project's recent PRs as {url: (state, head commit)}, or why gh could not say."""
+        local = str(Path(project.local_path).expanduser()) if project.local_path else None
+        if not local or not (Path(local) / ".git").exists():
+            return "no local git checkout (local_path) to ask gh from"
+        result = await run_command(
+            [self.settings.gh_bin, "pr", "list", "--state", "all", "--limit", str(PR_LIST_LIMIT),
+             "--json", "url,state,headRefOid"],
+            local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS))
+        if not result.ok:
+            return f"gh pr list failed (exit {result.code}): {result.message()}"
+        try:
+            return {str(pr["url"]): (str(pr["state"]), str(pr["headRefOid"]))
+                    for pr in json.loads(result.out)}
+        except (ValueError, KeyError, TypeError):
+            return f"could not read gh's answer: {result.out[:200]!r}"
+
+    async def clean_up(self, job: Job, pr_head: str) -> None:
+        """cleanup(), logged once per new reason: a failed cleanup is retried on every poll."""
+        problem = await self.cleanup(job, pr_head)
+        if problem is None:
+            self.cleanup_problems.pop(job.key, None)
+            logger.info("Forge job %s: worktree and branch removed", job.key)
+            await self.event("forge.worktree_removed", job, branch=job.branch,
+                             worktree_path=str(job.worktree))
+        elif self.cleanup_problems.get(job.key) != problem:
+            self.cleanup_problems[job.key] = problem
+            logger.warning("Forge job %s: worktree and branch left in place: %s", job.key,
+                           redact(problem))
+            await self.event("forge.cleanup_skipped", job, "error", reason=redact(problem))
+
+    async def close(self, job: Job, pr_url: str, new: str) -> bool:
+        """Records that the request's PR was merged or closed, unless the request changed
+        meanwhile. Not through TRANSITIONS: review -> merged is the worker's, from GitHub."""
+        async with self.sessions() as session:
+            cr = (await session.execute(select(ChangeRequest).where(ChangeRequest.id == job.id)
+                                        .with_for_update())).scalar_one_or_none()
+            if cr is None or cr.status not in PR_OPEN_STATUSES or cr.pr_url != pr_url:
+                await session.rollback()
+                return False
+            old = cr.status
+            cr.status, cr.finished_at = new, datetime.now(timezone.utc)
+            if new == "cancelled":
+                cr.error = "its PR was closed without being merged"
+            await session.commit()
+        logger.info("Forge job %s: PR %s, now %s", job.key,
+                    "merged" if new == "merged" else "closed without merging", new)
+        await self.status_event(job, old, new)
+        await self.event("forge.pr_merged" if new == "merged" else "forge.pr_closed", job,
+                         pr_url=pr_url)
+        return True
+
+    async def cleanup(self, job: Job, pr_head: str) -> str | None:
+        """Removes the worker's own worktree and branch for a request whose PR is merged or
+        closed; None, or why they were left in place. Never by force."""
+        local = str(Path(job.local_path).expanduser()) if job.local_path else None
+        if not local or not (Path(local) / ".git").exists():
+            return f"project {job.project_key} has no local git checkout (local_path)"
+        if not self.owns(job):
+            return f"the worker has no record of making {job.worktree}"
+        if job.worktree.exists():
+            if problem := await self.removal_problem(job, pr_head=pr_head):
+                return problem
+            if problem := await self.git("worktree", "remove", str(job.worktree), cwd=local):
+                return problem
+        else:
+            await self.git("worktree", "prune", cwd=local)
+        if await self.branch_exists(job, local):
+            tip = await run_command([self.settings.git_bin, "rev-parse", f"refs/heads/{job.branch}"],
+                                    local, self.settings.command_timeout_seconds)
+            if not tip.ok or tip.out.strip() != pr_head:
+                return f"{job.branch} is not at the PR's head {pr_head[:12]}"
+            if problem := await self.git("branch", "-D", job.branch, cwd=local):
+                return problem
+        self.owner_file(job).unlink(missing_ok=True)
+        return None
 
     # ── Claiming ──────────────────────────────────────────────────
 
@@ -357,27 +487,35 @@ class Worker:
         path.write_text(json.dumps({"change_request_id": str(job.id), "branch": job.branch,
                                     "worktree": str(job.worktree)}))
 
-    async def removal_problem(self, job: Job) -> str | None:
-        """Why the earlier attempt's worktree may not be removed, or None if it is safe to."""
+    async def removal_problem(self, job: Job, pr_head: str | None = None) -> str | None:
+        """Why the worker's worktree may not be removed, or None if it is safe to.
+
+        Without pr_head (a retry): its branch may hold no commits beyond origin/<base>. With
+        pr_head (its PR was merged or closed): its branch must be exactly the PR's head commit,
+        so everything in it is on GitHub. A squash merge never reaches origin/<base>.
+        """
         cwd, limit = str(job.worktree), self.settings.command_timeout_seconds
+        last = (["rev-parse", "HEAD"] if pr_head
+                else ["rev-list", "--count", f"origin/{job.base_branch}..HEAD"])
         checks = []
         for args in (["rev-parse", "--show-toplevel"], ["rev-parse", "--abbrev-ref", "HEAD"],
-                     ["status", "--porcelain"],
-                     ["rev-list", "--count", f"origin/{job.base_branch}..HEAD"]):
+                     ["status", "--porcelain"], last):
             result = await run_command([self.settings.git_bin, *args], cwd, limit)
             if not result.ok:
                 return f"could not check {job.worktree} (git {' '.join(args)}: {result.message()})"
             checks.append(result.out.strip())
-        top, branch, changes, commits = checks
+        top, branch, changes, tip = checks
         if Path(top).resolve() != job.worktree.resolve():
             return f"{job.worktree} is not the top of its own worktree"
         if branch != job.branch:
             return f"{job.worktree} is on branch {branch}, not {job.branch}"
         if changes:
             return f"{job.worktree} has uncommitted changes"
-        if commits != "0":
+        if pr_head and tip != pr_head:
+            return f"{job.branch} is at {tip[:12]}, not the PR's head {pr_head[:12]}"
+        if not pr_head and tip != "0":
             # Deleting the branch would lose them, and a pushed copy would block the new push
-            return f"{job.branch} has {commits} commit(s) not on origin/{job.base_branch}"
+            return f"{job.branch} has {tip} commit(s) not on origin/{job.base_branch}"
         return None
 
     async def branch_exists(self, job: Job, local: str) -> bool:
@@ -653,7 +791,9 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         else:
             # The reason can hold git's or gh's output: logged only redacted and cut short
             logger.warning("Forge job %s %s: %s", job.key, new, redact(error or ""))
-        await self.status_event(job, "building", new)
+        # What Austin reports, as it was at this moment: the request may change before it looks
+        await self.status_event(job, "building", new, **(
+            {"pr_url": fields.get("pr_url")} if new == "review" else {"error": redact(error or "")}))
         turns = fields.get("turns_used")
         if new == "review":
             await self.event("forge.pr_opened", job, pr_url=fields["pr_url"],
@@ -669,7 +809,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                    status=status, cost_usd=cost_usd, payload=job.payload(**payload),
                    session_factory=self.sessions)
 
-    async def status_event(self, job: Job, old: str, new: str) -> None:
+    async def status_event(self, job: Job, old: str, new: str, **extra) -> None:
         """The same event the API emits for a status change, so the feed shows both alike."""
         await self.event("change_request.status_changed", job,
-                         "error" if new == "failed" else "ok", **{"from": old, "to": new})
+                         "error" if new == "failed" else "ok", **{"from": old, "to": new}, **extra)

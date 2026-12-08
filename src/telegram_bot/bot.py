@@ -1,11 +1,15 @@
+import asyncio
 import logging
 import os
+import re
+from datetime import datetime, timezone
 from telegram import Update
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     ContextTypes, filters
 )
 from src.config import get_settings
+from src.forge_rules import PROJECT_KEY_PATTERN
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -33,6 +37,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/projects — list projects\n"
         "/idea <title> | <description> — log an idea\n"
         "/costs — cost summary\n"
+        "/forge <KEY> <request> — queue a Forge change request\n"
+        "/forge status — the last 5 change requests\n"
         "/help — show this message"
     )
 
@@ -159,6 +165,177 @@ async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Error: {e}")
 
 
+# ── Forge ─────────────────────────────────────────────────────────
+
+API_URL = "http://localhost:8001"
+FORGE_USAGE = (
+    "Usage:\n"
+    "/forge <KEY> <request> — queue a change request, e.g. /forge APX Add a health check\n"
+    "/forge status — the last 5 change requests"
+)
+# Status changes Hunter hears about, and how often the bot looks for them
+FORGE_NOTIFY = frozenset({"building", "review", "failed"})
+FORGE_POLL_SECONDS = 15
+FORGE_EVENT_WINDOW = 100
+MAX_REASON = 500
+# A notice that keeps failing (e.g. Telegram refuses its text) is given up after this many
+# polls, so it cannot hold back the ones after it for long
+MAX_NOTIFY_ATTEMPTS = 20
+
+
+def _api_headers() -> dict:
+    return {"X-Bot-Auth": settings.apex_internal_key}
+
+
+def _detail(res) -> str:
+    try:
+        body = res.json()
+    except ValueError:
+        return ""
+    return str(body.get("detail", "")) if isinstance(body, dict) else ""
+
+
+@owner_only
+async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    import httpx
+    message = update.effective_message  # also an edited /forge message
+    # The whole message, not context.args: the request keeps its line breaks
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) == 2 and parts[1].lower() == "status":
+        return await forge_status(update)
+    if len(parts) < 3 or not parts[2].strip():
+        await message.reply_text(FORGE_USAGE)
+        return
+    key, request = parts[1].upper(), parts[2].strip()
+    if not re.fullmatch(PROJECT_KEY_PATTERN, key):
+        await message.reply_text(f"Unknown project key {key}.\n\n{FORGE_USAGE}")
+        return
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/change-requests", headers=_api_headers(),
+                                    json={"project": key, "text": request}, timeout=10)
+    except Exception as e:
+        logger.error("Forge request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return
+    if res.status_code == 201:
+        await message.reply_text(f"{res.json()['key']} queued")
+    elif res.status_code == 404:
+        await message.reply_text(f"Unknown project key {key}.\n\n{FORGE_USAGE}")
+    else:
+        await message.reply_text(
+            f"Could not queue the request ({res.status_code}): {_detail(res)}".strip())
+
+
+async def forge_status(update: Update):
+    import httpx
+    message = update.effective_message
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.get(f"{API_URL}/api/change-requests", headers=_api_headers(),
+                                   params={"limit": 5}, timeout=10)
+    except Exception as e:
+        logger.error("Forge status error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return
+    if res.status_code != 200:
+        await message.reply_text(f"Could not fetch change requests ({res.status_code}).")
+        return
+    requests = res.json()
+    if not requests:
+        await message.reply_text("No change requests yet.")
+        return
+    lines = ["Last change requests"]
+    for cr in requests:
+        first = (cr["text"].strip().splitlines() or [""])[0]
+        first = first if len(first) <= 60 else first[:57] + "..."
+        lines.append(f"\n{cr['key']} — {cr['status']}\n  {first}")
+        if cr.get("pr_url"):
+            lines.append(f"  {cr['pr_url']}")
+    await message.reply_text("\n".join(lines))
+
+
+async def forge_notice(client, payload: dict) -> str:
+    """The message for a request that moved to building, review or failed. The PR link and
+    reason come from the event when it has them (as they were then), else from the request."""
+    from src.forge_worker.runner import redact
+    key, status = payload["key"], payload["to"]
+    if status == "building":
+        return f"{key} is building"
+    detail = "pr_url" if status == "review" else "error"
+    value = payload.get(detail)
+    if not value:
+        res = await client.get(f"{API_URL}/api/change-requests/{key}", headers=_api_headers(),
+                               timeout=10)
+        value = (res.json() if res.status_code == 200 else {}).get(detail)
+    if status == "review":
+        return f"{key} is in review: {value or '(no PR link recorded)'}"
+    return f"{key} failed: {redact(value or 'no reason recorded')[:MAX_REASON]}"
+
+
+class ForgeWatch:
+    """What the Forge notifications have seen: events are sent once, oldest first."""
+
+    def __init__(self, started: datetime | None = None):
+        # Only events from before the bot started are skipped, even if the API is down at first
+        self.started = started or datetime.now(timezone.utc)
+        self.seen: set | None = None
+        self.attempts: dict = {}
+
+
+async def forge_notify_once(bot, watch: ForgeWatch) -> None:
+    """Sends Hunter a message for each new status change to building, review or failed."""
+    import httpx
+    async with httpx.AsyncClient() as client:
+        res = await client.get(f"{API_URL}/api/events", headers=_api_headers(), timeout=10,
+                               params={"module": "forge", "kind": "change_request.status_changed",
+                                       "limit": FORGE_EVENT_WINDOW})
+        res.raise_for_status()
+        events = res.json()
+        if watch.seen is None:
+            watch.seen = {e["id"] for e in events
+                          if datetime.fromisoformat(e["created_at"]) < watch.started}
+        for event in reversed(events):  # oldest first
+            if event["id"] in watch.seen:
+                continue
+            payload = event.get("payload") or {}
+            if payload.get("to") in FORGE_NOTIFY and payload.get("key"):
+                try:
+                    await bot.send_message(chat_id=OWNER_ID, text=await forge_notice(client, payload))
+                except Exception as e:
+                    tries = watch.attempts[event["id"]] = watch.attempts.get(event["id"], 0) + 1
+                    if tries < MAX_NOTIFY_ATTEMPTS:
+                        logger.warning("Forge notice for %s not sent (%s); trying again",
+                                       payload["key"], type(e).__name__)
+                        continue  # tried again next poll; the ones after it still go
+                    logger.error("Forge notice for %s given up after %d tries (%s)",
+                                 payload["key"], tries, type(e).__name__)
+            watch.seen.add(event["id"])
+            watch.attempts.pop(event["id"], None)
+        window = {e["id"] for e in events}
+        watch.seen &= window
+        watch.attempts = {k: v for k, v in watch.attempts.items() if k in window}
+
+
+async def forge_watch(bot, interval: float = FORGE_POLL_SECONDS):
+    watch = ForgeWatch()
+    while True:
+        try:
+            await forge_notify_once(bot, watch)
+        except Exception as e:
+            logger.warning("Forge notifications: poll failed (%s)", type(e).__name__)
+        await asyncio.sleep(interval)
+
+
+async def start_forge_watch(app: Application):
+    app.bot_data["forge_watch"] = asyncio.create_task(forge_watch(app.bot))
+
+
+async def stop_forge_watch(app: Application):
+    if task := app.bot_data.get("forge_watch"):
+        task.cancel()
+
+
 @owner_only
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await cmd_start(update, context)
@@ -172,8 +349,10 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def build_app() -> Application:
-    app = Application.builder().token(settings.telegram_bot_token).build()
+    app = (Application.builder().token(settings.telegram_bot_token)
+           .post_init(start_forge_watch).post_shutdown(stop_forge_watch).build())
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("forge", cmd_forge))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("projects", cmd_projects))
