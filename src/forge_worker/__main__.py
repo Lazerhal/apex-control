@@ -6,6 +6,7 @@ import sys
 
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from src.forge_worker.runner import redact
 from src.forge_worker.settings import WorkerSettings
 from src.forge_worker.worker import Worker
 
@@ -22,7 +23,7 @@ async def main() -> int:
     worker = Worker(settings, engine)
     # Before any request is claimed: an unusable Claude Code would fail every one of them
     if problem := await worker.claude_problem() or await worker.git_identity_problem():
-        logger.error("Forge worker not started: %s", problem)
+        logger.error("Forge worker not started: %s", redact(problem))
         await engine.dispose()
         return EXIT_BAD_SETUP
     task = asyncio.current_task()

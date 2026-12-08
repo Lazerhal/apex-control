@@ -106,12 +106,15 @@ class Fakes:
 
 
 @pytest.fixture(autouse=True)
-def git_identity(tmp_path, monkeypatch):
-    """The worker commits as whoever runs it: give the test runs a git identity."""
+def git_identity(tmp_path):
+    """The worker commits as whoever runs it: give the test runs a git identity. Its own patch
+    context, so a test's monkeypatch.undo() cannot take it away (CI has no global identity)."""
     config = tmp_path / "xdg" / "git" / "config"
     config.parent.mkdir(parents=True)
     config.write_text("[user]\n\tname = Forge Test\n\temail = forge@example.com\n")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent.parent))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CONFIG_HOME", str(config.parent.parent))
+        yield
 
 
 @pytest.fixture
@@ -378,11 +381,20 @@ async def test_a_refusal_chained_with_a_commit_is_still_reported(client, apx, wo
 
 
 @pytest.mark.parametrize("denial,excused", [
-    ("Bash(git add -A && git commit -m x && git push -u origin b | tail -3 && gh pr create)", True),
+    ("Bash(git add -A && git commit -m x && git push -u origin b && gh pr create --fill)", True),
     ("Bash(git push)", True),
+    ("Bash(git commit -m x & npm test)", False),
+    ('Bash(git commit -m "$(npm test)")', False),
+    ("Bash(git commit -m `npm test`)", False),
+    ("Bash(git push -u origin b | tail -3)", False),  # APX-2's chain: a real failure now
+    ("Bash(git push > /tmp/out)", False),
+    ("Bash(git add . < /dev/null)", False),
+    ("Bash(git add -A\ncurl x)", False),
+    ("Bash(git commit -m x || rm -rf /)", False),
     ("Bash(npm test && git commit -am x)", False),
     ('Bash(echo "git push later")', False),
     ("Bash(git reset --hard; git push)", False),
+    ("Bash(git pushx)", False),
     ("Write(/etc/passwd)", False),
     ("Bash", False),
 ])
@@ -395,8 +407,8 @@ async def test_secret_looking_files_are_never_committed(client, apx, worker, fak
     fakes.claude(write={"README.md": "changed\n", ".env.test": "TOKEN=x\n"})
     await new_cr(client)
     await worker.run_once()
-    await failed_with(db, "refusing to commit files that look like secrets: .env.test",
-                      "nothing was committed")
+    await failed_with(db, "refusing to commit or push files that look like secrets: .env.test",
+                      "nothing was committed or pushed")
     assert fakes.calls("gh") == []
     assert git("rev-list", "--count", "origin/main..HEAD", cwd=settings.worktree_root / "APX-1") == "0"
     assert "forge/APX-1" not in git("branch", "--list", cwd=repo["origin"])
@@ -408,7 +420,7 @@ async def test_secret_looking_files_are_never_committed(client, apx, worker, fak
     (".env.example", False), ("infra/forge-worker.env.example", False), ("README.md", False),
     ("src/keyboard.py", False), ("environment.md", False)])
 def test_secret_file_names(name, secret):
-    assert bool(worker_module.SECRET_FILE.search(name)) is secret
+    assert bool(worker_module.DO_NOT_COMMIT.search(name)) is secret
 
 
 async def test_a_commit_claude_made_itself_is_still_published(client, apx, worker, fakes, repo,
@@ -425,6 +437,41 @@ async def test_a_commit_claude_made_itself_is_still_published(client, apx, worke
     assert "(committed by Claude)" in fakes.calls("gh")[0]["body"]
 
 
+async def test_a_secret_in_claudes_own_commit_is_never_pushed(client, apx, worker, fakes, repo, db):
+    # Claude commits .env.production itself (nothing left staged), then removes it again
+    me = ["-c", "user.name=c", "-c", "user.email=c@example.com"]
+    fakes.claude(write={".env.production": "TOKEN=x\n"},
+                 run=["sh", "-c", f"git {' '.join(me)} add -A && git {' '.join(me)} commit -qm add "
+                      f"&& git rm -q .env.production && git {' '.join(me)} commit -qm remove"])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "refusing to commit or push files that look like secrets: .env.production",
+                      "nothing was committed or pushed")
+    assert "forge/APX-1" not in git("branch", "--list", cwd=repo["origin"])
+    assert fakes.calls("gh") == []
+
+
+def test_redact():
+    from src.forge_worker.runner import redact
+    out = redact("fatal: https://x-access-token:ghs_abcdefghij1234567890@github.com/a/b.git; "
+                 "token ghp_abcdefghijklmnop12345 Authorization: Bearer abcdef123456789 "
+                 "password=hunter22 " + "A" * 50 + " in /home/lazerhal/forge-worktrees/worker/APX-1")
+    for leaked in ("ghs_", "ghp_", "abcdef123456789", "hunter22", "A" * 50):
+        assert leaked not in out, out
+    assert "/home/lazerhal/forge-worktrees/worker/APX-1" in out
+    assert len(redact("x " * 1000)) == 500
+
+
+async def test_failure_logs_are_redacted(client, apx, worker, fakes, caplog):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    token = "ghp_" + "Z" * 36
+    fakes.gh(create_exit=1, create_err=f"HTTP 401 for https://user:{token}@github.com: bad credentials")
+    await new_cr(client)
+    await worker.run_once()
+    assert token not in caplog.text
+    assert "Forge job APX-1 failed: gh pr create failed (exit 1)" in caplog.text
+
+
 async def test_a_gh_failure_after_the_push_says_the_branch_is_pushed(client, apx, worker, fakes, db):
     fakes.gh(create_exit=1, create_err="gh: not authenticated")
     await new_cr(client)
@@ -434,7 +481,7 @@ async def test_a_gh_failure_after_the_push_says_the_branch_is_pushed(client, apx
 
 async def test_refused_commit_push_or_pr_is_not_a_failure(client, apx, worker, fakes, db):
     # As in APX-2: Claude tried to publish its own work. The worker does that instead.
-    chained = "git add -A && git commit -m x && git push -u origin forge/APX-1 | tail -3 && gh pr create"
+    chained = "git add -A && git commit -m x && git push -u origin forge/APX-1 && gh pr create"
     denials = [{"tool_name": "Bash", "tool_input": {"command": chained}},
                {"tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}}]
     fakes.claude(lines=[result(denials=denials)])
@@ -551,7 +598,7 @@ async def test_claim_launch_outcome_and_failure_are_logged(client, apx, worker, 
     lines = [r.getMessage() for r in caplog.records if r.name == "src.forge_worker.worker"]
     assert lines[0] == "Forge job APX-1 claimed (model claude)"
     assert lines[1].startswith("Forge job APX-1: starting Claude Code in ")
-    assert lines[-1] == f"Forge job APX-1: in review, {PR[0]['url']}"
+    assert lines[-1] == "Forge job APX-1: in review, PR #7"
     caplog.clear()
     fakes.claude(write={})
     await new_cr(client)
@@ -577,7 +624,7 @@ async def test_an_unsupported_model_is_logged(client, apx, worker, caplog, model
     caplog.set_level(logging.INFO, logger="src.forge_worker")
     await new_cr(client, model=model)
     await worker.run_once()
-    assert "Forge job APX-1 failed: model 'nemotron' is not yet supported" in caplog.text
+    assert "Forge job APX-1 failed: model nemotron is not supported" in caplog.text
 
 
 async def test_project_without_local_path(client, worker, fakes, db):

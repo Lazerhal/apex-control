@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import ClaudeRun, run_claude, run_command
+from src.forge_worker.runner import ClaudeRun, redact, run_claude, run_command
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -41,14 +41,15 @@ OWNERS_DIR = ".owners"
 # Claude only edits files: the worker itself commits, pushes and opens the PR. These are added
 # to the deny rules of every run.
 WORKER_ONLY_DENY = ("Bash(git commit:*)", "Bash(git push:*)", "Bash(gh pr:*)")
-# A refused Bash command is excused only if every part of it is one the worker does itself
-# (or reads git's or gh's output), e.g. git add -A && git commit -m x && git push | tail -3
-WORKER_ONLY_PART = re.compile(r"^(git\s+(add|commit|push|status|diff|log)|gh\s+pr|tail|head)\b")
-COMMAND_SEPARATORS = re.compile(r"&&|\|\||;|\||\n")
-# Never committed by the worker: it fails the request instead
-SECRET_FILE = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|[^/]*\.(pem|key|p12|pfx)"
+# A refused Bash command is excused only if it is plain && between publication commands the
+# worker runs itself, e.g. git add -A && git commit -m x && git push -u origin forge/APX-1.
+# Any other shell syntax (& ; | $( ` < > or a newline) could hide another command.
+PUBLICATION_COMMAND = re.compile(r"^(git\s+(add|commit|push)|gh\s+pr)(\s|$)")
+SHELL_SYNTAX = re.compile(r"[&;|<>`\n]|\$\(")
+# Never committed or pushed by the worker: it fails the request instead
+DO_NOT_COMMIT = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|[^/]*\.(pem|key|p12|pfx)"
                          r"|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials[^/]*|\.netrc|\.pgpass)$")
-PR_URL = re.compile(r"https://\S+/pull/(\d+)")
+PR_URL = re.compile(r"https://[^\s/@]+/[^\s@]+/pull/(\d+)")
 MARKDOWN_LEAD = re.compile(r"^(#+\s+|[-*+>]\s+|\d+[.)]\s+)+")
 MARKDOWN_INLINE = re.compile(r"\*\*|__|`")
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
@@ -228,7 +229,7 @@ class Worker:
             await session.commit()
         logger.info("Forge job %s claimed (model %s)", job.key, job.model)
         if error:
-            logger.warning("Forge job %s failed: %s", job.key, error)
+            logger.warning("Forge job %s failed: model %s is not supported", job.key, job.model)
         await self.status_event(job, "queued", job.status)
         if error:
             await self.event("forge.job_failed", job, "error", error=error)
@@ -285,7 +286,7 @@ class Worker:
         """Runs git; None if it worked, else what went wrong."""
         result = await run_command([self.settings.git_bin, *args], cwd,
                                    self.settings.command_timeout_seconds)
-        return None if result.ok else f"git {args[0]} failed: {result.message()}"
+        return None if result.ok else f"git {args[0]} failed (exit {result.code}): {result.message()}"
 
     async def current_status(self, job: Job) -> str | None:
         async with self.sessions() as session:
@@ -554,8 +555,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         """Whether a refused Bash(...) command only did what the worker does itself."""
         if not (denial.startswith("Bash(") and denial.endswith(")")):
             return False
-        parts = [part.strip() for part in COMMAND_SEPARATORS.split(denial[5:-1])]
-        return all(WORKER_ONLY_PART.match(part) for part in parts if part)
+        command = denial[5:-1]
+        if SHELL_SYNTAX.search(command.replace("&&", " ")):
+            return False
+        parts = [part.strip() for part in command.split("&&")]
+        return all(PUBLICATION_COMMAND.match(part) for part in parts)
 
     @staticmethod
     def title(job: Job, run: ClaudeRun) -> str:
@@ -586,9 +590,16 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         # Claude should not commit, but a commit it made some other way is still its work
         if not files and ahead.out.strip() == "0":
             return f"Claude Code finished without changing any files: {run.summary}"
-        if secrets := [name for name in files if SECRET_FILE.search(name)]:
-            return (f"refusing to commit files that look like secrets: {', '.join(secrets)}; "
-                    f"nothing was committed. Check {job.worktree} by hand")
+        # Every file any outgoing commit touches, not only the end result: a file added in one
+        # commit and removed in the next would still be pushed
+        committed = await run_command([git, "log", "--format=", "--name-only", "-z",
+                                       f"origin/{job.base_branch}..HEAD"], cwd, limit)
+        if not committed.ok:
+            return f"git log failed (exit {committed.code}): {committed.message()}"
+        outgoing = {name.strip("\n") for name in committed.out.split("\0")} | set(files)
+        if blocked := sorted(name for name in outgoing if name and DO_NOT_COMMIT.search(name)):
+            return (f"refusing to commit or push files that look like secrets: {', '.join(blocked)}; "
+                    f"nothing was committed or pushed. Check {job.worktree} by hand")
         title = self.title(job, run)
         if files and (problem := await self.git("commit", "-q", "-m", title, "-m", CO_AUTHOR, cwd=cwd)):
             return problem
@@ -611,7 +622,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         finally:
             os.unlink(body_file)
         if not created.ok:
-            return (f"gh pr create failed: {created.message()}; {job.branch} is already pushed to "
+            return (f"gh pr create failed (exit {created.code}): {created.message()}; {job.branch} is already pushed to "
                     "origin: open the PR by hand, or delete the remote and local branch before "
                     "queueing the request again")
         if found := PR_URL.search(created.out):
@@ -638,9 +649,10 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             cr.finished_at = datetime.now(timezone.utc) if new in FINISHED else None
             await session.commit()
         if new == "review":
-            logger.info("Forge job %s: in review, %s", job.key, fields.get("pr_url"))
+            logger.info("Forge job %s: in review, PR #%s", job.key, fields.get("pr_number"))
         else:
-            logger.warning("Forge job %s %s: %s", job.key, new, error)
+            # The reason can hold git's or gh's output: logged only redacted and cut short
+            logger.warning("Forge job %s %s: %s", job.key, new, redact(error or ""))
         await self.status_event(job, "building", new)
         turns = fields.get("turns_used")
         if new == "review":
