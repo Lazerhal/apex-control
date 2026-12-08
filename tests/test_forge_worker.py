@@ -382,14 +382,73 @@ async def test_unexpected_error_still_ends_the_job(client, apx, worker, db, monk
     await failed_with(db, "RuntimeError: boom")
 
 
-async def test_a_failed_request_can_be_queued_and_fails_cleanly_again(client, apx, worker, fakes, db):
+async def test_a_failed_request_queued_again_starts_from_scratch(client, apx, worker, fakes,
+                                                                 settings, db):
     fakes.gh(out=[])
     await new_cr(client)
     await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "half-done.txt").write_text("left over")
     res = await client.patch(f"{URL}/APX-1", json={"status": "queued"})
     assert res.status_code == 200 and res.json()["error"] is None
+    fakes.gh()
     await worker.run_once()
-    await failed_with(db, "already exists")  # the old worktree must be cleaned up first
+    row = await cr_row(db)
+    assert (row["status"], row["error"], row["pr_number"]) == ("review", None, 7)
+    assert not (worktree / "half-done.txt").exists()
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree) == "forge/APX-1"
+
+
+async def test_retry_after_a_pr_was_opened_is_refused(client, apx, worker, fakes, db):
+    denial = {"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}
+    fakes.claude(lines=[result(denials=[denial])])
+    await new_cr(client)
+    await worker.run_once()  # fails, but its PR is recorded
+    await client.patch(f"{URL}/APX-1", json={"status": "queued"})
+    await worker.run_once()
+    row = await failed_with(db, "an earlier attempt opened", PR[0]["url"])
+    assert row["pr_url"] is None  # the new attempt does not claim the old PR
+    assert len(fakes.calls()) == 1
+
+
+async def test_local_path_may_start_with_a_tilde(client, worker, repo, tmp_path, monkeypatch, db):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    res = await client.post("/api/projects", json={"name": "x", "type": "saas", "key": "APX",
+                                                   "local_path": "~/local"})
+    assert res.status_code == 201
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review"
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"permissions": {"allow": []}}',
+                                     '{"permissions": "all"}'])
+async def test_a_rules_file_claude_would_ignore_stops_the_build(client, apx, worker, fakes,
+                                                                 settings, db, content):
+    settings.rules_file.write_text(content)
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "rules file", "Claude will not run without")
+    assert fakes.calls() == []
+
+
+async def test_background_children_do_not_hold_the_build_open(client, apx, settings, engine,
+                                                             fakes, db):
+    # Claude starts a long-running server that keeps its output pipes open, then exits
+    fakes.claude(child=True)
+    await new_cr(client)
+    started = time.monotonic()
+    await Worker(settings, engine).run_once()
+    assert time.monotonic() - started < 30
+    assert (await cr_row(db))["status"] == "review"
+    assert not process_alive(int((fakes.bin / "child.pid").read_text()))
+
+
+async def test_api_cannot_start_a_build(client, apx, db):
+    cr = await new_cr(client)
+    res = await client.patch(f"{URL}/{cr['id']}", json={"status": "building"})
+    assert res.status_code == 409 and "Forge worker" in res.json()["detail"]
+    assert (await cr_row(db))["status"] == "queued"
 
 
 # ── Changes made while it builds ──────────────────────────────────
@@ -412,6 +471,41 @@ async def test_cancelled_while_building_stays_cancelled(client, apx, worker, fak
     row = await cr_row(db)
     assert (row["status"], row["pr_url"]) == ("cancelled", None)
     assert (await worker_events(db))[-1]["kind"] == "forge.job_discarded"
+
+
+async def test_cancelling_stops_claude(client, apx, settings, engine, fakes, db):
+    settings.status_check_seconds = 0.1
+    fakes.claude(lines=[assistant(1)], sleep=120, child=True)
+    await new_cr(client)
+    job = asyncio.create_task(Worker(settings, engine).run_once())
+    await wait_for_claude(fakes)
+    started = time.monotonic()
+    assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await job
+    assert time.monotonic() - started < 30
+    assert (await cr_row(db))["status"] == "cancelled"
+    finished = [e for e in await worker_events(db) if e["kind"] == "forge.claude_finished"]
+    assert finished[0]["payload"]["stopped_because"] == "cancelled"
+    for _ in range(100):
+        if (fakes.bin / "child.pid").exists():
+            break
+        await asyncio.sleep(0.02)
+    assert not process_alive(int((fakes.bin / "child.pid").read_text()))
+
+
+async def test_builds_left_unfinished_are_failed_on_start(client, apx, worker, fakes, db):
+    left = await new_cr(client, text="was building when the power went")
+    await db.execute("update change_requests set status = 'building', branch = 'forge/APX-1' "
+                     "where id = $1::uuid", left["id"])
+    revision = await new_cr(client, text="sent back from review by hand")
+    await db.execute("update change_requests set status = 'building', branch = 'my-branch' "
+                     "where id = $1::uuid", revision["id"])
+    assert await worker.run_once() is False  # nothing queued
+    await failed_with(db, "stopped during the build and restarted")
+    assert (await cr_row(db, "APX-2"))["status"] == "building"  # not one the worker started
+    await db.execute("update change_requests set status = 'building' where key = 'APX-1'")
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "building"  # only once, at start
 
 
 async def test_stopping_the_worker_fails_the_job_and_frees_the_lock(client, apx, worker, fakes, db):

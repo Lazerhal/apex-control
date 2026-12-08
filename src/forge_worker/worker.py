@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from src.db.models import ChangeRequest, Handoff, Project
@@ -44,6 +44,9 @@ class Job:
     branch: str
     worktree: Path
     handoff: dict | None
+    # From an earlier attempt at this request, if it was queued again after failing
+    previous_worktree: str | None = None
+    previous_pr: str | None = None
 
     def payload(self, **extra) -> dict:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
@@ -54,6 +57,7 @@ class Worker:
         self.settings = settings
         self.engine = engine
         self.sessions = async_sessionmaker(engine, expire_on_commit=False)
+        self.recovered = False
 
     # ── The loop ──────────────────────────────────────────────────
 
@@ -78,6 +82,9 @@ class Worker:
             if not locked:
                 return False
             try:
+                if not self.recovered:
+                    await self.recover()
+                    self.recovered = True
                 job = await self.claim()
                 if job is None:
                     return False
@@ -89,6 +96,31 @@ class Worker:
                 await conn.commit()
 
     # ── Claiming ──────────────────────────────────────────────────
+
+    async def recover(self) -> None:
+        """Fails builds a previous worker left unfinished (killed, crashed, power cut).
+
+        Runs once, holding the lock, so no other worker can be building them.
+        """
+        async with self.sessions() as session:
+            rows = (await session.execute(
+                select(ChangeRequest, Project.key)
+                .join(Project, Project.id == ChangeRequest.project_id)
+                .where(ChangeRequest.status == "building",
+                       ChangeRequest.branch == func.concat("forge/", ChangeRequest.key))
+                .with_for_update(of=ChangeRequest))).all()
+            for cr, _ in rows:
+                cr.status, cr.error = "failed", "the Forge worker stopped during the build and restarted"
+                cr.finished_at = datetime.now(timezone.utc)
+            await session.commit()
+        for cr, project_key in rows:
+            job = Job(id=cr.id, key=cr.key, text="", model=cr.model, status="failed",
+                      project_id=cr.project_id, project_key=project_key, local_path=None,
+                      base_branch="", branch=cr.branch, worktree=Path(cr.worktree_path or "."),
+                      handoff=None)
+            logger.warning("Forge job %s was left building; marked failed", cr.key)
+            await self.status_event(job, "building", "failed")
+            await self.event("forge.job_failed", job, "error", error=cr.error)
 
     async def claim(self) -> Job | None:
         """Moves the oldest queued request to building, or to failed if its model is not supported."""
@@ -114,8 +146,10 @@ class Worker:
                 handoff=None if handoff is None else {
                     "date": str(handoff.session_date), "done": handoff.what_was_done,
                     "remains": handoff.what_remains, "blocked": handoff.what_is_blocked,
-                    "next": handoff.next_model_should})
+                    "next": handoff.next_model_should},
+                previous_worktree=cr.worktree_path, previous_pr=cr.pr_url)
             error = None
+            cr.pr_url, cr.pr_number, cr.turns_used = None, None, 0  # this attempt starts clean
             if cr.model not in SUPPORTED_MODELS:
                 job.status = "failed"
                 error = (f"model '{cr.model}' is not yet supported by the Forge worker "
@@ -143,12 +177,13 @@ class Worker:
             await self.event("forge.worktree_created", job, branch=job.branch,
                              worktree_path=str(job.worktree), base=f"origin/{job.base_branch}")
             run = await run_claude(self.claude_args(), self.prompt(job), str(job.worktree),
-                                   self.settings.timeout_minutes * 60)
+                                   self.settings.timeout_minutes * 60,
+                                   watch=lambda: self.wait_until_not_building(job))
             cost = (run.result or {}).get("total_cost_usd")
             await self.event("forge.claude_finished", job, "ok" if run.succeeded else "error",
                              cost_usd=cost if isinstance(cost, (int, float)) else None,
                              turns_used=run.turns, timed_out=run.timed_out,
-                             exit_code=run.exit_code,
+                             stopped_because=run.stopped, exit_code=run.exit_code,
                              session_id=(run.result or {}).get("session_id"))
             await self.conclude(job, run)
         except asyncio.CancelledError:
@@ -164,19 +199,61 @@ class Worker:
                                    self.settings.command_timeout_seconds)
         return None if result.ok else f"git {args[0]} failed: {result.message()}"
 
+    async def wait_until_not_building(self, job: Job) -> str:
+        """Returns the request's new status once it is no longer building (e.g. cancelled)."""
+        while True:
+            await asyncio.sleep(self.settings.status_check_seconds)
+            try:
+                async with self.sessions() as session:
+                    status = (await session.execute(select(ChangeRequest.status).where(
+                        ChangeRequest.id == job.id))).scalar_one_or_none()
+            except Exception:
+                logger.warning("Could not check the status of %s; build goes on", job.key)
+                continue
+            if status != "building":
+                return str(status)
+
+    def rules_problem(self) -> str | None:
+        """Why the rules file cannot be trusted, or None. Claude -p silently ignores a bad one."""
+        path = self.settings.rules_file
+        try:
+            rules = json.loads(path.read_text())
+        except FileNotFoundError:
+            return f"rules file {path} not found; Claude will not run without it"
+        except (OSError, ValueError) as e:
+            return f"rules file {path} could not be read as JSON ({e}); Claude will not run without it"
+        permissions = rules.get("permissions") if isinstance(rules, dict) else None
+        if not isinstance(permissions, dict) or not all(
+                isinstance(permissions.get(k), list) for k in ("allow", "deny")):
+            return f"rules file {path} has no permissions allow and deny lists; Claude will not run without them"
+        return None
+
     async def prepare_worktree(self, job: Job) -> str | None:
         """Makes the job's worktree and branch from fresh origin/<base>; None, or why it could not."""
-        if not self.settings.rules_file.is_file():
-            return f"rules file {self.settings.rules_file} not found; Claude will not run without it"
-        if not job.local_path or not (Path(job.local_path) / ".git").exists():
+        if problem := self.rules_problem():
+            return problem
+        local = str(Path(job.local_path).expanduser()) if job.local_path else None
+        if not local or not (Path(local) / ".git").exists():
             return f"project {job.project_key} has no local git checkout (local_path) to work from"
+        if job.previous_worktree == str(job.worktree) and not job.previous_pr:
+            # This request was queued again after failing: its last attempt's worktree and
+            # branch go, so it starts again from fresh origin
+            if job.worktree.exists():
+                if problem := await self.git("worktree", "remove", "--force", str(job.worktree),
+                                             cwd=local):
+                    return problem
+            await self.git("worktree", "prune", cwd=local)
+            await self.git("branch", "-D", job.branch, cwd=local)  # may not exist: fine
+        elif job.previous_pr:
+            return (f"an earlier attempt opened {job.previous_pr}; close it and remove worktree "
+                    f"{job.worktree} and branch {job.branch} before queueing the request again")
         if job.worktree.exists():
             return (f"{job.worktree} already exists; remove that worktree and its branch "
                     f"{job.branch}, then queue the request again")
         job.worktree.parent.mkdir(parents=True, exist_ok=True)
-        return (await self.git("fetch", "origin", job.base_branch, cwd=job.local_path)
+        return (await self.git("fetch", "origin", job.base_branch, cwd=local)
                 or await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
-                                  f"origin/{job.base_branch}", cwd=job.local_path))
+                                  f"origin/{job.base_branch}", cwd=local))
 
     def claude_args(self) -> list[str]:
         s = self.settings
@@ -213,6 +290,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
 - Work only in this worktree and on branch {job.branch}. Do not switch branches.
 - Never read, print or edit .env files, tokens or other secrets.
 - Keep the change small. Run the project's build or tests if they exist and fix failures.
+- For a large change (security, auth, database or more than ~200 changed lines), run /code-review on the diff before opening the PR and fix what it finds.
 - When done: commit, push with `git push -u origin {job.branch}`, and open a PR against {job.base_branch} with `gh pr create`. Put {job.key} at the start of the PR title.
 - Never merge and never deploy.
 - Nobody can answer questions or approve commands while you run. If a command is refused, do not work around it: finish what you can and name the refused command in your last message.

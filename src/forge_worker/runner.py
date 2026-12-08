@@ -4,6 +4,7 @@ import json
 import os
 import signal
 from dataclasses import dataclass, field
+from typing import Awaitable, Callable
 
 # The only environment variables a child process gets: never the worker's own settings
 PASSED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
@@ -12,6 +13,8 @@ PASSED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "
 # Claude Code's stream-json lines can be large (whole tool results)
 LINE_LIMIT = 32 * 1024 * 1024
 STOP_GRACE_SECONDS = 10
+READ_GRACE_SECONDS = 5
+EXIT_POLL_SECONDS = 0.2
 
 
 def child_env() -> dict[str, str]:
@@ -28,19 +31,25 @@ async def _spawn(args: list[str], cwd: str, stdin) -> asyncio.subprocess.Process
         stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LINE_LIMIT)
 
 
+def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass  # the whole group is gone already
+
+
 async def stop(proc: asyncio.subprocess.Process) -> None:
-    """Stops a child and its process group: politely first, then by force."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        if proc.returncode is not None:
-            return
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            return
+    """Stops a child's whole process group, even if the child itself already exited:
+    politely first, then by force. Nothing it started in the background is left running."""
+    _signal_group(proc, signal.SIGTERM)
+    if proc.returncode is None:
         try:
             await asyncio.wait_for(proc.wait(), STOP_GRACE_SECONDS)
         except TimeoutError:
-            continue
+            pass
+    _signal_group(proc, signal.SIGKILL)
+    if proc.returncode is None:
+        await proc.wait()
 
 
 @dataclass
@@ -62,11 +71,9 @@ async def run_command(args: list[str], cwd: str, timeout: float) -> CommandResul
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
-        await stop(proc)
         return CommandResult(-1, "", f"{os.path.basename(args[0])} timed out after {timeout:g}s")
-    except asyncio.CancelledError:
-        await stop(proc)
-        raise
+    finally:
+        await stop(proc)  # also on cancel; and git or gh may have left something behind
     return CommandResult(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
 
 
@@ -75,6 +82,7 @@ class ClaudeRun:
     """What one headless Claude Code run did, read from its stream-json output."""
     exit_code: int | None = None
     timed_out: bool = False
+    stopped: str | None = None  # set when it was stopped because the request changed: the new status
     result: dict | None = None  # the final "result" message, if it got that far
     stderr: str = ""
     message_ids: set = field(default_factory=set)
@@ -105,8 +113,8 @@ class ClaudeRun:
     @property
     def succeeded(self) -> bool:
         result = self.result or {}
-        return (self.exit_code == 0 and not self.timed_out and result.get("subtype") == "success"
-                and not result.get("is_error"))
+        return (self.exit_code == 0 and not self.timed_out and not self.stopped
+                and result.get("subtype") == "success" and not result.get("is_error"))
 
     @property
     def denials(self) -> list[str]:
@@ -131,7 +139,9 @@ class ClaudeRun:
         return (text if isinstance(text, str) and text.strip() else self.stderr).strip()[-1000:]
 
 
-async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float) -> ClaudeRun:
+async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
+                     watch: Callable[[], Awaitable[str]] | None = None) -> ClaudeRun:
+    """Runs Claude Code until it exits, the timeout passes, or watch() returns (with the reason)."""
     run = ClaudeRun()
     proc = await _spawn(args, cwd, asyncio.subprocess.PIPE)
 
@@ -150,14 +160,33 @@ async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float) -> 
     async def read_errors():
         run.stderr = (await proc.stderr.read()).decode(errors="replace")[-4000:]
 
+    async def claude_exited():
+        # Not proc.wait(): that also waits for every pipe to close
+        while proc.returncode is None:
+            await asyncio.sleep(EXIT_POLL_SECONDS)
+
+    readers = asyncio.gather(send_prompt(), read_output(), read_errors())
+    exited = asyncio.ensure_future(claude_exited())
+    watcher = asyncio.ensure_future(watch()) if watch else None
     try:
-        await asyncio.wait_for(
-            asyncio.gather(send_prompt(), read_output(), read_errors(), proc.wait()), timeout)
-    except TimeoutError:
-        run.timed_out = True
+        # Waits for Claude itself, not its output: a background child holding the pipes open
+        # must not keep the build going
+        done, _ = await asyncio.wait({exited, watcher} - {None}, timeout=timeout,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if exited not in done:
+            if watcher in done:
+                run.stopped = watcher.result()
+            else:
+                run.timed_out = True
         await stop(proc)
-    except BaseException:
-        await stop(proc)  # the worker is stopping, or reading failed: leave nothing running
-        raise
+        try:
+            await asyncio.wait_for(readers, READ_GRACE_SECONDS)  # what is still in the pipes
+        except TimeoutError:
+            pass
+    finally:
+        for task in (exited, watcher, readers):
+            if task is not None and not task.done():
+                task.cancel()
+        await stop(proc)  # also when the worker is stopping: leave nothing running
     run.exit_code = proc.returncode
     return run

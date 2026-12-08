@@ -22,3 +22,5 @@ class WorkerSettings(BaseSettings):
     timeout_minutes: float = Field(45, gt=0)
     poll_seconds: float = Field(10, gt=0)
     command_timeout_seconds: float = Field(300, gt=0)  # each git or gh command
+    # How often a build checks whether its request was cancelled meanwhile
+    status_check_seconds: float = Field(15, gt=0)

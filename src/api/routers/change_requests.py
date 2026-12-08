@@ -48,6 +48,9 @@ async def _find(db: AsyncSession, ref: str, lock: bool = False) -> tuple[ChangeR
 
 # Only a person signed in to the dashboard may approve: the bot cannot
 HUMAN_ONLY = frozenset({"approved"})
+# Only the worker starts a build straight from the queue: a request set to building by hand
+# would never be picked up
+WORKER_ONLY = frozenset({("queued", "building")})
 
 
 async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, new: str | None,
@@ -56,6 +59,9 @@ async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, 
     actor = _requester(user)
     if new is not None and not can_transition(old, new):
         raise HTTPException(status_code=409, detail=f"Cannot change status from {old} to {new}")
+    if (old, new) in WORKER_ONLY:
+        raise HTTPException(status_code=409,
+                            detail=f"Only the Forge worker changes status from {old} to {new}")
     if new in HUMAN_ONLY and user.get("type") == "bot":
         raise HTTPException(status_code=403, detail=f"Only a dashboard user may set {new}")
     if new is None and not TRANSITIONS[old]:
