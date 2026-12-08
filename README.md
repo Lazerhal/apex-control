@@ -1,3 +1,5 @@
+Built and run by APEX.
+
 # apex-control
 
 The main APEX application. Contains the FastAPI backend, Next.js dashboard, background workers, APScheduler, Telegram bot, model router, doc engine, machine control, UPS safety, and integration ingestors.
