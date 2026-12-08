@@ -13,10 +13,13 @@ CR_STATUSES = ("queued", "planning", "building", "review", "approved",
 
 # Allowed status changes. merged, rejected and cancelled are final; failed may be queued again.
 TRANSITIONS: dict[str, frozenset[str]] = {
-    "queued": frozenset({"planning", "rejected", "failed", "cancelled"}),
-    "planning": frozenset({"building", "rejected", "failed", "cancelled"}),
+    # Only the Forge worker moves a request to building, and only from queued. A planned
+    # request goes back to queued for the worker. review -> building (a rebuild) waits until
+    # the worker supports rebuilds.
+    "queued": frozenset({"planning", "building", "rejected", "failed", "cancelled"}),
+    "planning": frozenset({"queued", "rejected", "failed", "cancelled"}),
     "building": frozenset({"review", "failed", "cancelled"}),
-    "review": frozenset({"approved", "rejected", "building", "failed", "cancelled"}),
+    "review": frozenset({"approved", "rejected", "failed", "cancelled"}),
     "approved": frozenset({"merged", "failed", "cancelled"}),
     "failed": frozenset({"queued"}),
     "merged": frozenset(),

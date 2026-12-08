@@ -1,0 +1,904 @@
+"""The Forge worker: claiming, the status flow, timeouts, the turn cap, failures and locking.
+
+Claude Code and gh are fake scripts that follow a plan file; git is real, against a local origin.
+"""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from src.forge_worker import worker as worker_module
+from src.forge_worker.settings import WorkerSettings
+from src.forge_worker.worker import LOCK_KEY, Worker
+from tests.conftest import DATABASE_URL, ROOT
+from tests.test_change_requests import URL, forge_events, new_cr, new_project
+
+FAKE_CLAUDE = """#!{python}
+import json, os, pathlib, subprocess, sys, time
+here = pathlib.Path(__file__).parent
+plan = json.loads((here / "claude_plan.json").read_text())
+call = {{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.getcwd(), "env": dict(os.environ)}}
+if "--settings" in sys.argv:
+    call["settings"] = sys.argv[sys.argv.index("--settings") + 1]
+    call["settings_text"] = pathlib.Path(call["settings"]).read_text()
+if plan.get("version"):
+    print(plan["version"])
+    sys.exit(plan.get("exit", 0))
+with open(here / "claude_calls.jsonl", "a") as f:
+    f.write(json.dumps(call) + "\\n")
+if plan.get("child"):
+    child = subprocess.Popen(["sleep", "300"])
+    (here / "child.pid").write_text(str(child.pid))
+for line in plan.get("lines", []):
+    print(json.dumps(line), flush=True)
+sys.stderr.write(plan.get("stderr", ""))
+time.sleep(plan.get("sleep", 0))
+sys.exit(plan.get("exit", 0))
+"""
+
+FAKE_GH = """#!{python}
+import json, os, pathlib, sys
+here = pathlib.Path(__file__).parent
+plan = json.loads((here / "gh_plan.json").read_text())
+with open(here / "gh_calls.jsonl", "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
+sys.stdout.write(plan.get("out", "[]"))
+sys.stderr.write(plan.get("err", ""))
+sys.exit(plan.get("exit", 0))
+"""
+
+PR = [{"number": 7, "url": "https://github.com/Lazerhal/apex-control/pull/7"}]
+
+
+def assistant(n: int) -> dict:
+    return {"type": "assistant", "message": {"id": f"msg_{n}", "content": []}}
+
+
+def result(subtype="success", turns=3, is_error=False, denials=()) -> dict:
+    return {"type": "result", "subtype": subtype, "num_turns": turns, "is_error": is_error,
+            "result": "All done", "session_id": "sess-1", "total_cost_usd": 0.25,
+            "permission_denials": list(denials)}
+
+
+def git(*args, cwd):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                          cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+# ── Fixtures ──────────────────────────────────────────────────────
+
+class Fakes:
+    def __init__(self, bin_dir: Path):
+        self.bin = bin_dir
+
+    def claude(self, lines=None, **plan):
+        lines = [assistant(1), assistant(2), result()] if lines is None else lines
+        (self.bin / "claude_plan.json").write_text(json.dumps({"lines": lines, **plan}))
+
+    def gh(self, out=PR, **plan):
+        (self.bin / "gh_plan.json").write_text(json.dumps({"out": json.dumps(out), **plan}))
+
+    def calls(self, name="claude"):
+        path = self.bin / f"{name}_calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.fixture
+def fakes(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, script in (("claude", FAKE_CLAUDE), ("gh", FAKE_GH)):
+        (bin_dir / name).write_text(script.format(python=sys.executable))
+        (bin_dir / name).chmod(0o755)
+    f = Fakes(bin_dir)
+    f.claude()
+    f.gh()
+    return f
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """An origin with one commit on main, and a clone of it like ~/repos/<repo>."""
+    origin, seed, local = tmp_path / "origin.git", tmp_path / "seed", tmp_path / "local"
+    git("init", "-q", "--bare", "-b", "main", str(origin), cwd=tmp_path)
+    git("clone", "-q", str(origin), str(seed), cwd=tmp_path)
+    (seed / "CLAUDE.md").write_text("# Project rules\nAlways run the tests.\n")
+    git("add", ".", cwd=seed)
+    git("commit", "-q", "-m", "first", cwd=seed)
+    git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    git("clone", "-q", str(origin), str(local), cwd=tmp_path)
+    return {"origin": origin, "seed": seed, "local": local}
+
+
+@pytest.fixture
+def settings(tmp_path, fakes):
+    rules = tmp_path / "rules.json"
+    rules.write_text('{"permissions": {"allow": [], "deny": []}}')
+    return WorkerSettings(database_url=DATABASE_URL, worktree_root=tmp_path / "worktrees",
+                          rules_file=rules, claude_bin=str(fakes.bin / "claude"),
+                          gh_bin=str(fakes.bin / "gh"), timeout_minutes=1, poll_seconds=0.05,
+                          command_timeout_seconds=30)
+
+
+@pytest.fixture
+async def engine():
+    engine = create_async_engine(DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1))
+    yield engine
+    await engine.dispose()
+
+
+@pytest.fixture
+def worker(settings, engine):
+    return Worker(settings, engine)
+
+
+@pytest.fixture
+async def apx(client, repo):
+    res = await client.post("/api/projects", json={"name": "APEX Control", "type": "saas",
+                                                   "key": "APX", "local_path": str(repo["local"])})
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+async def cr_row(db, key="APX-1"):
+    return dict(await db.fetchrow("select * from change_requests where key = $1", key))
+
+
+async def worker_events(db):
+    return [e for e in await forge_events(db) if e["source"] == "forge_worker"]
+
+
+# ── The Claude command line ───────────────────────────────────────
+
+# Flags that would start plugins or channels. One of them in a headless run once took the
+# Telegram plugin, and with it the live Telegram connection, down.
+PLUGIN_FLAGS = ("--channels", "--dangerously-load-development-channels", "--plugin-dir",
+                "--plugin-url", "--ide", "--chrome", "--remote-control")
+
+
+RUN_RULES = Path("/tmp/forge-rules-x.json")
+
+
+def test_claude_command_line_is_exact(worker, settings):
+    assert worker.claude_args(RUN_RULES) == [
+        settings.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "acceptEdits",
+        "--permission-prompts", "none",
+        "--setting-sources", "user", "--settings", str(RUN_RULES),
+        "--strict-mcp-config", '--mcp-config={"mcpServers":{}}',
+        "--max-turns", "40"]
+
+
+def test_claude_command_line_with_a_model(settings, engine):
+    args = Worker(settings.model_copy(update={"claude_model": "sonnet"}), engine).claude_args(RUN_RULES)
+    assert args[-2:] == ["--model", "sonnet"]
+    assert args[:-2] == Worker(settings, engine).claude_args(RUN_RULES)
+
+
+def test_claude_gets_no_mcp_servers_plugins_or_channels(worker):
+    args = worker.claude_args(RUN_RULES)
+    assert "--strict-mcp-config" in args
+    (mcp,) = [a for a in args if a.startswith("--mcp-config")]
+    assert json.loads(mcp.split("=", 1)[1]) == {"mcpServers": {}}
+    assert not [a for a in args if a.split("=", 1)[0] in PLUGIN_FLAGS]
+
+
+# ── The happy path ────────────────────────────────────────────────
+
+async def test_builds_a_request_into_a_pr(client, apx, worker, fakes, repo, settings, db):
+    await client.post(f"/api/projects/{apx['id']}/handoffs", json={
+        "what_was_done": "Built the queue", "what_remains": "The worker",
+        "next_model_should": "Write the worker", "session_tool": "cc"})
+    await new_cr(client, text="Add a health check button")
+
+    assert await worker.run_once() is True
+
+    row = await cr_row(db)
+    assert (row["status"], row["pr_url"], row["pr_number"], row["turns_used"], row["error"]) == (
+        "review", PR[0]["url"], 7, 3, None)
+    worktree = settings.worktree_root / "APX-1"
+    assert (row["branch"], row["worktree_path"]) == ("forge/APX-1", str(worktree))
+    assert row["finished_at"] is None
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree) == "forge/APX-1"
+
+    (call,) = fakes.calls()
+    argv = call["argv"]
+    assert argv[0] == "-p" and call["cwd"] == str(worktree)
+    pairs = {argv[i]: argv[i + 1] for i in range(len(argv) - 1)}
+    assert pairs["--permission-mode"] == "acceptEdits"
+    assert pairs["--permission-prompts"] == "none"
+    # A per-run copy of the rules that were checked, gone once the run is over
+    assert pairs["--settings"] != str(settings.rules_file)
+    assert call["settings_text"] == settings.rules_file.read_text()
+    assert not Path(pairs["--settings"]).exists()
+    assert pairs["--setting-sources"] == "user"
+    assert pairs["--max-turns"] == "40"
+    assert pairs["--output-format"] == "stream-json"
+    assert argv == worker.claude_args(Path(pairs["--settings"]))[1:]  # exactly the command tested above
+    prompt = call["stdin"]
+    for expected in ("APX-1", "Add a health check button", "forge/APX-1", "Always run the tests.",
+                     "Built the queue", "Write the worker", "gh pr create", "Never merge"):
+        assert expected in prompt
+    (gh_call,) = fakes.calls("gh")
+    assert gh_call["argv"][:4] == ["pr", "list", "--head", "forge/APX-1"]
+
+    events = await worker_events(db)
+    assert [(e["kind"], e["payload"].get("to")) for e in events] == [
+        ("change_request.status_changed", "building"),
+        ("forge.job_started", None),
+        ("forge.worktree_created", None),
+        ("forge.claude_finished", None),
+        ("change_request.status_changed", "review"),
+        ("forge.pr_opened", None),
+    ]
+    assert all(e["module"] == "forge" and e["payload"]["key"] == "APX-1" for e in events)
+    assert events[-1]["payload"]["pr_url"] == PR[0]["url"]
+    assert float(events[3]["cost_usd"]) == 0.25 and events[3]["payload"]["session_id"] == "sess-1"
+    assert "health check" not in str(events)  # the request text stays out of events
+
+
+async def test_worktree_starts_from_fresh_origin(client, apx, worker, repo, settings):
+    # origin moves on after the local clone was made: the worker must not use the stale main
+    (repo["seed"] / "new.txt").write_text("new")
+    git("add", ".", cwd=repo["seed"])
+    git("commit", "-q", "-m", "second", cwd=repo["seed"])
+    git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
+    await new_cr(client)
+    await worker.run_once()
+    head = git("rev-parse", "HEAD", cwd=settings.worktree_root / "APX-1")
+    assert head == git("rev-parse", "HEAD", cwd=repo["seed"])
+
+
+async def test_children_get_no_worker_settings(client, apx, worker, fakes, monkeypatch):
+    monkeypatch.setenv("FORGE_DATABASE_URL", "postgresql://secret@x/y")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret@x/y")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-not-passed")
+    await new_cr(client)
+    await worker.run_once()
+    env = fakes.calls()[0]["env"]
+    assert "secret" not in json.dumps(env) and "sk-not-passed" not in json.dumps(env)
+    assert env["GIT_TERMINAL_PROMPT"] == "0" and "PATH" in env
+
+
+async def test_oldest_queued_first_and_one_per_run(client, apx, worker, db):
+    await new_cr(client, text="first")
+    await new_cr(client, text="second")
+    await worker.run_once()
+    assert [(await cr_row(db, k))["status"] for k in ("APX-1", "APX-2")] == ["review", "queued"]
+    await worker.run_once()
+    assert (await cr_row(db, "APX-2"))["status"] == "review"
+    assert await worker.run_once() is False  # nothing left
+
+
+async def test_requests_not_queued_are_left_alone(client, apx, worker, fakes, db):
+    cr = await new_cr(client)
+    await client.post(f"{URL}/{cr['id']}/cancel")
+    assert await worker.run_once() is False
+    assert fakes.calls() == []
+
+
+async def test_custom_turn_cap_and_model_are_passed(client, apx, settings, engine, fakes):
+    settings.max_turns, settings.claude_model = 7, "sonnet"
+    await new_cr(client)
+    await Worker(settings, engine).run_once()
+    argv = fakes.calls()[0]["argv"]
+    assert argv[argv.index("--max-turns") + 1] == "7"
+    assert argv[argv.index("--model") + 1] == "sonnet"
+
+
+# ── Failures ──────────────────────────────────────────────────────
+
+async def failed_with(db, *phrases, key="APX-1"):
+    row = await cr_row(db, key)
+    assert row["status"] == "failed", row
+    assert row["finished_at"] is not None
+    for phrase in phrases:
+        assert phrase in row["error"], row["error"]
+    events = await worker_events(db)
+    assert events[-1]["kind"] == "forge.job_failed" and events[-1]["status"] == "error"
+    return row
+
+
+async def test_no_pr_is_a_failure(client, apx, worker, fakes, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    row = await failed_with(db, "without opening a PR", "All done")
+    assert row["turns_used"] == 3 and row["pr_url"] is None
+
+
+async def test_turn_cap(client, apx, worker, fakes, db):
+    fakes.claude(lines=[assistant(1), result("error_max_turns", turns=40, is_error=True)])
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    row = await failed_with(db, "turn cap (40 turns)")
+    assert row["turns_used"] == 40
+
+
+async def test_timeout_stops_claude_and_everything_it_started(client, apx, settings, engine,
+                                                              fakes, db):
+    settings.timeout_minutes = 0.02  # 1.2 seconds
+    fakes.claude(lines=[assistant(1), assistant(2)], sleep=120, child=True)
+    fakes.gh(out=[])
+    await new_cr(client)
+    started = time.monotonic()
+    await Worker(settings, engine).run_once()
+    assert time.monotonic() - started < 30
+    row = await failed_with(db, "timed out after 0.02 minutes")
+    assert row["turns_used"] == 2  # counted from what it said before it was stopped
+    child = int((fakes.bin / "child.pid").read_text())
+    assert not process_alive(child)
+
+
+def process_alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state not in ("Z", "X")
+
+
+async def test_command_needing_approval_is_a_failure_that_names_it(client, apx, worker, fakes,
+                                                                   settings, db):
+    denials = [{"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "npm install left-pad"}},
+               {"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "npm install left-pad"}},
+               {"tool_name": "WebFetch", "tool_use_id": "t3", "tool_input": {"url": "https://x.test"}}]
+    fakes.claude(lines=[result(denials=denials)])
+    await new_cr(client)
+    await worker.run_once()
+    row = await failed_with(db, "needs approval in headless mode",
+                            "Bash(npm install left-pad), WebFetch(https://x.test)",
+                            str(settings.rules_file))
+    assert row["error"].count("left-pad") == 1
+    assert row["pr_url"] == PR[0]["url"]  # the PR it did open is still recorded
+
+
+async def test_claude_crash(client, apx, worker, fakes, db):
+    fakes.claude(lines=[], exit=2, stderr="Error: not logged in")
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "exit code 2", "not logged in")
+
+
+async def test_gh_failure(client, apx, worker, fakes, db):
+    fakes.gh(out=[], exit=1, err="gh: not authenticated")
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "could not look up the PR", "not authenticated")
+
+
+@pytest.mark.parametrize("model", ["nemotron", "local"])
+async def test_other_models_not_yet_supported(client, apx, worker, fakes, settings, db, model):
+    await new_cr(client, model=model)
+    assert await worker.run_once() is True
+    await failed_with(db, f"model '{model}' is not yet supported")
+    assert fakes.calls() == [] and not settings.worktree_root.exists()
+    assert [e["kind"] for e in await worker_events(db)] == [
+        "change_request.status_changed", "forge.job_failed"]
+
+
+async def test_project_without_local_path(client, worker, fakes, db):
+    await new_project(client, "APX")
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "no local git checkout")
+    assert fakes.calls() == []
+
+
+async def test_existing_worktree_is_not_reused(client, apx, worker, fakes, settings, db):
+    (settings.worktree_root / "APX-1").mkdir(parents=True)
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "already exists")
+    assert fakes.calls() == []
+
+
+async def test_missing_rules_file_stops_the_build(client, apx, worker, fakes, settings, db):
+    settings.rules_file.unlink()
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "rules file", "not found")
+    assert fakes.calls() == []
+
+
+async def test_git_failure(client, apx, worker, repo, db):
+    git("remote", "set-url", "origin", "/nowhere/at/all.git", cwd=repo["local"])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "git fetch failed")
+
+
+async def test_unexpected_error_still_ends_the_job(client, apx, worker, db, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(worker, "prompt", broken)
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "RuntimeError: boom")
+
+
+async def test_a_failed_request_queued_again_starts_from_scratch(client, apx, worker, fakes,
+                                                                 repo, settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    first_head = git("rev-parse", "HEAD", cwd=worktree)
+    (repo["seed"] / "new.txt").write_text("new")  # origin moves on meanwhile
+    git("add", ".", cwd=repo["seed"])
+    git("commit", "-q", "-m", "second", cwd=repo["seed"])
+    git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
+    res = await client.patch(f"{URL}/APX-1", json={"status": "queued"})
+    assert res.status_code == 200 and res.json()["error"] is None
+    fakes.gh()
+    await worker.run_once()
+    row = await cr_row(db)
+    assert (row["status"], row["error"], row["pr_number"]) == ("review", None, 7)
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree) == "forge/APX-1"
+    head = git("rev-parse", "HEAD", cwd=worktree)
+    assert head != first_head and head == git("rev-parse", "HEAD", cwd=repo["seed"])
+
+
+async def requeue(client):
+    res = await client.patch(f"{URL}/APX-1", json={"status": "queued"})
+    assert res.status_code == 200, res.text
+
+
+async def test_a_retry_leaves_uncommitted_work_alone(client, apx, worker, fakes, settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "half-done.txt").write_text("left over")
+    await requeue(client)
+    await worker.run_once()
+    await failed_with(db, "has uncommitted changes", "left as it is")
+    assert (worktree / "half-done.txt").read_text() == "left over"
+    assert len(fakes.calls()) == 1
+
+
+async def test_a_retry_keeps_commits_the_earlier_attempt_made(client, apx, worker, fakes,
+                                                              settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "half-done.txt").write_text("committed work")
+    git("add", ".", cwd=worktree)
+    git("commit", "-q", "-m", "half done", cwd=worktree)
+    await requeue(client)
+    await worker.run_once()
+    await failed_with(db, "forge/APX-1 has 1 commit(s) not on origin/main", "left as it is")
+    assert git("log", "-1", "--format=%s", cwd=worktree) == "half done"
+
+
+async def test_a_retry_checks_a_branch_without_its_worktree_against_the_base(
+        client, apx, worker, fakes, repo, settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "pushed.txt").write_text("pushed, but no PR")
+    git("add", ".", cwd=worktree)
+    git("commit", "-q", "-m", "pushed work", cwd=worktree)
+    # Pushed with -u: its upstream holds the tip, origin/main does not
+    git("push", "-q", "-u", "origin", "forge/APX-1", cwd=worktree)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    await requeue(client)
+    await worker.run_once()
+    await failed_with(db, "forge/APX-1 has 1 commit(s) not on origin/main",
+                      "branch was left as it is")
+    assert git("log", "-1", "--format=%s", "forge/APX-1", cwd=repo["local"]) == "pushed work"
+    assert len(fakes.calls()) == 1  # only the first attempt ran Claude
+
+
+async def test_a_retry_cleans_up_a_branch_without_its_worktree_when_it_has_no_work(
+        client, apx, worker, fakes, repo, settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    git("worktree", "remove", str(settings.worktree_root / "APX-1"), cwd=repo["local"])
+    await requeue(client)
+    fakes.gh()
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review"
+
+
+async def test_a_branch_the_worker_did_not_make_is_explained(client, apx, worker, fakes, repo, db):
+    git("branch", "forge/APX-1", cwd=repo["local"])  # e.g. left by an older worker
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "branch forge/APX-1 already exists and the worker did not make it")
+    assert fakes.calls() == []
+
+
+async def test_a_retry_leaves_a_worktree_on_another_branch_alone(client, apx, worker, fakes,
+                                                                 settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    git("switch", "-q", "-c", "someone-elses", cwd=worktree)
+    await requeue(client)
+    await worker.run_once()
+    await failed_with(db, "is on branch someone-elses, not forge/APX-1")
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree) == "someone-elses"
+
+
+async def test_a_retry_never_removes_a_worktree_the_worker_did_not_make(client, apx, worker, fakes,
+                                                                        repo, settings, db):
+    # Someone else's worktree sits where the worker wanted to put APX-1's
+    worktree = settings.worktree_root / "APX-1"
+    git("worktree", "add", "-q", "-b", "forge/APX-1", str(worktree), cwd=repo["local"])
+    (worktree / "theirs.txt").write_text("not the worker's")
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "already exists and the worker did not make it")
+    await requeue(client)
+    await worker.run_once()  # the planned path is recorded on the request, but is no proof
+    await failed_with(db, "already exists and the worker did not make it")
+    assert (worktree / "theirs.txt").read_text() == "not the worker's"
+    assert fakes.calls() == []
+
+
+async def test_retry_after_a_pr_was_opened_is_refused(client, apx, worker, fakes, db):
+    denial = {"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}
+    fakes.claude(lines=[result(denials=[denial])])
+    await new_cr(client)
+    await worker.run_once()  # fails, but its PR is recorded
+    for _ in range(2):  # and every later retry is refused too
+        await requeue(client)
+        await worker.run_once()
+        row = await failed_with(db, "an earlier attempt opened", PR[0]["url"])
+        assert (row["pr_url"], row["pr_number"]) == (PR[0]["url"], 7)
+    assert len(fakes.calls()) == 1
+
+
+async def test_local_path_may_start_with_a_tilde(client, worker, repo, tmp_path, monkeypatch, db):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    res = await client.post("/api/projects", json={"name": "x", "type": "saas", "key": "APX",
+                                                   "local_path": "~/local"})
+    assert res.status_code == 201
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review"
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"permissions": {"allow": []}}',
+                                     '{"permissions": "all"}'])
+async def test_a_rules_file_claude_would_ignore_stops_the_build(client, apx, worker, fakes,
+                                                                 settings, db, content):
+    settings.rules_file.write_text(content)
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "rules file", "Claude will not run without")
+    assert fakes.calls() == []
+
+
+async def test_a_symlinked_claude_md_is_refused(client, apx, worker, fakes, repo, tmp_path, db):
+    secret = tmp_path / "outside.txt"
+    secret.write_text("outside the worktree")
+    (repo["seed"] / "CLAUDE.md").unlink()
+    (repo["seed"] / "CLAUDE.md").symlink_to(secret)
+    git("add", ".", cwd=repo["seed"])
+    git("commit", "-q", "-m", "link", cwd=repo["seed"])
+    git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "CLAUDE.md is a symlink")
+    assert fakes.calls() == []
+
+
+def test_only_the_start_of_a_long_claude_md_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_module, "MAX_CLAUDE_MD_LENGTH", 100)
+    (tmp_path / "CLAUDE.md").write_text("x" * 150)
+    assert Worker.read_claude_md(tmp_path) == ("x" * 100, None)
+    assert Worker.read_claude_md(tmp_path / "missing") == ("(this project has no CLAUDE.md)", None)
+    (tmp_path / "sub" / "CLAUDE.md").mkdir(parents=True)
+    assert Worker.read_claude_md(tmp_path / "sub")[1] == "the project's CLAUDE.md is not a regular file"
+
+
+async def test_claude_runs_with_the_rules_that_were_checked(client, apx, worker, fakes, settings,
+                                                            monkeypatch):
+    checked = settings.rules_file.read_text()
+    real_prepare = worker.prepare_worktree
+
+    async def prepare_then_break_the_rules(job):
+        problem = await real_prepare(job)
+        settings.rules_file.write_text("{not json")  # changed after the check
+        return problem
+    monkeypatch.setattr(worker, "prepare_worktree", prepare_then_break_the_rules)
+    await new_cr(client)
+    await worker.run_once()
+    (call,) = fakes.calls()
+    assert call["settings_text"] == checked
+    # Beside the original: rule paths starting with one / are relative to the file's folder
+    assert Path(call["settings"]).parent == settings.rules_file.parent
+    assert not Path(call["settings"]).exists()
+
+
+async def test_cancelled_before_claude_starts(client, apx, worker, fakes, monkeypatch, db):
+    real_prepare = worker.prepare_worktree
+
+    async def prepare_then_cancel(job):
+        problem = await real_prepare(job)
+        assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+        return problem
+    monkeypatch.setattr(worker, "prepare_worktree", prepare_then_cancel)
+    await new_cr(client)
+    await worker.run_once()
+    assert fakes.calls() == []
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert (await worker_events(db))[-1]["kind"] == "forge.job_discarded"
+
+
+async def test_background_children_do_not_hold_the_build_open(client, apx, settings, engine,
+                                                             fakes, db):
+    # Claude starts a long-running server that keeps its output pipes open, then exits
+    fakes.claude(child=True)
+    await new_cr(client)
+    started = time.monotonic()
+    await Worker(settings, engine).run_once()
+    assert time.monotonic() - started < 30
+    assert (await cr_row(db))["status"] == "review"
+    assert not process_alive(int((fakes.bin / "child.pid").read_text()))
+
+
+async def test_api_cannot_start_a_build(client, apx, db):
+    cr = await new_cr(client)
+    res = await client.patch(f"{URL}/{cr['id']}", json={"status": "building"})
+    assert res.status_code == 409 and "Forge worker" in res.json()["detail"]
+    assert (await cr_row(db))["status"] == "queued"
+
+
+async def test_api_cannot_send_a_reviewed_request_back_to_building(client, apx, worker, db):
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review"
+    res = await client.patch(f"{URL}/APX-1", json={"status": "building"})
+    assert res.status_code == 409, res.text
+    assert (await cr_row(db))["status"] == "review"
+
+
+# ── Changes made while it builds ──────────────────────────────────
+
+async def wait_for_claude(fakes):
+    for _ in range(400):
+        if fakes.calls():
+            return
+        await asyncio.sleep(0.025)
+    raise TimeoutError("Claude was never started")
+
+
+async def test_cancelled_while_building_stays_cancelled(client, apx, worker, fakes, db):
+    fakes.claude(lines=[result()], sleep=1)
+    await new_cr(client)
+    job = asyncio.create_task(worker.run_once())
+    await wait_for_claude(fakes)
+    assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await job
+    row = await cr_row(db)
+    assert (row["status"], row["pr_url"]) == ("cancelled", None)
+    assert (await worker_events(db))[-1]["kind"] == "forge.job_discarded"
+
+
+async def test_cancelling_stops_claude(client, apx, settings, engine, fakes, db):
+    settings.status_check_seconds = 0.1
+    fakes.claude(lines=[assistant(1)], sleep=120, child=True)
+    await new_cr(client)
+    job = asyncio.create_task(Worker(settings, engine).run_once())
+    await wait_for_claude(fakes)
+    started = time.monotonic()
+    assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await job
+    assert time.monotonic() - started < 30
+    assert (await cr_row(db))["status"] == "cancelled"
+    finished = [e for e in await worker_events(db) if e["kind"] == "forge.claude_finished"]
+    assert finished[0]["payload"]["stopped_because"] == "cancelled"
+    for _ in range(100):
+        if (fakes.bin / "child.pid").exists():
+            break
+        await asyncio.sleep(0.02)
+    assert not process_alive(int((fakes.bin / "child.pid").read_text()))
+
+
+async def test_builds_left_unfinished_are_failed_on_start(client, apx, worker, fakes, db):
+    left = await new_cr(client, text="was building when the power went")
+    await db.execute("update change_requests set status = 'building', branch = 'forge/APX-1' "
+                     "where id = $1::uuid", left["id"])
+    # Its branch edited by hand: still the worker's, since only the worker sets building
+    edited = await new_cr(client, text="branch changed while building")
+    await db.execute("update change_requests set status = 'building', branch = null "
+                     "where id = $1::uuid", edited["id"])
+    reviewed = await new_cr(client, text="already in review")
+    await db.execute("update change_requests set status = 'review' where id = $1::uuid",
+                     reviewed["id"])
+    assert await worker.run_once() is False  # nothing queued
+    for key in ("APX-1", "APX-2"):
+        await failed_with(db, "stopped during the build or could not record its outcome", key=key)
+    assert (await cr_row(db, "APX-3"))["status"] == "review"
+    await db.execute("update change_requests set status = 'building' where key = 'APX-1'")
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "building"  # only once, at start
+
+
+class DatabaseAway(Exception):
+    pass
+
+
+@pytest.mark.parametrize("cancelled_meanwhile", [False, True])
+async def test_an_outcome_that_could_not_be_recorded_is_recovered_on_the_next_poll(
+        client, apx, worker, fakes, db, monkeypatch, cancelled_meanwhile):
+    async def database_away(*args, **kwargs):
+        raise DatabaseAway("could not connect")
+    monkeypatch.setattr(worker, "finish", database_away)
+    await new_cr(client, text="first")
+    with pytest.raises(DatabaseAway):  # finish() and its fallback both failed
+        await worker.run_once()
+    assert (await cr_row(db))["status"] == "building"
+    assert worker.recovered is False
+    monkeypatch.undo()
+    if cancelled_meanwhile:
+        assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await new_cr(client, text="second")
+    assert await worker.run_once() is True
+    if cancelled_meanwhile:
+        assert (await cr_row(db))["status"] == "cancelled"  # the API's change is kept
+    else:
+        row = await cr_row(db)
+        assert row["status"] == "failed" and "could not record its outcome" in row["error"]
+    assert (await cr_row(db, "APX-2"))["status"] == "review"  # recovered before this claim
+    assert worker.recovered is True
+
+
+async def test_stopping_the_worker_fails_the_job_and_frees_the_lock(client, apx, worker, fakes, db):
+    fakes.claude(lines=[], sleep=120, child=True)
+    await new_cr(client)
+    job = asyncio.create_task(worker.run_once())
+    await wait_for_claude(fakes)
+    for _ in range(200):
+        if (fakes.bin / "child.pid").exists():
+            break
+        await asyncio.sleep(0.025)
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    await failed_with(db, "stopped during the build")
+    assert not process_alive(int((fakes.bin / "child.pid").read_text()))
+    assert await db.fetchval("select count(*) from pg_locks where locktype = 'advisory'") == 0
+
+
+# ── One at a time ─────────────────────────────────────────────────
+
+async def test_waits_while_another_worker_holds_the_lock(client, apx, worker, fakes, db):
+    await new_cr(client)
+    await db.execute("select pg_advisory_lock($1)", LOCK_KEY)
+    try:
+        assert await worker.run_once() is False
+        assert (await cr_row(db))["status"] == "queued" and fakes.calls() == []
+    finally:
+        await db.execute("select pg_advisory_unlock($1)", LOCK_KEY)
+    assert await worker.run_once() is True
+
+
+async def test_two_workers_never_build_at_once(client, apx, settings, engine, fakes, db):
+    fakes.claude(lines=[assistant(1), result()], sleep=1)
+    await new_cr(client, text="one")
+    await new_cr(client, text="two")
+    first, second = Worker(settings, engine), Worker(settings, engine)
+    outcomes = await asyncio.gather(first.run_once(), second.run_once())
+    assert sorted(outcomes) == [False, True]
+    assert len(fakes.calls()) == 1
+    statuses = sorted([(await cr_row(db, k))["status"] for k in ("APX-1", "APX-2")])
+    assert statuses == ["queued", "review"]
+
+
+async def test_claim_skips_a_request_someone_else_has_locked(client, apx, worker, db):
+    await new_cr(client, text="one")
+    await new_cr(client, text="two")
+    async with db.transaction():
+        await db.execute("select 1 from change_requests where key = 'APX-1' for update")
+        job = await worker.claim()
+        assert job.key == "APX-2"
+    assert (await cr_row(db, "APX-1"))["status"] == "queued"
+
+
+async def test_run_forever_keeps_going_after_a_poll_error(worker, monkeypatch):
+    calls = []
+
+    async def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database away")
+        if len(calls) == 3:
+            raise asyncio.CancelledError
+        return False
+    monkeypatch.setattr(worker, "run_once", flaky)
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run_forever()
+    assert len(calls) == 3
+
+
+# ── Settings ──────────────────────────────────────────────────────
+
+def test_settings_come_only_from_forge_variables(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("FORGE_DATABASE_URL=postgresql://from-dotenv/x\n")
+    monkeypatch.delenv("FORGE_DATABASE_URL", raising=False)
+    with pytest.raises(ValidationError):
+        WorkerSettings()  # a .env file is never read
+    monkeypatch.setenv("FORGE_DATABASE_URL", "postgresql://u@h/d")
+    monkeypatch.setenv("FORGE_MAX_TURNS", "12")
+    s = WorkerSettings()
+    assert (s.database_url, s.max_turns, s.timeout_minutes) == ("postgresql://u@h/d", 12, 45)
+
+
+def test_defaults():
+    s = WorkerSettings(database_url="postgresql://u@h/d")
+    assert (s.max_turns, s.timeout_minutes) == (40, 45)
+    assert s.rules_file == Path.home() / "repos" / ".claude" / "settings.json"
+    assert s.worktree_root == (Path.home() / "forge-worktrees" / "worker").resolve()
+
+
+def test_worktree_root_is_made_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert WorkerSettings(database_url="x", worktree_root="trees").worktree_root == tmp_path / "trees"
+    assert (WorkerSettings(database_url="x", worktree_root="~/w").worktree_root
+            == tmp_path / "home" / "w")
+
+
+# ── The Claude Code version ───────────────────────────────────────
+
+@pytest.mark.parametrize("version,ok", [
+    ("2.1.259 (Claude Code)", True), ("2.1.337 (Claude Code)", True), ("3.0.0", True),
+    ("2.1.258 (Claude Code)", False), ("2.0.999", False), ("1.9.300", False)])
+async def test_claude_version_is_checked(worker, fakes, version, ok):
+    fakes.claude(version=version)
+    problem = await worker.claude_problem()
+    assert (problem is None) == ok, problem
+    if not ok:
+        assert "too old" in problem and "2.1.259" in problem
+
+
+async def test_a_missing_claude_is_a_problem(settings, engine, tmp_path):
+    missing = Worker(settings.model_copy(update={"claude_bin": str(tmp_path / "nope")}), engine)
+    assert "could not run" in await missing.claude_problem()
+
+
+async def test_an_unreadable_claude_version_is_a_problem(worker, fakes):
+    fakes.claude(version="no version here")
+    assert "could not read a version" in await worker.claude_problem()
+    fakes.claude(version="1", exit=1)
+    assert "--version failed" in await worker.claude_problem()
+
+
+async def test_the_worker_refuses_to_start_with_an_old_claude(settings, fakes, monkeypatch, caplog):
+    from src.forge_worker import __main__ as main_module
+    fakes.claude(version="2.1.100 (Claude Code)")
+    monkeypatch.setattr(main_module, "WorkerSettings", lambda: settings)
+
+    async def never(self):
+        raise AssertionError("the worker must not start")
+    monkeypatch.setattr(Worker, "run_forever", never)
+    assert await main_module.main() == main_module.EXIT_BAD_SETUP
+    assert "2.1.100 is too old" in caplog.text
+
+
+def test_worker_imports_without_the_apps_settings(tmp_path):
+    # Only PATH: no DATABASE_URL, no JWT secret. Importing the app's session module would fail.
+    code = ("import sys, src.forge_worker.worker, src.forge_worker.__main__; "
+            "assert 'src.db.session' not in sys.modules and 'src.config' not in sys.modules")
+    done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True,
+                          env={"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT)})
+    assert done.returncode == 0, done.stderr
+    assert worker_module.SOURCE == "forge_worker"

@@ -1,0 +1,24 @@
+[Unit]
+Description=APEX Forge worker (builds queued change requests with headless Claude Code)
+Wants=network-online.target
+After=network-online.target apex-api.service
+
+[Service]
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos/apex-control
+Environment=PYTHONPATH=/home/lazerhal/repos/apex-control
+# claude lives under nvm; gh and git in /usr/bin
+Environment=PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/local/bin:/usr/bin:/bin
+# Only the worker's own FORGE_* settings (see infra/forge-worker.env.example); never the app's .env
+EnvironmentFile=/home/lazerhal/.config/apex/forge-worker.env
+ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/python -m src.forge_worker
+Restart=always
+RestartSec=5
+# 78: a setup it cannot run with (e.g. Claude Code too old); restarting will not help
+RestartPreventExitStatus=78
+# A build in progress is marked failed and its Claude Code run stopped before exit
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

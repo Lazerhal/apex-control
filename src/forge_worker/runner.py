@@ -1,0 +1,192 @@
+"""Running git, gh and headless Claude Code as child processes."""
+import asyncio
+import json
+import os
+import signal
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable
+
+# The only environment variables a child process gets: never the worker's own settings
+PASSED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+              "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+              "XDG_RUNTIME_DIR", "SSH_AUTH_SOCK")
+# Claude Code's stream-json lines can be large (whole tool results)
+LINE_LIMIT = 32 * 1024 * 1024
+STOP_GRACE_SECONDS = 10
+READ_GRACE_SECONDS = 5
+EXIT_POLL_SECONDS = 0.2
+
+
+def child_env() -> dict[str, str]:
+    env = {name: os.environ[name] for name in PASSED_ENV if name in os.environ}
+    # Nothing may wait for a person to type a password or answer a prompt
+    env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    return env
+
+
+async def _spawn(args: list[str], cwd: str, stdin) -> asyncio.subprocess.Process:
+    # Its own process group, so a timeout stops everything it started too
+    return await asyncio.create_subprocess_exec(
+        *args, cwd=cwd, env=child_env(), stdin=stdin, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LINE_LIMIT)
+
+
+def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass  # the whole group is gone already
+
+
+async def stop(proc: asyncio.subprocess.Process) -> None:
+    """Stops a child's whole process group, even if the child itself already exited:
+    politely first, then by force. Nothing it started in the background is left running."""
+    _signal_group(proc, signal.SIGTERM)
+    if proc.returncode is None:
+        try:
+            await asyncio.wait_for(proc.wait(), STOP_GRACE_SECONDS)
+        except TimeoutError:
+            pass
+    _signal_group(proc, signal.SIGKILL)
+    if proc.returncode is None:
+        await proc.wait()
+
+
+@dataclass
+class CommandResult:
+    code: int
+    out: str
+    err: str
+
+    @property
+    def ok(self) -> bool:
+        return self.code == 0
+
+    def message(self) -> str:
+        return (self.err.strip() or self.out.strip())[-1000:] or f"exit code {self.code}"
+
+
+async def run_command(args: list[str], cwd: str, timeout: float) -> CommandResult:
+    proc = await _spawn(args, cwd, asyncio.subprocess.DEVNULL)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except TimeoutError:
+        return CommandResult(-1, "", f"{os.path.basename(args[0])} timed out after {timeout:g}s")
+    finally:
+        await stop(proc)  # also on cancel; and git or gh may have left something behind
+    return CommandResult(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
+
+
+@dataclass
+class ClaudeRun:
+    """What one headless Claude Code run did, read from its stream-json output."""
+    exit_code: int | None = None
+    timed_out: bool = False
+    stopped: str | None = None  # set when it was stopped because the request changed: the new status
+    result: dict | None = None  # the final "result" message, if it got that far
+    stderr: str = ""
+    message_ids: set = field(default_factory=set)
+
+    def observe(self, line: bytes) -> None:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(message, dict):
+            return
+        if message.get("type") == "assistant":
+            inner = message.get("message") if isinstance(message.get("message"), dict) else {}
+            self.message_ids.add(inner.get("id") or f"unnamed-{len(self.message_ids)}")
+        elif message.get("type") == "result":
+            self.result = message
+
+    @property
+    def turns(self) -> int:
+        """Turns taken: Claude's own count, or the replies seen so far if it never finished."""
+        counted = (self.result or {}).get("num_turns")
+        return counted if isinstance(counted, int) and counted >= 0 else len(self.message_ids)
+
+    @property
+    def hit_turn_cap(self) -> bool:
+        return (self.result or {}).get("subtype") == "error_max_turns"
+
+    @property
+    def succeeded(self) -> bool:
+        result = self.result or {}
+        return (self.exit_code == 0 and not self.timed_out and not self.stopped
+                and result.get("subtype") == "success" and not result.get("is_error"))
+
+    @property
+    def denials(self) -> list[str]:
+        """Each tool call refused because it needed approval, as Tool(detail), in order."""
+        found = []
+        for denial in (self.result or {}).get("permission_denials") or []:
+            if not isinstance(denial, dict):
+                continue
+            tool = str(denial.get("tool_name") or "unknown tool")
+            given = denial.get("tool_input") if isinstance(denial.get("tool_input"), dict) else {}
+            detail = next((given[k] for k in ("command", "file_path", "path", "url") if given.get(k)),
+                          None)
+            text = f"{tool}({detail})" if detail else tool
+            if text not in found:
+                found.append(text)
+        return found
+
+    @property
+    def summary(self) -> str:
+        """Claude's last words, or the end of its error output."""
+        text = (self.result or {}).get("result")
+        return (text if isinstance(text, str) and text.strip() else self.stderr).strip()[-1000:]
+
+
+async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
+                     watch: Callable[[], Awaitable[str]] | None = None) -> ClaudeRun:
+    """Runs Claude Code until it exits, the timeout passes, or watch() returns (with the reason)."""
+    run = ClaudeRun()
+    proc = await _spawn(args, cwd, asyncio.subprocess.PIPE)
+
+    async def send_prompt():
+        try:
+            proc.stdin.write(prompt.encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # it exited early; its exit code says why
+
+    async def read_output():
+        async for line in proc.stdout:
+            run.observe(line)
+
+    async def read_errors():
+        run.stderr = (await proc.stderr.read()).decode(errors="replace")[-4000:]
+
+    async def claude_exited():
+        # Not proc.wait(): that also waits for every pipe to close
+        while proc.returncode is None:
+            await asyncio.sleep(EXIT_POLL_SECONDS)
+
+    readers = asyncio.gather(send_prompt(), read_output(), read_errors())
+    exited = asyncio.ensure_future(claude_exited())
+    watcher = asyncio.ensure_future(watch()) if watch else None
+    try:
+        # Waits for Claude itself, not its output: a background child holding the pipes open
+        # must not keep the build going
+        done, _ = await asyncio.wait({exited, watcher} - {None}, timeout=timeout,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if exited not in done:
+            if watcher in done:
+                run.stopped = watcher.result()
+            else:
+                run.timed_out = True
+        await stop(proc)
+        try:
+            await asyncio.wait_for(readers, READ_GRACE_SECONDS)  # what is still in the pipes
+        except TimeoutError:
+            pass
+    finally:
+        for task in (exited, watcher, readers):
+            if task is not None and not task.done():
+                task.cancel()
+        await stop(proc)  # also when the worker is stopping: leave nothing running
+    run.exit_code = proc.returncode
+    return run
