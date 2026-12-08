@@ -1,6 +1,7 @@
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+import os
 
 MIN_SECRET_LENGTH = 32
 
@@ -57,3 +58,9 @@ class Settings(BaseSettings):
 @lru_cache()
 def get_settings() -> Settings:
     return Settings()
+
+def migration_database_url() -> str:
+    """The database URL for alembic: DATABASE_URL from the environment if set, else the app settings
+    (which also read .env). Alembic runs synchronously, so an asyncpg URL is turned into the plain form."""
+    url = os.environ.get("DATABASE_URL") or get_settings().database_url
+    return url.replace("postgresql+asyncpg://", "postgresql://", 1)

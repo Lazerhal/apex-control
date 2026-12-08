@@ -103,10 +103,10 @@ def psql(script: Path, **variables: str) -> subprocess.CompletedProcess:
                           timeout=60)
 
 
-def alembic(*args: str, url: str = DATABASE_URL) -> subprocess.CompletedProcess:
+def alembic(*args: str, url: str = DATABASE_URL, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "alembic", *args], cwd=ROOT, capture_output=True, text=True,
-        env={**os.environ, "DATABASE_URL": url},
+        env=env if env is not None else {**os.environ, "DATABASE_URL": url},
     )
 
 
