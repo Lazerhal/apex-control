@@ -318,5 +318,32 @@ class ChangeRequestResponse(BaseModel):
     updated_at: datetime
     finished_at: Optional[datetime]
 
+class ScoutResearchRequest(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=2_000)
+    project: Optional[ProjectKeyRef] = None
+    # True answers offline: no web search, only the local model, no sources
+    sensitive: bool = False
+
+    @field_validator("question")
+    @classmethod
+    def not_blank(cls, value):
+        if not value.strip():
+            raise ValueError("cannot be blank")
+        return value.strip()
+
+class ScoutSource(BaseModel):
+    title: str
+    url: str
+
+class ScoutResearchResponse(BaseModel):
+    id: uuid.UUID
+    answer: str
+    sources: list[ScoutSource]
+    provider_used: str
+    # True: answered from the local model's own knowledge, with no search and no sources
+    offline: bool
+
 class MessageResponse(BaseModel):
     message: str

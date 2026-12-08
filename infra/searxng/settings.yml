@@ -1,0 +1,18 @@
+# Scout's SearXNG: the defaults, plus JSON output. Only reachable from this machine.
+use_default_settings: true
+
+general:
+  instance_name: "APEX Scout"
+
+server:
+  # The secret comes from SEARXNG_SECRET (see docker-compose.yml)
+  # No rate limiter: only Scout on this machine calls it, and the limiter needs Valkey
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json

@@ -564,6 +564,29 @@ class ChangeRequest(Base):
     )
 
 
+class ScoutReport(Base):
+    """One question Scout researched, and its answer with sources."""
+    __tablename__ = "scout_reports"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    question = Column(Text, nullable=False)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    sensitive = Column(Boolean, nullable=False, default=False, server_default="false")
+    provider_used = Column(String(20), nullable=False)
+    model = Column(String(100), nullable=False)
+    answer = Column(Text, nullable=False)
+    sources = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    fallback_reason = Column(Text)
+    requested_by = Column(String(100), nullable=False)
+    latency_ms = Column(Integer)
+
+    __table_args__ = (
+        CheckConstraint("provider_used IN ('nvidia', 'local')", name="ck_scout_reports_provider"),
+        Index("idx_scout_reports_created", "created_at"),
+    )
+
+
 # ── Project Type Extensions ───────────────────────────────────────
 
 class ProjectExtProductTool(Base):

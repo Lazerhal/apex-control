@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     jwt_secret_key: str = Field("", validate_default=True)
     # Shared by the API and the Telegram bot (X-Bot-Auth). Empty turns bot auth off.
     apex_internal_key: str = ""
+    # Scout (research). All optional: without an NVIDIA key and model, Scout uses only the local model
+    nvidia_api_key: str = ""
+    nvidia_model: str = ""
+    scout_searxng_url: str = "http://127.0.0.1:8890"
+    scout_ollama_url: str = "http://127.0.0.1:11434"
+    scout_local_model: str = "qwen3:14b"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
