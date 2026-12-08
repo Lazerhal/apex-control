@@ -87,7 +87,7 @@ async def test_unknown_or_deleted_project_is_404(client, apx, db):
     {"project": "APX", "text": "   \n"},
     {"project": "APX", "text": "x" * 20_001},
     {"project": "APX", "text": "a\x00b"},
-    {"project": "apx", "text": "x"},                     # keys are upper case
+    {"project": "apx1", "text": "x"},
     {"project": "APX-1", "text": "x"},
     {"project": "APX", "text": "x", "model": "gpt"},
     {"project": "APX", "text": "x", "model": None},
@@ -164,11 +164,23 @@ async def test_many_concurrent_creates(client, apx):
 
 async def test_numbering_continues_when_a_key_moves(client, apx):
     await new_cr(client, "APX")
-    # The key is taken off one project and given to a new one: APX-1 must not be reused
-    await client.patch(f"/api/projects/{apx['id']}", json={"key": "OLD"})
+    # The project is deleted and its key given to a new one: APX-1 must not be reused
+    await client.delete(f"/api/projects/{apx['id']}")
     await new_project(client, "APX", "apex two")
     assert (await new_cr(client, "APX"))["key"] == "APX-2"
-    assert (await new_cr(client, "OLD"))["key"] == "OLD-2"
+
+
+async def test_lower_case_project_key_is_accepted(client, apx):
+    assert (await new_cr(client, "apx"))["key"] == "APX-1"
+
+
+async def test_key_swap_cannot_get_nemotron_onto_a_private_repo(client, db):
+    vlf = await new_project(client, "VLF")
+    ggd = await new_project(client, "GGD")
+    assert (await client.patch(f"/api/projects/{vlf['id']}", json={"key": None})).status_code == 409
+    assert (await client.patch(f"/api/projects/{ggd['id']}", json={"key": "VLF"})).status_code == 409
+    res = await client.post(URL, json={"project": "GGD", "text": "x", "model": "nemotron"})
+    assert res.status_code == 422
 
 
 # ── Read ──────────────────────────────────────────────────────────
@@ -194,7 +206,8 @@ async def test_list_filters(client, apx, ggd):
     assert keys(await client.get(URL, params={"status": "planning", "project": "APX"})) == ["APX-2"]
     assert keys(await client.get(URL, params={"project": "VLF"})) == []
     assert keys(await client.get(URL, params={"limit": 1})) == ["GGD-1"]
-    for bad in ({"status": "done"}, {"project": "apx"}, {"limit": 0}, {"limit": 501}):
+    assert keys(await client.get(URL, params={"project": "apx"})) == ["APX-2", "APX-1"]
+    for bad in ({"status": "done"}, {"project": "apx1"}, {"limit": 0}, {"limit": 501}):
         assert (await client.get(URL, params=bad)).status_code == 422
     assert a1 and g1
 
@@ -236,8 +249,9 @@ async def test_failed_can_be_queued_again(client, apx, db):
     assert failed["finished_at"] is not None
     (event,) = [e for e in await forge_events(db) if e["payload"]["to"] == "failed"]
     assert event["status"] == "error"
+    await client.patch(f"{URL}/{cr['id']}", json={"error": "build broke"})
     again = await move(client, cr, "queued")
-    assert again["status"] == "queued" and again["finished_at"] is None
+    assert (again["status"], again["finished_at"], again["error"]) == ("queued", None, None)
 
 
 INVALID = sorted((old, new) for old in CR_STATUSES for new in CR_STATUSES
@@ -334,3 +348,33 @@ async def test_concurrent_status_changes_take_turns(client, apx, db):
     changes = [e for e in await forge_events(db) if e["kind"] == "change_request.status_changed"]
     assert changes[-1]["payload"] == {"change_request_id": cr["id"], "key": "APX-1",
                                       "from": "approved", "to": final}
+
+
+BOT = {"X-Bot-Auth": INTERNAL_KEY}
+
+
+async def test_only_a_dashboard_user_can_approve(client, anon, apx, db):
+    cr = await new_cr(client)
+    for status in ("planning", "building", "review"):  # the bot may run the work
+        res = await anon.patch(f"{URL}/{cr['id']}", headers=BOT, json={"status": status})
+        assert res.status_code == 200, res.text
+    res = await anon.patch(f"{URL}/{cr['id']}", headers=BOT, json={"status": "approved"})
+    assert res.status_code == 403
+    assert await db.fetchval("select status from change_requests") == "review"
+    assert (await move(client, cr, "approved"))["status"] == "approved"
+
+
+@pytest.mark.parametrize("final", ["merged", "rejected", "cancelled"])
+async def test_final_requests_cannot_be_edited(client, apx, db, final):
+    cr = await new_cr(client)
+    await put_in(db, cr, final)
+    res = await client.patch(f"{URL}/{cr['id']}", json={"pr_url": "https://elsewhere", "turns_used": 0})
+    assert res.status_code == 409
+    assert await db.fetchval("select pr_url from change_requests") is None
+
+
+async def test_failed_request_details_can_still_be_recorded(client, apx):
+    cr = await new_cr(client)
+    await move(client, cr, "failed")
+    res = await client.patch(f"{URL}/{cr['id']}", json={"error": "boom"})
+    assert res.status_code == 200 and res.json()["error"] == "boom"

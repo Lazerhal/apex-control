@@ -1,4 +1,4 @@
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 from typing import Annotated, Literal, Optional
 from datetime import datetime
 from src.db.models import ProjectStage, ProjectType
@@ -37,6 +37,9 @@ Module = Literal[MODULES]
 CRModel = Literal[CR_MODELS]
 CRStatus = Literal[CR_STATUSES]
 ProjectKey = Annotated[str, Field(pattern=PROJECT_KEY_PATTERN)]
+# Where a key names an existing project, lower case is accepted too
+ProjectKeyRef = Annotated[str, BeforeValidator(lambda v: v.upper() if isinstance(v, str) else v),
+                          Field(pattern=PROJECT_KEY_PATTERN)]
 
 
 class RequestModel(BaseModel):
@@ -266,7 +269,7 @@ class EventResponse(BaseModel):
 class ChangeRequestCreate(RequestModel):
     model_config = ConfigDict(extra="forbid")
 
-    project: ProjectKey
+    project: ProjectKeyRef
     text: str = Field(min_length=1, max_length=20_000)
     model: CRModel = "claude"
 

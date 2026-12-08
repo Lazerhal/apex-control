@@ -98,12 +98,16 @@ async def test_omitted_amounts_are_left_alone(client, project):
 
 # ── Project keys ──────────────────────────────────────────────────
 
-async def test_key_is_optional_and_can_be_set_changed_and_cleared(client, project):
+async def test_key_is_optional_and_fixed_once_set(client, project):
     assert project["key"] is None
     url = f"/api/projects/{project['id']}"
-    assert (await client.patch(url, json={"key": "APX"})).json()["key"] == "APX"
-    assert (await client.patch(url, json={"key": "BAT"})).json()["key"] == "BAT"
     assert (await client.patch(url, json={"key": None})).json()["key"] is None
+    assert (await client.patch(url, json={"key": "APX"})).json()["key"] == "APX"
+    assert (await client.patch(url, json={"key": "APX", "goal": "g"})).status_code == 200
+    for change in ("BAT", None):
+        res = await client.patch(url, json={"key": change, "goal": "other"})
+        assert res.status_code == 409 and "APX" in res.json()["detail"]
+    assert (await client.get(url)).json()["goal"] == "g"
     res = await client.post("/api/projects", json={"name": "v", "type": "saas", "key": "VLF"})
     assert res.status_code == 201 and res.json()["key"] == "VLF"
 

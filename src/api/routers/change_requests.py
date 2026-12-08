@@ -8,12 +8,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.schemas import (ChangeRequestCreate, ChangeRequestResponse, ChangeRequestUpdate,
-                             CRStatus, ProjectKey, SafeText)
+                             CRStatus, ProjectKeyRef, SafeText)
 from src.auth import get_current_user_or_bot
 from src.db.models import ChangeRequest, Project
 from src.db.session import get_db
 from src.events import emit
-from src.forge_rules import FINISHED, can_transition, model_refusal
+from src.forge_rules import FINISHED, TRANSITIONS, can_transition, model_refusal
 
 router = APIRouter(prefix="/api/change-requests", tags=["change-requests"])
 
@@ -46,11 +46,22 @@ async def _find(db: AsyncSession, ref: str, lock: bool = False) -> tuple[ChangeR
     return row[0], row[1]
 
 
-async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, new: str,
-                         actor: str, changes: dict | None = None) -> ChangeRequestResponse:
+# Only a person signed in to the dashboard may approve: the bot cannot
+HUMAN_ONLY = frozenset({"approved"})
+
+
+async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, new: str | None,
+                         user: dict, changes: dict | None = None) -> ChangeRequestResponse:
     old = cr.status
+    actor = _requester(user)
     if new is not None and not can_transition(old, new):
         raise HTTPException(status_code=409, detail=f"Cannot change status from {old} to {new}")
+    if new in HUMAN_ONLY and user.get("type") == "bot":
+        raise HTTPException(status_code=403, detail=f"Only a dashboard user may set {new}")
+    if new is None and not TRANSITIONS[old]:
+        raise HTTPException(status_code=409, detail=f"A {old} change request cannot be edited")
+    if new == "queued":
+        cr.error = None  # a retry starts clean, unless this same change sets an error
     for field, value in (changes or {}).items():
         setattr(cr, field, value)
     if new is not None:
@@ -91,8 +102,11 @@ async def create_change_request(data: ChangeRequestCreate, db: AsyncSession = De
     db.add(cr)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as e:
         await db.rollback()
+        if not any(name in str(e.orig) for name in ("uq_change_requests_project_number",
+                                                    "change_requests_key_key")):
+            raise
         raise HTTPException(status_code=409, detail="Change request number already taken; try again")
     await db.refresh(cr)
     await emit("change_request.created", "api", module="forge", project_id=project.id,
@@ -105,7 +119,7 @@ async def create_change_request(data: ChangeRequestCreate, db: AsyncSession = De
 @router.get("", response_model=list[ChangeRequestResponse])
 async def list_change_requests(
     status: CRStatus | None = None,
-    project: ProjectKey | None = None,
+    project: ProjectKeyRef | None = None,
     limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
@@ -134,11 +148,11 @@ async def update_change_request(ref: SafeText, data: ChangeRequestUpdate,
         raise HTTPException(status_code=422, detail="Nothing to change")
     new = changes.pop("status", None)
     cr, project_key = await _find(db, ref, lock=True)
-    return await _change_status(db, cr, project_key, new, _requester(user), changes)
+    return await _change_status(db, cr, project_key, new, user, changes)
 
 
 @router.post("/{ref}/cancel", response_model=ChangeRequestResponse)
 async def cancel_change_request(ref: SafeText, db: AsyncSession = Depends(get_db),
                                 user: dict = Depends(get_current_user_or_bot)):
     cr, project_key = await _find(db, ref, lock=True)
-    return await _change_status(db, cr, project_key, "cancelled", _requester(user))
+    return await _change_status(db, cr, project_key, "cancelled", user)

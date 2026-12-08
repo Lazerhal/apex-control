@@ -77,11 +77,17 @@ async def get_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_db))
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
 async def update_project(project_id: uuid.UUID, data: ProjectUpdate, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Project).where(Project.id == project_id, Project.deleted_at.is_(None)))
+    # Locked, so two updates cannot both see the key as unset
+    result = await db.execute(select(Project).where(Project.id == project_id, Project.deleted_at.is_(None))
+                              .with_for_update())
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     changes = data.model_dump(exclude_unset=True)
+    # A key is fixed once set: the nemotron rule and change request numbers rely on it
+    if "key" in changes and project.key is not None and changes["key"] != project.key:
+        raise HTTPException(status_code=409,
+                            detail=f"Project key {project.key} cannot be changed once set")
     for field, value in changes.items():
         setattr(project, field, value)
     await _write_or_key_taken(db, changes.get("key"))
