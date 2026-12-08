@@ -14,6 +14,8 @@ EnvironmentFile=/home/lazerhal/.config/apex/forge-worker.env
 ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/python -m src.forge_worker
 Restart=always
 RestartSec=5
+# 78: a setup it cannot run with (e.g. Claude Code too old); restarting will not help
+RestartPreventExitStatus=78
 # A build in progress is marked failed and its Claude Code run stopped before exit
 KillMode=mixed
 TimeoutStopSec=60

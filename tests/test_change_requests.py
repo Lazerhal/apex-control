@@ -221,13 +221,15 @@ async def test_deleted_projects_requests_are_hidden(client, apx):
 
 async def test_happy_path_to_merged(client, apx, db):
     cr = await new_cr(client)
-    done = await move(client, cr, "planning", "building", "review", "approved", "merged")
+    await move(client, cr, "planning", "queued")
+    await put_in(db, cr, "building")  # only the Forge worker starts a build
+    done = await move(client, cr, "review", "approved", "merged")
     assert done["status"] == "merged" and done["finished_at"] is not None
     events = await forge_events(db)
     assert [(e["kind"], e["payload"].get("from"), e["payload"]["to"]) for e in events] == [
         ("change_request.created", None, "queued"),
         ("change_request.status_changed", "queued", "planning"),
-        ("change_request.status_changed", "planning", "building"),
+        ("change_request.status_changed", "planning", "queued"),
         ("change_request.status_changed", "building", "review"),
         ("change_request.status_changed", "review", "approved"),
         ("change_request.status_changed", "approved", "merged"),
@@ -235,9 +237,21 @@ async def test_happy_path_to_merged(client, apx, db):
     assert all(e["payload"]["key"] == "APX-1" and e["module"] == "forge" for e in events)
 
 
-async def test_review_can_go_back_to_building(client, apx):
+@pytest.mark.parametrize("old", ["queued", "planning", "review"])
+async def test_only_the_worker_moves_a_request_to_building(client, apx, db, old):
+    # review -> building (a rebuild) stays closed until the worker supports rebuilds
     cr = await new_cr(client)
-    assert (await move(client, cr, "planning", "building", "review", "building"))["status"] == "building"
+    await put_in(db, cr, old)
+    before = await forge_events(db)
+    res = await client.patch(f"{URL}/{cr['id']}", json={"status": "building"})
+    assert res.status_code == 409, res.text
+    assert await db.fetchval("select status from change_requests") == old
+    assert await forge_events(db) == before
+
+
+async def test_a_planned_request_goes_back_to_the_queue(client, apx):
+    cr = await new_cr(client)
+    assert (await move(client, cr, "planning", "queued"))["status"] == "queued"
 
 
 async def test_failed_can_be_queued_again(client, apx, db):
@@ -316,15 +330,17 @@ async def test_cancel(client, apx, db):
     assert [e["payload"]["to"] for e in await forge_events(db)] == ["queued", "cancelled"]
 
 
-async def test_cancel_after_merge_is_409(client, apx):
+async def test_cancel_after_merge_is_409(client, apx, db):
     cr = await new_cr(client)
-    await move(client, cr, "planning", "building", "review", "approved", "merged")
+    await put_in(db, cr, "review")
+    await move(client, cr, "approved", "merged")
     assert (await client.post(f"{URL}/{cr['id']}/cancel")).status_code == 409
 
 
 async def test_concurrent_status_changes_take_turns(client, apx, db):
     cr = await new_cr(client)
-    await move(client, cr, "planning", "building", "review", "approved")
+    await put_in(db, cr, "review")
+    await move(client, cr, "approved")
     async with db.transaction():
         await db.execute("select 1 from change_requests for update")
         requests = [
@@ -352,9 +368,11 @@ BOT = {"X-Bot-Auth": INTERNAL_KEY}
 
 async def test_only_a_dashboard_user_can_approve(client, anon, apx, db):
     cr = await new_cr(client)
-    for status in ("planning", "building", "review"):  # the bot may run the work
-        res = await anon.patch(f"{URL}/{cr['id']}", headers=BOT, json={"status": status})
-        assert res.status_code == 200, res.text
+    res = await anon.patch(f"{URL}/{cr['id']}", headers=BOT, json={"status": "planning"})
+    assert res.status_code == 200, res.text
+    await put_in(db, cr, "building")
+    res = await anon.patch(f"{URL}/{cr['id']}", headers=BOT, json={"status": "review"})
+    assert res.status_code == 200, res.text  # the bot may run the work
     res = await anon.patch(f"{URL}/{cr['id']}", headers=BOT, json={"status": "approved"})
     assert res.status_code == 403
     assert await db.fetchval("select status from change_requests") == "review"

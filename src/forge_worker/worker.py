@@ -5,6 +5,10 @@ A change request goes queued -> building -> review (a PR is open) or failed (wit
 import asyncio
 import json
 import logging
+import os
+import re
+import stat
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,6 +34,10 @@ MAX_ERROR_LENGTH = 4000
 MAX_CLAUDE_MD_LENGTH = 50_000
 # The only MCP configuration Claude gets: no servers
 EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
+# The first Claude Code with --permission-prompts none
+MIN_CLAUDE_VERSION = (2, 1, 259)
+# Under the worktree root: one file per worktree the worker made, so it removes only its own
+OWNERS_DIR = ".owners"
 
 
 @dataclass
@@ -47,7 +55,6 @@ class Job:
     worktree: Path
     handoff: dict | None
     # From an earlier attempt at this request, if it was queued again after failing
-    previous_worktree: str | None = None
     previous_pr: str | None = None
 
     def payload(self, **extra) -> dict:
@@ -62,6 +69,24 @@ class Worker:
         self.recovered = False
 
     # ── The loop ──────────────────────────────────────────────────
+
+    async def claude_problem(self) -> str | None:
+        """Why the configured Claude Code cannot be used, or None. Checked before starting."""
+        try:
+            result = await run_command([self.settings.claude_bin, "--version"], str(Path.home()),
+                                       self.settings.command_timeout_seconds)
+        except OSError as e:  # not found, not executable
+            return f"could not run {self.settings.claude_bin}: {e}"
+        if not result.ok:
+            return f"{self.settings.claude_bin} --version failed: {result.message()}"
+        found = re.search(r"(\d+)\.(\d+)\.(\d+)", result.out)
+        need = ".".join(map(str, MIN_CLAUDE_VERSION))
+        if not found:
+            return f"could not read a version from {self.settings.claude_bin} --version: {result.out.strip()[:200]!r}"
+        if tuple(map(int, found.groups())) < MIN_CLAUDE_VERSION:
+            return (f"Claude Code {found.group(0)} is too old: the worker needs {need} or newer "
+                    "(for --permission-prompts none)")
+        return None
 
     async def run_forever(self) -> None:
         logger.info("Forge worker started: max %d turns, %g minute timeout",
@@ -149,9 +174,11 @@ class Worker:
                     "date": str(handoff.session_date), "done": handoff.what_was_done,
                     "remains": handoff.what_remains, "blocked": handoff.what_is_blocked,
                     "next": handoff.next_model_should},
-                previous_worktree=cr.worktree_path, previous_pr=cr.pr_url)
+                previous_pr=cr.pr_url)
             error = None
-            cr.pr_url, cr.pr_number, cr.turns_used = None, None, 0  # this attempt starts clean
+            # The PR fields stay: a request whose earlier attempt opened a PR is refused, on
+            # this retry and every later one, until someone clears them
+            cr.turns_used = 0
             if cr.model not in SUPPORTED_MODELS:
                 job.status = "failed"
                 error = (f"model '{cr.model}' is not yet supported by the Forge worker "
@@ -172,13 +199,26 @@ class Worker:
     # ── Building ──────────────────────────────────────────────────
 
     async def build(self, job: Job) -> None:
+        run_rules = None
         try:
-            if problem := await self.prepare_worktree(job):
+            rules, problem = self.load_rules()
+            if problem or (problem := await self.prepare_worktree(job)):
                 await self.finish(job, "failed", problem)
                 return
             await self.event("forge.worktree_created", job, branch=job.branch,
                              worktree_path=str(job.worktree), base=f"origin/{job.base_branch}")
-            run = await run_claude(self.claude_args(), self.prompt(job), str(job.worktree),
+            claude_md, problem = self.read_claude_md(job.worktree)
+            if problem:
+                await self.finish(job, "failed", problem)
+                return
+            # Claude gets exactly the rules checked above, not whatever the file holds by now
+            run_rules = self.write_run_rules(rules)
+            prompt = self.prompt(job, claude_md)
+            if (status := await self.current_status(job)) != "building":
+                logger.info("Forge job %s is now %s; Claude Code not started", job.key, status)
+                await self.finish(job, "failed", f"the request became {status} before Claude Code started")
+                return
+            run = await run_claude(self.claude_args(run_rules), prompt, str(job.worktree),
                                    self.settings.timeout_minutes * 60,
                                    watch=lambda: self.wait_until_not_building(job))
             cost = (run.result or {}).get("total_cost_usd")
@@ -194,6 +234,9 @@ class Worker:
         except Exception as e:
             logger.exception("Forge job %s failed", job.key)
             await self.finish(job, "failed", f"Forge worker error: {type(e).__name__}: {e}")
+        finally:
+            if run_rules is not None:
+                run_rules.unlink(missing_ok=True)
 
     async def git(self, *args: str, cwd: str) -> str | None:
         """Runs git; None if it worked, else what went wrong."""
@@ -201,70 +244,149 @@ class Worker:
                                    self.settings.command_timeout_seconds)
         return None if result.ok else f"git {args[0]} failed: {result.message()}"
 
+    async def current_status(self, job: Job) -> str | None:
+        async with self.sessions() as session:
+            return (await session.execute(select(ChangeRequest.status).where(
+                ChangeRequest.id == job.id))).scalar_one_or_none()
+
     async def wait_until_not_building(self, job: Job) -> str:
         """Returns the request's new status once it is no longer building (e.g. cancelled)."""
         while True:
             await asyncio.sleep(self.settings.status_check_seconds)
             try:
-                async with self.sessions() as session:
-                    status = (await session.execute(select(ChangeRequest.status).where(
-                        ChangeRequest.id == job.id))).scalar_one_or_none()
+                status = await self.current_status(job)
             except Exception:
                 logger.warning("Could not check the status of %s; build goes on", job.key)
                 continue
             if status != "building":
                 return str(status)
 
-    def rules_problem(self) -> str | None:
-        """Why the rules file cannot be trusted, or None. Claude -p silently ignores a bad one."""
+    def load_rules(self) -> tuple[str, str | None]:
+        """The rules file's text, and why it cannot be trusted (or None).
+        Claude -p silently ignores a bad one."""
         path = self.settings.rules_file
         try:
-            rules = json.loads(path.read_text())
+            text_ = path.read_text()
+            rules = json.loads(text_)
         except FileNotFoundError:
-            return f"rules file {path} not found; Claude will not run without it"
+            return "", f"rules file {path} not found; Claude will not run without it"
         except (OSError, ValueError) as e:
-            return f"rules file {path} could not be read as JSON ({e}); Claude will not run without it"
+            return "", f"rules file {path} could not be read as JSON ({e}); Claude will not run without it"
         permissions = rules.get("permissions") if isinstance(rules, dict) else None
         if not isinstance(permissions, dict) or not all(
                 isinstance(permissions.get(k), list) for k in ("allow", "deny")):
-            return f"rules file {path} has no permissions allow and deny lists; Claude will not run without them"
+            return "", (f"rules file {path} has no permissions allow and deny lists; "
+                        "Claude will not run without them")
+        return text_, None
+
+    def write_run_rules(self, rules: str) -> Path:
+        """The checked rules in a file of their own for one run; deleted after it."""
+        # Next to the original: Claude Code reads rule paths that start with one / as relative
+        # to the settings file's folder. mkstemp makes it readable only by us.
+        fd, name = tempfile.mkstemp(prefix=".forge-rules-", suffix=".json",
+                                    dir=self.settings.rules_file.parent)
+        with os.fdopen(fd, "w") as f:
+            f.write(rules)
+        return Path(name)
+
+    # ── Worktrees the worker owns ─────────────────────────────────
+
+    def owner_file(self, job: Job) -> Path:
+        return self.settings.worktree_root / OWNERS_DIR / f"{job.key}.json"
+
+    def owns(self, job: Job) -> bool:
+        """Whether this request's worktree and branch were made by an earlier worker attempt."""
+        try:
+            record = json.loads(self.owner_file(job).read_text())
+        except (OSError, ValueError):
+            return False
+        return record == {"change_request_id": str(job.id), "branch": job.branch,
+                          "worktree": str(job.worktree)}
+
+    def record_owner(self, job: Job) -> None:
+        path = self.owner_file(job)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"change_request_id": str(job.id), "branch": job.branch,
+                                    "worktree": str(job.worktree)}))
+
+    async def removal_problem(self, job: Job) -> str | None:
+        """Why the earlier attempt's worktree may not be removed, or None if it is safe to."""
+        cwd, limit = str(job.worktree), self.settings.command_timeout_seconds
+        checks = []
+        for args in (["rev-parse", "--show-toplevel"], ["rev-parse", "--abbrev-ref", "HEAD"],
+                     ["status", "--porcelain"],
+                     ["rev-list", "--count", f"origin/{job.base_branch}..HEAD"]):
+            result = await run_command([self.settings.git_bin, *args], cwd, limit)
+            if not result.ok:
+                return f"could not check {job.worktree} (git {' '.join(args)}: {result.message()})"
+            checks.append(result.out.strip())
+        top, branch, changes, commits = checks
+        if Path(top).resolve() != job.worktree.resolve():
+            return f"{job.worktree} is not the top of its own worktree"
+        if branch != job.branch:
+            return f"{job.worktree} is on branch {branch}, not {job.branch}"
+        if changes:
+            return f"{job.worktree} has uncommitted changes"
+        if commits != "0":
+            # Deleting the branch would lose them, and a pushed copy would block the new push
+            return f"{job.branch} has {commits} commit(s) not on origin/{job.base_branch}"
         return None
+
+    async def branch_exists(self, job: Job, local: str) -> bool:
+        result = await run_command([self.settings.git_bin, "rev-parse", "--verify", "--quiet",
+                                    f"refs/heads/{job.branch}"], local,
+                                   self.settings.command_timeout_seconds)
+        return result.ok
 
     async def prepare_worktree(self, job: Job) -> str | None:
         """Makes the job's worktree and branch from fresh origin/<base>; None, or why it could not."""
-        if problem := self.rules_problem():
-            return problem
         local = str(Path(job.local_path).expanduser()) if job.local_path else None
         if not local or not (Path(local) / ".git").exists():
             return f"project {job.project_key} has no local git checkout (local_path) to work from"
-        if job.previous_worktree == str(job.worktree) and not job.previous_pr:
-            # This request was queued again after failing: its last attempt's worktree and
-            # branch go, so it starts again from fresh origin
+        if job.previous_pr:
+            return (f"an earlier attempt opened {job.previous_pr}; close it, remove worktree "
+                    f"{job.worktree} and branch {job.branch}, and clear the request's PR before "
+                    "queueing it again")
+        if self.owns(job):
+            # Queued again after failing: the last attempt's worktree and branch go, so it
+            # starts again from fresh origin. Never by force: anything left in it stays.
             if job.worktree.exists():
-                if problem := await self.git("worktree", "remove", "--force", str(job.worktree),
-                                             cwd=local):
+                if problem := await self.removal_problem(job):
+                    return (f"{problem}; the earlier attempt's worktree was left as it is. Remove "
+                            f"it and branch {job.branch} by hand, then queue the request again")
+                if problem := await self.git("worktree", "remove", str(job.worktree), cwd=local):
                     return problem
-            await self.git("worktree", "prune", cwd=local)
-            await self.git("branch", "-D", job.branch, cwd=local)  # may not exist: fine
-        elif job.previous_pr:
-            return (f"an earlier attempt opened {job.previous_pr}; close it and remove worktree "
-                    f"{job.worktree} and branch {job.branch} before queueing the request again")
+                # Checked above: it has no commits that are not on origin/<base>
+                await self.git("branch", "-D", job.branch, cwd=local)
+            else:
+                # Unchecked: -d keeps the branch if it holds unmerged work, and then the
+                # branch check below explains what to do. It may not exist: fine.
+                await self.git("worktree", "prune", cwd=local)
+                await self.git("branch", "-d", job.branch, cwd=local)
+            self.owner_file(job).unlink(missing_ok=True)
         if job.worktree.exists():
-            return (f"{job.worktree} already exists; remove that worktree and its branch "
-                    f"{job.branch}, then queue the request again")
+            return (f"{job.worktree} already exists and the worker did not make it; remove that "
+                    f"worktree and its branch {job.branch}, then queue the request again")
+        if await self.branch_exists(job, local):
+            return (f"branch {job.branch} already exists and the worker did not make it; remove it "
+                    "(and any worktree using it), then queue the request again")
         job.worktree.parent.mkdir(parents=True, exist_ok=True)
-        return (await self.git("fetch", "origin", job.base_branch, cwd=local)
-                or await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
-                                  f"origin/{job.base_branch}", cwd=local))
+        if problem := await self.git("fetch", "origin", job.base_branch, cwd=local):
+            return problem
+        # Recorded first: if adding the worktree fails halfway, a retry can still clean up
+        # what it left (once the checks in removal_problem pass)
+        self.record_owner(job)
+        return await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
+                              f"origin/{job.base_branch}", cwd=local)
 
-    def claude_args(self) -> list[str]:
+    def claude_args(self, rules_file: Path) -> list[str]:
         s = self.settings
         args = [s.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "acceptEdits",
                 # Nobody is there to approve: anything that would ask is refused and reported
                 "--permission-prompts", "none",
                 # Only the user's settings plus the Forge rules: a repo cannot widen its own rules
-                "--setting-sources", "user", "--settings", str(s.rules_file),
+                "--setting-sources", "user", "--settings", str(rules_file),
                 # No MCP servers at all, plugin ones included: a headless run that started the
                 # Telegram plugin would poll the same bot and knock out the live connection.
                 # --strict-mcp-config skips servers from .mcp.json, ~/.claude.json and plugins,
@@ -276,10 +398,31 @@ class Worker:
             args += ["--model", s.claude_model]
         return args
 
-    def prompt(self, job: Job) -> str:
-        claude_md = job.worktree / "CLAUDE.md"
-        rules = (claude_md.read_text(errors="replace")[:MAX_CLAUDE_MD_LENGTH]
-                 if claude_md.is_file() else "(this project has no CLAUDE.md)")
+    @staticmethod
+    def read_claude_md(worktree: Path) -> tuple[str, str | None]:
+        """The worktree's CLAUDE.md (at most MAX_CLAUDE_MD_LENGTH bytes), and why it was refused.
+        Never follows a symlink: its target could be any file outside the worktree."""
+        path = worktree / "CLAUDE.md"
+        try:
+            # O_NONBLOCK: a FIFO named CLAUDE.md must not hang the worker on open
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return "(this project has no CLAUDE.md)", None
+        except OSError as e:
+            if path.is_symlink():
+                return "", "the project's CLAUDE.md is a symlink; Forge does not follow it"
+            return "", f"could not read the project's CLAUDE.md: {e}"
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return "", "the project's CLAUDE.md is not a regular file"
+            data = b""
+            while len(data) < MAX_CLAUDE_MD_LENGTH and (part := os.read(fd, MAX_CLAUDE_MD_LENGTH - len(data))):
+                data += part
+            return data.decode(errors="replace"), None
+        finally:
+            os.close(fd)
+
+    def prompt(self, job: Job, rules: str) -> str:
         if job.handoff:
             h = job.handoff
             handoff = (f"Session of {h['date']}\n- Done: {h['done']}\n- Remains: {h['remains']}\n"

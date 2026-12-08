@@ -25,6 +25,14 @@ it under the rules in `~/repos/.claude/settings.json`, and moves the request to 
 PR is open or `failed` with the reason. `nemotron` and `local` are not supported yet.
 
 It reads only its own `FORGE_*` settings (see `infra/forge-worker.env.example`), never `.env`.
+Its worktrees go in `~/forge-worktrees/worker/`, apart from interactive Forge worktrees, and it
+removes only worktrees it made itself, and only when they are clean and hold no commits beyond
+`origin/<primary branch>`. Anything else it leaves alone and fails the request with the reason.
+It never removes the worktree of a request that ended cancelled: remove those by hand.
+
+Requires Claude Code **2.1.259 or newer** (`claude --version`), the first with
+`--permission-prompts none`. The worker checks the version on start and refuses to start
+(exit status 78, logged; systemd does not restart it) if it is older.
 
 Install (once, by hand):
 

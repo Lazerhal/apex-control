@@ -1,7 +1,7 @@
 """The Forge worker's own settings, separate from the app's. Never read from a .env file."""
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,8 +10,9 @@ class WorkerSettings(BaseSettings):
                                       hide_input_in_errors=True)  # errors must not print the URL
 
     database_url: str
-    # Where each change request gets its worktree, e.g. ~/forge-worktrees/APX-12
-    worktree_root: Path = Path.home() / "forge-worktrees"
+    # Where each change request gets its worktree, e.g. ~/forge-worktrees/worker/APX-12.
+    # Only the worker uses this folder: interactive Forge worktrees live one level up.
+    worktree_root: Path = Field(Path.home() / "forge-worktrees" / "worker", validate_default=True)
     # Allow/deny rules Claude runs under: the same file interactive Forge sessions use
     rules_file: Path = Path.home() / "repos" / ".claude" / "settings.json"
     claude_bin: str = "claude"
@@ -24,3 +25,10 @@ class WorkerSettings(BaseSettings):
     command_timeout_seconds: float = Field(300, gt=0)  # each git or gh command
     # How often a build checks whether its request was cancelled meanwhile
     status_check_seconds: float = Field(15, gt=0)
+
+    @field_validator("worktree_root")
+    @classmethod
+    def absolute_worktree_root(cls, value: Path) -> Path:
+        # git runs in the project's checkout and Claude in the worktree: a relative root would
+        # mean a different folder to each
+        return value.expanduser().resolve()
