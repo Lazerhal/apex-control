@@ -1,4 +1,5 @@
 """Scout, with a fake SearXNG, fake pages and fake models: nothing here touches the network."""
+import gzip
 import json
 from types import SimpleNamespace
 
@@ -22,6 +23,17 @@ async def public_dns(host):
 
 def results(*urls):
     return [{"url": u, "title": f"Title of {u}", "content": f"Snippet of {u}"} for u in urls]
+
+
+def streamed(response: httpx.Response, body: bytes | None = None) -> httpx.Response:
+    """The response as a server sends it: a body still to be streamed. (httpx reads a Response
+    made from bytes at once, and then its raw stream can no longer be read.)"""
+    body = response.content if body is None else body
+
+    async def chunks():
+        yield body
+    headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+    return httpx.Response(response.status_code, headers=headers, content=chunks())
 
 
 class FakeWeb:
@@ -50,9 +62,9 @@ class FakeWeb:
         if callable(page):
             return page(request)
         if page is None:
-            return httpx.Response(200, headers={"content-type": "text/html"},
+            page = httpx.Response(200, headers={"content-type": "text/html"},
                                   text=f"<html><body><p>Text of {url}</p></body></html>")
-        return page
+        return streamed(page)
 
     @property
     def transport(self):
@@ -221,6 +233,28 @@ async def test_page_reading_is_capped_at_2_mb():
                               resolver=public_dns)
     assert pages[0].fetched and set(pages[0].text) == {"a"}
     assert len(streamed) <= MAX_PAGE_BYTES // (1024 * 1024) + 1
+
+
+async def test_a_gzip_bomb_is_never_decompressed():
+    """Pages are asked for uncompressed; one sent compressed anyway is not read at all."""
+    bomb = gzip.compress(b"\0" * (64 * 1024 * 1024))  # 64 MB of zeros in about 64 KB
+    assert len(bomb) < MAX_PAGE_BYTES
+    sent = httpx.Response(200, headers={"content-type": "text/html", "content-encoding": "gzip"})
+    web = FakeWeb(pages={"https://a.example/bomb": lambda request: streamed(sent, bomb)})
+    pages = await fetch_pages([SearchResult("https://a.example/bomb", "T", "snippet")],
+                              web.transport, resolver=public_dns)
+    (request,) = web.requests
+    assert request.headers["accept-encoding"] == "identity"
+    assert [(p.fetched, p.text) for p in pages] == [(False, "snippet")]
+
+
+async def test_an_identity_encoded_page_is_read():
+    web = FakeWeb(pages={"https://a.example/p": httpx.Response(
+        200, headers={"content-type": "text/plain", "content-encoding": "identity"},
+        content=b"plain words")})
+    pages = await fetch_pages([SearchResult("https://a.example/p", "T", "")], web.transport,
+                              resolver=public_dns)
+    assert [(p.fetched, p.text) for p in pages] == [(True, "plain words")]
 
 
 async def test_non_text_pages_and_errors_keep_the_snippet():
@@ -557,7 +591,8 @@ async def test_scout_shows_at_most_five_sources(monkeypatch):
     from src.telegram_bot import bot
     text = bot.scout_reply({"answer": "A", "provider_used": "local", "sources": [
         {"title": f"T{n}", "url": f"https://{n}.example"} for n in range(8)]})
-    assert "https://4.example" in text and "https://5.example" not in text
+    links = [line for line in text.splitlines() if line.startswith("https://")]
+    assert links == [f"https://{n}.example" for n in range(5)]
 
 
 async def test_long_answers_are_split_for_telegram(monkeypatch):

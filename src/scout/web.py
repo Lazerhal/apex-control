@@ -23,7 +23,9 @@ SEARCH_DEADLINE_SECONDS = 20
 # Each page is cut to this many characters before it goes to the model
 MAX_PAGE_CHARS = 4000
 TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
-HEADERS = {"User-Agent": "APEX-Scout/1.0", "Accept": "text/html, text/plain;q=0.9"}
+# identity: the 2 MB cap is on the bytes as sent, so compressed pages are not accepted
+HEADERS = {"User-Agent": "APEX-Scout/1.0", "Accept": "text/html, text/plain;q=0.9",
+           "Accept-Encoding": "identity"}
 
 
 class SearchError(Exception):
@@ -164,8 +166,10 @@ def _parse(raw: bytes, encoding: str, content_type: str) -> str:
 
 
 async def _read_capped(res: httpx.Response) -> bytes:
+    """At most MAX_PAGE_BYTES of the body as sent. Raw bytes, never decompressed: a small
+    compressed body could otherwise grow far past the cap before it is cut."""
     body = bytearray()
-    async for chunk in res.aiter_bytes():
+    async for chunk in res.aiter_raw():
         body.extend(chunk[:MAX_PAGE_BYTES - len(body)])
         if len(body) >= MAX_PAGE_BYTES:
             break  # the rest is never downloaded
@@ -194,6 +198,9 @@ async def fetch_text(client: httpx.AsyncClient, url: str, resolver=_resolve) -> 
                 return None
             content_type = res.headers.get("content-type", "").split(";")[0].strip().lower()
             if content_type not in TEXT_TYPES:
+                return None
+            # Compressed anyway, despite Accept-Encoding: identity: not read (the snippet is used)
+            if (res.headers.get("content-encoding", "").strip().lower() or "identity") != "identity":
                 return None
             raw = await _read_capped(res)
             encoding = res.charset_encoding or "utf-8"
