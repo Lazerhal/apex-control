@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from src.db.models import ChangeRequest, Handoff, Project
@@ -116,7 +116,14 @@ class Worker:
                 if job is None:
                     return False
                 if job.status == "building":
-                    await self.build(job)
+                    try:
+                        await self.build(job)
+                    except Exception:
+                        # build() raises only when it could not record the outcome either (e.g.
+                        # the database was away): the request is left building, so recover()
+                        # runs again, under this lock, before the next claim
+                        self.recovered = False
+                        raise
                 return True
             finally:
                 await conn.execute(text("select pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
@@ -125,19 +132,22 @@ class Worker:
     # ── Claiming ──────────────────────────────────────────────────
 
     async def recover(self) -> None:
-        """Fails builds a previous worker left unfinished (killed, crashed, power cut).
+        """Fails builds left unfinished: the worker was killed, crashed or lost power, or could
+        not record a build's outcome.
 
-        Runs once, holding the lock, so no other worker can be building them.
+        Runs holding the lock, at start and after a build whose outcome was not recorded, so no
+        build is running. Only the worker moves a request to building, so every building row
+        is one it abandoned. A status the API changed meanwhile is not building and is kept.
         """
         async with self.sessions() as session:
             rows = (await session.execute(
                 select(ChangeRequest, Project.key)
                 .join(Project, Project.id == ChangeRequest.project_id)
-                .where(ChangeRequest.status == "building",
-                       ChangeRequest.branch == func.concat("forge/", ChangeRequest.key))
+                .where(ChangeRequest.status == "building")
                 .with_for_update(of=ChangeRequest))).all()
             for cr, _ in rows:
-                cr.status, cr.error = "failed", "the Forge worker stopped during the build and restarted"
+                cr.status, cr.error = "failed", ("the Forge worker stopped during the build or could "
+                                                 "not record its outcome")
                 cr.finished_at = datetime.now(timezone.utc)
             await session.commit()
         for cr, project_key in rows:
@@ -359,10 +369,22 @@ class Worker:
                 # Checked above: it has no commits that are not on origin/<base>
                 await self.git("branch", "-D", job.branch, cwd=local)
             else:
-                # Unchecked: -d keeps the branch if it holds unmerged work, and then the
-                # branch check below explains what to do. It may not exist: fine.
+                # The worktree is gone but the branch may not be. Checked against origin/<base>,
+                # not its upstream: a pushed branch with no PR still holds work the base lacks.
                 await self.git("worktree", "prune", cwd=local)
-                await self.git("branch", "-d", job.branch, cwd=local)
+                if await self.branch_exists(job, local):
+                    result = await run_command(
+                        [self.settings.git_bin, "rev-list", "--count",
+                         f"origin/{job.base_branch}..refs/heads/{job.branch}"],
+                        local, self.settings.command_timeout_seconds)
+                    if not result.ok:
+                        return f"could not check branch {job.branch}: {result.message()}"
+                    if (commits := result.out.strip()) != "0":
+                        return (f"{job.branch} has {commits} commit(s) not on origin/{job.base_branch}; "
+                                "the earlier attempt's branch was left as it is. Remove it by hand, "
+                                "then queue the request again")
+                    if problem := await self.git("branch", "-D", job.branch, cwd=local):
+                        return problem
             self.owner_file(job).unlink(missing_ok=True)
         if job.worktree.exists():
             return (f"{job.worktree} already exists and the worker did not make it; remove that "

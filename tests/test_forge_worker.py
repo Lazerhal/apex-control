@@ -481,6 +481,38 @@ async def test_a_retry_keeps_commits_the_earlier_attempt_made(client, apx, worke
     assert git("log", "-1", "--format=%s", cwd=worktree) == "half done"
 
 
+async def test_a_retry_checks_a_branch_without_its_worktree_against_the_base(
+        client, apx, worker, fakes, repo, settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "pushed.txt").write_text("pushed, but no PR")
+    git("add", ".", cwd=worktree)
+    git("commit", "-q", "-m", "pushed work", cwd=worktree)
+    # Pushed with -u: its upstream holds the tip, origin/main does not
+    git("push", "-q", "-u", "origin", "forge/APX-1", cwd=worktree)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    await requeue(client)
+    await worker.run_once()
+    await failed_with(db, "forge/APX-1 has 1 commit(s) not on origin/main",
+                      "branch was left as it is")
+    assert git("log", "-1", "--format=%s", "forge/APX-1", cwd=repo["local"]) == "pushed work"
+    assert len(fakes.calls()) == 1  # only the first attempt ran Claude
+
+
+async def test_a_retry_cleans_up_a_branch_without_its_worktree_when_it_has_no_work(
+        client, apx, worker, fakes, repo, settings, db):
+    fakes.gh(out=[])
+    await new_cr(client)
+    await worker.run_once()
+    git("worktree", "remove", str(settings.worktree_root / "APX-1"), cwd=repo["local"])
+    await requeue(client)
+    fakes.gh()
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "review"
+
+
 async def test_a_branch_the_worker_did_not_make_is_explained(client, apx, worker, fakes, repo, db):
     git("branch", "forge/APX-1", cwd=repo["local"])  # e.g. left by an older worker
     await new_cr(client)
@@ -683,15 +715,49 @@ async def test_builds_left_unfinished_are_failed_on_start(client, apx, worker, f
     left = await new_cr(client, text="was building when the power went")
     await db.execute("update change_requests set status = 'building', branch = 'forge/APX-1' "
                      "where id = $1::uuid", left["id"])
-    revision = await new_cr(client, text="sent back from review by hand")
-    await db.execute("update change_requests set status = 'building', branch = 'my-branch' "
-                     "where id = $1::uuid", revision["id"])
+    # Its branch edited by hand: still the worker's, since only the worker sets building
+    edited = await new_cr(client, text="branch changed while building")
+    await db.execute("update change_requests set status = 'building', branch = null "
+                     "where id = $1::uuid", edited["id"])
+    reviewed = await new_cr(client, text="already in review")
+    await db.execute("update change_requests set status = 'review' where id = $1::uuid",
+                     reviewed["id"])
     assert await worker.run_once() is False  # nothing queued
-    await failed_with(db, "stopped during the build and restarted")
-    assert (await cr_row(db, "APX-2"))["status"] == "building"  # not one the worker started
+    for key in ("APX-1", "APX-2"):
+        await failed_with(db, "stopped during the build or could not record its outcome", key=key)
+    assert (await cr_row(db, "APX-3"))["status"] == "review"
     await db.execute("update change_requests set status = 'building' where key = 'APX-1'")
     await worker.run_once()
     assert (await cr_row(db))["status"] == "building"  # only once, at start
+
+
+class DatabaseAway(Exception):
+    pass
+
+
+@pytest.mark.parametrize("cancelled_meanwhile", [False, True])
+async def test_an_outcome_that_could_not_be_recorded_is_recovered_on_the_next_poll(
+        client, apx, worker, fakes, db, monkeypatch, cancelled_meanwhile):
+    async def database_away(*args, **kwargs):
+        raise DatabaseAway("could not connect")
+    monkeypatch.setattr(worker, "finish", database_away)
+    await new_cr(client, text="first")
+    with pytest.raises(DatabaseAway):  # finish() and its fallback both failed
+        await worker.run_once()
+    assert (await cr_row(db))["status"] == "building"
+    assert worker.recovered is False
+    monkeypatch.undo()
+    if cancelled_meanwhile:
+        assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await new_cr(client, text="second")
+    assert await worker.run_once() is True
+    if cancelled_meanwhile:
+        assert (await cr_row(db))["status"] == "cancelled"  # the API's change is kept
+    else:
+        row = await cr_row(db)
+        assert row["status"] == "failed" and "could not record its outcome" in row["error"]
+    assert (await cr_row(db, "APX-2"))["status"] == "review"  # recovered before this claim
+    assert worker.recovered is True
 
 
 async def test_stopping_the_worker_fails_the_job_and_frees_the_lock(client, apx, worker, fakes, db):
