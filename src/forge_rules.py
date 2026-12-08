@@ -26,7 +26,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
 FINISHED = frozenset({"merged", "rejected", "failed", "cancelled"})
 
 # Project keys whose repos are public: the only ones an outside model (nemotron) may work on
-PUBLIC_REPO_KEYS = frozenset({"APX", "VLF"})
+PUBLIC_REPO_KEYS = frozenset({"APX"})
 OUTSIDE_MODELS = frozenset({"nemotron"})
 
 PROJECT_KEY_PATTERN = r"^[A-Z]{2,5}$"

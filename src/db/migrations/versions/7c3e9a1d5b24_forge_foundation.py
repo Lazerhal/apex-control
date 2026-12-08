@@ -23,13 +23,13 @@ MODELS = "('claude', 'nemotron', 'local')"
 STATUSES = ("('queued', 'planning', 'building', 'review', 'approved', "
             "'merged', 'rejected', 'failed', 'cancelled')")
 
-# Project names that get each key: lower case, letters and digits only
+# Project names that get each key, compared ignoring case, spaces and punctuation
 KEY_NAMES = {
-    "APX": ["apexcontrol", "apex"],
-    "GGD": ["geargamedaily", "geargame", "huntfishdaily"],
-    "DCL": ["diycutlist", "projectplanner"],
+    "APX": ["apex", "apexcontrol"],
+    "GGD": ["geargamedaily"],
+    "DCL": ["diycutlist"],
     "VLF": ["voltforge"],
-    "BAT": ["bat"],
+    "BAT": ["batch"],
 }
 
 
@@ -58,6 +58,24 @@ def upgrade() -> None:
                   AND regexp_replace(lower(name), '[^a-z0-9]', '', 'g') = ANY(:names)
                 HAVING count(*) = 1)
         """), {"key": key, "names": names})
+    # APEX itself, if no project already has its key
+    op.execute("""
+        WITH apex AS (
+            INSERT INTO projects (id, apex_id, key, name, type, stage, owner, github_repo,
+                                  repo_visibility, primary_branch, monthly_cost_usd,
+                                  monthly_revenue_usd, cost_efficiency_flag, completeness_score,
+                                  metadata)
+            SELECT gen_random_uuid(),
+                   'APEX-INFRA-' || to_char(now(), 'YYYYMM') || '-'
+                       || upper(substr(md5(random()::text), 1, 4)),
+                   'APX', 'APEX', 'infrastructure', 'active-development', 'Hunter Lazenby',
+                   'https://github.com/Lazerhal/apex-control', 'public', 'main', 0, 0,
+                   'healthy', 0, '{}'::jsonb
+            WHERE NOT EXISTS (SELECT 1 FROM projects WHERE key = 'APX' AND deleted_at IS NULL)
+            RETURNING id)
+        INSERT INTO doc_sync_states (id, project_id, sync_status, last_db_write)
+        SELECT gen_random_uuid(), id, 'in_sync', now() FROM apex
+    """)
 
     # ── change_requests ──
     op.create_table('change_requests',

@@ -110,13 +110,11 @@ async def test_needs_auth(anon, apx):
 
 # ── The nemotron rule ─────────────────────────────────────────────
 
-@pytest.mark.parametrize("key", ["APX", "VLF"])
-async def test_nemotron_allowed_on_public_repos(client, key):
-    await new_project(client, key)
-    assert (await new_cr(client, key, model="nemotron"))["model"] == "nemotron"
+async def test_nemotron_allowed_on_apx(client, apx):
+    assert (await new_cr(client, "APX", model="nemotron"))["model"] == "nemotron"
 
 
-@pytest.mark.parametrize("key", ["GGD", "DCL", "BAT", "NEW"])
+@pytest.mark.parametrize("key", ["GGD", "DCL", "VLF", "BAT", "NEW"])
 async def test_nemotron_refused_elsewhere(client, key, db):
     await new_project(client, key)
     res = await client.post(URL, json={"project": key, "text": "x", "model": "nemotron"})
@@ -174,11 +172,10 @@ async def test_lower_case_project_key_is_accepted(client, apx):
     assert (await new_cr(client, "apx"))["key"] == "APX-1"
 
 
-async def test_key_swap_cannot_get_nemotron_onto_a_private_repo(client, db):
-    vlf = await new_project(client, "VLF")
+async def test_key_swap_cannot_get_nemotron_onto_a_private_repo(client, apx, db):
     ggd = await new_project(client, "GGD")
-    assert (await client.patch(f"/api/projects/{vlf['id']}", json={"key": None})).status_code == 409
-    assert (await client.patch(f"/api/projects/{ggd['id']}", json={"key": "VLF"})).status_code == 409
+    assert (await client.patch(f"/api/projects/{apx['id']}", json={"key": None})).status_code == 409
+    assert (await client.patch(f"/api/projects/{ggd['id']}", json={"key": "APX"})).status_code == 409
     res = await client.post(URL, json={"project": "GGD", "text": "x", "model": "nemotron"})
     assert res.status_code == 422
 
