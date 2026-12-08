@@ -20,6 +20,33 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/ingestors/` — External service data collectors
 - `src/dashboard/` — Next.js frontend (panelised)
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
+- `src/scout/` — Scout: web research with sources
+
+## Scout
+
+`POST /api/scout/research` with `{"question", "project"?, "sensitive"?}` searches SearXNG
+(`infra/searxng` on `127.0.0.1:8890`, see its README), reads the top 5 pages (text only, at most
+2 MB each, public addresses only), and has a model answer with numbered sources. It returns
+`{id, answer, sources, provider_used, offline}`, stores the report in `scout_reports`, and records
+`scout.research.completed` or `scout.research.failed` events (module `scout`, without the
+question). Same auth as the other endpoints.
+
+Models: `nvidia` (NVIDIA's OpenAI-compatible API, at most 30 requests a minute from this process)
+and `local` (Ollama at `127.0.0.1:11434`, `qwen3:14b` by default).
+
+- `sensitive: true` is fully offline: no search and no page fetches. The local model answers
+  from what it knows, with no sources, and the reply says so (`offline: true`).
+- Projects VLF and BAT still search the web, but only `local` summarizes: never `nvidia`.
+- Anything else tries `nvidia` first and falls back to `local` on an error or rate limit.
+
+Without `NVIDIA_API_KEY` and `NVIDIA_MODEL`, Scout uses only `local`. The settings are optional:
+`NVIDIA_API_KEY`, `NVIDIA_MODEL`, `SCOUT_SEARXNG_URL`, `SCOUT_OLLAMA_URL`, `SCOUT_LOCAL_MODEL`.
+
+Page text is untrusted data. The model gets no tools, and its answer is only stored and shown.
+
+In Telegram, Austin takes `/scout <question>` and `/scout private <question>` (offline, marked
+"Offline answer, no sources") and replies with the answer and up to 5 source links, split into
+several messages when long.
 
 ## Forge worker
 

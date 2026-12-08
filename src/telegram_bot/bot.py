@@ -39,6 +39,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/costs — cost summary\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge status — the last 5 change requests\n"
+        "/scout <question> — research a question on the web\n"
+        "/scout private <question> — offline: the local model only, no search\n"
         "/help — show this message"
     )
 
@@ -336,6 +338,79 @@ async def stop_forge_watch(app: Application):
         task.cancel()
 
 
+# ── Scout ─────────────────────────────────────────────────────────
+
+SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
+               "/scout private <question> — offline: the local model only, no search\n"
+               "(a first word of \"private\" always means offline)")
+SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
+# Longer than the API's own worst case: search, pages, NVIDIA, then the local model
+SCOUT_TIMEOUT_SECONDS = 400
+SCOUT_MAX_SOURCES = 5
+TELEGRAM_MAX_CHARS = 4096
+
+
+def split_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
+    """The text in pieces Telegram accepts, split at a blank line, line or space where it can."""
+    pieces = []
+    text = text.strip()
+    while len(text) > limit:
+        # The best break in the second half of the piece: a blank line, then a line, then a space
+        cut = next((at for sep in ("\n\n", "\n", " ")
+                    if (at := text.rfind(sep, limit // 2, limit + 1)) > 0), limit)
+        pieces.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        pieces.append(text)
+    return pieces
+
+
+def scout_reply(result: dict) -> str:
+    lines = [SCOUT_OFFLINE_MARK + "\n"] if result.get("offline") else []
+    lines.append(result.get("answer", "").strip())
+    sources = (result.get("sources") or [])[:SCOUT_MAX_SOURCES]
+    if sources:
+        lines.append("\nSources:")
+        lines += [f"[{n}] {s.get('title') or s['url']}\n{s['url']}"
+                  for n, s in enumerate(sources, 1)]
+    lines.append(f"\n(answered by {result.get('provider_used', 'unknown')})")
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    import httpx
+    message = update.effective_message
+    parts = (message.text or "").split(maxsplit=1)
+    question = parts[1].strip() if len(parts) == 2 else ""
+    # "private" as the first word, followed by any space or a line break (or ":" / ","), means
+    # offline. Splitting on spaces alone would send "private\n<question>" to the web.
+    words = question.split(maxsplit=1)
+    sensitive = bool(words) and words[0].rstrip(":,").lower() == "private"
+    if sensitive:
+        question = words[1].strip() if len(words) == 2 else ""
+    if not question:
+        await message.reply_text(SCOUT_USAGE)
+        return
+    await message.reply_text("Answering offline with the local model..." if sensitive
+                             else "Researching...")
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/scout/research", headers=_api_headers(),
+                                    json={"question": question, "sensitive": sensitive},
+                                    timeout=SCOUT_TIMEOUT_SECONDS)
+    except Exception as e:
+        logger.error("Scout request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return
+    if res.status_code != 200:
+        await message.reply_text(f"Scout failed ({res.status_code}): {_detail(res)}".strip())
+        return
+    # Plain text, no Markdown: the answer is built from web pages
+    for piece in split_message(scout_reply(res.json())):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
 @owner_only
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await cmd_start(update, context)
@@ -353,6 +428,8 @@ def build_app() -> Application:
            .post_init(start_forge_watch).post_shutdown(stop_forge_watch).build())
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("forge", cmd_forge))
+    # Research takes minutes: it must not hold up the other commands
+    app.add_handler(CommandHandler("scout", cmd_scout, block=False))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("projects", cmd_projects))
