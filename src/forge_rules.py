@@ -1,0 +1,50 @@
+"""Fixed lists and rules for event modules and Forge change requests.
+
+The database enforces the same lists with CHECK constraints; the transition rules live only here.
+"""
+
+# Which part of APEX an event belongs to
+MODULES = ("forge", "sentinel", "austin", "scout", "ledger", "scribe", "oracle", "nexus", "core")
+DEFAULT_MODULE = "core"
+
+CR_MODELS = ("claude", "nemotron", "local")
+CR_STATUSES = ("queued", "planning", "building", "review", "approved",
+               "merged", "rejected", "failed", "cancelled")
+
+# Allowed status changes. merged, rejected and cancelled are final; failed may be queued again.
+TRANSITIONS: dict[str, frozenset[str]] = {
+    "queued": frozenset({"planning", "rejected", "failed", "cancelled"}),
+    "planning": frozenset({"building", "rejected", "failed", "cancelled"}),
+    "building": frozenset({"review", "failed", "cancelled"}),
+    "review": frozenset({"approved", "rejected", "building", "failed", "cancelled"}),
+    "approved": frozenset({"merged", "failed", "cancelled"}),
+    "failed": frozenset({"queued"}),
+    "merged": frozenset(),
+    "rejected": frozenset(),
+    "cancelled": frozenset(),
+}
+FINISHED = frozenset({"merged", "rejected", "failed", "cancelled"})
+
+# Project keys whose repos are public: the only ones an outside model (nemotron) may work on
+PUBLIC_REPO_KEYS = frozenset({"APX", "VLF"})
+OUTSIDE_MODELS = frozenset({"nemotron"})
+
+PROJECT_KEY_PATTERN = r"^[A-Z]{2,5}$"
+
+
+def can_transition(current: str, new: str) -> bool:
+    return new in TRANSITIONS.get(current, frozenset())
+
+
+def model_refusal(model: str, project_key: str) -> str | None:
+    """Why this model may not work on this project, or None if it may."""
+    if model in OUTSIDE_MODELS and project_key not in PUBLIC_REPO_KEYS:
+        allowed = ", ".join(sorted(PUBLIC_REPO_KEYS))
+        return (f"model '{model}' may only be used on public repos ({allowed}); "
+                f"{project_key} is not one of them")
+    return None
+
+
+def sql_list(values) -> str:
+    """values as a SQL list of string literals, for CHECK constraints."""
+    return "(" + ", ".join(f"'{v}'" for v in values) + ")"

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import src.events as events_module
 from src.events import emit
+from src.forge_rules import MODULES
 from tests.conftest import PASSWORD, USERNAME
 from tests.test_projects import NOWHERE
 
@@ -32,7 +33,13 @@ async def test_emit_stores_every_field(db, project):
 async def test_emit_defaults(db):
     await emit("a.b", "api")
     (row,) = await rows(db)
-    assert (row["status"], row["payload"], row["project_id"]) == ("ok", {}, None)
+    assert (row["status"], row["payload"], row["project_id"], row["module"]) == ("ok", {}, None, "core")
+
+
+@pytest.mark.parametrize("module", MODULES)
+async def test_emit_stores_module(db, module):
+    assert (await emit("a.b", "api", module=module)).module == module
+    assert [r["module"] for r in await rows(db)] == [module]
 
 
 @pytest.mark.parametrize("bad", [
@@ -40,6 +47,7 @@ async def test_emit_defaults(db):
     {"actor": "x" * 51},                      # too long for the column
     {"payload": {"k": object()}},             # not JSON serialisable
     {"cost_usd": 10 ** 9},                    # numeric overflow
+    {"module": "nope"},                       # not a module
 ])
 async def test_emit_never_raises_on_bad_data(db, bad, caplog):
     assert await emit("a.b", "api", **bad) is None
@@ -74,6 +82,7 @@ async def test_login_events_never_record_secrets(anon, db):
         ("auth.login_failure", "error", USERNAME, {"reason": "bad_password"}),
         ("auth.login_success", "ok", USERNAME, {}),
     ]
+    assert {e["module"] for e in found} == {"core"}
     dump = str(found)
     for secret in ("typed-password-here", "wrong-secret", PASSWORD):
         assert secret not in dump
@@ -117,6 +126,7 @@ async def test_each_write_emits_one_event(client, db):
         ("project.deleted", {**apex, "name": "p"}),
     ]
     assert {e["source"] for e in found} == {"api"}
+    assert {e["module"] for e in found} == {"core"}
     assert [str(e["project_id"]) for e in found if e["kind"] != "idea.created"] == [created["id"]] * 7
     assert "secret note text" not in str(found)
 
@@ -152,10 +162,35 @@ async def test_post_event(client, project, db):
     {"kind": None}, {"source": None}, {"kind": ""}, {"kind": "k" * 51}, {"source": "s" * 31},
     {"target": "t" * 51}, {"actor": "a" * 51}, {"status": "s" * 21}, {"latency_ms": -1},
     {"cost_usd": -1}, {"cost_usd": 10000}, {"project_id": "nope"}, {"payload": [1]},
+    {"module": "nope"}, {"module": ""}, {"module": "Forge"},
 ])
 async def test_post_event_validation(client, change):
     res = await client.post("/api/events", json={"kind": "a.b", "source": "bot", **change})
     assert res.status_code == 422, res.text
+
+
+@pytest.mark.parametrize("body,module", [
+    ({"source": "bot"}, "austin"),
+    ({"source": "api"}, "core"),
+    ({"source": "forge"}, "core"),
+    ({"source": "bot", "module": "scout"}, "scout"),
+    ({"source": "api", "module": "forge"}, "forge"),
+    ({"source": "bot", "module": None}, "austin"),
+])
+async def test_post_event_module(client, db, body, module):
+    res = await client.post("/api/events", json={"kind": "a.b", **body})
+    assert res.status_code == 201 and res.json()["module"] == module
+    assert await db.fetchval("select module from events") == module
+
+
+async def test_list_filters_by_module(client):
+    for source, module in (("bot", None), ("api", "forge"), ("api", None)):
+        await client.post("/api/events", json={"kind": f"{source}.{module}", "source": source,
+                                               "module": module})
+    assert [e["kind"] for e in (await client.get("/api/events?module=austin")).json()] == ["bot.None"]
+    assert [e["kind"] for e in (await client.get("/api/events?module=forge")).json()] == ["api.forge"]
+    assert [e["kind"] for e in (await client.get("/api/events?module=core")).json()] == ["api.None"]
+    assert (await client.get("/api/events?module=nope")).status_code == 422
 
 
 async def test_post_event_unknown_project(client):

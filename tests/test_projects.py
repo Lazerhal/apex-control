@@ -94,3 +94,35 @@ async def test_omitted_amounts_are_left_alone(client, project):
     await client.patch(url, json={"monthly_cost_usd": 7})
     res = await client.patch(url, json={"goal": "g"})
     assert res.status_code == 200 and res.json()["monthly_cost_usd"] == 7
+
+
+# ── Project keys ──────────────────────────────────────────────────
+
+async def test_key_is_optional_and_can_be_set_changed_and_cleared(client, project):
+    assert project["key"] is None
+    url = f"/api/projects/{project['id']}"
+    assert (await client.patch(url, json={"key": "APX"})).json()["key"] == "APX"
+    assert (await client.patch(url, json={"key": "BAT"})).json()["key"] == "BAT"
+    assert (await client.patch(url, json={"key": None})).json()["key"] is None
+    res = await client.post("/api/projects", json={"name": "v", "type": "saas", "key": "VLF"})
+    assert res.status_code == 201 and res.json()["key"] == "VLF"
+
+
+@pytest.mark.parametrize("key", ["", "A", "ABCDEF", "apx", "AP1", "AP-X", " APX"])
+async def test_key_format(client, project, key):
+    assert (await client.post("/api/projects", json={"name": "v", "type": "saas", "key": key})
+            ).status_code == 422
+    assert (await client.patch(f"/api/projects/{project['id']}", json={"key": key})).status_code == 422
+
+
+async def test_key_is_unique_among_live_projects(client, project, db):
+    await client.patch(f"/api/projects/{project['id']}", json={"key": "APX"})
+    res = await client.post("/api/projects", json={"name": "two", "type": "saas", "key": "APX"})
+    assert res.status_code == 409 and "APX" in res.json()["detail"]
+    other = (await client.post("/api/projects", json={"name": "two", "type": "saas"})).json()
+    res = await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})
+    assert res.status_code == 409
+    assert await db.fetchval("select count(*) from projects where key = 'APX'") == 1
+    # A deleted project's key can be given to another
+    await client.delete(f"/api/projects/{project['id']}")
+    assert (await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})).status_code == 200

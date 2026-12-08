@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import pytest
@@ -16,7 +17,8 @@ def test_single_head():
 async def test_events_trigger_and_indexes_exist(db):
     assert await db.fetchval("select count(*) from pg_trigger where tgname = 'events_notify_insert'") == 1
     indexes = {r[0] for r in await db.fetch("select indexname from pg_indexes where tablename = 'events'")}
-    assert {"idx_events_created_at", "idx_events_project_created", "idx_events_kind"} <= indexes
+    assert {"idx_events_created_at", "idx_events_project_created", "idx_events_kind",
+            "idx_events_module_created"} <= indexes
 
 
 async def test_downgrade_to_base_and_upgrade_again(db):
@@ -29,6 +31,43 @@ async def test_downgrade_to_base_and_upgrade_again(db):
     assert up.returncode == 0, up.stderr
     from src.db.session import engine
     await engine.dispose()  # pooled connections must not reuse plans for dropped tables
+
+
+BEFORE_FORGE = "00ee6ed71560"
+
+
+async def test_forge_migration_backfills_modules_and_project_keys(db):
+    down = alembic("downgrade", BEFORE_FORGE)
+    try:
+        assert down.returncode == 0, down.stderr
+        names = ["APEX Control", "GearGame Daily", "DIY Cut List", "VoltForge", "Unrelated",
+                 "voltforge"]  # a second VoltForge, deleted: the live one still gets the key
+        for i, name in enumerate(names):
+            await db.execute(
+                "insert into projects (id, apex_id, name, type, stage, owner, deleted_at) "
+                "values (gen_random_uuid(), $1, $2, 'saas', 'live', 'o', $3)",
+                f"APEX-T-{i}", name, None if i < 5 else datetime.now(timezone.utc))
+        # Two live projects both called BAT: neither can have the key
+        for i in range(2):
+            await db.execute(
+                "insert into projects (id, apex_id, name, type, stage, owner) "
+                "values (gen_random_uuid(), $1, 'B.A.T.', 'saas', 'live', 'o')",
+                f"APEX-D-{i}")
+        for source in ("bot", "api", "forge"):
+            await db.execute("insert into events (id, kind, source) values (gen_random_uuid(), 'k', $1)",
+                             source)
+    finally:
+        up = alembic("upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    from src.db.session import engine
+    await engine.dispose()
+    modules = dict(await db.fetch("select source, module from events"))
+    assert modules == {"bot": "austin", "api": "core", "forge": "core"}
+    keys = dict(await db.fetch(
+        "select name, key from projects where deleted_at is null and name <> 'B.A.T.'"))
+    assert keys == {"APEX Control": "APX", "GearGame Daily": "GGD", "DIY Cut List": "DCL",
+                    "VoltForge": "VLF", "Unrelated": None}
+    assert await db.fetchval("select count(key) from projects where name = 'B.A.T.'") == 0
 
 
 def with_encoded_password(url: str) -> str:

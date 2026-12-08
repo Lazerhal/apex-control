@@ -23,6 +23,6 @@ async def create_note(project_id: uuid.UUID, data: NoteCreate, db: AsyncSession 
     db.add(note)
     await db.commit()
     await db.refresh(note)
-    await emit("note.created", "api", project_id=project_id,
+    await emit("note.created", "api", module="core", project_id=project_id,
                payload={"note_id": str(note.id), "note_source": note.source})
     return note

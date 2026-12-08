@@ -5,6 +5,7 @@ import uuid
 from typing import Optional
 
 from src.db.models import Event
+from src.forge_rules import DEFAULT_MODULE
 from src.db.session import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ async def _store(event: Event) -> None:
 async def emit(
     kind: str,
     source: str,
+    module: str = DEFAULT_MODULE,
     target: Optional[str] = None,
     project_id: Optional[uuid.UUID] = None,
     actor: Optional[str] = None,
@@ -32,12 +34,15 @@ async def emit(
 ) -> Optional[Event]:
     """Store one event in its own session. Never raises.
 
+    module says which part of APEX the event belongs to (see forge_rules.MODULES).
+
     Returns the stored event, or None if it could not be stored.
     """
     try:
         event = Event(
             kind=kind,
             source=source,
+            module=module,
             target=target,
             project_id=project_id,
             actor=actor,
@@ -49,5 +54,5 @@ async def emit(
         await asyncio.wait_for(_store(event), timeout=EMIT_TIMEOUT_SECONDS)
         return event
     except Exception:
-        logger.exception("Failed to emit event kind=%s source=%s", kind, source)
+        logger.exception("Failed to emit event kind=%s source=%s module=%s", kind, source, module)
         return None

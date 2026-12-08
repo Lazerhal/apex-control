@@ -1,0 +1,144 @@
+"""Forge change requests: a request to change one project, followed from queue to merge."""
+from datetime import datetime, timezone
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.api.schemas import (ChangeRequestCreate, ChangeRequestResponse, ChangeRequestUpdate,
+                             CRStatus, ProjectKey, SafeText)
+from src.auth import get_current_user_or_bot
+from src.db.models import ChangeRequest, Project
+from src.db.session import get_db
+from src.events import emit
+from src.forge_rules import FINISHED, can_transition, model_refusal
+
+router = APIRouter(prefix="/api/change-requests", tags=["change-requests"])
+
+
+def _response(cr: ChangeRequest, project_key: str) -> ChangeRequestResponse:
+    fields = {name: getattr(cr, name) for name in ChangeRequestResponse.model_fields
+              if name != "project_key"}
+    return ChangeRequestResponse(**fields, project_key=project_key)
+
+
+def _requester(user: dict) -> str:
+    return str(user.get("sub") or "unknown")[:100]
+
+
+async def _find(db: AsyncSession, ref: str, lock: bool = False) -> tuple[ChangeRequest, str]:
+    """The change request with this id or key (e.g. GGD-14), and its project's key. 404 if none."""
+    query = (select(ChangeRequest, Project.key)
+             .join(Project, Project.id == ChangeRequest.project_id)
+             .where(Project.deleted_at.is_(None)))
+    try:
+        query = query.where(ChangeRequest.id == uuid.UUID(ref))
+    except ValueError:
+        query = query.where(ChangeRequest.key == ref.upper())
+    if lock:
+        # Status changes to one request take turns, so each is checked against the latest status
+        query = query.with_for_update(of=ChangeRequest)
+    row = (await db.execute(query)).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Change request not found")
+    return row[0], row[1]
+
+
+async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, new: str,
+                         actor: str, changes: dict | None = None) -> ChangeRequestResponse:
+    old = cr.status
+    if new is not None and not can_transition(old, new):
+        raise HTTPException(status_code=409, detail=f"Cannot change status from {old} to {new}")
+    for field, value in (changes or {}).items():
+        setattr(cr, field, value)
+    if new is not None:
+        cr.status = new
+        cr.finished_at = datetime.now(timezone.utc) if new in FINISHED else None
+    await db.commit()
+    await db.refresh(cr)
+    if new is not None:
+        await emit("change_request.status_changed", "api", module="forge",
+                   project_id=cr.project_id, actor=actor[:50],
+                   status="error" if new == "failed" else "ok",
+                   payload={"change_request_id": str(cr.id), "key": cr.key,
+                            "from": old, "to": new})
+    return _response(cr, project_key)
+
+
+@router.post("", response_model=ChangeRequestResponse, status_code=status.HTTP_201_CREATED)
+async def create_change_request(data: ChangeRequestCreate, db: AsyncSession = Depends(get_db),
+                                user: dict = Depends(get_current_user_or_bot)):
+    # The lock makes creates for one project take turns, so two cannot pick the same number
+    project = (await db.execute(
+        select(Project).where(Project.key == data.project, Project.deleted_at.is_(None))
+        .with_for_update(key_share=True))).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"No project with key {data.project}")
+    if refusal := model_refusal(data.model, project.key):
+        raise HTTPException(status_code=422, detail=refusal)
+    # Counting this key's earlier requests too keeps numbers unique if a key moves to a project
+    prefix = f"{project.key}-"
+    last = (await db.execute(
+        select(func.max(ChangeRequest.number))
+        .where(or_(ChangeRequest.project_id == project.id,
+                   func.left(ChangeRequest.key, len(prefix)) == prefix))
+    )).scalar_one()
+    number = (last or 0) + 1
+    cr = ChangeRequest(key=f"{prefix}{number}", number=number, project_id=project.id,
+                       requested_by=_requester(user), text=data.text, model=data.model)
+    db.add(cr)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Change request number already taken; try again")
+    await db.refresh(cr)
+    await emit("change_request.created", "api", module="forge", project_id=project.id,
+               actor=cr.requested_by[:50],
+               payload={"change_request_id": str(cr.id), "key": cr.key, "model": cr.model,
+                        "to": cr.status})
+    return _response(cr, project.key)
+
+
+@router.get("", response_model=list[ChangeRequestResponse])
+async def list_change_requests(
+    status: CRStatus | None = None,
+    project: ProjectKey | None = None,
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    query = (select(ChangeRequest, Project.key)
+             .join(Project, Project.id == ChangeRequest.project_id)
+             .where(Project.deleted_at.is_(None)))
+    if status:
+        query = query.where(ChangeRequest.status == status)
+    if project:
+        query = query.where(Project.key == project)
+    query = query.order_by(ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(limit)
+    return [_response(cr, key) for cr, key in (await db.execute(query)).all()]
+
+
+@router.get("/{ref}", response_model=ChangeRequestResponse)
+async def get_change_request(ref: SafeText, db: AsyncSession = Depends(get_db)):
+    return _response(*await _find(db, ref))
+
+
+@router.patch("/{ref}", response_model=ChangeRequestResponse)
+async def update_change_request(ref: SafeText, data: ChangeRequestUpdate,
+                                db: AsyncSession = Depends(get_db),
+                                user: dict = Depends(get_current_user_or_bot)):
+    changes = data.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=422, detail="Nothing to change")
+    new = changes.pop("status", None)
+    cr, project_key = await _find(db, ref, lock=True)
+    return await _change_status(db, cr, project_key, new, _requester(user), changes)
+
+
+@router.post("/{ref}/cancel", response_model=ChangeRequestResponse)
+async def cancel_change_request(ref: SafeText, db: AsyncSession = Depends(get_db),
+                                user: dict = Depends(get_current_user_or_bot)):
+    cr, project_key = await _find(db, ref, lock=True)
+    return await _change_status(db, cr, project_key, "cancelled", _requester(user))
