@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import ClaudeRun, run_claude, run_command
+from src.forge_worker.runner import ClaudeRun, redact, run_claude, run_command
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,22 @@ EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
 MIN_CLAUDE_VERSION = (2, 1, 259)
 # Under the worktree root: one file per worktree the worker made, so it removes only its own
 OWNERS_DIR = ".owners"
+# Claude only edits files: the worker itself commits, pushes and opens the PR. These are added
+# to the deny rules of every run.
+WORKER_ONLY_DENY = ("Bash(git commit:*)", "Bash(git push:*)", "Bash(gh pr:*)")
+# A refused Bash command is excused only if it is plain && between publication commands the
+# worker runs itself, e.g. git add -A && git commit -m x && git push -u origin forge/APX-1.
+# Any other shell syntax (& ; | $( ` < > or a newline) could hide another command.
+PUBLICATION_COMMAND = re.compile(r"^(git\s+(add|commit|push)|gh\s+pr)(\s|$)")
+SHELL_SYNTAX = re.compile(r"[&;|<>`\n]|\$\(")
+# Never committed or pushed by the worker: it fails the request instead
+DO_NOT_COMMIT = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|[^/]*\.(pem|key|p12|pfx)"
+                         r"|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials[^/]*|\.netrc|\.pgpass)$")
+PR_URL = re.compile(r"https://[^\s/@]+/[^\s@]+/pull/(\d+)")
+MARKDOWN_LEAD = re.compile(r"^(#+\s+|[-*+>]\s+|\d+[.)]\s+)+")
+MARKDOWN_INLINE = re.compile(r"\*\*|__|`")
+CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
+MAX_TITLE_SUMMARY = 72
 
 
 @dataclass
@@ -86,6 +102,19 @@ class Worker:
         if tuple(map(int, found.groups())) < MIN_CLAUDE_VERSION:
             return (f"Claude Code {found.group(0)} is too old: the worker needs {need} or newer "
                     "(for --permission-prompts none)")
+        return None
+
+    async def git_identity_problem(self) -> str | None:
+        """Why the worker could not commit as the user it runs as, or None."""
+        for key in ("user.name", "user.email"):
+            try:
+                result = await run_command([self.settings.git_bin, "config", "--get", key],
+                                           str(Path.home()), self.settings.command_timeout_seconds)
+            except OSError as e:
+                return f"could not run {self.settings.git_bin}: {e}"
+            if not result.ok or not result.out.strip():
+                return (f"git has no {key} for the user the worker runs as, so it cannot commit; "
+                        f"set it with git config --global {key}")
         return None
 
     async def run_forever(self) -> None:
@@ -198,6 +227,9 @@ class Worker:
                 cr.branch, cr.worktree_path = job.branch, str(job.worktree)
             cr.status, cr.error = job.status, error
             await session.commit()
+        logger.info("Forge job %s claimed (model %s)", job.key, job.model)
+        if error:
+            logger.warning("Forge job %s failed: model %s is not supported", job.key, job.model)
         await self.status_event(job, "queued", job.status)
         if error:
             await self.event("forge.job_failed", job, "error", error=error)
@@ -228,6 +260,8 @@ class Worker:
                 logger.info("Forge job %s is now %s; Claude Code not started", job.key, status)
                 await self.finish(job, "failed", f"the request became {status} before Claude Code started")
                 return
+            logger.info("Forge job %s: starting Claude Code in %s on %s", job.key, job.worktree,
+                        job.branch)
             run = await run_claude(self.claude_args(run_rules), prompt, str(job.worktree),
                                    self.settings.timeout_minutes * 60,
                                    watch=lambda: self.wait_until_not_building(job))
@@ -252,7 +286,7 @@ class Worker:
         """Runs git; None if it worked, else what went wrong."""
         result = await run_command([self.settings.git_bin, *args], cwd,
                                    self.settings.command_timeout_seconds)
-        return None if result.ok else f"git {args[0]} failed: {result.message()}"
+        return None if result.ok else f"git {args[0]} failed (exit {result.code}): {result.message()}"
 
     async def current_status(self, job: Job) -> str | None:
         async with self.sessions() as session:
@@ -271,32 +305,36 @@ class Worker:
             if status != "building":
                 return str(status)
 
-    def load_rules(self) -> tuple[str, str | None]:
-        """The rules file's text, and why it cannot be trusted (or None).
-        Claude -p silently ignores a bad one."""
+    def load_rules(self) -> tuple[dict, str | None]:
+        """The rules file's contents, and why they cannot be trusted (or None).
+        Claude -p silently ignores a bad file."""
         path = self.settings.rules_file
         try:
-            text_ = path.read_text()
-            rules = json.loads(text_)
+            rules = json.loads(path.read_text())
         except FileNotFoundError:
-            return "", f"rules file {path} not found; Claude will not run without it"
+            return {}, f"rules file {path} not found; Claude will not run without it"
         except (OSError, ValueError) as e:
-            return "", f"rules file {path} could not be read as JSON ({e}); Claude will not run without it"
+            return {}, f"rules file {path} could not be read as JSON ({e}); Claude will not run without it"
         permissions = rules.get("permissions") if isinstance(rules, dict) else None
         if not isinstance(permissions, dict) or not all(
                 isinstance(permissions.get(k), list) for k in ("allow", "deny")):
-            return "", (f"rules file {path} has no permissions allow and deny lists; "
+            return {}, (f"rules file {path} has no permissions allow and deny lists; "
                         "Claude will not run without them")
-        return text_, None
+        return rules, None
 
-    def write_run_rules(self, rules: str) -> Path:
-        """The checked rules in a file of their own for one run; deleted after it."""
+    def write_run_rules(self, rules: dict) -> Path:
+        """The checked rules, plus the worker-only denials, in a file of their own for one run;
+        deleted after it."""
+        permissions = rules["permissions"]
+        run_rules = {**rules, "permissions": {
+            **permissions, "deny": [*permissions["deny"],
+                                    *(d for d in WORKER_ONLY_DENY if d not in permissions["deny"])]}}
         # Next to the original: Claude Code reads rule paths that start with one / as relative
         # to the settings file's folder. mkstemp makes it readable only by us.
         fd, name = tempfile.mkstemp(prefix=".forge-rules-", suffix=".json",
                                     dir=self.settings.rules_file.parent)
         with os.fdopen(fd, "w") as f:
-            f.write(rules)
+            json.dump(run_rules, f, indent=2)
         return Path(name)
 
     # ── Worktrees the worker owns ─────────────────────────────────
@@ -461,9 +499,10 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
 - Work only in this worktree and on branch {job.branch}. Do not switch branches.
 - Never read, print or edit .env files, tokens or other secrets.
 - Keep the change small. Run the project's build or tests if they exist and fix failures.
-- For a large change (security, auth, database or more than ~200 changed lines), run /code-review on the diff before opening the PR and fix what it finds.
-- When done: commit, push with `git push -u origin {job.branch}`, and open a PR against {job.base_branch} with `gh pr create`. Put {job.key} at the start of the PR title.
+- For a large change (security, auth, database or more than ~200 changed lines), run /code-review on the diff before you finish and fix what it finds.
+- Only edit files. Do not run git add, git commit, git push or gh pr: when you finish, the Forge worker commits your changes, pushes {job.branch} and opens the PR against {job.base_branch}.
 - Never merge and never deploy.
+- End with a short final message. Its first line is a one-line summary of the change, under 70 characters: it becomes the commit and PR title. Put any details after it.
 - Nobody can answer questions or approve commands while you run. If a command is refused, do not work around it: finish what you can and name the refused command in your last message.
 
 # The project's CLAUDE.md
@@ -492,7 +531,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         problems = []
         if run.timed_out:
             problems.append(f"timed out after {s.timeout_minutes:g} minutes")
-        if denials := run.denials:
+        # Refusing a commit, push or PR is expected: the worker does those itself next
+        if denials := [d for d in run.denials if not self.worker_only(d)]:
             problems.append(f"needs approval in headless mode: {', '.join(denials)} "
                             f"(add to the allow rules in {s.rules_file} if safe)")
         if run.hit_turn_cap:
@@ -500,17 +540,95 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         if not problems and not run.succeeded:
             problems.append(f"Claude Code failed (exit code {run.exit_code}): {run.summary}")
         fields = {"turns_used": run.turns}
-        pr = await self.find_pr(job)
-        if isinstance(pr, tuple):
-            fields["pr_url"], fields["pr_number"] = pr
-        elif isinstance(pr, str):
-            problems.append(pr)
-        elif not problems:
-            problems.append(f"Claude Code finished without opening a PR: {run.summary}")
         if problems:
             await self.finish(job, "failed", "; ".join(problems), **fields)
-        else:
-            await self.finish(job, "review", None, **fields)
+            return
+        pr = await self.publish(job, run)
+        if isinstance(pr, str):
+            await self.finish(job, "failed", pr, **fields)
+            return
+        fields["pr_url"], fields["pr_number"] = pr
+        await self.finish(job, "review", None, **fields)
+
+    @staticmethod
+    def worker_only(denial: str) -> bool:
+        """Whether a refused Bash(...) command only did what the worker does itself."""
+        if not (denial.startswith("Bash(") and denial.endswith(")")):
+            return False
+        command = denial[5:-1]
+        if SHELL_SYNTAX.search(command.replace("&&", " ")):
+            return False
+        parts = [part.strip() for part in command.split("&&")]
+        return all(PUBLICATION_COMMAND.match(part) for part in parts)
+
+    @staticmethod
+    def title(job: Job, run: ClaudeRun) -> str:
+        """<KEY>: <short summary>, from the first line of Claude's whole last message (never its
+        error output), or else of the request."""
+        last = (run.result or {}).get("result")
+        for source in (last if isinstance(last, str) else "", job.text):
+            for line in source.splitlines():
+                line = MARKDOWN_INLINE.sub("", MARKDOWN_LEAD.sub("", line.strip())).strip()
+                if line:
+                    if len(line) > MAX_TITLE_SUMMARY:
+                        line = line[:MAX_TITLE_SUMMARY - 3].rsplit(" ", 1)[0] + "..."
+                    return f"{job.key}: {line}"
+        return f"{job.key}: change request"
+
+    async def publish(self, job: Job, run: ClaudeRun) -> tuple[str, int] | str:
+        """Commits Claude's changes, pushes the branch and opens the PR: (url, number), or why
+        it could not. Each step is its own git or gh call, never a shell."""
+        git, cwd, limit = self.settings.git_bin, str(job.worktree), self.settings.command_timeout_seconds
+        if problem := await self.git("add", "-A", cwd=cwd):
+            return problem
+        staged = await run_command([git, "diff", "--cached", "--name-only", "-z"], cwd, limit)
+        ahead = await run_command([git, "rev-list", "--count", f"origin/{job.base_branch}..HEAD"],
+                                  cwd, limit)
+        if not staged.ok or not ahead.ok:
+            return f"could not see what Claude Code changed: {(staged if not staged.ok else ahead).message()}"
+        files = [name for name in staged.out.split("\0") if name]
+        # Claude should not commit, but a commit it made some other way is still its work
+        if not files and ahead.out.strip() == "0":
+            return f"Claude Code finished without changing any files: {run.summary}"
+        # Every file any outgoing commit touches, not only the end result: a file added in one
+        # commit and removed in the next would still be pushed
+        committed = await run_command([git, "log", "--format=", "--name-only", "-z",
+                                       f"origin/{job.base_branch}..HEAD"], cwd, limit)
+        if not committed.ok:
+            return f"git log failed (exit {committed.code}): {committed.message()}"
+        outgoing = {name.strip("\n") for name in committed.out.split("\0")} | set(files)
+        if blocked := sorted(name for name in outgoing if name and DO_NOT_COMMIT.search(name)):
+            return (f"refusing to commit or push files that look like secrets: {', '.join(blocked)}; "
+                    f"nothing was committed or pushed. Check {job.worktree} by hand")
+        title = self.title(job, run)
+        if files and (problem := await self.git("commit", "-q", "-m", title, "-m", CO_AUTHOR, cwd=cwd)):
+            return problem
+        if problem := await self.git("push", "-u", "origin", job.branch, cwd=cwd):
+            return f"{problem}; the commit is in {job.worktree}"
+        listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
+            f"\n- ... and {len(files) - 50} more" if len(files) > 50 else "")
+        body = (f"Forge change request {job.key}.\n\n## The request\n\n{job.text}\n\n"
+                f"## What Claude Code did\n\n{run.summary or '(no summary)'}\n\n"
+                f"## Files committed by the worker\n\n{listed or '(committed by Claude)'}\n\n"
+                "🤖 Built by the Forge worker with [Claude Code](https://claude.com/claude-code)")
+        # A file, not --body: a long request would pass the argument size limit
+        fd, body_file = tempfile.mkstemp(prefix="forge-pr-body-", suffix=".md")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(body)
+            created = await run_command(
+                [self.settings.gh_bin, "pr", "create", "--base", job.base_branch, "--head",
+                 job.branch, "--title", title, "--body-file", body_file], cwd, limit)
+        finally:
+            os.unlink(body_file)
+        if not created.ok:
+            return (f"gh pr create failed (exit {created.code}): {created.message()}; {job.branch} is already pushed to "
+                    "origin: open the PR by hand, or delete the remote and local branch before "
+                    "queueing the request again")
+        if found := PR_URL.search(created.out):
+            return found.group(0), int(found.group(1))
+        pr = await self.find_pr(job)  # gh said something else: look the PR up
+        return pr if pr is not None else f"gh pr create said {created.out.strip()[:200]!r}, but no open PR was found"
 
     async def finish(self, job: Job, new: str, error: str | None, **fields) -> None:
         """Records the outcome, unless someone else changed the request's status meanwhile."""
@@ -530,6 +648,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             cr.status, cr.error = new, error
             cr.finished_at = datetime.now(timezone.utc) if new in FINISHED else None
             await session.commit()
+        if new == "review":
+            logger.info("Forge job %s: in review, PR #%s", job.key, fields.get("pr_number"))
+        else:
+            # The reason can hold git's or gh's output: logged only redacted and cut short
+            logger.warning("Forge job %s %s: %s", job.key, new, redact(error or ""))
         await self.status_event(job, "building", new)
         turns = fields.get("turns_used")
         if new == "review":

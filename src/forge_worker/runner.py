@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -15,6 +16,26 @@ LINE_LIMIT = 32 * 1024 * 1024
 STOP_GRACE_SECONDS = 10
 READ_GRACE_SECONDS = 5
 EXIT_POLL_SECONDS = 0.2
+
+
+# What redact() hides: credentials in URLs, known token formats, and secret-looking assignments
+_REDACT = (
+    (re.compile(r"(\w+://)[^\s/@]+@"), r"\1[redacted]@"),
+    (re.compile(r"\b(gh[pousr]_|github_pat_|glpat-|xox[abpr]-|sk-(ant-)?)[\w-]{8,}"), "[redacted]"),
+    (re.compile(r"(?i)\b(bearer|token|basic)\s+[\w.~+/=-]{8,}"), r"\1 [redacted]"),
+    (re.compile(r"(?i)\b([\w-]*(token|secret|passw(or)?d|api[_-]?key|authorization)[\w-]*)(\s*[=:]\s*)\S+"),
+     r"\1\4[redacted]"),
+    # Long opaque strings (not paths: no / or .), e.g. an unknown token format
+    (re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"), "[redacted]"),
+)
+MAX_LOGGED = 500
+
+
+def redact(text: str) -> str:
+    """Text from a child process (stderr, gh output) made safe to log: tokens hidden, cut short."""
+    for pattern, replacement in _REDACT:
+        text = pattern.sub(replacement, text)
+    return text[:MAX_LOGGED]
 
 
 def child_env() -> dict[str, str]:
