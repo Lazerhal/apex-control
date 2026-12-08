@@ -2,6 +2,8 @@ Built and run by APEX.
 
 # apex-control
 
+Requests come in through Telegram.
+
 The main APEX application. Contains the FastAPI backend, Next.js dashboard, background workers, APScheduler, Telegram bot, model router, doc engine, machine control, UPS safety, and integration ingestors.
 
 **See [apex-core](https://github.com/Lazerhal/apex-core) for shared schemas and tooling.**
