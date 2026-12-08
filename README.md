@@ -24,6 +24,16 @@ worktree and `forge/<KEY>-<n>` branch from fresh `origin/<primary branch>`, runs
 it under the rules in `~/repos/.claude/settings.json`, and moves the request to `review` when a
 PR is open or `failed` with the reason. `nemotron` and `local` are not supported yet.
 
+Claude only edits files: each run's rules also deny `git commit`, `git push` and `gh pr`. When
+Claude finishes successfully, the worker itself runs `git add -A`, `git commit` (titled
+`<KEY>: <summary>`, from the first line of Claude's last message), `git push -u origin
+forge/<KEY>` and `gh pr create`, each as its own command with no shell. No changes means
+`failed`, and so does a staged file that looks like a secret (`.env*`, `*.pem`, `*.key`,
+`credentials*` and the like): nothing is committed. It commits as the user it runs as, so that
+user needs `git config --global user.name` and `user.email`; the worker checks this on start,
+next to the Claude Code version, and the repo's git hooks run on its commit. Claims, Claude starts, outcomes and failures are logged to the journal with the
+request key.
+
 It reads only its own `FORGE_*` settings (see `infra/forge-worker.env.example`), never `.env`.
 Its worktrees go in `~/forge-worktrees/worker/`, apart from interactive Forge worktrees, and it
 removes only worktrees it made itself, and only when they are clean and hold no commits beyond

@@ -4,6 +4,7 @@ Claude Code and gh are fake scripts that follow a plan file; git is real, agains
 """
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -33,6 +34,10 @@ if plan.get("version"):
     sys.exit(plan.get("exit", 0))
 with open(here / "claude_calls.jsonl", "a") as f:
     f.write(json.dumps(call) + "\\n")
+for name, content in plan.get("write", {{}}).items():
+    pathlib.Path(name).write_text(content)
+if plan.get("run"):
+    subprocess.run(plan["run"], check=False, capture_output=True)
 if plan.get("child"):
     child = subprocess.Popen(["sleep", "300"])
     (here / "child.pid").write_text(str(child.pid))
@@ -47,8 +52,15 @@ FAKE_GH = """#!{python}
 import json, os, pathlib, sys
 here = pathlib.Path(__file__).parent
 plan = json.loads((here / "gh_plan.json").read_text())
+call = {{"argv": sys.argv[1:], "cwd": os.getcwd()}}
+if "--body-file" in sys.argv:
+    call["body"] = pathlib.Path(sys.argv[sys.argv.index("--body-file") + 1]).read_text()
 with open(here / "gh_calls.jsonl", "a") as f:
-    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
+    f.write(json.dumps(call) + "\\n")
+if sys.argv[1:3] == ["pr", "create"]:
+    sys.stdout.write(plan.get("create_out", "https://github.com/Lazerhal/apex-control/pull/7\\n"))
+    sys.stderr.write(plan.get("create_err", ""))
+    sys.exit(plan.get("create_exit", 0))
 sys.stdout.write(plan.get("out", "[]"))
 sys.stderr.write(plan.get("err", ""))
 sys.exit(plan.get("exit", 0))
@@ -78,9 +90,12 @@ class Fakes:
     def __init__(self, bin_dir: Path):
         self.bin = bin_dir
 
-    def claude(self, lines=None, **plan):
+    def claude(self, lines=None, write=None, **plan):
+        """write: files Claude edits in its worktree; by default one, so there is a change."""
         lines = [assistant(1), assistant(2), result()] if lines is None else lines
-        (self.bin / "claude_plan.json").write_text(json.dumps({"lines": lines, **plan}))
+        write = {"forge-change.txt": "changed\n"} if write is None else write
+        (self.bin / "claude_plan.json").write_text(json.dumps({"lines": lines, "write": write,
+                                                                **plan}))
 
     def gh(self, out=PR, **plan):
         (self.bin / "gh_plan.json").write_text(json.dumps({"out": json.dumps(out), **plan}))
@@ -88,6 +103,15 @@ class Fakes:
     def calls(self, name="claude"):
         path = self.bin / f"{name}_calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.fixture(autouse=True)
+def git_identity(tmp_path, monkeypatch):
+    """The worker commits as whoever runs it: give the test runs a git identity."""
+    config = tmp_path / "xdg" / "git" / "config"
+    config.parent.mkdir(parents=True)
+    config.write_text("[user]\n\tname = Forge Test\n\temail = forge@example.com\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent.parent))
 
 
 @pytest.fixture
@@ -214,9 +238,11 @@ async def test_builds_a_request_into_a_pr(client, apx, worker, fakes, repo, sett
     pairs = {argv[i]: argv[i + 1] for i in range(len(argv) - 1)}
     assert pairs["--permission-mode"] == "acceptEdits"
     assert pairs["--permission-prompts"] == "none"
-    # A per-run copy of the rules that were checked, gone once the run is over
+    # A per-run copy of the rules that were checked, plus the worker-only denials, gone once
+    # the run is over
     assert pairs["--settings"] != str(settings.rules_file)
-    assert call["settings_text"] == settings.rules_file.read_text()
+    assert json.loads(call["settings_text"]) == {"permissions": {
+        "allow": [], "deny": ["Bash(git commit:*)", "Bash(git push:*)", "Bash(gh pr:*)"]}}
     assert not Path(pairs["--settings"]).exists()
     assert pairs["--setting-sources"] == "user"
     assert pairs["--max-turns"] == "40"
@@ -224,10 +250,26 @@ async def test_builds_a_request_into_a_pr(client, apx, worker, fakes, repo, sett
     assert argv == worker.claude_args(Path(pairs["--settings"]))[1:]  # exactly the command tested above
     prompt = call["stdin"]
     for expected in ("APX-1", "Add a health check button", "forge/APX-1", "Always run the tests.",
-                     "Built the queue", "Write the worker", "gh pr create", "Never merge"):
+                     "Built the queue", "Write the worker", "Never merge", "Only edit files",
+                     "Do not run git add, git commit, git push or gh pr", "one-line summary"):
         assert expected in prompt
-    (gh_call,) = fakes.calls("gh")
-    assert gh_call["argv"][:4] == ["pr", "list", "--head", "forge/APX-1"]
+
+    # The worker committed Claude's edit, pushed the branch and opened the PR itself
+    assert git("log", "-1", "--format=%B", "forge/APX-1", cwd=repo["origin"]) == (
+        "APX-1: All done\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+    assert git("show", "--name-only", "--format=", "forge/APX-1", cwd=repo["origin"]) == (
+        "forge-change.txt")
+    assert git("rev-parse", "--abbrev-ref", "@{upstream}", cwd=worktree) == "origin/forge/APX-1"
+    assert git("status", "--porcelain", cwd=worktree) == ""
+    (create,) = fakes.calls("gh")  # the PR number comes from what gh pr create printed
+    args = create["argv"]
+    assert args[:2] == ["pr", "create"] and create["cwd"] == str(worktree)
+    pairs = {args[i]: args[i + 1] for i in range(2, len(args) - 1, 2)}
+    assert (pairs["--base"], pairs["--head"], pairs["--title"]) == (
+        "main", "forge/APX-1", "APX-1: All done")
+    for expected in ("Add a health check button", "All done", "- `forge-change.txt`"):
+        assert expected in create["body"]
+    assert not Path(pairs["--body-file"]).exists()
 
     events = await worker_events(db)
     assert [(e["kind"], e["payload"].get("to")) for e in events] == [
@@ -252,8 +294,9 @@ async def test_worktree_starts_from_fresh_origin(client, apx, worker, repo, sett
     git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
     await new_cr(client)
     await worker.run_once()
-    head = git("rev-parse", "HEAD", cwd=settings.worktree_root / "APX-1")
-    assert head == git("rev-parse", "HEAD", cwd=repo["seed"])
+    # The worker's own commit sits on top of the fresh main
+    base = git("rev-parse", "HEAD~1", cwd=settings.worktree_root / "APX-1")
+    assert base == git("rev-parse", "HEAD", cwd=repo["seed"])
 
 
 async def test_children_get_no_worker_settings(client, apx, worker, fakes, monkeypatch):
@@ -306,17 +349,125 @@ async def failed_with(db, *phrases, key="APX-1"):
     return row
 
 
-async def test_no_pr_is_a_failure(client, apx, worker, fakes, db):
-    fakes.gh(out=[])
+async def test_no_changes_is_a_failure(client, apx, worker, fakes, repo, db):
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
-    row = await failed_with(db, "without opening a PR", "All done")
+    row = await failed_with(db, "finished without changing any files", "All done")
     assert row["turns_used"] == 3 and row["pr_url"] is None
+    assert fakes.calls("gh") == []
+    assert "forge/APX-1" not in git("branch", "--list", cwd=repo["origin"])
+
+
+async def test_a_push_failure_fails_the_request(client, apx, worker, fakes, repo, db):
+    # Claude edits, and meanwhile the remote goes away (the worktree shares the clone's config)
+    fakes.claude(run=["git", "remote", "set-url", "origin", "/nowhere/at/all.git"])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "git push failed")
+    assert fakes.calls("gh") == []
+
+
+async def test_a_refusal_chained_with_a_commit_is_still_reported(client, apx, worker, fakes, db):
+    chained = "npm install left-pad && npm test && git commit -am x"
+    fakes.claude(lines=[result(denials=[{"tool_name": "Bash", "tool_input": {"command": chained}}])])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "needs approval in headless mode", "npm install left-pad")
+    assert fakes.calls("gh") == []
+
+
+@pytest.mark.parametrize("denial,excused", [
+    ("Bash(git add -A && git commit -m x && git push -u origin b | tail -3 && gh pr create)", True),
+    ("Bash(git push)", True),
+    ("Bash(npm test && git commit -am x)", False),
+    ('Bash(echo "git push later")', False),
+    ("Bash(git reset --hard; git push)", False),
+    ("Write(/etc/passwd)", False),
+    ("Bash", False),
+])
+def test_which_refusals_the_worker_excuses(denial, excused):
+    assert Worker.worker_only(denial) is excused
+
+
+async def test_secret_looking_files_are_never_committed(client, apx, worker, fakes, repo, settings,
+                                                         db):
+    fakes.claude(write={"README.md": "changed\n", ".env.test": "TOKEN=x\n"})
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "refusing to commit files that look like secrets: .env.test",
+                      "nothing was committed")
+    assert fakes.calls("gh") == []
+    assert git("rev-list", "--count", "origin/main..HEAD", cwd=settings.worktree_root / "APX-1") == "0"
+    assert "forge/APX-1" not in git("branch", "--list", cwd=repo["origin"])
+
+
+@pytest.mark.parametrize("name,secret", [
+    (".env", True), (".env.local", True), ("config/.env.prod", True), ("certs/server.pem", True),
+    ("deploy.key", True), ("id_ed25519", True), ("credentials.json", True), (".netrc", True),
+    (".env.example", False), ("infra/forge-worker.env.example", False), ("README.md", False),
+    ("src/keyboard.py", False), ("environment.md", False)])
+def test_secret_file_names(name, secret):
+    assert bool(worker_module.SECRET_FILE.search(name)) is secret
+
+
+async def test_a_commit_claude_made_itself_is_still_published(client, apx, worker, fakes, repo,
+                                                               settings, db):
+    # e.g. through a form the deny rules do not match, like git -C . commit; nothing left to stage
+    fakes.claude(write={},
+                 run=["git", "-c", "user.name=c", "-c", "user.email=c@example.com", "-C", ".",
+                      "commit", "-q", "--allow-empty", "-m", "Claude's own commit"])
+    await new_cr(client)
+    await worker.run_once()
+    row = await cr_row(db)
+    assert (row["status"], row["pr_number"]) == ("review", 7)
+    assert git("log", "-1", "--format=%s", "forge/APX-1", cwd=repo["origin"]) == "Claude's own commit"
+    assert "(committed by Claude)" in fakes.calls("gh")[0]["body"]
+
+
+async def test_a_gh_failure_after_the_push_says_the_branch_is_pushed(client, apx, worker, fakes, db):
+    fakes.gh(create_exit=1, create_err="gh: not authenticated")
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "forge/APX-1 is already pushed to origin")
+
+
+async def test_refused_commit_push_or_pr_is_not_a_failure(client, apx, worker, fakes, db):
+    # As in APX-2: Claude tried to publish its own work. The worker does that instead.
+    chained = "git add -A && git commit -m x && git push -u origin forge/APX-1 | tail -3 && gh pr create"
+    denials = [{"tool_name": "Bash", "tool_input": {"command": chained}},
+               {"tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}}]
+    fakes.claude(lines=[result(denials=denials)])
+    await new_cr(client)
+    await worker.run_once()
+    row = await cr_row(db)
+    assert (row["status"], row["error"], row["pr_number"]) == ("review", None, 7)
+
+
+@pytest.mark.parametrize("summary,title", [
+    ("Add the APEX line to README\n\nDetails follow.", "APX-1: Add the APEX line to README"),
+    ("## **Added** the line\nmore", "APX-1: Added the line"),
+    ("\n\n- Tidy up\n", "APX-1: Tidy up"),
+    ("**Fix** the `--verbose` flag", "APX-1: Fix the --verbose flag"),
+    ("->-free parser", "APX-1: ->-free parser"),
+    ("word " * 30, "APX-1: " + ("word " * 13).strip() + "..."),
+    ("", "APX-1: Add a button"),  # nothing from Claude: the request's first line
+    (None, "APX-1: Add a button"),
+])
+def test_commit_and_pr_title(summary, title):
+    from src.forge_worker.runner import ClaudeRun
+    from src.forge_worker.worker import Job
+    job = Job(id=None, key="APX-1", text="Add a button\nwith details", model="claude",
+              status="building", project_id=None, project_key="APX", local_path=None,
+              base_branch="main", branch="forge/APX-1", worktree=Path("."), handoff=None)
+    # Never the error output, and never a cut-down summary: the whole last message
+    run = ClaudeRun(result={"result": summary}, stderr="Warning: something")
+    assert Worker.title(job, run) == title
+    assert len(Worker.title(job, run)) <= len("APX-1: ") + 72
 
 
 async def test_turn_cap(client, apx, worker, fakes, db):
     fakes.claude(lines=[assistant(1), result("error_max_turns", turns=40, is_error=True)])
-    fakes.gh(out=[])
     await new_cr(client)
     await worker.run_once()
     row = await failed_with(db, "turn cap (40 turns)")
@@ -358,22 +509,29 @@ async def test_command_needing_approval_is_a_failure_that_names_it(client, apx, 
                             "Bash(npm install left-pad), WebFetch(https://x.test)",
                             str(settings.rules_file))
     assert row["error"].count("left-pad") == 1
-    assert row["pr_url"] == PR[0]["url"]  # the PR it did open is still recorded
+    assert row["pr_url"] is None and fakes.calls("gh") == []  # nothing published
 
 
 async def test_claude_crash(client, apx, worker, fakes, db):
     fakes.claude(lines=[], exit=2, stderr="Error: not logged in")
-    fakes.gh(out=[])
     await new_cr(client)
     await worker.run_once()
     await failed_with(db, "exit code 2", "not logged in")
 
 
 async def test_gh_failure(client, apx, worker, fakes, db):
-    fakes.gh(out=[], exit=1, err="gh: not authenticated")
+    fakes.gh(create_exit=1, create_err="gh: not authenticated")
     await new_cr(client)
     await worker.run_once()
-    await failed_with(db, "could not look up the PR", "not authenticated")
+    await failed_with(db, "gh pr create failed", "not authenticated")
+
+
+async def test_pr_lookup_failure(client, apx, worker, fakes, db):
+    # gh pr create printed no URL, and looking the PR up fails
+    fakes.gh(out=[], exit=1, err="gh: rate limited", create_out="Created\n")
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "could not look up the PR", "rate limited")
 
 
 @pytest.mark.parametrize("model", ["nemotron", "local"])
@@ -384,6 +542,42 @@ async def test_other_models_not_yet_supported(client, apx, worker, fakes, settin
     assert fakes.calls() == [] and not settings.worktree_root.exists()
     assert [e["kind"] for e in await worker_events(db)] == [
         "change_request.status_changed", "forge.job_failed"]
+
+
+async def test_claim_launch_outcome_and_failure_are_logged(client, apx, worker, fakes, caplog):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    await new_cr(client)
+    await worker.run_once()
+    lines = [r.getMessage() for r in caplog.records if r.name == "src.forge_worker.worker"]
+    assert lines[0] == "Forge job APX-1 claimed (model claude)"
+    assert lines[1].startswith("Forge job APX-1: starting Claude Code in ")
+    assert lines[-1] == f"Forge job APX-1: in review, {PR[0]['url']}"
+    caplog.clear()
+    fakes.claude(write={})
+    await new_cr(client)
+    await worker.run_once()
+    failed = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert failed[-1].getMessage().startswith("Forge job APX-2 failed: Claude Code finished without changing any files")
+
+
+async def test_a_failure_before_claude_is_logged_with_its_reason(client, worker, fakes, db, caplog):
+    # As with APX-1: no local_path
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    await new_project(client, "APX")
+    await new_cr(client)
+    await worker.run_once()
+    lines = [r.getMessage() for r in caplog.records if r.name == "src.forge_worker.worker"]
+    assert lines == ["Forge job APX-1 claimed (model claude)",
+                     "Forge job APX-1 failed: project APX has no local git checkout (local_path) "
+                     "to work from"]
+
+
+@pytest.mark.parametrize("model", ["nemotron"])
+async def test_an_unsupported_model_is_logged(client, apx, worker, caplog, model):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    await new_cr(client, model=model)
+    await worker.run_once()
+    assert "Forge job APX-1 failed: model 'nemotron' is not yet supported" in caplog.text
 
 
 async def test_project_without_local_path(client, worker, fakes, db):
@@ -428,7 +622,7 @@ async def test_unexpected_error_still_ends_the_job(client, apx, worker, db, monk
 
 async def test_a_failed_request_queued_again_starts_from_scratch(client, apx, worker, fakes,
                                                                  repo, settings, db):
-    fakes.gh(out=[])
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
     worktree = settings.worktree_root / "APX-1"
@@ -439,13 +633,13 @@ async def test_a_failed_request_queued_again_starts_from_scratch(client, apx, wo
     git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
     res = await client.patch(f"{URL}/APX-1", json={"status": "queued"})
     assert res.status_code == 200 and res.json()["error"] is None
-    fakes.gh()
+    fakes.claude()
     await worker.run_once()
     row = await cr_row(db)
     assert (row["status"], row["error"], row["pr_number"]) == ("review", None, 7)
     assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree) == "forge/APX-1"
-    head = git("rev-parse", "HEAD", cwd=worktree)
-    assert head != first_head and head == git("rev-parse", "HEAD", cwd=repo["seed"])
+    base = git("rev-parse", "HEAD~1", cwd=worktree)  # under the worker's own commit
+    assert base != first_head and base == git("rev-parse", "HEAD", cwd=repo["seed"])
 
 
 async def requeue(client):
@@ -454,7 +648,7 @@ async def requeue(client):
 
 
 async def test_a_retry_leaves_uncommitted_work_alone(client, apx, worker, fakes, settings, db):
-    fakes.gh(out=[])
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
     worktree = settings.worktree_root / "APX-1"
@@ -468,7 +662,7 @@ async def test_a_retry_leaves_uncommitted_work_alone(client, apx, worker, fakes,
 
 async def test_a_retry_keeps_commits_the_earlier_attempt_made(client, apx, worker, fakes,
                                                               settings, db):
-    fakes.gh(out=[])
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
     worktree = settings.worktree_root / "APX-1"
@@ -483,7 +677,7 @@ async def test_a_retry_keeps_commits_the_earlier_attempt_made(client, apx, worke
 
 async def test_a_retry_checks_a_branch_without_its_worktree_against_the_base(
         client, apx, worker, fakes, repo, settings, db):
-    fakes.gh(out=[])
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
     worktree = settings.worktree_root / "APX-1"
@@ -503,12 +697,12 @@ async def test_a_retry_checks_a_branch_without_its_worktree_against_the_base(
 
 async def test_a_retry_cleans_up_a_branch_without_its_worktree_when_it_has_no_work(
         client, apx, worker, fakes, repo, settings, db):
-    fakes.gh(out=[])
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
     git("worktree", "remove", str(settings.worktree_root / "APX-1"), cwd=repo["local"])
     await requeue(client)
-    fakes.gh()
+    fakes.claude()
     await worker.run_once()
     assert (await cr_row(db))["status"] == "review"
 
@@ -523,7 +717,7 @@ async def test_a_branch_the_worker_did_not_make_is_explained(client, apx, worker
 
 async def test_a_retry_leaves_a_worktree_on_another_branch_alone(client, apx, worker, fakes,
                                                                  settings, db):
-    fakes.gh(out=[])
+    fakes.claude(write={})
     await new_cr(client)
     await worker.run_once()
     worktree = settings.worktree_root / "APX-1"
@@ -551,10 +745,10 @@ async def test_a_retry_never_removes_a_worktree_the_worker_did_not_make(client, 
 
 
 async def test_retry_after_a_pr_was_opened_is_refused(client, apx, worker, fakes, db):
-    denial = {"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}
-    fakes.claude(lines=[result(denials=[denial])])
+    fakes.claude(write={})
     await new_cr(client)
-    await worker.run_once()  # fails, but its PR is recorded
+    await worker.run_once()  # fails
+    await db.execute("update change_requests set pr_url = $1, pr_number = 7", PR[0]["url"])
     for _ in range(2):  # and every later retry is refused too
         await requeue(client)
         await worker.run_once()
@@ -609,7 +803,10 @@ def test_only_the_start_of_a_long_claude_md_is_read(tmp_path, monkeypatch):
 
 async def test_claude_runs_with_the_rules_that_were_checked(client, apx, worker, fakes, settings,
                                                             monkeypatch):
-    checked = settings.rules_file.read_text()
+    settings.rules_file.write_text(json.dumps({
+        "permissions": {"allow": ["Bash(npm test)"], "deny": ["Bash(git push:*)", "Read(.env)"]},
+        "env": {"X": "1"}}))
+    checked = json.loads(settings.rules_file.read_text())
     real_prepare = worker.prepare_worktree
 
     async def prepare_then_break_the_rules(job):
@@ -620,7 +817,12 @@ async def test_claude_runs_with_the_rules_that_were_checked(client, apx, worker,
     await new_cr(client)
     await worker.run_once()
     (call,) = fakes.calls()
-    assert call["settings_text"] == checked
+    # What was checked, plus the worker-only denials not already there
+    assert json.loads(call["settings_text"]) == {
+        "permissions": {"allow": ["Bash(npm test)"],
+                        "deny": ["Bash(git push:*)", "Read(.env)", "Bash(git commit:*)",
+                                 "Bash(gh pr:*)"]},
+        "env": {"X": "1"}}
     # Beside the original: rule paths starting with one / are relative to the file's folder
     assert Path(call["settings"]).parent == settings.rules_file.parent
     assert not Path(call["settings"]).exists()
@@ -873,6 +1075,16 @@ async def test_claude_version_is_checked(worker, fakes, version, ok):
 async def test_a_missing_claude_is_a_problem(settings, engine, tmp_path):
     missing = Worker(settings.model_copy(update={"claude_bin": str(tmp_path / "nope")}), engine)
     assert "could not run" in await missing.claude_problem()
+
+
+async def test_a_missing_git_identity_is_a_problem(worker, tmp_path, monkeypatch):
+    assert await worker.git_identity_problem() is None  # the test identity from git_identity
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg"))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    (tmp_path / "empty-home").mkdir()
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    problem = await worker.git_identity_problem()
+    assert problem and "git has no user." in problem
 
 
 async def test_an_unreadable_claude_version_is_a_problem(worker, fakes):
