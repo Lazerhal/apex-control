@@ -2,7 +2,10 @@ import asyncio
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from email.header import decode_header, make_header
+from email.utils import parseaddr, parsedate_to_datetime
+from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
@@ -41,6 +44,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/forge status — the last 5 change requests\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
+        "/today — today's and tomorrow's calendar events\n"
+        "/inbox — the 10 newest emails (read-only)\n"
         "/help — show this message"
     )
 
@@ -411,6 +416,145 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 
+# ── Google: /today and /inbox ─────────────────────────────────────
+# Read-only, and the results go nowhere but the reply: no database, no events, no log lines
+# with content, and never Scout or NVIDIA.
+
+GOOGLE_EXPIRED_REPLY = "Google login expired. Run scripts/google_auth.py at the keyboard"
+INBOX_SIZE = 10
+SNIPPET_CHARS = 120
+FIELD_CHARS = 100  # a sender, subject, title or place is cut to this
+
+
+def decoded(text) -> str:
+    """A mail header with any RFC 2047 encoded words (=?UTF-8?B?...?=) decoded."""
+    try:
+        return str(make_header(decode_header(str(text or ""))))
+    except (ValueError, LookupError):
+        return str(text or "")
+
+
+def one_line(text, limit: int = FIELD_CHARS) -> str:
+    """Text from outside as a single plain line: whitespace and control characters become one
+    space, and a long value is cut."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def local_zone() -> ZoneInfo:
+    return ZoneInfo(settings.apex_timezone)
+
+
+def clock(moment: datetime) -> str:
+    return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def event_line(event: dict, day: date, zone: ZoneInfo) -> str | None:
+    """One calendar event as a line for `day` (a date in `zone`), or None if it is not on that day."""
+    title, place = one_line(event.get("summary") or "(no title)"), one_line(event.get("location"))
+    suffix = f" — {title}" + (f" @ {place}" if place else "")
+    if event.get("all_day"):
+        first, last = date.fromisoformat(event["start"]), date.fromisoformat(event["end"])
+        return f"All day{suffix}" if first <= day < max(last, first + timedelta(days=1)) else None
+    start = datetime.fromisoformat(event["start"]).astimezone(zone)
+    end = datetime.fromisoformat(event["end"]).astimezone(zone)
+    day_start = datetime.combine(day, time.min, tzinfo=zone)
+    day_end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
+    # Overlaps the day; an event with no length counts only at its own moment
+    if not (start < day_end and (end > day_start or start == end and start >= day_start)):
+        return None
+    if start < day_start:  # began on an earlier day
+        return f"Until {clock(end)}{suffix}" if end < day_end else f"All day{suffix}"
+    return f"{clock(start)}{suffix}"
+
+
+def safe_event_line(event: dict, day: date, zone: ZoneInfo) -> str | None:
+    """event_line, but an event whose times cannot be read is listed on today with its title only."""
+    try:
+        return event_line(event, day, zone)
+    except (TypeError, ValueError, KeyError):
+        if day != datetime.now(zone).date():
+            return None
+        return f"Time unknown — {one_line(event.get('summary') or '(no title)')}"
+
+
+def today_reply(events: list[dict], now: datetime) -> str:
+    zone = now.tzinfo
+    blocks = []
+    for offset, name in ((0, "Today"), (1, "Tomorrow")):
+        day = now.date() + timedelta(days=offset)
+        lines = [line for e in events if (line := safe_event_line(e, day, zone))]
+        blocks.append(f"{name}, {day.strftime('%a %b')} {day.day}\n"
+                      + ("\n".join(lines) if lines else "Nothing on the calendar"))
+    return "\n\n".join(blocks) + f"\n\n(times in {zone.key})"
+
+
+def sender_name(sender: str) -> str:
+    name, address = parseaddr(sender or "")
+    return one_line(decoded(name) or address or "(unknown sender)")
+
+
+def email_time(date_header: str, zone: ZoneInfo, now: datetime) -> str:
+    try:
+        sent = parsedate_to_datetime(date_header)
+        if sent.tzinfo is None:  # "-0000" means UTC with no local zone known
+            sent = sent.replace(tzinfo=timezone.utc)
+        sent = sent.astimezone(zone)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return "unknown time"
+    if sent.date() == now.date():
+        return clock(sent)
+    return f"{sent.strftime('%b')} {sent.day}, {clock(sent)}"
+
+
+def inbox_reply(emails: list[dict], now: datetime) -> str:
+    if not emails:
+        return "The inbox is empty."
+    lines = []
+    for n, mail in enumerate(emails, 1):
+        lines.append(f"{n}. {sender_name(mail.get('from'))} — {one_line(decoded(mail.get('subject'))) or '(no subject)'}"
+                     f" ({email_time(mail.get('date', ''), now.tzinfo, now)})")
+        if snippet := one_line(mail.get("snippet"), SNIPPET_CHARS):
+            lines.append(f"   {snippet}")
+    return "\n".join(lines) + f"\n\n(times in {now.tzinfo.key})"
+
+
+async def google_call(update: Update, read, *args):
+    """Runs a Google helper off the event loop. Returns its answer, or None after replying that
+    the login expired (or that Google could not be read). Only the error type is logged."""
+    from src.integrations.google import GoogleAuthError
+    try:
+        return await asyncio.to_thread(read, *args)
+    except GoogleAuthError:
+        await update.effective_message.reply_text(GOOGLE_EXPIRED_REPLY)
+    except Exception as e:
+        logger.error("Google read failed: %s", type(e).__name__)
+        await update.effective_message.reply_text("Could not read Google right now. Try again in a moment.")
+    return None
+
+
+@owner_only
+async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from src.integrations import google
+    now = datetime.now(local_zone())
+    midnight = datetime.combine(now.date(), time.min, tzinfo=local_zone())
+    # Two calendar days: tomorrow's midnight is a day after today's, even across a clock change
+    end = datetime.combine(now.date() + timedelta(days=2), time.min, tzinfo=local_zone())
+    events = await google_call(update, google.list_events_between, midnight, end)
+    if events is not None:
+        for piece in split_message(today_reply(events, now)):
+            await update.effective_message.reply_text(piece, disable_web_page_preview=True)
+
+
+@owner_only
+async def cmd_inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from src.integrations import google
+    emails = await google_call(update, google.list_recent_emails, INBOX_SIZE)
+    if emails is not None:
+        for piece in split_message(inbox_reply(emails, datetime.now(local_zone()))):
+            await update.effective_message.reply_text(piece, disable_web_page_preview=True)
+
+
 @owner_only
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await cmd_start(update, context)
@@ -430,6 +574,9 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("forge", cmd_forge))
     # Research takes minutes: it must not hold up the other commands
     app.add_handler(CommandHandler("scout", cmd_scout, block=False))
+    # Google reads are slow network calls: they must not hold up the other commands either
+    app.add_handler(CommandHandler("today", cmd_today, block=False))
+    app.add_handler(CommandHandler("inbox", cmd_inbox, block=False))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("projects", cmd_projects))

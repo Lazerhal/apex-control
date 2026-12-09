@@ -112,26 +112,36 @@ def list_events(days: int = 7, creds: Credentials | None = None) -> list[dict]:
     start, end (ISO dateTime, or a date for all-day events), all_day and location."""
     if not 1 <= days <= 366:
         raise ValueError("days must be between 1 and 366")
+    now = datetime.now(timezone.utc)
+    return list_events_between(now, now + timedelta(days=days), creds)
+
+
+def list_events_between(start: datetime, end: datetime, creds: Credentials | None = None) -> list[dict]:
+    """Events on the primary calendar that overlap start..end (timezone-aware datetimes), soonest
+    first, in the same shape as list_events."""
+    if start.tzinfo is None or end.tzinfo is None:
+        raise ValueError("start and end must have a timezone")
+    if end <= start:
+        raise ValueError("end must be after start")
     with _login(creds) as creds:
-        now = datetime.now(timezone.utc)
         calendar, items, page = _service("calendar", "v3", creds).events(), [], None
         while True:
             found = _execute(calendar.list(
-                calendarId="primary", timeMin=now.isoformat(),
-                timeMax=(now + timedelta(days=days)).isoformat(), singleEvents=True,
-                orderBy="startTime", maxResults=PAGE_SIZE, **({"pageToken": page} if page else {})))
+                calendarId="primary", timeMin=start.isoformat(), timeMax=end.isoformat(),
+                singleEvents=True, orderBy="startTime", maxResults=PAGE_SIZE,
+                **({"pageToken": page} if page else {})))
             items += found.get("items", [])
             page = found.get("nextPageToken")
             if not page or len(items) >= MAX_EVENTS:
                 break
     events = []
     for item in items[:MAX_EVENTS]:
-        start, end = item.get("start", {}), item.get("end", {})
+        start_at, end_at = item.get("start", {}), item.get("end", {})
         events.append({
             "summary": item.get("summary") or "(no title)",
-            "start": start.get("dateTime") or start.get("date"),
-            "end": end.get("dateTime") or end.get("date"),
-            "all_day": "dateTime" not in start,
+            "start": start_at.get("dateTime") or start_at.get("date"),
+            "end": end_at.get("dateTime") or end_at.get("date"),
+            "all_day": "dateTime" not in start_at,
             "location": item.get("location"),
         })
     return events

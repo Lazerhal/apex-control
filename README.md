@@ -67,6 +67,32 @@ It listens on `localhost:8765` for Google's answer, saves the login to
 a token. The Google app is in Testing mode, so a login lasts 7 days. After that the helpers
 raise `GoogleAuthError` with "rerun scripts/google_auth.py".
 
+In Telegram, Austin (owner chat only) takes two Google commands:
+
+- `/today`: today's and tomorrow's calendar events (time, title, location).
+- `/inbox`: the 10 newest inbox emails as sender, subject and time, plus a one-line snippet.
+
+Times are in `APEX_TIMEZONE` (an IANA name, default `America/Chicago`). Both are read-only. The
+email text goes only into the reply: it is not stored in the database and never reaches Scout
+or NVIDIA. If the login has expired, Austin replies "Google login expired. Run
+scripts/google_auth.py at the keyboard".
+
+## Telegram commands (BotFather `/setcommands`)
+
+Send BotFather `/setcommands`, pick the bot, and paste this list:
+
+```
+status - Portfolio summary
+projects - List projects
+idea - Log an idea: /idea title | description
+costs - Cost summary
+forge - Queue a Forge change request: /forge KEY request, or /forge status
+scout - Research a question: /scout question, or /scout private question
+today - Today's and tomorrow's calendar events
+inbox - The 10 newest emails
+help - Show the command list
+```
+
 ## Forge worker
 
 Takes queued change requests oldest first, one at a time. For `model=claude` it makes a

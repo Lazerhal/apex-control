@@ -215,6 +215,27 @@ def test_list_events_reads_the_next_days_of_the_primary_calendar(fake):
     ]
 
 
+def test_list_events_between_asks_for_the_given_range(fake):
+    fake._events = EVENTS
+    start = datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 11, 6, 0, tzinfo=timezone.utc)
+    events = google.list_events_between(start, end, creds=creds())
+    ((_, kw),) = fake.calls
+    assert (kw["timeMin"], kw["timeMax"]) == (start.isoformat(), end.isoformat())
+    assert [e["summary"] for e in events] == ["Standup", "(no title)"]
+
+
+def test_list_events_between_needs_timezones(fake):
+    with pytest.raises(ValueError, match="timezone"):
+        google.list_events_between(datetime(2026, 12, 9), datetime(2026, 12, 10), creds=creds())
+
+
+def test_list_events_between_needs_a_forward_range(fake):
+    moment = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="after start"):
+        google.list_events_between(moment, moment, creds=creds())
+
+
 def test_list_events_defaults_to_seven_days(fake):
     google.list_events(creds=creds())
     kw = fake.calls[0][1]
