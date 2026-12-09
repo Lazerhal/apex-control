@@ -28,6 +28,7 @@ async def test_status_uses_only_the_bot_header(monkeypatch):
         replies.append(text)
 
     update = SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                             effective_chat=SimpleNamespace(id=1, type="private"),
                              message=SimpleNamespace(reply_text=reply))
     await bot.cmd_status(update, None)
     (request,) = calls
@@ -55,6 +56,7 @@ async def test_every_api_command_authenticates(monkeypatch, app, command, args):
         replies.append(text)
 
     update = SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                             effective_chat=SimpleNamespace(id=1, type="private"),
                              message=SimpleNamespace(reply_text=reply))
     await getattr(bot, command)(update, SimpleNamespace(args=args))
     assert len(statuses) == 1 and statuses[0] in (200, 201), (statuses, replies)
@@ -76,6 +78,7 @@ async def test_every_command_in_the_bot_help_exists():
         replies.append(text)
 
     await bot.cmd_start(SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                                        effective_chat=SimpleNamespace(id=1, type="private"),
                                         message=SimpleNamespace(reply_text=reply)), None)
     advertised = set(re.findall(r"^/(\w+)", replies[0], re.MULTILINE))
     handled = {c for h in bot.build_app().handlers[0] for c in getattr(h, "commands", ())}
@@ -100,7 +103,8 @@ def message(text):
     async def reply(answer):
         replies.append(answer)
     msg = SimpleNamespace(text=text, reply_text=reply)
-    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), message=msg,
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                             effective_chat=SimpleNamespace(id=1, type="private"), message=msg,
                              effective_message=msg)
     return update, replies
 

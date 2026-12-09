@@ -541,7 +541,8 @@ def message(text):
     async def reply(answer, **options):
         replies.append(answer)
     msg = SimpleNamespace(text=text, reply_text=reply)
-    return SimpleNamespace(effective_user=SimpleNamespace(id=1), message=msg,
+    return SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                           effective_chat=SimpleNamespace(id=1, type="private"), message=msg,
                            effective_message=msg), replies
 
 

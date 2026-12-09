@@ -22,10 +22,17 @@ OWNER_ID = int(settings.telegram_owner_chat_id)
 
 
 def owner_only(func):
-    """Decorator — silently drops messages not from owner."""
+    """Decorator — silently drops anything that is not the owner in their private chat with the
+    bot. The owner's messages in a group are dropped too: a reply there would be read by the
+    whole group."""
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not update.effective_user or update.effective_user.id != OWNER_ID:
-            logger.warning(f"Blocked message from non-owner: {update.effective_user}")
+        user, chat = update.effective_user, update.effective_chat
+        if not user or user.id != OWNER_ID:
+            logger.warning(f"Blocked message from non-owner: {user}")
+            return
+        if not chat or chat.id != OWNER_ID or chat.type != "private":
+            logger.warning("Blocked owner message outside the owner's private chat (chat %s, type %s)",
+                           getattr(chat, "id", None), getattr(chat, "type", None))
             return
         return await func(update, context)
     return wrapper

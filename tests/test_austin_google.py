@@ -27,14 +27,15 @@ EVENTS = [
 ]
 
 
-def message(text="/today", user_id=1):
+def message(text="/today", user_id=1, chat_id=1, chat_type="private"):
     replies = []
 
     async def reply(answer, **options):
         replies.append(answer)
     msg = SimpleNamespace(text=text, reply_text=reply)
-    return SimpleNamespace(effective_user=SimpleNamespace(id=user_id), message=msg,
-                           effective_message=msg), replies
+    return SimpleNamespace(effective_user=SimpleNamespace(id=user_id),
+                           effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+                           message=msg, effective_message=msg), replies
 
 
 @pytest.fixture
@@ -224,6 +225,68 @@ async def test_only_the_owner_can_use_them(bot, fake_google, command):
     update, replies = message(user_id=2)
     await getattr(bot, command)(update, None)
     assert replies == [] and fake_google.calls == []
+
+
+# The owner's own messages in any chat but their private chat with the bot get nothing
+OTHER_CHATS = [
+    pytest.param(-100123, "supergroup", id="supergroup"),
+    pytest.param(-5, "group", id="group"),
+    pytest.param(-100124, "channel", id="channel"),
+    pytest.param(1, "group", id="owner-id-but-group-type"),
+    pytest.param(1, "supergroup", id="owner-id-but-supergroup-type"),
+    pytest.param(2, "private", id="private-but-another-chat"),
+]
+ALL_COMMANDS = ["cmd_start", "cmd_help", "cmd_status", "cmd_projects", "cmd_costs", "cmd_idea",
+                "cmd_forge", "cmd_scout", "cmd_today", "cmd_inbox", "unknown_command"]
+
+
+@pytest.mark.parametrize("chat_id,chat_type", OTHER_CHATS)
+@pytest.mark.parametrize("command", ["cmd_today", "cmd_inbox"])
+async def test_the_owner_in_a_group_gets_no_google_reply_and_no_google_call(
+        bot, fake_google, command, chat_id, chat_type, caplog):
+    update, replies = message("/inbox", user_id=1, chat_id=chat_id, chat_type=chat_type)
+    await getattr(bot, command)(update, None)
+    assert replies == [] and fake_google.calls == []
+    assert "outside the owner's private chat" in caplog.text and chat_type in caplog.text
+
+
+@pytest.mark.parametrize("chat_id,chat_type", OTHER_CHATS)
+@pytest.mark.parametrize("command", ALL_COMMANDS)
+async def test_every_command_ignores_the_owner_outside_the_private_chat(
+        bot, fake_google, monkeypatch, command, chat_id, chat_type, caplog):
+    def no_network(*args, **kwargs):
+        raise AssertionError("no command may call the API from another chat")
+    monkeypatch.setattr(httpx, "AsyncClient", no_network)
+    update, replies = message("/x a | b", chat_id=chat_id, chat_type=chat_type)
+    await getattr(bot, command)(update, SimpleNamespace(args=["a", "|", "b"]))
+    assert replies == [] and fake_google.calls == []
+    assert "Blocked owner message outside the owner's private chat" in caplog.text
+
+
+@pytest.mark.parametrize("command", ["cmd_today", "cmd_inbox"])
+async def test_the_owner_in_the_private_chat_still_works(bot, fake_google, command):
+    fake_google.emails = [mail("a@x.example", "Hello", "Wed, 09 Dec 2026 15:41:00 +0000")]
+    update, replies = message(user_id=1, chat_id=1, chat_type="private")
+    await getattr(bot, command)(update, None)
+    assert len(replies) == 1 and len(fake_google.calls) == 1
+
+
+async def test_an_update_without_a_chat_is_ignored(bot, fake_google):
+    update, replies = message()
+    update.effective_chat = None
+    await bot.cmd_today(update, None)
+    assert replies == [] and fake_google.calls == []
+
+
+def test_every_registered_command_handler_is_owner_only(bot, monkeypatch):
+    monkeypatch.setattr(bot.settings, "telegram_bot_token", "123456:" + "a" * 35)
+    from telegram.ext import CommandHandler, MessageHandler
+    handlers = [h for h in bot.build_app().handlers[0]
+                if isinstance(h, (CommandHandler, MessageHandler))]
+    assert handlers
+    for handler in handlers:
+        # The decorator's wrapper is the one function in the module named "wrapper"
+        assert handler.callback.__name__ == "wrapper", handler.callback
 
 
 def test_the_commands_are_registered_and_do_not_block_other_commands(bot, monkeypatch):
