@@ -38,17 +38,22 @@ def redact(text: str) -> str:
     return text[:MAX_LOGGED]
 
 
-def child_env() -> dict[str, str]:
+def child_env(path_first: str | None = None) -> dict[str, str]:
+    """path_first: a folder put at the front of PATH, e.g. so npm's #!/usr/bin/env node finds
+    the node installed next to it."""
     env = {name: os.environ[name] for name in PASSED_ENV if name in os.environ}
+    if path_first:
+        env["PATH"] = os.pathsep.join(p for p in (path_first, env.get("PATH")) if p)
     # Nothing may wait for a person to type a password or answer a prompt
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
     return env
 
 
-async def _spawn(args: list[str], cwd: str, stdin) -> asyncio.subprocess.Process:
+async def _spawn(args: list[str], cwd: str, stdin,
+                 path_first: str | None = None) -> asyncio.subprocess.Process:
     # Its own process group, so a timeout stops everything it started too
     return await asyncio.create_subprocess_exec(
-        *args, cwd=cwd, env=child_env(), stdin=stdin, stdout=asyncio.subprocess.PIPE,
+        *args, cwd=cwd, env=child_env(path_first), stdin=stdin, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LINE_LIMIT)
 
 
@@ -87,8 +92,9 @@ class CommandResult:
         return (self.err.strip() or self.out.strip())[-1000:] or f"exit code {self.code}"
 
 
-async def run_command(args: list[str], cwd: str, timeout: float) -> CommandResult:
-    proc = await _spawn(args, cwd, asyncio.subprocess.DEVNULL)
+async def run_command(args: list[str], cwd: str, timeout: float,
+                      path_first: str | None = None) -> CommandResult:
+    proc = await _spawn(args, cwd, asyncio.subprocess.DEVNULL, path_first)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:

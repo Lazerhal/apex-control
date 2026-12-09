@@ -18,6 +18,9 @@ class WorkerSettings(BaseSettings):
     claude_bin: str = "claude"
     git_bin: str = "git"
     gh_bin: str = "gh"
+    # For npm ci before Claude starts. Give an absolute path if npm is not on the service's PATH
+    npm_bin: str = "npm"
+    npm_timeout_seconds: float = Field(600, gt=0)  # each npm ci
     claude_model: str = ""  # empty: Claude Code's default
     max_turns: int = Field(40, ge=1, le=500)
     timeout_minutes: float = Field(45, gt=0)

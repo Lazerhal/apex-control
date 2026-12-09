@@ -55,6 +55,25 @@ worktree and `forge/<KEY>-<n>` branch from fresh `origin/<primary branch>`, runs
 it under the rules in `~/repos/.claude/settings.json`, and moves the request to `review` when a
 PR is open or `failed` with the reason. `nemotron` and `local` are not supported yet.
 
+Before fetching, the worker checks the project's `primary_branch` against origin's default
+branch (`git ls-remote --symref origin HEAD`) and fails the request, naming both, if they differ.
+A remote that does not name its default branch is let through.
+
+Before Claude starts, the worker runs `npm ci` itself in each worktree folder (up to 3 levels
+down) that has a `package-lock.json` but no `node_modules`. At that point package.json is still
+exactly the base branch's. It skips a folder whose `node_modules` is not git-ignored, and fails the
+request instead (a commit would include it). It also fails the request if the install leaves
+files git does not ignore. `FORGE_NPM_BIN` sets the npm to use if npm is not on the service's
+PATH; its folder then goes first on PATH for the install, so the node next to it is found. The
+worker adds no npm rule of its own for Claude, but the shared rules file may allow npm commands.
+
+Claude is told to run each command on its own, with no `cd`, `&&`, `;`, `||`, pipes or redirects.
+A refused Bash command does not fail the request: Claude goes on, and the PR body lists every
+refused command first, under "Refused commands". A refused edit, read or fetch still fails it.
+Otherwise the request fails only if Claude Code ends with an error (including the timeout and the
+turn cap), changes nothing, or cannot be published, and then the reason names up to 5 refused
+commands too.
+
 Claude only edits files: each run's rules also deny `git commit`, `git push` and `gh pr`. When
 Claude finishes successfully, the worker itself runs `git add -A`, `git commit` (titled
 `<KEY>: <summary>`, from the first line of Claude's last message), `git push -u origin
