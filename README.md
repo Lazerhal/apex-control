@@ -48,6 +48,25 @@ In Telegram, Austin takes `/scout <question>` and `/scout private <question>` (o
 "Offline answer, no sources") and replies with the answer and up to 5 source links, split into
 several messages when long.
 
+## Google (Calendar and Gmail, read-only)
+
+`src/integrations/google.py` reads Google Calendar and Gmail with the scopes
+`calendar.readonly` and `gmail.readonly` only. `list_events(days=7)` returns the primary
+calendar's upcoming events. `list_recent_emails(n=10)` returns the newest inbox emails, with
+subject, from, date and snippet only, never the body. Nothing sends or edits. The helpers are
+synchronous; from async code, call them with `asyncio.to_thread`.
+
+Log in once (the OAuth "Desktop app" client file goes in `~/.config/apex/google-client.json`):
+
+```sh
+.venv/bin/python scripts/google_auth.py
+```
+
+It listens on `localhost:8765` for Google's answer, saves the login to
+`~/.config/apex/google-token.json` (mode 600), and prints the account and scopes granted, never
+a token. The Google app is in Testing mode, so a login lasts 7 days. After that the helpers
+raise `GoogleAuthError` with "rerun scripts/google_auth.py".
+
 ## Forge worker
 
 Takes queued change requests oldest first, one at a time. For `model=claude` it makes a

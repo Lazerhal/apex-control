@@ -1,0 +1,162 @@
+"""Google Calendar and Gmail, read-only.
+
+The login comes from scripts/google_auth.py, which saves it to ~/.config/apex/google-token.json.
+These helpers only read: no sending, no editing. The Google client libraries are synchronous;
+call them from async code with asyncio.to_thread.
+
+The Google app is in Testing mode, so a login (its refresh token) lasts 7 days. After that
+every helper raises GoogleAuthError saying to rerun scripts/google_auth.py.
+"""
+import html
+import os
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+
+SCOPES = ("https://www.googleapis.com/auth/calendar.readonly",
+          "https://www.googleapis.com/auth/gmail.readonly")
+CONFIG_DIR = Path.home() / ".config" / "apex"
+CLIENT_FILE = CONFIG_DIR / "google-client.json"
+TOKEN_FILE = CONFIG_DIR / "google-token.json"
+RERUN = "rerun scripts/google_auth.py"
+EXPIRED = ("the Google login has expired or was revoked (the app is in Testing mode, so a login "
+           f"lasts 7 days); {RERUN}")
+PAGE_SIZE = 250  # events per Calendar request
+MAX_EVENTS = 2500  # pages are followed up to this many
+MAX_EMAILS = 100
+EMAIL_HEADERS = ("Subject", "From", "Date")
+
+
+class GoogleAuthError(Exception):
+    """There is no usable Google login. The message says what to do; it never holds a token."""
+
+
+def save_token(creds: Credentials, path: Path = TOKEN_FILE) -> None:
+    """Writes the login readable by its owner only (600), replacing any old one in one step."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".google-token-", suffix=".json")  # 600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(creds.to_json())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    os.chmod(path, 0o600)
+
+
+def load_credentials(path: Path = TOKEN_FILE) -> Credentials:
+    """The saved login, refreshed (and saved again) if its access token has expired."""
+    if not path.exists():
+        raise GoogleAuthError(f"no Google login at {path}; {RERUN}")
+    try:
+        creds = Credentials.from_authorized_user_file(str(path))
+    except (OSError, ValueError) as e:
+        # Only the error type: the message could quote the file
+        raise GoogleAuthError(f"the Google login at {path} could not be read ({type(e).__name__}); "
+                              f"{RERUN}") from None
+    if missing := sorted(set(SCOPES) - set(creds.scopes or ())):
+        raise GoogleAuthError(f"the Google login lacks {', '.join(missing)}; {RERUN}")
+    if not creds.valid:
+        if not creds.refresh_token:
+            raise GoogleAuthError(EXPIRED)
+        try:
+            creds.refresh(Request())
+        except RefreshError:
+            raise GoogleAuthError(EXPIRED) from None
+        save_token(creds, path)
+    return creds
+
+
+@contextmanager
+def _login(creds: Credentials | None):
+    """The given login, or the saved one. A saved login the Google client refreshed during the
+    calls is saved again afterwards, so the next call does not refresh it once more."""
+    if creds is not None:
+        yield creds
+        return
+    creds = load_credentials(TOKEN_FILE)
+    before = creds.token
+    try:
+        yield creds
+    finally:
+        if creds.token != before and creds.valid:
+            save_token(creds, TOKEN_FILE)
+
+
+def _service(name: str, version: str, creds: Credentials):
+    return build(name, version, credentials=creds, cache_discovery=False)
+
+
+def _execute(request) -> dict:
+    """Runs a Google API request; a login that expires on the way is a GoogleAuthError."""
+    try:
+        return request.execute()
+    except RefreshError:
+        raise GoogleAuthError(EXPIRED) from None
+
+
+def account_email(creds: Credentials) -> str:
+    """The Google account the login belongs to."""
+    return str(_execute(_service("gmail", "v1", creds).users().getProfile(userId="me"))["emailAddress"])
+
+
+def list_events(days: int = 7, creds: Credentials | None = None) -> list[dict]:
+    """Events on the primary calendar from now until `days` days ahead, soonest first: summary,
+    start, end (ISO dateTime, or a date for all-day events), all_day and location."""
+    if not 1 <= days <= 366:
+        raise ValueError("days must be between 1 and 366")
+    with _login(creds) as creds:
+        now = datetime.now(timezone.utc)
+        calendar, items, page = _service("calendar", "v3", creds).events(), [], None
+        while True:
+            found = _execute(calendar.list(
+                calendarId="primary", timeMin=now.isoformat(),
+                timeMax=(now + timedelta(days=days)).isoformat(), singleEvents=True,
+                orderBy="startTime", maxResults=PAGE_SIZE, **({"pageToken": page} if page else {})))
+            items += found.get("items", [])
+            page = found.get("nextPageToken")
+            if not page or len(items) >= MAX_EVENTS:
+                break
+    events = []
+    for item in items[:MAX_EVENTS]:
+        start, end = item.get("start", {}), item.get("end", {})
+        events.append({
+            "summary": item.get("summary") or "(no title)",
+            "start": start.get("dateTime") or start.get("date"),
+            "end": end.get("dateTime") or end.get("date"),
+            "all_day": "dateTime" not in start,
+            "location": item.get("location"),
+        })
+    return events
+
+
+def list_recent_emails(n: int = 10, creds: Credentials | None = None) -> list[dict]:
+    """The newest `n` emails in the inbox, newest first: subject, from, date and snippet only,
+    never the body."""
+    if not 1 <= n <= MAX_EMAILS:
+        raise ValueError(f"n must be between 1 and {MAX_EMAILS}")
+    with _login(creds) as creds:
+        messages = _service("gmail", "v1", creds).users().messages()
+        listed = _execute(messages.list(userId="me", labelIds=["INBOX"], maxResults=n))
+        found = [_execute(messages.get(userId="me", id=ref["id"], format="metadata",
+                                       metadataHeaders=list(EMAIL_HEADERS)))
+                 for ref in listed.get("messages", [])[:n]]
+    emails = []
+    for message in found:
+        headers = {h.get("name", "").lower(): h.get("value", "")
+                   for h in message.get("payload", {}).get("headers", [])}
+        emails.append({
+            "subject": headers.get("subject") or "(no subject)",
+            "from": headers.get("from", ""),
+            "date": headers.get("date", ""),
+            # Gmail sends the snippet HTML-escaped
+            "snippet": html.unescape(message.get("snippet", "")),
+        })
+    return emails
