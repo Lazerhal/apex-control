@@ -77,8 +77,8 @@ plan_file = here / "npm_plan.json"
 plan = json.loads(plan_file.read_text()) if plan_file.exists() else {{}}
 with open(here / "npm_calls.jsonl", "a") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
-if plan.get("exit"):
-    sys.stderr.write("npm ERR! lockfile out of date")
+if plan.get("exit") and pathlib.Path.cwd().name in plan.get("fail_in", [pathlib.Path.cwd().name]):
+    sys.stderr.write(plan.get("stderr", "npm ERR! lockfile out of date"))
     sys.exit(plan["exit"])
 if plan.get("sleep"):  # a long install, with a child of its own
     import subprocess, time
@@ -894,13 +894,55 @@ async def test_npm_ci_is_skipped_where_node_modules_is_not_ignored(client, apx, 
     assert fakes.calls("npm") == [] and fakes.calls() == []
 
 
-async def test_an_npm_ci_failure_fails_the_request(client, apx, worker, fakes, repo, db):
-    push_files(repo, {".gitignore": "node_modules/\n", "web/package-lock.json": "{}"})
-    (fakes.bin / "npm_plan.json").write_text(json.dumps({"exit": 1}))
+async def test_an_npm_ci_failure_is_listed_in_the_pr_and_the_build_goes_on(
+        client, apx, worker, fakes, repo, settings, db, caplog):
+    caplog.set_level(logging.WARNING, logger="src.forge_worker")
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}",
+                      "web/package-lock.json": "{}", "zzz/package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({"exit": 1, "fail_in": ["web"]}))
     await new_cr(client)
     await worker.run_once()
-    await failed_with(db, "npm ci failed in web (exit 1)", "lockfile out of date")
-    assert fakes.calls() == []
+    row = await cr_row(db)
+    assert (row["status"], row["error"], row["pr_number"]) == ("review", None, 7)
+    worktree = settings.worktree_root / "APX-1"
+    # Every folder was tried: the one after the failure too
+    assert [c["cwd"] for c in fakes.calls("npm")] == [str(worktree), str(worktree / "web"),
+                                                      str(worktree / "zzz")]
+    prompt = fakes.calls()[0]["stdin"]
+    assert "already ran npm ci in: ., zzz." in prompt and "npm ci failed in: web" in prompt
+    body = fakes.calls("gh")[0]["body"]
+    assert body.startswith("Forge change request APX-1.\n\n## Install problems\n\n")
+    assert "npm ci failed in 1 folder(s)" in body
+    assert "web: npm ci failed (exit 1): npm ERR! lockfile out of date" in body
+    assert "Forge job APX-1: npm ci failed (exit 1)" in caplog.text and "in web; going on" in caplog.text
+
+
+async def test_an_npm_that_cannot_run_is_an_install_problem(client, apx, settings, engine, fakes,
+                                                             repo, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}"})
+    settings.npm_bin = str(fakes.bin / "no-such-npm")
+    await new_cr(client)
+    await Worker(settings, engine).run_once()
+    assert (await cr_row(db))["status"] == "review"
+    assert f".: could not run {settings.npm_bin}" in fakes.calls("gh")[0]["body"]
+
+
+async def test_install_problems_are_redacted(client, apx, worker, fakes, repo, db):
+    token = "ghp_" + "Q" * 36
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({
+        "exit": 1, "stderr": f"npm ERR! 401 https://hunter:{token}@registry.example/ " + "x " * 400}))
+    await new_cr(client)
+    await worker.run_once()
+    body = fakes.calls("gh")[0]["body"]
+    assert token not in body
+    line = body.split("```\n", 1)[1].split("\n```", 1)[0]
+    assert line.startswith(".: npm ci failed (exit 1): npm ERR! 401 https://[redacted]@registry")
+    assert len(line) <= len(".: ") + worker_module.MAX_INSTALL_PROBLEM
+
+
+def test_no_install_section_without_problems():
+    assert Worker.install_section([]) == ""
 
 
 async def test_files_npm_ci_leaves_behind_fail_the_request(client, apx, worker, fakes, repo, db):

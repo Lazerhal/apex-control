@@ -82,7 +82,9 @@ Before Claude starts, the worker runs `npm ci` itself in each worktree folder (u
 down) that has a `package-lock.json` but no `node_modules`. At that point package.json is still
 exactly the base branch's. It skips a folder whose `node_modules` is not git-ignored, and fails the
 request instead (a commit would include it). It also fails the request if the install leaves
-files git does not ignore. `FORGE_NPM_BIN` sets the npm to use if npm is not on the service's
+files git does not ignore. If `npm ci` itself fails in a folder, the worker logs a warning, goes
+on with the other folders and with Claude, and lists the failure (redacted) first in the PR body
+under "Install problems". `FORGE_NPM_BIN` sets the npm to use if npm is not on the service's
 PATH; its folder then goes first on PATH for the install, so the node next to it is found. The
 worker adds no npm rule of its own for Claude, but the shared rules file may allow npm commands.
 
