@@ -10,7 +10,7 @@ import re
 import stat
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import ClaudeRun, redact, redact_command, run_claude, run_command
+from src.forge_worker.runner import (ClaudeRun, redact, redact_command, run_claude, run_command,
+                                     scrub)
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ SHELL_SYNTAX = re.compile(r"[&;|<>`\n]|\$\(")
 REMOTE_HEAD = re.compile(r"^ref:\s+refs/heads/(\S+)\s+HEAD$", re.MULTILINE)
 MAX_REFUSED_LISTED = 30  # in the PR body
 MAX_REFUSED_NOTED = 5  # in a failure reason
+MAX_INSTALL_PROBLEM = 300  # characters of each npm ci failure in the PR body
 # How deep below the worktree the worker looks for package-lock.json
 NPM_SEARCH_DEPTH = 3
 # Never committed or pushed by the worker: it fails the request instead
@@ -83,6 +85,8 @@ class Job:
     handoff: dict | None
     # From an earlier attempt at this request, if it was queued again after failing
     previous_pr: str | None = None
+    # (folder, what went wrong) for each npm ci that failed; listed in the PR body
+    install_problems: list[tuple[str, str]] = field(default_factory=list)
 
     def payload(self, **extra) -> dict:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
@@ -110,7 +114,7 @@ class Worker:
         found = re.search(r"(\d+)\.(\d+)\.(\d+)", result.out)
         need = ".".join(map(str, MIN_CLAUDE_VERSION))
         if not found:
-            return f"could not read a version from {self.settings.claude_bin} --version: {result.out.strip()[:200]!r}"
+            return f"could not read a version from {self.settings.claude_bin} --version: {scrub(result.out.strip())[:200]!r}"
         if tuple(map(int, found.groups())) < MIN_CLAUDE_VERSION:
             return (f"Claude Code {found.group(0)} is too old: the worker needs {need} or newer "
                     "(for --permission-prompts none)")
@@ -232,7 +236,7 @@ class Worker:
             return {str(pr["url"]): (str(pr["state"]), str(pr["headRefOid"]))
                     for pr in json.loads(result.out)}
         except (ValueError, KeyError, TypeError):
-            return f"could not read gh's answer: {result.out[:200]!r}"
+            return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
     async def clean_up(self, job: Job, pr_head: str) -> None:
         """cleanup(), logged once per new reason: a failed cleanup is retried on every poll."""
@@ -551,7 +555,8 @@ class Worker:
         """Runs npm ci where node_modules is missing, before Claude starts: package.json is
         still exactly origin/<base>'s, so its install scripts are as trusted as the base branch.
         (The worker adds no npm rule of its own; the shared rules file may allow npm commands.)
-        Returns the folders done (relative to the worktree), and why it could not, or None."""
+        Returns the folders done (relative to the worktree), and why the request must stop, or
+        None. A folder whose npm ci fails is only recorded in job.install_problems."""
         s, done, cwd = self.settings, [], str(job.worktree)
         # npm's launcher runs #!/usr/bin/env node: the node next to an absolute npm comes first
         npm_dir = str(Path(s.npm_bin).parent) if os.path.isabs(s.npm_bin) else None
@@ -586,14 +591,21 @@ class Worker:
                 status = watcher.result()
                 logger.info("Forge job %s is now %s; npm ci in %s stopped", job.key, status, name)
                 return done, f"the request became {status} during npm ci in {name}"
+            # A failed install does not fail the request: Claude still runs, and the PR lists
+            # the problem under "Install problems"
             try:
                 result = install.result()
             except OSError as e:
-                return done, f"could not run {s.npm_bin}: {e}"
-            if not result.ok:
-                return done, f"npm ci failed in {name} (exit {result.code}): {result.message()}"
+                problem = f"could not run {s.npm_bin}: {e}"
+            else:
+                problem = None if result.ok else f"npm ci failed (exit {result.code}): {result.message()}"
+            if problem:
+                problem = redact(" ".join(problem.split()))[:MAX_INSTALL_PROBLEM]
+                logger.warning("Forge job %s: %s in %s; going on without it", job.key, problem, name)
+                job.install_problems.append((name, problem))
+                continue
             done.append(name)
-        if done:
+        if done or job.install_problems:
             # Install scripts must not leave files the commit would pick up
             status = await run_command([s.git_bin, "status", "--porcelain"], cwd, s.command_timeout_seconds)
             if not status.ok or status.out.strip():
@@ -722,6 +734,9 @@ class Worker:
         npm = (f"The Forge worker already ran npm ci in: {', '.join(installed)}."
                if installed else ("The Forge worker installed nothing: it runs npm ci only for a "
                                   f"package-lock.json up to {NPM_SEARCH_DEPTH} folders deep without node_modules."))
+        if job.install_problems:
+            npm += (" npm ci failed in: " + ", ".join(name for name, _ in job.install_problems)
+                    + " (the PR lists why), so dependencies there may be missing.")
         if job.handoff:
             h = job.handoff
             handoff = (f"Session of {h['date']}\n- Done: {h['done']}\n- Remains: {h['remains']}\n"
@@ -769,7 +784,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             prs = json.loads(result.out)
             return (str(prs[0]["url"]), int(prs[0]["number"])) if prs else None
         except (ValueError, KeyError, IndexError, TypeError):
-            return f"could not read gh's answer: {result.out[:200]!r}"
+            return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
     async def conclude(self, job: Job, run: ClaudeRun) -> None:
         s = self.settings
@@ -847,6 +862,17 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                 f"they are needed, or add safe ones to the allow rules in {self.settings.rules_file}.\n\n"
                 "```\n" + "\n".join(lines) + "\n```\n\n")
 
+    @staticmethod
+    def install_section(problems: list[tuple[str, str]]) -> str:
+        """The PR body's "Install problems" section, or "" if every npm ci worked. Each problem
+        was redacted and cut short when it was recorded."""
+        if not problems:
+            return ""
+        lines = "\n".join(f"{name}: {problem}".replace("```", "'''") for name, problem in problems)
+        return ("## Install problems\n\n**npm ci failed in "
+                f"{len(problems)} folder(s)**, so Claude Code worked without those dependencies and "
+                "its builds or tests there may not have run.\n\n```\n" + lines + "\n```\n\n")
+
     async def publish(self, job: Job, run: ClaudeRun,
                       refused: list[str] | None = None) -> tuple[str, int] | str:
         """Commits Claude's changes, pushes the branch and opens the PR: (url, number), or why
@@ -881,7 +907,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
             f"\n- ... and {len(files) - 50} more" if len(files) > 50 else "")
         # Refused commands first: a refused build or test run means the change is untested
-        body = (f"Forge change request {job.key}.\n\n{self.refused_section(refused or [])}"
+        body = (f"Forge change request {job.key}.\n\n{self.install_section(job.install_problems)}"
+                f"{self.refused_section(refused or [])}"
                 f"## The request\n\n{job.text}\n\n"
                 f"## What Claude Code did\n\n{run.summary or '(no summary)'}\n\n"
                 f"## Files committed by the worker\n\n{listed or '(committed by Claude)'}\n\n"
@@ -903,7 +930,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         if found := PR_URL.search(created.out):
             return found.group(0), int(found.group(1))
         pr = await self.find_pr(job)  # gh said something else: look the PR up
-        return pr if pr is not None else f"gh pr create said {created.out.strip()[:200]!r}, but no open PR was found"
+        return pr if pr is not None else f"gh pr create said {scrub(created.out.strip())[:200]!r}, but no open PR was found"
 
     async def finish(self, job: Job, new: str, error: str | None, **fields) -> None:
         """Records the outcome, unless someone else changed the request's status meanwhile."""

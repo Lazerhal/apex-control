@@ -18,24 +18,39 @@ READ_GRACE_SECONDS = 5
 EXIT_POLL_SECONDS = 0.2
 
 
-# What redact() hides: credentials in URLs, known token formats, and secret-looking assignments
+# Field names that hold secrets: token, password, secret, key, auth, credential (any case, any
+# prefix or suffix, e.g. apiKey, access_token, Authorization, client-secret)
+_SECRET_FIELD = r"[\w.-]*(?:token|passw(?:or)?d|pwd|secret|key|auth|credentials?)[\w.-]*"
+# A field value: a quoted string (escapes included), or a bare word up to , } ] or a space.
+# Never one already redacted, or a second pass would leave a stray ]
+_FIELD_VALUE = r"(?![\"']?\[redacted\])(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|[^\s,}\]]+)"
+
+# What redact() hides: credentials in URLs, known token formats, and secret-looking fields
 _REDACT = (
     (re.compile(r"(\w+://)[^\s/@]+@"), r"\1[redacted]@"),
+    # JSON, YAML or Python style with a quoted name: "token": "x", 'password': 'x', "apiKey":"x"
+    (re.compile(rf"(?i)([\"'])({_SECRET_FIELD})\1(\s*[:=]\s*){_FIELD_VALUE}"), r'\1\2\1\3"[redacted]"'),
     (re.compile(r"\b(gh[pousr]_|github_pat_|glpat-|xox[abpr]-|sk-(ant-)?)[\w-]{8,}"), "[redacted]"),
     (re.compile(r"(?i)\b(bearer|token|basic)\s+[\w.~+/=-]{8,}"), r"\1 [redacted]"),
-    (re.compile(r"(?i)\b([\w-]*(token|secret|passw(or)?d|api[_-]?key|authorization)[\w-]*)(\s*[=:]\s*)\S+"),
-     r"\1\4[redacted]"),
+    # The same names unquoted: token=x, password: x, apiKey: "x y" (YAML, env, logs)
+    (re.compile(rf"(?i)\b({_SECRET_FIELD})(\s*[=:]\s*){_FIELD_VALUE}"), r"\1\2[redacted]"),
     # Long opaque strings (not paths: no / or .), e.g. an unknown token format
     (re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"), "[redacted]"),
 )
 MAX_LOGGED = 500
 
 
-def redact(text: str) -> str:
-    """Text from a child process (stderr, gh output) made safe to log: tokens hidden, cut short."""
+def scrub(text: str) -> str:
+    """Text with credentials hidden, whole. Anything cut short is scrubbed first, so a cut
+    cannot separate a secret from the name that marks it."""
     for pattern, replacement in _REDACT:
         text = pattern.sub(replacement, text)
-    return text[:MAX_LOGGED]
+    return text
+
+
+def redact(text: str) -> str:
+    """Text from a child process (stderr, gh output) made safe to log: tokens hidden, cut short."""
+    return scrub(text)[:MAX_LOGGED]
 
 
 # Credentials in a command line, on top of _REDACT. Applied first, while values are whole.
@@ -125,7 +140,8 @@ class CommandResult:
         return self.code == 0
 
     def message(self) -> str:
-        return (self.err.strip() or self.out.strip())[-1000:] or f"exit code {self.code}"
+        """The end of the error output (or the output), scrubbed before it is cut."""
+        return scrub(self.err.strip() or self.out.strip())[-1000:] or f"exit code {self.code}"
 
 
 async def run_command(args: list[str], cwd: str, timeout: float,
@@ -199,7 +215,7 @@ class ClaudeRun:
     def summary(self) -> str:
         """Claude's last words, or the end of its error output."""
         text = (self.result or {}).get("result")
-        return (text if isinstance(text, str) and text.strip() else self.stderr).strip()[-1000:]
+        return scrub((text if isinstance(text, str) and text.strip() else self.stderr).strip())[-1000:]
 
 
 async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
@@ -221,7 +237,7 @@ async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
             run.observe(line)
 
     async def read_errors():
-        run.stderr = (await proc.stderr.read()).decode(errors="replace")[-4000:]
+        run.stderr = scrub((await proc.stderr.read()).decode(errors="replace"))[-4000:]
 
     async def claude_exited():
         # Not proc.wait(): that also waits for every pipe to close
