@@ -941,6 +941,60 @@ async def test_install_problems_are_redacted(client, apx, worker, fakes, repo, d
     assert len(line) <= len(".: ") + worker_module.MAX_INSTALL_PROBLEM
 
 
+async def test_quoted_secret_fields_in_install_problems_are_redacted(client, apx, worker, fakes,
+                                                                      repo, db, caplog):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({
+        "exit": 1, "stderr": 'npm ERR! {"token":"npm_s3cr3tvalue"}'}))
+    await new_cr(client)
+    await worker.run_once()
+    body = fakes.calls("gh")[0]["body"]
+    assert 'npm ERR! {"token":"[redacted]"}' in body
+    seen = body + caplog.text + str(await worker_events(db)) + str(await cr_row(db))
+    assert "npm_s3cr3tvalue" not in seen
+
+
+@pytest.mark.parametrize("text,secret", [
+    ('{"token":"t-1a"}', "t-1a"),
+    ('{"token": "t-1b", "name": "ok"}', "t-1b"),
+    ("{'password': 'p 2'}", "p 2"),
+    ('{"apiKey":"k-3"}', "k-3"),
+    ('{"API_KEY" : "k-4"}', "k-4"),
+    ('{"client_secret":"s-5"}', "s-5"),
+    ('{"Authorization":"Bearer b-6"}', "b-6"),
+    ('{"credentials":"c-7"}', "c-7"),
+    ('{"npmAuthToken":"a-8"}', "a-8"),
+    ('{"token":"esc\\"aped-9"}', "aped-9"),
+    ('{"token":12345678}', "12345678"),
+    ("password: 'p-10 x'", "p-10"),
+    ('apiKey: "k-11 y"', "k-11"),
+    ("auth: a-12", "a-12"),
+    ("Private-Key: pk-13", "pk-13"),
+    ("CREDENTIAL=c-14", "c-14"),
+])
+def test_quoted_and_yaml_secret_fields_are_redacted(text, secret):
+    from src.forge_worker.runner import redact
+    out = redact(f"npm ERR! {text} done")
+    assert secret not in out, out
+    assert out.startswith("npm ERR! ") and out.endswith(" done")
+
+
+def test_other_fields_are_kept():
+    from src.forge_worker.runner import redact
+    text = 'npm ERR! {"name":"left-pad","version":"1.3.0","code":"E404"}'
+    assert redact(text) == text
+
+
+def test_output_is_scrubbed_before_it_is_cut():
+    # The secret's name sits more than 1000 characters from the end: a cut first would keep
+    # the value and lose the name that marks it
+    from src.forge_worker.runner import ClaudeRun, CommandResult
+    err = '{"token":"' + "v" * 30 + "-tail " + "w " * 600 + '"}'
+    assert "-tail" not in CommandResult(1, "", err).message()
+    assert "-tail" not in ClaudeRun(stderr=err).summary
+
+
 def test_no_install_section_without_problems():
     assert Worker.install_section([]) == ""
 

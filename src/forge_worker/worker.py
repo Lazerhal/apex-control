@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import ClaudeRun, redact, redact_command, run_claude, run_command
+from src.forge_worker.runner import (ClaudeRun, redact, redact_command, run_claude, run_command,
+                                     scrub)
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,7 @@ class Worker:
         found = re.search(r"(\d+)\.(\d+)\.(\d+)", result.out)
         need = ".".join(map(str, MIN_CLAUDE_VERSION))
         if not found:
-            return f"could not read a version from {self.settings.claude_bin} --version: {result.out.strip()[:200]!r}"
+            return f"could not read a version from {self.settings.claude_bin} --version: {scrub(result.out.strip())[:200]!r}"
         if tuple(map(int, found.groups())) < MIN_CLAUDE_VERSION:
             return (f"Claude Code {found.group(0)} is too old: the worker needs {need} or newer "
                     "(for --permission-prompts none)")
@@ -235,7 +236,7 @@ class Worker:
             return {str(pr["url"]): (str(pr["state"]), str(pr["headRefOid"]))
                     for pr in json.loads(result.out)}
         except (ValueError, KeyError, TypeError):
-            return f"could not read gh's answer: {result.out[:200]!r}"
+            return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
     async def clean_up(self, job: Job, pr_head: str) -> None:
         """cleanup(), logged once per new reason: a failed cleanup is retried on every poll."""
@@ -783,7 +784,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             prs = json.loads(result.out)
             return (str(prs[0]["url"]), int(prs[0]["number"])) if prs else None
         except (ValueError, KeyError, IndexError, TypeError):
-            return f"could not read gh's answer: {result.out[:200]!r}"
+            return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
     async def conclude(self, job: Job, run: ClaudeRun) -> None:
         s = self.settings
@@ -929,7 +930,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         if found := PR_URL.search(created.out):
             return found.group(0), int(found.group(1))
         pr = await self.find_pr(job)  # gh said something else: look the PR up
-        return pr if pr is not None else f"gh pr create said {created.out.strip()[:200]!r}, but no open PR was found"
+        return pr if pr is not None else f"gh pr create said {scrub(created.out.strip())[:200]!r}, but no open PR was found"
 
     async def finish(self, job: Job, new: str, error: str | None, **fields) -> None:
         """Records the outcome, unless someone else changed the request's status meanwhile."""
