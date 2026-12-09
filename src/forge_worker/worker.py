@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import ClaudeRun, redact, run_claude, run_command
+from src.forge_worker.runner import ClaudeRun, redact, redact_command, run_claude, run_command
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,12 @@ WORKER_ONLY_DENY = ("Bash(git commit:*)", "Bash(git push:*)", "Bash(gh pr:*)")
 # Any other shell syntax (& ; | $( ` < > or a newline) could hide another command.
 PUBLICATION_COMMAND = re.compile(r"^(git\s+(add|commit|push)|gh\s+pr)(\s|$)")
 SHELL_SYNTAX = re.compile(r"[&;|<>`\n]|\$\(")
+# The first line git ls-remote --symref origin HEAD prints: origin's default branch
+REMOTE_HEAD = re.compile(r"^ref:\s+refs/heads/(\S+)\s+HEAD$", re.MULTILINE)
+MAX_REFUSED_LISTED = 30  # in the PR body
+MAX_REFUSED_NOTED = 5  # in a failure reason
+# How deep below the worktree the worker looks for package-lock.json
+NPM_SEARCH_DEPTH = 3
 # Never committed or pushed by the worker: it fails the request instead
 DO_NOT_COMMIT = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|[^/]*\.(pem|key|p12|pfx)"
                          r"|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials[^/]*|\.netrc|\.pgpass)$")
@@ -383,9 +389,13 @@ class Worker:
             if problem:
                 await self.finish(job, "failed", problem)
                 return
+            installed, problem = await self.install_dependencies(job)
+            if problem:
+                await self.finish(job, "failed", problem)
+                return
             # Claude gets exactly the rules checked above, not whatever the file holds by now
             run_rules = self.write_run_rules(rules)
-            prompt = self.prompt(job, claude_md)
+            prompt = self.prompt(job, claude_md, installed)
             if (status := await self.current_status(job)) != "building":
                 logger.info("Forge job %s is now %s; Claude Code not started", job.key, status)
                 await self.finish(job, "failed", f"the request became {status} before Claude Code started")
@@ -524,11 +534,99 @@ class Worker:
                                    self.settings.command_timeout_seconds)
         return result.ok
 
+    @staticmethod
+    def npm_folders(worktree: Path) -> list[Path]:
+        """Folders (at most NPM_SEARCH_DEPTH below the worktree) with a package-lock.json and no
+        node_modules. Never inside node_modules or .git, and never through a symlink."""
+        found = []
+        for folder, dirs, files in os.walk(worktree):
+            depth = len(Path(folder).relative_to(worktree).parts)
+            dirs[:] = sorted(d for d in dirs if d not in ("node_modules", ".git")
+                             and depth < NPM_SEARCH_DEPTH)
+            if "package-lock.json" in files and not (Path(folder) / "node_modules").exists():
+                found.append(Path(folder))
+        return found
+
+    async def install_dependencies(self, job: Job) -> tuple[list[str], str | None]:
+        """Runs npm ci where node_modules is missing, before Claude starts: package.json is
+        still exactly origin/<base>'s, so its install scripts are as trusted as the base branch.
+        (The worker adds no npm rule of its own; the shared rules file may allow npm commands.)
+        Returns the folders done (relative to the worktree), and why it could not, or None."""
+        s, done, cwd = self.settings, [], str(job.worktree)
+        # npm's launcher runs #!/usr/bin/env node: the node next to an absolute npm comes first
+        npm_dir = str(Path(s.npm_bin).parent) if os.path.isabs(s.npm_bin) else None
+        for folder in self.npm_folders(job.worktree):
+            name = str(folder.relative_to(job.worktree)) or "."
+            # An untracked node_modules would be committed by git add -A. The trailing / makes
+            # git treat the not-yet-made path as a folder (node_modules/ rules).
+            ignored = await run_command([s.git_bin, "check-ignore", "-q", f"{folder / 'node_modules'}/"],
+                                        cwd, s.command_timeout_seconds)
+            if ignored.code == 1:
+                return done, (f"{name}/node_modules is not in .gitignore, so the worker did not run "
+                              "npm ci there (the commit would include it)")
+            if not ignored.ok:
+                return done, f"git check-ignore failed in {name} (exit {ignored.code}): {ignored.message()}"
+            # A cancelled request must not keep the worker (and its lock) busy installing
+            if (status := await self.current_status(job)) != "building":
+                return done, f"the request became {status} before npm ci in {name}"
+            logger.info("Forge job %s: npm ci in %s", job.key, name)
+            install = asyncio.ensure_future(run_command(
+                [s.npm_bin, "ci", "--no-audit", "--no-fund"], str(folder), s.npm_timeout_seconds,
+                path_first=npm_dir))
+            watcher = asyncio.ensure_future(self.wait_until_not_building(job))
+            try:
+                await asyncio.wait({install, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # Cancelling run_command stops npm's whole process group
+                for task in (install, watcher):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(install, watcher, return_exceptions=True)
+            if install.cancelled():  # the watcher saw the request change first
+                status = watcher.result()
+                logger.info("Forge job %s is now %s; npm ci in %s stopped", job.key, status, name)
+                return done, f"the request became {status} during npm ci in {name}"
+            try:
+                result = install.result()
+            except OSError as e:
+                return done, f"could not run {s.npm_bin}: {e}"
+            if not result.ok:
+                return done, f"npm ci failed in {name} (exit {result.code}): {result.message()}"
+            done.append(name)
+        if done:
+            # Install scripts must not leave files the commit would pick up
+            status = await run_command([s.git_bin, "status", "--porcelain"], cwd, s.command_timeout_seconds)
+            if not status.ok or status.out.strip():
+                changed = ", ".join(line[3:] for line in status.out.splitlines()[:10])
+                return done, (f"npm ci left files git does not ignore ({changed or status.message()}); "
+                              "add them to .gitignore, then queue the request again")
+        return done, None
+
+    async def base_branch_problem(self, job: Job, local: str) -> str | None:
+        """Why the project's primary_branch is not origin's default branch, or None."""
+        result = await run_command([self.settings.git_bin, "ls-remote", "--symref", "origin", "HEAD"],
+                                   local, self.settings.command_timeout_seconds)
+        if not result.ok:
+            return f"git ls-remote failed (exit {result.code}): {result.message()}"
+        found = REMOTE_HEAD.search(result.out)
+        if not found:
+            # Some remotes do not say: the fetch of origin/<base> is the check then
+            logger.warning("Forge job %s: origin did not name its default branch; using %s",
+                           job.key, job.base_branch)
+            return None
+        if found.group(1) != job.base_branch:
+            return (f"project {job.project_key} has primary_branch '{job.base_branch}', but origin's "
+                    f"default branch is '{found.group(1)}'; fix the project's primary_branch, then "
+                    "queue the request again")
+        return None
+
     async def prepare_worktree(self, job: Job) -> str | None:
         """Makes the job's worktree and branch from fresh origin/<base>; None, or why it could not."""
         local = str(Path(job.local_path).expanduser()) if job.local_path else None
         if not local or not (Path(local) / ".git").exists():
             return f"project {job.project_key} has no local git checkout (local_path) to work from"
+        if problem := await self.base_branch_problem(job, local):
+            return problem
         if job.previous_pr:
             return (f"an earlier attempt opened {job.previous_pr}; close it, remove worktree "
                     f"{job.worktree} and branch {job.branch}, and clear the request's PR before "
@@ -620,7 +718,10 @@ class Worker:
         finally:
             os.close(fd)
 
-    def prompt(self, job: Job, rules: str) -> str:
+    def prompt(self, job: Job, rules: str, installed: list[str] | None = None) -> str:
+        npm = (f"The Forge worker already ran npm ci in: {', '.join(installed)}."
+               if installed else ("The Forge worker installed nothing: it runs npm ci only for a "
+                                  f"package-lock.json up to {NPM_SEARCH_DEPTH} folders deep without node_modules."))
         if job.handoff:
             h = job.handoff
             handoff = (f"Session of {h['date']}\n- Done: {h['done']}\n- Remains: {h['remains']}\n"
@@ -642,6 +743,12 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
 - Never merge and never deploy.
 - End with a short final message. Its first line is a one-line summary of the change, under 70 characters: it becomes the commit and PR title. Put any details after it.
 - Nobody can answer questions or approve commands while you run. If a command is refused, do not work around it: finish what you can and name the refused command in your last message.
+
+# Running commands
+- Run each command on its own. Never use cd, &&, ;, ||, pipes (|) or redirects (>, <): a command written that way is refused.
+- You already run in the worktree, so run the project's own commands as they are, e.g. npm test or npm run build. For any other folder, use absolute paths and flags that name it, like git -C <dir> or npm --prefix <dir>, never cd.
+- Do not start servers or other long-running processes.
+- Do not run npm ci or npm install yourself. {npm} If a dependency is still missing, say so in your last message.
 
 # The project's CLAUDE.md
 {rules}
@@ -669,21 +776,27 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         problems = []
         if run.timed_out:
             problems.append(f"timed out after {s.timeout_minutes:g} minutes")
-        # Refusing a commit, push or PR is expected: the worker does those itself next
-        if denials := [d for d in run.denials if not self.worker_only(d)]:
-            problems.append(f"needs approval in headless mode: {', '.join(denials)} "
-                            f"(add to the allow rules in {s.rules_file} if safe)")
         if run.hit_turn_cap:
             problems.append(f"hit the turn cap ({s.max_turns} turns) before finishing")
         if not problems and not run.succeeded:
             problems.append(f"Claude Code failed (exit code {run.exit_code}): {run.summary}")
+        # A refused Bash command does not fail the request: Claude went on without it, and the
+        # PR lists it. Refusing a commit, push or PR is expected: the worker does those itself.
+        # Any other refused tool (an edit, a read, a fetch) still fails it, as before.
+        # Redacted and cut short once, here: everything after (PR body, error, events, logs)
+        # only ever sees this form
+        denials = list(dict.fromkeys(redact_command(d) for d in run.denials if not self.worker_only(d)))
+        refused = [d for d in denials if d.startswith("Bash(")]
+        if other := [d for d in denials if not d.startswith("Bash(")]:
+            problems.append(f"needs approval in headless mode: {', '.join(other)} "
+                            f"(add to the allow rules in {s.rules_file} if safe)")
         fields = {"turns_used": run.turns}
         if problems:
-            await self.finish(job, "failed", "; ".join(problems), **fields)
+            await self.finish(job, "failed", "; ".join(problems) + self.refused_note(refused), **fields)
             return
-        pr = await self.publish(job, run)
+        pr = await self.publish(job, run, refused)
         if isinstance(pr, str):
-            await self.finish(job, "failed", pr, **fields)
+            await self.finish(job, "failed", pr + self.refused_note(refused), **fields)
             return
         fields["pr_url"], fields["pr_number"] = pr
         await self.finish(job, "review", None, **fields)
@@ -713,7 +826,29 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                     return f"{job.key}: {line}"
         return f"{job.key}: change request"
 
-    async def publish(self, job: Job, run: ClaudeRun) -> tuple[str, int] | str:
+    @staticmethod
+    def refused_note(refused: list[str]) -> str:
+        """The refused commands for a failure reason: redacted, at most MAX_REFUSED_NOTED."""
+        if not refused:
+            return ""
+        more = f", and {len(refused) - MAX_REFUSED_NOTED} more" if len(refused) > MAX_REFUSED_NOTED else ""
+        return "; refused commands: " + ", ".join(redact_command(d) for d in refused[:MAX_REFUSED_NOTED]) + more
+
+    def refused_section(self, refused: list[str]) -> str:
+        """The PR body's "Refused commands" section, or "" if nothing was refused. Redacted: the
+        PR can be public."""
+        if not refused:
+            return ""
+        lines = [redact_command(d).replace("```", "'''") for d in refused[:MAX_REFUSED_LISTED]]
+        if len(refused) > MAX_REFUSED_LISTED:
+            lines.append(f"... and {len(refused) - MAX_REFUSED_LISTED} more")
+        return (f"## Refused commands\n\n**{len(refused)} command(s) were refused**, so builds or "
+                "tests among them did not run. Claude Code went on without them. Run them by hand if "
+                f"they are needed, or add safe ones to the allow rules in {self.settings.rules_file}.\n\n"
+                "```\n" + "\n".join(lines) + "\n```\n\n")
+
+    async def publish(self, job: Job, run: ClaudeRun,
+                      refused: list[str] | None = None) -> tuple[str, int] | str:
         """Commits Claude's changes, pushes the branch and opens the PR: (url, number), or why
         it could not. Each step is its own git or gh call, never a shell."""
         git, cwd, limit = self.settings.git_bin, str(job.worktree), self.settings.command_timeout_seconds
@@ -745,7 +880,9 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             return f"{problem}; the commit is in {job.worktree}"
         listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
             f"\n- ... and {len(files) - 50} more" if len(files) > 50 else "")
-        body = (f"Forge change request {job.key}.\n\n## The request\n\n{job.text}\n\n"
+        # Refused commands first: a refused build or test run means the change is untested
+        body = (f"Forge change request {job.key}.\n\n{self.refused_section(refused or [])}"
+                f"## The request\n\n{job.text}\n\n"
                 f"## What Claude Code did\n\n{run.summary or '(no summary)'}\n\n"
                 f"## Files committed by the worker\n\n{listed or '(committed by Claude)'}\n\n"
                 "🤖 Built by the Forge worker with [Claude Code](https://claude.com/claude-code)")
@@ -799,7 +936,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             await self.event("forge.pr_opened", job, pr_url=fields["pr_url"],
                              pr_number=fields["pr_number"], turns_used=turns)
         else:
-            await self.event("forge.job_failed", job, "error", error=error[:500], turns_used=turns,
+            await self.event("forge.job_failed", job, "error", error=redact(error or ""), turns_used=turns,
                              pr_url=fields.get("pr_url"))
 
     # ── Events ────────────────────────────────────────────────────

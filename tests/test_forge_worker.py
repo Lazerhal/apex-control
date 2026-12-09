@@ -70,6 +70,27 @@ sys.stderr.write(plan.get("err", ""))
 sys.exit(plan.get("exit", 0))
 """
 
+FAKE_NPM = """#!{python}
+import json, os, pathlib, sys
+here = pathlib.Path(__file__).parent
+plan_file = here / "npm_plan.json"
+plan = json.loads(plan_file.read_text()) if plan_file.exists() else {{}}
+with open(here / "npm_calls.jsonl", "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
+if plan.get("exit"):
+    sys.stderr.write("npm ERR! lockfile out of date")
+    sys.exit(plan["exit"])
+if plan.get("sleep"):  # a long install, with a child of its own
+    import subprocess, time
+    child = subprocess.Popen(["sleep", "300"])
+    (here / "npm_child.pid").write_text(str(child.pid))
+    time.sleep(plan["sleep"])
+pathlib.Path("node_modules/.package-lock.json").parent.mkdir()
+pathlib.Path("node_modules/.package-lock.json").write_text("{{}}")
+if plan.get("litter"):  # e.g. a postinstall that generates a file
+    pathlib.Path("generated.js").write_text("x")
+"""
+
 PR = [{"number": 7, "url": "https://github.com/Lazerhal/apex-control/pull/7"}]
 
 
@@ -125,7 +146,7 @@ def git_identity(tmp_path):
 def fakes(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, script in (("claude", FAKE_CLAUDE), ("gh", FAKE_GH)):
+    for name, script in (("claude", FAKE_CLAUDE), ("gh", FAKE_GH), ("npm", FAKE_NPM)):
         (bin_dir / name).write_text(script.format(python=sys.executable))
         (bin_dir / name).chmod(0o755)
     f = Fakes(bin_dir)
@@ -154,7 +175,8 @@ def settings(tmp_path, fakes):
     rules.write_text('{"permissions": {"allow": [], "deny": []}}')
     return WorkerSettings(database_url=DATABASE_URL, worktree_root=tmp_path / "worktrees",
                           rules_file=rules, claude_bin=str(fakes.bin / "claude"),
-                          gh_bin=str(fakes.bin / "gh"), timeout_minutes=1, poll_seconds=0.05,
+                          gh_bin=str(fakes.bin / "gh"), npm_bin=str(fakes.bin / "npm"),
+                          timeout_minutes=1, poll_seconds=0.05,
                           command_timeout_seconds=30)
 
 
@@ -258,8 +280,15 @@ async def test_builds_a_request_into_a_pr(client, apx, worker, fakes, repo, sett
     prompt = call["stdin"]
     for expected in ("APX-1", "Add a health check button", "forge/APX-1", "Always run the tests.",
                      "Built the queue", "Write the worker", "Never merge", "Only edit files",
-                     "Do not run git add, git commit, git push or gh pr", "one-line summary"):
+                     "Do not run git add, git commit, git push or gh pr", "one-line summary",
+                     "Run each command on its own. Never use cd, &&, ;, ||, pipes (|) or redirects",
+                     "run the project's own commands as they are, e.g. npm test",
+                     "like git -C <dir> or npm --prefix <dir>, never cd",
+                     "Do not start servers or other long-running",
+                     "Do not run npm ci or npm install yourself",
+                     "The Forge worker installed nothing"):
         assert expected in prompt
+    assert "Refused commands" not in fakes.calls("gh")[0]["body"]
 
     # The worker committed Claude's edit, pushed the branch and opened the PR itself
     assert git("log", "-1", "--format=%B", "forge/APX-1", cwd=repo["origin"]) == (
@@ -380,8 +409,10 @@ async def test_a_refusal_chained_with_a_commit_is_still_reported(client, apx, wo
     fakes.claude(lines=[result(denials=[{"tool_name": "Bash", "tool_input": {"command": chained}}])])
     await new_cr(client)
     await worker.run_once()
-    await failed_with(db, "needs approval in headless mode", "npm install left-pad")
-    assert fakes.calls("gh") == []
+    row = await cr_row(db)
+    assert (row["status"], row["error"]) == ("review", None)
+    assert "## Refused commands\n\n" in fakes.calls("gh")[0]["body"]
+    assert f"Bash({chained})" in fakes.calls("gh")[0]["body"]
 
 
 @pytest.mark.parametrize("denial,excused", [
@@ -548,19 +579,161 @@ def process_alive(pid: int) -> bool:
     return state not in ("Z", "X")
 
 
-async def test_command_needing_approval_is_a_failure_that_names_it(client, apx, worker, fakes,
-                                                                   settings, db):
-    denials = [{"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "npm install left-pad"}},
-               {"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "npm install left-pad"}},
-               {"tool_name": "WebFetch", "tool_use_id": "t3", "tool_input": {"url": "https://x.test"}}]
+DENIALS = [
+    {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "cd web && npm test | head"}},
+    {"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "cd web && npm test | head"}},
+    {"tool_name": "Bash", "tool_use_id": "t3", "tool_input": {"command": "node --check a.js"}},
+    # Excused as in #13: the worker publishes itself, so this one is not listed
+    {"tool_name": "Bash", "tool_use_id": "t4", "tool_input": {"command": "git add -A && git commit -m x"}}]
+
+
+async def test_refused_commands_do_not_fail_the_request_and_are_listed_in_the_pr(
+        client, apx, worker, fakes, settings, db):
+    # DCL-2 failed on one refused chained command; now Claude goes on and the PR names it
+    fakes.claude(lines=[result(denials=DENIALS)])
+    await new_cr(client)
+    await worker.run_once()
+    row = await cr_row(db)
+    assert (row["status"], row["error"], row["pr_number"]) == ("review", None, 7)
+    body = fakes.calls("gh")[0]["body"]
+    assert body.startswith("Forge change request APX-1.\n\n## Refused commands\n\n")
+    section = body.split("## Refused commands\n\n", 1)[1].split("## The request", 1)[0]
+    assert "2 command(s) were refused" in section and str(settings.rules_file) in section
+    listed = section.split("```\n", 1)[1].split("\n```", 1)[0].splitlines()
+    assert listed == ["Bash(cd web && npm test | head)", "Bash(node --check a.js)"]
+
+
+async def test_a_refused_tool_other_than_bash_still_fails_the_request(client, apx, worker, fakes,
+                                                                      settings, db):
+    denials = [{"tool_name": "Edit", "tool_input": {"file_path": "/etc/hosts"}},
+               {"tool_name": "WebFetch", "tool_input": {"url": "https://x.test"}}, DENIALS[0]]
     fakes.claude(lines=[result(denials=denials)])
     await new_cr(client)
     await worker.run_once()
-    row = await failed_with(db, "needs approval in headless mode",
-                            "Bash(npm install left-pad), WebFetch(https://x.test)",
-                            str(settings.rules_file))
-    assert row["error"].count("left-pad") == 1
-    assert row["pr_url"] is None and fakes.calls("gh") == []  # nothing published
+    await failed_with(db, "needs approval in headless mode: Edit(/etc/hosts), WebFetch(https://x.test)",
+                      str(settings.rules_file), "refused commands: Bash(cd web && npm test | head)")
+    assert fakes.calls("gh") == []
+
+
+SECRETS = ("demo-pass-123", "s3cr3t", "abc123", "k1", "p3", "p5", "t6", "pw9")
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("curl --user alice:demo-pass-123 https://example.test/health",
+     "curl --user [redacted] https://example.test/health"),
+    ("curl --user=alice:demo-pass-123 x", "curl --user=[redacted] x"),
+    ("curl -u alice:demo-pass-123 x", "curl -u [redacted] x"),
+    ("curl -ualice:demo-pass-123 x", "curl -u[redacted] x"),
+    ("curl -u 'alice:demo-pass-123 x' y", "curl -u [redacted] y"),
+    ("curl --user \"alice:demo-pass-123\" x", "curl --user [redacted] x"),
+    ("curl https://bob:s3cr3t@example.test/x", "curl https://[redacted]@example.test/x"),
+    ("git clone bob:s3cr3t@example.test:repo", "git clone [redacted]@example.test:repo"),
+    ("psql postgresql://u:pw9@h/db", "psql postgresql://[redacted]@h/db"),
+    ("curl -H 'Authorization: Bearer abc123' x", None),
+    ("curl -H \"X-Api-Key: k1\" x", None),
+    ("run token=abc123 password=p3 --password p5 --token t6 --api-key=k1",
+     "run token=[redacted] password=[redacted] --password [redacted] --token [redacted] --api-key=[redacted]"),
+    # Left as they are: no credential in them
+    ("git push -u origin forge/APX-1", "git push -u origin forge/APX-1"),
+    ("sort -u file.txt", "sort -u file.txt"),
+    ("curl -u alice x", "curl -u alice x"),
+    ("cd web && npm test | head", "cd web && npm test | head"),
+    ("node --check src/key.js", "node --check src/key.js"),
+])
+def test_refused_commands_are_redacted(command, expected):
+    from src.forge_worker.runner import redact_command
+    out = redact_command(f"Bash({command})")
+    assert out.startswith("Bash(") and out.endswith(")")
+    assert not [s for s in SECRETS if s in out], out
+    if expected is not None:
+        assert out == f"Bash({expected})"
+
+
+def test_refused_commands_are_cut_to_200_characters():
+    from src.forge_worker.runner import redact_command
+    out = redact_command("Bash(echo " + "x y " * 100 + ")")
+    assert len(out) == 200 and out.endswith("...)")
+    assert len(redact_command("echo " + "x y " * 100)) == 200
+
+
+async def test_a_refused_curl_password_never_reaches_the_pr_errors_or_events(
+        client, apx, worker, fakes, db, caplog):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    curl = {"tool_name": "Bash", "tool_input": {
+        "command": "curl --user alice:demo-pass-123 https://example.test/health"}}
+    fakes.claude(lines=[result(denials=[curl])])
+    await new_cr(client)
+    await worker.run_once()
+    body = fakes.calls("gh")[0]["body"]
+    assert "Bash(curl --user [redacted] https://example.test/health)" in body
+    # The same refusal on a failing run: the error, the events and the log
+    fakes.claude(lines=[result("error_during_execution", is_error=True, denials=[curl])], exit=1)
+    await new_cr(client, text="second")
+    await worker.run_once()
+    row = await cr_row(db, "APX-2")
+    assert "refused commands: Bash(curl --user [redacted]" in row["error"]
+    seen = body + str(row) + str(await worker_events(db)) + caplog.text
+    assert "demo-pass-123" not in seen
+
+
+def test_the_refused_note_is_capped_and_redacted():
+    token = "ghp_" + "Z" * 36
+    note = Worker.refused_note([f"Bash(curl -H 'Authorization: token {token}' x)"] +
+                               [f"Bash(cmd {n})" for n in range(9)])
+    assert token not in note
+    assert "Bash(cmd 3)" in note and "Bash(cmd 4)" not in note and note.endswith(", and 5 more")
+    assert Worker.refused_note([]) == ""
+
+
+async def test_refused_commands_are_named_when_claude_fails(client, apx, worker, fakes, db):
+    fakes.claude(lines=[assistant(1), result("error_during_execution", is_error=True,
+                                             denials=DENIALS[:1])], exit=1)
+    await new_cr(client)
+    await worker.run_once()
+    row = await failed_with(db, "Claude Code failed (exit code 1)",
+                            "refused commands: Bash(cd web && npm test | head)")
+    assert "git add" not in row["error"]
+    assert fakes.calls("gh") == []
+
+
+async def test_refused_commands_are_named_when_nothing_changed(client, apx, worker, fakes, db):
+    fakes.claude(write={}, lines=[result(denials=DENIALS[:1])])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "finished without changing any files",
+                      "refused commands: Bash(cd web && npm test | head)")
+    assert fakes.calls("gh") == []
+
+
+async def test_refused_commands_are_named_when_publishing_fails(client, apx, worker, fakes, db):
+    fakes.claude(lines=[result(denials=DENIALS[:1])],
+                 run=["git", "remote", "set-url", "origin", "/nowhere/at/all.git"])
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "git push failed", "refused commands: Bash(cd web && npm test | head)")
+
+
+async def test_the_failed_event_is_redacted(client, apx, worker, fakes, db):
+    token = "ghp_" + "Z" * 36
+    denial = {"tool_name": "Bash", "tool_input": {"command": f"curl -H 'Authorization: token {token}' x"}}
+    fakes.claude(lines=[result("error_during_execution", is_error=True, denials=[denial])], exit=1)
+    await new_cr(client)
+    await worker.run_once()
+    events = await worker_events(db)
+    assert events[-1]["kind"] == "forge.job_failed"
+    assert token not in str(events)
+
+
+def test_refused_section_is_redacted_capped_and_cannot_close_its_block(worker):
+    token = "ghp_" + "Z" * 36
+    refused = [f"Bash(curl -H 'Authorization: token {token}' x)", "Bash(echo ```)"] + [
+        f"Bash(cmd {n})" for n in range(40)]
+    section = worker.refused_section(refused)
+    assert token not in section
+    assert section.count("```") == 2
+    assert "Bash(cmd 27)" in section and "Bash(cmd 28)" not in section
+    assert "... and 12 more" in section
+    assert worker.refused_section([]) == ""
 
 
 async def test_claude_crash(client, apx, worker, fakes, db):
@@ -659,7 +832,150 @@ async def test_git_failure(client, apx, worker, repo, db):
     git("remote", "set-url", "origin", "/nowhere/at/all.git", cwd=repo["local"])
     await new_cr(client)
     await worker.run_once()
+    await failed_with(db, "git ls-remote failed")
+
+
+async def test_a_fetch_failure(client, apx, worker, repo, db, monkeypatch):
+    async def no_problem(job, local):
+        return None
+    monkeypatch.setattr(worker, "base_branch_problem", no_problem)
+    git("remote", "set-url", "origin", "/nowhere/at/all.git", cwd=repo["local"])
+    await new_cr(client)
+    await worker.run_once()
     await failed_with(db, "git fetch failed")
+
+
+async def test_a_primary_branch_that_is_not_origins_default_fails_before_fetching(
+        client, apx, worker, fakes, repo, settings, db):
+    # DCL-2: the project said master, origin's default branch is main
+    await db.execute("update projects set primary_branch = 'master' where key = 'APX'")
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "primary_branch 'master'", "origin's default branch is 'main'")
+    assert fakes.calls() == []
+    assert not (settings.worktree_root / "APX-1").exists()
+    assert "forge/APX-1" not in git("branch", "--list", cwd=repo["local"])
+
+
+def push_files(repo, files: dict):
+    for name, content in files.items():
+        (repo["seed"] / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo["seed"] / name).write_text(content)
+    git("add", ".", cwd=repo["seed"])
+    git("commit", "-q", "-m", "files", cwd=repo["seed"])
+    git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
+
+
+async def test_the_worker_runs_npm_ci_before_claude_starts(client, apx, worker, fakes, repo,
+                                                           settings, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}",
+                      "web/package-lock.json": "{}", "docs/readme.md": "x",
+                      "a/b/c/d/package-lock.json": "{}"})  # too deep: left alone
+    await new_cr(client)
+    await worker.run_once()
+    row = await cr_row(db)
+    assert (row["status"], row["error"]) == ("review", None)
+    worktree = settings.worktree_root / "APX-1"
+    calls = fakes.calls("npm")
+    assert [c["cwd"] for c in calls] == [str(worktree), str(worktree / "web")]
+    assert all(c["argv"] == ["ci", "--no-audit", "--no-fund"] for c in calls)
+    assert "The Forge worker already ran npm ci in: ., web." in fakes.calls()[0]["stdin"]
+    # node_modules stays out of the commit
+    files = git("show", "--name-only", "--format=", "forge/APX-1", cwd=repo["origin"])
+    assert "node_modules" not in files
+
+
+async def test_npm_ci_is_skipped_where_node_modules_is_not_ignored(client, apx, worker, fakes,
+                                                                    repo, db):
+    push_files(repo, {"package-lock.json": "{}"})
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "./node_modules is not in .gitignore")
+    assert fakes.calls("npm") == [] and fakes.calls() == []
+
+
+async def test_an_npm_ci_failure_fails_the_request(client, apx, worker, fakes, repo, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "web/package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({"exit": 1}))
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "npm ci failed in web (exit 1)", "lockfile out of date")
+    assert fakes.calls() == []
+
+
+async def test_files_npm_ci_leaves_behind_fail_the_request(client, apx, worker, fakes, repo, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "web/package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({"litter": True}))
+    await new_cr(client)
+    await worker.run_once()
+    await failed_with(db, "npm ci left files git does not ignore (web/generated.js)")
+    assert fakes.calls() == []
+
+
+async def test_cancelling_stops_npm_ci(client, apx, settings, engine, fakes, repo, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}",
+                      "web/package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({"sleep": 120}))
+    settings.status_check_seconds = 0.1
+    await new_cr(client)
+    job = asyncio.create_task(Worker(settings, engine).run_once())
+    for _ in range(400):
+        if (fakes.bin / "npm_child.pid").exists():
+            break
+        await asyncio.sleep(0.025)
+    started = time.monotonic()
+    assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await job
+    assert time.monotonic() - started < 30
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert len(fakes.calls("npm")) == 1  # web was never started
+    assert fakes.calls() == []  # nor was Claude
+    assert not process_alive(int((fakes.bin / "npm_child.pid").read_text()))
+    events = await worker_events(db)
+    assert events[-1]["kind"] == "forge.job_discarded"
+
+
+async def test_npm_ci_is_not_started_for_a_request_cancelled_meanwhile(client, apx, worker, fakes,
+                                                                       repo, monkeypatch, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}"})
+    real_prepare = worker.prepare_worktree
+
+    async def prepare_then_cancel(job):
+        problem = await real_prepare(job)
+        assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+        return problem
+    monkeypatch.setattr(worker, "prepare_worktree", prepare_then_cancel)
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert fakes.calls("npm") == [] and fakes.calls() == []
+
+
+def test_npms_own_folder_comes_first_on_its_path(monkeypatch):
+    from src.forge_worker.runner import child_env
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert child_env("/opt/node/bin")["PATH"] == "/opt/node/bin:/usr/bin:/bin"
+    assert child_env()["PATH"] == "/usr/bin:/bin"
+
+
+def test_npm_folders_skip_node_modules_git_and_symlinks(tmp_path):
+    for name in ("package-lock.json", "node_modules/x/package-lock.json", ".git/package-lock.json",
+                 "done/package-lock.json", "done/node_modules/.keep", "outside/package-lock.json"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("{}")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "package-lock.json").write_text("{}")
+    (wt / "link").symlink_to(tmp_path / "outside")
+    assert Worker.npm_folders(wt) == [wt]
+    # tmp_path and done already have node_modules
+    assert Worker.npm_folders(tmp_path) == [tmp_path / "outside", tmp_path / "wt"]
+
+
+def test_origins_default_branch_is_read_from_ls_remote():
+    out = "ref: refs/heads/feature/x\tHEAD\n0123abcd\tHEAD\n"
+    assert worker_module.REMOTE_HEAD.search(out).group(1) == "feature/x"
+    assert worker_module.REMOTE_HEAD.search("0123abcd\tHEAD\n") is None
 
 
 async def test_unexpected_error_still_ends_the_job(client, apx, worker, db, monkeypatch):
