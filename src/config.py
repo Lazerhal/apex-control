@@ -1,6 +1,7 @@
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
 MIN_SECRET_LENGTH = 32
@@ -29,6 +30,8 @@ class Settings(BaseSettings):
     scout_searxng_url: str = "http://127.0.0.1:8890"
     scout_ollama_url: str = "http://127.0.0.1:11434"
     scout_local_model: str = "qwen3:14b"
+    # The time zone Austin shows times in (/today, /inbox): an IANA name
+    apex_timezone: str = "America/Chicago"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -48,6 +51,16 @@ class Settings(BaseSettings):
             raise ValueError("APEX_INTERNAL_KEY must contain only ASCII characters")
         if value and len(value.strip()) < MIN_SECRET_LENGTH:
             raise ValueError(f"APEX_INTERNAL_KEY must be at least {MIN_SECRET_LENGTH} characters")
+        return value
+
+    @field_validator("apex_timezone")
+    @classmethod
+    def timezone_is_known(cls, value: str) -> str:
+        value = value.strip() or "America/Chicago"  # an empty APEX_TIMEZONE means the default
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("APEX_TIMEZONE must be an IANA time zone name, e.g. America/Chicago") from None
         return value
 
     class Config:
