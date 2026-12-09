@@ -1,5 +1,6 @@
 """Austin's /today and /inbox: Google Calendar and Gmail, read-only, owner only."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from threading import get_ident
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -43,6 +44,18 @@ def bot(monkeypatch):
     from src.telegram_bot import bot
     monkeypatch.setattr(bot, "OWNER_ID", 1)
     return bot
+
+
+@pytest.fixture
+def freeze_bot_time(bot, monkeypatch):
+    def freeze(moment):
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment.astimezone(tz)
+
+        monkeypatch.setattr(bot, "datetime", FixedDateTime)
+    return freeze
 
 
 @pytest.fixture
@@ -109,6 +122,15 @@ def test_an_event_ending_at_midnight_is_not_on_the_next_day(bot):
     assert "10:00 PM — Late" in today and "Late" not in tomorrow
 
 
+def test_an_instantaneous_event_at_midnight_only_appears_on_the_new_day(bot):
+    # 06:00 UTC is midnight the following day in Chicago.
+    moment = "2026-12-10T06:00:00Z"
+    reminder = event("Reminder", moment, moment)
+    today, tomorrow = bot.today_reply([reminder], NOW).split("\n\n")[:2]
+    assert "Nothing on the calendar" in today
+    assert "12:00 AM — Reminder" in tomorrow
+
+
 def test_times_come_from_the_setting_not_the_event_offset(bot):
     # 09:00 in New York is 8:00 AM in Chicago
     ny = event("Call", "2026-12-09T09:00:00-05:00", "2026-12-09T09:30:00-05:00")
@@ -132,6 +154,22 @@ async def test_today_asks_for_two_days_from_local_midnight(bot, fake_google, mon
     assert replies and "Today," in replies[0] and "Tomorrow," in replies[0]
 
 
+@pytest.mark.parametrize("month,day,elapsed_hours", [(3, 8, 47), (11, 1, 49)])
+async def test_today_uses_local_midnights_across_clock_changes(
+        bot, fake_google, freeze_bot_time, monkeypatch, month, day, elapsed_hours):
+    freeze_bot_time(datetime(2026, month, day, 12, tzinfo=CHICAGO))
+    monkeypatch.setattr(bot.settings, "apex_timezone", CHICAGO.key)
+    update, _ = message()
+    await bot.cmd_today(update, None)
+
+    ((kind, start, end),) = fake_google.calls
+    assert kind == "events"
+    assert start.isoformat() == datetime(2026, month, day, tzinfo=CHICAGO).isoformat()
+    assert end.date() == start.date() + timedelta(days=2)
+    assert (end.hour, end.minute, end.second) == (0, 0, 0)
+    assert end.astimezone(timezone.utc) - start.astimezone(timezone.utc) == timedelta(hours=elapsed_hours)
+
+
 async def test_the_timezone_setting_is_used(bot, fake_google, monkeypatch):
     monkeypatch.setattr(bot.settings, "apex_timezone", "Asia/Tokyo")
     update, replies = message()
@@ -149,6 +187,11 @@ def test_the_timezone_setting_defaults_to_chicago_and_is_checked(monkeypatch):
     assert Settings(**base, apex_timezone="Europe/Paris").apex_timezone == "Europe/Paris"
     with pytest.raises(ValueError, match="IANA time zone"):
         Settings(**base, apex_timezone="Mars/Olympus")
+
+
+def test_apex_timezone_is_loaded_and_trimmed_from_the_environment(monkeypatch):
+    monkeypatch.setenv("APEX_TIMEZONE", "  Pacific/Auckland  ")
+    assert Settings(_env_file=None).apex_timezone == "Pacific/Auckland"
 
 
 # ── /inbox ────────────────────────────────────────────────────────
@@ -194,11 +237,61 @@ async def test_inbox_reads_ten_emails(bot, fake_google):
     assert "1. a@x.example — S" in replies[0] and "snip" in replies[0]
 
 
-async def test_a_long_inbox_is_split_for_telegram(bot, fake_google):
-    fake_google.emails = [mail("a@x.example", "S" * 99, "Wed, 09 Dec 2026 15:41:00 +0000", "w " * 60)] * 10
+async def test_all_ten_long_inbox_entries_fit_in_the_telegram_reply(bot, fake_google):
+    fake_google.emails = [
+        mail(f"{'A' * 95} <a@x.example>", f"Subject {n:02d} " + "S" * 85,
+             "Wed, 09 Dec 2026 15:41:00 +0000", f"Snippet {n:02d} " + "w " * 50)
+        for n in range(10)
+    ]
     update, replies = message("/inbox")
     await bot.cmd_inbox(update, None)
-    assert all(len(r) <= 4096 for r in replies)
+    (reply,) = replies
+    assert 0 < len(reply) <= 4096
+    lines = reply.splitlines()
+    for n in range(10):
+        assert lines[2 * n].startswith(f"{n + 1}. ")
+        assert f"Subject {n:02d} " in lines[2 * n]
+        assert lines[2 * n + 1].startswith(f"   Snippet {n:02d} ")
+
+
+async def test_a_long_calendar_is_split_without_losing_events(bot, fake_google, freeze_bot_time, monkeypatch):
+    freeze_bot_time(NOW)
+    monkeypatch.setattr(bot.settings, "apex_timezone", CHICAGO.key)
+    day = NOW.date()
+    titles = [f"Calendar event {n:02d} " + "y" * 70 for n in range(30)]
+    fake_google.events = [
+        event(title, day.isoformat(), (day + timedelta(days=1)).isoformat(), "x" * 100, all_day=True)
+        for title in titles
+    ]
+    update, replies = message()
+    await bot.cmd_today(update, None)
+
+    assert len(replies) > 1
+    assert all(0 < len(reply) <= 4096 for reply in replies)
+    lines = "\n".join(replies).splitlines()
+    assert [line for line in lines if line.startswith("All day — ")] == [
+        f"All day — {title} @ {'x' * 100}" for title in titles
+    ]
+    assert "Tomorrow," in replies[-1]
+
+
+@pytest.mark.parametrize("command,reader", [
+    ("cmd_today", "list_events_between"), ("cmd_inbox", "list_recent_emails"),
+])
+async def test_google_commands_run_the_blocking_read_on_a_worker_thread(bot, monkeypatch, command, reader):
+    event_loop_thread = get_ident()
+    reader_threads = []
+
+    def read(*args):
+        reader_threads.append(get_ident())
+        return []
+
+    monkeypatch.setattr(google, reader, read)
+    update, replies = message()
+    await getattr(bot, command)(update, None)
+    (worker_thread,) = reader_threads
+    assert worker_thread != event_loop_thread
+    assert len(replies) == 1
 
 
 # ── Expired login, errors, owner only ─────────────────────────────

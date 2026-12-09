@@ -217,23 +217,36 @@ def test_list_events_reads_the_next_days_of_the_primary_calendar(fake):
 
 def test_list_events_between_asks_for_the_given_range(fake):
     fake._events = EVENTS
-    start = datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc)
-    end = datetime(2026, 12, 11, 6, 0, tzinfo=timezone.utc)
+    start = datetime.fromisoformat("2026-12-09T00:00:00-06:00")
+    end = datetime.fromisoformat("2026-12-11T00:00:00-05:00")
     events = google.list_events_between(start, end, creds=creds())
     ((_, kw),) = fake.calls
     assert (kw["timeMin"], kw["timeMax"]) == (start.isoformat(), end.isoformat())
     assert [e["summary"] for e in events] == ["Standup", "(no title)"]
 
 
-def test_list_events_between_needs_timezones(fake):
+@pytest.mark.parametrize("naive_endpoint", ["start", "end"])
+def test_list_events_between_needs_timezones(fake, naive_endpoint):
+    start = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    if naive_endpoint == "start":
+        start = start.replace(tzinfo=None)
+    else:
+        end = end.replace(tzinfo=None)
     with pytest.raises(ValueError, match="timezone"):
-        google.list_events_between(datetime(2026, 12, 9), datetime(2026, 12, 10), creds=creds())
+        google.list_events_between(start, end, creds=creds())
+    assert fake.built == []
 
 
-def test_list_events_between_needs_a_forward_range(fake):
-    moment = datetime(2026, 12, 9, tzinfo=timezone.utc)
+@pytest.mark.parametrize("end", [
+    pytest.param("2026-12-09T07:00:00+01:00", id="same-instant"),
+    pytest.param("2026-12-09T06:30:00+01:00", id="earlier-instant"),
+])
+def test_list_events_between_needs_a_forward_range(fake, end):
+    start = datetime(2026, 12, 9, 6, tzinfo=timezone.utc)
     with pytest.raises(ValueError, match="after start"):
-        google.list_events_between(moment, moment, creds=creds())
+        google.list_events_between(start, datetime.fromisoformat(end), creds=creds())
+    assert fake.built == []
 
 
 def test_list_events_defaults_to_seven_days(fake):
