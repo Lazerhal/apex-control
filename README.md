@@ -93,6 +93,17 @@ inbox - The 10 newest emails
 help - Show the command list
 ```
 
+A command pasted from elsewhere can carry an invisible character in front of the `/` (a
+zero-width space, a byte order mark, a no-break space, or spaces), and Telegram then does not
+treat it as a command. Austin strips those characters from the owner's message and runs the
+command. If the text still is not a command, it replies "That looks like a command, but
+something invisible was in front of the /. Try typing the / yourself."
+
+For debugging, the bot logs every update it receives at INFO: the update id, the chat type,
+whether the sender is the owner, and only the first word of the text (invisible characters in
+front of it are shown as escapes such as `​`), never the rest. A first word can still be
+a secret if someone sends a lone word, so do not paste secrets into the chat.
+
 ## Forge worker
 
 Takes queued change requests oldest first, one at a time. For `model=claude` it makes a

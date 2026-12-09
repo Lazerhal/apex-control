@@ -2,13 +2,14 @@ import asyncio
 import logging
 import os
 import re
+import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
+    Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
 )
 from src.config import get_settings
@@ -628,21 +629,125 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ── Debug logging, and commands pasted with something invisible in front ──
+
+# Every command: name -> (handler, block). block=False for the slow ones: research takes
+# minutes and Google reads are network calls, and they must not hold up the other commands.
+COMMANDS = {
+    "start": (cmd_start, True),
+    "forge": (cmd_forge, True),
+    "scout": (cmd_scout, False),
+    "today": (cmd_today, False),
+    "inbox": (cmd_inbox, False),
+    "help": (cmd_help, True),
+    "status": (cmd_status, True),
+    "projects": (cmd_projects, True),
+    "costs": (cmd_costs, True),
+    "idea": (cmd_idea, True),
+}
+PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
+                        "Try typing the / yourself.")
+COMMAND_WORD = re.compile(r"/([A-Za-z0-9_]{1,32})(?:@(\w+))?(?=\s|$)")
+LOGGED_WORD_CHARS = 40  # the first word of a text is cut to this in the log
+
+
+def is_invisible(char: str) -> bool:
+    """Whitespace, or a character that shows nothing: zero-width space (U+200B), the byte order
+    mark (U+FEFF), no-break space, other spaces, control and format characters."""
+    return char.isspace() or unicodedata.category(char) in ("Cf", "Zs", "Zl", "Zp", "Cc")
+
+
+def split_invisible_prefix(text: str) -> tuple[str, str]:
+    """(the invisible or whitespace characters a text starts with, the rest)."""
+    end = 0
+    while end < len(text) and is_invisible(text[end]):
+        end += 1
+    return text[:end], text[end:]
+
+
+def first_word_for_log(text: str | None) -> str | None:
+    """Only the first word of a text, for the log, with any invisible characters in front of it
+    shown as escapes (\\u200b). Never the rest of the text."""
+    if text is None:
+        return None
+    prefix, rest = split_invisible_prefix(text)
+    words = rest.split(maxsplit=1)
+    return ascii(prefix[:LOGGED_WORD_CHARS] + (words[0][:LOGGED_WORD_CHARS] if words else ""))
+
+
+async def log_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Logs every update that reaches the bot, from anyone: its id, the chat type, whether the
+    sender is the owner, and only the first word of its text. Replies to nothing."""
+    user, chat, message = update.effective_user, update.effective_chat, update.effective_message
+    logger.info("Update %s: chat_type=%s owner=%s first_word=%s", update.update_id,
+                chat.type if chat else None, bool(user and user.id == OWNER_ID),
+                first_word_for_log(message.text if message else None))
+
+
+class _RetypedMessage:
+    """A message with another text. Everything else comes from the real message."""
+
+    def __init__(self, message, text: str):
+        self._message, self.text = message, text
+
+    def __getattr__(self, name):
+        return getattr(self._message, name)
+
+
+class _RetypedUpdate:
+    """An update whose message has another text, for handing to a command handler."""
+
+    def __init__(self, update: Update, text: str):
+        self._update = update
+        self.effective_message = self.message = _RetypedMessage(update.effective_message, text)
+
+    def __getattr__(self, name):
+        return getattr(self._update, name)
+
+
+class _PastedCommand(filters.MessageFilter):
+    """A text message that has invisible or whitespace characters, then a "/" (so it is not
+    a command to Telegram, but looks like one). Ordinary messages never reach cmd_pasted."""
+
+    def filter(self, message) -> bool:
+        prefix, rest = split_invisible_prefix(message.text or "")
+        return bool(prefix) and rest.startswith("/")
+
+
+PASTED_COMMAND = _PastedCommand(name="PastedCommand")
+
+
+@owner_only
+async def cmd_pasted(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A text that is not a command because something invisible comes before its "/" (a pasted
+    command often carries a zero-width space or a no-break space): strip it and run the command.
+    Telegram only treats a message as a command if the / is its first character."""
+    message = update.effective_message
+    text = message.text or ""
+    prefix, cleaned = split_invisible_prefix(text)
+    if not prefix or not cleaned.startswith("/"):
+        return  # an ordinary message
+    found = COMMAND_WORD.match(cleaned)
+    username = (getattr(context.bot, "username", None) or "").lower()
+    entry = COMMANDS.get(found.group(1).lower()) if found else None
+    if entry is None or (found.group(2) and username and found.group(2).lower() != username):
+        await message.reply_text(PASTED_COMMAND_REPLY)
+        return
+    logger.info("Command /%s sent with %d invisible character(s) in front: handled as typed",
+                found.group(1).lower(), len(prefix))
+    context.args = cleaned.split()[1:]
+    await entry[0](_RetypedUpdate(update, cleaned), context)
+
+
 def build_app() -> Application:
     app = (Application.builder().token(settings.telegram_bot_token)
            .post_init(start_forge_watch).post_shutdown(stop_forge_watch).build())
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("forge", cmd_forge))
-    # Research takes minutes: it must not hold up the other commands
-    app.add_handler(CommandHandler("scout", cmd_scout, block=False))
-    # Google reads are slow network calls: they must not hold up the other commands either
-    app.add_handler(CommandHandler("today", cmd_today, block=False))
-    app.add_handler(CommandHandler("inbox", cmd_inbox, block=False))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("projects", cmd_projects))
-    app.add_handler(CommandHandler("costs", cmd_costs))
-    app.add_handler(CommandHandler("idea", cmd_idea))
+    # Group -1 runs before the commands (group 0), and does not stop them
+    app.add_handler(TypeHandler(Update, log_update), group=-1)
+    for name, (handler, block) in COMMANDS.items():
+        app.add_handler(CommandHandler(name, handler, block=block))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & PASTED_COMMAND, cmd_pasted,
+                                   block=False))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     return app
 
