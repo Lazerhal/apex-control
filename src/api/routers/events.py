@@ -112,7 +112,8 @@ async def list_events(
         query = query.where(Event.module == module)
     if project_id:
         query = query.where(Event.project_id == project_id)
-    result = await db.execute(query.order_by(Event.created_at.desc()).limit(limit))
+    # seq breaks ties: events written in one transaction share created_at
+    result = await db.execute(query.order_by(Event.created_at.desc(), Event.seq.desc()).limit(limit))
     return result.scalars().all()
 
 @router.get("/stream")

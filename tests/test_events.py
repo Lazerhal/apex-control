@@ -13,7 +13,8 @@ from tests.test_projects import NOWHERE
 
 
 async def rows(db):
-    found = await db.fetch("select * from events order by created_at")
+    # seq breaks ties: events written in one transaction share created_at
+    found = await db.fetch("select * from events order by created_at, seq")
     return [{**dict(r), "payload": json.loads(r["payload"])} for r in found]
 
 
@@ -223,6 +224,31 @@ async def test_list_newest_first_with_limits_and_filters(client, project, db):
     by_project = (await client.get(f"/api/events?project_id={project['id']}")).json()
     assert [e["kind"] for e in by_project] == ["special"]
     assert (await client.get(f"/api/events?project_id={NOWHERE}")).json() == []
+
+
+async def test_events_with_the_same_created_at_list_in_the_order_they_were_written(client, db):
+    await db.execute("truncate events")
+    # One transaction: now() is the same for every row, as for events emitted together
+    async with db.transaction():
+        for kind in ("first", "second", "third", "fourth", "fifth"):
+            await db.execute("insert into events (id, kind, source) values (gen_random_uuid(), $1, 'api')",
+                             kind)
+    stamps = {r["created_at"] for r in await db.fetch("select created_at from events")}
+    assert len(stamps) == 1
+    kinds = [e["kind"] for e in (await client.get("/api/events")).json()]
+    assert kinds == ["fifth", "fourth", "third", "second", "first"]
+    assert [r["kind"] for r in await rows(db)] == ["first", "second", "third", "fourth", "fifth"]
+
+
+async def test_the_tiebreaker_is_not_the_random_id(client, db):
+    await db.execute("truncate events")
+    ids = ["ffffffff-ffff-4fff-8fff-ffffffffffff", "00000000-0000-4000-8000-000000000000"]
+    async with db.transaction():
+        for i, kind in zip(ids, ("older", "newer")):
+            await db.execute("insert into events (id, kind, source) values ($1, $2, 'api')",
+                             uuid.UUID(i), kind)
+    # The older event has the larger id: sorting by id would put it first
+    assert [e["kind"] for e in (await client.get("/api/events")).json()] == ["newer", "older"]
 
 
 @pytest.mark.parametrize("body", [

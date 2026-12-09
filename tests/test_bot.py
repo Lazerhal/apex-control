@@ -153,6 +153,168 @@ async def test_forge_status_shows_the_last_five(api, apx, client, db):
     assert "APX-5 — queued" in reply
 
 
+# ── /forge cancel ─────────────────────────────────────────────────
+
+async def queue(client, text="Change"):
+    res = await client.post("/api/change-requests", json={"project": "APX", "text": text})
+    assert res.status_code == 201, res.text
+    return res.json()["key"]
+
+
+@pytest.mark.parametrize("status", ["queued", "building"])
+@pytest.mark.parametrize("text", ["/forge cancel APX-1", "/forge cancel apx-1", "/forge  CANCEL   APX-1  "])
+async def test_forge_cancel_cancels_a_queued_or_building_request(api, apx, client, db, status, text):
+    from src.telegram_bot import bot
+    await queue(client)
+    await db.execute("update change_requests set status = $1 where key = 'APX-1'", status)
+    update, replies = message(text)
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["APX-1 is now cancelled"]
+    row = await db.fetchrow("select status, finished_at from change_requests where key = 'APX-1'")
+    assert row["status"] == "cancelled" and row["finished_at"] is not None
+    event = await db.fetchrow("select payload, actor from events where kind = 'change_request.status_changed'")
+    assert json.loads(event["payload"])["from"] == status and json.loads(event["payload"])["to"] == "cancelled"
+
+
+@pytest.mark.parametrize("status", ["planning", "review", "approved", "merged", "rejected", "failed",
+                                    "cancelled"])
+async def test_forge_cancel_leaves_other_requests_alone(api, apx, client, db, status):
+    from src.telegram_bot import bot
+    await queue(client)
+    await db.execute("update change_requests set status = $1 where key = 'APX-1'", status)
+    update, replies = message("/forge cancel APX-1")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == [f"APX-1 is {status}: only queued or building requests can be cancelled."]
+    assert await db.fetchval("select status from change_requests where key = 'APX-1'") == status
+    assert await db.fetchval("select count(*) from events where kind = 'change_request.status_changed'") == 0
+
+
+async def test_forge_cancel_only_cancels_the_named_request(api, apx, client, db):
+    from src.telegram_bot import bot
+    await queue(client)
+    await queue(client)
+    update, replies = message("/forge cancel APX-2")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["APX-2 is now cancelled"]
+    assert dict(await db.fetch("select key, status from change_requests")) == {
+        "APX-1": "queued", "APX-2": "cancelled"}
+
+
+async def test_forge_cancel_unknown_request(api, apx, db):
+    from src.telegram_bot import bot
+    update, replies = message("/forge cancel APX-99")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["No change request APX-99."]
+
+
+@pytest.mark.parametrize("text", ["/forge cancel", "/forge cancel   ", "/forge cancel APX", "/forge cancel 12",
+                                  "/forge cancel APX-1 now", "/forge cancel ../x", "/forge cancel APX-1/cancel"])
+async def test_forge_cancel_needs_a_request_key(api, apx, client, db, text):
+    from src.telegram_bot import bot
+    await queue(client)
+    update, replies = message(text)
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    (reply,) = replies
+    assert reply.startswith("Say which request to cancel, like APX-12.") and "/forge cancel <KEY-n>" in reply
+    assert await db.fetchval("select status from change_requests") == "queued"
+
+
+async def test_a_request_that_reaches_review_during_the_cancel_is_not_cancelled(
+        monkeypatch, app, client, apx, db):
+    """The status is checked again, locked, by the API: the build finishes between the lookup
+    and the cancel, and the request (with its PR) must stay in review."""
+    from src.telegram_bot import bot
+    await queue(client)
+    await db.execute("update change_requests set status = 'building' where key = 'APX-1'")
+
+    async def finish_build(response):
+        if response.request.method == "GET":
+            await db.execute("update change_requests set status = 'review' where key = 'APX-1'")
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(
+        transport=httpx.ASGITransport(app=app), event_hooks={"response": [finish_build]}))
+    update, replies = message("/forge cancel APX-1")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["Could not cancel APX-1: APX-1 is now review: it can only be cancelled "
+                       "from queued, building"]
+    assert await db.fetchval("select status from change_requests where key = 'APX-1'") == "review"
+
+
+async def test_the_cancel_request_carries_the_statuses_it_may_cancel(monkeypatch):
+    from src.telegram_bot import bot
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, request.url.params.get_list("only_from")))
+        if request.method == "GET":
+            return httpx.Response(200, json={"key": "APX-1", "status": "queued"})
+        return httpx.Response(200, json={"key": "APX-1", "status": "cancelled"})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
+    update, replies = message("/forge cancel APX-1")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["APX-1 is now cancelled"]
+    assert seen == [("GET", "/api/change-requests/APX-1", []),
+                    ("POST", "/api/change-requests/APX-1/cancel", ["queued", "building"])]
+
+
+@pytest.mark.parametrize("answer", [
+    httpx.Response(200, text="<html>proxy page</html>"), httpx.Response(200, json={"key": "APX-1"}),
+    httpx.Response(200, json=["not", "an", "object"])])
+async def test_an_unreadable_lookup_answer_is_reported_as_such(monkeypatch, answer):
+    from src.telegram_bot import bot
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(
+        lambda request: answer)))
+    update, replies = message("/forge cancel APX-1")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["Could not read the answer for APX-1 from the APEX API."]
+
+
+def test_the_key_pattern_follows_the_project_key_rule():
+    import re as regex
+    from src.forge_rules import PROJECT_KEY_PATTERN
+    from src.telegram_bot import bot
+    assert not bot.CR_KEY_PATTERN.startswith("^") and PROJECT_KEY_PATTERN.strip("^$") in bot.CR_KEY_PATTERN
+    assert regex.fullmatch(bot.CR_KEY_PATTERN, "APX-12") and not regex.fullmatch(bot.CR_KEY_PATTERN, "A-1")
+
+
+async def test_forge_cancel_uses_the_bot_header_and_the_api_unreachable_is_reported(monkeypatch):
+    from src.telegram_bot import bot
+    headers = []
+
+    def handler(request):
+        headers.append(request.headers.get("x-bot-auth"))
+        raise httpx.ConnectError("down")
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
+    update, replies = message("/forge cancel APX-1")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["Could not reach the APEX API."] and headers == [INTERNAL_KEY]
+
+
+async def test_forge_cancel_is_only_for_the_owners_private_chat(api, apx, client, db):
+    from src.telegram_bot import bot
+    await queue(client)
+    update, replies = message("/forge cancel APX-1")
+    update.effective_chat = SimpleNamespace(id=-100, type="supergroup")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == [] and await db.fetchval("select status from change_requests") == "queued"
+
+
+async def test_the_help_and_usage_mention_forge_cancel():
+    from src.telegram_bot import bot
+    assert "/forge cancel <KEY-n>" in bot.FORGE_USAGE
+    replies = []
+
+    async def reply(text):
+        replies.append(text)
+    await bot.cmd_start(SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                                        effective_chat=SimpleNamespace(id=1, type="private"),
+                                        message=SimpleNamespace(reply_text=reply)), None)
+    assert "/forge cancel <KEY-n>" in replies[0]
+
+
 class FakeBot:
     def __init__(self, fail=False):
         self.sent, self.fail = [], fail

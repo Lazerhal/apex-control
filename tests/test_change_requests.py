@@ -26,7 +26,8 @@ async def new_cr(client, project="APX", text="Add a button", **extra):
 
 
 async def forge_events(db):
-    found = await db.fetch("select * from events where module = 'forge' order by created_at")
+    # seq breaks ties: events written in one transaction share created_at
+    found = await db.fetch("select * from events where module = 'forge' order by created_at, seq")
     return [{**dict(r), "payload": json.loads(r["payload"])} for r in found]
 
 
@@ -328,6 +329,27 @@ async def test_cancel(client, apx, db):
     assert again.json()["detail"] == "Cannot change status from cancelled to cancelled"
     assert (await client.post(f"{URL}/APX-2/cancel")).status_code == 404
     assert [e["payload"]["to"] for e in await forge_events(db)] == ["queued", "cancelled"]
+
+
+async def test_cancel_only_from_checks_the_current_status(client, apx, db):
+    cr = await new_cr(client)
+    only = "?only_from=queued&only_from=building"
+    await put_in(db, cr, "review")
+    refused = await client.post(f"{URL}/APX-1/cancel{only}")
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == "APX-1 is now review: it can only be cancelled from queued, building"
+    assert (await client.get(f"{URL}/APX-1")).json()["status"] == "review"
+    assert [e["payload"]["to"] for e in await forge_events(db)] == ["queued"]  # nothing changed
+    await db.execute("update change_requests set status = 'building' where key = 'APX-1'")
+    ok = await client.post(f"{URL}/APX-1/cancel{only}")
+    assert ok.status_code == 200 and ok.json()["status"] == "cancelled"
+
+
+async def test_cancel_only_from_rejects_an_unknown_status(client, apx):
+    await new_cr(client)
+    assert (await client.post(f"{URL}/APX-1/cancel?only_from=nope")).status_code == 422
+    # Without it, cancel works from any status that allows it, as before
+    assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
 
 
 async def test_cancel_after_merge_is_409(client, apx, db):

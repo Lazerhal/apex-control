@@ -12,7 +12,7 @@ from telegram.ext import (
     ContextTypes, filters
 )
 from src.config import get_settings
-from src.forge_rules import PROJECT_KEY_PATTERN
+from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/costs — cost summary\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge status — the last 5 change requests\n"
+        "/forge cancel <KEY-n> — cancel a queued or building request\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -185,8 +186,10 @@ API_URL = "http://localhost:8001"
 FORGE_USAGE = (
     "Usage:\n"
     "/forge <KEY> <request> — queue a change request, e.g. /forge APX Add a health check\n"
-    "/forge status — the last 5 change requests"
+    "/forge status — the last 5 change requests\n"
+    "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12"
 )
+CR_KEY_PATTERN = PROJECT_KEY_PATTERN.strip("^$") + r"-\d{1,9}"  # APX-12
 # Status changes Hunter hears about, and how often the bot looks for them
 FORGE_NOTIFY = frozenset({"building", "review", "failed"})
 FORGE_POLL_SECONDS = 15
@@ -217,6 +220,8 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = (message.text or "").split(maxsplit=2)
     if len(parts) == 2 and parts[1].lower() == "status":
         return await forge_status(update)
+    if len(parts) >= 2 and parts[1].lower() == "cancel":
+        return await forge_cancel(update, parts[2].strip() if len(parts) == 3 else "")
     if len(parts) < 3 or not parts[2].strip():
         await message.reply_text(FORGE_USAGE)
         return
@@ -239,6 +244,55 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await message.reply_text(
             f"Could not queue the request ({res.status_code}): {_detail(res)}".strip())
+
+
+async def forge_cancel(update: Update, argument: str):
+    """/forge cancel <KEY-n>: cancels a queued or building request through the API."""
+    import httpx
+    message = update.effective_message
+    key = argument.upper()
+    if not re.fullmatch(CR_KEY_PATTERN, key):
+        await message.reply_text(f"Say which request to cancel, like APX-12.\n\n{FORGE_USAGE}")
+        return
+    try:
+        async with httpx.AsyncClient() as client:
+            found = await client.get(f"{API_URL}/api/change-requests/{key}", headers=_api_headers(),
+                                     timeout=10)
+            if found.status_code == 404:
+                await message.reply_text(f"No change request {key}.")
+                return
+            if found.status_code != 200:
+                await message.reply_text(f"Could not look up {key} ({found.status_code}).")
+                return
+            try:
+                current = found.json()["status"]
+            except (ValueError, KeyError, TypeError):
+                logger.error("Forge cancel: unreadable answer for the lookup (%s)", found.status_code)
+                await message.reply_text(f"Could not read the answer for {key} from the APEX API.")
+                return
+            if current not in CANCELLABLE_FROM_TELEGRAM:
+                await message.reply_text(
+                    f"{key} is {current}: only queued or building requests can be cancelled.")
+                return
+            # The API checks the status again with the request locked, so one that moved on
+            # since the lookup (e.g. to review) is refused, not cancelled
+            res = await client.post(f"{API_URL}/api/change-requests/{key}/cancel",
+                                    params=[("only_from", s) for s in CANCELLABLE_FROM_TELEGRAM],
+                                    headers=_api_headers(), timeout=10)
+    except Exception as e:
+        logger.error("Forge cancel error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return
+    if res.status_code == 200:
+        try:
+            await message.reply_text(f"{key} is now {res.json()['status']}")
+        except (ValueError, KeyError, TypeError):
+            await message.reply_text(f"{key} was cancelled, but the APEX API's answer could not be read.")
+    elif res.status_code == 409:
+        # It changed between the lookup and the cancel
+        await message.reply_text(f"Could not cancel {key}: {_detail(res)}".strip())
+    else:
+        await message.reply_text(f"Could not cancel {key} ({res.status_code}): {_detail(res)}".strip())
 
 
 async def forge_status(update: Update):
