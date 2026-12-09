@@ -4,6 +4,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import math
+from src import log_safety
 from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, events
 from src.api.routers import change_requests, scout
@@ -11,6 +12,8 @@ from src.api.routers import auth as auth_router
 from src.auth import get_current_user, get_current_user_or_bot
 
 settings = get_settings()
+# Scout's httpx requests log their URLs at INFO: keep that, and any bot token, out of the logs
+log_safety.install()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

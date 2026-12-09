@@ -6,6 +6,7 @@ import sys
 
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from src import log_safety
 from src.forge_worker.runner import redact
 from src.forge_worker.settings import WorkerSettings
 from src.forge_worker.worker import Worker
@@ -42,4 +43,5 @@ async def main() -> int:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    log_safety.install()
     sys.exit(asyncio.run(main()))

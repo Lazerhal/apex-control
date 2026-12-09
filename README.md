@@ -77,6 +77,15 @@ email text goes only into the reply: it is not stored in the database and never 
 or NVIDIA. If the login has expired, Austin replies "Google login expired. Run
 scripts/google_auth.py at the keyboard".
 
+## Logs and secrets
+
+The API, the bot and the worker call `src/log_safety.install()` at start. It sets the `httpx`
+and `httpcore` loggers to WARNING, because httpx logs every request URL at INFO and a Telegram
+Bot API URL contains the bot token. As a backstop it also redacts anything shaped like
+`bot<digits>:<token>` from every log line (message, arguments and tracebacks) from any logger.
+If a token was logged before this change, it is still in the old logs: rotate it with
+BotFather (`/revoke`) and clear or rotate the logs.
+
 ## Telegram commands (BotFather `/setcommands`)
 
 Send BotFather `/setcommands`, pick the bot, and paste this list:
