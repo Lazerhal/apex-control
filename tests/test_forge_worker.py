@@ -98,9 +98,9 @@ def assistant(n: int) -> dict:
     return {"type": "assistant", "message": {"id": f"msg_{n}", "content": []}}
 
 
-def result(subtype="success", turns=3, is_error=False, denials=()) -> dict:
+def result(subtype="success", turns=3, is_error=False, denials=(), text="All done") -> dict:
     return {"type": "result", "subtype": subtype, "num_turns": turns, "is_error": is_error,
-            "result": "All done", "session_id": "sess-1", "total_cost_usd": 0.25,
+            "result": text, "session_id": "sess-1", "total_cost_usd": 0.25,
             "permission_denials": list(denials)}
 
 
@@ -993,6 +993,48 @@ def test_output_is_scrubbed_before_it_is_cut():
     err = '{"token":"' + "v" * 30 + "-tail " + "w " * 600 + '"}'
     assert "-tail" not in CommandResult(1, "", err).message()
     assert "-tail" not in ClaudeRun(stderr=err).summary
+
+
+async def test_a_long_summary_keeps_its_start_in_the_pr_body(client, apx, worker, fakes, repo):
+    # A cut that kept the end made PR bodies start mid-word: "tart` now runs", "y` was refused"
+    text = ("`npm start` now runs the server and `npm run dev` the client. " + "More detail. " * 120
+            + "The very end.")
+    fakes.claude(lines=[assistant(1), result(text=text)])
+    await new_cr(client)
+    await worker.run_once()
+    body = fakes.calls("gh")[0]["body"]
+    section = body.split("## What Claude Code did\n\n")[1].split("\n\n")[0]
+    assert section.startswith("`npm start` now runs the server and `npm run dev` the client.")
+    assert section.endswith("…") and "The very end." not in section and len(section) <= 1001
+
+
+def test_summary_is_whole_when_short_and_cut_at_a_word_when_long():
+    from src.forge_worker.runner import ClaudeRun
+    assert ClaudeRun(result={"result": "  `start` now runs.\n"}).summary == "`start` now runs."
+    exact = "w." * 500  # no long unbroken run: that would be redacted as an opaque token
+    assert ClaudeRun(result={"result": exact}).summary == exact
+    long = ("word " * 300).strip()
+    summary = ClaudeRun(result={"result": long}).summary
+    assert summary.startswith("word word") and summary.endswith("word…") and len(summary) <= 1001
+
+
+def test_summary_without_a_space_is_still_cut_to_the_limit():
+    from src.forge_worker.runner import ClaudeRun
+    assert ClaudeRun(result={"result": "x." * 2500}).summary == "x." * 500 + "…"
+
+
+def test_error_output_summary_keeps_its_end():
+    from src.forge_worker.runner import ClaudeRun
+    err = "start of the log " + "noise " * 400 + "the actual error"
+    summary = ClaudeRun(stderr=err).summary
+    assert summary.startswith("…") and summary.endswith("the actual error")
+    assert not summary[1:].startswith("oise") and len(summary) <= 1001
+
+
+def test_summary_is_still_scrubbed_before_it_is_cut():
+    from src.forge_worker.runner import ClaudeRun
+    text = "x " * 495 + 'then {"token":"s3cr3t-value-9"}'
+    assert "s3cr3t" not in ClaudeRun(result={"result": text}).summary
 
 
 def test_no_install_section_without_problems():
