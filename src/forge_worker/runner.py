@@ -38,6 +38,42 @@ def redact(text: str) -> str:
     return text[:MAX_LOGGED]
 
 
+# Credentials in a command line, on top of _REDACT. Applied first, while values are whole.
+_SECRET_NAME = r"[\w-]*(?:token|secret|passw(?:or)?d|pass|pwd|key|auth|credentials?)[\w-]*"
+_REDACT_COMMAND = (
+    # A whole header value: Authorization: Bearer x, Proxy-Authorization, X-Api-Key, Cookie
+    (re.compile(r"(?i)\b((proxy-)?authorization|cookie|x-[\w-]*(token|key|auth)[\w-]*)\s*:\s*[^'\"\n]*"),
+     r"\1: [redacted]"),
+    # curl/wget style user:password, as --user x, --user=x, -u x or -ux, quoted or not. A -u
+    # value without a colon is left: that is a plain user name (curl asks for the password),
+    # or another tool's -u flag (sort -u, git push -u origin)
+    (re.compile(r"(?i)(--(?:proxy-)?user(?:=|\s+))('[^']*'|\"[^\"]*\"|[^\s'\"]+)"), r"\1[redacted]"),
+    (re.compile(r"(?<!\S)(-u\s*)('[^']*:[^']*'|\"[^\"]*:[^\"]*\"|[^\s'\"]*:[^\s'\"]*)"), r"\1[redacted]"),
+    # user:password@ in a URL, with or without a scheme
+    (re.compile(r"(?<![\w/])([^\s/@'\":]+):[^\s/@'\"]+@"), r"[redacted]@"),
+    # token=x, --api-key=x, password: x
+    (re.compile(rf"(?i)\b({_SECRET_NAME})(\s*[=:]\s*)(['\"]?)[^\s'\"&]+\3"), r"\1\2[redacted]"),
+    # --token x, --password x (a flag, then its value)
+    (re.compile(rf"(?i)(?<!\S)(--?{_SECRET_NAME})(\s+)(?!-)(['\"]?)[^\s'\"]+\3"), r"\1\2[redacted]"),
+)
+MAX_COMMAND = 200
+
+
+def redact_command(text: str) -> str:
+    """A command, or a refused tool call as Tool(detail), made safe to publish: credentials
+    hidden, then cut to MAX_COMMAND characters. In Tool(detail) only the detail is redacted, so
+    a value at its end cannot take the closing parenthesis with it."""
+    wrapped = re.fullmatch(r"(\w+)\((.*)\)", text, re.DOTALL)
+    inner = wrapped.group(2) if wrapped else text
+    for pattern, replacement in _REDACT_COMMAND:
+        inner = pattern.sub(replacement, inner)
+    inner = redact(inner)
+    if not wrapped:
+        return inner if len(inner) <= MAX_COMMAND else inner[:MAX_COMMAND - 3] + "..."
+    text = f"{wrapped.group(1)}({inner})"
+    return text if len(text) <= MAX_COMMAND else text[:MAX_COMMAND - 4] + "...)"
+
+
 def child_env(path_first: str | None = None) -> dict[str, str]:
     """path_first: a folder put at the front of PATH, e.g. so npm's #!/usr/bin/env node finds
     the node installed next to it."""

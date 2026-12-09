@@ -80,6 +80,11 @@ with open(here / "npm_calls.jsonl", "a") as f:
 if plan.get("exit"):
     sys.stderr.write("npm ERR! lockfile out of date")
     sys.exit(plan["exit"])
+if plan.get("sleep"):  # a long install, with a child of its own
+    import subprocess, time
+    child = subprocess.Popen(["sleep", "300"])
+    (here / "npm_child.pid").write_text(str(child.pid))
+    time.sleep(plan["sleep"])
 pathlib.Path("node_modules/.package-lock.json").parent.mkdir()
 pathlib.Path("node_modules/.package-lock.json").write_text("{{}}")
 if plan.get("litter"):  # e.g. a postinstall that generates a file
@@ -610,6 +615,67 @@ async def test_a_refused_tool_other_than_bash_still_fails_the_request(client, ap
     assert fakes.calls("gh") == []
 
 
+SECRETS = ("demo-pass-123", "s3cr3t", "abc123", "k1", "p3", "p5", "t6", "pw9")
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("curl --user alice:demo-pass-123 https://example.test/health",
+     "curl --user [redacted] https://example.test/health"),
+    ("curl --user=alice:demo-pass-123 x", "curl --user=[redacted] x"),
+    ("curl -u alice:demo-pass-123 x", "curl -u [redacted] x"),
+    ("curl -ualice:demo-pass-123 x", "curl -u[redacted] x"),
+    ("curl -u 'alice:demo-pass-123 x' y", "curl -u [redacted] y"),
+    ("curl --user \"alice:demo-pass-123\" x", "curl --user [redacted] x"),
+    ("curl https://bob:s3cr3t@example.test/x", "curl https://[redacted]@example.test/x"),
+    ("git clone bob:s3cr3t@example.test:repo", "git clone [redacted]@example.test:repo"),
+    ("psql postgresql://u:pw9@h/db", "psql postgresql://[redacted]@h/db"),
+    ("curl -H 'Authorization: Bearer abc123' x", None),
+    ("curl -H \"X-Api-Key: k1\" x", None),
+    ("run token=abc123 password=p3 --password p5 --token t6 --api-key=k1",
+     "run token=[redacted] password=[redacted] --password [redacted] --token [redacted] --api-key=[redacted]"),
+    # Left as they are: no credential in them
+    ("git push -u origin forge/APX-1", "git push -u origin forge/APX-1"),
+    ("sort -u file.txt", "sort -u file.txt"),
+    ("curl -u alice x", "curl -u alice x"),
+    ("cd web && npm test | head", "cd web && npm test | head"),
+    ("node --check src/key.js", "node --check src/key.js"),
+])
+def test_refused_commands_are_redacted(command, expected):
+    from src.forge_worker.runner import redact_command
+    out = redact_command(f"Bash({command})")
+    assert out.startswith("Bash(") and out.endswith(")")
+    assert not [s for s in SECRETS if s in out], out
+    if expected is not None:
+        assert out == f"Bash({expected})"
+
+
+def test_refused_commands_are_cut_to_200_characters():
+    from src.forge_worker.runner import redact_command
+    out = redact_command("Bash(echo " + "x y " * 100 + ")")
+    assert len(out) == 200 and out.endswith("...)")
+    assert len(redact_command("echo " + "x y " * 100)) == 200
+
+
+async def test_a_refused_curl_password_never_reaches_the_pr_errors_or_events(
+        client, apx, worker, fakes, db, caplog):
+    caplog.set_level(logging.INFO, logger="src.forge_worker")
+    curl = {"tool_name": "Bash", "tool_input": {
+        "command": "curl --user alice:demo-pass-123 https://example.test/health"}}
+    fakes.claude(lines=[result(denials=[curl])])
+    await new_cr(client)
+    await worker.run_once()
+    body = fakes.calls("gh")[0]["body"]
+    assert "Bash(curl --user [redacted] https://example.test/health)" in body
+    # The same refusal on a failing run: the error, the events and the log
+    fakes.claude(lines=[result("error_during_execution", is_error=True, denials=[curl])], exit=1)
+    await new_cr(client, text="second")
+    await worker.run_once()
+    row = await cr_row(db, "APX-2")
+    assert "refused commands: Bash(curl --user [redacted]" in row["error"]
+    seen = body + str(row) + str(await worker_events(db)) + caplog.text
+    assert "demo-pass-123" not in seen
+
+
 def test_the_refused_note_is_capped_and_redacted():
     token = "ghp_" + "Z" * 36
     note = Worker.refused_note([f"Bash(curl -H 'Authorization: token {token}' x)"] +
@@ -844,6 +910,45 @@ async def test_files_npm_ci_leaves_behind_fail_the_request(client, apx, worker, 
     await worker.run_once()
     await failed_with(db, "npm ci left files git does not ignore (web/generated.js)")
     assert fakes.calls() == []
+
+
+async def test_cancelling_stops_npm_ci(client, apx, settings, engine, fakes, repo, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}",
+                      "web/package-lock.json": "{}"})
+    (fakes.bin / "npm_plan.json").write_text(json.dumps({"sleep": 120}))
+    settings.status_check_seconds = 0.1
+    await new_cr(client)
+    job = asyncio.create_task(Worker(settings, engine).run_once())
+    for _ in range(400):
+        if (fakes.bin / "npm_child.pid").exists():
+            break
+        await asyncio.sleep(0.025)
+    started = time.monotonic()
+    assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+    await job
+    assert time.monotonic() - started < 30
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert len(fakes.calls("npm")) == 1  # web was never started
+    assert fakes.calls() == []  # nor was Claude
+    assert not process_alive(int((fakes.bin / "npm_child.pid").read_text()))
+    events = await worker_events(db)
+    assert events[-1]["kind"] == "forge.job_discarded"
+
+
+async def test_npm_ci_is_not_started_for_a_request_cancelled_meanwhile(client, apx, worker, fakes,
+                                                                       repo, monkeypatch, db):
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}"})
+    real_prepare = worker.prepare_worktree
+
+    async def prepare_then_cancel(job):
+        problem = await real_prepare(job)
+        assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+        return problem
+    monkeypatch.setattr(worker, "prepare_worktree", prepare_then_cancel)
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert fakes.calls("npm") == [] and fakes.calls() == []
 
 
 def test_npms_own_folder_comes_first_on_its_path(monkeypatch):

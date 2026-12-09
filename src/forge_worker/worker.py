@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import ClaudeRun, redact, run_claude, run_command
+from src.forge_worker.runner import ClaudeRun, redact, redact_command, run_claude, run_command
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -566,10 +566,28 @@ class Worker:
                               "npm ci there (the commit would include it)")
             if not ignored.ok:
                 return done, f"git check-ignore failed in {name} (exit {ignored.code}): {ignored.message()}"
+            # A cancelled request must not keep the worker (and its lock) busy installing
+            if (status := await self.current_status(job)) != "building":
+                return done, f"the request became {status} before npm ci in {name}"
             logger.info("Forge job %s: npm ci in %s", job.key, name)
+            install = asyncio.ensure_future(run_command(
+                [s.npm_bin, "ci", "--no-audit", "--no-fund"], str(folder), s.npm_timeout_seconds,
+                path_first=npm_dir))
+            watcher = asyncio.ensure_future(self.wait_until_not_building(job))
             try:
-                result = await run_command([s.npm_bin, "ci", "--no-audit", "--no-fund"], str(folder),
-                                           s.npm_timeout_seconds, path_first=npm_dir)
+                await asyncio.wait({install, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # Cancelling run_command stops npm's whole process group
+                for task in (install, watcher):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(install, watcher, return_exceptions=True)
+            if install.cancelled():  # the watcher saw the request change first
+                status = watcher.result()
+                logger.info("Forge job %s is now %s; npm ci in %s stopped", job.key, status, name)
+                return done, f"the request became {status} during npm ci in {name}"
+            try:
+                result = install.result()
             except OSError as e:
                 return done, f"could not run {s.npm_bin}: {e}"
             if not result.ok:
@@ -765,7 +783,9 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         # A refused Bash command does not fail the request: Claude went on without it, and the
         # PR lists it. Refusing a commit, push or PR is expected: the worker does those itself.
         # Any other refused tool (an edit, a read, a fetch) still fails it, as before.
-        denials = [d for d in run.denials if not self.worker_only(d)]
+        # Redacted and cut short once, here: everything after (PR body, error, events, logs)
+        # only ever sees this form
+        denials = list(dict.fromkeys(redact_command(d) for d in run.denials if not self.worker_only(d)))
         refused = [d for d in denials if d.startswith("Bash(")]
         if other := [d for d in denials if not d.startswith("Bash(")]:
             problems.append(f"needs approval in headless mode: {', '.join(other)} "
@@ -812,14 +832,14 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         if not refused:
             return ""
         more = f", and {len(refused) - MAX_REFUSED_NOTED} more" if len(refused) > MAX_REFUSED_NOTED else ""
-        return "; refused commands: " + ", ".join(redact(d) for d in refused[:MAX_REFUSED_NOTED]) + more
+        return "; refused commands: " + ", ".join(redact_command(d) for d in refused[:MAX_REFUSED_NOTED]) + more
 
     def refused_section(self, refused: list[str]) -> str:
         """The PR body's "Refused commands" section, or "" if nothing was refused. Redacted: the
         PR can be public."""
         if not refused:
             return ""
-        lines = [redact(d).replace("```", "'''") for d in refused[:MAX_REFUSED_LISTED]]
+        lines = [redact_command(d).replace("```", "'''") for d in refused[:MAX_REFUSED_LISTED]]
         if len(refused) > MAX_REFUSED_LISTED:
             lines.append(f"... and {len(refused) - MAX_REFUSED_LISTED} more")
         return (f"## Refused commands\n\n**{len(refused)} command(s) were refused**, so builds or "
