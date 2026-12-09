@@ -38,6 +38,23 @@ _REDACT = (
     (re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"), "[redacted]"),
 )
 MAX_LOGGED = 500
+MAX_SUMMARY = 1000
+
+
+def cut_text(text: str, limit: int, keep_end: bool = False) -> str:
+    """The text cut to about `limit` characters, at a word break, with "…" where it was cut:
+    its start is kept (the end is dropped), or with keep_end its end (the start is dropped).
+    A text within the limit is returned as it is."""
+    if len(text) <= limit:
+        return text
+    if not keep_end:
+        piece = text[:limit]
+        # Back to the last space or line break, unless that would drop most of the text
+        at = max(piece.rfind(" "), piece.rfind("\n"))
+        return (piece[:at] if at > limit // 2 else piece).rstrip() + "…"
+    piece = text[-limit:]
+    at = min((i for i in (piece.find(" "), piece.find("\n")) if i >= 0), default=-1)
+    return "…" + (piece[at + 1:] if 0 <= at < limit // 2 else piece).lstrip()
 
 
 def scrub(text: str) -> str:
@@ -213,9 +230,12 @@ class ClaudeRun:
 
     @property
     def summary(self) -> str:
-        """Claude's last words, or the end of its error output."""
+        """Claude's last message from its start (a long one ends with "…"), or, if it said
+        nothing, the end of its error output (a cut one starts with "…"). Scrubbed before cut."""
         text = (self.result or {}).get("result")
-        return scrub((text if isinstance(text, str) and text.strip() else self.stderr).strip())[-1000:]
+        if isinstance(text, str) and text.strip():
+            return cut_text(scrub(text.strip()), MAX_SUMMARY)
+        return cut_text(scrub(self.stderr.strip()), MAX_SUMMARY, keep_end=True)
 
 
 async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
