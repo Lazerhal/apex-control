@@ -86,7 +86,7 @@ status - Portfolio summary
 projects - List projects
 idea - Log an idea: /idea title | description
 costs - Cost summary
-forge - Queue a Forge change request: /forge KEY request, or /forge status
+forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
 scout - Research a question: /scout question, or /scout private question
 today - Today's and tomorrow's calendar events
 inbox - The 10 newest emails
@@ -138,8 +138,10 @@ branch, but only with its ownership record, on the right branch, with a clean wo
 branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and tries again on
 later polls until the ownership record is gone.
 
-From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request) and `/forge
-status` (the last 5). It tells Hunter when a request moves to `building`, `review` (with the PR
+From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), `/forge
+status` (the last 5) and `/forge cancel <KEY-n>` (cancels a queued or building request through
+the API and replies with its new status; a running build is stopped by the worker; one that
+reached review is left alone). It tells Hunter when a request moves to `building`, `review` (with the PR
 link) or `failed` (with the reason, redacted), by polling the API's Forge events every 15
 seconds. Changes made while the bot is down are not sent afterwards.
 

@@ -27,6 +27,9 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "cancelled": frozenset(),
 }
 FINISHED = frozenset({"merged", "rejected", "failed", "cancelled"})
+# What /forge cancel may cancel from Telegram: a request waiting for the worker, or being
+# built. Others (review: a PR is waiting for a person) are cancelled from the dashboard.
+CANCELLABLE_FROM_TELEGRAM = ("queued", "building")
 
 # Project keys whose repos are public: the only ones an outside model (nemotron) may work on
 PUBLIC_REPO_KEYS = frozenset({"APX"})

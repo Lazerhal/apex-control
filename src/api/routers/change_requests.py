@@ -159,6 +159,12 @@ async def update_change_request(ref: SafeText, data: ChangeRequestUpdate,
 
 @router.post("/{ref}/cancel", response_model=ChangeRequestResponse)
 async def cancel_change_request(ref: SafeText, db: AsyncSession = Depends(get_db),
-                                user: dict = Depends(get_current_user_or_bot)):
+                                user: dict = Depends(get_current_user_or_bot),
+                                only_from: list[CRStatus] | None = Query(
+                                    None, description="Cancel only if the status is one of these "
+                                    "now (checked with the request locked); otherwise 409")):
     cr, project_key = await _find(db, ref, lock=True)
+    if only_from and cr.status not in only_from:
+        raise HTTPException(status_code=409, detail=(
+            f"{cr.key} is now {cr.status}: it can only be cancelled from {', '.join(only_from)}"))
     return await _change_status(db, cr, project_key, "cancelled", user)

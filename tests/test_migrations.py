@@ -17,8 +17,9 @@ def test_single_head():
 async def test_events_trigger_and_indexes_exist(db):
     assert await db.fetchval("select count(*) from pg_trigger where tgname = 'events_notify_insert'") == 1
     indexes = {r[0] for r in await db.fetch("select indexname from pg_indexes where tablename = 'events'")}
-    assert {"idx_events_created_at", "idx_events_project_created", "idx_events_kind",
+    assert {"idx_events_created_seq", "idx_events_project_created", "idx_events_kind",
             "idx_events_module_created"} <= indexes
+    assert "idx_events_created_at" not in indexes  # (created_at, seq) covers it
 
 
 async def test_downgrade_to_base_and_upgrade_again(db):
@@ -91,6 +92,46 @@ async def test_forge_migration_backfills_event_modules(db):
     await run_forge_migration(db, sources=["bot", "api", "forge"])
     modules = dict(await db.fetch("select source, module from events"))
     assert modules == {"bot": "austin", "api": "core", "forge": "core"}
+
+
+BEFORE_SEQ = "b41d7e2a9c10"
+
+
+async def test_events_seq_migration_numbers_old_events_oldest_first_and_goes_on_from_there(db):
+    down = alembic("downgrade", BEFORE_SEQ)
+    try:
+        assert down.returncode == 0, down.stderr
+        # Inserted out of order, one pair with the same created_at
+        for kind, age in (("newest", 1), ("oldest", 30), ("middle", 20), ("also-middle", 20)):
+            await db.execute(
+                "insert into events (id, kind, source, created_at) "
+                "values (gen_random_uuid(), $1, 'api', now() - make_interval(mins => $2))", kind, age)
+    finally:
+        up = alembic("upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    from src.db.session import engine
+    await engine.dispose()
+    old = await db.fetch("select kind, seq from events order by seq")
+    assert [r["seq"] for r in old] == [1, 2, 3, 4]
+    assert [r["kind"] for r in old][0] == "oldest" and [r["kind"] for r in old][-1] == "newest"
+    await db.execute("insert into events (id, kind, source) values (gen_random_uuid(), 'new', 'api')")
+    assert await db.fetchval("select seq from events where kind = 'new'") == 5
+    assert await db.fetchval("select is_nullable from information_schema.columns "
+                             "where table_name = 'events' and column_name = 'seq'") == "NO"
+
+
+async def test_events_seq_is_dropped_by_the_downgrade(db):
+    down = alembic("downgrade", BEFORE_SEQ)
+    try:
+        assert down.returncode == 0, down.stderr
+        assert await db.fetchval("select count(*) from information_schema.columns "
+                                 "where table_name = 'events' and column_name = 'seq'") == 0
+        assert await db.fetchval("select to_regclass('events_seq_seq')") is None
+    finally:
+        up = alembic("upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    from src.db.session import engine
+    await engine.dispose()
 
 
 def with_encoded_password(url: str) -> str:
