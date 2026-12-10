@@ -87,6 +87,7 @@ async def test_real_warnings_from_httpx_still_show(isolated, caplog):
      "https://api.telegram.org/bot123456789%3A[redacted]/sendMessage"),
     (f"{BOT} and again {BOT}", "123456789:[redacted] and again 123456789:[redacted]"),
     (f"1234567890:{'a' * 30}", "1234567890:[redacted]"),
+    (f"bot123456%3a{'a' * 27}0_-?ok=1", "bot123456%3a[redacted]?ok=1"),
     (f"TELEGRAM_BOT_TOKEN={BOT}", "TELEGRAM_BOT_TOKEN=123456789:[redacted]"),
 ])
 def test_tokens_are_redacted(text, expected):
@@ -100,6 +101,7 @@ def test_tokens_are_redacted(text, expected):
     "Forge job APX-1: npm ci in .; going on without it",
     "id 123456:short", f"{'a' * 40}", f"abc:{TOKEN}", "uuid 4f1c2d3e-aaaa-bbbb-cccc-0123456789ab",
     "https://example.com/a/b?c=1:2",
+    f"12345:{TOKEN}", f"123456:{'a' * 29}",
 ])
 def test_other_text_is_left_alone(text):
     assert redact_tokens(text) == text
@@ -134,6 +136,29 @@ def test_the_filter_leaves_clean_records_as_they_were():
     TokenRedactingFilter().filter(record)
     assert record.msg == "count %d of %s" and record.args == (3, "x")
     assert record.getMessage() == "count 3 of x"
+
+
+def test_named_format_arguments_are_removed_after_redaction():
+    record = make_record("request %(url)s returned %(status)d", ({"url": URL, "status": 503},))
+
+    assert TokenRedactingFilter().filter(record) is True
+    assert record.args is None
+    assert record.getMessage() == (
+        "request https://api.telegram.org/bot123456789:[redacted]/getUpdates returned 503"
+    )
+
+
+def test_cached_exception_text_is_redacted_without_discarding_the_message():
+    record = make_record("attempt %d failed", (2,))
+    # A formatter can leave cached exception text on a record without exc_info.
+    record.exc_text = f"RuntimeError: cannot reach {URL}"
+
+    assert TokenRedactingFilter().filter(record) is True
+    assert record.args == (2,)
+    assert logging.Formatter().format(record) == (
+        "attempt 2 failed\n"
+        "RuntimeError: cannot reach https://api.telegram.org/bot123456789:[redacted]/getUpdates"
+    )
 
 
 def test_a_broken_log_call_is_replaced_by_a_sanitized_message():
@@ -190,6 +215,46 @@ def test_install_twice_is_safe(isolated):
     first = logging.getLogRecordFactory()
     log_safety.install()
     assert logging.getLogRecordFactory() is first
+
+
+@pytest.mark.parametrize("name", ["httpx", "httpcore"])
+def test_reinstall_restores_http_log_level_and_keeps_warnings(isolated, caplog, name):
+    log_safety.install()
+    logging.getLogger(name).setLevel(logging.DEBUG)
+    log_safety.install()
+    caplog.set_level(logging.DEBUG)
+    child = logging.getLogger(f"{name}.test_transport")
+
+    child.info("request %s", URL)
+    child.warning("retrying %s", URL)
+
+    assert caplog.record_tuples == [
+        (child.name, logging.WARNING,
+         "retrying https://api.telegram.org/bot123456789:[redacted]/getUpdates")
+    ]
+
+
+def test_install_preserves_existing_record_factory_for_handlers_added_later(isolated, capsys):
+    def prior_factory(*args, **kwargs):
+        record = logging.LogRecord(*args, **kwargs)
+        record.component = "transport"
+        return record
+
+    logging.setLogRecordFactory(prior_factory)
+    log_safety.install()
+    logger = logging.getLogger("test_log_safety.late_handler")
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(component)s: %(message)s"))
+    logger.addHandler(handler)
+    try:
+        logger.warning("request %s", URL)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    assert capsys.readouterr().err == (
+        "transport: request https://api.telegram.org/bot123456789:[redacted]/getUpdates\n"
+    )
 
 
 # ── The processes install it ──────────────────────────────────────
