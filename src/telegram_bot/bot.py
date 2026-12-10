@@ -12,10 +12,13 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
 )
+from src import log_safety
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 
 logging.basicConfig(level=logging.INFO)
+# httpx logs each request URL at INFO, and a Telegram Bot API URL holds the bot token
+log_safety.install()
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
