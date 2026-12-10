@@ -10,5 +10,10 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    autofix:
+      enabled: false
 chat:
   auto_reply: true
