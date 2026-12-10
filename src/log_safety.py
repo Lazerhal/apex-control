@@ -15,8 +15,11 @@ import re
 
 # bot<digits>:<token>, or the bare <digits>:<token>, with the colon possibly percent-encoded.
 # The bot id before the colon is not secret and stays; the token after it does not.
-BOT_TOKEN = re.compile(r"(\d{6,}(?::|%3[Aa]))[A-Za-z0-9_-]{30,}")
+# (?<!\d) starts a match only at the beginning of a digit run, so a long run of digits is
+# scanned once (linear) instead of once per starting position (quadratic).
+BOT_TOKEN = re.compile(r"(?<!\d)(\d{6,}(?::|%3[Aa]))[A-Za-z0-9_-]{30,}")
 REDACTED = "[redacted]"
+UNFORMATTABLE = "[log message could not be formatted; its contents were withheld]"
 QUIET_LOGGERS = ("httpx", "httpcore")
 
 _installed = False
@@ -33,11 +36,14 @@ class TokenRedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
-        except Exception:  # a broken format string is logged as it is, not lost
-            message = None
-        if message is not None and BOT_TOKEN.search(message):
-            # Formatted here, so a token inside an argument (a URL object) is caught too
-            record.msg, record.args = redact_tokens(message), None
+        except Exception:
+            # A broken format call: the raw args may hold a token and the handler would print
+            # them in its "Logging error" report, so withhold them. The record is still kept.
+            record.msg, record.args = UNFORMATTABLE, None
+        else:
+            if BOT_TOKEN.search(message):
+                # Formatted here, so a token inside an argument (a URL object) is caught too
+                record.msg, record.args = redact_tokens(message), None
         if record.exc_info and not record.exc_text:
             # Exception text often quotes the request URL; format it now, redacted, so the
             # handler's formatter reuses it

@@ -136,9 +136,40 @@ def test_the_filter_leaves_clean_records_as_they_were():
     assert record.getMessage() == "count 3 of x"
 
 
-def test_a_broken_log_call_does_not_break_the_filter():
-    record = make_record("needs a number: %d", ("text",))
+def test_a_broken_log_call_is_replaced_by_a_sanitized_message():
+    record = make_record("needs a number: %d", (BOT,))
     assert TokenRedactingFilter().filter(record) is True
+    assert record.args is None
+    assert record.getMessage() == log_safety.UNFORMATTABLE
+    assert TOKEN not in record.getMessage()
+
+
+async def test_a_broken_log_call_leaks_no_token_to_stderr(isolated, capsys):
+    log_safety.install()
+    logger = logging.getLogger("broken.call")
+    handler = logging.StreamHandler()  # stderr, as a real process has
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        logger.error("needs a number: %d for %s", BOT, URL)
+        logger.error(f"token in the template {BOT} and %d", "text")
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+    captured = capsys.readouterr()
+    assert TOKEN not in captured.err and TOKEN not in captured.out
+    assert "Logging error" not in captured.err
+    assert log_safety.UNFORMATTABLE in captured.err
+
+
+def test_the_token_pattern_is_fast_on_a_long_run_of_digits():
+    import time
+    for text in ("1" * 10_000, "1" * 10_000 + ":", "x" + "1" * 10_000 + "!"):
+        start = time.perf_counter()
+        assert redact_tokens(text) == text
+        assert time.perf_counter() - start < 0.5
+    # A token after a long run of digits is still found
+    assert TOKEN not in redact_tokens("9" * 10_000 + " " + BOT)
 
 
 async def test_tokens_are_hidden_from_every_logger_and_handler(isolated, caplog):
