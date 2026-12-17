@@ -328,16 +328,8 @@ class Worker:
                 return problem
         else:
             await self.git("worktree", "prune", cwd=local)
-        if await self.branch_exists(job, local):
-            if pr_head is not None:
-                tip = await run_command([self.settings.git_bin, "rev-parse", f"refs/heads/{job.branch}"],
-                                        local, self.settings.command_timeout_seconds)
-                if not tip.ok or tip.out.strip() != pr_head:
-                    return f"{job.branch} is not at the PR's head {pr_head[:12]}"
-            elif problem := await self.unpublished_commits(job, local):
-                return problem
-            if problem := await self.git("branch", "-D", job.branch, cwd=local):
-                return problem
+        if problem := await self.delete_branch(job, local, pr_head):
+            return problem  # the ownership record stays, so a later poll tries again
         self.owner_file(job).unlink(missing_ok=True)
         return None
 
@@ -520,8 +512,13 @@ class Worker:
         # to the settings file's folder. mkstemp makes it readable only by us.
         fd, name = tempfile.mkstemp(prefix=".forge-rules-", suffix=".json",
                                     dir=self.settings.rules_file.parent)
-        with os.fdopen(fd, "w") as f:
-            json.dump(run_rules, f, indent=2)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(run_rules, f, indent=2)
+        except BaseException:
+            # The caller never gets the path, so it could not clean up a partly written file
+            Path(name).unlink(missing_ok=True)
+            raise
         return Path(name)
 
     # ── Worktrees the worker owns ─────────────────────────────────
@@ -593,11 +590,31 @@ class Worker:
             return f"{job.branch} has {tip} commit(s) not on origin/{job.base_branch}"
         return None
 
-    async def unpublished_commits(self, job: Job, local: str) -> str | None:
-        """Why the job's branch may not be deleted (it has commits not on origin/<base>, or that
-        could not be checked), or None."""
+    async def delete_branch(self, job: Job, local: str, pr_head: str | None = None) -> str | None:
+        """Deletes the job's local branch if it exists and is safe to; None, or why it was kept.
+
+        With pr_head: the branch must be exactly at the PR's head. Without: it may hold no commits
+        beyond origin/<base>. Only the commit that was checked is deleted: if the branch moved
+        since, git update-ref refuses and the branch stays."""
+        if not await self.branch_exists(job, local):
+            return None
+        ref, limit = f"refs/heads/{job.branch}", self.settings.command_timeout_seconds
+        tip = await run_command([self.settings.git_bin, "rev-parse", "--verify", ref], local, limit)
+        if not tip.ok:
+            return f"could not check branch {job.branch}: {tip.message()}"
+        checked = tip.out.strip()
+        if pr_head is not None:
+            if checked != pr_head:
+                return f"{job.branch} is not at the PR's head {pr_head[:12]}"
+        elif problem := await self.unpublished_commits(job, local, checked):
+            return problem
+        return await self.git("update-ref", "-d", ref, checked, cwd=local)
+
+    async def unpublished_commits(self, job: Job, local: str, commit: str) -> str | None:
+        """Why the commit (the job's branch tip) may not be deleted: it has commits not on
+        origin/<base>, or that could not be checked. None if it is safe to."""
         result = await run_command([self.settings.git_bin, "rev-list", "--count",
-                                    f"origin/{job.base_branch}..refs/heads/{job.branch}"],
+                                    f"origin/{job.base_branch}..{commit}"],
                                    local, self.settings.command_timeout_seconds)
         if not result.ok:
             return f"could not check branch {job.branch}: {result.message()}"
@@ -725,18 +742,14 @@ class Worker:
                             f"it and branch {job.branch} by hand, then queue the request again")
                 if problem := await self.git("worktree", "remove", str(job.worktree), cwd=local):
                     return problem
-                # Checked above: it has no commits that are not on origin/<base>
-                await self.git("branch", "-D", job.branch, cwd=local)
             else:
-                # The worktree is gone but the branch may not be. Checked against origin/<base>,
-                # not its upstream: a pushed branch with no PR still holds work the base lacks.
                 await self.git("worktree", "prune", cwd=local)
-                if await self.branch_exists(job, local):
-                    if problem := await self.unpublished_commits(job, local):
-                        return (f"{problem}; the earlier attempt's branch was left as it is. Remove "
-                                "it by hand, then queue the request again")
-                    if problem := await self.git("branch", "-D", job.branch, cwd=local):
-                        return problem
+            # The worktree is gone but the branch may not be. Checked against origin/<base>, not
+            # its upstream: a pushed branch with no PR still holds work the base lacks. If it
+            # cannot be deleted, the ownership record stays so a later retry still knows it.
+            if problem := await self.delete_branch(job, local):
+                return (f"{problem}; the earlier attempt's branch was left as it is. Remove it by "
+                        "hand, then queue the request again")
             self.owner_file(job).unlink(missing_ok=True)
         if job.worktree.exists():
             return (f"{job.worktree} already exists and the worker did not make it; remove that "

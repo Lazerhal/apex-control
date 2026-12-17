@@ -104,9 +104,21 @@ def result(subtype="success", turns=3, is_error=False, denials=(), text="All don
             "permission_denials": list(denials)}
 
 
+# git's repository-location variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...): set when
+# pytest runs from a git hook, they would point the fixtures' git at the caller's repository
+GIT_LOCAL_ENV = frozenset(subprocess.run(
+    ["git", "rev-parse", "--local-env-vars"], cwd="/", check=True, capture_output=True, text=True,
+    env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.split())
+
+
+def git_env() -> dict:
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
+
+
 def git(*args, cwd):
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
-                          cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+                          cwd=cwd, check=True, capture_output=True, text=True,
+                          env=git_env()).stdout.strip()
 
 
 # ── Fixtures ──────────────────────────────────────────────────────
@@ -1948,6 +1960,65 @@ async def test_a_failed_pr_check_does_not_stop_the_no_pr_cleanup(client, apx, wo
     monkeypatch.setattr(worker, "sync_reviews", broken)
     await worker.run_once()
     assert_cleaned_up(settings, repo)
+
+
+async def test_cleanup_deletes_only_the_branch_commit_it_checked(client, apx, worker, fakes, repo,
+                                                                 settings, db, monkeypatch):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    base = git("rev-parse", "origin/main", cwd=repo["local"])
+    real_git = worker.git
+
+    async def moved_meanwhile(*args, cwd):
+        if args[0] == "update-ref":  # the branch moves between the check and the delete
+            git("update-ref", "refs/heads/forge/APX-1", base, cwd=repo["local"])
+        return await real_git(*args, cwd=cwd)
+    monkeypatch.setattr(worker, "git", moved_meanwhile)
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert git("rev-parse", "forge/APX-1", cwd=repo["local"]) == base  # the new tip is kept
+    assert owner_record(settings).exists()
+    skipped = (await worker_events(db))[-1]
+    assert skipped["kind"] == "forge.cleanup_skipped" and "update-ref" in skipped["payload"]["reason"]
+
+
+async def test_a_retry_keeps_the_ownership_record_when_the_branch_delete_fails(
+        client, apx, worker, fakes, repo, settings, db):
+    fakes.claude(lines=[assistant(1), result("error_max_turns", turns=40, is_error=True)])
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "failed"
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "forge-change.txt").unlink()  # what Claude left; someone looked and cleared it
+    assert git("status", "--porcelain", cwd=worktree) == ""
+    lock = repo["local"] / ".git" / "refs" / "heads" / "forge" / "APX-1.lock"
+    lock.write_text("")  # a locked ref: git cannot delete the branch
+    await db.execute("update change_requests set status = 'queued'")
+    await worker.run_once()
+    row = await cr_row(db)
+    assert row["status"] == "failed" and "the earlier attempt's branch was left" in row["error"]
+    assert not worktree.exists() and owner_record(settings).exists()
+    lock.unlink()
+    fakes.claude(lines=[result()])
+    await db.execute("update change_requests set status = 'queued'")
+    await worker.run_once()  # the record let the retry clean up and build
+    assert (await cr_row(db))["status"] == "review"
+
+
+async def test_a_partly_written_rules_snapshot_is_removed(worker, settings, monkeypatch):
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(worker_module.json, "dump", full_disk)
+    with pytest.raises(OSError):
+        worker.write_run_rules({"permissions": {"allow": [], "deny": []}})
+    assert list(settings.rules_file.parent.glob(".forge-rules-*")) == []
+
+
+def test_the_git_helper_ignores_the_callers_repository(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "index"))
+    assert Path(git("rev-parse", "--show-toplevel", cwd=repo["local"])) == repo["local"]
 
 
 async def test_a_pr_not_listed_is_left_alone(client, apx, worker, fakes, settings, db):
