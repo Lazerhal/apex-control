@@ -832,9 +832,12 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         """<KEY>: <short summary>, from the first line of Claude's whole last message (never its
         error output), or else of the request."""
         last = (run.result or {}).get("result")
+        # Claude's summary may already start with the key: drop it so the title isn't "KEY: KEY: ..."
+        own_key = re.compile(rf"^(?:{re.escape(job.key)}\s*:\s*)+", re.IGNORECASE)
         for source in (last if isinstance(last, str) else "", job.text):
             for line in source.splitlines():
                 line = MARKDOWN_INLINE.sub("", MARKDOWN_LEAD.sub("", line.strip())).strip()
+                line = own_key.sub("", line).strip()
                 if line:
                     if len(line) > MAX_TITLE_SUMMARY:
                         line = line[:MAX_TITLE_SUMMARY - 3].rsplit(" ", 1)[0] + "..."
