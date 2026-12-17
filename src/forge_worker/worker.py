@@ -595,10 +595,26 @@ class Worker:
 
         With pr_head: the branch must be exactly at the PR's head. Without: it may hold no commits
         beyond origin/<base>. Only the commit that was checked is deleted: if the branch moved
-        since, git update-ref refuses and the branch stays."""
+        since, git update-ref refuses and the branch stays. update-ref skips git branch -D's own
+        guards, so they are checked here: never a symbolic ref (deleting through it would delete
+        its target, e.g. main), never a branch checked out in any worktree."""
         if not await self.branch_exists(job, local):
             return None
         ref, limit = f"refs/heads/{job.branch}", self.settings.command_timeout_seconds
+        symbolic = await run_command([self.settings.git_bin, "symbolic-ref", "-q", ref], local, limit)
+        if symbolic.ok:
+            return f"{job.branch} is a symbolic ref to {symbolic.out.strip()}, not a branch the worker made"
+        if symbolic.code != 1:  # 1: not symbolic; anything else, git could not say
+            return f"could not check branch {job.branch}: {symbolic.message()}"
+        worktrees = await run_command([self.settings.git_bin, "worktree", "list", "--porcelain"],
+                                      local, limit)
+        if not worktrees.ok:
+            return f"could not list the worktrees of {local}: {worktrees.message()}"
+        checked_out = [block for block in worktrees.out.split("\n\n")
+                       if f"\nbranch {ref}\n" in f"\n{block.strip()}\n"]
+        if checked_out:
+            where = checked_out[0].splitlines()[0].removeprefix("worktree ")
+            return f"{job.branch} is checked out in {where}"
         tip = await run_command([self.settings.git_bin, "rev-parse", "--verify", ref], local, limit)
         if not tip.ok:
             return f"could not check branch {job.branch}: {tip.message()}"
@@ -608,7 +624,7 @@ class Worker:
                 return f"{job.branch} is not at the PR's head {pr_head[:12]}"
         elif problem := await self.unpublished_commits(job, local, checked):
             return problem
-        return await self.git("update-ref", "-d", ref, checked, cwd=local)
+        return await self.git("update-ref", "--no-deref", "-d", ref, checked, cwd=local)
 
     async def unpublished_commits(self, job: Job, local: str, commit: str) -> str | None:
         """Why the commit (the job's branch tip) may not be deleted: it has commits not on

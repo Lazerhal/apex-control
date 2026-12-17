@@ -1982,6 +1982,37 @@ async def test_cleanup_deletes_only_the_branch_commit_it_checked(client, apx, wo
     assert skipped["kind"] == "forge.cleanup_skipped" and "update-ref" in skipped["payload"]["reason"]
 
 
+async def test_cleanup_keeps_a_branch_checked_out_elsewhere(client, apx, worker, fakes, repo,
+                                                            settings, db, tmp_path):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    other = tmp_path / "someone-elses-checkout"
+    git("worktree", "add", str(other), "forge/APX-1", cwd=repo["local"])
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert git("rev-parse", "forge/APX-1", cwd=repo["local"]) == head
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=other) == "forge/APX-1"
+    assert owner_record(settings).exists()
+    skipped = (await worker_events(db))[-1]
+    assert skipped["kind"] == "forge.cleanup_skipped"
+    assert f"checked out in {other}" in skipped["payload"]["reason"]
+
+
+async def test_cleanup_never_deletes_through_a_symbolic_ref(client, apx, worker, fakes, repo,
+                                                            settings, db, monkeypatch):
+    # Cancelled with no PR, its worktree gone, and forge/APX-1 now points at main: main stays
+    worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    git("worktree", "remove", "--force", str(worktree), cwd=repo["local"])
+    git("branch", "-D", "forge/APX-1", cwd=repo["local"])
+    main = git("rev-parse", "main", cwd=repo["local"])
+    git("symbolic-ref", "refs/heads/forge/APX-1", "refs/heads/main", cwd=repo["local"])
+    await worker.run_once()
+    assert git("rev-parse", "refs/heads/main", cwd=repo["local"]) == main
+    assert git("symbolic-ref", "refs/heads/forge/APX-1", cwd=repo["local"]) == "refs/heads/main"
+    skipped = (await worker_events(db))[-1]
+    assert skipped["kind"] == "forge.cleanup_skipped" and "symbolic ref" in skipped["payload"]["reason"]
+
+
 async def test_a_retry_keeps_the_ownership_record_when_the_branch_delete_fails(
         client, apx, worker, fakes, repo, settings, db):
     fakes.claude(lines=[assistant(1), result("error_max_turns", turns=40, is_error=True)])
