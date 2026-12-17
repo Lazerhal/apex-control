@@ -63,6 +63,9 @@ MARKDOWN_INLINE = re.compile(r"\*\*|__|`")
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
 # Requests whose PR may still be open, and what a finished PR makes of them
 PR_OPEN_STATUSES = ("review", "approved")
+# Final statuses a request can reach before any PR was opened (cancelled mid-build, or cancelled
+# or rejected after a failed attempt was queued again): nothing will ever clean up after them
+ENDED_WITHOUT_PR = ("cancelled", "rejected")
 PR_OUTCOMES = {"MERGED": "merged", "CLOSED": "cancelled"}
 PR_LIST_LIMIT = 200
 PR_CHECK_TIMEOUT_SECONDS = 60
@@ -87,6 +90,9 @@ class Job:
     previous_pr: str | None = None
     # (folder, what went wrong) for each npm ci that failed; listed in the PR body
     install_problems: list[tuple[str, str]] = field(default_factory=list)
+    # This attempt made the worktree (git worktree add worked), so what is uncommitted in it is
+    # this build's alone
+    worktree_made: bool = False
 
     def payload(self, **extra) -> dict:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
@@ -162,6 +168,11 @@ class Worker:
                 except Exception as e:  # a GitHub or database hiccup must not stop building
                     logger.warning("Forge worker could not check PRs in review: %s",
                                    type(e).__name__)
+                try:
+                    await self.clean_up_ended_without_pr()
+                except Exception as e:  # nor must a cleanup that went wrong
+                    logger.warning("Forge worker could not clean up after cancelled requests: %s",
+                                   type(e).__name__)
                 job = await self.claim()
                 if job is None:
                     return False
@@ -211,15 +222,38 @@ class Worker:
                 state, head = prs.get(cr.pr_url, ("", ""))
                 if state not in PR_OUTCOMES:
                     continue  # still open, or not among the PRs gh listed
-                job = Job(id=cr.id, key=cr.key, text="", model=cr.model, status=cr.status,
-                          project_id=project.id, project_key=project.key,
-                          local_path=project.local_path,
-                          base_branch=project.primary_branch or "main", branch=f"forge/{cr.key}",
-                          worktree=self.settings.worktree_root / cr.key, handoff=None)
+                job = self.ended_job(cr, project)
                 if cr.status in PR_OPEN_STATUSES and not await self.close(job, cr.pr_url,
                                                                           PR_OUTCOMES[state]):
                     continue
                 await self.clean_up(job, head)
+
+    async def clean_up_ended_without_pr(self) -> None:
+        """Requests that ended cancelled or rejected with no PR: the worker's worktree and branch
+        go, but never a commit that is not on origin/<base>. Uncommitted changes are discarded
+        only if the worker saw the request end during that attempt's build (discard_changes in
+        the ownership record); a dirty worktree kept from a failed attempt stays. No gh call:
+        there is no PR to ask about."""
+        owned = [path.stem for path in (self.settings.worktree_root / OWNERS_DIR).glob("*.json")]
+        if not owned:
+            return
+        async with self.sessions() as session:
+            rows = (await session.execute(
+                select(ChangeRequest, Project)
+                .join(Project, Project.id == ChangeRequest.project_id)
+                .where(ChangeRequest.pr_url.is_(None),
+                       ChangeRequest.status.in_(ENDED_WITHOUT_PR),
+                       ChangeRequest.key.in_(owned))
+                .order_by(ChangeRequest.created_at))).all()
+        for cr, project in rows:
+            await self.clean_up(self.ended_job(cr, project), None)
+
+    def ended_job(self, cr: ChangeRequest, project: Project) -> Job:
+        """A Job for cleaning up after a request that is no longer being built."""
+        return Job(id=cr.id, key=cr.key, text="", model=cr.model, status=cr.status,
+                   project_id=project.id, project_key=project.key, local_path=project.local_path,
+                   base_branch=project.primary_branch or "main", branch=f"forge/{cr.key}",
+                   worktree=self.settings.worktree_root / cr.key, handoff=None)
 
     async def project_prs(self, project) -> dict[str, tuple[str, str]] | str:
         """The project's recent PRs as {url: (state, head commit)}, or why gh could not say."""
@@ -238,7 +272,7 @@ class Worker:
         except (ValueError, KeyError, TypeError):
             return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
-    async def clean_up(self, job: Job, pr_head: str) -> None:
+    async def clean_up(self, job: Job, pr_head: str | None) -> None:
         """cleanup(), logged once per new reason: a failed cleanup is retried on every poll."""
         problem = await self.cleanup(job, pr_head)
         if problem is None:
@@ -273,26 +307,35 @@ class Worker:
                          pr_url=pr_url)
         return True
 
-    async def cleanup(self, job: Job, pr_head: str) -> str | None:
-        """Removes the worker's own worktree and branch for a request whose PR is merged or
-        closed; None, or why they were left in place. Never by force."""
+    async def cleanup(self, job: Job, pr_head: str | None) -> str | None:
+        """Removes the worker's own worktree and branch; None, or why they were left in place.
+
+        With pr_head (the request's PR was merged or closed): never by force, and the branch must
+        be exactly the PR's head. Without (the request ended cancelled or rejected with no PR):
+        uncommitted changes are discarded, but the branch may hold no commits beyond
+        origin/<base>."""
         local = str(Path(job.local_path).expanduser()) if job.local_path else None
         if not local or not (Path(local) / ".git").exists():
             return f"project {job.project_key} has no local git checkout (local_path)"
         if not self.owns(job):
             return f"the worker has no record of making {job.worktree}"
         if job.worktree.exists():
-            if problem := await self.removal_problem(job, pr_head=pr_head):
+            discard = pr_head is None and self.owner_record(job).get("discard_changes") is True
+            if problem := await self.removal_problem(job, pr_head=pr_head, discard_changes=discard):
                 return problem
-            if problem := await self.git("worktree", "remove", str(job.worktree), cwd=local):
+            if problem := await self.git("worktree", "remove", *(["--force"] if discard else []),
+                                         str(job.worktree), cwd=local):
                 return problem
         else:
             await self.git("worktree", "prune", cwd=local)
         if await self.branch_exists(job, local):
-            tip = await run_command([self.settings.git_bin, "rev-parse", f"refs/heads/{job.branch}"],
-                                    local, self.settings.command_timeout_seconds)
-            if not tip.ok or tip.out.strip() != pr_head:
-                return f"{job.branch} is not at the PR's head {pr_head[:12]}"
+            if pr_head is not None:
+                tip = await run_command([self.settings.git_bin, "rev-parse", f"refs/heads/{job.branch}"],
+                                        local, self.settings.command_timeout_seconds)
+                if not tip.ok or tip.out.strip() != pr_head:
+                    return f"{job.branch} is not at the PR's head {pr_head[:12]}"
+            elif problem := await self.unpublished_commits(job, local):
+                return problem
             if problem := await self.git("branch", "-D", job.branch, cwd=local):
                 return problem
         self.owner_file(job).unlink(missing_ok=True)
@@ -486,27 +529,45 @@ class Worker:
     def owner_file(self, job: Job) -> Path:
         return self.settings.worktree_root / OWNERS_DIR / f"{job.key}.json"
 
-    def owns(self, job: Job) -> bool:
-        """Whether this request's worktree and branch were made by an earlier worker attempt."""
+    def owner_record(self, job: Job) -> dict:
+        """The ownership record for this request's worktree, or {} if there is none (or it is
+        unreadable, or not for this request)."""
         try:
             record = json.loads(self.owner_file(job).read_text())
         except (OSError, ValueError):
-            return False
-        return record == {"change_request_id": str(job.id), "branch": job.branch,
-                          "worktree": str(job.worktree)}
+            return {}
+        if not isinstance(record, dict):
+            return {}
+        identity = {k: record.get(k) for k in ("change_request_id", "branch", "worktree")}
+        if (identity != {"change_request_id": str(job.id), "branch": job.branch,
+                         "worktree": str(job.worktree)}
+                or set(record) - {*identity, "discard_changes"}):
+            return {}
+        return record
 
-    def record_owner(self, job: Job) -> None:
+    def owns(self, job: Job) -> bool:
+        """Whether this request's worktree and branch were made by an earlier worker attempt."""
+        return bool(self.owner_record(job))
+
+    def record_owner(self, job: Job, discard_changes: bool = False) -> None:
+        """discard_changes: the request ended (cancelled or rejected) during this attempt's
+        build, so its uncommitted changes are only that stopped build's and may go."""
         path = self.owner_file(job)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"change_request_id": str(job.id), "branch": job.branch,
-                                    "worktree": str(job.worktree)}))
+        record = {"change_request_id": str(job.id), "branch": job.branch,
+                  "worktree": str(job.worktree)}
+        if discard_changes:
+            record["discard_changes"] = True
+        path.write_text(json.dumps(record))
 
-    async def removal_problem(self, job: Job, pr_head: str | None = None) -> str | None:
+    async def removal_problem(self, job: Job, pr_head: str | None = None,
+                              discard_changes: bool = False) -> str | None:
         """Why the worker's worktree may not be removed, or None if it is safe to.
 
-        Without pr_head (a retry): its branch may hold no commits beyond origin/<base>. With
-        pr_head (its PR was merged or closed): its branch must be exactly the PR's head commit,
-        so everything in it is on GitHub. A squash merge never reaches origin/<base>.
+        Without pr_head (a retry, or a request that ended with no PR): its branch may hold no
+        commits beyond origin/<base>. With pr_head (its PR was merged or closed): its branch must
+        be exactly the PR's head commit, so everything in it is on GitHub. A squash merge never
+        reaches origin/<base>. Uncommitted changes block removal unless discard_changes.
         """
         cwd, limit = str(job.worktree), self.settings.command_timeout_seconds
         last = (["rev-parse", "HEAD"] if pr_head
@@ -523,13 +584,25 @@ class Worker:
             return f"{job.worktree} is not the top of its own worktree"
         if branch != job.branch:
             return f"{job.worktree} is on branch {branch}, not {job.branch}"
-        if changes:
+        if changes and not discard_changes:
             return f"{job.worktree} has uncommitted changes"
         if pr_head and tip != pr_head:
             return f"{job.branch} is at {tip[:12]}, not the PR's head {pr_head[:12]}"
         if not pr_head and tip != "0":
             # Deleting the branch would lose them, and a pushed copy would block the new push
             return f"{job.branch} has {tip} commit(s) not on origin/{job.base_branch}"
+        return None
+
+    async def unpublished_commits(self, job: Job, local: str) -> str | None:
+        """Why the job's branch may not be deleted (it has commits not on origin/<base>, or that
+        could not be checked), or None."""
+        result = await run_command([self.settings.git_bin, "rev-list", "--count",
+                                    f"origin/{job.base_branch}..refs/heads/{job.branch}"],
+                                   local, self.settings.command_timeout_seconds)
+        if not result.ok:
+            return f"could not check branch {job.branch}: {result.message()}"
+        if (commits := result.out.strip()) != "0":
+            return f"{job.branch} has {commits} commit(s) not on origin/{job.base_branch}"
         return None
 
     async def branch_exists(self, job: Job, local: str) -> bool:
@@ -659,16 +732,9 @@ class Worker:
                 # not its upstream: a pushed branch with no PR still holds work the base lacks.
                 await self.git("worktree", "prune", cwd=local)
                 if await self.branch_exists(job, local):
-                    result = await run_command(
-                        [self.settings.git_bin, "rev-list", "--count",
-                         f"origin/{job.base_branch}..refs/heads/{job.branch}"],
-                        local, self.settings.command_timeout_seconds)
-                    if not result.ok:
-                        return f"could not check branch {job.branch}: {result.message()}"
-                    if (commits := result.out.strip()) != "0":
-                        return (f"{job.branch} has {commits} commit(s) not on origin/{job.base_branch}; "
-                                "the earlier attempt's branch was left as it is. Remove it by hand, "
-                                "then queue the request again")
+                    if problem := await self.unpublished_commits(job, local):
+                        return (f"{problem}; the earlier attempt's branch was left as it is. Remove "
+                                "it by hand, then queue the request again")
                     if problem := await self.git("branch", "-D", job.branch, cwd=local):
                         return problem
             self.owner_file(job).unlink(missing_ok=True)
@@ -684,8 +750,10 @@ class Worker:
         # Recorded first: if adding the worktree fails halfway, a retry can still clean up
         # what it left (once the checks in removal_problem pass)
         self.record_owner(job)
-        return await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
-                              f"origin/{job.base_branch}", cwd=local)
+        problem = await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
+                                 f"origin/{job.base_branch}", cwd=local)
+        job.worktree_made = problem is None
+        return problem
 
     def claude_args(self, rules_file: Path) -> list[str]:
         s = self.settings
@@ -946,6 +1014,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                 await session.rollback()
                 logger.warning("Forge job %s ended as %s, but it is now %s; left as it is",
                                job.key, new, current)
+                if current in ENDED_WITHOUT_PR and job.worktree_made and self.owns(job):
+                    # Stopped by the cancel, in a worktree this attempt made: what it left
+                    # uncommitted may go on the next poll. Never for a worktree kept from an
+                    # earlier attempt, which this one could not remove.
+                    self.record_owner(job, discard_changes=True)
                 await self.event("forge.job_discarded", job, "error", outcome=new, now=current)
                 return
             for name, value in fields.items():
