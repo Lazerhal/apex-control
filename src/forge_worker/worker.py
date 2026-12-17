@@ -63,6 +63,8 @@ MARKDOWN_INLINE = re.compile(r"\*\*|__|`")
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
 # Requests whose PR may still be open, and what a finished PR makes of them
 PR_OPEN_STATUSES = ("review", "approved")
+# git branch -D's report of the commit it deleted: "Deleted branch forge/APX-1 (was 1a2b3c4)."
+DELETED_WAS = re.compile(r"\(was ([0-9a-f]{4,})\)")
 # Final statuses a request can reach before any PR was opened (cancelled mid-build, or cancelled
 # or rejected after a failed attempt was queued again): nothing will ever clean up after them
 ENDED_WITHOUT_PR = ("cancelled", "rejected")
@@ -594,37 +596,43 @@ class Worker:
         """Deletes the job's local branch if it exists and is safe to; None, or why it was kept.
 
         With pr_head: the branch must be exactly at the PR's head. Without: it may hold no commits
-        beyond origin/<base>. Only the commit that was checked is deleted: if the branch moved
-        since, git update-ref refuses and the branch stays. update-ref skips git branch -D's own
-        guards, so they are checked here: never a symbolic ref (deleting through it would delete
-        its target, e.g. main), never a branch checked out in any worktree."""
-        if not await self.branch_exists(job, local):
-            return None
+        beyond origin/<base>. Deleted with git branch -D, which keeps git's own guards (a branch
+        checked out, or used by a rebase or bisect, in any worktree). If the branch moved between
+        the check and the delete, the commit it was at is put back and the branch kept. Only a
+        branch git confirms is absent counts as gone: a failed check is a problem, so the caller
+        keeps its ownership record."""
         ref, limit = f"refs/heads/{job.branch}", self.settings.command_timeout_seconds
+        tip = await run_command([self.settings.git_bin, "rev-parse", "--verify", "--quiet", ref],
+                                local, limit)
+        if tip.code == 1 and not tip.out.strip():
+            return None  # no such branch
+        if not tip.ok:
+            return f"could not check branch {job.branch}: {tip.message()}"
         symbolic = await run_command([self.settings.git_bin, "symbolic-ref", "-q", ref], local, limit)
         if symbolic.ok:
             return f"{job.branch} is a symbolic ref to {symbolic.out.strip()}, not a branch the worker made"
         if symbolic.code != 1:  # 1: not symbolic; anything else, git could not say
             return f"could not check branch {job.branch}: {symbolic.message()}"
-        worktrees = await run_command([self.settings.git_bin, "worktree", "list", "--porcelain"],
-                                      local, limit)
-        if not worktrees.ok:
-            return f"could not list the worktrees of {local}: {worktrees.message()}"
-        checked_out = [block for block in worktrees.out.split("\n\n")
-                       if f"\nbranch {ref}\n" in f"\n{block.strip()}\n"]
-        if checked_out:
-            where = checked_out[0].splitlines()[0].removeprefix("worktree ")
-            return f"{job.branch} is checked out in {where}"
-        tip = await run_command([self.settings.git_bin, "rev-parse", "--verify", ref], local, limit)
-        if not tip.ok:
-            return f"could not check branch {job.branch}: {tip.message()}"
         checked = tip.out.strip()
         if pr_head is not None:
             if checked != pr_head:
                 return f"{job.branch} is not at the PR's head {pr_head[:12]}"
         elif problem := await self.unpublished_commits(job, local, checked):
             return problem
-        return await self.git("update-ref", "--no-deref", "-d", ref, checked, cwd=local)
+        deleted = await run_command([self.settings.git_bin, "branch", "-D", job.branch], local, limit)
+        if not deleted.ok:
+            return f"git branch failed (exit {deleted.code}): {deleted.message()}"
+        was = DELETED_WAS.search(deleted.out)
+        if was and not checked.startswith(was.group(1)):
+            # It moved after the check: put back what was deleted (git keeps the commit)
+            moved = await run_command([self.settings.git_bin, "rev-parse", "--verify", "--quiet",
+                                       f"{was.group(1)}^{{commit}}"], local, limit)
+            if not moved.ok or (problem := await self.git(
+                    "update-ref", ref, moved.out.strip(), "0" * len(moved.out.strip()), cwd=local)):
+                return (f"{job.branch} moved to {was.group(1)} while it was being deleted, and could "
+                        f"not be put back; recover it with git branch {job.branch} {was.group(1)}")
+            return f"{job.branch} moved to {was.group(1)} while it was being deleted; put back and kept"
+        return None
 
     async def unpublished_commits(self, job: Job, local: str, commit: str) -> str | None:
         """Why the commit (the job's branch tip) may not be deleted: it has commits not on

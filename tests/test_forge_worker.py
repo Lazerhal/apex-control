@@ -1967,19 +1967,39 @@ async def test_cleanup_deletes_only_the_branch_commit_it_checked(client, apx, wo
     worktree, head = await built_into_review(client, worker, settings, db)
     git("worktree", "remove", str(worktree), cwd=repo["local"])
     base = git("rev-parse", "origin/main", cwd=repo["local"])
-    real_git = worker.git
+    real_run = worker_module.run_command
 
-    async def moved_meanwhile(*args, cwd):
-        if args[0] == "update-ref":  # the branch moves between the check and the delete
+    async def moved_meanwhile(argv, *args, **kwargs):
+        if argv[1:3] == ["branch", "-D"]:  # the branch moves between the check and the delete
             git("update-ref", "refs/heads/forge/APX-1", base, cwd=repo["local"])
-        return await real_git(*args, cwd=cwd)
-    monkeypatch.setattr(worker, "git", moved_meanwhile)
+        return await real_run(argv, *args, **kwargs)
+    monkeypatch.setattr(worker_module, "run_command", moved_meanwhile)
     fakes.gh(prs=prs("MERGED", head))
     await worker.run_once()
-    assert git("rev-parse", "forge/APX-1", cwd=repo["local"]) == base  # the new tip is kept
+    assert git("rev-parse", "forge/APX-1", cwd=repo["local"]) == base  # the new tip is put back
     assert owner_record(settings).exists()
     skipped = (await worker_events(db))[-1]
-    assert skipped["kind"] == "forge.cleanup_skipped" and "update-ref" in skipped["payload"]["reason"]
+    assert skipped["kind"] == "forge.cleanup_skipped"
+    assert "while it was being deleted; put back and kept" in skipped["payload"]["reason"]
+
+
+async def test_a_failed_branch_check_is_not_taken_as_no_branch(client, apx, worker, fakes, repo,
+                                                               settings, db, monkeypatch):
+    from src.forge_worker.runner import CommandResult
+    worktree, head = await built_into_review(client, worker, settings, db)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    real_run = worker_module.run_command
+
+    async def check_times_out(argv, *args, **kwargs):
+        if argv[1:4] == ["rev-parse", "--verify", "--quiet"]:
+            return CommandResult(-1, "", "git timed out after 30s")
+        return await real_run(argv, *args, **kwargs)
+    monkeypatch.setattr(worker_module, "run_command", check_times_out)
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert git("rev-parse", "forge/APX-1", cwd=repo["local"]) == head
+    assert owner_record(settings).exists()  # so a later poll tries again
+    assert "could not check branch" in (await worker_events(db))[-1]["payload"]["reason"]
 
 
 async def test_cleanup_keeps_a_branch_checked_out_elsewhere(client, apx, worker, fakes, repo,
@@ -1995,7 +2015,32 @@ async def test_cleanup_keeps_a_branch_checked_out_elsewhere(client, apx, worker,
     assert owner_record(settings).exists()
     skipped = (await worker_events(db))[-1]
     assert skipped["kind"] == "forge.cleanup_skipped"
-    assert f"checked out in {other}" in skipped["payload"]["reason"]
+    assert "used by worktree" in skipped["payload"]["reason"]
+
+
+async def test_cleanup_keeps_a_branch_a_rebase_is_using(client, apx, worker, fakes, repo, settings,
+                                                        db, tmp_path):
+    worktree, head = await built_into_review(client, worker, settings, db)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    other = tmp_path / "rebasing"
+    git("worktree", "add", str(other), "forge/APX-1", cwd=repo["local"])
+    (other / "CLAUDE.md").write_text("conflicting change\n")
+    git("commit", "-q", "-am", "conflict", cwd=other)
+    git("checkout", "-q", "--detach", "origin/main", cwd=other)
+    (other / "CLAUDE.md").write_text("other side\n")
+    git("commit", "-q", "-am", "other side", cwd=other)
+    upstream = git("rev-parse", "HEAD", cwd=other)
+    # A paused rebase of forge/APX-1: the worktree is detached, but the branch is in use
+    with pytest.raises(subprocess.CalledProcessError):
+        git("rebase", upstream, "forge/APX-1", cwd=other)
+    git("update-ref", "refs/heads/forge/APX-1", head, cwd=repo["local"])  # back at the PR head
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert git("rev-parse", "forge/APX-1", cwd=repo["local"]) == head
+    assert owner_record(settings).exists()
+    skipped = (await worker_events(db))[-1]
+    assert skipped["kind"] == "forge.cleanup_skipped"
+    assert "git branch failed" in skipped["payload"]["reason"]  # git's own guard refused
 
 
 async def test_cleanup_never_deletes_through_a_symbolic_ref(client, apx, worker, fakes, repo,
