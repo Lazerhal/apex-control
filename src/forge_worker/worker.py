@@ -90,6 +90,9 @@ class Job:
     previous_pr: str | None = None
     # (folder, what went wrong) for each npm ci that failed; listed in the PR body
     install_problems: list[tuple[str, str]] = field(default_factory=list)
+    # This attempt made the worktree (git worktree add worked), so what is uncommitted in it is
+    # this build's alone
+    worktree_made: bool = False
 
     def payload(self, **extra) -> dict:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
@@ -747,8 +750,10 @@ class Worker:
         # Recorded first: if adding the worktree fails halfway, a retry can still clean up
         # what it left (once the checks in removal_problem pass)
         self.record_owner(job)
-        return await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
-                              f"origin/{job.base_branch}", cwd=local)
+        problem = await self.git("worktree", "add", "-b", job.branch, str(job.worktree),
+                                 f"origin/{job.base_branch}", cwd=local)
+        job.worktree_made = problem is None
+        return problem
 
     def claude_args(self, rules_file: Path) -> list[str]:
         s = self.settings
@@ -1009,8 +1014,10 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                 await session.rollback()
                 logger.warning("Forge job %s ended as %s, but it is now %s; left as it is",
                                job.key, new, current)
-                if current in ENDED_WITHOUT_PR and self.owns(job):
-                    # Stopped by the cancel: what it left uncommitted may go on the next poll
+                if current in ENDED_WITHOUT_PR and job.worktree_made and self.owns(job):
+                    # Stopped by the cancel, in a worktree this attempt made: what it left
+                    # uncommitted may go on the next poll. Never for a worktree kept from an
+                    # earlier attempt, which this one could not remove.
                     self.record_owner(job, discard_changes=True)
                 await self.event("forge.job_discarded", job, "error", outcome=new, now=current)
                 return

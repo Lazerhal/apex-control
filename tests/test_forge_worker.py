@@ -1851,6 +1851,33 @@ async def test_a_dirty_worktree_from_an_earlier_attempt_is_kept(client, apx, wor
     assert_cleaned_up(settings, repo)
 
 
+async def test_a_cancelled_retry_keeps_the_earlier_attempts_dirty_worktree(
+        client, apx, worker, fakes, repo, settings, db, monkeypatch):
+    # The failed attempt's dirty worktree blocks the retry, which is cancelled meanwhile: the
+    # retry never made that worktree, so its changes are not the retry's to discard
+    fakes.claude(lines=[assistant(1), result("error_max_turns", turns=40, is_error=True)])
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "failed"
+    worktree = settings.worktree_root / "APX-1"
+    (worktree / "CLAUDE.md").write_text("left by the failed attempt")
+    await db.execute("update change_requests set status = 'queued'")
+    real_prepare = worker.prepare_worktree
+
+    async def prepare_then_cancel(job):
+        problem = await real_prepare(job)
+        assert "uncommitted changes" in problem
+        assert (await client.post(f"{URL}/APX-1/cancel")).status_code == 200
+        return problem
+    monkeypatch.setattr(worker, "prepare_worktree", prepare_then_cancel)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert "discard_changes" not in json.loads(owner_record(settings).read_text())
+    await worker.run_once()
+    assert (worktree / "CLAUDE.md").read_text() == "left by the failed attempt"
+    assert (await worker_events(db))[-1]["kind"] == "forge.cleanup_skipped"
+
+
 async def test_a_cancelled_requests_commits_are_kept(client, apx, worker, fakes, repo, settings,
                                                      db, monkeypatch):
     worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
