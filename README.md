@@ -169,7 +169,12 @@ It reads only its own `FORGE_*` settings (see `infra/forge-worker.env.example`),
 Its worktrees go in `~/forge-worktrees/worker/`, apart from interactive Forge worktrees, and it
 removes only worktrees it made itself, and only when they are clean and hold no commits beyond
 `origin/<primary branch>`. Anything else it leaves alone and fails the request with the reason.
-It never removes the worktree of a request that ended cancelled: remove those by hand.
+A request that ended `cancelled` or `rejected` before any PR was opened (e.g. cancelled while
+building) has its worktree and `forge/<KEY>` branch removed on the next poll, with its ownership
+record. Uncommitted changes are discarded only when the worker saw the request end during that
+build (a cancel that stopped it); a dirty worktree kept from an earlier failed attempt stays. A
+branch with commits not on `origin/<primary branch>` is never deleted. Whatever is left is logged
+once; remove it by hand.
 
 Requires Claude Code **2.1.259 or newer** (`claude --version`), the first with
 `--permission-prompts none`. The worker checks the version on start and refuses to start

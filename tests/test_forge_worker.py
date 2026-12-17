@@ -1779,6 +1779,150 @@ async def test_a_failed_cleanup_is_retried_on_later_polls(client, apx, worker, f
     assert len(fakes.calls("gh")) == calls
 
 
+# ── Requests that ended with no PR ────────────────────────────────
+
+async def cancelled_before_claude(client, worker, monkeypatch, settings, db, key="APX-1"):
+    """A request cancelled after its worktree was made; returns the worktree."""
+    real_prepare = worker.prepare_worktree
+
+    async def prepare_then_cancel(job):
+        problem = await real_prepare(job)
+        assert (await client.post(f"{URL}/{key}/cancel")).status_code == 200
+        return problem
+    monkeypatch.setattr(worker, "prepare_worktree", prepare_then_cancel)
+    await new_cr(client)
+    await worker.run_once()
+    monkeypatch.setattr(worker, "prepare_worktree", real_prepare)
+    row = await cr_row(db, key)
+    assert (row["status"], row["pr_url"]) == ("cancelled", None)
+    worktree = settings.worktree_root / key
+    assert worktree.exists() and owner_record(settings, key).exists()
+    return worktree
+
+
+def assert_cleaned_up(settings, repo, key="APX-1"):
+    assert not (settings.worktree_root / key).exists()
+    assert not owner_record(settings, key).exists()
+    assert git("branch", "--list", f"forge/{key}", cwd=repo["local"]) == ""
+    assert key not in git("worktree", "list", cwd=repo["local"])
+
+
+async def test_a_cancelled_request_is_cleaned_up(client, apx, worker, fakes, repo, settings, db,
+                                                 monkeypatch):
+    await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    gh_calls = len(fakes.calls("gh"))
+    assert await worker.run_once() is False
+    assert_cleaned_up(settings, repo)
+    assert len(fakes.calls("gh")) == gh_calls  # no PR, so nothing to ask GitHub
+    assert (await cr_row(db))["status"] == "cancelled"
+    assert (await worker_events(db))[-1]["kind"] == "forge.worktree_removed"
+
+
+async def test_a_cancelled_requests_uncommitted_changes_are_discarded(client, apx, worker, fakes,
+                                                                      repo, settings, db,
+                                                                      monkeypatch):
+    worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    assert json.loads(owner_record(settings).read_text())["discard_changes"] is True
+    (worktree / "half-done.txt").write_text("Claude was stopped here")  # untracked
+    (worktree / "CLAUDE.md").write_text("edited")  # tracked, modified
+    (worktree / "staged.txt").write_text("staged")
+    git("add", "staged.txt", cwd=worktree)
+    await worker.run_once()
+    assert_cleaned_up(settings, repo)
+
+
+async def test_a_dirty_worktree_from_an_earlier_attempt_is_kept(client, apx, worker, fakes, repo,
+                                                                settings, db, monkeypatch):
+    # Not stopped by the cancel (e.g. kept from a failed attempt, then cancelled while queued):
+    # its uncommitted changes may be someone's to look at
+    worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    record = json.loads(owner_record(settings).read_text())
+    del record["discard_changes"]
+    owner_record(settings).write_text(json.dumps(record))
+    (worktree / "CLAUDE.md").write_text("left by the failed attempt")
+    await worker.run_once()
+    assert (worktree / "CLAUDE.md").read_text() == "left by the failed attempt"
+    assert owner_record(settings).exists()
+    skipped = (await worker_events(db))[-1]
+    assert skipped["kind"] == "forge.cleanup_skipped" and "uncommitted" in skipped["payload"]["reason"]
+    (worktree / "CLAUDE.md").unlink()
+    git("checkout", "CLAUDE.md", cwd=worktree)
+    await worker.run_once()  # clean now: it goes
+    assert_cleaned_up(settings, repo)
+
+
+async def test_a_cancelled_requests_commits_are_kept(client, apx, worker, fakes, repo, settings,
+                                                     db, monkeypatch):
+    worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    (worktree / "work.txt").write_text("committed, never pushed")
+    git("add", ".", cwd=worktree)
+    git("commit", "-q", "-m", "local only", cwd=worktree)
+    await worker.run_once()
+    await worker.run_once()  # the same reason is reported once
+    assert worktree.exists() and owner_record(settings).exists()
+    skipped = [e for e in await worker_events(db) if e["kind"] == "forge.cleanup_skipped"]
+    assert len(skipped) == 1
+    assert "1 commit(s) not on origin/main" in skipped[0]["payload"]["reason"]
+
+
+async def test_a_cancelled_requests_branch_with_commits_is_kept(client, apx, worker, fakes, repo,
+                                                                settings, db, monkeypatch):
+    # The worktree is gone but its branch holds a commit: the branch stays
+    worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    (worktree / "work.txt").write_text("committed, never pushed")
+    git("add", ".", cwd=worktree)
+    git("commit", "-q", "-m", "local only", cwd=worktree)
+    git("worktree", "remove", str(worktree), cwd=repo["local"])
+    await worker.run_once()
+    assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) != ""
+    assert owner_record(settings).exists()
+    assert (await worker_events(db))[-1]["kind"] == "forge.cleanup_skipped"
+
+
+async def test_a_rejected_request_is_cleaned_up(client, apx, worker, fakes, repo, settings, db,
+                                                monkeypatch):
+    await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    await db.execute("update change_requests set status = 'rejected'")
+    await worker.run_once()
+    assert_cleaned_up(settings, repo)
+
+
+async def test_a_cancelled_request_without_the_ownership_record_is_left_alone(
+        client, apx, worker, fakes, repo, settings, db, monkeypatch):
+    worktree = await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+    owner_record(settings).unlink()
+    await worker.run_once()
+    assert worktree.exists()
+    assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) != ""
+
+
+async def test_a_failed_request_keeps_its_worktree(client, apx, worker, fakes, repo, settings,
+                                                   db):
+    # failed may be queued again: its worktree is for the retry to clean up. Failed before any
+    # commit, so only the status keeps it.
+    fakes.claude(lines=[assistant(1), result("error_max_turns", turns=40, is_error=True)])
+    await new_cr(client)
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "failed"
+    assert git("rev-list", "--count", "origin/main..forge/APX-1", cwd=repo["local"]) == "0"
+    await worker.run_once()
+    assert (settings.worktree_root / "APX-1").exists() and owner_record(settings).exists()
+    assert "discard_changes" not in json.loads(owner_record(settings).read_text())
+    kinds = [e["kind"] for e in await worker_events(db)]
+    assert "forge.worktree_removed" not in kinds and "forge.cleanup_skipped" not in kinds
+
+
+async def test_a_failed_pr_check_does_not_stop_the_no_pr_cleanup(client, apx, worker, fakes, repo,
+                                                                 settings, db, monkeypatch):
+    await cancelled_before_claude(client, worker, monkeypatch, settings, db)
+
+    async def broken():
+        raise RuntimeError("PR check went wrong")
+    monkeypatch.setattr(worker, "sync_reviews", broken)
+    await worker.run_once()
+    assert_cleaned_up(settings, repo)
+
+
 async def test_a_pr_not_listed_is_left_alone(client, apx, worker, fakes, settings, db):
     worktree, head = await built_into_review(client, worker, settings, db)
     fakes.gh(prs=prs("MERGED", head, url="https://github.com/Lazerhal/apex-control/pull/99"))
