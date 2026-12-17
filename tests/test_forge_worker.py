@@ -533,6 +533,12 @@ async def test_refused_commit_push_or_pr_is_not_a_failure(client, apx, worker, f
     ("**Fix** the `--verbose` flag", "APX-1: Fix the --verbose flag"),
     ("->-free parser", "APX-1: ->-free parser"),
     ("word " * 30, "APX-1: " + ("word " * 13).strip() + "..."),
+    # Claude's summary already starts with the key: it appears once
+    ("APX-1: Add the line to README", "APX-1: Add the line to README"),
+    ("**apx-1:** Add the line", "APX-1: Add the line"),
+    ("## APX-1: APX-1: Add the line", "APX-1: Add the line"),
+    ("APX-12: Not this key", "APX-1: APX-12: Not this key"),
+    ("APX-1:\nAdd the line", "APX-1: Add the line"),  # only the key: the next line
     ("", "APX-1: Add a button"),  # nothing from Claude: the request's first line
     (None, "APX-1: Add a button"),
 ])
