@@ -13,8 +13,8 @@ from tests.test_projects import NOWHERE
 
 
 async def rows(db):
-    # seq breaks ties: events written in one transaction share created_at
-    found = await db.fetch("select * from events order by created_at, seq")
+    # The order they were written in: not created_at, the clock can step backwards
+    found = await db.fetch("select * from events order by seq")
     return [{**dict(r), "payload": json.loads(r["payload"])} for r in found]
 
 
@@ -238,6 +238,16 @@ async def test_events_with_the_same_created_at_list_in_the_order_they_were_writt
     kinds = [e["kind"] for e in (await client.get("/api/events")).json()]
     assert kinds == ["fifth", "fourth", "third", "second", "first"]
     assert [r["kind"] for r in await rows(db)] == ["first", "second", "third", "fourth", "fifth"]
+
+
+async def test_events_keep_their_order_when_the_clock_steps_back(client, db):
+    await db.execute("truncate events")
+    for kind, behind in (("first", 0), ("second", 1), ("third", 0.5)):
+        await db.execute("insert into events (id, kind, source, created_at) values "
+                         "(gen_random_uuid(), $1, 'api', now() - make_interval(secs => $2))", kind, behind)
+    listed = (await client.get("/api/events")).json()
+    assert [e["kind"] for e in listed] == ["third", "second", "first"]
+    assert listed[0]["seq"] > listed[1]["seq"] > listed[2]["seq"]
 
 
 async def test_the_tiebreaker_is_not_the_random_id(client, db):

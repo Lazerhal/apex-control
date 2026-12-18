@@ -252,6 +252,7 @@ class EventCreate(RequestModel):
 
 class EventResponse(BaseModel):
     id: uuid.UUID
+    seq: int  # the order events were written in
     created_at: datetime
     kind: str
     source: str

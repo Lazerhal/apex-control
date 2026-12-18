@@ -17,6 +17,7 @@ const feed = compiled.exports;
 
 const ev = (n, extra = {}) => ({
   id: `id-${n}`,
+  seq: n,
   created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, n)).toISOString(),
   kind: 'k',
   source: 's',
@@ -27,6 +28,10 @@ const ev = (n, extra = {}) => ({
 describe('mergeEvents', () => {
   test('puts the newest first', () => {
     assert.deepEqual(feed.mergeEvents([ev(1), ev(3)], [ev(2)]).map((e) => e.id), ['id-3', 'id-2', 'id-1']);
+  });
+  test('goes by seq when the clock stepped back between events', () => {
+    const late = ev(2, { created_at: ev(0).created_at });
+    assert.deepEqual(feed.mergeEvents([ev(1)], [late, ev(3)]).map((e) => e.id), ['id-3', 'id-2', 'id-1']);
   });
   test('drops duplicates by id', () => {
     assert.equal(feed.mergeEvents([ev(1), ev(2)], [ev(2), ev(3)]).length, 3);

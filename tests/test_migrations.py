@@ -17,7 +17,7 @@ def test_single_head():
 async def test_events_trigger_and_indexes_exist(db):
     assert await db.fetchval("select count(*) from pg_trigger where tgname = 'events_notify_insert'") == 1
     indexes = {r[0] for r in await db.fetch("select indexname from pg_indexes where tablename = 'events'")}
-    assert {"idx_events_created_seq", "idx_events_project_created", "idx_events_kind",
+    assert {"idx_events_seq", "idx_events_created_seq","idx_events_project_created", "idx_events_kind",
             "idx_events_module_created"} <= indexes
     assert "idx_events_created_at" not in indexes  # (created_at, seq) covers it
 
