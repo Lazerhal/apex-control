@@ -1,0 +1,289 @@
+"""The supervisor, with fake systemctl and tmux programs and a fake Telegram."""
+import json
+import os
+import sys
+import time
+
+import httpx
+import pytest
+
+from src import supervisor
+from tests.conftest import TELEGRAM_TOKEN
+
+FAKE = """#!{python}
+import json, pathlib, sys
+state = json.loads(pathlib.Path({state!r}).read_text())
+args = sys.argv[1:]
+if {name!r} == "systemctl":
+    if "apex-backup" in args:
+        for key, value in state["backup"].items():
+            print(f"{{key}}={{value}}")
+    else:
+        blocks = []
+        for unit in args[3:]:
+            values = {{"ActiveState": "active", "NRestarts": "0", **state["units"].get(unit, {{}})}}
+            full = unit if "." in unit else unit + ".service"
+            blocks.append("\\n".join([f"Id={{full}}"] + [f"{{k}}={{v}}" for k, v in values.items()]))
+        print("\\n\\n".join(blocks))
+else:
+    screen = state["screens"][args[1]]
+    if screen is None:
+        sys.exit("no server running")
+    print(screen)
+"""
+QUESTION = "Bash command\n  secret-command\nDo you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+
+
+class World:
+    """What the fakes answer, and what was sent."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.units, self.screens = {}, {"apex-forge": "❯ type here", "apex-rc": "✔ Connected · repos"}
+        self.backup = {"Result": "success",
+                       "ExecMainExitTimestampMonotonic": str(int(time.monotonic() * 1e6))}
+        self.pages = {}
+        self.telegram_status = 200
+        self.sent = []
+        self.state_file = folder / "state" / "supervisor.json"
+
+    def save(self):
+        (self.folder / "world.json").write_text(json.dumps(
+            {"units": self.units, "screens": self.screens, "backup": self.backup}))
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.telegram.org":
+            assert request.url.path == f"/bot{TELEGRAM_TOKEN}/sendMessage"
+            body = json.loads(request.content)
+            assert body["chat_id"] == "1"
+            if self.telegram_status == 200:
+                self.sent.append(body["text"])
+            return httpx.Response(self.telegram_status)
+        status = self.pages.get(str(request.url), 200)
+        if status is None:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(status)
+
+    async def round(self, **options) -> list[str]:
+        """One round; returns what it sent."""
+        self.save()
+        self.sent = []
+        self.code = await supervisor.run_round(self.state_file, **options)
+        return self.sent
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("systemctl", "tmux"):
+        (bin_dir / name).write_text(FAKE.format(
+            python=sys.executable, name=name, state=str(tmp_path / "world.json")))
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(supervisor, "RECHECK_SECONDS", 0)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(supervisor.httpx, "AsyncClient",
+                        lambda **options: real(**{"transport": httpx.MockTransport(world.answer), **options}))
+    return world
+
+
+@pytest.fixture
+async def add_request(project, db):
+    async def add(number, status, minutes):
+        await db.execute(
+            "insert into change_requests (id, key, number, project_id, requested_by, text, status, "
+            "created_at, updated_at) values (gen_random_uuid(), $1, $2, $3, 'me', 'private text', $4, "
+            "now() - $5 * interval '1 minute', now() - $5 * interval '1 minute')",
+            f"APX-{number}", number, project["id"], status, minutes)
+    return add
+
+
+async def test_all_well_sends_nothing(world):
+    assert await world.round() == []
+    assert world.code == 0
+
+
+async def test_told_once_then_daily_then_over(world):
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    assert await world.round() == ["⚠️ APEX needs a look:\n• Austin is not running (apex-bot: failed)"]
+    assert await world.round() == []
+
+    state = json.loads(world.state_file.read_text())
+    state["open"]["service:apex-bot"]["told"] -= supervisor.REMIND_SECONDS
+    world.state_file.write_text(json.dumps(state))
+    [reminder] = await world.round()
+    assert reminder.startswith("⏳ Still not fixed:\n• Austin is not running (apex-bot: failed) (since ")
+    assert await world.round() == []
+
+    world.units.clear()
+    assert await world.round() == ["✅ Over now:\n• Austin is not running (apex-bot: failed)"]
+    assert await world.round() == []
+
+
+async def test_gone_at_the_second_look_is_no_alarm(world, monkeypatch):
+    # A deploy restarts the API
+    world.units["apex-api"] = {"ActiveState": "activating"}
+
+    async def restarted(seconds):
+        world.units.clear()
+        world.save()
+    monkeypatch.setattr(supervisor.asyncio, "sleep", restarted)
+    assert await world.round() == []
+
+
+@pytest.mark.parametrize("unit, label", supervisor.SERVICES.items())
+async def test_each_service_is_checked(world, unit, label):
+    world.units[unit] = {"ActiveState": "inactive"}
+    [text] = await world.round()
+    assert f"• {label} is not running ({unit}: inactive)" in text
+
+
+async def test_a_service_that_keeps_restarting(world):
+    world.units["apex-api"] = {"NRestarts": "7"}  # from before the first round
+    assert await world.round() == []
+    world.units["apex-api"] = {"NRestarts": "9"}
+    assert await world.round() == []
+    world.units["apex-api"] = {"NRestarts": "12"}
+    [text] = await world.round()
+    assert "The API restarted 3 times since the last check (apex-api)" in text
+
+
+@pytest.mark.parametrize("status, trouble", [
+    (None, "does not answer"), (500, "answers with an error (500)")])
+async def test_pages(world, status, trouble):
+    world.pages[supervisor.PAGES["The dashboard"]] = status
+    assert await world.round() == [f"⚠️ APEX needs a look:\n• The dashboard {trouble}"]
+
+
+async def test_claude_code_gone_from_tmux(world):
+    # systemd still calls the service active
+    world.screens["apex-forge"] = None
+    [text] = await world.round()
+    assert "Forge has stopped: Claude Code is not running" in text
+
+
+async def test_remote_control_disconnected(world):
+    world.screens["apex-rc"] = "· Reconnecting · repos"
+    [text] = await world.round()
+    assert "Remote Control is not connected" in text
+
+
+async def test_an_unanswered_question(world):
+    world.screens["apex-forge"] = QUESTION
+    assert await world.round() == []  # Hunter may be answering it right now
+    [text] = await world.round()
+    assert "Forge is waiting for an answer to a question" in text
+    # What is on the screen is neither sent nor saved
+    assert "secret-command" not in text + world.state_file.read_text()
+
+
+async def test_two_different_questions_are_no_problem(world):
+    world.screens["apex-forge"] = QUESTION
+    await world.round()
+    world.screens["apex-forge"] = QUESTION.replace("secret", "other")
+    assert await world.round() == []
+
+
+async def test_stuck_build(world, add_request):
+    await add_request(1, "building", supervisor.BUILDING_MAX_MINUTES + 1)
+    await add_request(2, "queued", 500)  # it waits for the build, which is told already
+    assert await world.round() == ["⚠️ APEX needs a look:\n• APX-1 has been building for 91 minutes"]
+
+
+async def test_stuck_queue(world, add_request):
+    await add_request(1, "queued", supervisor.QUEUED_MAX_MINUTES + 1)
+    [text] = await world.round()
+    assert "APX-1 has been queued for 31 minutes and nothing is being built" in text
+    assert "private text" not in text
+
+
+async def test_requests_that_are_fine(world, add_request):
+    await add_request(1, "building", 40)
+    await add_request(2, "queued", 500)
+    await add_request(3, "review", 5000)
+    assert await world.round() == []
+
+
+async def test_database_down_does_not_end_a_stuck_build(world, add_request, db, monkeypatch):
+    await add_request(1, "building", 200)
+    assert len(await world.round()) == 1
+    with monkeypatch.context() as patch:
+        # Nothing listens on port 1
+        patch.setattr(supervisor.get_settings(), "database_url", "postgresql://me:hunter2@127.0.0.1:1/x")
+        [text] = await world.round()
+        assert text == "⚠️ APEX needs a look:\n• The database does not answer"
+    await db.execute("update change_requests set status = 'review'")
+    [text] = await world.round()
+    assert "Over now" in text and "The database" in text and "APX-1" in text
+
+
+async def test_failed_backup(world):
+    world.backup["Result"] = "exit-code"
+    [text] = await world.round()
+    assert "The last backup failed" in text
+
+
+async def test_old_backup(world, monkeypatch):
+    # Just after the boot, however long ago that is here, with a limit below it
+    world.backup["ExecMainExitTimestampMonotonic"] = "1000"
+    monkeypatch.setattr(supervisor, "BACKUP_MAX_HOURS", time.monotonic() / 3600 / 2)
+    [text] = await world.round()
+    assert "There has been no backup for" in text
+
+
+async def test_no_backup_yet_since_a_boot(world, monkeypatch):
+    world.backup["ExecMainExitTimestampMonotonic"] = "0"
+    monkeypatch.setattr(supervisor, "BACKUP_MAX_HOURS", time.monotonic() / 3600 + 1)
+    assert await world.round() == []
+
+
+async def test_a_broken_check_is_told_and_hides_nothing(world, monkeypatch):
+    async def broken():
+        raise RuntimeError("private detail")
+    monkeypatch.setattr(supervisor, "check_pages", broken)
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    [text] = await world.round()
+    assert "The supervisor could not check the pages" in text and "Austin is not running" in text
+    assert "private detail" not in text
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_message_that_failed_is_sent_next_time(world, status):
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    world.telegram_status = status
+    assert await world.round() == []
+    assert world.code == 1
+    world.telegram_status = 200
+    assert len(await world.round()) == 1
+    assert world.code == 0
+
+
+async def test_the_token_is_not_logged(world, monkeypatch, caplog):
+    def refuse(request):
+        if request.url.host == "api.telegram.org":
+            raise httpx.ConnectError(f"failed for {request.url}", request=request)
+        return httpx.Response(200)
+    monkeypatch.setattr(world, "answer", refuse)
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    await world.round()
+    assert world.code == 1
+    assert "Telegram could not be reached" in caplog.text
+    assert TELEGRAM_TOKEN not in caplog.text
+
+
+async def test_dry_run_sends_and_saves_nothing(world, caplog):
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    assert await world.round(dry_run=True) == []
+    assert "Austin is not running" in caplog.text
+    assert not world.state_file.exists()
+
+
+@pytest.mark.parametrize("text", ["{", "[]", '{"open": {"x": {}}}', '{"open": []}'])
+async def test_unreadable_state_starts_afresh(world, text):
+    world.state_file.parent.mkdir()
+    world.state_file.write_text(text)
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    assert len(await world.round()) == 1
+    assert await world.round() == []

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the APEX supervisor every 20 minutes
+
+[Timer]
+# Late enough after a boot for Forge (it waits 30 seconds) and the API to be up
+OnBootSec=5min
+OnUnitInactiveSec=20min
+
+[Install]
+WantedBy=timers.target

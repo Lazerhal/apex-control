@@ -21,6 +21,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/dashboard/` — Next.js frontend (panelised)
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
 - `src/scout/` — Scout: web research with sources
+- `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 
 ## Scout
 
@@ -112,6 +113,27 @@ For debugging, the bot logs every update it receives at INFO: the update id, the
 whether the sender is the owner, and only the first word of the text (invisible characters in
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
+
+## Supervisor
+
+`src/supervisor.py`, a plain script without AI, runs every 20 minutes and tells the owner through
+Austin when something is wrong: a service that stopped or keeps restarting, the API, dashboard or
+database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
+does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
+or a failed or missing backup. It sends one message when a problem starts, one a day while it
+lasts, and one when it is over. It only looks: it never restarts or changes anything.
+
+It sends to Telegram itself, so it also works when the bot, the API or the database is down. It
+can't report that the whole PC is off or offline: that is Uptime Kuma's heartbeat.
+
+    .venv/bin/python -m src.supervisor --dry-run   # print the problems; send and save nothing
+    journalctl -u apex-supervisor -n 20            # the last rounds
+
+Install, once, from the live checkout:
+
+    sudo cp infra/apex-supervisor.service infra/apex-supervisor.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-supervisor.timer
+
+To pause it: `sudo systemctl stop apex-supervisor.timer`.
 
 ## Grok review
 

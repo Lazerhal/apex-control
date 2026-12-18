@@ -1,0 +1,285 @@
+"""Checks every 20 minutes that APEX is running, and tells Hunter through Austin if it is not.
+
+    .venv/bin/python -m src.supervisor            # one round, as the timer runs it
+    .venv/bin/python -m src.supervisor --dry-run  # print the problems; send and save nothing
+
+A plain script, no AI. It only looks: it never restarts or changes anything. It checks that
+
+- the services run and don't keep restarting;
+- the API and the dashboard answer;
+- Claude Code is running in Forge's and Remote Control's tmux sessions. systemd can't tell: both
+  units stay "active" after it has exited;
+- Forge isn't waiting on a question nobody answered, and Remote Control is connected (as far as
+  their screens show);
+- no change request is stuck in the queue or in a build;
+- last night's backup worked.
+
+It sends one message when a problem starts, one a day while it lasts, and one when it is over. It
+talks to Telegram itself, with Austin's token, so it also works when the bot, the API or the
+database is down. Names and times go into a message, never screen contents or error output.
+"""
+import argparse
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import asyncpg
+import httpx
+
+from src import log_safety
+from src.config import get_settings
+from src.forge_worker.runner import run_command
+
+logger = logging.getLogger(__name__)
+
+SERVICES = {
+    "apex-api": "The API", "apex-bot": "Austin", "apex-dashboard": "The dashboard",
+    "apex-forge-worker": "The Forge worker", "apex-forge": "Forge", "apex-rc": "Remote Control",
+    "cloudflared": "The Cloudflare tunnel", "apex-backup.timer": "The backup timer",
+    "apex-heartbeat.timer": "The heartbeat timer",
+}
+PAGES = {"The API": "http://127.0.0.1:8001/health", "The dashboard": "http://127.0.0.1:3000/login"}
+SCREENS = {"apex-forge": "Forge", "apex-rc": "Remote Control"}
+
+STATE_FILE = Path.home() / ".local/state/apex/supervisor.json"
+COMMAND_TIMEOUT = 20
+RECHECK_SECONDS = 60       # a deploy or a restart is over by then
+RESTARTS_ALLOWED = 3       # between two rounds
+REMIND_SECONDS = 24 * 3600
+BACKUP_MAX_HOURS = 26      # it runs every night at 3
+QUEUED_MAX_MINUTES = 30    # with nothing building
+BUILDING_MAX_MINUTES = 90  # a build may take 45, plus npm ci, the push and the PR
+
+# A menu of answers in Claude Code, with the first one selected
+QUESTION = re.compile(r"^\W*❯\s*1\.\s", re.MULTILINE)
+DISCONNECTED = re.compile(r"reconnecting|disconnected", re.IGNORECASE)
+
+
+# Each check returns {name of the problem: what to tell Hunter}. The name stays the same for as
+# long as the problem lasts; the text may change (a number of minutes).
+
+async def check_services(previous: dict, seen: dict) -> dict[str, str]:
+    result = await run_command(
+        ["systemctl", "show", "-p", "Id,ActiveState,NRestarts", *SERVICES], cwd="/",
+        timeout=COMMAND_TIMEOUT)
+    units = {}
+    for block in result.out.split("\n\n"):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        units[values.get("Id", "").removesuffix(".service")] = values
+    problems, restarts = {}, {}
+    for unit, label in SERVICES.items():
+        values = units.get(unit, {})
+        state = values.get("ActiveState", "unknown")
+        if state != "active":
+            problems[f"service:{unit}"] = f"{label} is not running ({unit}: {state})"
+        count = values.get("NRestarts", "")
+        restarts[unit] = int(count) if count.isdigit() else 0
+        # The count starts again at 0 when someone starts the service by hand
+        before = (previous.get("restarts") or {}).get(unit, restarts[unit])
+        if restarts[unit] - before >= RESTARTS_ALLOWED:
+            problems[f"restarts:{unit}"] = (
+                f"{label} restarted {restarts[unit] - before} times since the last check ({unit})")
+    seen["restarts"] = restarts
+    return problems
+
+
+async def check_pages() -> dict[str, str]:
+    problems = {}
+    async with httpx.AsyncClient(timeout=COMMAND_TIMEOUT, trust_env=False) as client:
+        for label, url in PAGES.items():
+            try:
+                code = (await client.get(url)).status_code
+                trouble = None if code < 400 else f"answers with an error ({code})"
+            except httpx.HTTPError:
+                trouble = "does not answer"
+            if trouble:
+                problems[f"page:{url}"] = f"{label} {trouble}"
+    return problems
+
+
+async def check_screens(previous: dict, seen: dict) -> dict[str, str]:
+    problems = {}
+    for name, label in SCREENS.items():
+        shown = await run_command(["tmux", "-L", name, "capture-pane", "-p", "-t", name], cwd="/",
+                                  timeout=COMMAND_TIMEOUT)
+        if not shown.ok:
+            problems[f"screen:{name}"] = (f"{label} has stopped: Claude Code is not running in its "
+                                          f"tmux session ({name})")
+        elif name == "apex-rc" and DISCONNECTED.search(shown.out):
+            problems[f"screen:{name}"] = f"{label} is not connected. After an outage, restart {name}"
+        elif name == "apex-forge" and QUESTION.search(shown.out):
+            # Only a fingerprint of the screen is kept. Hunter may be answering right now, so it
+            # counts once the same question was there a round earlier
+            mark = hashlib.sha256(shown.out.encode()).hexdigest()
+            seen["question"] = mark
+            if previous.get("question") == mark:
+                problems[f"question:{name}"] = f"{label} is waiting for an answer to a question"
+    return problems
+
+
+async def check_requests(database_url: str) -> dict[str, str]:
+    """The queue. This is also the check that the database answers."""
+    url = re.sub(r"^postgres(ql)?(\+\w+)?://", "postgresql://", database_url)
+    try:
+        connection = await asyncpg.connect(url, timeout=COMMAND_TIMEOUT, command_timeout=COMMAND_TIMEOUT)
+        try:
+            rows = await connection.fetch(
+                "SELECT key, status, (extract(epoch FROM now() - updated_at) / 60)::int AS minutes "
+                "FROM change_requests WHERE status IN ('queued', 'building') ORDER BY created_at")
+        finally:
+            await connection.close(timeout=COMMAND_TIMEOUT)
+    except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as e:
+        logger.warning("The database check failed: %s", type(e).__name__)
+        return {"database": "The database does not answer"}
+    problems = {}
+    building = [row for row in rows if row["status"] == "building"]
+    for row in building:
+        if row["minutes"] >= BUILDING_MAX_MINUTES:
+            problems[f"building:{row['key']}"] = (
+                f"{row['key']} has been building for {row['minutes']} minutes")
+    waiting = [row for row in rows if row["status"] == "queued" and row["minutes"] >= QUEUED_MAX_MINUTES]
+    if waiting and not building:
+        problems["queue"] = (f"{waiting[0]['key']} has been queued for {waiting[0]['minutes']} minutes "
+                             "and nothing is being built")
+    return problems
+
+
+async def check_backup() -> dict[str, str]:
+    result = await run_command(
+        ["systemctl", "show", "-p", "Result,ExecMainExitTimestampMonotonic", "apex-backup"], cwd="/",
+        timeout=COMMAND_TIMEOUT)
+    values = dict(line.split("=", 1) for line in result.out.splitlines() if "=" in line)
+    if values.get("Result") != "success":
+        return {"backup": "The last backup failed (apex-backup)"}
+    # Microseconds since boot; 0 if it has not run since then, and then boot is what counts
+    ended = values.get("ExecMainExitTimestampMonotonic", "")
+    hours = (time.monotonic() - (int(ended) / 1e6 if ended.isdigit() else 0)) / 3600
+    if hours > BACKUP_MAX_HOURS:
+        return {"backup": f"There has been no backup for {hours:.0f} hours (apex-backup)"}
+    return {}
+
+
+async def find_problems(previous: dict, database_url: str) -> tuple[dict[str, str], dict]:
+    """The problems now, and what the next round needs to compare with."""
+    seen = {}
+    checks = {"services": check_services(previous, seen), "pages": check_pages(),
+              "screens": check_screens(previous, seen), "requests": check_requests(database_url),
+              "backup": check_backup()}
+    problems = {}
+    for (name, _), found in zip(checks.items(),
+                                await asyncio.gather(*checks.values(), return_exceptions=True)):
+        if isinstance(found, Exception):
+            # One broken check must not hide what the others found, nor look like all is well
+            logger.error("The check of %s failed: %s", name, type(found).__name__)
+            found = {f"check:{name}": f"The supervisor could not check the {name}"}
+        problems.update(found)
+    if "database" in problems or "check:requests" in problems:
+        # The requests can't be seen now, which does not mean the stuck ones are over
+        for name, known in previous.get("open", {}).items():
+            if name.startswith(("building:", "queue")):
+                problems[name] = known["text"]
+    return problems, seen
+
+
+def compose(problems: dict[str, str], open_before: dict[str, dict], now: float) -> tuple[str, dict]:
+    """The message to send ("" for none), and the open problems to remember once it is sent."""
+    new, still, open_now = [], [], {}
+    for name, text in problems.items():
+        known = open_before.get(name)
+        if not known:
+            new.append(text)
+            open_now[name] = {"text": text, "since": now, "told": now}
+        elif now - known["told"] >= REMIND_SECONDS:
+            since = datetime.fromtimestamp(known["since"], timezone.utc).astimezone()
+            still.append(f"{text} (since {since:%b %d, %H:%M})")
+            open_now[name] = {**known, "text": text, "told": now}
+        else:
+            open_now[name] = known
+    over = [known["text"] for name, known in open_before.items() if name not in problems]
+    parts = [title + "\n" + "\n".join(f"• {text}" for text in texts) for title, texts in (
+        ("⚠️ APEX needs a look:", new), ("⏳ Still not fixed:", still), ("✅ Over now:", over)) if texts]
+    return "\n\n".join(parts), open_now
+
+
+async def send(token: str, chat_id: str, text: str) -> bool:
+    """One Telegram message from Austin. The URL holds the token, so no error is logged with it."""
+    try:
+        async with httpx.AsyncClient(timeout=COMMAND_TIMEOUT) as client:
+            response = await client.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                                         json={"chat_id": chat_id, "text": text[:4000]})
+    except httpx.HTTPError as e:
+        logger.error("Telegram could not be reached: %s", type(e).__name__)
+        return False
+    if response.status_code != 200:
+        logger.error("Telegram refused the message (%s)", response.status_code)
+    return response.status_code == 200
+
+
+def load_state(path: Path) -> dict:
+    """What the last round saved. Nothing if there is none or it can't be read: then every open
+    problem is told again, which is better than never."""
+    try:
+        state = json.loads(path.read_text())
+        if isinstance(state, dict) and all(
+                isinstance(known, dict) and {"text", "since", "told"} <= known.keys()
+                for known in state.get("open", {}).values()):
+            return state
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError):
+        pass
+    logger.warning("The saved state could not be read; starting afresh")
+    return {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as file:
+        json.dump(state, file)
+    os.replace(file.name, path)  # in one step, so a crash can't leave half a file
+
+
+async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int:
+    settings = get_settings()
+    state = load_state(state_file)
+    problems, seen = await find_problems(state, settings.database_url)
+    if any(name not in state.get("open", {}) for name in problems):
+        # Something new: look twice, so a restart during a deploy is no alarm
+        await asyncio.sleep(RECHECK_SECONDS)
+        again, seen = await find_problems(state, settings.database_url)
+        problems = {name: text for name, text in again.items() if name in problems}
+    for text in problems.values():
+        logger.warning("%s", text)
+    if not problems:
+        logger.info("All is well")
+    if dry_run:
+        return 0
+    message, open_now = compose(problems, state.get("open", {}), time.time())
+    if message and not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, message):
+        # Not told, so not remembered as told: the next round tries again
+        save_state(state_file, {**state, **seen})
+        return 1
+    save_state(state_file, {"open": open_now, **seen})
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="supervisor", description="Checks that APEX is running.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the problems; send and save nothing")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    log_safety.install()
+    return asyncio.run(run_round(dry_run=args.dry_run))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
