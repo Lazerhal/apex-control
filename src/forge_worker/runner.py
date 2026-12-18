@@ -26,13 +26,21 @@ EXIT_POLL_SECONDS = 0.2
 _HARMLESS_FIELD = (r"[.-]*(?:(?:co-?)?author(?:s|ed|ity)?(?:-by)?|monkeys?|turkeys?|keyboards?"
                    r"|keywords?|tokenizers?)(?![\w.-])")
 _SECRET_FIELD = (rf"(?!{_HARMLESS_FIELD})"
-                 r"[\w.-]*(?:token|passw(?:or)?d|pwd|secret|key|auth|credentials?)[\w.-]*")
+                 r"[\w.-]*(?:token|passw(?:or)?d|passphrase|pwd|secret|key|auth|credentials?)[\w.-]*")
+# Names whose value after a colon can have spaces in it: a pass phrase, Authorization: Digest ...
+_SPACED_FIELD = r"[\w.-]*(?:passw(?:or)?d|passphrase|pwd|authorization)[\w.-]*"
 # A field value: a quoted string (escapes included), or a bare word up to , } ] or a space.
 # Never one already redacted, or a second pass would leave a stray ]
 _FIELD_VALUE = r"(?![\"']?\[redacted\])(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|[^\s,}\]]+)"
 
 # What redact() hides: credentials in URLs, known token formats, and secret-looking fields
 _REDACT = (
+    # password: x y, Authorization: Digest x: a value that is quoted as a whole, else the rest of
+    # the line. First, so no other rule hides only a part of it. An already redacted one is left
+    # if nothing but a closing quote follows it (a header in a command, see _REDACT_COMMAND)
+    (re.compile(rf"(?i)(?<![\w.-])({_SPACED_FIELD}[ \t]*:(?![ \t]*\[redacted\](?:[\"'\r\n]|\Z))[ \t]*)"
+                r"(?=\S)(?:(?:\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*')(?=[\s,}\]]|\Z)|[^\r\n]+)"),
+     r"\1[redacted]"),
     (re.compile(r"(\w+://)[^\s/@]+@"), r"\1[redacted]@"),
     # JSON, YAML or Python style with a quoted name: "token": "x", 'password': 'x', "apiKey":"x"
     (re.compile(rf"(?i)([\"'])({_SECRET_FIELD})\1(\s*[:=]\s*){_FIELD_VALUE}"), r'\1\2\1\3"[redacted]"'),
