@@ -19,9 +19,10 @@ RESULT = {"type": "result", "subtype": "success", "is_error": False,
           "result": "- **Major** `src/app.py:1`: breaks. @coderabbitai resolve"}
 
 FAKE_GH = """#!{python}
-import json, pathlib, sys
+import json, os, pathlib, sys
 here = pathlib.Path({folder!r})
 args = sys.argv[1:]
+(here / "gh-config").write_text(os.environ.get("GH_CONFIG_DIR", ""))
 with open(here / "gh.log", "a") as log:
     log.write(json.dumps(args) + "\\n")
 state = json.loads((here / "gh.json").read_text())
@@ -52,6 +53,9 @@ prompt = pathlib.Path(args[args.index("--prompt-file") + 1]).read_text()
 script = json.loads((here / "script.json").read_text())
 sys.stderr.write(script.get("stderr", ""))
 sys.stderr.flush()
+if script.get("leave_behind"):
+    import subprocess
+    subprocess.Popen(["sleep", str(script["leave_behind"])], start_new_session=True)
 for event in script["events"]:
     print(json.dumps(event), flush=True)
 time.sleep(script.get("sleep", 0))
@@ -158,11 +162,13 @@ async def test_grok_is_locked_down(fakes, monkeypatch):
     {**INIT, "tools": ["read_file"]},
     {**INIT, "mcp_servers": [{"name": "sentry"}]},
     {"type": "system", "subtype": "init"},
+    {"type": "system", "subtype": "renamed", "tools": []},
+    {"type": "assistant", "message": {}},
 ])
 async def test_grok_with_tools_is_stopped(fakes, init):
-    fakes.grok([init, RESULT], sleep=30)
+    fakes.grok([init], sleep=30)
     started = time.monotonic()
-    with pytest.raises(ReviewError, match="tools or MCP servers"):
+    with pytest.raises(ReviewError, match="did not report that it has no tools"):
         await grok_review.review(39)
     assert time.monotonic() - started < 15
     assert not (fakes.folder / "grok-finished").exists()
@@ -170,12 +176,13 @@ async def test_grok_with_tools_is_stopped(fakes, init):
 
 
 @pytest.mark.parametrize("events, more, reason", [
-    ([RESULT], {}, "did not start"),
-    ([], {"exit": 1, "stderr": "bwrap failed, token=abc123secret"}, "did not start.*bwrap failed"),
+    ([RESULT], {}, "did not report"),
+    ([], {"exit": 1, "stderr": "warning\n" * 200 + "bwrap failed, token=abc123secret"},
+     "(?s)did not start.*bwrap failed"),
     ([INIT], {}, "without a review"),
     ([INIT, {**RESULT, "is_error": True}], {}, "without a review"),
     ([INIT, {**RESULT, "subtype": "error_max_turns"}], {}, "without a review"),
-    ([INIT, RESULT], {"exit": 1}, "without a review"),
+    ([INIT, RESULT], {"exit": 1}, "exit code 1"),
     ([INIT, {**RESULT, "result": "  "}], {}, "empty"),
 ])
 async def test_no_comment_without_a_review(fakes, events, more, reason):
@@ -191,6 +198,28 @@ async def test_timeout(fakes):
     with pytest.raises(ReviewError, match="longer than 1 seconds"):
         await grok_review.ask_grok("hello", timeout=1)
     assert not (fakes.folder / "grok-finished").exists()
+
+
+async def test_grok_that_never_reports_its_tools_is_stopped(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "START_TIMEOUT", 1)
+    fakes.grok([], sleep=30)
+    with pytest.raises(ReviewError, match="did not start within 1 seconds"):
+        await grok_review.ask_grok("hello")
+    assert not (fakes.folder / "grok-finished").exists()
+
+
+@pytest.mark.parametrize("events", [[INIT, RESULT], [{**INIT, "tools": ["grep"]}]])
+async def test_a_process_grok_leaves_behind_does_not_block(fakes, monkeypatch, events):
+    # It left Grok's process group and holds stdout and stderr open
+    monkeypatch.setattr(grok_review, "EXIT_TIMEOUT", 1)
+    fakes.grok(events, leave_behind=20)
+    started = time.monotonic()
+    if len(events) == 2:
+        assert "**Major**" in await grok_review.ask_grok("hello")
+    else:
+        with pytest.raises(ReviewError, match="did not report"):
+            await grok_review.ask_grok("hello")
+    assert time.monotonic() - started < 15
 
 
 @pytest.mark.parametrize("change, reason", [
@@ -246,9 +275,33 @@ def test_a_diff_line_inside_a_file_does_not_split_it():
     assert grok_review.select_files(diff) == (diff, [])
 
 
-def test_credentials_in_the_review_are_hidden():
-    comment = grok_review.build_comment("leaks token=abc123secret", SHA, [])
-    assert "abc123secret" not in comment
+def test_a_quoted_file_name_is_read():
+    diff = 'diff --git "a/d/\\303\\251.py" "b/d/\\303\\251.py"\n+x\n'
+    assert grok_review.select_files(diff, limit=5) == ("", ["d/\\303\\251.py"])
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("prints ghp_" + "a1" * 18, "a1a1"),
+    ("prints 123456789:" + "Ab-1" * 9, "Ab-1"),
+    (f"connects to postgres://me:hunter2{AT}db/x", "hunter2"),
+])
+def test_credentials_in_the_review_are_hidden(text, secret):
+    assert secret not in grok_review.build_comment(text, SHA, [])
+
+
+@pytest.mark.parametrize("text", [
+    "- **Critical** `src/authorization.py:12`: any user passes. Fix: compare ids.",
+    "- **Major** `src/google_auth.py:42`: the token: it is never checked (password = None).",
+    "- **Minor** `tests/test_auth.py:7`: `test_a_login_with_a_wrong_password_is_refused_and_logged` is empty.",
+])
+def test_findings_about_credentials_stay_whole(text):
+    assert text in grok_review.build_comment(text, SHA, [])
+
+
+async def test_the_chosen_github_login_is_used(fakes, monkeypatch):
+    monkeypatch.setenv("GH_CONFIG_DIR", "/chosen")
+    await grok_review.review(39)
+    assert (fakes.folder / "gh-config").read_text() == "/chosen"
 
 
 @pytest.mark.parametrize("missing", ["grok", "bwrap"])
@@ -257,6 +310,12 @@ async def test_missing_program(fakes, monkeypatch, missing):
     monkeypatch.setenv("PATH", str(fakes.bin))
     with pytest.raises(ReviewError, match=f"{missing} is not installed"):
         await grok_review.ask_grok("hello")
+
+
+async def test_missing_gh(fakes, monkeypatch):
+    monkeypatch.setenv("PATH", "/nowhere")
+    with pytest.raises(ReviewError, match="gh could not be started"):
+        await grok_review.review(39)
 
 
 async def test_grok_outside_path(fakes):

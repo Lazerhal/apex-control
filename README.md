@@ -123,7 +123,8 @@ few minutes (a small PR about 4, at most 20). Grok gets
 the diff only (without lock files): it has no tools, files, web access, MCP servers or Claude Code
 settings, and the run is stopped if it starts with any. It never edits, pushes, approves or
 merges. PRs from forks or by anyone but the owner and the worker are refused, and so is any run if
-the repo is no longer public. It uses the gh and Grok logins of the user who runs it.
+the repo is no longer public. It uses the Grok login and the saved `gh` login (or `GH_CONFIG_DIR`,
+not `GH_TOKEN`) of the user who runs it.
 
 Setup, once: install Grok Build and sign in (`grok login`), turn off training on your data
 (`/privacy` in Grok), and install its sandbox: `sudo apt install bubblewrap`.

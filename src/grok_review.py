@@ -27,17 +27,24 @@ import sys
 import tempfile
 from pathlib import Path
 
-from src.forge_worker.runner import LINE_LIMIT, cut_text, redact, run_command, scrub, stop
+from src.forge_worker.runner import LINE_LIMIT, MAX_LOGGED, cut_text, run_command, scrub, stop
+from src.log_safety import redact_tokens
 
 REPO = "Lazerhal/apex-control"
 AUTHORS = ("Lazerhal", "LazerhalDev")
 GH_TIMEOUT = 60
 GROK_TIMEOUT = 1200
+START_TIMEOUT = 60  # until Grok has reported its tools, normally within 3 seconds
+EXIT_TIMEOUT = 10
 # About 100,000 tokens. Whole files that don't fit are left out, and named in the comment
 MAX_DIFF = 300_000
 MAX_REVIEW = 20_000
 GENERATED = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock")
 SAFE_AT = "\uff20"  # ＠, a full-width @
+# Credentials to hide in a review. Only known formats: scrub() is for logs, and would also hide
+# findings such as `src/auth.py:12` and long test names. All Grok saw is a diff that is public
+CREDENTIALS = re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|xox[abpr]-|xai-|sk-)[\w-]{16,}"
+                         r"|(?<=://)[^\s/@:]+:[^\s/@]+(?=@)")
 
 # --tools alone is not enough: with a list that matches nothing, every tool stays available, and
 # the MCP tools always do. So one harmless tool is allowed and then, with the rest, taken away.
@@ -78,10 +85,20 @@ class ReviewError(Exception):
     """Why there is no review, in words for the person who asked for one."""
 
 
+def error_end(text: str) -> str:
+    """The end of a program's error output, where the cause usually is, safe to show."""
+    return cut_text(scrub(text.strip()), MAX_LOGGED, keep_end=True)
+
+
 async def gh(*args: str) -> str:
-    result = await run_command(["gh", *args], cwd=tempfile.gettempdir(), timeout=GH_TIMEOUT)
+    config = os.environ.get("GH_CONFIG_DIR")
+    try:
+        result = await run_command(["gh", *args], cwd=tempfile.gettempdir(), timeout=GH_TIMEOUT,
+                                   gh_config=Path(config) if config else None)
+    except OSError as e:
+        raise ReviewError(f"gh could not be started ({e.strerror}).") from None
     if not result.ok:
-        raise ReviewError(f"gh {' '.join(args[:2])} failed: {redact(result.message())}")
+        raise ReviewError(f"gh {' '.join(args[:2])} failed: {error_end(result.message())}")
     return result.out
 
 
@@ -110,7 +127,8 @@ def select_files(diff: str, limit: int = MAX_DIFF) -> tuple[str, list[str]]:
         if not part.strip():
             continue
         header = part.split("\n", 1)[0]
-        name = header.rsplit(" b/", 1)[-1].rstrip('"')
+        # diff --git a/x b/x, or "a/\303\251" "b/\303\251" for a name with special characters
+        name = re.split(r' "?b/', header)[-1].rstrip('"')
         if name.rsplit("/", 1)[-1] in GENERATED or size + len(part) > limit:
             left_out.append(name)
             continue
@@ -134,32 +152,47 @@ def grok_env(home: Path) -> dict[str, str]:
 
 
 async def _read_review(proc: asyncio.subprocess.Process) -> str:
-    """Grok's answer, from its event stream."""
-    started, result = False, None
+    """Grok's answer, from its event stream. Raises, so Grok is stopped, unless the first event
+    says it has no tools."""
+    try:
+        first = await asyncio.wait_for(_next_event(proc), START_TIMEOUT)
+    except TimeoutError:
+        raise ReviewError(f"Grok did not start within {START_TIMEOUT:g} seconds.") from None
+    if first is None:
+        raise ReviewError("Grok did not start.")
+    # Anything missing or unknown counts as having tools
+    if (first.get("type") != "system" or first.get("subtype") != "init"
+            or first.get("tools") != [] or first.get("mcp_servers") != []):
+        raise ReviewError("Grok did not report that it has no tools and no MCP servers, so it was "
+                          "stopped. A new version of Grok may have changed its options.")
+    while (event := await _next_event(proc)) is not None:
+        if event.get("type") == "result":
+            break  # not to the end of the stream: something Grok started may hold that open
+    result = event or {}
+    if result.get("subtype") != "success" or result.get("is_error"):
+        raise ReviewError("Grok stopped without a review.")
+    try:
+        code = await asyncio.wait_for(proc.wait(), EXIT_TIMEOUT)
+    except TimeoutError:
+        code = 0  # the review is complete, only Grok's exit is slow
+    if code != 0:
+        raise ReviewError(f"Grok failed (exit code {code}).")
+    text = result.get("result")
+    if not isinstance(text, str) or not text.strip():
+        raise ReviewError("Grok's review was empty.")
+    return text.strip()
+
+
+async def _next_event(proc: asyncio.subprocess.Process) -> dict | None:
+    """The next JSON object Grok prints, or None at the end."""
     async for line in proc.stdout:
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(event, dict):
-            continue
-        if event.get("type") == "system" and event.get("subtype") == "init":
-            # Missing counts as not empty
-            if event.get("tools") != [] or event.get("mcp_servers") != []:
-                raise ReviewError("Grok started with tools or MCP servers, so it was stopped. A new "
-                                  "version of Grok may have changed its options.")
-            started = True
-        elif event.get("type") == "result":
-            result = event
-    code = await proc.wait()
-    if not started:
-        raise ReviewError(f"Grok did not start (exit code {code}).")
-    text = (result or {}).get("result")
-    if code != 0 or (result or {}).get("subtype") != "success" or (result or {}).get("is_error"):
-        raise ReviewError(f"Grok stopped without a review (exit code {code}).")
-    if not isinstance(text, str) or not text.strip():
-        raise ReviewError("Grok's review was empty.")
-    return text.strip()
+        if isinstance(event, dict):
+            return event
+    return None
 
 
 async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT) -> str:
@@ -174,21 +207,27 @@ async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT) -> str:
         work.mkdir()
         prompt_file = Path(folder, "prompt.md")
         prompt_file.write_text(prompt, encoding="utf-8")
-        proc = await asyncio.create_subprocess_exec(
-            grok, "--prompt-file", str(prompt_file), *GROK_ARGS,
-            cwd=work, env=grok_env(home), stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True, limit=LINE_LIMIT)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                grok, "--prompt-file", str(prompt_file), *GROK_ARGS,
+                cwd=work, env=grok_env(home), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True, limit=LINE_LIMIT)
+        except OSError as e:
+            raise ReviewError(f"Grok could not be started ({e.strerror}).") from None
         # Read alongside, or a full pipe would block Grok
         errors = asyncio.create_task(proc.stderr.read())
         try:
             return await asyncio.wait_for(_read_review(proc), timeout)
-        except TimeoutError:
-            raise ReviewError(f"Grok took longer than {timeout:g} seconds.") from None
-        except ReviewError as e:
+        except (TimeoutError, ReviewError) as e:
+            reason = (f"Grok took longer than {timeout:g} seconds." if isinstance(e, TimeoutError)
+                      else str(e))
             await stop(proc)
-            detail = redact((await errors).decode(errors="replace").strip())
-            raise ReviewError(f"{e} {detail}".strip()) from None
+            try:
+                detail = error_end((await asyncio.wait_for(errors, EXIT_TIMEOUT)).decode(errors="replace"))
+            except TimeoutError:
+                detail = ""  # something Grok started still holds it open
+            raise ReviewError(f"{reason} {detail}".strip()) from None
         finally:
             await stop(proc)
             errors.cancel()
@@ -197,7 +236,9 @@ async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT) -> str:
 def build_comment(review: str, commit: str, left_out: list[str]) -> str:
     """Grok's text is shown as it is, except that credentials are hidden and no @ can notify
     a person or start a bot (@coderabbitai)."""
-    text = cut_text(scrub(review), MAX_REVIEW)
+    # Grok saw ＠ for @, so a URL with a password in it may come back with either
+    text = CREDENTIALS.sub("[redacted]", redact_tokens(review.replace(SAFE_AT, "@")))
+    text = cut_text(text, MAX_REVIEW)
     parts = [f"### Grok review of {commit[:7]}",
              "_Automated second opinion from Grok Build, which saw only the diff. It can be wrong, "
              "and does not approve or block anything._", text]
