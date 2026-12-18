@@ -1083,6 +1083,16 @@ def test_secret_words_as_parts_of_a_name_are_redacted(text, secret):
     ('{"token": "one two password: three", "a": 1}', '{"token": "[redacted]", "a": 1}'),
     ('api_key="one two password: three" next', "api_key=[redacted] next"),
     ("password: one token=\"two\" three", "password: [redacted]"),
+    # A quoted name, and JSON values after which other fields follow
+    ('"passphrase": one two', '"passphrase": "[redacted]"'),
+    ("{'password': one two} end", "{'password': \"[redacted]\""),
+    ('{"password": null, "a": 1}', '{"password": "[redacted]", "a": 1}'),
+    ('{"password": "one two", "a": 1}', '{"password": "[redacted]", "a": 1}'),
+    ('bad key: "password": "one two" next', 'bad key: [redacted]: "[redacted]" next'),
+    # A carriage return alone does not end a value
+    ('password="one\rtwo" next', "password=[redacted] next"),
+    ('password: "one\rtwo" next', "password: [redacted] next"),
+    ("password: one\rtwo\nnext", "password: [redacted]\nnext"),
 ])
 def test_values_with_spaces_are_redacted_whole(text, expected):
     from src.forge_worker.runner import redact
@@ -1104,6 +1114,7 @@ def test_values_with_spaces_in_refused_commands_are_redacted_whole(command, expe
 
 @pytest.mark.parametrize("text", ["key-" * 800, "password" * 400, "password:" * 400,
                                   "password: '" * 300, "token=\"" * 500, "\"token\": '" * 301,
+                                  "\"password\": '" * 301, "password: \r" * 400,
                                   "token='" + "\\" * 3000])
 def test_long_names_are_scrubbed_quickly(text):
     from src.forge_worker.runner import scrub
