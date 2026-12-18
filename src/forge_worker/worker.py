@@ -496,11 +496,13 @@ class Worker:
     async def run_git(self, *args: str, cwd: str) -> CommandResult:
         """Every git call on a project. With the worker's own GitHub login, only those that may
         contact GitHub get it (worktree add: Git LFS and partial clones download files), and they
-        run no hooks: a hook can be a file Claude just changed."""
+        run no hooks: a hook can be a file Claude just changed. Nor ssh, which would use the
+        user's own key: a repo can name an SSH server elsewhere too (lfs.url in .lfsconfig)."""
         own = self.settings.gh_config_dir
         login = own if args[0] in ("fetch", "push", "ls-remote", "worktree") else self.no_login
-        no_hooks = ["-c", "core.hooksPath=/dev/null"] if own and login == own else []
-        return await run_command([self.settings.git_bin, *no_hooks, *args], cwd,
+        limits = (["-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=false"]
+                  if own and login == own else [])
+        return await run_command([self.settings.git_bin, *limits, *args], cwd,
                                  self.settings.command_timeout_seconds, gh_config=login)
 
     async def git(self, *args: str, cwd: str) -> str | None:
@@ -1055,9 +1057,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             return problem
         if self.settings.gh_config_dir:
             # Git LFS uploads the real content in a pre-push hook, and hooks are off with the own
-            # login (see run_git): the PR would point to files GitHub does not have
+            # login (see run_git): the PR would point to files GitHub does not have. Merge commits
+            # too, which git log skips otherwise
             lfs = await self.run_git("log", "--format=", "--name-only", "--text", "--diff-filter=d",
-                                     "-G", LFS_POINTER, f"origin/{job.base_branch}..HEAD", cwd=cwd)
+                                     "--diff-merges=first-parent", "-G", LFS_POINTER,
+                                     f"origin/{job.base_branch}..HEAD", cwd=cwd)
             if not lfs.ok:
                 return f"git log failed (exit {lfs.code}): {lfs.message()}; the commit is in {job.worktree}"
             if names := sorted(set(lfs.out.split("\n")) - {""}):

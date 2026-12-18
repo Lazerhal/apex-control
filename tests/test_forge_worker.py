@@ -1719,9 +1719,10 @@ async def build_and_merge(client, settings, engine, fakes, repo, db):
     seen = {name: {c["env"].get("GH_CONFIG_DIR") for c in fakes.calls(name)}
             for name in ("claude", "npm", "gh")}
     for call in fakes.calls("git"):
-        argv, no_hooks = call["argv"], call["argv"][:2] == ["-c", "core.hooksPath=/dev/null"]
-        seen.setdefault(f"git {argv[2] if no_hooks else argv[0]}", set()).add(call["gh"])
-        assert no_hooks == (call["gh"] == str(settings.gh_config_dir)), argv
+        argv = call["argv"]
+        limited = argv[:4] == ["-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=false"]
+        seen.setdefault(f"git {argv[4] if limited else argv[0]}", set()).add(call["gh"])
+        assert limited == (call["gh"] == str(settings.gh_config_dir)), argv
     return seen
 
 
@@ -1745,6 +1746,32 @@ async def test_a_push_hook_never_runs_with_the_own_login(client, apx, settings, 
     own = settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"})
     await built_into_review(client, Worker(own, engine), settings, db)
     assert not (tmp_path / "hook-ran").exists()
+
+
+@pytest.mark.parametrize("own_login", [True, False])
+async def test_git_never_starts_ssh_with_the_own_login(settings, engine, repo, tmp_path, own_login):
+    ssh = tmp_path / "ssh"
+    ssh.write_text(f"#!/bin/sh\ntouch {tmp_path / 'ssh-ran'}\nexit 1\n")
+    ssh.chmod(0o755)
+    git("config", "core.sshCommand", str(ssh), cwd=repo["local"])
+    if own_login:
+        settings = settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"})
+    result = await Worker(settings, engine).run_git("ls-remote", "ssh://git@host.invalid/a.git",
+                                                    cwd=str(repo["local"]))
+    assert not result.ok
+    assert (tmp_path / "ssh-ran").exists() is not own_login
+
+
+async def test_an_lfs_file_in_a_merge_commit_is_found(client, apx, settings, engine, fakes, db,
+                                                      tmp_path):
+    me = "git -c user.name=c -c user.email=c@example.com"
+    fakes.claude(write={"art.psd": f"oid sha256:{'a1' * 32}\n", "side.txt": "x"},
+                 run=["sh", "-ec", f"git checkout -qb side; git add side.txt; {me} commit -qm side; "
+                      f"git checkout -q forge/APX-1; {me} merge -q --no-ff --no-commit side; "
+                      f"git add art.psd; {me} commit -qm merge"])
+    await new_cr(client)
+    await Worker(settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"}), engine).run_once()
+    await failed_with(db, "Git LFS files (art.psd)")
 
 
 @pytest.mark.parametrize("url", ["git@github.com:Lazerhal/apex-control.git",
