@@ -19,8 +19,14 @@ EXIT_POLL_SECONDS = 0.2
 
 
 # Field names that hold secrets: token, password, secret, key, auth, credential (any case, any
-# prefix or suffix, e.g. apiKey, access_token, Authorization, client-secret)
-_SECRET_FIELD = r"[\w.-]*(?:token|passw(?:or)?d|pwd|secret|key|auth|credentials?)[\w.-]*"
+# prefix or suffix, e.g. apiKey, privatekey, access_token, Authorization, client-secret).
+# Only a name that is, as a whole, one of the harmless ones is left out. Any other name is
+# redacted, also one that contains a harmless word (author_token, my_monkey), so an unknown
+# name can't leak.
+_HARMLESS_FIELD = (r"[.-]*(?:(?:co-?)?author(?:s|ed|ity)?(?:-by)?|monkeys?|turkeys?|keyboards?"
+                   r"|keywords?|tokenizers?)(?![\w.-])")
+_SECRET_FIELD = (rf"(?!{_HARMLESS_FIELD})"
+                 r"[\w.-]*(?:token|passw(?:or)?d|pwd|secret|key|auth|credentials?)[\w.-]*")
 # A field value: a quoted string (escapes included), or a bare word up to , } ] or a space.
 # Never one already redacted, or a second pass would leave a stray ]
 _FIELD_VALUE = r"(?![\"']?\[redacted\])(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|[^\s,}\]]+)"
@@ -32,8 +38,9 @@ _REDACT = (
     (re.compile(rf"(?i)([\"'])({_SECRET_FIELD})\1(\s*[:=]\s*){_FIELD_VALUE}"), r'\1\2\1\3"[redacted]"'),
     (re.compile(r"\b(gh[pousr]_|github_pat_|glpat-|xox[abpr]-|sk-(ant-)?)[\w-]{8,}"), "[redacted]"),
     (re.compile(r"(?i)\b(bearer|token|basic)\s+[\w.~+/=-]{8,}"), r"\1 [redacted]"),
-    # The same names unquoted: token=x, password: x, apiKey: "x y" (YAML, env, logs)
-    (re.compile(rf"(?i)\b({_SECRET_FIELD})(\s*[=:]\s*){_FIELD_VALUE}"), r"\1\2[redacted]"),
+    # The same names unquoted: token=x, password: x, apiKey: "x y" (YAML, env, logs). Tried only
+    # at the start of a name: at every - or . in it, a long one would take seconds
+    (re.compile(rf"(?i)(?<![\w.-])({_SECRET_FIELD})(\s*[=:]\s*){_FIELD_VALUE}"), r"\1\2[redacted]"),
     # Long opaque strings (not paths: no / or .), e.g. an unknown token format
     (re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"), "[redacted]"),
 )
@@ -71,6 +78,7 @@ def redact(text: str) -> str:
 
 
 # Credentials in a command line, on top of _REDACT. Applied first, while values are whole.
+# Stricter than _SECRET_FIELD: harmless names such as --author are hidden here too.
 _SECRET_NAME = r"[\w-]*(?:token|secret|passw(?:or)?d|pass|pwd|key|auth|credentials?)[\w-]*"
 _REDACT_COMMAND = (
     # A whole header value: Authorization: Bearer x, Proxy-Authorization, X-Api-Key, Cookie
