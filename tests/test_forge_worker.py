@@ -1758,6 +1758,45 @@ async def test_an_ssh_remote_is_refused_with_an_own_login(client, apx, settings,
     await failed_with(db, "origin is an SSH remote")
 
 
+@pytest.mark.parametrize("setting", ["pushurl", "url"])
+async def test_every_url_of_the_remote_is_checked_for_ssh(client, apx, settings, engine, repo, db,
+                                                          tmp_path, setting):
+    here = git("remote", "get-url", "origin", cwd=repo["local"])
+    git("config", "--add", "remote.origin.pushurl", here, cwd=repo["local"])
+    git("config", "--add", f"remote.origin.{setting}", "github-work:Lazerhal/x.git", cwd=repo["local"])
+    own = settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"})
+    await new_cr(client)
+    await Worker(own, engine).run_once()
+    await failed_with(db, "origin is an SSH remote")
+
+
+@pytest.mark.parametrize("url,ssh", [
+    ("git@github.com:a/b.git", True), ("github-work:a/b.git", True), ("SSH://host/a", True),
+    ("git+ssh://host/a", True), ("https://github.com/a/b.git", False),
+    ("https://me:x@github.com/a/b.git", False), ("https://host:8443/a", False),
+    ("file:///srv/a:b.git", False), ("/srv/a:b.git", False), ("./a:b.git", False),
+    ("https://github.com/a/b.git\nwork:a/b.git", True)])
+def test_ssh_remotes_are_recognized(url, ssh):
+    assert bool(worker_module.SSH_REMOTE.search(url)) is ssh
+
+
+@pytest.mark.parametrize("own_login", [True, False])
+async def test_lfs_files_are_not_pushed_without_their_content(client, apx, settings, engine, fakes,
+                                                              db, tmp_path, own_login):
+    pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a1' * 32}\nsize 12\n"
+    fakes.claude(write={"art.psd": pointer, "notes.txt": "plain"})
+    if own_login:
+        settings = settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"})
+    await new_cr(client)
+    await Worker(settings, engine).run_once()
+    if own_login:
+        await failed_with(db, "Git LFS files (art.psd)")
+    else:
+        assert (await cr_row(db))["status"] == "review"
+    pushed = [c for c in fakes.calls("gh") if c["argv"][:2] == ["pr", "create"]]
+    assert len(pushed) == (0 if own_login else 1)
+
+
 async def test_without_an_own_login_gh_keeps_its_default(client, apx, settings, engine, fakes, repo,
                                                          db, monkeypatch):
     monkeypatch.setenv("GH_CONFIG_DIR", "/from/the/service")  # not passed on, as before
@@ -1777,7 +1816,7 @@ async def test_an_own_login_must_have_a_token(settings, engine, fakes, tmp_path)
 
 
 @pytest.mark.parametrize("value,expected", [
-    ("", None), ("  ", None), ("~/forge-gh", Path.home() / "forge-gh")])
+    ("", None), ("  ", None), ("~/forge-gh", (Path.home() / "forge-gh").resolve())])
 def test_gh_config_dir_setting(monkeypatch, value, expected):
     monkeypatch.setenv("FORGE_GH_CONFIG_DIR", value)
     assert WorkerSettings(database_url=DATABASE_URL).gh_config_dir == expected
