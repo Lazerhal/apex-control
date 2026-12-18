@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -111,6 +112,7 @@ class Worker:
         self.sessions = async_sessionmaker(engine, expire_on_commit=False)
         self.recovered = False
         self.cleanup_problems: dict[str, str] = {}  # key -> why its cleanup last failed
+        self.cleanup_retry_at: dict[str, float] = {}  # key -> time.monotonic() to try again
 
     # ── The loop ──────────────────────────────────────────────────
 
@@ -228,7 +230,7 @@ class Worker:
 
         One gh call per project (up to PRS_PER_QUERY requests), not one per PR: GitHub's rate
         limit, and the queue waits for this."""
-        owned = [path.stem for path in (self.settings.worktree_root / OWNERS_DIR).glob("*.json")]
+        owned = self.cleanups_due()
         async with self.sessions() as session:
             rows = (await session.execute(
                 select(ChangeRequest, Project)
@@ -263,7 +265,7 @@ class Worker:
         only if the worker saw the request end during that attempt's build (discard_changes in
         the ownership record); a dirty worktree kept from a failed attempt stays. No gh call:
         there is no PR to ask about."""
-        owned = [path.stem for path in (self.settings.worktree_root / OWNERS_DIR).glob("*.json")]
+        owned = self.cleanups_due()
         if not owned:
             return
         async with self.sessions() as session:
@@ -319,15 +321,26 @@ class Worker:
                     return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
         return prs
 
+    def cleanups_due(self) -> list[str]:
+        """Keys of the requests with an ownership record, without those whose cleanup failed less
+        than cleanup_retry_seconds ago. Some can only be cleaned up by hand, and each try runs
+        several git commands while the queue waits."""
+        now = time.monotonic()
+        return [path.stem for path in (self.settings.worktree_root / OWNERS_DIR).glob("*.json")
+                if self.cleanup_retry_at.get(path.stem, now) <= now]
+
     async def clean_up(self, job: Job, pr_head: str | None) -> None:
-        """cleanup(), logged once per new reason: a failed cleanup is retried on every poll."""
+        """cleanup(), logged once per new reason: a failed cleanup is retried later."""
         problem = await self.cleanup(job, pr_head)
         if problem is None:
             self.cleanup_problems.pop(job.key, None)
+            self.cleanup_retry_at.pop(job.key, None)
             logger.info("Forge job %s: worktree and branch removed", job.key)
             await self.event("forge.worktree_removed", job, branch=job.branch,
                              worktree_path=str(job.worktree))
-        elif self.cleanup_problems.get(job.key) != problem:
+            return
+        self.cleanup_retry_at[job.key] = time.monotonic() + self.settings.cleanup_retry_seconds
+        if self.cleanup_problems.get(job.key) != problem:
             self.cleanup_problems[job.key] = problem
             logger.warning("Forge job %s: worktree and branch left in place: %s", job.key,
                            redact(problem))
