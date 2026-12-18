@@ -49,7 +49,7 @@ sys.exit(plan.get("exit", 0))
 """
 
 FAKE_GH = """#!{python}
-import json, os, pathlib, sys
+import json, os, pathlib, re, sys
 here = pathlib.Path(__file__).parent
 plan = json.loads((here / "gh_plan.json").read_text())
 call = {{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}}
@@ -57,10 +57,14 @@ if "--body-file" in sys.argv:
     call["body"] = pathlib.Path(sys.argv[sys.argv.index("--body-file") + 1]).read_text()
 with open(here / "gh_calls.jsonl", "a") as f:
     f.write(json.dumps(call) + "\\n")
-if sys.argv[1:3] == ["pr", "list"] and "all" in sys.argv:
-    sys.stdout.write(json.dumps(plan.get("prs", [])))
-    sys.stderr.write(plan.get("prs_err", ""))
-    sys.exit(plan.get("prs_exit", 0))
+if sys.argv[1:3] == ["api", "graphql"]:  # like gh: null and exit 1 for a PR that does not exist
+    if plan.get("prs_exit"):
+        sys.stderr.write(plan.get("prs_err", ""))
+        sys.exit(plan["prs_exit"])
+    known = {{pr["url"].rsplit("/", 1)[1]: pr for pr in plan.get("prs", [])}}
+    asked = re.findall(r"p(\\d+): pullRequest\\(number: \\1\\)", sys.argv[-1])
+    print(json.dumps({{"data": {{"repository": {{"p" + n: known.get(n) for n in asked}}}}}}))
+    sys.exit(0 if all(n in known for n in asked) else 1)
 if sys.argv[1:3] == ["pr", "create"]:
     sys.stdout.write(plan.get("create_out", "https://github.com/Lazerhal/apex-control/pull/7\\n"))
     sys.stderr.write(plan.get("create_err", ""))
@@ -1926,6 +1930,10 @@ def owner_record(settings, key="APX-1"):
     return settings.worktree_root / ".owners" / f"{key}.json"
 
 
+def pr_checks(fakes):
+    return [c for c in fakes.calls("gh") if c["argv"][:2] == ["api", "graphql"]]
+
+
 def prs(state, head, url=PR[0]["url"]):
     return [{"url": url, "state": state, "headRefOid": head}]
 
@@ -1944,10 +1952,11 @@ async def test_a_finished_pr_ends_the_request_and_cleans_up(client, apx, worker,
     assert not worktree.exists() and not owner_record(settings).exists()
     assert git("branch", "--list", "forge/APX-1", cwd=repo["local"]) == ""
     assert "APX-1" not in git("worktree", "list", cwd=repo["local"])
-    listed = [c for c in fakes.calls("gh") if "all" in c["argv"]]
-    assert listed[-1]["argv"] == ["pr", "list", "--state", "all", "--limit", "200",
-                                  "--json", "url,state,headRefOid"]
-    assert listed[-1]["cwd"] == str(repo["local"])
+    asked = pr_checks(fakes)[-1]
+    assert asked["argv"][:-1] == ["api", "graphql", "--hostname", "github.com", "-f",
+                                  "owner=Lazerhal", "-f", "name=apex-control", "-f"]
+    assert "{ p7: pullRequest(number: 7) { state headRefOid } }" in asked["argv"][-1]
+    assert asked["cwd"] == str(repo["local"])
     kinds = [(e["kind"], e["payload"].get("to")) for e in await worker_events(db)]
     assert kinds[-3:] == [("change_request.status_changed", status),
                           ("forge.pr_merged" if state == "MERGED" else "forge.pr_closed", None),
@@ -2025,7 +2034,7 @@ async def test_a_pr_check_failure_does_not_stop_building(client, apx, worker, fa
     assert await worker.run_once() is True  # APX-2 still built
     assert (await cr_row(db))["status"] == "review" and worktree.exists()
     assert (await cr_row(db, "APX-2"))["status"] == "review"
-    assert "could not check the PRs of APX (APX-1): gh pr list failed (exit 1)" in caplog.text
+    assert "could not check the PRs of APX (APX-1): gh api graphql failed (exit 1)" in caplog.text
     assert token not in caplog.text
 
 
@@ -2033,12 +2042,12 @@ async def test_a_request_changed_meanwhile_is_not_overwritten(client, apx, worke
                                                               db, monkeypatch):
     worktree, head = await built_into_review(client, worker, settings, db)
     fakes.gh(prs=prs("MERGED", head))
-    real_prs = worker.project_prs
+    real_prs = worker.tracked_prs
 
-    async def cancelled_meanwhile(project):
+    async def cancelled_meanwhile(project, urls):
         await db.execute("update change_requests set status = 'cancelled'")
-        return await real_prs(project)
-    monkeypatch.setattr(worker, "project_prs", cancelled_meanwhile)
+        return await real_prs(project, urls)
+    monkeypatch.setattr(worker, "tracked_prs", cancelled_meanwhile)
     await worker.run_once()
     assert (await cr_row(db))["status"] == "cancelled" and worktree.exists()
 
@@ -2369,11 +2378,75 @@ def test_the_git_helper_ignores_the_callers_repository(repo, tmp_path, monkeypat
     assert Path(git("rev-parse", "--show-toplevel", cwd=repo["local"])) == repo["local"]
 
 
-async def test_a_pr_not_listed_is_left_alone(client, apx, worker, fakes, settings, db):
+async def test_a_pr_github_does_not_have_is_left_alone(client, apx, worker, fakes, settings, db):
     worktree, head = await built_into_review(client, worker, settings, db)
     fakes.gh(prs=prs("MERGED", head, url="https://github.com/Lazerhal/apex-control/pull/99"))
     await worker.run_once()
     assert (await cr_row(db))["status"] == "review" and worktree.exists()
+
+
+async def test_one_missing_pr_does_not_hide_the_others(client, apx, worker, fakes, settings, db):
+    _, head = await built_into_review(client, worker, settings, db)
+    other = "https://github.com/Lazerhal/apex-control/pull/8"
+    fakes.gh(create_out=other)
+    await new_cr(client, text="second")
+    await worker.run_once()
+    assert (await cr_row(db, "APX-2"))["pr_url"] == other
+    fakes.gh(prs=prs("MERGED", head))  # no 8
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "merged"
+    assert (await cr_row(db, "APX-2"))["status"] == "review"
+
+
+async def test_prs_are_asked_for_in_batches(worker, fakes, repo):
+    from types import SimpleNamespace
+    urls = [f"https://github.com/Lazerhal/apex-control/pull/{n}" for n in range(1, 121)]
+    fakes.gh(prs=[pr for url in urls for pr in prs("OPEN", "abc", url=url)])
+    project = SimpleNamespace(local_path=str(repo["local"]))
+    base = "https://github.com/Lazerhal/apex-control/pull/"
+    odd = ["not a url", 'https://github.com/a/b") { x }/pull/1',  # never put in a query
+           base + "0", base + "99999999999"]
+    urls.append(base + "007")  # the same PR as 7: asked for once, as 7
+    prs_found, failed = await worker.tracked_prs(project, urls + odd)
+    assert prs_found == {url: ("OPEN", "abc") for url in urls} and failed == {}
+    assert len(pr_checks(fakes)) == 3  # 50, 50 and 20
+
+
+async def test_one_failed_batch_does_not_hide_the_others(worker, repo, monkeypatch):
+    from types import SimpleNamespace
+    from src.forge_worker.runner import CommandResult
+    urls = [f"https://github.com/Lazerhal/apex-control/pull/{n}" for n in range(1, 121)]
+
+    async def second_fails(args, *_, **__):
+        asked = [word[1:-1] for word in args[-1].split() if word[0] == "p" and word[1:-1].isdigit()]
+        if "51" in asked:
+            return CommandResult(1, "", "HTTP 502")
+        return CommandResult(0, json.dumps({"data": {"repository": {
+            f"p{n}": {"state": "OPEN", "headRefOid": "abc"} for n in asked}}}), "")
+    monkeypatch.setattr(worker_module, "run_command", second_fails)
+    found, failed = await worker.tracked_prs(SimpleNamespace(local_path=str(repo["local"])), urls)
+    assert list(found) == urls[:50] + urls[100:] and list(failed) == urls[50:100]
+    assert set(failed.values()) == {"gh api graphql failed (exit 1): HTTP 502"}
+
+
+async def test_a_gh_that_cannot_start_is_reported(settings, engine, repo):
+    from types import SimpleNamespace
+    worker = Worker(settings.model_copy(update={"gh_bin": "/no/such/gh"}), engine)
+    project = SimpleNamespace(local_path=str(repo["local"]))
+    found, failed = await worker.tracked_prs(project, [PR[0]["url"]])
+    assert found == {} and "could not run gh" in failed[PR[0]["url"]]
+
+
+async def test_an_answer_gh_cannot_explain_is_reported(worker, repo, monkeypatch):
+    from types import SimpleNamespace
+    from src.forge_worker.runner import CommandResult
+
+    async def garbled(*args, **kwargs):
+        return CommandResult(0, '{"data": null}', "")
+    monkeypatch.setattr(worker_module, "run_command", garbled)
+    project = SimpleNamespace(local_path=str(repo["local"]))
+    found, failed = await worker.tracked_prs(project, [PR[0]["url"]])
+    assert found == {} and "could not read gh's answer" in failed[PR[0]["url"]]
 
 
 async def test_the_failed_event_carries_its_reason(client, apx, worker, fakes, db):

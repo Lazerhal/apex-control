@@ -69,7 +69,10 @@ DELETED_WAS = re.compile(r"\(was ([0-9a-f]{4,})\)")
 # or rejected after a failed attempt was queued again): nothing will ever clean up after them
 ENDED_WITHOUT_PR = ("cancelled", "rejected")
 PR_OUTCOMES = {"MERGED": "merged", "CLOSED": "cancelled"}
-PR_LIST_LIMIT = 200
+# A tracked PR's URL, strictly: its parts go into a query. The number without leading zeros and
+# at most 9 digits: one that GraphQL cannot read would fail the whole query
+TRACKED_PR = re.compile(r"https://([\w.-]+)/([\w.-]+)/([\w.-]+)/pull/0*([1-9][0-9]{0,8})")
+PRS_PER_QUERY = 50
 # ssh://git@host/path, or git's short form git@host:path, also without a user (host:path, where
 # host can be an alias from ~/.ssh/config): a colon before any slash, and no scheme://
 SSH_REMOTE = re.compile(r"(?im)^(?:(?:\w+\+)?ssh(?:\+\w+)?://|(?![\w+.-]+://)[^/\s]+:)")
@@ -227,8 +230,8 @@ class Worker:
         merging become cancelled. Either way the worker's own worktree and branch go; a cleanup
         that could not finish is tried again on later polls while the ownership record lasts.
 
-        One gh pr list per project, not a gh call per PR: GitHub's rate limit, and the queue
-        waits for this."""
+        One gh call per project (up to PRS_PER_QUERY requests), not one per PR: GitHub's rate
+        limit, and the queue waits for this."""
         owned = [path.stem for path in (self.settings.worktree_root / OWNERS_DIR).glob("*.json")]
         async with self.sessions() as session:
             rows = (await session.execute(
@@ -243,15 +246,15 @@ class Worker:
         for cr, project in rows:
             by_project.setdefault(project.id, (project, []))[1].append(cr)
         for project, crs in by_project.values():
-            prs = await self.project_prs(project)
-            if isinstance(prs, str):
+            prs, failed = await self.tracked_prs(project, [cr.pr_url for cr in crs])
+            for problem in dict.fromkeys(failed.values()):
                 logger.warning("Forge: could not check the PRs of %s (%s): %s", project.key,
-                               ", ".join(cr.key for cr in crs), redact(prs))
-                continue
+                               ", ".join(cr.key for cr in crs if failed.get(cr.pr_url) == problem),
+                               redact(problem))
             for cr in crs:
                 state, head = prs.get(cr.pr_url, ("", ""))
                 if state not in PR_OUTCOMES:
-                    continue  # still open, or not among the PRs gh listed
+                    continue  # still open, not checked, or GitHub has no such PR
                 job = self.ended_job(cr, project)
                 if cr.status in PR_OPEN_STATUSES and not await self.close(job, cr.pr_url,
                                                                           PR_OUTCOMES[state]):
@@ -285,23 +288,47 @@ class Worker:
                    base_branch=project.primary_branch or "main", branch=f"forge/{cr.key}",
                    worktree=self.settings.worktree_root / cr.key, handoff=None)
 
-    async def project_prs(self, project) -> dict[str, tuple[str, str]] | str:
-        """The project's recent PRs as {url: (state, head commit)}, or why gh could not say."""
+    async def tracked_prs(self, project, urls: list[str]) -> tuple[dict[str, tuple[str, str]],
+                                                                   dict[str, str]]:
+        """These PRs of the project as {url: (state, head commit)}, and {url: why} for those gh
+        could not say. Asked for by number, so an old one is found however many came after it. One
+        that GitHub does not have, or whose URL is not a PR's, is in neither."""
         local = str(Path(project.local_path).expanduser()) if project.local_path else None
         if not local or not (Path(local) / ".git").exists():
-            return "no local git checkout (local_path) to ask gh from"
-        result = await run_command(
-            [self.settings.gh_bin, "pr", "list", "--state", "all", "--limit", str(PR_LIST_LIMIT),
-             "--json", "url,state,headRefOid"],
-            local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS),
-            gh_config=self.settings.gh_config_dir)
-        if not result.ok:
-            return f"gh pr list failed (exit {result.code}): {result.message()}"
-        try:
-            return {str(pr["url"]): (str(pr["state"]), str(pr["headRefOid"]))
-                    for pr in json.loads(result.out)}
-        except (ValueError, KeyError, TypeError):
-            return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
+            return {}, dict.fromkeys(urls, "no local git checkout (local_path) to ask gh from")
+        by_repo: dict[tuple, dict[str, list[str]]] = {}
+        for url in urls:
+            if found := TRACKED_PR.fullmatch(url):
+                by_repo.setdefault(found.groups()[:3], {}).setdefault(found.group(4), []).append(url)
+        prs: dict[str, tuple[str, str]] = {}
+        failed: dict[str, str] = {}
+        for (host, owner, name), numbers in by_repo.items():
+            wanted = list(numbers)
+            for start in range(0, len(wanted), PRS_PER_QUERY):
+                batch = wanted[start:start + PRS_PER_QUERY]
+                fields = " ".join(f"p{n}: pullRequest(number: {n}) {{ state headRefOid }}"
+                                  for n in batch)
+                try:
+                    result = await run_command(
+                        [self.settings.gh_bin, "api", "graphql", "--hostname", host,
+                         "-f", f"owner={owner}", "-f", f"name={name}", "-f",
+                         "query=query($owner: String!, $name: String!) "
+                         f"{{ repository(owner: $owner, name: $name) {{ {fields} }} }}"],
+                        local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS),
+                        gh_config=self.settings.gh_config_dir)
+                except OSError as e:  # gh or the checkout is gone: other projects are still checked
+                    failed.update({url: f"could not run gh: {e}" for n in batch for url in numbers[n]})
+                    continue
+                # gh fails if any one PR is missing, but its answer still has the others
+                try:
+                    answer = json.loads(result.out)["data"]["repository"]
+                    prs.update({url: (str(pr["state"]), str(pr["headRefOid"]))
+                                for alias, pr in answer.items() if pr for url in numbers[alias[1:]]})
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    problem = (f"could not read gh's answer: {scrub(result.out)[:200]!r}" if result.ok
+                               else f"gh api graphql failed (exit {result.code}): {result.message()}")
+                    failed.update({url: problem for n in batch for url in numbers[n]})
+        return prs, failed
 
     async def clean_up(self, job: Job, pr_head: str | None) -> None:
         """cleanup(), logged once per new reason: a failed cleanup is retried on every poll."""

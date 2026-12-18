@@ -163,9 +163,9 @@ worker does not start if the folder has no login. Use a separate
 GitHub account with write access, not a token of your own account: branch rules see a token as
 its owner.
 
-Every poll it also checks the PRs of requests in `review` or `approved`, with one `gh pr list`
-per project. A merged PR makes the request `merged`, and a PR closed without merging makes it
-`cancelled`. Either way the worker removes its own worktree and deletes the local `forge/<KEY>`
+Every poll it also checks the PRs of requests in `review` or `approved`, by number, with one
+`gh api graphql` call per project. A merged PR makes the request `merged`, and a PR closed
+without merging makes it `cancelled`. Either way the worker removes its own worktree and deletes the local `forge/<KEY>`
 branch, but only with its ownership record, on the right branch, with a clean worktree and the
 branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and tries again on
 later polls until the ownership record is gone.
