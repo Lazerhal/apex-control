@@ -617,6 +617,8 @@ class Worker:
         for name in (s.bwrap_bin, s.lite_bin):
             if not lite.find_program(name):
                 return f"{name} is not installed (see Forge Lite in the README)"
+        if not lite.RIPGREP.is_file():
+            return "ripgrep is not installed; run sudo apt install ripgrep"
         found = await run_command([s.lite_bin, "--version"], str(Path.home()), s.command_timeout_seconds,
                                   gh_config=self.no_login)
         if not found.ok:
@@ -628,16 +630,17 @@ class Worker:
 
     async def lite_change_problem(self, job: Job, run: lite.LiteRun, outgoing: set[str]) -> str | None:
         """Why Forge Lite's staged changes may not be published, or None."""
-        if not_its_own := sorted(name for name in outgoing if name and not lite.may_change(name)):
-            return (f"Forge Lite changed files it may not: {', '.join(not_its_own[:10])}; nothing was "
-                    f"committed or pushed. It may only change {lite.ALLOWED_TEXT}. Queue the request "
-                    "for Claude instead")
+        # The key first: whatever file it is in, the reason must say to replace it
         staged = await self.run_git("diff", "--cached", "--text", cwd=str(job.worktree))
         if not staged.ok:
             return f"git diff failed (exit {staged.code}): {staged.message()}"
         if run.key in staged.out:
             return (f"the changes hold the NVIDIA key; nothing was committed or pushed. Remove {job.worktree} "
                     "by hand and replace the key")
+        if not_its_own := sorted(name for name in outgoing if name and not lite.may_change(name)):
+            return (f"Forge Lite changed files it may not: {', '.join(not_its_own[:10])}; nothing was "
+                    f"committed or pushed. It may only change {lite.ALLOWED_TEXT}. Queue the request "
+                    "for Claude instead")
         return None
 
     async def run_git(self, *args: str, cwd: str) -> CommandResult:

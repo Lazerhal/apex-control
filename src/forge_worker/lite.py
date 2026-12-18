@@ -28,7 +28,10 @@ NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 TOOLS = frozenset({"read", "glob", "grep", "edit", "write"})
 # In OpenCode's error when the model asks for a tool it was not offered; nothing ran then
 NO_SUCH_TOOL = "tried to call unavailable tool"
-KEY_VARIABLE = "FORGE_LITE_KEY"
+# For glob and grep. Without it OpenCode downloads one for every run, and when that fails the model
+# works without search and nobody is told. In /usr, so the sandbox has it
+RIPGREP = Path("/usr/bin/rg")
+KEY_VARIABLE ="FORGE_LITE_KEY"
 SANDBOX_HOME = "/home/forge"
 MAX_CONTEXT_TOKENS, MAX_OUTPUT_TOKENS = 128_000, 16_000
 TURN_CHECK_SECONDS = 0.5

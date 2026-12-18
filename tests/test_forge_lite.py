@@ -76,6 +76,8 @@ def lite_fakes(fakes, settings, repo, monkeypatch):  # noqa: F811
     settings.bwrap_bin, settings.lite_bin = str(fakes.bin / "bwrap"), str(fakes.bin / "opencode")
     settings.lite_key_file = key_file
     monkeypatch.setattr(worker_module, "PUBLIC_REPOS", {"APX": str(repo["origin"])})
+    (fakes.bin / "rg").touch()
+    monkeypatch.setattr(lite, "RIPGREP", fakes.bin / "rg")
 
     def plan(events=EVENTS, write=None, **more):
         (fakes.bin / "lite_plan.json").write_text(json.dumps(
@@ -172,10 +174,10 @@ async def test_another_opencode_version_is_refused(client, apx, worker, lite_fak
     await failed(client, worker, db, lite_fakes, "'2.0.0'", lite.OPENCODE_VERSION)
 
 
-@pytest.mark.parametrize("name", ["bwrap", "opencode"])
-async def test_a_missing_program_is_reported(client, apx, worker, lite_fakes, db, name):  # noqa: F811
+@pytest.mark.parametrize("name,called", [("bwrap", "bwrap"), ("opencode", "opencode"), ("rg", "ripgrep")])
+async def test_a_missing_program_is_reported(client, apx, worker, lite_fakes, db, name, called):  # noqa: F811
     (lite_fakes.bin / name).unlink()
-    await failed(client, worker, db, lite_fakes, f"{name} is not installed")
+    await failed(client, worker, db, lite_fakes, f"{called} is not installed")
 
 
 async def test_the_key_file_must_be_private_and_hold_a_key(tmp_path):
@@ -197,8 +199,9 @@ async def test_a_change_outside_its_files_is_not_published(client, apx, worker, 
     assert git("branch", "--list", "forge/*", cwd=repo["origin"]) == ""
 
 
-async def test_the_key_is_never_published(client, apx, worker, lite_fakes, repo, db):  # noqa: F811
-    lite_fakes.plan(write={"docs/a.md": f"The key is {KEY}.\n"}, events=done(f"Wrote {KEY}"))
+@pytest.mark.parametrize("name", ["docs/a.md", "src/auth.py"])
+async def test_the_key_is_never_published(client, apx, worker, lite_fakes, repo, db, name):  # noqa: F811
+    lite_fakes.plan(write={name:f"The key is {KEY}.\n"}, events=done(f"Wrote {KEY}"))
     await failed(client, worker, db, lite_fakes, "hold the NVIDIA key", ran=True)
     assert git("branch", "--list", "forge/*", cwd=repo["origin"]) == ""
 
@@ -348,8 +351,9 @@ def test_the_sandbox_holds_only_the_worktree(project):
     assert not [line for line in ran.stdout.split() if line in home]
 
 
-needs_opencode = pytest.mark.skipif(not shutil.which("bwrap") or not has_opencode(),
-                                    reason=f"needs bubblewrap and OpenCode {lite.OPENCODE_VERSION}")
+needs_opencode = pytest.mark.skipif(
+    not shutil.which("bwrap") or not lite.RIPGREP.is_file() or not has_opencode(),
+    reason=f"needs bubblewrap, ripgrep and OpenCode {lite.OPENCODE_VERSION}")
 
 
 async def run_opencode(project, monkeypatch, calls, max_turns=40, delay=0):

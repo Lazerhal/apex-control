@@ -259,7 +259,7 @@ this PC. The tests that run the real sandbox and OpenCode are skipped in CI.
 Needs, once:
 
 ```sh
-sudo apt install bubblewrap ripgrep   # without ripgrep, OpenCode downloads its own for every run
+sudo apt install bubblewrap ripgrep
 npm install -g opencode-ai@1.19.6
 # An NVIDIA key of its own, not Scout's, alone in this file
 chmod 600 ~/.config/apex/forge-lite-nvidia.key
