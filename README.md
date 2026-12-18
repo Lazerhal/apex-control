@@ -158,7 +158,8 @@ read), the worker's own `gh` calls and `git fetch`, `push`, `ls-remote` and `wor
 one, with the repo's git hooks off for those. Everything else (Claude, `npm ci`, commit hooks)
 runs with `gh` logged out. That is a default, not a sandbox: it all still runs as the same user.
 Git follows as long as `gh` is its credential helper (`gh auth setup-git`); a project with an SSH
-remote fails the request. The worker does not start if the folder has no login. Use a separate
+remote fails the request, and so does a change to Git LFS files (their upload is a git hook). The
+worker does not start if the folder has no login. Use a separate
 GitHub account with write access, not a token of your own account: branch rules see a token as
 its owner.
 
