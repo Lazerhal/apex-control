@@ -2386,9 +2386,30 @@ async def test_prs_are_asked_for_in_batches(worker, fakes, repo):
     urls = [f"https://github.com/Lazerhal/apex-control/pull/{n}" for n in range(1, 121)]
     fakes.gh(prs=[pr for url in urls for pr in prs("OPEN", "abc", url=url)])
     project = SimpleNamespace(local_path=str(repo["local"]))
-    odd = ["not a url", 'https://github.com/a/b") { x }/pull/1']  # never put in a query
-    assert await worker.tracked_prs(project, urls + odd) == {url: ("OPEN", "abc") for url in urls}
+    base = "https://github.com/Lazerhal/apex-control/pull/"
+    odd = ["not a url", 'https://github.com/a/b") { x }/pull/1',  # never put in a query
+           base + "0", base + "99999999999"]
+    urls.append(base + "007")  # the same PR as 7: asked for once, as 7
+    prs_found, failed = await worker.tracked_prs(project, urls + odd)
+    assert prs_found == {url: ("OPEN", "abc") for url in urls} and failed == {}
     assert len(pr_checks(fakes)) == 3  # 50, 50 and 20
+
+
+async def test_one_failed_batch_does_not_hide_the_others(worker, repo, monkeypatch):
+    from types import SimpleNamespace
+    from src.forge_worker.runner import CommandResult
+    urls = [f"https://github.com/Lazerhal/apex-control/pull/{n}" for n in range(1, 121)]
+
+    async def second_fails(args, *_, **__):
+        asked = [word[1:-1] for word in args[-1].split() if word[0] == "p" and word[1:-1].isdigit()]
+        if "51" in asked:
+            return CommandResult(1, "", "HTTP 502")
+        return CommandResult(0, json.dumps({"data": {"repository": {
+            f"p{n}": {"state": "OPEN", "headRefOid": "abc"} for n in asked}}}), "")
+    monkeypatch.setattr(worker_module, "run_command", second_fails)
+    found, failed = await worker.tracked_prs(SimpleNamespace(local_path=str(repo["local"])), urls)
+    assert list(found) == urls[:50] + urls[100:] and list(failed) == urls[50:100]
+    assert set(failed.values()) == {"gh api graphql failed (exit 1): HTTP 502"}
 
 
 async def test_an_answer_gh_cannot_explain_is_reported(worker, repo, monkeypatch):
@@ -2399,7 +2420,8 @@ async def test_an_answer_gh_cannot_explain_is_reported(worker, repo, monkeypatch
         return CommandResult(0, '{"data": null}', "")
     monkeypatch.setattr(worker_module, "run_command", garbled)
     project = SimpleNamespace(local_path=str(repo["local"]))
-    assert "could not read gh's answer" in await worker.tracked_prs(project, [PR[0]["url"]])
+    found, failed = await worker.tracked_prs(project, [PR[0]["url"]])
+    assert found == {} and "could not read gh's answer" in failed[PR[0]["url"]]
 
 
 async def test_the_failed_event_carries_its_reason(client, apx, worker, fakes, db):
