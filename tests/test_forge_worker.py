@@ -1004,6 +1004,73 @@ def test_other_fields_are_kept():
     assert redact(text) == text
 
 
+@pytest.mark.parametrize("text", [
+    "Author: Hunter",
+    "monkey: banana",
+    "Keyboard: us",
+    "turkey=roast",
+    '{"authority":"x.example"}',
+    "Authored-by: someone",
+    "tokenizer: bpe",
+    "AUTHOR=Hunter",
+    "keywords: a",
+    "Co-authored-by: someone",
+    "--author=Hunter",
+])
+def test_harmless_names_that_contain_a_secret_word_are_kept(text):
+    from src.forge_worker.runner import redact
+    assert redact(f"log: {text} end") == f"log: {text} end"
+
+
+@pytest.mark.parametrize("text,secret", [
+    ("api_key=v-1", "v-1"),
+    ("x-api-key: v-2", "v-2"),
+    ("access_token=v-3", "v-3"),
+    ("APIToken: v-4", "v-4"),
+    ("DB_PASSWORD=v-5", "v-5"),
+    ("authtoken=v-6", "v-6"),
+    ("githubtoken: v-7", "v-7"),
+    ("myapikey=v-8", "v-8"),
+    ("key: v-9", "v-9"),
+    ("secretKey=v-10", "v-10"),
+    ("password1: v-11", "v-11"),
+    ("_authToken=v-12", "v-12"),
+    ('{"refreshToken":"v-13"}', "v-13"),
+    # All-lowercase or plural names, where the secret word has no clear start or end
+    ("secretkey=v-14", "v-14"),
+    ("privatekey: v-15", "v-15"),
+    ("ACCESSKEY=v-16", "v-16"),
+    ("api_keys=v-17", "v-17"),
+    ("oauth=v-18", "v-18"),
+    ("dbpwd=v-19", "v-19"),
+    ("dbpassword2=v-20", "v-20"),
+    ("proxyauthorization: v-21", "v-21"),
+    # A harmless word next to a secret one
+    ("author_token=v-22", "v-22"),
+    ("keyboard_secret=v-23", "v-23"),
+    ("monkey_key=v-24", "v-24"),
+    ("commonkey=v-25", "v-25"),
+    ("author_pass=v-26", "v-26"),
+    ("authority-code: v-27", "v-27"),
+    # Names that only start like a harmless word
+    ("apiKeyWordpress=v-28", "v-28"),
+    ("keyBoardApi=v-29", "v-29"),
+    ("authOracle=v-30", "v-30"),
+    ("--auth-token=v-31", "v-31"),
+])
+def test_secret_words_as_parts_of_a_name_are_redacted(text, secret):
+    from src.forge_worker.runner import redact
+    out = redact(f"log: {text} end")
+    assert secret not in out, out
+
+
+def test_long_names_are_scrubbed_quickly():
+    from src.forge_worker.runner import scrub
+    start = time.perf_counter()
+    scrub("key-" * 800)  # took over 10 seconds when tried at every - in the name
+    assert time.perf_counter() - start < 2
+
+
 def test_output_is_scrubbed_before_it_is_cut():
     # The secret's name sits more than 1000 characters from the end: a cut first would keep
     # the value and lose the name that marks it
