@@ -192,7 +192,7 @@ def settings(tmp_path, fakes):
     return WorkerSettings(database_url=DATABASE_URL, worktree_root=tmp_path / "worktrees",
                           rules_file=rules, claude_bin=str(fakes.bin / "claude"),
                           gh_bin=str(fakes.bin / "gh"), npm_bin=str(fakes.bin / "npm"),
-                          timeout_minutes=1, poll_seconds=0.05,
+                          timeout_minutes=1, poll_seconds=0.05, cleanup_retry_seconds=0,
                           command_timeout_seconds=30)
 
 
@@ -2070,6 +2070,56 @@ async def test_a_failed_cleanup_is_retried_on_later_polls(client, apx, worker, f
     calls = len(fakes.calls("gh"))
     await worker.run_once()  # done: no record left, so nothing more to ask GitHub
     assert len(fakes.calls("gh")) == calls
+
+
+async def test_a_failed_cleanup_waits_before_it_is_tried_again(client, apx, worker, fakes, settings,
+                                                               db):
+    settings.cleanup_retry_seconds = 600
+    worktree, head = await built_into_review(client, worker, settings, db)
+    (worktree / "notes.txt").write_text("in the way")
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "merged" and worktree.exists()
+    (worktree / "notes.txt").unlink()
+    asked = len(pr_checks(fakes))
+    await worker.run_once()
+    assert worktree.exists() and len(pr_checks(fakes)) == asked  # GitHub is not asked either
+    assert 0 < worker.cleanup_retry_at["APX-1"] - time.monotonic() <= 600
+    worker.cleanup_retry_at["APX-1"] -= 600  # the wait is over
+    await worker.run_once()
+    assert not worktree.exists() and not owner_record(settings).exists()
+    assert worker.cleanup_retry_at == {}
+
+
+async def test_a_cleanup_that_raises_waits_too(client, apx, worker, fakes, settings, db, monkeypatch):
+    settings.cleanup_retry_seconds = 600
+    worktree, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs("MERGED", head))
+
+    async def broken(job, pr_head):
+        raise PermissionError("no access to the record")
+    monkeypatch.setattr(worker, "cleanup", broken)
+    await worker.sync_reviews()  # does not raise
+    assert (await cr_row(db))["status"] == "merged" and "APX-1" in worker.cleanup_retry_at
+    skipped = [e for e in await worker_events(db) if e["kind"] == "forge.cleanup_skipped"]
+    assert [e["payload"]["reason"] for e in skipped] == [
+        "cleanup failed: PermissionError: no access to the record"]
+
+
+async def test_a_waiting_cleanup_does_not_hold_up_other_requests(client, apx, worker, fakes, settings,
+                                                                 db):
+    settings.cleanup_retry_seconds = 600
+    worktree, head = await built_into_review(client, worker, settings, db)
+    (worktree / "notes.txt").write_text("in the way")
+    fakes.gh(prs=prs("MERGED", head), create_out="https://github.com/Lazerhal/apex-control/pull/8")
+    await new_cr(client, text="second")
+    await worker.run_once()
+    second = settings.worktree_root / "APX-2"
+    fakes.gh(prs=prs("MERGED", git("rev-parse", "HEAD", cwd=second),
+                     url="https://github.com/Lazerhal/apex-control/pull/8"))
+    await worker.run_once()
+    assert (await cr_row(db, "APX-2"))["status"] == "merged" and not second.exists()
+    assert worktree.exists()
 
 
 # ── Requests that ended with no PR ────────────────────────────────

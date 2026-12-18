@@ -29,6 +29,8 @@ class WorkerSettings(BaseSettings):
     max_turns: int = Field(40, ge=1, le=500)
     timeout_minutes: float = Field(45, gt=0)
     poll_seconds: float = Field(10, gt=0)
+    # How long a worktree or branch that could not be cleaned up is left before the next try
+    cleanup_retry_seconds: float = Field(600, ge=0)
     command_timeout_seconds: float = Field(300, gt=0)  # each git or gh command
     # How often a build checks whether its request was cancelled meanwhile
     status_check_seconds: float = Field(15, gt=0)

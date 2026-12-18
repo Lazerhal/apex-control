@@ -168,7 +168,7 @@ Every poll it also checks the PRs of requests in `review` or `approved`, by numb
 without merging makes it `cancelled`. Either way the worker removes its own worktree and deletes the local `forge/<KEY>`
 branch, but only with its ownership record, on the right branch, with a clean worktree and the
 branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and tries again on
-later polls until the ownership record is gone.
+later polls (every 10 minutes, `FORGE_CLEANUP_RETRY_SECONDS`) until the ownership record is gone.
 
 From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), `/forge
 status` (the last 5) and `/forge cancel <KEY-n>` (cancels a queued or building request through
