@@ -1078,6 +1078,11 @@ def test_secret_words_as_parts_of_a_name_are_redacted(text, secret):
     ("passphrase=one", "passphrase=[redacted]"),
     # One word is enough after =, where other fields often follow
     ("password=one user=bob", "password=[redacted] user=bob"),
+    # A field inside a URL's password or inside another field's value: the outer one is hidden whole
+    ("https://me:one-password:two@example.test/repo", "https://[redacted]@example.test/repo"),
+    ('{"token": "one two password: three", "a": 1}', '{"token": "[redacted]", "a": 1}'),
+    ('api_key="one two password: three" next', "api_key=[redacted] next"),
+    ("password: one token=\"two\" three", "password: [redacted]"),
 ])
 def test_values_with_spaces_are_redacted_whole(text, expected):
     from src.forge_worker.runner import redact
@@ -1098,7 +1103,8 @@ def test_values_with_spaces_in_refused_commands_are_redacted_whole(command, expe
 
 
 @pytest.mark.parametrize("text", ["key-" * 800, "password" * 400, "password:" * 400,
-                                  "password: '" * 300])
+                                  "password: '" * 300, "token=\"" * 500, "\"token\": '" * 301,
+                                  "token='" + "\\" * 3000])
 def test_long_names_are_scrubbed_quickly(text):
     from src.forge_worker.runner import scrub
     start = time.perf_counter()
