@@ -308,13 +308,17 @@ class Worker:
                 batch = wanted[start:start + PRS_PER_QUERY]
                 fields = " ".join(f"p{n}: pullRequest(number: {n}) {{ state headRefOid }}"
                                   for n in batch)
-                result = await run_command(
-                    [self.settings.gh_bin, "api", "graphql", "--hostname", host,
-                     "-f", f"owner={owner}", "-f", f"name={name}", "-f",
-                     "query=query($owner: String!, $name: String!) "
-                     f"{{ repository(owner: $owner, name: $name) {{ {fields} }} }}"],
-                    local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS),
-                    gh_config=self.settings.gh_config_dir)
+                try:
+                    result = await run_command(
+                        [self.settings.gh_bin, "api", "graphql", "--hostname", host,
+                         "-f", f"owner={owner}", "-f", f"name={name}", "-f",
+                         "query=query($owner: String!, $name: String!) "
+                         f"{{ repository(owner: $owner, name: $name) {{ {fields} }} }}"],
+                        local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS),
+                        gh_config=self.settings.gh_config_dir)
+                except OSError as e:  # gh or the checkout is gone: other projects are still checked
+                    failed.update({url: f"could not run gh: {e}" for n in batch for url in numbers[n]})
+                    continue
                 # gh fails if any one PR is missing, but its answer still has the others
                 try:
                     answer = json.loads(result.out)["data"]["repository"]
