@@ -72,8 +72,11 @@ PR_OUTCOMES = {"MERGED": "merged", "CLOSED": "cancelled"}
 # A tracked PR's URL, strictly: its parts go into a query
 TRACKED_PR = re.compile(r"https://([\w.-]+)/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 PRS_PER_QUERY = 50
-# ssh://git@host/path or git@host:path
-SSH_REMOTE = re.compile(r"(?i)(\w+\+)?ssh://|[^/\s]+@[^/\s]+:")
+# ssh://git@host/path, or git's short form git@host:path, also without a user (host:path, where
+# host can be an alias from ~/.ssh/config): a colon before any slash, and no scheme://
+SSH_REMOTE = re.compile(r"(?im)^(?:(?:\w+\+)?ssh(?:\+\w+)?://|(?![\w+.-]+://)[^/\s]+:)")
+# A line of a Git LFS pointer file, which stands in for the real content
+LFS_POINTER = r"^oid sha256:[0-9a-f]{64}$"
 PR_CHECK_TIMEOUT_SECONDS = 60
 MAX_TITLE_SUMMARY = 72
 
@@ -782,10 +785,14 @@ class Worker:
     async def base_branch_problem(self, job: Job, local: str) -> str | None:
         """Why the project's primary_branch is not origin's default branch, or None."""
         if self.settings.gh_config_dir:
-            url = await self.run_git("remote", "get-url", "--push", "origin", cwd=local)
-            if SSH_REMOTE.match(url.out.strip()):
-                return ("origin is an SSH remote, so git would push with the SSH key of the user the "
-                        "worker runs as, not its own GitHub login; use an https:// remote")
+            # All of them: git push goes to every push URL, and the fetch URL can be another one
+            for which in ([], ["--push"]):
+                urls = await self.run_git("remote", "get-url", "--all", *which, "origin", cwd=local)
+                if not urls.ok:
+                    return f"git remote get-url failed (exit {urls.code}): {urls.message()}"
+                if SSH_REMOTE.search(urls.out):
+                    return ("origin is an SSH remote, so git would use the SSH key of the user the "
+                            "worker runs as, not its own GitHub login; use an https:// remote")
         result = await self.run_git("ls-remote", "--symref", "origin", "HEAD", cwd=local)
         if not result.ok:
             return f"git ls-remote failed (exit {result.code}): {result.message()}"
@@ -1065,6 +1072,17 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         title = self.title(job, run)
         if files and (problem := await self.git("commit", "-q", "-m", title, "-m", CO_AUTHOR, cwd=cwd)):
             return problem
+        if self.settings.gh_config_dir:
+            # Git LFS uploads the real content in a pre-push hook, and hooks are off with the own
+            # login (see run_git): the PR would point to files GitHub does not have
+            lfs = await self.run_git("log", "--format=", "--name-only", "--text", "--diff-filter=d",
+                                     "-G", LFS_POINTER, f"origin/{job.base_branch}..HEAD", cwd=cwd)
+            if not lfs.ok:
+                return f"git log failed (exit {lfs.code}): {lfs.message()}; the commit is in {job.worktree}"
+            if names := sorted(set(lfs.out.split("\n")) - {""}):
+                return (f"the change has Git LFS files ({', '.join(names)}), which the worker cannot "
+                        f"upload with its own GitHub login; nothing was pushed. The commit is in "
+                        f"{job.worktree}: push it by hand")
         if problem := await self.git("push", "-u", "origin", job.branch, cwd=cwd):
             return f"{problem}; the commit is in {job.worktree}"
         listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
