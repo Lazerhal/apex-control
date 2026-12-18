@@ -40,8 +40,9 @@ class World:
     def __init__(self, folder):
         self.folder = folder
         self.units, self.screens = {}, {"apex-forge": "❯ type here", "apex-rc": "✔ Connected · repos"}
-        self.backup = {"Result": "success",
-                       "ExecMainExitTimestampMonotonic": str(int(time.monotonic() * 1e6))}
+        self.backup = {"Result": "success"}
+        self.dump = folder / "apex-2026-12-18.dump"
+        self.dump.write_text("backup")
         self.pages = {}
         self.telegram_status = 200
         self.sent = []
@@ -83,6 +84,7 @@ def world(tmp_path, monkeypatch):
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(supervisor, "RECHECK_SECONDS", 0)
+    monkeypatch.setattr(supervisor, "BACKUP_FOLDER", tmp_path)
     real = httpx.AsyncClient
     monkeypatch.setattr(supervisor.httpx, "AsyncClient",
                         lambda **options: real(**{"transport": httpx.MockTransport(world.answer), **options}))
@@ -150,6 +152,52 @@ async def test_a_service_that_keeps_restarting(world):
     assert "The API restarted 3 times since the last check (apex-api)" in text
 
 
+async def test_restarts_after_a_boot(world):
+    world.units["apex-api"] = {"NRestarts": "10"}
+    await world.round()
+    world.units["apex-api"] = {"NRestarts": "8"}
+    [text] = await world.round()
+    assert "The API restarted 8 times" in text
+
+
+async def test_restarts_are_told_once_telegram_is_back(world):
+    await world.round()
+    world.units["apex-api"] = {"NRestarts": "12"}
+    world.telegram_status = 500
+    await world.round()
+    world.telegram_status = 200
+    [text] = await world.round()
+    assert "The API restarted 12 times" in text
+
+
+async def test_restarts_between_the_two_looks_count_next_time(world, monkeypatch):
+    await world.round()
+    world.units = {"apex-api": {"NRestarts": "2"}, "apex-bot": {"ActiveState": "failed"}}
+
+    async def restarts_go_on(seconds):
+        world.units["apex-api"] = {"NRestarts": "8"}
+        world.save()
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.asyncio, "sleep", restarts_go_on)
+        [text] = await world.round()
+    assert "The API" not in text
+    [text] = await world.round()
+    assert "The API restarted 6 times" in text
+
+
+async def test_an_open_problem_seen_only_at_the_second_look_is_not_over(world, monkeypatch):
+    world.units["apex-bot"] = {"ActiveState": "activating"}
+    await world.round()
+    world.units = {"apex-dashboard": {"ActiveState": "failed"}}
+
+    async def bot_crashes_again(seconds):
+        world.units["apex-bot"] = {"ActiveState": "activating"}
+        world.save()
+    monkeypatch.setattr(supervisor.asyncio, "sleep", bot_crashes_again)
+    [text] = await world.round()
+    assert "The dashboard is not running" in text and "Over now" not in text
+
+
 @pytest.mark.parametrize("status, trouble", [
     (None, "does not answer"), (500, "answers with an error (500)")])
 async def test_pages(world, status, trouble):
@@ -168,6 +216,11 @@ async def test_remote_control_disconnected(world):
     world.screens["apex-rc"] = "· Reconnecting · repos"
     [text] = await world.round()
     assert "Remote Control is not connected" in text
+
+
+async def test_remote_control_session_title_is_not_its_status(world):
+    world.screens["apex-rc"] = "\n✔ Connected · repos\n   Fix the reconnecting websocket"
+    assert await world.round() == []
 
 
 async def test_an_unanswered_question(world):
@@ -199,6 +252,13 @@ async def test_stuck_queue(world, add_request):
     assert "private text" not in text
 
 
+async def test_queued_in_a_deleted_project(world, add_request, db):
+    # The worker leaves it alone, and it can't be cancelled
+    await add_request(1, "queued", 500)
+    await db.execute("update projects set deleted_at = now()")
+    assert await world.round() == []
+
+
 async def test_requests_that_are_fine(world, add_request):
     await add_request(1, "building", 40)
     await add_request(2, "queued", 500)
@@ -225,18 +285,19 @@ async def test_failed_backup(world):
     assert "The last backup failed" in text
 
 
-async def test_old_backup(world, monkeypatch):
-    # Just after the boot, however long ago that is here, with a limit below it
-    world.backup["ExecMainExitTimestampMonotonic"] = "1000"
-    monkeypatch.setattr(supervisor, "BACKUP_MAX_HOURS", time.monotonic() / 3600 / 2)
+async def test_old_backup(world):
+    # systemd says success: it knows only about this boot
+    thirty_hours_ago = time.time() - 30 * 3600
+    os.utime(world.dump, (thirty_hours_ago, thirty_hours_ago))
+    (world.folder / "apex-2026-12-19.dump").touch()  # an empty one is no backup
     [text] = await world.round()
-    assert "There has been no backup for" in text
+    assert "The newest backup is 30 hours old" in text
 
 
-async def test_no_backup_yet_since_a_boot(world, monkeypatch):
-    world.backup["ExecMainExitTimestampMonotonic"] = "0"
-    monkeypatch.setattr(supervisor, "BACKUP_MAX_HOURS", time.monotonic() / 3600 + 1)
-    assert await world.round() == []
+async def test_no_backup_at_all(world):
+    world.dump.unlink()
+    [text] = await world.round()
+    assert "There is no backup in" in text
 
 
 async def test_a_broken_check_is_told_and_hides_nothing(world, monkeypatch):
@@ -247,6 +308,30 @@ async def test_a_broken_check_is_told_and_hides_nothing(world, monkeypatch):
     [text] = await world.round()
     assert "The supervisor could not check the pages" in text and "Austin is not running" in text
     assert "private detail" not in text
+
+
+async def test_a_broken_check_does_not_end_its_problems(world, monkeypatch):
+    world.units["apex-bot"] = {"ActiveState": "failed", "NRestarts": "5"}
+    await world.round()
+
+    async def broken(previous, seen):
+        raise OSError
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor, "check_services", broken)
+        assert await world.round() == [
+            "⚠️ APEX needs a look:\n• The supervisor could not check the services"]
+    assert json.loads(world.state_file.read_text())["restarts"]["apex-bot"] == 5
+
+
+async def test_state_that_cannot_be_saved(world, monkeypatch):
+    def full(*args):
+        raise OSError("No space left on device")
+    world.units["apex-bot"] = {"ActiveState": "failed"}
+    monkeypatch.setattr(supervisor.os, "replace", full)
+    [text] = await world.round()
+    assert "Austin is not running" in text and "repeats its messages" in text
+    assert world.code == 1
+    assert list(world.state_file.parent.iterdir()) == []
 
 
 @pytest.mark.parametrize("status", [401, 500])

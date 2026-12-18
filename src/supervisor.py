@@ -49,6 +49,12 @@ SERVICES = {
 PAGES = {"The API": "http://127.0.0.1:8001/health", "The dashboard": "http://127.0.0.1:3000/login"}
 SCREENS = {"apex-forge": "Forge", "apex-rc": "Remote Control"}
 
+BACKUP_FOLDER = Path("/mnt/f/APEX-backups")
+# How the names of each check's problems start
+PROBLEMS_OF = {"services": ("service:", "restarts:"), "pages": ("page:",),
+               "screens": ("screen:", "question:"), "requests": ("database", "building:", "queue"),
+               "backup": ("backup",)}
+
 STATE_FILE = Path.home() / ".local/state/apex/supervisor.json"
 COMMAND_TIMEOUT = 20
 RECHECK_SECONDS = 60       # a deploy or a restart is over by then
@@ -83,7 +89,10 @@ async def check_services(previous: dict, seen: dict) -> dict[str, str]:
         count = values.get("NRestarts", "")
         restarts[unit] = int(count) if count.isdigit() else 0
         # The count starts again at 0 when someone starts the service by hand
+        # or after a boot
         before = (previous.get("restarts") or {}).get(unit, restarts[unit])
+        if restarts[unit] < before:
+            before = 0
         if restarts[unit] - before >= RESTARTS_ALLOWED:
             problems[f"restarts:{unit}"] = (
                 f"{label} restarted {restarts[unit] - before} times since the last check ({unit})")
@@ -113,7 +122,8 @@ async def check_screens(previous: dict, seen: dict) -> dict[str, str]:
         if not shown.ok:
             problems[f"screen:{name}"] = (f"{label} has stopped: Claude Code is not running in its "
                                           f"tmux session ({name})")
-        elif name == "apex-rc" and DISCONNECTED.search(shown.out):
+        elif name == "apex-rc" and DISCONNECTED.search(shown.out.strip().split("\n")[0]):
+            # Its first line is the status; session titles come further down
             problems[f"screen:{name}"] = f"{label} is not connected. After an outage, restart {name}"
         elif name == "apex-forge" and QUESTION.search(shown.out):
             # Only a fingerprint of the screen is kept. Hunter may be answering right now, so it
@@ -131,9 +141,13 @@ async def check_requests(database_url: str) -> dict[str, str]:
     try:
         connection = await asyncpg.connect(url, timeout=COMMAND_TIMEOUT, command_timeout=COMMAND_TIMEOUT)
         try:
+            # The worker leaves the queued requests of a deleted project alone
             rows = await connection.fetch(
-                "SELECT key, status, (extract(epoch FROM now() - updated_at) / 60)::int AS minutes "
-                "FROM change_requests WHERE status IN ('queued', 'building') ORDER BY created_at")
+                "SELECT r.key, r.status, "
+                "(extract(epoch FROM now() - r.updated_at) / 60)::int AS minutes "
+                "FROM change_requests r JOIN projects p ON p.id = r.project_id "
+                "WHERE r.status = 'building' OR (r.status = 'queued' AND p.deleted_at IS NULL) "
+                "ORDER BY r.created_at")
         finally:
             await connection.close(timeout=COMMAND_TIMEOUT)
     except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as e:
@@ -153,17 +167,18 @@ async def check_requests(database_url: str) -> dict[str, str]:
 
 
 async def check_backup() -> dict[str, str]:
-    result = await run_command(
-        ["systemctl", "show", "-p", "Result,ExecMainExitTimestampMonotonic", "apex-backup"], cwd="/",
-        timeout=COMMAND_TIMEOUT)
-    values = dict(line.split("=", 1) for line in result.out.splitlines() if "=" in line)
-    if values.get("Result") != "success":
+    result = await run_command(["systemctl", "show", "-p", "Result", "apex-backup"], cwd="/",
+                               timeout=COMMAND_TIMEOUT)
+    if result.out.strip() != "Result=success":
         return {"backup": "The last backup failed (apex-backup)"}
-    # Microseconds since boot; 0 if it has not run since then, and then boot is what counts
-    ended = values.get("ExecMainExitTimestampMonotonic", "")
-    hours = (time.monotonic() - (int(ended) / 1e6 if ended.isdigit() else 0)) / 3600
+    # systemd forgets that at a boot, so the files themselves count too
+    files = [file.stat() for file in BACKUP_FOLDER.glob("apex-*.dump")]
+    newest = max((file.st_mtime for file in files if file.st_size), default=None)
+    if newest is None:
+        return {"backup": f"There is no backup in {BACKUP_FOLDER}"}
+    hours = (time.time() - newest) / 3600
     if hours > BACKUP_MAX_HOURS:
-        return {"backup": f"There has been no backup for {hours:.0f} hours (apex-backup)"}
+        return {"backup": f"The newest backup is {hours:.0f} hours old (apex-backup)"}
     return {}
 
 
@@ -173,19 +188,22 @@ async def find_problems(previous: dict, database_url: str) -> tuple[dict[str, st
     checks = {"services": check_services(previous, seen), "pages": check_pages(),
               "screens": check_screens(previous, seen), "requests": check_requests(database_url),
               "backup": check_backup()}
-    problems = {}
-    for (name, _), found in zip(checks.items(),
-                                await asyncio.gather(*checks.values(), return_exceptions=True)):
+    problems, unseen = {}, []
+    for name, found in zip(checks, await asyncio.gather(*checks.values(), return_exceptions=True)):
         if isinstance(found, Exception):
             # One broken check must not hide what the others found, nor look like all is well
             logger.error("The check of %s failed: %s", name, type(found).__name__)
             found = {f"check:{name}": f"The supervisor could not check the {name}"}
+            unseen += PROBLEMS_OF[name]
         problems.update(found)
-    if "database" in problems or "check:requests" in problems:
-        # The requests can't be seen now, which does not mean the stuck ones are over
-        for name, known in previous.get("open", {}).items():
-            if name.startswith(("building:", "queue")):
-                problems[name] = known["text"]
+    if "database" in problems:
+        unseen += ["building:", "queue"]
+    # What can't be seen now is not over
+    for name, known in previous.get("open", {}).items():
+        if name.startswith(tuple(unseen)):
+            problems.setdefault(name, known["text"])
+    if "restarts" not in seen and "restarts" in previous:
+        seen["restarts"] = previous["restarts"]
     return problems, seen
 
 
@@ -243,31 +261,52 @@ def load_state(path: Path) -> dict:
 def save_state(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as file:
-        json.dump(state, file)
-    os.replace(file.name, path)  # in one step, so a crash can't leave half a file
+        try:
+            json.dump(state, file)
+            file.flush()
+            os.replace(file.name, path)  # in one step, so a crash can't leave half a file
+        except OSError:
+            os.unlink(file.name)
+            raise
 
 
 async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int:
     settings = get_settings()
     state = load_state(state_file)
+    known = state.get("open", {})
     problems, seen = await find_problems(state, settings.database_url)
-    if any(name not in state.get("open", {}) for name in problems):
+    if any(name not in known for name in problems):
         # Something new: look twice, so a restart during a deploy is no alarm
         await asyncio.sleep(RECHECK_SECONDS)
-        again, seen = await find_problems(state, settings.database_url)
-        problems = {name: text for name, text in again.items() if name in problems}
+        again, seen_again = await find_problems(state, settings.database_url)
+        problems = {name: text for name, text in again.items() if name in problems or name in known}
+        # Restarts between the two looks are left for the next round to count
+        seen = {**seen_again, "restarts": seen.get("restarts", {})}
     for text in problems.values():
         logger.warning("%s", text)
     if not problems:
         logger.info("All is well")
     if dry_run:
         return 0
-    message, open_now = compose(problems, state.get("open", {}), time.time())
-    if message and not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, message):
-        # Not told, so not remembered as told: the next round tries again
-        save_state(state_file, {**state, **seen})
+    message, open_now = compose(problems, known, time.time())
+    # Saved first as not told: if the message fails, the next round finds the same and tries again
+    untold = {**seen, "open": known, "restarts": state.get("restarts", seen.get("restarts", {}))}
+    told = {**seen, "open": open_now}
+    try:
+        save_state(state_file, untold if message else told)
+    except OSError as e:
+        logger.error("The state could not be saved: %s", type(e).__name__)
+        # Repeating itself is better than silence, for instance when the disk is full
+        message = (f"{message}\n\n" if message else "") + (
+            "⚠️ The supervisor can't save its state, so it repeats its messages every round")
+    if not message:
+        return 0
+    if not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, message):
         return 1
-    save_state(state_file, {"open": open_now, **seen})
+    try:
+        save_state(state_file, told)
+    except OSError:
+        return 1
     return 0
 
 
