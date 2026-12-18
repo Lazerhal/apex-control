@@ -31,8 +31,10 @@ FINISHED = frozenset({"merged", "rejected", "failed", "cancelled"})
 # built. Others (review: a PR is waiting for a person) are cancelled from the dashboard.
 CANCELLABLE_FROM_TELEGRAM = ("queued", "building")
 
-# Project keys whose repos are public: the only ones an outside model (nemotron) may work on
-PUBLIC_REPO_KEYS = frozenset({"APX"})
+# The projects whose repos are public: the only ones an outside model (nemotron) may work on. The
+# worker also checks that the checkout's origin is this repo, and that GitHub says it is public
+PUBLIC_REPOS = {"APX": "https://github.com/Lazerhal/apex-control"}
+PUBLIC_REPO_KEYS = frozenset(PUBLIC_REPOS)
 OUTSIDE_MODELS = frozenset({"nemotron"})
 
 PROJECT_KEY_PATTERN = r"^[A-Z]{2,5}$"

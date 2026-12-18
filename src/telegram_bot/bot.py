@@ -52,6 +52,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/idea <title> | <description> — log an idea\n"
         "/costs — cost summary\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
+        "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
         "/forge status — the last 5 change requests\n"
         "/forge cancel <KEY-n> — cancel a queued or building request\n"
         "/scout <question> — research a question on the web\n"
@@ -190,6 +191,8 @@ API_URL = "http://localhost:8001"
 FORGE_USAGE = (
     "Usage:\n"
     "/forge <KEY> <request> — queue a change request, e.g. /forge APX Add a health check\n"
+    "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude: docs, tests and "
+    "small fixes on public repos\n"
     "/forge status — the last 5 change requests\n"
     "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12"
 )
@@ -226,6 +229,9 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await forge_status(update)
     if len(parts) >= 2 and parts[1].lower() == "cancel":
         return await forge_cancel(update, parts[2].strip() if len(parts) == 3 else "")
+    lite = len(parts) >= 2 and parts[1].lower() == "lite"
+    if lite:
+        parts = [parts[0], *(parts[2].split(maxsplit=1) if len(parts) == 3 else [])]
     if len(parts) < 3 or not parts[2].strip():
         await message.reply_text(FORGE_USAGE)
         return
@@ -236,13 +242,14 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/change-requests", headers=_api_headers(),
-                                    json={"project": key, "text": request}, timeout=10)
+                                    json={"project": key, "text": request,
+                                          **({"model": "nemotron"} if lite else {})}, timeout=10)
     except Exception as e:
         logger.error("Forge request error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
         return
     if res.status_code == 201:
-        await message.reply_text(f"{res.json()['key']} queued")
+        await message.reply_text(f"{res.json()['key']} queued" + (" for Forge Lite" if lite else ""))
     elif res.status_code == 404:
         await message.reply_text(f"Unknown project key {key}.\n\n{FORGE_USAGE}")
     else:
