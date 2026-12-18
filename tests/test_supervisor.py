@@ -232,6 +232,14 @@ async def test_an_unanswered_question(world):
     assert "secret-command" not in text + world.state_file.read_text()
 
 
+async def test_a_question_is_the_same_while_the_rest_of_the_screen_changes(world):
+    world.screens["apex-forge"] = "8 lines up\n" * 9 + QUESTION.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.")
+    await world.round()
+    world.screens["apex-forge"] = "changed\n" + world.screens["apex-forge"] + "\n3m 12s"
+    [text] = await world.round()
+    assert "waiting for an answer" in text
+
+
 async def test_two_different_questions_are_no_problem(world):
     world.screens["apex-forge"] = QUESTION
     await world.round()
@@ -250,6 +258,21 @@ async def test_stuck_queue(world, add_request):
     [text] = await world.round()
     assert "APX-1 has been queued for 31 minutes and nothing is being built" in text
     assert "private text" not in text
+
+
+async def test_the_next_stuck_request_is_told_too(world, add_request, db):
+    await add_request(1, "queued", 60)
+    await add_request(2, "queued", 50)
+    await world.round()
+    await db.execute("update change_requests set status = 'cancelled' where key = 'APX-1'")
+    [text] = await world.round()
+    assert "look:\n• APX-2 has been queued" in text and "now:\n• APX-1 has been queued" in text
+
+
+async def test_no_answer_about_the_backup(world):
+    world.backup.clear()
+    [text] = await world.round()
+    assert "could not check the backup" in text and "failed" not in text
 
 
 async def test_queued_in_a_deleted_project(world, add_request, db):

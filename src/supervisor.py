@@ -64,8 +64,8 @@ BACKUP_MAX_HOURS = 26      # it runs every night at 3
 QUEUED_MAX_MINUTES = 30    # with nothing building
 BUILDING_MAX_MINUTES = 90  # a build may take 45, plus npm ci, the push and the PR
 
-# A menu of answers in Claude Code, with the first one selected
-QUESTION = re.compile(r"^\W*❯\s*1\.\s", re.MULTILINE)
+# A menu of numbered answers in Claude Code, with the few lines above it that ask the question
+QUESTION = re.compile(r"(?:^.*\n){0,8}^\W*❯\s*\d+\.\s.*$", re.MULTILINE)
 DISCONNECTED = re.compile(r"reconnecting|disconnected", re.IGNORECASE)
 
 
@@ -125,10 +125,10 @@ async def check_screens(previous: dict, seen: dict) -> dict[str, str]:
         elif name == "apex-rc" and DISCONNECTED.search(shown.out.strip().split("\n")[0]):
             # Its first line is the status; session titles come further down
             problems[f"screen:{name}"] = f"{label} is not connected. After an outage, restart {name}"
-        elif name == "apex-forge" and QUESTION.search(shown.out):
-            # Only a fingerprint of the screen is kept. Hunter may be answering right now, so it
+        elif name == "apex-forge" and (question := QUESTION.search(shown.out)):
+            # Only a fingerprint of the question is kept. Hunter may be answering right now, so it
             # counts once the same question was there a round earlier
-            mark = hashlib.sha256(shown.out.encode()).hexdigest()
+            mark = hashlib.sha256(question[0].encode()).hexdigest()
             seen["question"] = mark
             if previous.get("question") == mark:
                 problems[f"question:{name}"] = f"{label} is waiting for an answer to a question"
@@ -161,14 +161,18 @@ async def check_requests(database_url: str) -> dict[str, str]:
                 f"{row['key']} has been building for {row['minutes']} minutes")
     waiting = [row for row in rows if row["status"] == "queued" and row["minutes"] >= QUEUED_MAX_MINUTES]
     if waiting and not building:
-        problems["queue"] = (f"{waiting[0]['key']} has been queued for {waiting[0]['minutes']} minutes "
-                             "and nothing is being built")
+        oldest = waiting[0]
+        problems[f"queue:{oldest['key']}"] = (
+            f"{oldest['key']} has been queued for {oldest['minutes']} minutes "
+            "and nothing is being built")
     return problems
 
 
 async def check_backup() -> dict[str, str]:
     result = await run_command(["systemctl", "show", "-p", "Result", "apex-backup"], cwd="/",
                                timeout=COMMAND_TIMEOUT)
+    if not result.out.startswith("Result="):
+        raise RuntimeError("no answer from systemctl")
     if result.out.strip() != "Result=success":
         return {"backup": "The last backup failed (apex-backup)"}
     # systemd forgets that at a boot, so the files themselves count too
