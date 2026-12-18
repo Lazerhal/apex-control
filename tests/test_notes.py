@@ -1,4 +1,25 @@
+import uuid
 from tests.test_projects import NOWHERE
+
+
+async def rows(db):
+    import json
+    found = await db.fetch("select * from events order by seq")
+    return [{**dict(r), "payload": json.loads(r["payload"])} for r in found]
+
+
+async def test_create_emits_event(client, db, project):
+    url = f"/api/projects/{project['id']}/notes"
+    res = await client.post(url, json={"content": "test note", "source": "telegram"})
+    assert res.status_code == 201
+    note = res.json()
+    found = await rows(db)
+    assert len(found) == 1
+    assert found[0]["kind"] == "note.created"
+    assert found[0]["payload"] == {"note_id": note["id"], "note_source": "telegram"}
+    assert found[0]["source"] == "api"
+    assert found[0]["module"] == "core"
+    assert found[0]["project_id"] == uuid.UUID(project["id"])
 
 
 async def test_create_and_list(client, project):
