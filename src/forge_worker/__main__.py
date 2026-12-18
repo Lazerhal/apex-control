@@ -23,7 +23,8 @@ async def main() -> int:
     engine = create_async_engine(url, pool_pre_ping=True, pool_size=3, max_overflow=2)
     worker = Worker(settings, engine)
     # Before any request is claimed: an unusable Claude Code would fail every one of them
-    if problem := await worker.claude_problem() or await worker.git_identity_problem():
+    if problem := (await worker.claude_problem() or await worker.git_identity_problem()
+                   or await worker.github_login_problem()):
         logger.error("Forge worker not started: %s", redact(problem))
         await engine.dispose()
         return EXIT_BAD_SETUP

@@ -151,6 +151,18 @@ user needs `git config --global user.name` and `user.email`; the worker checks t
 next to the Claude Code version, and the repo's git hooks run on its commit. Claims, Claude starts, outcomes and failures are logged to the journal with the
 request key.
 
+**Its own GitHub login.** By default the worker uses the `gh` login of the user it runs as. With
+`FORGE_GH_CONFIG_DIR` set to a folder holding another login (`GH_CONFIG_DIR=<folder> gh auth
+login --insecure-storage`, which saves it in that folder instead of a keyring the service cannot
+read), the worker's own `gh` calls and `git fetch`, `push`, `ls-remote` and `worktree` use that
+one, with the repo's git hooks off for those. Everything else (Claude, `npm ci`, commit hooks)
+runs with `gh` logged out. That is a default, not a sandbox: it all still runs as the same user.
+Git follows as long as `gh` is its credential helper (`gh auth setup-git`); a project with an SSH
+remote fails the request, and so does a change to Git LFS files (their upload is a git hook). The
+worker does not start if the folder has no login. Use a separate
+GitHub account with write access, not a token of your own account: branch rules see a token as
+its owner.
+
 Every poll it also checks the PRs of requests in `review` or `approved`, with one `gh pr list`
 per project. A merged PR makes the request `merged`, and a PR closed without merging makes it
 `cancelled`. Either way the worker removes its own worktree and deletes the local `forge/<KEY>`

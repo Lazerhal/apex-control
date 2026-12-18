@@ -20,8 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
 from src.forge_rules import FINISHED, can_transition
-from src.forge_worker.runner import (ClaudeRun, redact, redact_command, run_claude, run_command,
-                                     scrub)
+from src.forge_worker.runner import (ClaudeRun, CommandResult, redact, redact_command, run_claude,
+                                     run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,11 @@ DELETED_WAS = re.compile(r"\(was ([0-9a-f]{4,})\)")
 ENDED_WITHOUT_PR = ("cancelled", "rejected")
 PR_OUTCOMES = {"MERGED": "merged", "CLOSED": "cancelled"}
 PR_LIST_LIMIT = 200
+# ssh://git@host/path, or git's short form git@host:path, also without a user (host:path, where
+# host can be an alias from ~/.ssh/config): a colon before any slash, and no scheme://
+SSH_REMOTE = re.compile(r"(?im)^(?:(?:\w+\+)?ssh(?:\+\w+)?://|(?![\w+.-]+://)[^/\s]+:)")
+# A line of a Git LFS pointer file, which stands in for the real content
+LFS_POINTER = r"^oid sha256:[0-9a-f]{64}$"
 PR_CHECK_TIMEOUT_SECONDS = 60
 MAX_TITLE_SUMMARY = 72
 
@@ -140,6 +145,29 @@ class Worker:
                 return (f"git has no {key} for the user the worker runs as, so it cannot commit; "
                         f"set it with git config --global {key}")
         return None
+
+    async def github_login_problem(self) -> str | None:
+        """Why the worker's own GitHub login cannot be used, or None. Only whether gh has a token
+        for it here (it may be in a keyring a service cannot read); the token itself is dropped.
+        Not whether GitHub takes it: without a network at start, the worker would stop for good."""
+        folder = self.settings.gh_config_dir
+        if folder is None:
+            return None
+        try:
+            found = await run_command([self.settings.gh_bin, "auth", "token"], str(Path.home()),
+                                      self.settings.command_timeout_seconds, gh_config=folder)
+        except OSError as e:
+            return f"could not run {self.settings.gh_bin}: {e}"
+        if not found.ok:
+            return (f"no gh login in {folder}; make one with "
+                    f"GH_CONFIG_DIR={folder} gh auth login --insecure-storage")
+        return None
+
+    @property
+    def no_login(self) -> Path | None:
+        """For what should not act on GitHub (Claude, npm, hooks on a commit): a gh config folder
+        that can never exist, so no login. None without gh_config_dir: the user's own, as ever."""
+        return Path("/dev/null/no-gh-login") if self.settings.gh_config_dir else None
 
     async def run_forever(self) -> None:
         logger.info("Forge worker started: max %d turns, %g minute timeout",
@@ -265,7 +293,8 @@ class Worker:
         result = await run_command(
             [self.settings.gh_bin, "pr", "list", "--state", "all", "--limit", str(PR_LIST_LIMIT),
              "--json", "url,state,headRefOid"],
-            local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS))
+            local, min(self.settings.command_timeout_seconds, PR_CHECK_TIMEOUT_SECONDS),
+            gh_config=self.settings.gh_config_dir)
         if not result.ok:
             return f"gh pr list failed (exit {result.code}): {result.message()}"
         try:
@@ -445,7 +474,8 @@ class Worker:
                         job.branch)
             run = await run_claude(self.claude_args(run_rules), prompt, str(job.worktree),
                                    self.settings.timeout_minutes * 60,
-                                   watch=lambda: self.wait_until_not_building(job))
+                                   watch=lambda: self.wait_until_not_building(job),
+                                   gh_config=self.no_login)
             cost = (run.result or {}).get("total_cost_usd")
             await self.event("forge.claude_finished", job, "ok" if run.succeeded else "error",
                              cost_usd=cost if isinstance(cost, (int, float)) else None,
@@ -463,10 +493,21 @@ class Worker:
             if run_rules is not None:
                 run_rules.unlink(missing_ok=True)
 
+    async def run_git(self, *args: str, cwd: str) -> CommandResult:
+        """Every git call on a project. With the worker's own GitHub login, only those that may
+        contact GitHub get it (worktree add: Git LFS and partial clones download files), and they
+        run no hooks: a hook can be a file Claude just changed. Nor ssh, which would use the
+        user's own key: a repo can name an SSH server elsewhere too (lfs.url in .lfsconfig)."""
+        own = self.settings.gh_config_dir
+        login = own if args[0] in ("fetch", "push", "ls-remote", "worktree") else self.no_login
+        limits = (["-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=false"]
+                  if own and login == own else [])
+        return await run_command([self.settings.git_bin, *limits, *args], cwd,
+                                 self.settings.command_timeout_seconds, gh_config=login)
+
     async def git(self, *args: str, cwd: str) -> str | None:
         """Runs git; None if it worked, else what went wrong."""
-        result = await run_command([self.settings.git_bin, *args], cwd,
-                                   self.settings.command_timeout_seconds)
+        result = await self.run_git(*args, cwd=cwd)
         return None if result.ok else f"git {args[0]} failed (exit {result.code}): {result.message()}"
 
     async def current_status(self, job: Job) -> str | None:
@@ -568,13 +609,13 @@ class Worker:
         be exactly the PR's head commit, so everything in it is on GitHub. A squash merge never
         reaches origin/<base>. Uncommitted changes block removal unless discard_changes.
         """
-        cwd, limit = str(job.worktree), self.settings.command_timeout_seconds
+        cwd = str(job.worktree)
         last = (["rev-parse", "HEAD"] if pr_head
                 else ["rev-list", "--count", f"origin/{job.base_branch}..HEAD"])
         checks = []
         for args in (["rev-parse", "--show-toplevel"], ["rev-parse", "--abbrev-ref", "HEAD"],
                      ["status", "--porcelain"], last):
-            result = await run_command([self.settings.git_bin, *args], cwd, limit)
+            result = await self.run_git(*args, cwd=cwd)
             if not result.ok:
                 return f"could not check {job.worktree} (git {' '.join(args)}: {result.message()})"
             checks.append(result.out.strip())
@@ -601,14 +642,13 @@ class Worker:
         the check and the delete, the commit it was at is put back and the branch kept. Only a
         branch git confirms is absent counts as gone: a failed check is a problem, so the caller
         keeps its ownership record."""
-        ref, limit = f"refs/heads/{job.branch}", self.settings.command_timeout_seconds
-        tip = await run_command([self.settings.git_bin, "rev-parse", "--verify", "--quiet", ref],
-                                local, limit)
+        ref = f"refs/heads/{job.branch}"
+        tip = await self.run_git("rev-parse", "--verify", "--quiet", ref, cwd=local)
         if tip.code == 1 and not tip.out.strip():
             return None  # no such branch
         if not tip.ok:
             return f"could not check branch {job.branch}: {tip.message()}"
-        symbolic = await run_command([self.settings.git_bin, "symbolic-ref", "-q", ref], local, limit)
+        symbolic = await self.run_git("symbolic-ref", "-q", ref, cwd=local)
         if symbolic.ok:
             return f"{job.branch} is a symbolic ref to {symbolic.out.strip()}, not a branch the worker made"
         if symbolic.code != 1:  # 1: not symbolic; anything else, git could not say
@@ -619,14 +659,14 @@ class Worker:
                 return f"{job.branch} is not at the PR's head {pr_head[:12]}"
         elif problem := await self.unpublished_commits(job, local, checked):
             return problem
-        deleted = await run_command([self.settings.git_bin, "branch", "-D", job.branch], local, limit)
+        deleted = await self.run_git("branch", "-D", job.branch, cwd=local)
         if not deleted.ok:
             return f"git branch failed (exit {deleted.code}): {deleted.message()}"
         was = DELETED_WAS.search(deleted.out)
         if was and not checked.startswith(was.group(1)):
             # It moved after the check: put back what was deleted (git keeps the commit)
-            moved = await run_command([self.settings.git_bin, "rev-parse", "--verify", "--quiet",
-                                       f"{was.group(1)}^{{commit}}"], local, limit)
+            moved = await self.run_git("rev-parse", "--verify", "--quiet",
+                                       f"{was.group(1)}^{{commit}}", cwd=local)
             if not moved.ok or (problem := await self.git(
                     "update-ref", ref, moved.out.strip(), "0" * len(moved.out.strip()), cwd=local)):
                 return (f"{job.branch} moved to {was.group(1)} while it was being deleted, and could "
@@ -637,9 +677,8 @@ class Worker:
     async def unpublished_commits(self, job: Job, local: str, commit: str) -> str | None:
         """Why the commit (the job's branch tip) may not be deleted: it has commits not on
         origin/<base>, or that could not be checked. None if it is safe to."""
-        result = await run_command([self.settings.git_bin, "rev-list", "--count",
-                                    f"origin/{job.base_branch}..{commit}"],
-                                   local, self.settings.command_timeout_seconds)
+        result = await self.run_git("rev-list", "--count", f"origin/{job.base_branch}..{commit}",
+                                    cwd=local)
         if not result.ok:
             return f"could not check branch {job.branch}: {result.message()}"
         if (commits := result.out.strip()) != "0":
@@ -647,9 +686,8 @@ class Worker:
         return None
 
     async def branch_exists(self, job: Job, local: str) -> bool:
-        result = await run_command([self.settings.git_bin, "rev-parse", "--verify", "--quiet",
-                                    f"refs/heads/{job.branch}"], local,
-                                   self.settings.command_timeout_seconds)
+        result = await self.run_git("rev-parse", "--verify", "--quiet", f"refs/heads/{job.branch}",
+                                    cwd=local)
         return result.ok
 
     @staticmethod
@@ -678,8 +716,7 @@ class Worker:
             name = str(folder.relative_to(job.worktree)) or "."
             # An untracked node_modules would be committed by git add -A. The trailing / makes
             # git treat the not-yet-made path as a folder (node_modules/ rules).
-            ignored = await run_command([s.git_bin, "check-ignore", "-q", f"{folder / 'node_modules'}/"],
-                                        cwd, s.command_timeout_seconds)
+            ignored = await self.run_git("check-ignore", "-q", f"{folder / 'node_modules'}/", cwd=cwd)
             if ignored.code == 1:
                 return done, (f"{name}/node_modules is not in .gitignore, so the worker did not run "
                               "npm ci there (the commit would include it)")
@@ -691,7 +728,7 @@ class Worker:
             logger.info("Forge job %s: npm ci in %s", job.key, name)
             install = asyncio.ensure_future(run_command(
                 [s.npm_bin, "ci", "--no-audit", "--no-fund"], str(folder), s.npm_timeout_seconds,
-                path_first=npm_dir))
+                path_first=npm_dir, gh_config=self.no_login))
             watcher = asyncio.ensure_future(self.wait_until_not_building(job))
             try:
                 await asyncio.wait({install, watcher}, return_when=asyncio.FIRST_COMPLETED)
@@ -721,7 +758,7 @@ class Worker:
             done.append(name)
         if done or job.install_problems:
             # Install scripts must not leave files the commit would pick up
-            status = await run_command([s.git_bin, "status", "--porcelain"], cwd, s.command_timeout_seconds)
+            status = await self.run_git("status", "--porcelain", cwd=cwd)
             if not status.ok or status.out.strip():
                 changed = ", ".join(line[3:] for line in status.out.splitlines()[:10])
                 return done, (f"npm ci left files git does not ignore ({changed or status.message()}); "
@@ -730,8 +767,16 @@ class Worker:
 
     async def base_branch_problem(self, job: Job, local: str) -> str | None:
         """Why the project's primary_branch is not origin's default branch, or None."""
-        result = await run_command([self.settings.git_bin, "ls-remote", "--symref", "origin", "HEAD"],
-                                   local, self.settings.command_timeout_seconds)
+        if self.settings.gh_config_dir:
+            # All of them: git push goes to every push URL, and the fetch URL can be another one
+            for which in ([], ["--push"]):
+                urls = await self.run_git("remote", "get-url", "--all", *which, "origin", cwd=local)
+                if not urls.ok:
+                    return f"git remote get-url failed (exit {urls.code}): {urls.message()}"
+                if SSH_REMOTE.search(urls.out):
+                    return ("origin is an SSH remote, so git would use the SSH key of the user the "
+                            "worker runs as, not its own GitHub login; use an https:// remote")
+        result = await self.run_git("ls-remote", "--symref", "origin", "HEAD", cwd=local)
         if not result.ok:
             return f"git ls-remote failed (exit {result.code}): {result.message()}"
         found = REMOTE_HEAD.search(result.out)
@@ -882,7 +927,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         result = await run_command(
             [self.settings.gh_bin, "pr", "list", "--head", job.branch, "--state", "open",
              "--json", "number,url", "--limit", "1"],
-            str(job.worktree), self.settings.command_timeout_seconds)
+            str(job.worktree), self.settings.command_timeout_seconds,
+            gh_config=self.settings.gh_config_dir)
         if not result.ok:
             return f"could not look up the PR with gh: {result.message()}"
         try:
@@ -985,12 +1031,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                       refused: list[str] | None = None) -> tuple[str, int] | str:
         """Commits Claude's changes, pushes the branch and opens the PR: (url, number), or why
         it could not. Each step is its own git or gh call, never a shell."""
-        git, cwd, limit = self.settings.git_bin, str(job.worktree), self.settings.command_timeout_seconds
+        cwd, limit = str(job.worktree), self.settings.command_timeout_seconds
         if problem := await self.git("add", "-A", cwd=cwd):
             return problem
-        staged = await run_command([git, "diff", "--cached", "--name-only", "-z"], cwd, limit)
-        ahead = await run_command([git, "rev-list", "--count", f"origin/{job.base_branch}..HEAD"],
-                                  cwd, limit)
+        staged = await self.run_git("diff", "--cached", "--name-only", "-z", cwd=cwd)
+        ahead = await self.run_git("rev-list", "--count", f"origin/{job.base_branch}..HEAD", cwd=cwd)
         if not staged.ok or not ahead.ok:
             return f"could not see what Claude Code changed: {(staged if not staged.ok else ahead).message()}"
         files = [name for name in staged.out.split("\0") if name]
@@ -999,8 +1044,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             return f"Claude Code finished without changing any files: {run.summary}"
         # Every file any outgoing commit touches, not only the end result: a file added in one
         # commit and removed in the next would still be pushed
-        committed = await run_command([git, "log", "--format=", "--name-only", "-z",
-                                       f"origin/{job.base_branch}..HEAD"], cwd, limit)
+        committed = await self.run_git("log", "--format=", "--name-only", "-z",
+                                       f"origin/{job.base_branch}..HEAD", cwd=cwd)
         if not committed.ok:
             return f"git log failed (exit {committed.code}): {committed.message()}"
         outgoing = {name.strip("\n") for name in committed.out.split("\0")} | set(files)
@@ -1010,6 +1055,19 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         title = self.title(job, run)
         if files and (problem := await self.git("commit", "-q", "-m", title, "-m", CO_AUTHOR, cwd=cwd)):
             return problem
+        if self.settings.gh_config_dir:
+            # Git LFS uploads the real content in a pre-push hook, and hooks are off with the own
+            # login (see run_git): the PR would point to files GitHub does not have. Merge commits
+            # too, which git log skips otherwise
+            lfs = await self.run_git("log", "--format=", "--name-only", "--text", "--diff-filter=d",
+                                     "--diff-merges=first-parent", "-G", LFS_POINTER,
+                                     f"origin/{job.base_branch}..HEAD", cwd=cwd)
+            if not lfs.ok:
+                return f"git log failed (exit {lfs.code}): {lfs.message()}; the commit is in {job.worktree}"
+            if names := sorted(set(lfs.out.split("\n")) - {""}):
+                return (f"the change has Git LFS files ({', '.join(names)}), which the worker cannot "
+                        f"upload with its own GitHub login; nothing was pushed. The commit is in "
+                        f"{job.worktree}: push it by hand")
         if problem := await self.git("push", "-u", "origin", job.branch, cwd=cwd):
             return f"{problem}; the commit is in {job.worktree}"
         listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
@@ -1028,7 +1086,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                 f.write(body)
             created = await run_command(
                 [self.settings.gh_bin, "pr", "create", "--base", job.base_branch, "--head",
-                 job.branch, "--title", title, "--body-file", body_file], cwd, limit)
+                 job.branch, "--title", title, "--body-file", body_file], cwd, limit,
+                gh_config=self.settings.gh_config_dir)
         finally:
             os.unlink(body_file)
         if not created.ok:
