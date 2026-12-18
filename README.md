@@ -120,7 +120,7 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
 
 A second opinion from Grok Build on an open PR of this repo, run by hand before a merge. It takes a
 few minutes (a small PR about 4, at most 20). Grok gets
-the diff only (without lock files): it has no tools, files, web access, MCP servers or Claude Code
+the diff only (without the npm, yarn, pnpm, Poetry and uv lock files): it has no tools, files, web access, MCP servers or Claude Code
 settings, and the run is stopped if it starts with any. It never edits, pushes, approves or
 merges. PRs from forks or by anyone but the owner and the worker are refused, and so is any run if
 the repo is no longer public. It uses the Grok login and the saved `gh` login (or `GH_CONFIG_DIR`,

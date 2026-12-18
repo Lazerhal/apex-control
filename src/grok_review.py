@@ -128,7 +128,8 @@ def select_files(diff: str, limit: int = MAX_DIFF) -> tuple[str, list[str]]:
             continue
         header = part.split("\n", 1)[0]
         # diff --git a/x b/x, or "a/\303\251" "b/\303\251" for a name with special characters
-        name = re.split(r' "?b/', header)[-1].rstrip('"')
+        same = re.fullmatch(r'diff --git ("?)a/(.+)\1 \1b/\2\1', header)
+        name = same[2] if same else re.split(r' "?b/', header)[-1].rstrip('"')  # else: renamed
         if name.rsplit("/", 1)[-1] in GENERATED or size + len(part) > limit:
             left_out.append(name)
             continue
@@ -168,6 +169,10 @@ async def _read_review(proc: asyncio.subprocess.Process) -> str:
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
+        message = event.get("message")
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if any("tool" in str(block.get("type")) for block in blocks or [] if isinstance(block, dict)):
+            raise ReviewError("Grok used a tool although it reported none, so it was stopped.")
     result = event or {}
     if result.get("subtype") != "success" or result.get("is_error"):
         raise ReviewError("Grok stopped without a review.")
@@ -260,6 +265,11 @@ async def review(number: int, dry_run: bool = False) -> str:
     if not diff:
         raise ReviewError("There is nothing to review: the diff is empty, generated or too large.")
     comment = build_comment(await ask_grok(build_prompt(diff)), pr["headRefOid"], left_out)
+    # That took minutes: the PR may be closed by now, or have new commits
+    now = await read_pr(number)
+    check_pr(now, visibility)
+    if now["headRefOid"] != pr["headRefOid"]:
+        comment += f"\n\nNot reviewed: newer commits, up to {now['headRefOid'][:7]}"
     if dry_run:
         return comment
     with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as body:

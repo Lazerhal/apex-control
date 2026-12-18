@@ -175,6 +175,17 @@ async def test_grok_with_tools_is_stopped(fakes, init):
     assert fakes.comment is None
 
 
+@pytest.mark.parametrize("kind", ["tool_use", "server_tool_use"])
+async def test_a_tool_call_after_the_start_stops_grok(fakes, kind):
+    thinking = {"type": "assistant", "message": {"content": [{"type": "thinking"}, {"type": "text"}]}}
+    call = {"type": "assistant", "message": {"content": [{"type": kind, "name": "web_search"}]}}
+    fakes.grok([INIT, thinking, call], sleep=30)
+    with pytest.raises(ReviewError, match="used a tool"):
+        await grok_review.review(39)
+    assert not (fakes.folder / "grok-finished").exists()
+    assert fakes.comment is None
+
+
 @pytest.mark.parametrize("events, more, reason", [
     ([RESULT], {}, "did not report"),
     ([], {"exit": 1, "stderr": "warning\n" * 200 + "bwrap failed, token=abc123secret"},
@@ -256,6 +267,20 @@ async def test_new_commit_while_reading_the_diff(fakes):
     assert fakes.seen is None
 
 
+async def test_new_commit_during_the_review_is_mentioned(fakes):
+    fakes.github(pull(), pull(), pull(headRefOid="b" * 40))
+    await grok_review.review(39)
+    assert "Grok review of aaaaaaa" in fakes.comment
+    assert "Not reviewed: newer commits, up to bbbbbbb" in fakes.comment
+
+
+async def test_pr_closed_during_the_review_gets_no_comment(fakes):
+    fakes.github(pull(), pull(), pull(state="CLOSED"))
+    with pytest.raises(ReviewError, match="closed, not open"):
+        await grok_review.review(39)
+    assert fakes.comment is None
+
+
 async def test_nothing_to_review(fakes):
     fakes.github(diff="diff --git a/package-lock.json b/package-lock.json\n+x\n")
     with pytest.raises(ReviewError, match="nothing to review"):
@@ -275,9 +300,13 @@ def test_a_diff_line_inside_a_file_does_not_split_it():
     assert grok_review.select_files(diff) == (diff, [])
 
 
-def test_a_quoted_file_name_is_read():
-    diff = 'diff --git "a/d/\\303\\251.py" "b/d/\\303\\251.py"\n+x\n'
-    assert grok_review.select_files(diff, limit=5) == ("", ["d/\\303\\251.py"])
+@pytest.mark.parametrize("names, expected", [
+    ('"a/d/\\303\\251.py" "b/d/\\303\\251.py"', "d/\\303\\251.py"),
+    ("a/reports b/large.py b/reports b/large.py", "reports b/large.py"),
+    ("a/old.py b/new.py", "new.py"),
+])
+def test_file_names_are_read(names, expected):
+    assert grok_review.select_files(f"diff --git {names}\n+x\n", limit=5) == ("", [expected])
 
 
 @pytest.mark.parametrize("text, secret", [
