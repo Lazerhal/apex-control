@@ -505,7 +505,7 @@ async def test_a_secret_in_claudes_own_commit_is_never_pushed(client, apx, worke
 def test_redact():
     from src.forge_worker.runner import redact
     out = redact("fatal: https://x-access-token:ghs_abcdefghij1234567890@github.com/a/b.git; "
-                 "token ghp_abcdefghijklmnop12345 Authorization: Bearer abcdef123456789 "
+                 "token ghp_abcdefghijklmnop12345 Authorization: Bearer abcdef123456789\n"
                  "password=hunter22 " + "A" * 50 + " in /home/lazerhal/forge-worktrees/worker/APX-1")
     for leaked in ("ghs_", "ghp_", "abcdef123456789", "hunter22", "A" * 50):
         assert leaked not in out, out
@@ -1068,10 +1068,62 @@ def test_secret_words_as_parts_of_a_name_are_redacted(text, secret):
     assert secret not in out, out
 
 
-def test_long_names_are_scrubbed_quickly():
+@pytest.mark.parametrize("text,expected", [
+    ("password: my long phrase", "password: [redacted]"),
+    ("DB_PASSWORD: one, two} three", "DB_PASSWORD: [redacted]"),
+    ("passphrase: one two", "passphrase: [redacted]"),
+    ("Authorization: Digest username=\"u\", response=\"r\"", "Authorization: [redacted]"),
+    ("Proxy-Authorization: Custom one two", "Proxy-Authorization: [redacted]"),
+    ("password: \"unclosed one two", "password: [redacted]"),
+    ("password: 'a' and more", "password: [redacted] and more"),
+    ("password: 'a'b c", "password: [redacted]"),
+    ("password: ghp_" + "Q" * 36 + " and more", "password: [redacted]"),
+    ("password: one two\r\nnext line", "password: [redacted]\r\nnext line"),
+    ("passphrase=one", "passphrase=[redacted]"),
+    # One word is enough after =, where other fields often follow
+    ("password=one user=bob", "password=[redacted] user=bob"),
+    # A field inside a URL's password or inside another field's value: the outer one is hidden whole
+    ("https://me:one-password:two@example.test/repo", "https://[redacted]@example.test/repo"),
+    ('{"token": "one two password: three", "a": 1}', '{"token": "[redacted]", "a": 1}'),
+    ('api_key="one two password: three" next', "api_key=[redacted] next"),
+    ("password: one token=\"two\" three", "password: [redacted]"),
+    # A quoted name, and JSON values after which other fields follow
+    ('"passphrase": one two', '"passphrase": "[redacted]"'),
+    ("{'password': one two} end", "{'password': \"[redacted]\""),
+    ('{"password": null, "a": 1}', '{"password": "[redacted]", "a": 1}'),
+    ('{"password": "one two", "a": 1}', '{"password": "[redacted]", "a": 1}'),
+    ('bad key: "password": "one two" next', 'bad key: [redacted]: "[redacted]" next'),
+    # A carriage return alone does not end a value
+    ('password="one\rtwo" next', "password=[redacted] next"),
+    ('password: "one\rtwo" next', "password: [redacted] next"),
+    ("password: one\rtwo\nnext", "password: [redacted]\nnext"),
+])
+def test_values_with_spaces_are_redacted_whole(text, expected):
+    from src.forge_worker.runner import redact
+    once = redact(f"log: {text}")
+    assert once == f"log: {expected}"
+    # Text can be redacted twice: that may hide more of the line, but never adds or breaks anything
+    assert once.startswith(redact(once))
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("run password: one two", "run password: [redacted]"),
+    ("curl -H 'Authorization: Digest one two' https://x.test",
+     "curl -H 'Authorization: [redacted]' https://x.test"),
+])
+def test_values_with_spaces_in_refused_commands_are_redacted_whole(command, expected):
+    from src.forge_worker.runner import redact_command
+    assert redact_command(f"Bash({command})") == f"Bash({expected})"
+
+
+@pytest.mark.parametrize("text", ["key-" * 800, "password" * 400, "password:" * 400,
+                                  "password: '" * 300, "token=\"" * 500, "\"token\": '" * 301,
+                                  "\"password\": '" * 301, "password: \r" * 400,
+                                  "token='" + "\\" * 3000])
+def test_long_names_are_scrubbed_quickly(text):
     from src.forge_worker.runner import scrub
     start = time.perf_counter()
-    scrub("key-" * 800)  # took over 10 seconds when tried at every - in the name
+    scrub(text)  # key- took over 10 seconds when tried at every - in the name
     assert time.perf_counter() - start < 2
 
 
