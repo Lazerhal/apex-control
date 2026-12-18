@@ -2039,6 +2039,21 @@ async def test_a_failed_cleanup_waits_before_it_is_tried_again(client, apx, work
     assert worker.cleanup_retry_at == {}
 
 
+async def test_a_cleanup_that_raises_waits_too(client, apx, worker, fakes, settings, db, monkeypatch):
+    settings.cleanup_retry_seconds = 600
+    worktree, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs("MERGED", head))
+
+    async def broken(job, pr_head):
+        raise PermissionError("no access to the record")
+    monkeypatch.setattr(worker, "cleanup", broken)
+    await worker.sync_reviews()  # does not raise
+    assert (await cr_row(db))["status"] == "merged" and "APX-1" in worker.cleanup_retry_at
+    skipped = [e for e in await worker_events(db) if e["kind"] == "forge.cleanup_skipped"]
+    assert [e["payload"]["reason"] for e in skipped] == [
+        "cleanup failed: PermissionError: no access to the record"]
+
+
 async def test_a_waiting_cleanup_does_not_hold_up_other_requests(client, apx, worker, fakes, settings,
                                                                  db):
     settings.cleanup_retry_seconds = 600

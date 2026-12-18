@@ -338,7 +338,10 @@ class Worker:
 
     async def clean_up(self, job: Job, pr_head: str | None) -> None:
         """cleanup(), logged once per new reason: a failed cleanup is retried later."""
-        problem = await self.cleanup(job, pr_head)
+        try:
+            problem = await self.cleanup(job, pr_head)
+        except OSError as e:  # must not stop the other requests' checks, and waits like any other
+            problem = f"cleanup failed: {type(e).__name__}: {e}"
         if problem is None:
             self.cleanup_problems.pop(job.key, None)
             self.cleanup_retry_at.pop(job.key, None)
