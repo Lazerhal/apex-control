@@ -27,20 +27,52 @@ EXIT_POLL_SECONDS = 0.2
 _HARMLESS_FIELD = (r"[.-]*(?:(?:co-?)?author(?:s|ed|ity)?(?:-by)?|monkeys?|turkeys?|keyboards?"
                    r"|keywords?|tokenizers?)(?![\w.-])")
 _SECRET_FIELD = (rf"(?!{_HARMLESS_FIELD})"
-                 r"[\w.-]*(?:token|passw(?:or)?d|pwd|secret|key|auth|credentials?)[\w.-]*")
+                 r"[\w.-]*(?:token|passw(?:or)?d|passphrase|pwd|secret|key|auth|credentials?)[\w.-]*")
+# Names whose value after a colon can have spaces in it: a pass phrase, Authorization: Digest ...
+_SPACED_FIELD = r"[\w.-]*(?:passw(?:or)?d|passphrase|pwd|authorization)[\w.-]*"
 # A field value: a quoted string (escapes included), or a bare word up to , } ] or a space.
 # Never one already redacted, or a second pass would leave a stray ]
-_FIELD_VALUE = r"(?![\"']?\[redacted\])(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|[^\s,}\]]+)"
+_QUOTED = r"(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*')"
+_FIELD_VALUE = rf"(?![\"']?\[redacted\])(?:{_QUOTED}|[^\s,}}\]]+)"
+# A value that can have spaces in it: quoted as a whole, else the rest of the line (which a
+# carriage return alone does not end)
+_SPACED_VALUE = rf"(?=\S)(?:{_QUOTED}(?=[\s,}}\]]|\Z)|(?:[^\r\n]|\r(?!\n))+)"
+# Fields whose value can have spaces in it. One pattern, so the text is read once from left to
+# right and the outer field wins: in token="a password: b" the token's whole value is hidden, and
+# in password: a token="b" c the whole line. As separate rules, one would cut the other's value up
+_FIELD = re.compile(
+    r"(?i)(?:"
+    # "password": x y (YAML). Not a plain JSON value such as null, which the next one hides
+    rf"(?P<named>(?P<mark>[\"']){_SPACED_FIELD}(?P=mark)[ \t]*:[ \t]*)(?![\"']?\[redacted\])"
+    rf"(?!(?:null|true|false|-?[\d.]+)\s*[,}}\]]){_SPACED_VALUE}"
+    # JSON, YAML or Python style with a quoted name: "token": "x", 'password': 'x', "apiKey":"x"
+    rf"|(?P<json>(?P<quote>[\"']){_SECRET_FIELD}(?P=quote)\s*[:=]\s*){_FIELD_VALUE}"
+    # password: x y, Authorization: Digest x. An already redacted one is left if nothing but a
+    # closing quote follows it (a header in a command, see _REDACT_COMMAND)
+    rf"|(?<![\w.-])(?P<spaced>{_SPACED_FIELD}[ \t]*:(?![ \t]*\[redacted\](?:[\"'\r\n]|\Z))[ \t]*)"
+    rf"{_SPACED_VALUE}"
+    # token="x y", apiKey: 'x y'. Not if the quotes hold the name of the next field, whose value
+    # would stay visible (bad key: "password": "x")
+    rf"|(?<![\w.-])(?P<plain>{_SECRET_FIELD}\s*[=:]\s*)(?![\"']\[redacted\])"
+    rf"(?![\"']{_SECRET_FIELD}[\"']\s*[:=]){_QUOTED}"
+    r")")
+
+
+def _hide_field(match: re.Match) -> str:
+    if name := match["named"] or match["json"]:
+        return name + '"[redacted]"'
+    return (match["spaced"] or match["plain"]) + "[redacted]"
+
 
 # What redact() hides: credentials in URLs, known token formats, and secret-looking fields
 _REDACT = (
+    # First: a password in a URL can look like a field (https://me:password:x@host)
     (re.compile(r"(\w+://)[^\s/@]+@"), r"\1[redacted]@"),
-    # JSON, YAML or Python style with a quoted name: "token": "x", 'password': 'x', "apiKey":"x"
-    (re.compile(rf"(?i)([\"'])({_SECRET_FIELD})\1(\s*[:=]\s*){_FIELD_VALUE}"), r'\1\2\1\3"[redacted]"'),
+    (_FIELD, _hide_field),
     (re.compile(r"\b(gh[pousr]_|github_pat_|glpat-|xox[abpr]-|sk-(ant-)?)[\w-]{8,}"), "[redacted]"),
     (re.compile(r"(?i)\b(bearer|token|basic)\s+[\w.~+/=-]{8,}"), r"\1 [redacted]"),
-    # The same names unquoted: token=x, password: x, apiKey: "x y" (YAML, env, logs). Tried only
-    # at the start of a name: at every - or . in it, a long one would take seconds
+    # The same names with a bare value: token=x, apiKey: x (YAML, env, logs). Tried only at the
+    # start of a name: at every - or . in it, a long one would take seconds
     (re.compile(rf"(?i)(?<![\w.-])({_SECRET_FIELD})(\s*[=:]\s*){_FIELD_VALUE}"), r"\1\2[redacted]"),
     # Long opaque strings (not paths: no / or .), e.g. an unknown token format
     (re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"), "[redacted]"),
