@@ -63,6 +63,19 @@ class Settings(BaseSettings):
             raise ValueError("APEX_TIMEZONE must be an IANA time zone name, e.g. America/Chicago") from None
         return value
 
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,
+                                   file_secret_settings):
+        """An empty DATABASE_URL in the environment counts as not set, so the one in .env is used.
+        Only that one: for others, empty has a meaning (an empty APEX_INTERNAL_KEY turns bot auth
+        off), which env_ignore_empty would lose."""
+        def environment():
+            values = env_settings()
+            if values.get("database_url") == "":
+                del values["database_url"]
+            return values
+        return init_settings, environment, dotenv_settings, file_secret_settings
+
     class Config:
         env_file = ".env"
         case_sensitive = False
