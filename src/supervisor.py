@@ -76,6 +76,8 @@ async def check_services(previous: dict, seen: dict) -> dict[str, str]:
     result = await run_command(
         ["systemctl", "show", "-p", "Id,ActiveState,NRestarts", *SERVICES], cwd="/",
         timeout=COMMAND_TIMEOUT)
+    if not result.ok:
+        raise RuntimeError("no answer from systemctl")
     units = {}
     for block in result.out.split("\n\n"):
         values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
@@ -131,7 +133,7 @@ async def check_screens(previous: dict, seen: dict) -> dict[str, str]:
             mark = hashlib.sha256(question[0].encode()).hexdigest()
             seen["question"] = mark
             if previous.get("question") == mark:
-                problems[f"question:{name}"] = f"{label} is waiting for an answer to a question"
+                problems[f"question:{mark}"] = f"{label} is waiting for an answer to a question"
     return problems
 
 
@@ -199,6 +201,8 @@ async def find_problems(previous: dict, database_url: str) -> tuple[dict[str, st
             logger.error("The check of %s failed: %s", name, type(found).__name__)
             found = {f"check:{name}": f"The supervisor could not check the {name}"}
             unseen += PROBLEMS_OF[name]
+            if name == "screens" and "question" in previous:
+                seen.setdefault("question", previous["question"])
         problems.update(found)
     if "database" in problems:
         unseen += ["building:", "queue"]

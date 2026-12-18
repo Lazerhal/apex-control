@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from src import supervisor
+from src.forge_worker.runner import CommandResult
 from tests.conftest import TELEGRAM_TOKEN
 
 FAKE = """#!{python}
@@ -344,6 +345,47 @@ async def test_a_broken_check_does_not_end_its_problems(world, monkeypatch):
         assert await world.round() == [
             "⚠️ APEX needs a look:\n• The supervisor could not check the services"]
     assert json.loads(world.state_file.read_text())["restarts"]["apex-bot"] == 5
+
+
+async def test_no_answer_about_the_services(world, monkeypatch):
+    world.units["apex-api"] = {"NRestarts": "7"}
+    await world.round()
+    real = supervisor.run_command
+
+    async def timed_out(args, **options):
+        if "Id,ActiveState,NRestarts" in args:
+            return CommandResult(-1, "", "systemctl timed out")
+        return await real(args, **options)
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor, "run_command", timed_out)
+        assert await world.round() == [
+            "⚠️ APEX needs a look:\n• The supervisor could not check the services"]
+    assert await world.round() == ["✅ Over now:\n• The supervisor could not check the services"]
+
+
+async def test_a_question_outlasts_a_broken_check(world, monkeypatch):
+    world.screens["apex-forge"] = QUESTION
+    await world.round()
+    assert len(await world.round()) == 1
+
+    async def broken(previous, seen):
+        raise OSError
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor, "check_screens", broken)
+        await world.round()
+    assert await world.round() == ["✅ Over now:\n• The supervisor could not check the screens"]
+
+
+async def test_a_new_question_is_told_after_a_failed_message(world):
+    world.screens["apex-forge"] = QUESTION
+    await world.round()
+    await world.round()
+    world.screens["apex-forge"] = QUESTION.replace("secret", "other")
+    world.telegram_status = 500
+    await world.round()
+    world.telegram_status = 200
+    [text] = await world.round()
+    assert "needs a look:\n• Forge is waiting" in text and "Over now:\n• Forge is waiting" in text
 
 
 async def test_state_that_cannot_be_saved(world, monkeypatch):
