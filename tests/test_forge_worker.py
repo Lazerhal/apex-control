@@ -65,6 +65,9 @@ if sys.argv[1:3] == ["api", "graphql"]:  # like gh: null and exit 1 for a PR tha
     asked = re.findall(r"p(\\d+): pullRequest\\(number: \\1\\)", sys.argv[-1])
     print(json.dumps({{"data": {{"repository": {{"p" + n: known.get(n) for n in asked}}}}}}))
     sys.exit(0 if all(n in known for n in asked) else 1)
+if sys.argv[1:3] == ["repo", "view"]:
+    print(plan.get("visibility", "PUBLIC"))
+    sys.exit(plan.get("view_exit", 0))
 if sys.argv[1:3] == ["pr", "create"]:
     sys.stdout.write(plan.get("create_out", "https://github.com/Lazerhal/apex-control/pull/7\\n"))
     sys.stderr.write(plan.get("create_err", ""))
@@ -780,7 +783,7 @@ async def test_pr_lookup_failure(client, apx, worker, fakes, db):
     await failed_with(db, "could not look up the PR", "rate limited")
 
 
-@pytest.mark.parametrize("model", ["nemotron", "local"])
+@pytest.mark.parametrize("model", ["local"])  # nemotron: see test_forge_lite.py
 async def test_other_models_not_yet_supported(client, apx, worker, fakes, settings, db, model):
     await new_cr(client, model=model)
     assert await worker.run_once() is True
@@ -818,12 +821,11 @@ async def test_a_failure_before_claude_is_logged_with_its_reason(client, worker,
                      "to work from"]
 
 
-@pytest.mark.parametrize("model", ["nemotron"])
-async def test_an_unsupported_model_is_logged(client, apx, worker, caplog, model):
+async def test_an_unsupported_model_is_logged(client, apx, worker, caplog):
     caplog.set_level(logging.INFO, logger="src.forge_worker")
-    await new_cr(client, model=model)
+    await new_cr(client, model="local")
     await worker.run_once()
-    assert "Forge job APX-1 failed: model nemotron is not supported" in caplog.text
+    assert "Forge job APX-1 failed: model 'local' is not yet supported" in caplog.text
 
 
 async def test_project_without_local_path(client, worker, fakes, db):

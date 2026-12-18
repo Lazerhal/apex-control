@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from src.db.models import ChangeRequest, Handoff, Project
 from src.events import emit
-from src.forge_rules import FINISHED, can_transition
+from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
+from src.forge_worker import lite
 from src.forge_worker.runner import (ClaudeRun, CommandResult, redact, redact_command, run_claude,
                                      run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
@@ -31,7 +32,8 @@ SOURCE = "forge_worker"
 ACTOR = "forge-worker"
 # Held while a job runs, so two workers never build at the same time
 LOCK_KEY = 0x464F524745  # "FORGE"
-SUPPORTED_MODELS = frozenset({"claude"})
+LITE_MODEL = "nemotron"  # built by Forge Lite (see lite.py), not by Claude Code
+SUPPORTED_MODELS = frozenset({"claude", LITE_MODEL})
 MAX_ERROR_LENGTH = 4000
 MAX_CLAUDE_MD_LENGTH = 50_000
 # The only MCP configuration Claude gets: no servers
@@ -62,6 +64,7 @@ PR_URL = re.compile(r"https://[^\s/@]+/[^\s@]+/pull/(\d+)")
 MARKDOWN_LEAD = re.compile(r"^(#+\s+|[-*+>]\s+|\d+[.)]\s+)+")
 MARKDOWN_INLINE = re.compile(r"\*\*|__|`")
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
+LITE_CO_AUTHOR = "Assisted-by: NVIDIA Nemotron (OpenCode)"
 # Requests whose PR may still be open, and what a finished PR makes of them
 PR_OPEN_STATUSES = ("review", "approved")
 # git branch -D's report of the commit it deleted: "Deleted branch forge/APX-1 (was 1a2b3c4)."
@@ -104,6 +107,14 @@ class Job:
     # This attempt made the worktree (git worktree add worked), so what is uncommitted in it is
     # this build's alone
     worktree_made: bool = False
+
+    @property
+    def lite(self) -> bool:
+        return self.model == LITE_MODEL
+
+    @property
+    def builder(self) -> str:
+        return "Forge Lite" if self.lite else "Claude Code"
 
     def payload(self, **extra) -> dict:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
@@ -468,9 +479,12 @@ class Worker:
             # this retry and every later one, until someone clears them
             cr.turns_used = 0
             if cr.model not in SUPPORTED_MODELS:
+                error = f"model '{cr.model}' is not yet supported by the Forge worker"
+            else:
+                # The API checked this too, but the project's key can have changed since
+                error = model_refusal(cr.model, project.key)
+            if error:
                 job.status = "failed"
-                error = (f"model '{cr.model}' is not yet supported by the Forge worker "
-                         "(Forge Lite comes in a later release)")
                 cr.finished_at = datetime.now(timezone.utc)
             else:
                 cr.branch, cr.worktree_path = job.branch, str(job.worktree)
@@ -478,7 +492,7 @@ class Worker:
             await session.commit()
         logger.info("Forge job %s claimed (model %s)", job.key, job.model)
         if error:
-            logger.warning("Forge job %s failed: model %s is not supported", job.key, job.model)
+            logger.warning("Forge job %s failed: %s", job.key, error)
         await self.status_event(job, "queued", job.status)
         if error:
             await self.event("forge.job_failed", job, "error", error=error)
@@ -492,12 +506,16 @@ class Worker:
     async def build(self, job: Job) -> None:
         run_rules = None
         try:
-            rules, problem = self.load_rules()
+            # Forge Lite runs no commands, so the rules for them are not its concern
+            rules, problem = ({}, None) if job.lite else self.load_rules()
             if problem or (problem := await self.prepare_worktree(job)):
                 await self.finish(job, "failed", problem)
                 return
             await self.event("forge.worktree_created", job, branch=job.branch,
                              worktree_path=str(job.worktree), base=f"origin/{job.base_branch}")
+            if job.lite:
+                await self.build_lite(job)
+                return
             claude_md, problem = self.read_claude_md(job.worktree)
             if problem:
                 await self.finish(job, "failed", problem)
@@ -535,6 +553,92 @@ class Worker:
         finally:
             if run_rules is not None:
                 run_rules.unlink(missing_ok=True)
+
+    async def build_lite(self, job: Job) -> None:
+        """The part of build() from the new worktree on, for Forge Lite. Its failures are
+        recorded by build(). No npm ci: it cannot run anything that would need it."""
+        problem = await self.lite_repo_problem(job) or await self.lite_setup_problem()
+        rules, key = "", ""
+        if not problem:
+            rules, problem = self.read_claude_md(job.worktree)
+        if not problem:
+            key, problem = lite.read_key(self.settings.lite_key_file)
+        if not problem and (status := await self.current_status(job)) != "building":
+            problem = f"the request became {status} before Forge Lite started"
+        if problem:
+            await self.finish(job, "failed", problem)
+            return
+        s = self.settings
+        args = lite.opencode_command(lite.find_program(s.bwrap_bin), lite.find_program(s.lite_bin),
+                                     job.worktree)
+        logger.info("Forge job %s: starting Forge Lite (%s) in %s on %s", job.key, s.lite_model,
+                    job.worktree, job.branch)
+        run = lite.LiteRun(max_turns=s.max_turns, key=key)
+        try:
+            await run_claude(args, lite.prompt(job.key, job.project_key, job.text, rules),
+                             str(job.worktree), s.timeout_minutes * 60,
+                             watch=lambda: lite.watch(run, self.wait_until_not_building(job)), run=run,
+                             env=lite.environment(lite.config(s.lite_model, s.max_turns), key))
+        finally:
+            # Also when the worker is stopping: a later poll runs git in this worktree
+            if nested := lite.remove_nested_git(job.worktree):
+                run.problem = f"it made {', '.join(nested)[:200]}, which the worker removed"
+        await self.event("forge.lite_finished", job, "ok" if run.succeeded else "error",
+                         model=s.lite_model, turns_used=run.turns, timed_out=run.timed_out,
+                         stopped_because=run.stopped, exit_code=run.exit_code)
+        await self.conclude(job, run)
+
+    async def lite_repo_problem(self, job: Job) -> str | None:
+        """Why this checkout may not be sent to an outside model, or None. Going by the project's
+        key is not enough: its local_path can point to any repo."""
+        cwd, repo = str(job.worktree), PUBLIC_REPOS.get(job.project_key)
+        origin = await self.run_git("remote", "get-url", "--all", "origin", cwd=cwd)
+        if not repo or not origin.ok or origin.out.strip().removesuffix(".git") != repo.removesuffix(".git"):
+            return f"Forge Lite only works on public repos, and origin is not {job.project_key}'s public one"
+        seen = await run_command([self.settings.gh_bin, "repo", "view", repo, "--json", "visibility",
+                                  "--jq", ".visibility"], cwd, self.settings.command_timeout_seconds,
+                                 gh_config=self.settings.gh_config_dir)
+        if not seen.ok:
+            return f"could not check with gh that {repo} is public: {seen.message()}"
+        if seen.out.strip() != "PUBLIC":
+            return f"Forge Lite only works on public repos, and GitHub does not say {repo} is public"
+        # OpenCode follows symlinks, also to what the sandbox holds outside the worktree
+        files = await self.run_git("ls-files", "--stage", cwd=cwd)
+        if not files.ok:
+            return f"git ls-files failed (exit {files.code}): {files.message()}"
+        if any(line.startswith("120000 ") for line in files.out.splitlines()):
+            return "the project has symlinks, which Forge Lite does not work with"
+        return None
+
+    async def lite_setup_problem(self) -> str | None:
+        """Why OpenCode cannot be used, or None. Checked for each request, not when the worker
+        starts: requests for Claude do not need it."""
+        s = self.settings
+        for name in (s.bwrap_bin, s.lite_bin):
+            if not lite.find_program(name):
+                return f"{name} is not installed (see Forge Lite in the README)"
+        found = await run_command([s.lite_bin, "--version"], str(Path.home()), s.command_timeout_seconds,
+                                  gh_config=self.no_login)
+        if not found.ok:
+            return f"{s.lite_bin} --version failed: {found.message()}"
+        if found.out.strip() != lite.OPENCODE_VERSION:
+            return (f"OpenCode is version {scrub(found.out.strip())[:50]!r}, but Forge Lite's limits were "
+                    f"only tested with {lite.OPENCODE_VERSION} (see Forge Lite in the README)")
+        return None
+
+    async def lite_change_problem(self, job: Job, run: lite.LiteRun, outgoing: set[str]) -> str | None:
+        """Why Forge Lite's staged changes may not be published, or None."""
+        if not_its_own := sorted(name for name in outgoing if name and not lite.may_change(name)):
+            return (f"Forge Lite changed files it may not: {', '.join(not_its_own[:10])}; nothing was "
+                    f"committed or pushed. It may only change {lite.ALLOWED_TEXT}. Queue the request "
+                    "for Claude instead")
+        staged = await self.run_git("diff", "--cached", "--text", cwd=str(job.worktree))
+        if not staged.ok:
+            return f"git diff failed (exit {staged.code}): {staged.message()}"
+        if run.key in staged.out:
+            return (f"the changes hold the NVIDIA key; nothing was committed or pushed. Remove {job.worktree} "
+                    "by hand and replace the key")
+        return None
 
     async def run_git(self, *args: str, cwd: str) -> CommandResult:
         """Every git call on a project. With the worker's own GitHub login, only those that may
@@ -988,7 +1092,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         if run.hit_turn_cap:
             problems.append(f"hit the turn cap ({s.max_turns} turns) before finishing")
         if not problems and not run.succeeded:
-            problems.append(f"Claude Code failed (exit code {run.exit_code}): {run.summary}")
+            problems.append(f"{job.builder} failed (exit code {run.exit_code}): {run.summary}")
         # A refused Bash command does not fail the request: Claude went on without it, and the
         # PR lists it. Refusing a commit, push or PR is expected: the worker does those itself.
         # Any other refused tool (an edit, a read, a fetch) still fails it, as before.
@@ -1080,11 +1184,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         staged = await self.run_git("diff", "--cached", "--name-only", "-z", cwd=cwd)
         ahead = await self.run_git("rev-list", "--count", f"origin/{job.base_branch}..HEAD", cwd=cwd)
         if not staged.ok or not ahead.ok:
-            return f"could not see what Claude Code changed: {(staged if not staged.ok else ahead).message()}"
+            return f"could not see what {job.builder} changed: {(staged if not staged.ok else ahead).message()}"
         files = [name for name in staged.out.split("\0") if name]
         # Claude should not commit, but a commit it made some other way is still its work
         if not files and ahead.out.strip() == "0":
-            return f"Claude Code finished without changing any files: {run.summary}"
+            return f"{job.builder} finished without changing any files: {run.summary}"
         # Every file any outgoing commit touches, not only the end result: a file added in one
         # commit and removed in the next would still be pushed
         committed = await self.run_git("log", "--format=", "--name-only", "-z",
@@ -1095,8 +1199,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         if blocked := sorted(name for name in outgoing if name and DO_NOT_COMMIT.search(name)):
             return (f"refusing to commit or push files that look like secrets: {', '.join(blocked)}; "
                     f"nothing was committed or pushed. Check {job.worktree} by hand")
+        if job.lite and (problem := await self.lite_change_problem(job, run, outgoing)):
+            return problem
         title = self.title(job, run)
-        if files and (problem := await self.git("commit", "-q", "-m", title, "-m", CO_AUTHOR, cwd=cwd)):
+        if files and (problem := await self.git(
+                "commit", "-q", "-m", title, "-m", LITE_CO_AUTHOR if job.lite else CO_AUTHOR, cwd=cwd)):
             return problem
         if self.settings.gh_config_dir:
             # Git LFS uploads the real content in a pre-push hook, and hooks are off with the own
@@ -1116,12 +1223,16 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
             f"\n- ... and {len(files) - 50} more" if len(files) > 50 else "")
         # Refused commands first: a refused build or test run means the change is untested
+        untested = ("**Nothing was run**: Forge Lite cannot run commands, so the checks on this PR are "
+                    "the change's first test.\n\n" if job.lite else "")
+        made_with = (f"OpenCode and NVIDIA Nemotron (`{self.settings.lite_model}`)" if job.lite
+                     else "[Claude Code](https://claude.com/claude-code)")
         body = (f"Forge change request {job.key}.\n\n{self.install_section(job.install_problems)}"
-                f"{self.refused_section(refused or [])}"
+                f"{self.refused_section(refused or [])}{untested}"
                 f"## The request\n\n{job.text}\n\n"
-                f"## What Claude Code did\n\n{run.summary or '(no summary)'}\n\n"
+                f"## What {job.builder} did\n\n{run.summary or '(no summary)'}\n\n"
                 f"## Files committed by the worker\n\n{listed or '(committed by Claude)'}\n\n"
-                "🤖 Built by the Forge worker with [Claude Code](https://claude.com/claude-code)")
+                f"🤖 Built by the Forge worker with {made_with}")
         # A file, not --body: a long request would pass the argument size limit
         fd, body_file = tempfile.mkstemp(prefix="forge-pr-body-", suffix=".md")
         try:

@@ -125,8 +125,28 @@ async def test_forge_queues_a_change_request(api, apx, db):
     assert (row["status"], row["text"]) == ("queued", "Add one line to README.md\nKeep it short.")
 
 
+async def test_forge_lite_queues_for_nemotron(api, apx, db):
+    from src.telegram_bot import bot
+    update, replies = message("/forge Lite apx Fix a typo\nin README.md")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["APX-1 queued for Forge Lite"]
+    row = await db.fetchrow("select model, text from change_requests")
+    assert (row["model"], row["text"]) == ("nemotron", "Fix a typo\nin README.md")
+
+
+async def test_forge_lite_is_refused_for_a_private_repo(api, client, db):
+    from src.telegram_bot import bot
+    res = await client.post("/api/projects", json={"name": "Private", "type": "saas", "key": "GGD"})
+    assert res.status_code == 201, res.text
+    update, replies = message("/forge lite GGD Fix a typo")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert "may only be used on public repos" in replies[0]
+    assert await db.fetchval("select count(*) from change_requests") == 0
+
+
 @pytest.mark.parametrize("text", ["/forge", "/forge APX", "/forge APX   ", "/forge ZZZ Add a thing",
-                                  "/forge not-a-key Add a thing"])
+                                  "/forge not-a-key Add a thing", "/forge lite", "/forge lite APX",
+                                  "/forge lite ZZZ Add a thing"])
 async def test_forge_usage(api, apx, db, text):
     from src.telegram_bot import bot
     update, replies = message(text)

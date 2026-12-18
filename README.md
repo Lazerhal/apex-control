@@ -156,7 +156,8 @@ Setup, once: install Grok Build and sign in (`grok login`), turn off training on
 Takes queued change requests oldest first, one at a time. For `model=claude` it makes a
 worktree and `forge/<KEY>-<n>` branch from fresh `origin/<primary branch>`, runs `claude -p` in
 it under the rules in `~/repos/.claude/settings.json`, and moves the request to `review` when a
-PR is open or `failed` with the reason. `nemotron` and `local` are not supported yet.
+PR is open or `failed` with the reason. `nemotron` goes to [Forge Lite](#forge-lite) instead of
+Claude. `local` is not supported yet.
 
 Before fetching, the worker checks the project's `primary_branch` against origin's default
 branch (`git ls-remote --symref origin HEAD`) and fails the request, naming both, if they differ.
@@ -208,7 +209,8 @@ branch, but only with its ownership record, on the right branch, with a clean wo
 branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and tries again on
 later polls (every 10 minutes, `FORGE_CLEANUP_RETRY_SECONDS`) until the ownership record is gone.
 
-From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), `/forge
+From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), `/forge lite <KEY>
+<request>` (the same, for Forge Lite), `/forge
 status` (the last 5) and `/forge cancel <KEY-n>` (cancels a queued or building request through
 the API and replies with its new status; a running build is stopped by the worker; one that
 reached review is left alone). It tells Hunter when a request moves to `building`, `review` (with the PR
@@ -225,6 +227,47 @@ record. Uncommitted changes are discarded only when the worker saw the request e
 build (a cancel that stopped it); a dirty worktree kept from an earlier failed attempt stays. A
 branch with commits not on `origin/<primary branch>` is never deleted. Whatever is left is logged
 once; remove it by hand.
+
+### Forge Lite
+
+Requests with `model=nemotron` (`/forge lite APX Fix the typos in the README`) are built by
+[OpenCode](https://opencode.ai) with NVIDIA's free Nemotron, for docs, tests and small fixes. The
+queue, worktree, branch, commit, PR and your approval are the same as for Claude.
+
+An outside model gets public code only. Before it starts, the worker checks that the project's key
+is in `PUBLIC_REPOS` (`src/forge_rules.py`), that the checkout's `origin` is that repo, and that
+GitHub says it is public. It sends the request's text, the repo's `CLAUDE.md` and whatever files
+OpenCode opens; not the project's handoff. **Don't put anything private in a `/forge lite`
+request.**
+
+What holds it in, the strongest first:
+
+- A bubblewrap sandbox with the system's programs and the request's worktree, and nothing else: no
+  home folder, other repos or `.env`. The worktree's `.git` is read-only. The network is open, as
+  OpenCode needs it.
+- OpenCode offers the model five tools: read, glob, grep, edit and write. No shell, web or
+  subagents. So it cannot run tests; the PR says so, and the PR's checks are the first test.
+- The worker then refuses to commit if it changed anything but docs and the few code files named in
+  `CODE_FILES` (`src/forge_worker/lite.py`): the API's simplest routes and their tests. Add a file
+  there only if no safety rule depends on it and the PR's checks test it. Queue the rest for Claude.
+- It also refuses if the NVIDIA key turns up in the changes.
+
+The limits are only tested with the OpenCode version in `lite.py`, so the worker refuses any other.
+To move to a new one: install it, change `OPENCODE_VERSION`, and run `tests/test_forge_lite.py` on
+this PC. The tests that run the real sandbox and OpenCode are skipped in CI.
+
+Needs, once:
+
+```sh
+sudo apt install bubblewrap ripgrep   # without ripgrep, OpenCode downloads its own for every run
+npm install -g opencode-ai@1.19.6
+# An NVIDIA key of its own, not Scout's, alone in this file
+chmod 600 ~/.config/apex/forge-lite-nvidia.key
+```
+
+If something is missing, only Forge Lite requests fail, with the reason; Claude's go on.
+
+### Claude Code version and install
 
 Requires Claude Code **2.1.259 or newer** (`claude --version`), the first with
 `--permission-prompts none`. The worker checks the version on start and refuses to start

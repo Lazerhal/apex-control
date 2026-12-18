@@ -162,10 +162,12 @@ def child_env(path_first: str | None = None, gh_config: Path | None = None) -> d
 
 
 async def _spawn(args: list[str], cwd: str, stdin, path_first: str | None = None,
-                 gh_config: Path | None = None) -> asyncio.subprocess.Process:
+                 gh_config: Path | None = None,
+                 env: dict[str, str] | None = None) -> asyncio.subprocess.Process:
+    """env: the child's whole environment, instead of child_env()'s."""
     # Its own process group, so a timeout stops everything it started too
     return await asyncio.create_subprocess_exec(
-        *args, cwd=cwd, env=child_env(path_first, gh_config), stdin=stdin,
+        *args, cwd=cwd, env=child_env(path_first, gh_config) if env is None else env, stdin=stdin,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
         limit=LINE_LIMIT)
 
@@ -285,10 +287,12 @@ class ClaudeRun:
 
 async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
                      watch: Callable[[], Awaitable[str]] | None = None,
-                     gh_config: Path | None = None) -> ClaudeRun:
-    """Runs Claude Code until it exits, the timeout passes, or watch() returns (with the reason)."""
-    run = ClaudeRun()
-    proc = await _spawn(args, cwd, asyncio.subprocess.PIPE, gh_config=gh_config)
+                     gh_config: Path | None = None, run: ClaudeRun | None = None,
+                     env: dict[str, str] | None = None) -> ClaudeRun:
+    """Runs Claude Code until it exits, the timeout passes, or watch() returns (with the reason).
+    Forge Lite runs OpenCode with it too: run then reads its output, and env is all it gets."""
+    run = ClaudeRun() if run is None else run
+    proc = await _spawn(args, cwd, asyncio.subprocess.PIPE, gh_config=gh_config, env=env)
 
     async def send_prompt():
         try:

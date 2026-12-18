@@ -28,6 +28,12 @@ class WorkerSettings(BaseSettings):
     claude_model: str = ""  # empty: Claude Code's default
     max_turns: int = Field(40, ge=1, le=500)
     timeout_minutes: float = Field(45, gt=0)
+    # Forge Lite (requests for the model nemotron): OpenCode in a bubblewrap sandbox
+    lite_bin: str = "opencode"
+    bwrap_bin: str = "bwrap"
+    lite_model: str = "nvidia/nemotron-3-ultra-550b-a55b"  # as NVIDIA's API names it
+    # Holds only the NVIDIA key, mode 600. Its own key, not Scout's
+    lite_key_file: Path = Path.home() / ".config" / "apex" / "forge-lite-nvidia.key"
     poll_seconds: float = Field(10, gt=0)
     # How long a worktree or branch that could not be cleaned up is left before the next try
     cleanup_retry_seconds: float = Field(600, ge=0)
@@ -40,6 +46,11 @@ class WorkerSettings(BaseSettings):
     def absolute_gh_config_dir(cls, value):
         # An empty path would mean the current folder
         return Path(value).expanduser().resolve() if value and str(value).strip() else None
+
+    @field_validator("lite_key_file")
+    @classmethod
+    def expand_lite_key_file(cls, value: Path) -> Path:
+        return value.expanduser()  # systemd leaves a ~ in an EnvironmentFile as it is
 
     @field_validator("worktree_root")
     @classmethod
