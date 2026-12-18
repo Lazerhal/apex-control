@@ -52,7 +52,7 @@ FAKE_GH = """#!{python}
 import json, os, pathlib, sys
 here = pathlib.Path(__file__).parent
 plan = json.loads((here / "gh_plan.json").read_text())
-call = {{"argv": sys.argv[1:], "cwd": os.getcwd()}}
+call = {{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}}
 if "--body-file" in sys.argv:
     call["body"] = pathlib.Path(sys.argv[sys.argv.index("--body-file") + 1]).read_text()
 with open(here / "gh_calls.jsonl", "a") as f:
@@ -76,7 +76,7 @@ here = pathlib.Path(__file__).parent
 plan_file = here / "npm_plan.json"
 plan = json.loads(plan_file.read_text()) if plan_file.exists() else {{}}
 with open(here / "npm_calls.jsonl", "a") as f:
-    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
+    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
 if plan.get("exit") and pathlib.Path.cwd().name in plan.get("fail_in", [pathlib.Path.cwd().name]):
     sys.stderr.write(plan.get("stderr", "npm ERR! lockfile out of date"))
     sys.exit(plan["exit"])
@@ -1694,6 +1694,93 @@ async def test_the_worker_refuses_to_start_with_an_old_claude(settings, fakes, m
     monkeypatch.setattr(Worker, "run_forever", never)
     assert await main_module.main() == main_module.EXIT_BAD_SETUP
     assert "2.1.100 is too old" in caplog.text
+
+
+# ── The worker's own GitHub login ─────────────────────────────────
+
+FAKE_GIT = """#!{python}
+import json, os, pathlib, sys
+with open(pathlib.Path(__file__).parent / "git_calls.jsonl", "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "gh": os.environ.get("GH_CONFIG_DIR")}}) + "\\n")
+os.execvp("git", ["git", *sys.argv[1:]])
+"""
+
+
+async def build_and_merge(client, settings, engine, fakes, repo, db):
+    """Runs one request from queued to merged; returns the GH_CONFIG_DIR each command got."""
+    (fakes.bin / "git").write_text(FAKE_GIT.format(python=sys.executable))
+    (fakes.bin / "git").chmod(0o755)
+    push_files(repo, {".gitignore": "node_modules/\n", "package-lock.json": "{}"})
+    worker = Worker(settings.model_copy(update={"git_bin": str(fakes.bin / "git")}), engine)
+    _, head = await built_into_review(client, worker, settings, db)
+    fakes.gh(prs=prs("MERGED", head))
+    await worker.run_once()
+    assert (await cr_row(db))["status"] == "merged"
+    seen = {name: {c["env"].get("GH_CONFIG_DIR") for c in fakes.calls(name)}
+            for name in ("claude", "npm", "gh")}
+    for call in fakes.calls("git"):
+        argv, no_hooks = call["argv"], call["argv"][:2] == ["-c", "core.hooksPath=/dev/null"]
+        seen.setdefault(f"git {argv[2] if no_hooks else argv[0]}", set()).add(call["gh"])
+        assert no_hooks == (call["gh"] == str(settings.gh_config_dir)), argv
+    return seen
+
+
+async def test_only_the_workers_github_calls_get_its_own_login(client, apx, settings, engine, fakes,
+                                                               repo, db, tmp_path):
+    login = tmp_path / "forge-gh"
+    seen = await build_and_merge(client, settings.model_copy(update={"gh_config_dir": login}),
+                                 engine, fakes, repo, db)
+    online = {"gh", "git fetch", "git push", "git ls-remote", "git worktree"}
+    assert online | {"claude", "npm", "git commit", "git branch", "git status"} <= set(seen)
+    for command, folders in seen.items():
+        assert folders == {str(login) if command in online else "/dev/null/no-gh-login"}, command
+
+
+async def test_a_push_hook_never_runs_with_the_own_login(client, apx, settings, engine, fakes, repo,
+                                                         db, tmp_path):
+    hook = repo["local"] / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ntouch {tmp_path / 'hook-ran'}\n")
+    hook.chmod(0o755)
+    own = settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"})
+    await built_into_review(client, Worker(own, engine), settings, db)
+    assert not (tmp_path / "hook-ran").exists()
+
+
+@pytest.mark.parametrize("url", ["git@github.com:Lazerhal/apex-control.git",
+                                 "ssh://git@github.com/Lazerhal/apex-control.git"])
+async def test_an_ssh_remote_is_refused_with_an_own_login(client, apx, settings, engine, repo, db,
+                                                          tmp_path, url):
+    git("remote", "set-url", "--push", "origin", url, cwd=repo["local"])
+    own = settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"})
+    await new_cr(client)
+    await Worker(own, engine).run_once()
+    await failed_with(db, "origin is an SSH remote")
+
+
+async def test_without_an_own_login_gh_keeps_its_default(client, apx, settings, engine, fakes, repo,
+                                                         db, monkeypatch):
+    monkeypatch.setenv("GH_CONFIG_DIR", "/from/the/service")  # not passed on, as before
+    seen = await build_and_merge(client, settings, engine, fakes, repo, db)
+    assert set().union(*seen.values()) == {None}
+
+
+async def test_an_own_login_must_have_a_token(settings, engine, fakes, tmp_path):
+    fakes.gh(exit=1, err="no oauth token found")
+    assert await Worker(settings, engine).github_login_problem() is None  # no own login: not asked
+    assert fakes.calls("gh") == []
+    worker = Worker(settings.model_copy(update={"gh_config_dir": tmp_path / "forge-gh"}), engine)
+    assert "no gh login in" in await worker.github_login_problem()
+    fakes.gh()
+    assert await worker.github_login_problem() is None
+    assert fakes.calls("gh")[-1]["env"]["GH_CONFIG_DIR"] == str(tmp_path / "forge-gh")
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("", None), ("  ", None), ("~/forge-gh", Path.home() / "forge-gh")])
+def test_gh_config_dir_setting(monkeypatch, value, expected):
+    monkeypatch.setenv("FORGE_GH_CONFIG_DIR", value)
+    assert WorkerSettings(database_url=DATABASE_URL).gh_config_dir == expected
 
 
 def test_worker_imports_without_the_apps_settings(tmp_path):

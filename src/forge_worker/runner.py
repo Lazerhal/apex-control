@@ -5,6 +5,7 @@ import os
 import re
 import signal
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Awaitable, Callable
 
 # The only environment variables a child process gets: never the worker's own settings
@@ -114,23 +115,27 @@ def redact_command(text: str) -> str:
     return text if len(text) <= MAX_COMMAND else text[:MAX_COMMAND - 4] + "...)"
 
 
-def child_env(path_first: str | None = None) -> dict[str, str]:
+def child_env(path_first: str | None = None, gh_config: Path | None = None) -> dict[str, str]:
     """path_first: a folder put at the front of PATH, e.g. so npm's #!/usr/bin/env node finds
-    the node installed next to it."""
+    the node installed next to it. gh_config: the folder gh reads its GitHub login from, and so
+    git too, where gh is its credential helper; None: gh's own default."""
     env = {name: os.environ[name] for name in PASSED_ENV if name in os.environ}
     if path_first:
         env["PATH"] = os.pathsep.join(p for p in (path_first, env.get("PATH")) if p)
+    if gh_config:
+        env["GH_CONFIG_DIR"] = str(gh_config)
     # Nothing may wait for a person to type a password or answer a prompt
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
     return env
 
 
-async def _spawn(args: list[str], cwd: str, stdin,
-                 path_first: str | None = None) -> asyncio.subprocess.Process:
+async def _spawn(args: list[str], cwd: str, stdin, path_first: str | None = None,
+                 gh_config: Path | None = None) -> asyncio.subprocess.Process:
     # Its own process group, so a timeout stops everything it started too
     return await asyncio.create_subprocess_exec(
-        *args, cwd=cwd, env=child_env(path_first), stdin=stdin, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LINE_LIMIT)
+        *args, cwd=cwd, env=child_env(path_first, gh_config), stdin=stdin,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+        limit=LINE_LIMIT)
 
 
 def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
@@ -169,9 +174,9 @@ class CommandResult:
         return scrub(self.err.strip() or self.out.strip())[-1000:] or f"exit code {self.code}"
 
 
-async def run_command(args: list[str], cwd: str, timeout: float,
-                      path_first: str | None = None) -> CommandResult:
-    proc = await _spawn(args, cwd, asyncio.subprocess.DEVNULL, path_first)
+async def run_command(args: list[str], cwd: str, timeout: float, path_first: str | None = None,
+                      gh_config: Path | None = None) -> CommandResult:
+    proc = await _spawn(args, cwd, asyncio.subprocess.DEVNULL, path_first, gh_config)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
@@ -247,10 +252,11 @@ class ClaudeRun:
 
 
 async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
-                     watch: Callable[[], Awaitable[str]] | None = None) -> ClaudeRun:
+                     watch: Callable[[], Awaitable[str]] | None = None,
+                     gh_config: Path | None = None) -> ClaudeRun:
     """Runs Claude Code until it exits, the timeout passes, or watch() returns (with the reason)."""
     run = ClaudeRun()
-    proc = await _spawn(args, cwd, asyncio.subprocess.PIPE)
+    proc = await _spawn(args, cwd, asyncio.subprocess.PIPE, gh_config=gh_config)
 
     async def send_prompt():
         try:

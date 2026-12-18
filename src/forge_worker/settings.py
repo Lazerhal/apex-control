@@ -18,6 +18,10 @@ class WorkerSettings(BaseSettings):
     claude_bin: str = "claude"
     git_bin: str = "git"
     gh_bin: str = "gh"
+    # A gh config folder with the worker's own GitHub login (see the README). With it, only the
+    # worker's own GitHub calls are logged in, and gh is logged out by default for Claude and npm.
+    # Empty: everything uses the gh login of the user the worker runs as
+    gh_config_dir: Path | None = None
     # For npm ci before Claude starts. Give an absolute path if npm is not on the service's PATH
     npm_bin: str = "npm"
     npm_timeout_seconds: float = Field(600, gt=0)  # each npm ci
@@ -28,6 +32,12 @@ class WorkerSettings(BaseSettings):
     command_timeout_seconds: float = Field(300, gt=0)  # each git or gh command
     # How often a build checks whether its request was cancelled meanwhile
     status_check_seconds: float = Field(15, gt=0)
+
+    @field_validator("gh_config_dir", mode="before")
+    @classmethod
+    def absolute_gh_config_dir(cls, value):
+        # An empty path would mean the current folder
+        return Path(value).expanduser().resolve() if value and str(value).strip() else None
 
     @field_validator("worktree_root")
     @classmethod
