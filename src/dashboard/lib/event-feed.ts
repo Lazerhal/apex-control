@@ -2,6 +2,7 @@
 
 export type ApexEvent = {
   id: string;
+  seq: number;
   created_at: string;
   kind: string;
   source: string;
@@ -17,19 +18,23 @@ export const RETRY_MAX_MS = 30000;
 
 export type FeedStatus = 'connecting' | 'live' | 'reconnecting';
 
-// Newest first, unique by id, capped. Either list may overlap the other.
+// Newest first, unique by id, capped. Either list may overlap the other. By seq, the order the
+// events were written in: the server's clock can step backwards, so created_at cannot tell.
 export function mergeEvents(current: ApexEvent[], incoming: ApexEvent[], max = MAX_EVENTS): ApexEvent[] {
   const byId = new Map<string, ApexEvent>();
   for (const e of [...current, ...incoming]) byId.set(e.id, e);
   return [...byId.values()]
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    .sort((a, b) => b.seq - a.seq)
     .slice(0, max);
 }
 
 export function parseEvent(raw: string): ApexEvent | null {
   try {
     const data = JSON.parse(raw);
-    if (data && typeof data.id === 'string' && typeof data.created_at === 'string') return data as ApexEvent;
+    if (
+      data && typeof data.id === 'string' && typeof data.seq === 'number' &&
+      typeof data.created_at === 'string'
+    ) return data as ApexEvent;
   } catch {
     // a malformed message is ignored
   }

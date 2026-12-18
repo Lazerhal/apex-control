@@ -26,8 +26,8 @@ async def new_cr(client, project="APX", text="Add a button", **extra):
 
 
 async def forge_events(db):
-    # seq breaks ties: events written in one transaction share created_at
-    found = await db.fetch("select * from events where module = 'forge' order by created_at, seq")
+    # The order they were written in: not created_at, the clock can step backwards
+    found = await db.fetch("select * from events where module = 'forge' order by seq")
     return [{**dict(r), "payload": json.loads(r["payload"])} for r in found]
 
 
@@ -192,10 +192,13 @@ async def test_get_by_id_or_key(client, apx):
         assert (await client.get(f"{URL}/{ref}")).status_code == 404
 
 
-async def test_list_filters(client, apx, ggd):
+async def test_list_filters(client, apx, ggd, db):
     a1 = await new_cr(client, "APX")
     a2 = await new_cr(client, "APX")
     g1 = await new_cr(client, "GGD")
+    for n, cr in enumerate((a1, a2, g1)):  # set here: the clock can step back between requests
+        await db.execute("update change_requests set created_at = now() + make_interval(secs => $1) "
+                         "where key = $2", n, cr["key"])
     await move(client, a2, "planning")
     keys = lambda res: [c["key"] for c in res.json()]
     assert keys(await client.get(URL)) == ["GGD-1", "APX-2", "APX-1"]

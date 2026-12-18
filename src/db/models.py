@@ -510,8 +510,8 @@ class Event(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-    # Counts up with every insert: events in one transaction share created_at, so list newest
-    # first as (created_at, seq) descending. The id is a random UUID and cannot break the tie.
+    # Counts up with every insert: the order to list events in. Not created_at: events in one
+    # transaction share it, and the clock it comes from can step backwards.
     seq = Column(BigInteger, nullable=False, server_default=text("nextval('events_seq_seq')"))
     kind = Column(String(50), nullable=False)
     source = Column(String(30), nullable=False)
@@ -525,6 +525,7 @@ class Event(Base):
     payload = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
 
     __table_args__ = (
+        Index("idx_events_seq", "seq"),
         Index("idx_events_created_seq", "created_at", "seq"),
         Index("idx_events_project_created", "project_id", "created_at"),
         Index("idx_events_kind", "kind"),
