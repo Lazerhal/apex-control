@@ -1,0 +1,12 @@
+[Unit]
+Description=APEX supervisor (checks that APEX is running, alerts through Austin)
+
+[Service]
+Type=oneshot
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos/apex-control
+Environment=PYTHONPATH=/home/lazerhal/repos/apex-control
+ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/python -m src.supervisor
+TimeoutStartSec=300
+# It looks into the tmux sessions through their sockets in /tmp, so no PrivateTmp
+NoNewPrivileges=yes
