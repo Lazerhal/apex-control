@@ -113,6 +113,21 @@ whether the sender is the owner, and only the first word of the text (invisible 
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
 
+## Grok review
+
+    .venv/bin/python -m src.grok_review 39            # review PR #39 and post one comment
+    .venv/bin/python -m src.grok_review 39 --dry-run  # print the comment instead
+
+A second opinion from Grok Build on an open PR of this repo, run by hand before a merge. It takes a
+few minutes (a small PR about 4, at most 20). Grok gets
+the diff only (without lock files): it has no tools, files, web access, MCP servers or Claude Code
+settings, and the run is stopped if it starts with any. It never edits, pushes, approves or
+merges. PRs from forks or by anyone but the owner and the worker are refused, and so is any run if
+the repo is no longer public. It uses the gh and Grok logins of the user who runs it.
+
+Setup, once: install Grok Build and sign in (`grok login`), turn off training on your data
+(`/privacy` in Grok), and install its sandbox: `sudo apt install bubblewrap`.
+
 ## Forge worker
 
 Takes queued change requests oldest first, one at a time. For `model=claude` it makes a
