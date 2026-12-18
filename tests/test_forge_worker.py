@@ -2479,6 +2479,14 @@ async def test_one_failed_batch_does_not_hide_the_others(worker, repo, monkeypat
     assert set(failed.values()) == {"gh api graphql failed (exit 1): HTTP 502"}
 
 
+async def test_a_gh_that_cannot_start_is_reported(settings, engine, repo):
+    from types import SimpleNamespace
+    worker = Worker(settings.model_copy(update={"gh_bin": "/no/such/gh"}), engine)
+    project = SimpleNamespace(local_path=str(repo["local"]))
+    found, failed = await worker.tracked_prs(project, [PR[0]["url"]])
+    assert found == {} and "could not run gh" in failed[PR[0]["url"]]
+
+
 async def test_an_answer_gh_cannot_explain_is_reported(worker, repo, monkeypatch):
     from types import SimpleNamespace
     from src.forge_worker.runner import CommandResult
