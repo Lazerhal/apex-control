@@ -18,13 +18,14 @@ from pathlib import Path
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from src.db.models import ChangeRequest, Handoff, Project
+from src.db.models import ChangeRequest, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
 from src.forge_worker import lite
 from src.forge_worker.runner import (ClaudeRun, CommandResult, redact, redact_command, run_claude,
                                      run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
+from src.model_log import ON_A_PLAN, log_run
 
 logger = logging.getLogger(__name__)
 
@@ -533,10 +534,16 @@ class Worker:
                 return
             logger.info("Forge job %s: starting Claude Code in %s on %s", job.key, job.worktree,
                         job.branch)
-            run = await run_claude(self.claude_args(run_rules), prompt, str(job.worktree),
-                                   self.settings.timeout_minutes * 60,
-                                   watch=lambda: self.wait_until_not_building(job),
-                                   gh_config=self.no_login)
+            run, started = ClaudeRun(), time.monotonic()
+            try:
+                await run_claude(self.claude_args(run_rules), prompt, str(job.worktree),
+                                 self.settings.timeout_minutes * 60,
+                                 watch=lambda: self.wait_until_not_building(job),
+                                 gh_config=self.no_login, run=run)
+            finally:  # also when the worker is stopping
+                await self.log_model_run(job, run, started, provider="anthropic",
+                                         model=run.model or self.settings.claude_model or "claude",
+                                         routing_class=ON_A_PLAN)
             cost = (run.result or {}).get("total_cost_usd")
             await self.event("forge.claude_finished", job, "ok" if run.succeeded else "error",
                              cost_usd=cost if isinstance(cost, (int, float)) else None,
@@ -573,7 +580,7 @@ class Worker:
                                      job.worktree)
         logger.info("Forge job %s: starting Forge Lite (%s) in %s on %s", job.key, s.lite_model,
                     job.worktree, job.branch)
-        run = lite.LiteRun(max_turns=s.max_turns, key=key)
+        run, started = lite.LiteRun(max_turns=s.max_turns, key=key), time.monotonic()
         try:
             await run_claude(args, lite.prompt(job.key, job.project_key, job.text, rules),
                              str(job.worktree), s.timeout_minutes * 60,
@@ -581,8 +588,12 @@ class Worker:
                              env=lite.environment(lite.config(s.lite_model, s.max_turns), key))
         finally:
             # Also when the worker is stopping: a later poll runs git in this worktree
-            if nested := lite.remove_nested_git(job.worktree):
-                run.problem = f"it made {', '.join(nested)[:200]}, which the worker removed"
+            try:
+                if nested := lite.remove_nested_git(job.worktree):
+                    run.problem = f"it made {', '.join(nested)[:200]}, which the worker removed"
+            finally:
+                await self.log_model_run(job, run, started, provider="nvidia", model=s.lite_model,
+                                         routing_class="1.5")  # as for nemotron in src/llm.py
         await self.event("forge.lite_finished", job, "ok" if run.succeeded else "error",
                          model=s.lite_model, turns_used=run.turns, timed_out=run.timed_out,
                          stopped_because=run.stopped, exit_code=run.exit_code)
@@ -1294,6 +1305,20 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         else:
             await self.event("forge.job_failed", job, "error", error=redact(error or ""), turns_used=turns,
                              pr_url=fields.get("pr_url"))
+
+    async def log_model_run(self, job: Job, run: ClaudeRun, started: float, *, provider: str,
+                            model: str, routing_class: str) -> None:
+        """Puts the run in model_runs, next to the calls that go through LiteLLM."""
+        if not run.spawned:
+            return
+        failure = run.failure
+        await log_run(ModelRun(
+            project_id=job.project_id, task_type="forge.lite" if job.lite else "forge.build",
+            provider=provider, model=model[:100], routing_class=routing_class,
+            data_sensitivity="low" if job.lite else "high",  # Claude also gets private repos
+            duration_ms=int((time.monotonic() - started) * 1000),
+            status="failed" if failure else "ok", error=failure and failure[:200], **run.usage),
+            self.sessions)
 
     # ── Events ────────────────────────────────────────────────────
 

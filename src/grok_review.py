@@ -14,7 +14,9 @@ its instructions:
   the diff is replaced with a lookalike first.
 - Only open PRs of this public repo, from its own branches, by the authors below.
 
-Needs: gh (signed in), grok (signed in) and bubblewrap, which Grok's sandbox is built on.
+Needs: gh (signed in), grok (signed in) and bubblewrap, which Grok's sandbox is built on. To log the
+run in model_runs it also needs APEX's settings, so run it from the live folder: without them the
+review still works, and it says that the run was not logged.
 """
 import argparse
 import asyncio
@@ -25,10 +27,18 @@ import secrets
 import shutil
 import sys
 import tempfile
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from src.config import get_settings
+from src.db.models import ModelRun
 from src.forge_worker.runner import LINE_LIMIT, MAX_LOGGED, cut_text, run_command, scrub, stop
 from src.log_safety import redact_tokens
+from src.model_log import ON_A_PLAN, log_run, reported_usage
 
 REPO = "Lazerhal/apex-control"
 AUTHORS = ("Lazerhal", "LazerhalDev")
@@ -152,9 +162,9 @@ def grok_env(home: Path) -> dict[str, str]:
     return {**env, **GROK_ENV, "HOME": str(home), "GROK_HOME": own}
 
 
-async def _read_review(proc: asyncio.subprocess.Process) -> str:
+async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun) -> str:
     """Grok's answer, from its event stream. Raises, so Grok is stopped, unless the first event
-    says it has no tools."""
+    says it has no tools. Fills in the run's model, tokens and cost."""
     try:
         first = await asyncio.wait_for(_next_event(proc), START_TIMEOUT)
     except TimeoutError:
@@ -166,6 +176,8 @@ async def _read_review(proc: asyncio.subprocess.Process) -> str:
             or first.get("tools") != [] or first.get("mcp_servers") != []):
         raise ReviewError("Grok did not report that it has no tools and no MCP servers, so it was "
                           "stopped. A new version of Grok may have changed its options.")
+    if isinstance(first.get("model"), str):
+        run.model = first["model"][:100] or run.model
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
@@ -174,6 +186,8 @@ async def _read_review(proc: asyncio.subprocess.Process) -> str:
         if any("tool" in str(block.get("type")) for block in blocks or [] if isinstance(block, dict)):
             raise ReviewError("Grok used a tool although it reported none, so it was stopped.")
     result = event or {}
+    for name, value in reported_usage(result).items():
+        setattr(run, name, value)
     if result.get("subtype") != "success" or result.get("is_error"):
         raise ReviewError("Grok stopped without a review.")
     try:
@@ -200,7 +214,27 @@ async def _next_event(proc: asyncio.subprocess.Process) -> dict | None:
     return None
 
 
-async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT) -> str:
+@asynccontextmanager
+async def one_session():
+    """Not the app's sessions: those print their SQL on stdout when DEBUG is on, between the
+    review, and keep a connection open that nothing would close here."""
+    url = get_settings().database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    engine = create_async_engine(url, poolclass=NullPool)
+    try:
+        async with AsyncSession(engine) as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+def new_run() -> ModelRun:
+    return ModelRun(task_type="grok.review", provider="xai", model="grok", routing_class=ON_A_PLAN,
+                    data_sensitivity="low", status="failed", error="cut off")
+
+
+async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT, run: ModelRun | None = None) -> str:
+    """Grok's answer. run gets what is logged about it; its duration stays None if Grok never ran."""
+    run = new_run() if run is None else run
     # Grok's installer uses ~/.local/bin, which is on PATH in a login shell only
     grok = shutil.which("grok") or shutil.which("grok", path=str(Path.home() / ".local/bin"))
     for tool, found in (("grok", grok), ("bwrap", shutil.which("bwrap"))):
@@ -220,13 +254,17 @@ async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT) -> str:
                 start_new_session=True, limit=LINE_LIMIT)
         except OSError as e:
             raise ReviewError(f"Grok could not be started ({e.strerror}).") from None
+        started = time.monotonic()
         # Read alongside, or a full pipe would block Grok
         errors = asyncio.create_task(proc.stderr.read())
         try:
-            return await asyncio.wait_for(_read_review(proc), timeout)
+            answer = await asyncio.wait_for(_read_review(proc, run), timeout)
+            run.status, run.error = "ok", None
+            return answer
         except (TimeoutError, ReviewError) as e:
             reason = (f"Grok took longer than {timeout:g} seconds." if isinstance(e, TimeoutError)
                       else str(e))
+            run.error = reason[:200]  # one of this file's own sentences, nothing from Grok
             await stop(proc)
             try:
                 detail = error_end((await asyncio.wait_for(errors, EXIT_TIMEOUT)).decode(errors="replace"))
@@ -234,6 +272,7 @@ async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT) -> str:
                 detail = ""  # something Grok started still holds it open
             raise ReviewError(f"{reason} {detail}".strip()) from None
         finally:
+            run.duration_ms = int((time.monotonic() - started) * 1000)
             await stop(proc)
             errors.cancel()
 
@@ -264,7 +303,13 @@ async def review(number: int, dry_run: bool = False) -> str:
         raise ReviewError("The PR got a new commit just now. Run this again.")
     if not diff:
         raise ReviewError("There is nothing to review: the diff is empty, generated or too large.")
-    comment = build_comment(await ask_grok(build_prompt(diff)), pr["headRefOid"], left_out)
+    run = new_run()
+    try:
+        answer = await ask_grok(build_prompt(diff), run=run)
+    finally:
+        if run.duration_ms is not None:
+            await log_run(run, one_session, project_key="APX")
+    comment = build_comment(answer, pr["headRefOid"], left_out)
     # That took minutes: the PR may be closed by now, or have new commits
     now = await read_pr(number)
     check_pr(now, visibility)

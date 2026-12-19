@@ -447,7 +447,8 @@ class PowerEvent(Base):
 
 
 class ModelRun(Base):
-    """One call to a model (src/llm.py), without what went in or came out."""
+    """One call to a model, or one run of a coding tool (src/model_log.py), without what went in
+    or came out."""
     __tablename__ = "model_runs"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

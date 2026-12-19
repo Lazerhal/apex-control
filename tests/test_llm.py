@@ -157,7 +157,7 @@ async def test_an_answer_outlives_a_broken_log(caplog):
         raise OSError("down")
     llm = model(httpx.Response(200, json=ANSWER), session_factory=no_database)
     assert await ask(llm) == "Answer [1]."
-    assert "Failed to log a call to local" in caplog.text and "the question" not in caplog.text
+    assert "Failed to log a call to qwen3:14b" in caplog.text and "the question" not in caplog.text
 
 
 def test_models_match_the_router():
