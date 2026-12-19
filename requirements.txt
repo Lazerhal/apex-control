@@ -1,6 +1,7 @@
 # What the app needs to run (API, Telegram bot, migrations), at the versions apex-control runs.
 alembic==1.18.5
 anyio==4.14.1
+APScheduler==3.11.3
 asyncpg==0.31.0
 bcrypt==4.0.1
 fastapi==0.138.2
