@@ -1,0 +1,83 @@
+# LiteLLM, the model router
+
+APEX's model calls go through this, so that each one is logged with its model, tokens, time and
+cost, and one place decides which models there are. It listens on `127.0.0.1:4000` only. Do not
+publish it through the tunnel or a proxy, and do not change the port binding to `0.0.0.0`.
+
+| Name | What is behind it | For |
+|---|---|---|
+| `local` | `qwen3:14b` in Ollama on this PC | anything, private work included |
+| `nemotron` | NVIDIA's hosted Nemotron (free tier, 30 calls a minute) | non-sensitive work only |
+
+The models are in `app/config.yaml`. There are no fallbacks between them: a question for `local`
+must never end up at NVIDIA. Questions and answers are not stored or logged.
+
+APEX uses its own key, which can only chat and list those two models, with a budget of $5 a month
+(both are free today). The master key is for setup only.
+
+## Set up (once)
+
+1. Make the keys. This prints five lines: save them in Bitwarden, with the real NVIDIA key
+   filled in on the last one.
+
+   ```sh
+   for k in LITELLM_DB_PASSWORD LITELLM_SALT_KEY; do echo "$k=$(openssl rand -hex 32)"; done; for k in LITELLM_MASTER_KEY LITELLM_APEX_KEY; do echo "$k=sk-$(openssl rand -hex 32)"; done; echo "NVIDIA_API_KEY="
+   ```
+
+2. Paste the five lines into `.env` in this folder (it is not committed):
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && (umask 077 && nano .env)
+   ```
+
+3. Let containers reach Ollama. It listens on this PC's `127.0.0.1`, which containers can't
+   reach; this puts it on a socket file that only leads there:
+
+   ```sh
+   cd ~/repos/apex-control && sudo cp infra/apex-ollama.socket infra/apex-ollama.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-ollama.socket
+   ```
+
+4. Start it and register APEX's key:
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+   ```
+
+   It says `apex: ready`. Docker starts it again after a reboot.
+
+`LITELLM_SALT_KEY` must stay the same for as long as the database lives.
+
+## Check it
+
+```sh
+docker compose ps
+curl -s http://127.0.0.1:4000/health/liveliness
+docker compose exec db psql -U litellm -d litellm -c 'select "startTime", model_group, status, prompt_tokens, completion_tokens, spend, request_duration_ms from "LiteLLM_SpendLogs" order by "startTime" desc limit 10'
+```
+
+After a change to `app/config.yaml`: `docker compose restart litellm`. After a change to
+`app/keys.py`, or to replace APEX's key (put the new one in Bitwarden and `.env` first): run step 4
+again. The old key stops working at once.
+
+The database holds only keys and call logs (kept 90 days), so it has no backup: after a loss,
+start again with step 4.
+
+## Why it is locked down like this
+
+LiteLLM has had many security holes, most of them in the admin parts, and in March 2026 two of its
+PyPI releases held malware. So:
+
+- It runs from the signed container image, pinned by digest, never from PyPI.
+- The admin login, the API docs, telemetry and adding models at run time are off.
+- It runs as `nobody`, without capabilities, and its database has no way out or in.
+
+To upgrade, pick a release that is at least a week old, check
+<https://github.com/BerriAI/litellm/security/advisories>, and verify the signature before putting
+the new digest in `docker-compose.yml` (`cosign`: <https://github.com/sigstore/cosign>):
+
+```sh
+cosign verify --certificate-identity https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com ghcr.io/berriai/litellm-non_root:v1.108.30
+```
+
+Its output has the digest (`docker-manifest-digest`). v1.111.0 and later have no `-non_root`
+image: there the normal `litellm` image runs as a normal user.
