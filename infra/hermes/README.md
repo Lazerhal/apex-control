@@ -97,7 +97,7 @@ not covered by <https://github.com/NousResearch/hermes-agent/security/advisories
 docker buildx imagetools inspect nousresearch/hermes-agent:v1.0.3
 ```
 
-Then check its tools again: an upgrade can add new ones. `GET /v1/toolsets` (with the API key) must show
+Run `docker compose up -d --wait`, then check its tools again: an upgrade can add new ones. `GET /v1/toolsets` (with the API key) must show
 only `memory` and `todo` as enabled.
 
 v1.0.3 was checked on 2026-12-19: it is newer than the fixes for all four published advisories.
