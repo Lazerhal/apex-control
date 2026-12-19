@@ -1,7 +1,7 @@
 # LiteLLM, the model router
 
-APEX's model calls go through this, so that each one is logged with its model, tokens, time and
-cost, and one place decides which models there are. It listens on `127.0.0.1:4000` only. Do not
+APEX's model calls will go through this, so that each one is logged with its model, tokens, time and
+cost, and one place decides which models there are. Nothing in APEX uses it yet. It listens on `127.0.0.1:4000` only. Do not
 publish it through the tunnel or a proxy, and do not change the port binding to `0.0.0.0`.
 
 | Name | What is behind it | For |
