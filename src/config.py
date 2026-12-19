@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     apex_internal_key: str = ""
     # APEX's own key to the model router (infra/litellm). Without it, model calls fail
     litellm_apex_key: str = ""
+    # The key to Hermes (infra/hermes), the same as in its own .env. Without it, Austin can't ask it
+    hermes_api_key: str = ""
     scout_searxng_url: str = "http://127.0.0.1:8890"
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"

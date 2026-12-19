@@ -4,7 +4,8 @@
 for cheap work that doesn't need Claude. It listens on `127.0.0.1:8642` only. Do not publish it through
 the tunnel or a proxy, and do not change the port binding to `0.0.0.0`.
 
-It has no Telegram bot of its own: it is meant to be reached through Austin.
+It has no Telegram bot of its own. Austin passes every message that isn't a command on to it, through
+APEX's API (`src/hermes.py`), and shows its answer. Its answers are only text: nothing in them is run.
 
 ## What it can and can't do
 
@@ -67,6 +68,13 @@ without use; its notes stay.
    ```
 
    Docker starts it again after a reboot.
+
+6. Paste the `HERMES_API_KEY=...` line into APEX's own `.env` too, so that Austin can ask it, and restart
+   the API:
+
+   ```sh
+   cd ~/repos/apex-control && nano .env && sudo systemctl restart apex-api
+   ```
 
 ## Check it
 

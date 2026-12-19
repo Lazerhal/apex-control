@@ -330,7 +330,8 @@ OTHER_CHATS = [
     pytest.param(2, "private", id="private-but-another-chat"),
 ]
 ALL_COMMANDS = ["cmd_start", "cmd_help", "cmd_status", "cmd_projects", "cmd_costs", "cmd_idea",
-                "cmd_forge", "cmd_scout", "cmd_today", "cmd_inbox", "unknown_command"]
+                "cmd_forge", "cmd_scout", "cmd_today", "cmd_inbox", "cmd_new",
+                "chat_message", "unknown_command"]
 
 
 @pytest.mark.parametrize("chat_id,chat_type", OTHER_CHATS)

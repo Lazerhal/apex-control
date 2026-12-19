@@ -346,5 +346,20 @@ class ScoutResearchResponse(BaseModel):
     # True: answered from the local model's own knowledge, with no search and no sources
     offline: bool
 
+class HermesChatRequest(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=20_000)
+
+    @field_validator("message")
+    @classmethod
+    def not_blank(cls, value):
+        if not value.strip():
+            raise ValueError("cannot be blank")
+        return value.strip()
+
+class HermesChatResponse(BaseModel):
+    answer: str
+
 class MessageResponse(BaseModel):
     message: str
