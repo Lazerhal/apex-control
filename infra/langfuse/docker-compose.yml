@@ -184,7 +184,7 @@ services:
     user: "999:1000"
     environment:
       REDIS_PASSWORD: "${REDIS_PASSWORD:?set it in infra/langfuse/.env}"
-    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory-policy noeviction"]
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory 200mb --maxmemory-policy noeviction"]
     volumes:
       - redis:/data
     mem_limit: 256m

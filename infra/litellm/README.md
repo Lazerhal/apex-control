@@ -59,6 +59,9 @@ curl -s http://127.0.0.1:4000/health/liveliness
 docker compose exec db psql -U litellm -d litellm -c 'select "startTime", model_group, status, prompt_tokens, completion_tokens, spend, request_duration_ms from "LiteLLM_SpendLogs" order by "startTime" desc limit 10'
 ```
 
+Every `docker compose` command here needs all seven lines in `.env`. A setup from before Langfuse has
+five: add the two `LANGFUSE_` keys first, as `../langfuse/README.md` says.
+
 After a change to `app/config.yaml`: `docker compose restart litellm`. After a change to
 `app/keys.py`: run step 4 again. To replace APEX's key, put the new one in Bitwarden and `.env`,
 then do steps 4 and 5 again. The old key stops working at once.
