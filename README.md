@@ -114,13 +114,31 @@ whether the sender is the owner, and only the first word of the text (invisible 
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
 
+## Scheduled jobs
+
+`src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is
+`JOBS` in `src/scheduler/jobs.py`: to add a job, add a `JobSpec` there. When each job runs next is
+kept in Postgres (`apscheduler_jobs`), so a restart keeps the schedule: a run that came due while
+APEX was down happens once at the next start, unless it is later than the job's `grace_seconds`. A
+job that was running when the API stopped is not started again; it is marked `interrupted`.
+
+How each job's last run went is in `jobs_registry` (`running`, `ok`, `failed`, `missed` or
+`interrupted`), and the events list gets a `job.completed`, `job.failed`, `job.missed` or
+`job.interrupted` event. A job marked `quiet` records no event when it went well. The supervisor
+reports the last three, and a scheduler that has stopped: it looks at the `heartbeat` job, which
+runs every 10 minutes.
+
+Times are in `APEX_TIMEZONE`. Only one API process runs the scheduler, held by a lock in Postgres;
+another one tries every 30 seconds to take over. The backup, heartbeat and supervisor timers stay
+in systemd, so they also work when the API is down.
+
 ## Supervisor
 
 `src/supervisor.py`, a plain script without AI, runs every 20 minutes and tells the owner through
 Austin when something is wrong: a service that stopped or keeps restarting, the API, dashboard or
 database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
 does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
-or a failed or missing backup. It sends one message when a problem starts, one a day while it
+scheduled jobs that fail or don't run, or a failed or missing backup. It sends one message when a problem starts, one a day while it
 lasts, and one when it is over. It only looks: it never restarts or changes anything.
 
 It sends to Telegram itself, so it also works when the bot, the API or the database is down. It

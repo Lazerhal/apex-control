@@ -75,7 +75,18 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch):
+async def add_job(db):
+    async def add(job_id, result="ok", minutes=5, name="Nightly job"):
+        await db.execute(
+            "insert into jobs_registry (id, apscheduler_id, name, last_result, last_run) "
+            "values (gen_random_uuid(), $1, $2, $3, now() - $4 * interval '1 minute')",
+            job_id, name, result, minutes)
+    return add
+
+
+@pytest.fixture
+async def world(tmp_path, monkeypatch, add_job):
+    await add_job("heartbeat", name="Scheduler heartbeat")
     world = World(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -288,6 +299,49 @@ async def test_requests_that_are_fine(world, add_request):
     await add_request(2, "queued", 500)
     await add_request(3, "review", 5000)
     assert await world.round() == []
+
+
+async def test_scheduler_stopped(world, db):
+    await db.execute("update jobs_registry set last_run = now() - interval '45 minutes'")
+    assert await world.round() == []  # the PC may have just woken up
+    assert await world.round() == [
+        "⚠️ APEX needs a look:\n• The scheduler has run no jobs for 45 minutes"]
+
+
+async def test_scheduler_waiting_for_its_first_run(world, db):
+    await db.execute("update jobs_registry set last_run = null")
+    assert await world.round() == []
+    await db.execute("update jobs_registry set created_at = now() - interval '45 minutes'")
+    assert await world.round() == []
+    assert len(await world.round()) == 1
+
+
+async def test_late_heartbeat_that_came_after_all(world, db):
+    for _ in range(2):  # late in two rounds, but fine in between
+        await db.execute("update jobs_registry set last_run = now() - interval '8 hours'")
+        assert await world.round() == []
+        await db.execute("update jobs_registry set last_run = now()")
+        assert await world.round() == []
+
+
+async def test_scheduler_never_started(world, db):
+    await db.execute("delete from jobs_registry")
+    [text] = await world.round()
+    assert "The scheduler has never started" in text
+
+
+async def test_failed_and_missed_jobs(world, add_job, db):
+    await add_job("a", "failed", name="Job A")
+    await add_job("b", "missed", name="Job B", minutes=5000)
+    await add_job("c", minutes=5000, name="Job C")
+    await add_job("d", "interrupted", name="Job D")
+    await add_job("e", "running", name="Job E")
+    assert await world.round() == ['⚠️ APEX needs a look:\n• The scheduled job "Job A" failed\n'
+                                   '• The scheduled job "Job B" missed its last run\n'
+                                   '• The scheduled job "Job D" was cut off when the API stopped']
+    await db.execute("update jobs_registry set last_result = 'ok'")
+    [text] = await world.round()
+    assert text.startswith("✅ Over now:") and "Job A" in text and "Job B" in text
 
 
 async def test_database_down_does_not_end_a_stuck_build(world, add_request, db, monkeypatch):

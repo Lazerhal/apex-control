@@ -12,6 +12,7 @@ A plain script, no AI. It only looks: it never restarts or changes anything. It 
 - Forge isn't waiting on a question nobody answered, and Remote Control is connected (as far as
   their screens show);
 - no change request is stuck in the queue or in a build;
+- scheduled jobs run, and the last run of each went well;
 - last night's backup worked.
 
 It sends one message when a problem starts, one a day while it lasts, and one when it is over. It
@@ -37,6 +38,7 @@ import httpx
 from src import log_safety
 from src.config import get_settings
 from src.forge_worker.runner import run_command
+from src.scheduler.jobs import HEARTBEAT
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +54,8 @@ SCREENS = {"apex-forge": "Forge", "apex-rc": "Remote Control"}
 BACKUP_FOLDER = Path("/mnt/f/APEX-backups")
 # How the names of each check's problems start
 PROBLEMS_OF = {"services": ("service:", "restarts:"), "pages": ("page:",),
-               "screens": ("screen:", "question:"), "requests": ("database", "building:", "queue"),
-               "backup": ("backup",)}
+               "screens": ("screen:", "question:"), "backup": ("backup",),
+               "requests": ("database", "building:", "queue", "scheduler", "job:")}
 
 STATE_FILE = Path.home() / ".local/state/apex/supervisor.json"
 COMMAND_TIMEOUT = 20
@@ -63,6 +65,9 @@ REMIND_SECONDS = 24 * 3600
 BACKUP_MAX_HOURS = 26      # it runs every night at 3
 QUEUED_MAX_MINUTES = 30    # with nothing building
 BUILDING_MAX_MINUTES = 90  # a build may take 45, plus npm ci, the push and the PR
+HEARTBEAT_MAX_MINUTES = 15  # the scheduler's own heartbeat job runs every 10
+JOB_TROUBLE = {"failed": "failed", "missed": "missed its last run",
+               "interrupted": "was cut off when the API stopped"}
 
 # A menu of numbered answers in Claude Code, with the few lines above it that ask the question
 QUESTION = re.compile(r"(?:^.*\n){0,8}^\W*❯\s*\d+\.\s.*$", re.MULTILINE)
@@ -137,8 +142,8 @@ async def check_screens(previous: dict, seen: dict) -> dict[str, str]:
     return problems
 
 
-async def check_requests(database_url: str) -> dict[str, str]:
-    """The queue. This is also the check that the database answers."""
+async def check_requests(database_url: str, previous: dict, seen: dict) -> dict[str, str]:
+    """The queue and the scheduled jobs. This is also the check that the database answers."""
     url = re.sub(r"^postgres(ql)?(\+\w+)?://", "postgresql://", database_url)
     try:
         connection = await asyncpg.connect(url, timeout=COMMAND_TIMEOUT, command_timeout=COMMAND_TIMEOUT)
@@ -150,6 +155,10 @@ async def check_requests(database_url: str) -> dict[str, str]:
                 "FROM change_requests r JOIN projects p ON p.id = r.project_id "
                 "WHERE r.status = 'building' OR (r.status = 'queued' AND p.deleted_at IS NULL) "
                 "ORDER BY r.created_at")
+            jobs = await connection.fetch(
+                "SELECT apscheduler_id AS id, name, last_result, "
+                "(extract(epoch FROM now() - coalesce(last_run, created_at)) / 60)::int AS minutes "
+                "FROM jobs_registry ORDER BY name")
         finally:
             await connection.close(timeout=COMMAND_TIMEOUT)
     except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as e:
@@ -167,6 +176,18 @@ async def check_requests(database_url: str) -> dict[str, str]:
         problems[f"queue:{oldest['key']}"] = (
             f"{oldest['key']} has been queued for {oldest['minutes']} minutes "
             "and nothing is being built")
+    beat = next((job["minutes"] for job in jobs if job["id"] == HEARTBEAT), None)
+    if beat is None:
+        problems["scheduler"] = "The scheduler has never started, so no scheduled jobs run"
+    elif beat >= HEARTBEAT_MAX_MINUTES:
+        # It counts once it was late a round earlier too: after the PC has slept, the heartbeat
+        # can take up to 10 minutes to come
+        seen["heartbeat_late"] = True
+        if previous.get("heartbeat_late"):
+            problems["scheduler"] = f"The scheduler has run no jobs for {beat} minutes"
+    for job in jobs:
+        if trouble := JOB_TROUBLE.get(job["last_result"]):
+            problems[f"job:{job['id']}"] = f"The scheduled job \"{job['name']}\" {trouble}"
     return problems
 
 
@@ -192,7 +213,8 @@ async def find_problems(previous: dict, database_url: str) -> tuple[dict[str, st
     """The problems now, and what the next round needs to compare with."""
     seen = {}
     checks = {"services": check_services(previous, seen), "pages": check_pages(),
-              "screens": check_screens(previous, seen), "requests": check_requests(database_url),
+              "screens": check_screens(previous, seen),
+              "requests": check_requests(database_url, previous, seen),
               "backup": check_backup()}
     problems, unseen = {}, []
     for name, found in zip(checks, await asyncio.gather(*checks.values(), return_exceptions=True)):
@@ -205,7 +227,7 @@ async def find_problems(previous: dict, database_url: str) -> tuple[dict[str, st
                 seen.setdefault("question", previous["question"])
         problems.update(found)
     if "database" in problems:
-        unseen += ["building:", "queue"]
+        unseen += ["building:", "queue", "scheduler", "job:"]
     # What can't be seen now is not over
     for name, known in previous.get("open", {}).items():
         if name.startswith(tuple(unseen)):

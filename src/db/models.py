@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, date
 from sqlalchemy import (
-    Column, String, Text, Boolean, Integer, BigInteger, Numeric,
+    Column, String, Text, Boolean, Integer, BigInteger, Numeric, Float, LargeBinary, Unicode,
     DateTime, Date, ForeignKey, ARRAY, Enum as SAEnum,
     UniqueConstraint, CheckConstraint, Index, text
 )
@@ -488,7 +488,18 @@ class ReusableAsset(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
+class SchedulerJob(Base):
+    """APScheduler's own table, in the form its SQLAlchemyJobStore expects. Only APScheduler
+    reads and writes it; it is here so that Alembic knows it."""
+    __tablename__ = "apscheduler_jobs"
+
+    id = Column(Unicode(191), primary_key=True)
+    next_run_time = Column(Float(25), index=True)
+    job_state = Column(LargeBinary, nullable=False)
+
+
 class JobsRegistry(Base):
+    """The scheduled jobs (src/scheduler/jobs.py) and how the last run of each went."""
     __tablename__ = "jobs_registry"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

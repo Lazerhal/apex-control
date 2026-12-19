@@ -10,6 +10,7 @@ from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, 
 from src.api.routers import change_requests, scout
 from src.api.routers import auth as auth_router
 from src.auth import get_current_user, get_current_user_or_bot
+from src.scheduler.service import scheduler_running
 
 settings = get_settings()
 # Scout's httpx requests log their URLs at INFO: keep that, and any bot token, out of the logs
@@ -20,7 +21,8 @@ async def lifespan(app: FastAPI):
     print(f"APEX Control starting — environment: {settings.environment}")
     if not settings.apex_internal_key:
         print("APEX_INTERNAL_KEY is not set: bot authentication is disabled")
-    yield
+    async with scheduler_running():
+        yield
     print("APEX Control shutting down")
 
 app = FastAPI(
