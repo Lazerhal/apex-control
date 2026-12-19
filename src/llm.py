@@ -1,7 +1,8 @@
 """Every model call APEX makes: through LiteLLM (infra/litellm), and logged in model_runs.
 
-What goes in and what comes out is not logged, only the model, tokens, time and cost. Work that is
-sensitive can only go to a model on this PC: asking for another one is refused here.
+LiteLLM also reports each call to Langfuse (infra/langfuse), for charts. What goes in and what comes
+out is not logged, only the task, model, tokens, time and cost. Work that is sensitive can only go
+to a model on this PC: asking for another one is refused here.
 """
 import asyncio
 import logging
@@ -129,6 +130,9 @@ class RoutedModel:
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     json={"model": self.name, "temperature": 0.2, "stream": False,
                           "max_tokens": MAX_ANSWER_TOKENS,
+                          # What the call is called in Langfuse
+                          "metadata": {"trace_name": run.task_type,
+                                       "generation_name": run.task_type},
                           "messages": [{"role": "system", "content": system},
                                        {"role": "user", "content": user}]})
         except (httpx.TimeoutException, TimeoutError):

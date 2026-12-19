@@ -6,7 +6,7 @@
 A plain script, no AI. It only looks: it never restarts or changes anything. It checks that
 
 - the services run and don't keep restarting;
-- the API, the dashboard and the model router answer;
+- the API, the dashboard, the model router and Langfuse answer;
 - Claude Code is running in Forge's and Remote Control's tmux sessions. systemd can't tell: both
   units stay "active" after it has exited;
 - Forge isn't waiting on a question nobody answered, and Remote Control is connected (as far as
@@ -51,7 +51,9 @@ SERVICES = {
     "apex-ollama.socket": "The model router's way to Ollama",
 }
 PAGES = {"The API": "http://127.0.0.1:8001/health", "The dashboard": "http://127.0.0.1:3000/login",
-         "The model router (LiteLLM)": f"{LITELLM_URL}/health/liveliness"}
+         "The model router (LiteLLM)": f"{LITELLM_URL}/health/liveliness",
+         "The model call charts (Langfuse)":
+             "http://127.0.0.1:3900/api/public/health?failIfDatabaseUnavailable=true"}
 SCREENS = {"apex-forge": "Forge", "apex-rc": "Remote Control"}
 
 BACKUP_FOLDER = Path("/mnt/f/APEX-backups")

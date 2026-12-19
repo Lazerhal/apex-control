@@ -126,6 +126,9 @@ It needs `LITELLM_APEX_KEY` in APEX's `.env`, the same key as in `infra/litellm/
 way around the router: while LiteLLM is down, no model answers, the local one included. The
 supervisor reports that.
 
+`infra/langfuse` runs Langfuse on <http://127.0.0.1:3900>: charts of those calls, which LiteLLM
+reports to it. It gets no questions or answers either. Models keep answering while it is down.
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is
