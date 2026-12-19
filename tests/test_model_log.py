@@ -166,13 +166,14 @@ async def test_a_grok_review_is_logged(client, apx, grok_fakes, db, capsys):  # 
     assert str(row["project_id"]) == apx["id"]
 
 
-async def test_a_grok_run_without_a_review_is_logged(grok_fakes, db):  # noqa: F811
+async def test_a_grok_run_without_a_review_is_logged(client, apx, grok_fakes, db):  # noqa: F811
+    assert (await client.delete(f"/api/projects/{apx['id']}")).is_success
     grok_fakes.grok([INIT, {**RESULT, "is_error": True}], stderr="words from Grok")
     with pytest.raises(grok_review.ReviewError):
         await grok_review.review(39)
     row = await logged(db)
     assert (row["status"], row["error"], row["project_id"]) == (
-        "failed", "Grok stopped without a review.", None)  # no project APX here
+        "failed", "Grok stopped without a review.", None)  # project APX is deleted
 
 
 async def test_grok_that_never_ran_is_not_logged(grok_fakes, db):  # noqa: F811

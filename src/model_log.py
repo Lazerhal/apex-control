@@ -49,7 +49,8 @@ async def _store(run: ModelRun, session_factory, project_key: str | None) -> Non
     async with session_factory() as session:
         if project_key:
             run.project_id = (await session.execute(
-                select(Project.id).where(Project.key == project_key).limit(1))).scalar_one_or_none()
+                select(Project.id).where(Project.key == project_key, Project.deleted_at.is_(None))
+                .limit(1))).scalar_one_or_none()
         session.add(run)
         await session.commit()
 

@@ -133,7 +133,8 @@ Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not 
 runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
 from the Forge worker, `grok.review` from the Grok review. Rows with the routing class `plan` ran
 on a subscription: `cost_usd` is then what the run would have cost at list price, not money spent,
-so leave them out when you add up spending. A run that was stopped early has no tokens or cost.
+so leave them out when you add up spending. A Claude Code or Grok run that
+was stopped early has no tokens or cost; a Forge Lite one has the tokens up to then.
 Claude Code sessions that a person works in, Forge and Remote Control included, are not logged.
 
 ## Scheduled jobs
