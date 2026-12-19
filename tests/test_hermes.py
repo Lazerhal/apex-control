@@ -382,6 +382,7 @@ def test_a_hanging_model_is_given_up_on_before_apex_stops_waiting():
     router = yaml.safe_load((infra / "litellm/app/config.yaml").read_text())
     (timeout,) = [m["litellm_params"]["timeout"] for m in router["model_list"]
                   if m["model_name"] == "agent"]
+    assert hermes_config["agent"]["auto_recovery_cycles"] == 0  # more attempts, with long waits
     attempts = 2 * hermes_config["agent"]["api_max_retries"]  # it may redo the answer once
     assert attempts * timeout + 30 < module.ANSWER_SECONDS
 
