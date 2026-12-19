@@ -447,6 +447,7 @@ class PowerEvent(Base):
 
 
 class ModelRun(Base):
+    """One call to a model (src/llm.py), without what went in or came out."""
     __tablename__ = "model_runs"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -464,9 +465,12 @@ class ModelRun(Base):
     fallback_occurred = Column(Boolean, default=False)
     fallback_reason = Column(String(200))
     duration_ms = Column(Integer)
+    status = Column(String(10), nullable=False, default="ok", server_default="ok")
+    error = Column(String(200))  # why it failed
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
+        CheckConstraint("status IN ('ok', 'failed')", name="ck_model_runs_status"),
         Index("idx_model_runs_project_provider", "project_id", "provider", "created_at"),
     )
 

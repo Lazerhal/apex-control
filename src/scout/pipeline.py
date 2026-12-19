@@ -4,9 +4,10 @@ A sensitive question is answered offline instead: no search, no pages, only the 
 answering from what it knows.
 """
 import re
+import uuid
 from dataclasses import dataclass
 
-from src.scout.providers import LocalProvider, NvidiaProvider, ProviderError
+from src.llm import ProviderError, RoutedModel
 from src.scout.web import SearchError, clean, fetch_pages, search
 
 # Projects whose questions are summarized only by this machine's model (private, paid products).
@@ -63,34 +64,25 @@ def prompt(question: str, pages) -> str:
 
 class Scout:
     def __init__(self, searxng_url: str, providers: dict, transport=None, resolver=None):
-        """providers maps "nvidia" and "local" to an object with an async complete(system, user).
-        Leave "nvidia" out when it is not set up. transport and resolver are for tests."""
+        """providers maps "nvidia" and "local" to a RoutedModel. transport and resolver are for
+        tests."""
         self.searxng_url, self.providers = searxng_url, providers
         self.transport = transport
         self.fetch_options = {"resolver": resolver} if resolver else {}
 
     @classmethod
     def from_settings(cls, settings) -> "Scout":
-        providers = {"local": LocalProvider(settings.scout_ollama_url, settings.scout_local_model)}
-        if settings.nvidia_api_key.strip() and settings.nvidia_model.strip():
-            providers["nvidia"] = NvidiaProvider(settings.nvidia_api_key.strip(),
-                                                 settings.nvidia_model.strip())
-        return cls(settings.scout_searxng_url, providers)
-
-    def route(self, project_key: str | None, sensitive: bool) -> list[str]:
-        """The providers to try, in order. Sensitive and private-project questions use only the
-        local model, never NVIDIA."""
-        if (sensitive or (project_key or "").upper() in LOCAL_ONLY_KEYS
-                or "nvidia" not in self.providers):
-            return ["local"]
-        return ["nvidia", "local"]
+        return cls(settings.scout_searxng_url, {
+            provider: RoutedModel(name, settings.litellm_apex_key)
+            for provider, name in (("nvidia", "nemotron"), ("local", "local"))})
 
     async def research(self, question: str, project_key: str | None = None,
-                       sensitive: bool = False) -> Report:
+                       sensitive: bool = False, project_id: uuid.UUID | None = None) -> Report:
+        """project_id is only for the log of model calls."""
         if sensitive:
             # Offline: the question goes nowhere but the local model
-            return await self._answer(["local"], OFFLINE_SYSTEM_PROMPT,
-                                      f"Question: {question}", pages=[], offline=True)
+            return await self._answer(OFFLINE_SYSTEM_PROMPT, f"Question: {question}", pages=[],
+                                      private=True, offline=True, project_id=project_id)
         try:
             results = await search(self.searxng_url, question, self.transport)
         except SearchError as e:
@@ -100,21 +92,25 @@ class Scout:
         pages = await fetch_pages(results, self.transport, **self.fetch_options)
         if not pages:
             raise ScoutError("none of the search results could be read")
-        return await self._answer(self.route(project_key, sensitive), SYSTEM_PROMPT,
-                                  prompt(question, pages), pages, offline=False)
+        return await self._answer(SYSTEM_PROMPT, prompt(question, pages), pages,
+                                  private=(project_key or "").upper() in LOCAL_ONLY_KEYS,
+                                  offline=False, project_id=project_id)
 
-    async def _answer(self, names: list[str], system: str, user: str, pages,
-                      offline: bool) -> Report:
+    async def _answer(self, system: str, user: str, pages, private: bool, offline: bool,
+                      project_id: uuid.UUID | None) -> Report:
+        """Private questions go only to the local model, never to NVIDIA."""
         errors = []
-        for name in names:
+        for name in ["local"] if private else ["nvidia", "local"]:
             provider = self.providers[name]
             try:
-                answer = await provider.complete(system, user)
+                answer = await provider.complete(
+                    system, user, task_type="scout.research", sensitive=private,
+                    project_id=project_id, fallback_reason="; ".join(errors) or None)
             except ProviderError as e:
                 errors.append(f"{name}: {e}")
                 continue
             return Report(answer=clean(answer)[:MAX_ANSWER_CHARS],
                           sources=[{"title": p.title, "url": p.url} for p in pages],
-                          provider_used=name, model=getattr(provider, "model", name),
+                          provider_used=name, model=provider.model,
                           offline=offline, fallback_reason="; ".join(errors) or None)
         raise ScoutError("no model could answer: " + "; ".join(errors))

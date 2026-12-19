@@ -48,7 +48,7 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
                    payload={**details, "error": reason[:500]})
 
     try:
-        report = await scout.research(data.question, data.project, data.sensitive)
+        report = await scout.research(data.question, data.project, data.sensitive, project_id)
         latency_ms = int((time.monotonic() - started) * 1000)
         row = ScoutReport(question=data.question, project_id=project_id,
                           sensitive=data.sensitive, provider_used=report.provider_used,

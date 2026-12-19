@@ -1,15 +1,14 @@
 # LiteLLM, the model router
 
-APEX's model calls will go through this, so that each one is logged with its model, tokens, time and
-cost, and one place decides which models there are. Nothing in APEX uses it yet. It listens on `127.0.0.1:4000` only. Do not
-publish it through the tunnel or a proxy, and do not change the port binding to `0.0.0.0`.
+APEX's model calls go through this, so that one place decides which models there are, and knows
+each call's model, tokens, time and cost. It listens on `127.0.0.1:4000` only. Do not publish it through the tunnel or a proxy, and do not change the port binding to `0.0.0.0`.
 
 | Name | What is behind it | For |
 |---|---|---|
 | `local` | `qwen3:14b` in Ollama on this PC | anything, private work included |
 | `nemotron` | NVIDIA's hosted Nemotron (free tier, 30 calls a minute) | non-sensitive work only |
 
-The models are in `app/config.yaml`. There are no fallbacks between them: a question for `local`
+The models are in `app/config.yaml`, and `MODELS` in `src/llm.py` must match it. There are no fallbacks between them: a question for `local`
 must never end up at NVIDIA. Questions and answers are not stored or logged.
 
 APEX uses its own key, which can only chat and list those two models, with a budget of $5 a month
@@ -45,6 +44,9 @@ APEX uses its own key, which can only chat and list those two models, with a bud
 
    It says `apex: ready`. Docker starts it again after a reboot.
 
+5. Give APEX its key: put the same `LITELLM_APEX_KEY=...` line in `~/repos/apex-control/.env` and
+   restart the API (`sudo systemctl restart apex-api`).
+
 `LITELLM_SALT_KEY` must stay the same for as long as the database lives.
 
 ## Check it
@@ -56,8 +58,8 @@ docker compose exec db psql -U litellm -d litellm -c 'select "startTime", model_
 ```
 
 After a change to `app/config.yaml`: `docker compose restart litellm`. After a change to
-`app/keys.py`, or to replace APEX's key (put the new one in Bitwarden and `.env` first): run step 4
-again. The old key stops working at once.
+`app/keys.py`: run step 4 again. To replace APEX's key, put the new one in Bitwarden and `.env`,
+then do steps 4 and 5 again. The old key stops working at once.
 
 The database holds only keys and call logs (kept 90 days), so it has no backup: after a loss,
 start again with step 4.
