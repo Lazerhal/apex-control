@@ -339,9 +339,21 @@ async def test_failed_and_missed_jobs(world, add_job, db):
     assert await world.round() == ['⚠️ APEX needs a look:\n• The scheduled job "Job A" failed\n'
                                    '• The scheduled job "Job B" missed its last run\n'
                                    '• The scheduled job "Job D" was cut off when the API stopped']
+    await db.execute("update jobs_registry set last_result = 'running'")
+    assert await world.round() == []  # not over before the new run went well
     await db.execute("update jobs_registry set last_result = 'ok'")
     [text] = await world.round()
     assert text.startswith("✅ Over now:") and "Job A" in text and "Job B" in text
+
+
+async def test_database_down_does_not_end_a_stopped_scheduler(world, db, monkeypatch):
+    await db.execute("update jobs_registry set last_run = now() - interval '45 minutes'")
+    await world.round()
+    assert len(await world.round()) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.get_settings(), "database_url", "postgresql://me@127.0.0.1:1/x")
+        await world.round()
+    assert await world.round() == ["✅ Over now:\n• The database does not answer"]
 
 
 async def test_database_down_does_not_end_a_stuck_build(world, add_request, db, monkeypatch):

@@ -176,6 +176,7 @@ async def check_requests(database_url: str, previous: dict, seen: dict) -> dict[
         problems[f"queue:{oldest['key']}"] = (
             f"{oldest['key']} has been queued for {oldest['minutes']} minutes "
             "and nothing is being built")
+    already_open = previous.get("open", {})
     beat = next((job["minutes"] for job in jobs if job["id"] == HEARTBEAT), None)
     if beat is None:
         problems["scheduler"] = "The scheduler has never started, so no scheduled jobs run"
@@ -183,11 +184,14 @@ async def check_requests(database_url: str, previous: dict, seen: dict) -> dict[
         # It counts once it was late a round earlier too: after the PC has slept, the heartbeat
         # can take up to 10 minutes to come
         seen["heartbeat_late"] = True
-        if previous.get("heartbeat_late"):
+        if previous.get("heartbeat_late") or "scheduler" in already_open:
             problems["scheduler"] = f"The scheduler has run no jobs for {beat} minutes"
     for job in jobs:
+        name = f"job:{job['id']}"
         if trouble := JOB_TROUBLE.get(job["last_result"]):
-            problems[f"job:{job['id']}"] = f"The scheduled job \"{job['name']}\" {trouble}"
+            problems[name] = f"The scheduled job \"{job['name']}\" {trouble}"
+        elif job["last_result"] == "running" and name in already_open:
+            problems[name] = already_open[name]["text"]  # over once this run went well
     return problems
 
 
