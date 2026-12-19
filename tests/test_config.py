@@ -40,6 +40,13 @@ def test_startup_errors_do_not_print_secrets(tmp_path, variable):
         assert secret not in output
 
 
+def test_unknown_lines_in_the_env_file_do_not_stop_startup(tmp_path):
+    """A setting that was removed, or that a newer version needs, may stand in it."""
+    (tmp_path / ".env").write_text("NVIDIA_MODEL=no/longer-used\nSOMETHING_NEW=1\n")
+    run = start(tmp_path, PYTHON_DOTENV_DISABLED=None)
+    assert run.returncode == 0, run.stderr
+
+
 def test_missing_setting_error_does_not_print_the_others(tmp_path):
     run = start(tmp_path, DATABASE_URL=None)
     assert run.returncode != 0 and "database_url" in run.stderr

@@ -32,16 +32,15 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 `scout.research.completed` or `scout.research.failed` events (module `scout`, without the
 question). Same auth as the other endpoints.
 
-Models: `nvidia` (NVIDIA's OpenAI-compatible API, at most 30 requests a minute from this process)
-and `local` (Ollama at `127.0.0.1:11434`, `qwen3:14b` by default).
+Models, both through the model router (below): `nvidia` (Nemotron, hosted by NVIDIA) and `local`
+(`qwen3:14b` on this PC).
 
 - `sensitive: true` is fully offline: no search and no page fetches. The local model answers
   from what it knows, with no sources, and the reply says so (`offline: true`).
 - Projects VLF and BAT still search the web, but only `local` summarizes: never `nvidia`.
 - Anything else tries `nvidia` first and falls back to `local` on an error or rate limit.
 
-Without `NVIDIA_API_KEY` and `NVIDIA_MODEL`, Scout uses only `local`. The settings are optional:
-`NVIDIA_API_KEY`, `NVIDIA_MODEL`, `SCOUT_SEARXNG_URL`, `SCOUT_OLLAMA_URL`, `SCOUT_LOCAL_MODEL`.
+Scout needs `LITELLM_APEX_KEY` in APEX's `.env`. `SCOUT_SEARXNG_URL` is optional.
 
 Page text is untrusted data. The model gets no tools, and its answer is only stored and shown.
 
@@ -117,8 +116,15 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
 ## Model router
 
 `infra/litellm` runs LiteLLM on `127.0.0.1:4000`: one address for the local model and NVIDIA's
-Nemotron, with every call's tokens, time and cost logged. Setup, keys and upgrades are in its
-README. Nothing in APEX uses it yet: Scout moves over next.
+Nemotron. Setup, keys and upgrades are in its README.
+
+`src/llm.py` is how APEX calls a model. It asks LiteLLM and logs every call in `model_runs`, failed
+ones too: what it was for, the model, tokens, time, cost, and whether it was a fallback. The
+question and the answer are not logged. A call marked sensitive can only go to a model on this PC.
+
+It needs `LITELLM_APEX_KEY` in APEX's `.env`, the same key as in `infra/litellm/.env`. There is no
+way around the router: while LiteLLM is down, no model answers, the local one included. The
+supervisor reports that.
 
 ## Scheduled jobs
 
@@ -141,8 +147,8 @@ in systemd, so they also work when the API is down.
 ## Supervisor
 
 `src/supervisor.py`, a plain script without AI, runs every 20 minutes and tells the owner through
-Austin when something is wrong: a service that stopped or keeps restarting, the API, dashboard or
-database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
+Austin when something is wrong: a service that stopped or keeps restarting, the API, dashboard,
+model router or database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
 does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
 scheduled jobs that fail or don't run, or a failed or missing backup. It sends one message when a problem starts, one a day while it
 lasts, and one when it is over. It only looks: it never restarts or changes anything.

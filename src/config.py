@@ -24,12 +24,9 @@ class Settings(BaseSettings):
     jwt_secret_key: str = Field("", validate_default=True)
     # Shared by the API and the Telegram bot (X-Bot-Auth). Empty turns bot auth off.
     apex_internal_key: str = ""
-    # Scout (research). All optional: without an NVIDIA key and model, Scout uses only the local model
-    nvidia_api_key: str = ""
-    nvidia_model: str = ""
+    # APEX's own key to the model router (infra/litellm). Without it, model calls fail
+    litellm_apex_key: str = ""
     scout_searxng_url: str = "http://127.0.0.1:8890"
-    scout_ollama_url: str = "http://127.0.0.1:11434"
-    scout_local_model: str = "qwen3:14b"
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"
     jwt_algorithm: str = "HS256"
@@ -78,6 +75,7 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        extra = "ignore"  # a line APEX no longer knows, or doesn't know yet, must not stop it
         case_sensitive = False
         hide_input_in_errors = True  # startup errors must not print secrets
 
