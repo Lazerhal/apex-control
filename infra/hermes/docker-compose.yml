@@ -1,0 +1,80 @@
+# Hermes Agent, the local assistant. Listens on this machine only (127.0.0.1:8642): never expose it.
+# Start, keys, upgrades and what it may do: see README.md
+name: hermes
+
+x-hermes-image: &hermes-image
+  # v1.0.3, by digest, so the tag can't be swapped under us. How to pick a new one: README.md
+  image: nousresearch/hermes-agent@sha256:a573bcc2879965f535d2f4be4dae7165df041f162872afde5ad5d87064682761
+
+x-hardening: &hardening
+  restart: unless-stopped
+  init: true
+  user: "10000:10000"  # the image's own hermes user. The image would start as root
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  # Hermes's own security policy: only the operating system can hold it in. So the sandbox is this
+  # container: no way to the internet, this PC, APEX's database or a repository, only to LiteLLM
+  hermes:
+    <<: [*hermes-image, *hardening]
+    entrypoint: ["/bin/sh", "/apex/start.sh"]
+    command: []
+    working_dir: /opt/data
+    environment:
+      HERMES_HOME: /opt/data
+      HOME: /opt/data
+      API_SERVER_HOST: 0.0.0.0  # inside the container; the port on this PC is page's
+      API_SERVER_PORT: "8642"
+      API_SERVER_KEY: "${HERMES_API_KEY:?set it in infra/hermes/.env}"
+      LITELLM_HERMES_KEY: "${LITELLM_HERMES_KEY:?set it in infra/hermes/.env}"
+    volumes:
+      - data:/opt/data
+      - ./app:/apex:ro
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    mem_limit: 2g
+    pids_limit: 300
+    networks: [page, litellm]
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  # The only container with a port on this PC, and the only one that could reach the internet
+  page:
+    <<: [*hermes-image, *hardening]
+    entrypoint: ["python3", "-I", "/apex/forward.py"]
+    command: []
+    ports:
+      - "127.0.0.1:8642:8642"
+    volumes:
+      - ./page:/apex:ro
+    mem_limit: 128m
+    pids_limit: 50
+    networks: [edge, page]
+    depends_on:
+      hermes: {condition: service_healthy}
+
+networks:
+  edge:
+  page:
+    internal: true
+    driver_opts:  # internal alone still lets a container connect to the Docker host
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  litellm:  # made by infra/litellm
+    external: true
+    name: litellm_hermes
+
+volumes:
+  data:

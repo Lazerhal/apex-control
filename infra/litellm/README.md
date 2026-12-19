@@ -6,13 +6,15 @@ each call's model, tokens, time and cost. It listens on `127.0.0.1:4000` only. D
 | Name | What is behind it | For |
 |---|---|---|
 | `local` | `qwen3:14b` in Ollama on this PC | anything, private work included |
+| `agent` | `gpt-oss:20b` in Ollama on this PC, with 64K context | Hermes (`../hermes`), private work included |
 | `nemotron` | NVIDIA's hosted Nemotron (free tier, 30 calls a minute) | non-sensitive work only |
 
-The models are in `app/config.yaml`, and `MODELS` in `src/llm.py` must match it. There are no fallbacks between them: a question for `local`
-must never end up at NVIDIA. Questions and answers are not stored or logged.
+The models are in `app/config.yaml`, and `MODELS` in `src/llm.py` must match the ones APEX uses. There
+are no fallbacks between them: a question for `local` or `agent` must never end up at NVIDIA. Questions
+and answers are not stored or logged.
 
-APEX uses its own key, which can only chat and list those two models, with a budget of $5 a month
-(both are free today). The master key is for setup only.
+APEX uses its own key, which can only chat and list `local` and `nemotron`, with a budget of $5 a month.
+Hermes has one for `agent` alone. All three are free today. The master key is for setup only.
 
 ## Set up (once)
 
@@ -23,9 +25,10 @@ APEX uses its own key, which can only chat and list those two models, with a bud
    for k in LITELLM_DB_PASSWORD LITELLM_SALT_KEY; do echo "$k=$(openssl rand -hex 32)"; done; for k in LITELLM_MASTER_KEY LITELLM_APEX_KEY; do echo "$k=sk-$(openssl rand -hex 32)"; done; echo "NVIDIA_API_KEY="
    ```
 
-   It also needs the two `LANGFUSE_` keys from step 1 of `../langfuse/README.md`.
+   It also needs the two `LANGFUSE_` keys from step 1 of `../langfuse/README.md`, and the
+   `LITELLM_HERMES_KEY` from step 1 of `../hermes/README.md`.
 
-2. Paste all seven lines into `.env` in this folder (it is not committed):
+2. Paste all eight lines into `.env` in this folder (it is not committed):
 
    ```sh
    cd ~/repos/apex-control/infra/litellm && (umask 077 && nano .env)
@@ -44,7 +47,7 @@ APEX uses its own key, which can only chat and list those two models, with a bud
    cd ~/repos/apex-control/infra/litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
    ```
 
-   It says `apex: ready`. Docker starts it again after a reboot.
+   It says `apex: ready` and `hermes: ready`. Docker starts it again after a reboot.
 
 5. Give APEX its key: put the same `LITELLM_APEX_KEY=...` line in `~/repos/apex-control/.env` and
    restart the API (`sudo systemctl restart apex-api`).
@@ -59,8 +62,9 @@ curl -s http://127.0.0.1:4000/health/liveliness
 docker compose exec db psql -U litellm -d litellm -c 'select "startTime", model_group, status, prompt_tokens, completion_tokens, spend, request_duration_ms from "LiteLLM_SpendLogs" order by "startTime" desc limit 10'
 ```
 
-Every `docker compose` command here needs all seven lines in `.env`. A setup from before Langfuse has
-five: add the two `LANGFUSE_` keys first, as `../langfuse/README.md` says.
+Every `docker compose` command here needs all eight lines in `.env`. A setup from before Hermes lacks
+`LITELLM_HERMES_KEY`: add it first, as `../hermes/README.md` says. One from before Langfuse also lacks the
+two `LANGFUSE_` keys (`../langfuse/README.md`).
 
 After a change to `app/config.yaml`: `docker compose restart litellm`. After a change to
 `app/keys.py`: run step 4 again. To replace APEX's key, put the new one in Bitwarden and `.env`,

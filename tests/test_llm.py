@@ -164,7 +164,7 @@ def test_models_match_the_router():
     config = yaml.safe_load((ROOT / "infra/litellm/app/config.yaml").read_text())
     routed = {entry["model_name"]: entry["litellm_params"] for entry in config["model_list"]}
     prices = {entry["model_name"]: entry["model_info"] for entry in config["model_list"]}
-    assert routed.keys() == MODELS.keys()
+    assert routed.keys() - {"agent"} == MODELS.keys()  # agent is Hermes's, APEX's key can't use it
     for name, spec in MODELS.items():
         assert spec.free == (prices[name]["input_cost_per_token"] == 0
                              and prices[name]["output_cost_per_token"] == 0)

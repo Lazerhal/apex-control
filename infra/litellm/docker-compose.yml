@@ -28,6 +28,7 @@ services:
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?set it in infra/litellm/.env}"
       LITELLM_SALT_KEY: "${LITELLM_SALT_KEY:?set it in infra/litellm/.env}"
       LITELLM_APEX_KEY: "${LITELLM_APEX_KEY:?set it in infra/litellm/.env}"
+      LITELLM_HERMES_KEY: "${LITELLM_HERMES_KEY:?set it in infra/litellm/.env}"
       NVIDIA_API_KEY: "${NVIDIA_API_KEY:?set it in infra/litellm/.env}"
       # What APEX doesn't use stays off: most of LiteLLM's past security holes were there
       DISABLE_ADMIN_UI: "True"
@@ -51,7 +52,7 @@ services:
     cap_drop: [ALL]
     mem_limit: 2g
     pids_limit: 300
-    networks: [edge, data, local, logs]
+    networks: [edge, data, local, logs, hermes]
     depends_on:
       db:
         condition: service_healthy
@@ -109,6 +110,11 @@ networks:
   logs:  # infra/langfuse joins this one
     name: litellm_logs
     internal: true
+  hermes:  # infra/hermes joins this one. Its own, so that Hermes can reach nothing but LiteLLM
+    name: litellm_hermes
+    internal: true
+    driver_opts:  # internal alone still lets a container connect to the Docker host
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
 
 volumes:
   db:

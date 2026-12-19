@@ -15,6 +15,20 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
+  # Also routing class 1, for Hermes (infra/hermes), which needs at least 64,000 tokens of context.
+  # qwen3:14b stops at 40,960
+  - model_name: agent
+    litellm_params:
+      model: ollama_chat/gpt-oss:20b
+      api_base: http://ollama.internal:11434
+      num_ctx: 65536
+      # Ollama holds one model at a time, so a question for local waits for this one to finish. Well
+      # under local's 180 seconds, or that question would time out too
+      timeout: 120
+    model_info:
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
   # Routing class 1.5: cheap and hosted, for non-sensitive work only. Never private repos,
   # customer data or machine-shop data
   - model_name: nemotron

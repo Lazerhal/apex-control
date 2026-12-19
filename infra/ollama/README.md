@@ -31,6 +31,10 @@ context of 16384 tokens per question. About 1.5 GB of the card was already in us
 | qwen3:14b | `q8_0`, 4 slots | does not fit | 47 tokens/s | 37 tokens/s |
 | gpt-oss:20b | defaults | 12.8 GB | 122 tokens/s | 117 tokens/s |
 | **gpt-oss:20b** | **`q8_0`, 2 slots** | **12.8 GB** | **121 tokens/s** | **182 tokens/s** |
+| gpt-oss:20b, 64K context | `q8_0`, 2 slots | 14.3 GB | 120 tokens/s | 185 tokens/s |
+
+The last row is how Hermes uses it (`../hermes`). It nearly fills the card: if answers get slow, check
+that `ollama ps` still says `100% GPU`.
 
 - With one slot, a second question waits for the first. Four questions at once gain next to nothing
   from a third slot (105 against 101 tokens/s), which costs 1.4 GB more.
