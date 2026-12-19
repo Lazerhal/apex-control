@@ -129,6 +129,9 @@ supervisor reports that.
 `infra/langfuse` runs Langfuse on <http://127.0.0.1:3900>: charts of those calls, which LiteLLM
 reports to it. It gets no questions or answers either. Models keep answering while it is down.
 
+`infra/ollama` holds the settings for the local models (two questions at once, loaded for 30 minutes
+after the last one), with the measurements behind them.
+
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
 runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
 from the Forge worker, `grok.review` from the Grok review. Rows with the routing class `plan` ran
