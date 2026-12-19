@@ -1,0 +1,105 @@
+# The model router. Listens on this machine only (127.0.0.1:4000): never expose it.
+# Start, keys and upgrades: see README.md
+name: litellm
+
+x-litellm-image: &litellm-image
+  # v1.108.30 (the long-term support line), by digest, so the tag can't be swapped under us.
+  # Check the signature before changing it: see README.md
+  image: ghcr.io/berriai/litellm-non_root@sha256:4e12797e1708cf93afa23cf0f846713dd4ad9406fa2763c8802e5beadd729ca9
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  litellm:
+    <<: [*litellm-image, *hardening]
+    command: ["--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    ports:
+      - "127.0.0.1:4000:4000"
+    environment:
+      DATABASE_URL: "postgresql://litellm:${LITELLM_DB_PASSWORD:?set it in infra/litellm/.env}@db:5432/litellm"
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?set it in infra/litellm/.env}"
+      LITELLM_SALT_KEY: "${LITELLM_SALT_KEY:?set it in infra/litellm/.env}"
+      LITELLM_APEX_KEY: "${LITELLM_APEX_KEY:?set it in infra/litellm/.env}"
+      NVIDIA_API_KEY: "${NVIDIA_API_KEY:?set it in infra/litellm/.env}"
+      # What APEX doesn't use stays off: most of LiteLLM's past security holes were there
+      DISABLE_ADMIN_UI: "True"
+      NO_DOCS: "True"
+      NO_REDOC: "True"
+      NO_OPENAPI: "True"
+      STORE_MODEL_IN_DB: "False"
+      # Nothing goes out but the model calls
+      LITELLM_TELEMETRY_DISABLED: "True"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      # The folder, not its files: Docker Desktop can't restart a container after git has
+      # replaced a file that was mounted by itself
+      - ./app:/etc/litellm:ro
+    cap_drop: [ALL]
+    mem_limit: 2g
+    pids_limit: 300
+    networks: [edge, data, local]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+  # LiteLLM's own database: keys and what each call cost. Not APEX's, and not reachable from outside
+  db:
+    <<: *hardening
+    # postgres:16-alpine of Nov 18, 2026
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: "${LITELLM_DB_PASSWORD:?set it in infra/litellm/.env}"
+    volumes:
+      - db:/var/lib/postgresql/data
+    mem_limit: 512m
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Ollama listens on this PC's 127.0.0.1, which a container can't reach. apex-ollama.socket puts
+  # it on a socket file; this offers that file to litellm as http://ollama.internal:11434
+  ollama:
+    <<: [*litellm-image, *hardening]
+    entrypoint: ["python", "-I", "/etc/litellm/forward.py"]
+    command: []
+    init: true  # so that it stops at once when asked
+    volumes:
+      - ./app:/etc/litellm:ro
+      - ${OLLAMA_SOCKET_DIR:-/var/lib/apex-ollama}:/run/ollama:ro
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 128m
+    pids_limit: 50
+    networks:
+      local:
+        aliases: [ollama.internal]  # Ollama refuses (403) most other names
+
+networks:
+  edge:  # the way out, to NVIDIA
+  data:
+    internal: true
+  local:
+    internal: true
+
+volumes:
+  db:

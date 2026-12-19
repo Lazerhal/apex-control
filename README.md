@@ -114,6 +114,12 @@ whether the sender is the owner, and only the first word of the text (invisible 
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
 
+## Model router
+
+`infra/litellm` runs LiteLLM on `127.0.0.1:4000`: one address for the local model and NVIDIA's
+Nemotron, with every call's tokens, time and cost logged. Setup, keys and upgrades are in its
+README. Nothing in APEX uses it yet: Scout moves over next.
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is

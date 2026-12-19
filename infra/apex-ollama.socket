@@ -1,0 +1,12 @@
+[Unit]
+Description=APEX socket to Ollama, for containers (they can't reach 127.0.0.1)
+
+[Socket]
+ListenStream=/var/lib/apex-ollama/ollama.sock
+# As open as Ollama itself: anyone on this machine can already use 127.0.0.1:11434
+SocketMode=0666
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

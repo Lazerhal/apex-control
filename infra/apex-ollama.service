@@ -1,0 +1,14 @@
+[Unit]
+Description=APEX socket to Ollama: passes connections on to 127.0.0.1:11434
+Requires=apex-ollama.socket
+After=apex-ollama.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:11434
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX

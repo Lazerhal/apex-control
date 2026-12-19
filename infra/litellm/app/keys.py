@@ -1,0 +1,57 @@
+"""Gives APEX its own key: limited to the models below and to a budget, unlike the master key.
+
+Runs inside the litellm container, which has the keys in its environment; prints none of them.
+Running it again updates the key's limits. After LITELLM_APEX_KEY has changed, it registers the
+new key and the old one stops working.
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+URL = "http://127.0.0.1:4000"
+KEYS = [
+    {"env": "LITELLM_APEX_KEY", "key_alias": "apex", "models": ["local", "nemotron"],
+     "allowed_routes": ["/v1/chat/completions", "/v1/models"],
+     # Both models are free today. This stops a paid one added later from running away
+     "max_budget": 5, "budget_duration": "30d"},
+]
+
+
+def call(path: str, body: dict) -> int:
+    request = urllib.request.Request(
+        URL + path, data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status
+    except urllib.error.HTTPError as e:
+        return e.code  # the body may repeat the key
+
+
+def register(key: dict) -> str:
+    """What went wrong, or nothing."""
+    body = {"key": os.environ[key["env"]],
+            **{name: value for name, value in key.items() if name != "env"}}
+    status = call("/key/update", body)
+    if status == 404:  # LiteLLM doesn't know this key: it is the first one, or a new one
+        status = call("/key/delete", {"key_aliases": [key["key_alias"]]})
+        if status not in (200, 404):
+            return f"the old key could not be removed ({status})"
+        status = call("/key/generate", body)
+    return "" if status == 200 else f"failed ({status})"
+
+
+def main() -> int:
+    failures = 0
+    for key in KEYS:
+        problem = register(key)
+        print(f"{key['key_alias']}: {problem or 'ready'}")
+        failures += bool(problem)
+    return int(failures > 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

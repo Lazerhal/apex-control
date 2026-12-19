@@ -1,0 +1,45 @@
+# Models APEX may call. The names are what callers ask for; what is behind a name can change here.
+#
+# There are no fallbacks on purpose: a question for the local model must never end up at an
+# outside one. The caller decides what to try next, because only it knows what is private.
+model_list:
+  # Routing class 1: free, on this PC's GPU. Anything private goes here
+  - model_name: local
+    litellm_params:
+      model: ollama_chat/qwen3:14b
+      api_base: http://ollama.internal:11434
+      num_ctx: 16384
+      think: false  # answers in a tenth of the time; a caller can ask for it with "think": true
+      timeout: 180
+    model_info:
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
+  # Routing class 1.5: cheap and hosted, for non-sensitive work only. Never private repos,
+  # customer data or machine-shop data
+  - model_name: nemotron
+    litellm_params:
+      model: nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b
+      api_key: os.environ/NVIDIA_API_KEY
+      timeout: 120
+      rpm: 30
+    model_info:
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
+router_settings:
+  num_retries: 0
+  optional_pre_call_checks: ["enforce_model_rate_limits"]
+
+litellm_settings:
+  drop_params: true
+  # Questions and answers stay out of the logs and the database: only model, tokens, time and cost
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  disable_env_credential_login: true  # no signing in to the admin page with the master key
+  store_model_in_db: false
+  store_prompts_in_spend_logs: false
+  maximum_spend_logs_retention_period: "90d"
