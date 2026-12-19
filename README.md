@@ -132,6 +132,9 @@ reports to it. It gets no questions or answers either. Models keep answering whi
 `infra/ollama` holds the settings for the local models (two questions at once, loaded for 30 minutes
 after the last one), with the measurements behind them.
 
+`infra/hermes` runs Hermes Agent on `127.0.0.1:8642`, a local assistant in a sandbox: it can reach the
+model router and nothing else. APEX does not use it yet.
+
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
 runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
 from the Forge worker, `grok.review` from the Grok review. Rows with the routing class `plan` ran

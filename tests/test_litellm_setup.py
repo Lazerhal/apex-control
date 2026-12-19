@@ -56,15 +56,17 @@ def test_unused_parts_are_off():
 def test_no_secrets_in_the_files():
     for value in COMPOSE["services"]["litellm"]["environment"].values():
         assert "sk-" not in value
-    for name in ("LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "LITELLM_APEX_KEY", "NVIDIA_API_KEY"):
+    for name in ("LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "LITELLM_APEX_KEY", "LITELLM_HERMES_KEY",
+                 "NVIDIA_API_KEY"):
         assert COMPOSE["services"]["litellm"]["environment"][name].startswith("${" + name + ":?")
 
 
 def test_private_questions_cannot_leave():
     """A question for the local model must not end up at another one."""
     models = [model["model_name"] for model in CONFIG["model_list"]]
-    assert models == ["local", "nemotron"]  # two entries with one name would share its calls
-    assert CONFIG["model_list"][0]["litellm_params"]["api_base"] == "http://ollama.internal:11434"
+    assert models == ["local", "agent", "nemotron"]  # two entries with one name would share its calls
+    for model in CONFIG["model_list"][:2]:
+        assert model["litellm_params"]["api_base"] == "http://ollama.internal:11434"
     assert "fallbacks" not in json.dumps(CONFIG)
     assert CONFIG["router_settings"]["num_retries"] == 0
 
@@ -129,6 +131,7 @@ def litellm(monkeypatch):
     monkeypatch.setenv("LITELLM_APEX_KEY", "sk-apex")
     server.keys = load("keys")
     server.keys.URL = f"http://127.0.0.1:{server.server_port}"
+    server.all_keys, server.keys.KEYS = server.keys.KEYS, server.keys.KEYS[:1]  # APEX's alone
     yield server
     server.shutdown()
     server.server_close()
@@ -148,6 +151,19 @@ def test_key_is_made_once_with_limits(litellm, capsys):
     assert litellm.keys.main() == 0
     assert [call[0] for call in litellm.calls] == ["/key/update"]
     assert capsys.readouterr().out == "apex: ready\n" * 2
+
+
+def test_hermes_gets_only_the_model_on_this_pc(litellm, monkeypatch, capsys):
+    monkeypatch.setenv("LITELLM_HERMES_KEY", "sk-hermes")
+    litellm.keys.KEYS = litellm.all_keys
+    litellm.answers = {"/key/update": 200}
+    assert litellm.keys.main() == 0
+    assert litellm.calls[1][2] == {
+        "key": "sk-hermes", "key_alias": "hermes", "models": ["agent"],
+        "allowed_routes": ["/v1/chat/completions", "/v1/models"],
+        "max_budget": 1, "budget_duration": "30d"}
+    assert len(litellm.calls) == 2
+    assert capsys.readouterr().out == "apex: ready\nhermes: ready\n"
 
 
 def test_replaced_key_removes_the_old_one(litellm):

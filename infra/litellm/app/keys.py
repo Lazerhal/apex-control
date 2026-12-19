@@ -1,8 +1,9 @@
-"""Gives APEX its own key: limited to the models below and to a budget, unlike the master key.
+"""Gives APEX and Hermes their own keys: limited to the models below and to a budget, unlike the
+master key.
 
 Runs inside the litellm container, which has the keys in its environment; prints none of them.
-Running it again updates the key's limits. After LITELLM_APEX_KEY has changed, it registers the
-new key and the old one stops working.
+Running it again updates the keys' limits. After a key has changed there, it registers the new one
+and the old one stops working.
 """
 import json
 import os
@@ -16,6 +17,10 @@ KEYS = [
      "allowed_routes": ["/v1/chat/completions", "/v1/models"],
      # Both models are free today. This stops a paid one added later from running away
      "max_budget": 5, "budget_duration": "30d"},
+    # Hermes gets the model on this PC only, so nothing it is told can leave through here
+    {"env": "LITELLM_HERMES_KEY", "key_alias": "hermes", "models": ["agent"],
+     "allowed_routes": ["/v1/chat/completions", "/v1/models"],
+     "max_budget": 1, "budget_duration": "30d"},
 ]
 
 

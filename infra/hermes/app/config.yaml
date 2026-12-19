@@ -1,0 +1,39 @@
+# Hermes's settings. start.sh copies this file into its data folder at each start.
+_config_version: 58
+
+model:
+  default: agent  # the name in infra/litellm/app/config.yaml
+  provider: custom
+  base_url: http://litellm:4000/v1
+  api_key: "${LITELLM_HERMES_KEY}"
+  context_length: 65536  # as num_ctx there. Hermes refuses less than 64,000
+
+# What it may use when asked through its API: notes it keeps for itself, and a to-do list for the
+# question at hand. Nothing that runs commands, opens files or pages, or sends messages
+platform_toolsets:
+  api_server: [memory, todo]
+  cli: []
+  cron: []
+
+agent:
+  # Off everywhere, also where no list is given
+  disabled_toolsets: [terminal, file, code_execution, browser, web, search, messaging, delegation,
+                      cronjob, skills, skills_hub, image_gen, tts, vision]
+
+auxiliary:
+  title_generation:
+    enabled: false  # nobody sees the titles, and Ollama refuses how it asks for them
+
+sessions:
+  # An unused conversation is ended after this many days, and deleted after as many again: 90 in all,
+  # like LiteLLM's and Langfuse's records
+  auto_prune: true
+  retention_days: 45
+
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+
+auth:
+  adopt_external_logins: false
