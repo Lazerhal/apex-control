@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from src.model_log import reported_usage
+
 # The only environment variables a child process gets: never the worker's own settings
 PASSED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
               "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
@@ -229,6 +231,8 @@ class ClaudeRun:
     result: dict | None = None  # the final "result" message, if it got that far
     stderr: str = ""
     message_ids: set = field(default_factory=set)
+    model: str = ""  # the one it started with, as it reported it
+    spawned: bool = False  # the program was started at all
 
     def observe(self, line: bytes) -> None:
         try:
@@ -242,6 +246,29 @@ class ClaudeRun:
             self.message_ids.add(inner.get("id") or f"unnamed-{len(self.message_ids)}")
         elif message.get("type") == "result":
             self.result = message
+        elif message.get("subtype") == "init" and isinstance(message.get("model"), str):
+            self.model = message["model"]
+
+    @property
+    def usage(self) -> dict:
+        """Tokens and cost for model_runs. All None if it never finished: it only says at the end."""
+        return reported_usage(self.result)
+
+    @property
+    def failure(self) -> str | None:
+        """Why it did not succeed, in a few fixed words, or None."""
+        # Forge Lite can end well on its last turn, and the worker still fails that request
+        if self.succeeded and not self.hit_turn_cap:
+            return None
+        if self.timed_out:
+            return "timed out"
+        if self.stopped:
+            return f"stopped: {self.stopped}"
+        if self.exit_code is None:
+            return "cut off"
+        if self.hit_turn_cap:
+            return "turn cap"
+        return f"exit code {self.exit_code}" if self.exit_code else "ended with an error"
 
     @property
     def turns(self) -> int:
@@ -293,6 +320,7 @@ async def run_claude(args: list[str], prompt: str, cwd: str, timeout: float,
     Forge Lite runs OpenCode with it too: run then reads its output, and env is all it gets."""
     run = ClaudeRun() if run is None else run
     proc = await _spawn(args, cwd, asyncio.subprocess.PIPE, gh_config=gh_config, env=env)
+    run.spawned = True
 
     async def send_prompt():
         try:

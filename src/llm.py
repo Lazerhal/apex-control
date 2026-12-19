@@ -1,4 +1,4 @@
-"""Every model call APEX makes: through LiteLLM (infra/litellm), and logged in model_runs.
+"""APEX's own model calls: through LiteLLM (infra/litellm), and logged in model_runs.
 
 LiteLLM also reports each call to Langfuse (infra/langfuse), for charts. What goes in and what comes
 out is not logged, only the task, model, tokens, time and cost. Work that is sensitive can only go
@@ -15,14 +15,13 @@ from decimal import Decimal, InvalidOperation
 import httpx
 
 from src.db.models import ModelRun
+from src.model_log import count, log_run
 
 logger = logging.getLogger(__name__)
 
 LITELLM_URL = "http://127.0.0.1:4000"  # as in infra/litellm/docker-compose.yml
 MAX_ANSWER_TOKENS = 1024
 CONNECT_TIMEOUT = 5
-# Upper bound on how long a slow database can delay an answer
-LOG_TIMEOUT_SECONDS = 5
 
 # Reasoning models (qwen3) may put their thinking before the answer
 _THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -62,8 +61,7 @@ def _clean(answer) -> str:
 
 def _tokens(body: dict, name: str) -> int | None:
     usage = body.get("usage")
-    count = usage.get(name) if isinstance(usage, dict) else None
-    return count if type(count) is int and 0 <= count < 2**31 else None
+    return count(usage.get(name)) if isinstance(usage, dict) else None
 
 
 def _cost(response: httpx.Response, free: bool) -> Decimal | None:
@@ -73,12 +71,6 @@ def _cost(response: httpx.Response, free: bool) -> Decimal | None:
     except InvalidOperation:
         return Decimal(0) if free else None
     return cost if cost.is_finite() and 0 <= cost < 10_000 else None
-
-
-async def _store(run: ModelRun, session_factory) -> None:
-    async with session_factory() as session:
-        session.add(run)
-        await session.commit()
 
 
 class RoutedModel:
@@ -115,7 +107,7 @@ class RoutedModel:
             run.duration_ms = int((time.monotonic() - started) * 1000)
             if run.status == "ok" and run.input_tokens is None:
                 logger.warning("LiteLLM gave no token count for %s", self.name)
-            await self._log(run)
+            await log_run(run, self.session_factory)
 
     async def _ask(self, system: str, user: str, run: ModelRun) -> str:
         if not self.api_key:
@@ -160,13 +152,3 @@ class RoutedModel:
         except (KeyError, IndexError, TypeError):
             raise ProviderError("the reply held no answer") from None
         return _clean(answer)
-
-    async def _log(self, run: ModelRun) -> None:
-        """Stores the run. Never raises: an answer is not lost because its log is."""
-        try:
-            factory = self.session_factory
-            if factory is None:
-                from src.db.session import AsyncSessionLocal as factory
-            await asyncio.wait_for(_store(run, factory), timeout=LOG_TIMEOUT_SECONDS)
-        except Exception:
-            logger.exception("Failed to log a call to %s", self.name)

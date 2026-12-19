@@ -16,10 +16,12 @@ import os
 import re
 import shutil
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Awaitable
 
 from src.forge_worker.runner import MAX_SUMMARY, ClaudeRun, cut_text, scrub
+from src.model_log import count
 
 # Only the version whose limits tests/test_forge_lite.py has been run against: OpenCode allows
 # everything that its rules don't name, and the next major version names them differently
@@ -151,6 +153,9 @@ class LiteRun(ClaudeRun):
     key: str = field(default="", repr=False)
     problem: str = ""  # an error OpenCode reported, or a limit that did not hold
     texts: dict = field(default_factory=dict)  # message ID -> its text
+    # Over all steps so far; None until a step says
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
     def observe(self, line: bytes) -> None:
         try:
@@ -173,6 +178,7 @@ class LiteRun(ClaudeRun):
             if tool not in TOOLS and not not_offered:
                 self.problem = f"OpenCode used the tool {tool[:50]!r}, which it should not have"
         elif kind == "step_finish":
+            self.count_tokens(part.get("tokens"))
             reason = part.get("reason")
             if reason == "stop":
                 self.result = {"subtype": "success", "result": self.hide(self.texts.get(message, "")),
@@ -183,6 +189,21 @@ class LiteRun(ClaudeRun):
             error = event.get("error") if isinstance(event.get("error"), dict) else {}
             data = error.get("data") if isinstance(error.get("data"), dict) else {}
             self.problem = self.hide(str(data.get("message") or error.get("name") or "unknown error"))
+
+    def count_tokens(self, tokens) -> None:
+        """Adds one step's tokens. OpenCode counts cached input and reasoning apart."""
+        if not isinstance(tokens, dict):
+            return
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        for name, parts in (("input_tokens", (tokens.get("input"), cache.get("read"), cache.get("write"))),
+                            ("output_tokens", (tokens.get("output"), tokens.get("reasoning")))):
+            if any(count(n) is not None for n in parts):
+                setattr(self, name, (getattr(self, name) or 0) + sum(count(n) or 0 for n in parts))
+
+    @property
+    def usage(self) -> dict:
+        return {"input_tokens": count(self.input_tokens), "output_tokens": count(self.output_tokens),
+                "cost_usd": Decimal(0)}  # NVIDIA's free tier
 
     def hide(self, text: str) -> str:
         return text.replace(self.key, "[redacted]") if self.key else text

@@ -129,6 +129,13 @@ supervisor reports that.
 `infra/langfuse` runs Langfuse on <http://127.0.0.1:3900>: charts of those calls, which LiteLLM
 reports to it. It gets no questions or answers either. Models keep answering while it is down.
 
+Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
+runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
+from the Forge worker, `grok.review` from the Grok review. Rows with the routing class `plan` ran
+on a subscription: `cost_usd` is then what the run would have cost at list price, not money spent,
+so leave them out when you add up spending. A run that was stopped early has no tokens or cost.
+Claude Code sessions that a person works in, Forge and Remote Control included, are not logged.
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is
@@ -179,7 +186,7 @@ the diff only (without the npm, yarn, pnpm, Poetry and uv lock files): it has no
 settings, and the run is stopped if it starts with any. It never edits, pushes, approves or
 merges. PRs from forks or by anyone but the owner and the worker are refused, and so is any run if
 the repo is no longer public. It uses the Grok login and the saved `gh` login (or `GH_CONFIG_DIR`,
-not `GH_TOKEN`) of the user who runs it.
+not `GH_TOKEN`) of the user who runs it. Run it from the live folder: only there can it log the run.
 
 Setup, once: install Grok Build and sign in (`grok login`), turn off training on your data
 (`/privacy` in Grok), and install its sandbox: `sudo apt install bubblewrap`.
