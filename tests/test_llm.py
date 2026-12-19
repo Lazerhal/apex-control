@@ -45,6 +45,7 @@ async def test_a_call_and_its_log(db, project):
     assert request.headers["authorization"] == f"Bearer {KEY}"
     body = json.loads(request.content)
     assert body["model"] == "nemotron" and "tools" not in body
+    assert body["metadata"] == {"trace_name": "test", "generation_name": "test"}
     assert body["messages"] == [{"role": "system", "content": "the system prompt"},
                                 {"role": "user", "content": "the question"}]
 

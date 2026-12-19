@@ -33,8 +33,10 @@ router_settings:
 
 litellm_settings:
   drop_params: true
-  # Questions and answers stay out of the logs and the database: only model, tokens, time and cost
+  # Questions and answers stay out of the logs, the database and Langfuse: only model, tokens, time
+  # and cost
   turn_off_message_logging: true
+  callbacks: ["to_langfuse.logger"]  # to_langfuse.py. Not langfuse_otel: it sends error texts
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

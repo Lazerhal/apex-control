@@ -38,6 +38,12 @@ services:
       # Nothing goes out but the model calls
       LITELLM_TELEMETRY_DISABLED: "True"
       LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      # For reporting each call to infra/langfuse. app/to_langfuse.py has its own fixed address; these
+      # two are for LiteLLM's other Langfuse code, which would use Langfuse's cloud without them
+      LANGFUSE_OTEL_HOST: "http://langfuse.internal:3000"
+      LANGFUSE_HOST: "http://langfuse.internal:3000"
+      LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:?set it in infra/litellm/.env}"
+      LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:?set it in infra/litellm/.env}"
     volumes:
       # The folder, not its files: Docker Desktop can't restart a container after git has
       # replaced a file that was mounted by itself
@@ -45,7 +51,7 @@ services:
     cap_drop: [ALL]
     mem_limit: 2g
     pids_limit: 300
-    networks: [edge, data, local]
+    networks: [edge, data, local, logs]
     depends_on:
       db:
         condition: service_healthy
@@ -99,6 +105,9 @@ networks:
   data:
     internal: true
   local:
+    internal: true
+  logs:  # infra/langfuse joins this one
+    name: litellm_logs
     internal: true
 
 volumes:

@@ -23,7 +23,9 @@ APEX uses its own key, which can only chat and list those two models, with a bud
    for k in LITELLM_DB_PASSWORD LITELLM_SALT_KEY; do echo "$k=$(openssl rand -hex 32)"; done; for k in LITELLM_MASTER_KEY LITELLM_APEX_KEY; do echo "$k=sk-$(openssl rand -hex 32)"; done; echo "NVIDIA_API_KEY="
    ```
 
-2. Paste the five lines into `.env` in this folder (it is not committed):
+   It also needs the two `LANGFUSE_` keys from step 1 of `../langfuse/README.md`.
+
+2. Paste all seven lines into `.env` in this folder (it is not committed):
 
    ```sh
    cd ~/repos/apex-control/infra/litellm && (umask 077 && nano .env)
@@ -63,6 +65,10 @@ then do steps 4 and 5 again. The old key stops working at once.
 
 The database holds only keys and call logs (kept 90 days), so it has no backup: after a loss,
 start again with step 4.
+
+It reports each call to Langfuse on this PC, see `../langfuse`. `app/to_langfuse.py` does that, and
+sends only the fields listed in it. Don't use LiteLLM's own `langfuse_otel` instead: it sends error
+texts, which can quote a question, and goes to Langfuse's cloud when no address is set.
 
 ## Why it is locked down like this
 

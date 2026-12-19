@@ -1,0 +1,236 @@
+# Charts and traces of APEX's model calls. Listens on this machine only (127.0.0.1:3900): never
+# expose it. Start, keys and upgrades: see README.md
+name: langfuse
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+x-langfuse: &langfuse
+  NEXTAUTH_URL: http://127.0.0.1:3900
+  NEXTAUTH_SECRET: "${NEXTAUTH_SECRET:?set it in infra/langfuse/.env}"
+  SALT: "${SALT:?set it in infra/langfuse/.env}"
+  ENCRYPTION_KEY: "${ENCRYPTION_KEY:?set it in infra/langfuse/.env}"
+  DATABASE_URL: "postgresql://langfuse:${DB_PASSWORD:?set it in infra/langfuse/.env}@db:5432/langfuse"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: langfuse
+  CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:?set it in infra/langfuse/.env}"
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: "${REDIS_PASSWORD:?set it in infra/langfuse/.env}"
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: "${MINIO_PASSWORD:?set it in infra/langfuse/.env}"
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: "${MINIO_PASSWORD:?set it in infra/langfuse/.env}"
+  TELEMETRY_ENABLED: "false"
+  HOSTNAME: 0.0.0.0
+
+x-worker-image: &worker-image
+  # v4.97.0, like web
+  image: ghcr.io/langfuse/langfuse-worker@sha256:4082c3b1e6af8b90c26cadf6315bab8d175fec28eb02b2240f86627a1eab968c
+
+services:
+  web:
+    <<: *hardening
+    # v4.97.0, by digest, so the tag can't be swapped under us. How to check a new one: README.md
+    image: ghcr.io/langfuse/langfuse@sha256:ed03010e8828b168dea6d14bad61550053f6ed7f60cf5e8e6bed87346bb20e9e
+    environment:
+      <<: *langfuse
+      # The one account, project and key pair are made at the first start. Nobody can sign up
+      AUTH_DISABLE_SIGNUP: "true"
+      LANGFUSE_DISABLE_SIGNUP_ONBOARDING: "true"
+      LANGFUSE_INIT_ORG_ID: apex
+      LANGFUSE_INIT_ORG_NAME: APEX
+      LANGFUSE_INIT_PROJECT_ID: apex
+      LANGFUSE_INIT_PROJECT_NAME: APEX
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:?set it in infra/langfuse/.env}"
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: "${LANGFUSE_SECRET_KEY:?set it in infra/langfuse/.env}"
+      LANGFUSE_INIT_USER_EMAIL: "${LOGIN_EMAIL:?set it in infra/langfuse/.env}"
+      LANGFUSE_INIT_USER_NAME: Hunter
+      LANGFUSE_INIT_USER_PASSWORD: "${LOGIN_PASSWORD:?set it in infra/langfuse/.env}"
+    mem_limit: 1500m
+    pids_limit: 300
+    networks:
+      data:
+      page:
+      litellm:
+        aliases: [langfuse.internal]
+    depends_on:
+      db: {condition: service_healthy}
+      clickhouse: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e",
+             "fetch('http://127.0.0.1:3000/api/public/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  # The only container with a port on this PC, and the only one that could reach the internet
+  page:
+    <<: [*worker-image, *hardening]
+    entrypoint: ["node", "/apex/forward.mjs"]
+    command: []
+    init: true
+    ports:
+      - "127.0.0.1:3900:3000"
+    volumes:
+      - ./page:/apex:ro
+    read_only: true
+    mem_limit: 128m
+    pids_limit: 50
+    networks: [edge, page]  # not data: it can only reach web
+    depends_on:
+      web: {condition: service_healthy}
+
+  worker:
+    <<: [*worker-image, *hardening]
+    environment: *langfuse
+    mem_limit: 1g
+    pids_limit: 300
+    networks: [data]
+    depends_on:
+      web: {condition: service_healthy}  # it makes the tables first
+
+  # Deletes calls older than 90 days, once a day
+  cleanup:
+    <<: [*worker-image, *hardening]
+    entrypoint: ["node", "/apex/cleanup.mjs"]
+    command: []
+    init: true
+    environment:
+      LANGFUSE_URL: http://web:3000
+      LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:?set it in infra/langfuse/.env}"
+      LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:?set it in infra/langfuse/.env}"
+      KEEP_DAYS: "90"
+    volumes:
+      - ./cleanup:/apex:ro
+    read_only: true
+    mem_limit: 128m
+    pids_limit: 50
+    networks: [data]
+    depends_on:
+      web: {condition: service_healthy}
+
+  # The calls themselves
+  clickhouse:
+    <<: *hardening
+    # clickhouse-server:26.3.62.3, the version Langfuse's own setup uses
+    image: clickhouse/clickhouse-server@sha256:de3e47c64078aa196dae2349e048fc98ba81947f651f5c20e06e46baea8ae40a
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:?set it in infra/langfuse/.env}"
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+      - ./clickhouse:/etc/clickhouse-server/config.d:ro
+    mem_limit: 2g
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Accounts, projects and settings
+  db:
+    <<: *hardening
+    # postgres:16-alpine of Nov 18, 2026, as in infra/litellm
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    user: "70:70"
+    environment:
+      POSTGRES_DB: langfuse
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?set it in infra/langfuse/.env}"
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - db:/var/lib/postgresql/data
+    mem_limit: 512m
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # What waits to be written
+  redis:
+    <<: *hardening
+    # redis:7-alpine of Nov 2026
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: "999:1000"
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?set it in infra/langfuse/.env}"
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory-policy noeviction"]
+    volumes:
+      - redis:/data
+    mem_limit: 256m
+    pids_limit: 50
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Calls as they came in
+  minio:
+    <<: *hardening
+    # cgr.dev/chainguard/minio of Dec 17, 2026. It has no version tags, only this digest
+    image: cgr.dev/chainguard/minio@sha256:a9e0dbb756a51d4fdbf529f1b8918ef497578517cb964d9a1c57ab7978dacd4a
+    entrypoint: ["sh", "/apex/start.sh"]
+    command: []
+    environment:
+      MINIO_ROOT_USER: langfuse
+      MINIO_ROOT_PASSWORD: "${MINIO_PASSWORD:?set it in infra/langfuse/.env}"
+      KEEP_DAYS: "90"
+    volumes:
+      - minio:/data
+      - ./minio:/apex:ro
+    mem_limit: 512m
+    pids_limit: 300
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+networks:
+  edge:
+  page:
+    internal: true
+  data:
+    internal: true
+  litellm:  # made by infra/litellm
+    external: true
+    name: litellm_logs
+
+volumes:
+  clickhouse:
+  db:
+  redis:
+  minio:
