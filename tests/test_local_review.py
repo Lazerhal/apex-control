@@ -54,7 +54,7 @@ def github(monkeypatch):
 async def test_posts_one_comment_with_the_findings(github):
     model = FakeModel("Some words first\n- **Major** `src/a.py:1`: breaks.\n- **Minor** `src/a.py:2`: odd.")
     url = await local_review.review(1, model=model)
-    assert url.startswith("https://github.com")
+    assert url == "https://github.com/x/pull/1#comment"
     [comment] = github["comments"]
     assert "### Local review of abc1234" in comment and "qwen3:14b" in comment
     assert "- **Major** `src/a.py:1`: breaks." in comment and "Some words" not in comment
