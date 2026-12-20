@@ -7,6 +7,7 @@ those are "*Missing*" and "None". The values in a dict are text ("3.10" is not a
 Reading a file back gives what was written, also after a person has edited it: the headings and the
 table columns say what is what. Other text around them is not kept.
 """
+import math
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -28,7 +29,14 @@ _HEADING = re.compile(r" {0,3}(#{1,3})[ \t]+(.+?)[ \t]*#*[ \t]*")
 _LIKE_HEADING = re.compile(r"^( {0,3})(\\*#{1,3}(?:[ \t]|$))", re.MULTILINE)
 _ESCAPED_HEADING = re.compile(r"^( {0,3})\\(\\*#{1,3}(?:[ \t]|$))", re.MULTILINE)
 _BULLET = re.compile(r"[-*+][ \t]+(.*)")
+_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)")  # the first or last line of a code block
+# In a cell or a dict's entry, <br> is a line break and <br> in the text is &lt;br>. &#10; is a line
+# break within an entry of a list, whose entries have <br> between them, and &#58; a colon in a name.
+# Where the text itself has one of those, its & is &amp;
 _BREAK = re.compile(r"<br ?/?>")
+_SPECIAL = r"(?:lt;br ?/?>|#10;|#58;)"
+_TO_CODE = re.compile(rf"<(?=br ?/?>)|&(?=(?:amp;)*{_SPECIAL})")
+_CODED = re.compile(rf"<br ?/?>|&#10;|&#58;|&lt;(?=br ?/?>)|&amp;(?=(?:amp;)*{_SPECIAL})")
 _tables = MarkdownIt("commonmark").enable("table")
 
 
@@ -47,16 +55,35 @@ def _text(value) -> str:
     return text.strip()
 
 
+def _coded(value) -> str:
+    """Text on one line."""
+    text = _TO_CODE.sub(lambda m: "&lt;" if m[0] == "<" else "&amp;", _text(value))
+    return text.replace("\n", "<br>")
+
+
+def _decoded(text: str) -> str:
+    return _CODED.sub(lambda m: {"&#58;": ":", "&lt;": "<", "&amp;": "&"}.get(m[0], "\n"), text)
+
+
 def _cell(value) -> str:
     if value is None or value == "":
         return ""
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, (float, Decimal)):
-        return f"{Decimal(str(value)):f}"  # never 1e-05
+        number = f"{Decimal(str(value)):f}"  # never 1e-05
+        # 1e30 is not the same number as 10**30
+        return number + ".0" if isinstance(value, float) and "." not in number else number
     if isinstance(value, list):
-        return "<br>".join(_cell(entry) for entry in value) if value else NOTHING
-    return _text(value).replace("|", "\\|").replace("\n", "<br>")
+        cell = "<br>".join(_cell(entry).replace("<br>", "&#10;") for entry in value)
+        # One entry that says "None" is not an empty list
+        return NOTHING if not value else cell + "<br>" if cell == NOTHING else cell
+    return _coded(value).replace("|", "\\|")
+
+
+def _entry(name, value) -> str:
+    """An entry of a dict. The first colon with a space behind it ends the name."""
+    return _escaped(re.sub(r":(?=\s|<br>)", "&#58;", _coded(name)) + f": {_cell(value)}")
 
 
 def _table(titles, rows) -> str:
@@ -83,7 +110,7 @@ def _block(spec: Field, value) -> str:
     if not value:
         return NOTHING
     if spec.type == "dict":
-        return "\n".join(f"- {_text(k)}: {_cell(v)}" for k, v in value.items())
+        return "\n".join(f"- {_entry(k, v)}" for k, v in value.items())
     if spec.item == "row":
         return _table([c.title for c in spec.columns],
                       [[_cell(row.get(c.name)) for c in spec.columns] for row in value])
@@ -136,7 +163,7 @@ def _root(data: dict[str, dict], files: dict[str, str]) -> str:
     """APEX.md, which a reader opens first. It repeats the other files and is never read back."""
     def get(section, name, otherwise=MISSING):
         value = (data.get(section) or {}).get(name)
-        return otherwise if is_missing(value) else _text(value)
+        return otherwise if is_missing(value) else _escaped(value)
     links = [("Repo", get("repo-access", "github_repo")),
              ("Live URL", get("project-summary", "live_url", "")), ("Docs", "./docs/")]
     others = [path for path in ("docs/handoff.md", "docs/tasks.md", "docs/known-issues.md",
@@ -172,7 +199,8 @@ def _value(spec: Field, text: str):
         return {"yes": True, "true": True, "no": False, "false": False}.get(text.lower(), text)
     if spec.type == "number":
         plain = text.replace(",", "").removeprefix("$")
-        if re.fullmatch(r"-?\d{1,30}(\.\d{1,30})?", plain):
+        # 400: as long as a float can get
+        if re.fullmatch(r"-?\d{1,400}(\.\d{1,400})?", plain) and math.isfinite(float(plain)):
             return float(plain) if "." in plain else int(plain)
     if spec.type == "enum":
         return next((v for v in spec.values if v == text.lower()), text)
@@ -180,13 +208,13 @@ def _value(spec: Field, text: str):
 
 
 def _read_table(text: str) -> tuple[list[str], list[list[str]]] | None:
-    """(column titles, rows) of the first table."""
+    """(column titles, rows) of the first table, the cells as they are in the file."""
     rows, row = [], None
     for token in _tables.parse(text):
         if token.type == "tr_open":
             row = []
         elif token.type == "inline" and row is not None:
-            row.append(_BREAK.sub("\n", token.content).strip())
+            row.append(token.content.strip())
         elif token.type == "tr_close":
             rows.append(row)
             row = None
@@ -218,11 +246,14 @@ def _read_rows(spec: Field, text: str, where: str, problems: list[str]) -> list[
     for cells in table[1]:
         row = {}
         for column, cell in zip(found, cells):
-            if column is None or not cell:
+            if column is None:
                 continue
             if column.type == "list":
-                row[column.name] = [] if cell == NOTHING else cell.split("\n")
-            elif (value := _value(column, cell)) is not None:
+                value = [entry for part in _BREAK.split(cell) if (entry := _decoded(part).strip())]
+                value = [] if cell == NOTHING else value or None
+            else:
+                value = _value(column, _decoded(cell))
+            if value is not None:
                 row[column.name] = value
         if row:
             rows.append(row)
@@ -249,7 +280,7 @@ def _read_block(spec: Field, text: str, where: str, problems: list[str]):
         pairs = [re.split(r":(?:\s|$)", entry, maxsplit=1) for entry in entries]
         if not all(len(pair) == 2 for pair in pairs):
             problems.append(f"{where}: an entry is not written as \"name: value\"")
-        return {pair[0].strip(): _BREAK.sub("\n", pair[1]).replace("\\|", "|").strip()
+        return {_decoded(pair[0]).strip(): _decoded(pair[1].replace("\\|", "|")).strip()
                 for pair in pairs if len(pair) == 2}
     return entries
 
@@ -257,13 +288,34 @@ def _read_block(spec: Field, text: str, where: str, problems: list[str]):
 _UNKNOWN = object()
 
 
+def _headings(lines: list[str], level: int, titles) -> list[str | None]:
+    """For each line the heading of that level it is, or None. In a code block there are none, but
+    a heading that is one of the titles ends it: someone forgot to."""
+    names, fence, inside = [], None, []
+    for number, line in enumerate(lines):
+        heading, mark = _HEADING.fullmatch(line), _FENCE.fullmatch(line)
+        name = heading[2].casefold() if heading and len(heading[1]) == level else None
+        names.append(name)
+        if name in titles:
+            fence = None
+        elif fence is None:
+            if mark:
+                fence, inside = mark[1], []
+        elif name:
+            inside.append(number)
+        elif mark and mark[1].startswith(fence) and not mark[2].strip():
+            for n in inside:
+                names[n] = None
+            fence = None
+    return names
+
+
 def _read_section(section: Section, lines: list[str], problems: list[str]) -> dict:
     titles = {spec.title.casefold(): spec for spec in section.fields.values()}
     blocks, current = {None: []}, None
-    for line in lines:
-        heading = _HEADING.fullmatch(line)
-        if heading and len(heading[1]) == 3:
-            current = titles.get(heading[2].casefold(), _UNKNOWN)
+    for line, heading in zip(lines, _headings(lines, 3, titles)):
+        if heading:
+            current = titles.get(heading, _UNKNOWN)
             if current is _UNKNOWN:
                 # Not added to the field before it: it may well be a misspelled field
                 problems.append(f"{section.title}: a heading is not one of its fields")
@@ -280,7 +332,7 @@ def _read_section(section: Section, lines: list[str], problems: list[str]) -> di
             if spec is None:
                 problems.append(f"{section.title}: a row of the first table is not a known field")
             else:
-                values[spec.name] = _value(spec, cells[1] if len(cells) > 1 else "")
+                values[spec.name] = _value(spec, _decoded(cells[1]) if len(cells) > 1 else "")
     for spec, block in blocks.items():
         values[spec.name] = _read_block(spec, "\n".join(block), f"{section.title}, {spec.title}",
                                         problems)
@@ -302,11 +354,10 @@ def parse(files: dict[str, str]) -> Parsed:
         if isinstance(meta.get("apex_id"), str):
             ids.add(meta["apex_id"])
         titles = {sections[name].title.casefold(): name for name in names}
-        blocks, current = {}, None
-        for line in body.split("\n"):
-            heading = _HEADING.fullmatch(line)
-            if heading and len(heading[1]) == 2:
-                current = titles.get(heading[2].casefold())
+        blocks, current, lines = {}, None, body.split("\n")
+        for line, heading in zip(lines, _headings(lines, 2, titles)):
+            if heading:
+                current = titles.get(heading)
                 if current is None:
                     result.problems.append(f"{path}: a heading is not one of its sections")
                     continue
