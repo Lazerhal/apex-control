@@ -44,7 +44,7 @@ def owner_only(func):
 
 @owner_only
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "APEX Control Bot online.\n\n"
         "Any message that is not a command goes to Hermes, the local assistant. What you say to it "
         "stays on your PC (and in this chat).\n\n"
@@ -52,6 +52,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
         "/projects — list projects\n"
+        "/project <KEY> — one project and its unfinished tasks\n"
+        "/task <KEY> <title> — add a task (without a title: the unfinished tasks)\n"
+        "/note <KEY> <text> — add a note (without a text: the last notes)\n"
         "/idea <title> | <description> — log an idea\n"
         "/costs — cost summary\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
@@ -77,7 +80,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 timeout=10
             )
             if summary_res.status_code != 200:
-                await update.message.reply_text("Could not reach APEX API.")
+                await update.effective_message.reply_text("Could not reach APEX API.")
                 return
             s = summary_res.json()
             proj = s["projects"]
@@ -98,10 +101,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"  Revenue: ${fin['monthly_revenue_usd']:.2f}/mo\n"
                 f"  P&L: ${fin['monthly_profit_usd']:.2f}/mo"
             )
-            await update.message.reply_text(text)
+            await update.effective_message.reply_text(text)
     except Exception as e:
         logger.error(f"Status error: {e}")
-        await update.message.reply_text(f"Error fetching status: {e}")
+        await update.effective_message.reply_text(f"Error fetching status: {e}")
 
 
 @owner_only
@@ -115,7 +118,7 @@ async def cmd_projects(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 timeout=10
             )
             if res.status_code != 200:
-                await update.message.reply_text("Could not fetch projects.")
+                await update.effective_message.reply_text("Could not fetch projects.")
                 return
             projects = res.json()
             lines = ["Active Projects\n" + "="*28]
@@ -126,9 +129,9 @@ async def cmd_projects(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"  Type: {p['type']}\n"
                     f"  Cost: ${p['monthly_cost_usd']}/mo"
                 )
-            await update.message.reply_text("\n".join(lines))
+            await update.effective_message.reply_text("\n".join(lines))
     except Exception as e:
-        await update.message.reply_text(f"Error: {e}")
+        await update.effective_message.reply_text(f"Error: {e}")
 
 
 @owner_only
@@ -149,43 +152,33 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     lines.append(f"  {p['name']}: ${p['monthly_cost_usd']:.2f}")
             lines.append(f"\nTotal: ${total:.2f}/mo")
             lines.append(f"Annual: ${total*12:.2f}/yr")
-            await update.message.reply_text("\n".join(lines))
+            await update.effective_message.reply_text("\n".join(lines))
     except Exception as e:
-        await update.message.reply_text(f"Error: {e}")
+        await update.effective_message.reply_text(f"Error: {e}")
 
 
 @owner_only
 async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    import httpx
     text = " ".join(context.args) if context.args else ""
     if "|" not in text:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Usage: /idea <title> | <description>\n"
             "Example: /idea New tool | A calculator for X"
         )
+        return
+    if is_edit(update):
+        await update.effective_message.reply_text(NOT_ADDED_AGAIN)
         return
     parts = text.split("|", 1)
     title = parts[0].strip()
     description = parts[1].strip()
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.post(
-                "http://localhost:8001/api/ideas",
-                headers={"X-Bot-Auth": settings.apex_internal_key},
-                json={"title": title, "raw_description": description, "source": "telegram"},
-                timeout=10
-            )
-            if res.status_code == 201:
-                idea = res.json()
-                await update.message.reply_text(
-                    f"Idea logged\n"
-                    f"Title: {idea['title']}\n"
-                    f"Status: {idea['status']}"
-                )
-            else:
-                await update.message.reply_text(f"Failed to log idea: {res.status_code}")
-    except Exception as e:
-        await update.message.reply_text(f"Error: {e}")
+        idea = await api_json("POST", "/api/ideas", "log the idea", json={
+            "title": title, "raw_description": description, "source": "telegram"})
+        reply = f"Idea logged\nTitle: {idea['title']}\nStatus: {idea['status']}"
+    except ApiProblem as e:
+        reply = str(e)
+    await update.effective_message.reply_text(reply)
 
 
 # ── Forge ─────────────────────────────────────────────────────────
@@ -418,6 +411,149 @@ async def stop_forge_watch(app: Application):
         task.cancel()
 
 
+# ── /project, /note and /task ─────────────────────────────────────
+
+PROJECT_USAGE = "Usage:\n/project <KEY> — a project and its unfinished tasks, e.g. /project APX"
+NOTE_USAGE = ("Usage:\n/note <KEY> <text> — add a note to a project\n"
+              "/note <KEY> — its last 5 notes")
+TASK_USAGE = ("Usage:\n/task <KEY> <title> — add a task to a project (more lines become its description)\n"
+              "/task <KEY> — its unfinished tasks")
+NOT_ADDED_AGAIN = ("Edited messages are not added, so nothing ends up there twice. "
+                   "Send it as a new message.")
+OPEN_TASKS_SHOWN = 15
+NOTES_SHOWN = 5
+NOTE_CHARS = 300  # a note in the list is cut to this
+TASK_TITLE_CHARS = 300  # the API's limit
+TASK_PRIORITIES = ("critical", "high", "medium", "low", "backlog")
+
+
+def is_edit(update) -> bool:
+    return bool(getattr(update, "edited_message", None))
+
+
+class ApiProblem(Exception):
+    """The API did not do what was asked; the text is for the owner."""
+
+
+async def api_json(method: str, path: str, what: str, **kwargs):
+    """The API's answer as data. `what` says in the error what did not work: "add the note"."""
+    import httpx
+    # It may have been stored all the same
+    check_first = " Check whether it was added before sending it again." if method == "POST" else ""
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.request(method, f"{API_URL}{path}", headers=_api_headers(),
+                                       timeout=10, **kwargs)
+    except Exception as e:
+        logger.error("Could not %s: %s", what, type(e).__name__)
+        raise ApiProblem("Could not reach the APEX API." + check_first) from None
+    if res.status_code >= 400:
+        raise ApiProblem(f"Could not {what} ({res.status_code}): {_detail(res)}".strip()
+                         + (check_first if res.status_code >= 500 else ""))
+    try:
+        return res.json()
+    except ValueError:
+        logger.error("Could not %s: unreadable answer (%s)", what, res.status_code)
+        raise ApiProblem("Could not read the APEX API's answer." + check_first) from None
+
+
+async def find_project(key: str) -> dict:
+    projects = await api_json("GET", "/api/projects", "fetch the projects")
+    for project in projects:
+        if project["key"] == key.upper():
+            return project
+    keys = ", ".join(sorted(p["key"] for p in projects if p["key"])) or "none yet"
+    raise ApiProblem(f"No project with the key {one_line(key.upper(), 20)}. Keys: {keys}")
+
+
+def open_task_lines(tasks: list[dict]) -> list[str]:
+    """The tasks that are not done, the most urgent first."""
+    tasks = [t for t in tasks if t["status"] not in ("done", "cancelled")]
+    if not tasks:
+        return ["No unfinished tasks."]
+    rank = {priority: n for n, priority in enumerate(TASK_PRIORITIES)}
+    tasks.sort(key=lambda t: rank.get(t["priority"], len(rank)))
+    # Not "open": /status counts only the ones with that status
+    lines = [f"Unfinished tasks ({len(tasks)}):"]
+    for task in tasks[:OPEN_TASKS_SHOWN]:
+        status = "" if task["status"] == "open" else f", {task['status']}"
+        lines.append(f"{task['apex_task_id'] or '-'} [{task['priority']}{status}] "
+                     f"{one_line(task['title'])}")
+    if len(tasks) > OPEN_TASKS_SHOWN:
+        lines.append(f"… and {len(tasks) - OPEN_TASKS_SHOWN} more")
+    return lines
+
+
+def project_command(usage: str, adds: bool):
+    """For a command that takes a project's key and maybe a text: the handler gets the project and
+    the text, and what goes wrong is told to the owner. adds: whether a text adds something."""
+    def decorate(func):
+        async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            message = update.effective_message
+            # The whole message, not context.args: the text keeps its line breaks
+            parts = (message.text or "").split(maxsplit=2)
+            text = parts[2].strip() if len(parts) == 3 else ""
+            if len(parts) < 2:
+                await message.reply_text(usage)
+                return
+            try:
+                if text and adds and is_edit(update):
+                    raise ApiProblem(NOT_ADDED_AGAIN)
+                reply = await func(await find_project(parts[1]), text)
+            except ApiProblem as e:
+                reply = str(e)
+            for piece in split_message(reply):
+                await message.reply_text(piece, disable_web_page_preview=True)
+        return owner_only(handler)
+    return decorate
+
+
+@project_command(PROJECT_USAGE, adds=False)
+async def cmd_project(project: dict, text: str) -> str:
+    if text:
+        return PROJECT_USAGE
+    tasks = await api_json("GET", f"/api/projects/{project['id']}/tasks", "fetch the tasks")
+    lines = [f"{project['name']} ({project['key']})", f"Stage: {project['stage']}"]
+    lines += [f"{label}: {project[name]}" for label, name in
+              (("About", "short_description"), ("Status", "status_note"), ("Live", "live_url"),
+               ("Code", "github_repo")) if project[name]]
+    lines.append(f"Cost: ${project['monthly_cost_usd']:.2f}/mo, "
+                 f"revenue: ${project['monthly_revenue_usd']:.2f}/mo")
+    return "\n".join([*lines, "", *open_task_lines(tasks)])
+
+
+@project_command(NOTE_USAGE, adds=True)
+async def cmd_note(project: dict, text: str) -> str:
+    path = f"/api/projects/{project['id']}/notes"
+    if text:
+        await api_json("POST", path, "add the note", json={"content": text, "source": "telegram"})
+        return f"Note added to {project['name']}"
+    notes = (await api_json("GET", path, "fetch the notes"))[:NOTES_SHOWN]
+    if not notes:
+        return f"{project['name']} has no notes yet."
+    zone = local_zone()
+    lines = [f"Last notes on {project['name']}"]
+    for note in notes:
+        day = datetime.fromisoformat(note["created_at"]).astimezone(zone)
+        lines.append(f"\n{day.strftime('%b')} {day.day}: {one_line(note['content'], NOTE_CHARS)}")
+    return "\n".join(lines)
+
+
+@project_command(TASK_USAGE, adds=True)
+async def cmd_task(project: dict, text: str) -> str:
+    path = f"/api/projects/{project['id']}/tasks"
+    if not text:
+        tasks = await api_json("GET", path, "fetch the tasks")
+        return "\n".join([project["name"], *open_task_lines(tasks)])
+    title, _, description = (part.strip() for part in text.partition("\n"))
+    if len(title) > TASK_TITLE_CHARS:
+        return (f"Not added: the first line is the title, and it can have {TASK_TITLE_CHARS} "
+                "characters at most. Put the rest on the lines after it.")
+    task = await api_json("POST", path, "add the task",
+                          json={"title": title, "description": description or None})
+    return f"{task['apex_task_id']} added to {project['name']}: {one_line(task['title'])}"
+
+
 # ── Scout ─────────────────────────────────────────────────────────
 
 SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
@@ -553,7 +689,7 @@ async def chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/new, or /new <first message>"""
-    if getattr(update, "edited_message", None):
+    if is_edit(update):
         return  # correcting an old /new must not end the conversation that followed it
     message = update.effective_message
     parts = (message.text or "").split(maxsplit=1)
@@ -712,7 +848,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"Unknown command. Send /help for available commands."
     )
 
@@ -733,6 +869,9 @@ COMMANDS = {
     "projects": (cmd_projects, True),
     "costs": (cmd_costs, True),
     "idea": (cmd_idea, True),
+    "project": (cmd_project, True),
+    "note": (cmd_note, True),
+    "task": (cmd_task, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")
