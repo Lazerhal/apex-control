@@ -14,7 +14,8 @@ from src.scribe.schema import WEIGHTS, Field, is_missing, load
 BUILD_READY, HANDOFF_READY, LIVE_READY = 85, 90, 95
 HANDOFF_MAX_AGE = timedelta(days=7)
 
-# Things shaped like a key, token, password or connection string
+# Things shaped like a key, token, password or connection string. What can start again and again in
+# one long word has a longest length, or a long text would take minutes
 SECRETS = re.compile("|".join([
     r"\bsk[-_][A-Za-z0-9_-]{16,}", r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{10,}",
     r"\bwhsec_[A-Za-z0-9]{16,}",
@@ -22,14 +23,14 @@ SECRETS = re.compile("|".join([
     r"\bnvapi-[\w-]{16,}", r"\bxai-[\w-]{16,}", r"\bxox[abposr]-[\w-]{10,}",
     r"\bAIza[\w-]{30,}", r"\bya29\.[\w-]{20,}",
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", r"\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{10,}",
-    r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}",                          # a JWT
+    r"\beyJ[\w-]{8,500}\.[\w-]{8,4000}\.[\w-]{8,}",                   # a JWT
     r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b",                                # a Telegram bot token
     r"-----BEGIN [A-Z ]*PRIVATE KEY",
     r"\b[a-z][a-z0-9+]{1,20}://[^\s:/@]{0,100}:[^\s:/@<>\[\]{}$*]{3,}@",  # user:password@ in a URL
     r"(?i:\bbearer\s+)(?=[\w.~+/-]*\d)[\w.~+/-]{20,}",
     # NAME_KEY=value or name: value, but not NAME_KEY=<your key>, $VARIABLE or similar
-    r"(?i:(?:password|passwd|secret|token|api ?key|private ?key|[_-]key)\w*['\"]?\s*[:=]\s*)['\"]?"
-    r"(?=[^\s'\"]*\d)[A-Za-z0-9_+/.~-]{12,}",
+    r"(?i:(?:password|passwd|secret|token|api ?key|private ?key|[_-]key)\w{0,60}['\"]?\s*[:=]\s*)['\"]?"
+    r"(?=[^\s'\"]{0,200}\d)[A-Za-z0-9_+/.~-]{12,}",
 ]))
 
 
@@ -83,6 +84,14 @@ def as_day(value) -> date | None:
         return None
 
 
+def _is_number(value) -> bool:
+    try:
+        return (isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+                and math.isfinite(value))
+    except OverflowError:  # a whole number too long for a float
+        return False
+
+
 def _wrong(spec: Field, value) -> str | None:
     """What is wrong with a value that is there, or None."""
     if spec.type == "string":
@@ -94,9 +103,7 @@ def _wrong(spec: Field, value) -> str | None:
             return "doesn't have the right form"
     elif spec.type == "enum" and value not in spec.values:
         return f"must be one of {', '.join(spec.values)}"
-    elif spec.type == "number" and (isinstance(value, bool)
-                                    or not isinstance(value, (int, float, Decimal))
-                                    or not math.isfinite(value)):
+    elif spec.type == "number" and not _is_number(value):
         return "must be a number"
     elif spec.type == "bool" and not isinstance(value, bool):
         return "must be yes or no"
@@ -112,24 +119,23 @@ def _wrong(spec: Field, value) -> str | None:
     return None
 
 
-def _check_field(section: str, spec: Field, value, problems: list[Problem]) -> None:
+def _all_wrong(spec: Field, value):
+    """What is wrong with a value and with what is in it."""
     if wrong := _wrong(spec, value):
-        problems.append(Problem("error", section, spec.name, wrong))
+        yield wrong
     elif spec.item == "row":
         for number, row in enumerate(value, 1):
             for column in spec.columns:
                 cell = row.get(column.name) if isinstance(row, dict) else None
-                if is_missing(cell):
-                    wrong = "is missing" if column.required else None
-                else:
-                    wrong = _wrong(column, cell)
-                if wrong:
-                    problems.append(Problem("error", section, spec.name,
-                                            f"row {number}, {column.title} {wrong}"))
+                if not is_missing(cell):
+                    for wrong in _all_wrong(column, cell):
+                        yield f"row {number}, {column.title} {wrong}"
+                elif column.required:
+                    yield f"row {number}, {column.title} is missing"
     elif spec.type == "list":
         for number, entry in enumerate(value, 1):
             if wrong := _wrong(Field(spec.name, spec.item), entry):
-                problems.append(Problem("error", section, spec.name, f"entry {number} {wrong}"))
+                yield f"entry {number} {wrong}"
 
 
 def _texts(value):
@@ -154,18 +160,21 @@ def _rules(data: dict[str, dict], project_type: str, stage: str, today: date) ->
                                     "the last handoff is more than 7 days old"))
     if project_type == "saas" and stage == "live":
         issues = (data.get("known-issues") or {}).get("issues") or []
-        logged = any(isinstance(i, dict) and i.get("type") == "security"
-                     and i.get("severity") == "critical" and i.get("fix_status") != "resolved"
-                     for i in issues)
+        logged = isinstance(issues, list) and any(
+            isinstance(i, dict) and i.get("type") == "security"
+            and i.get("severity") == "critical" and i.get("fix_status") != "resolved"
+            for i in issues)
         if ((data.get("saas-extension") or {}).get("free_tier_enforcement") == "client-side"
                 and not logged):
             problems.append(Problem("critical", "saas-extension", "free_tier_enforcement",
                                     "is client-side, without a critical security issue for it"))
     if project_type == "governed-system":
         extension = data.get("governed-system-extension") or {}
-        if extension.get("current_stage") in ("stage-3-small-live", "stage-4-expansion") and any(
-                not (isinstance(limit, dict) and limit.get("enforced_in_code") is True)
-                for limit in extension.get("risk_limits") or [None]):
+        limits = extension.get("risk_limits") or [None]
+        in_code = isinstance(limits, list) and all(
+            isinstance(limit, dict) and limit.get("enforced_in_code") is True for limit in limits)
+        if (extension.get("current_stage") in ("stage-3-small-live", "stage-4-expansion")
+                and not in_code):
             problems.append(Problem("critical", "governed-system-extension", "risk_limits",
                                     "every limit must be enforced in code at this stage"))
     return problems
@@ -179,7 +188,8 @@ def validate(data: dict[str, dict], project_type: str, stage: str, today: date) 
         gone = [name for name in wanted if is_missing(values.get(name))]
         for spec in section.fields.values():
             if not is_missing(values.get(spec.name)):
-                _check_field(section.name, spec, values[spec.name], problems)
+                problems += [Problem("error", section.name, spec.name, wrong)
+                             for wrong in _all_wrong(spec, values[spec.name])]
                 if any(SECRETS.search(text) for text in _texts(values[spec.name])):
                     problems.append(Problem("critical", section.name, spec.name, SECRET))
         weight = WEIGHTS.get(section.name, 1.0)
