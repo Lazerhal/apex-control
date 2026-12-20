@@ -30,7 +30,8 @@ async def _state(db: AsyncSession, project_id: uuid.UUID) -> dict:
         "missing": [{"section": load()[name].title, "fields": [
             load()[name].fields[f].title for f in fields]} for name, fields in report.missing.items()],
         "problems": [{"severity": p.severity, "text": str(p)} for p in report.problems],
-        "sync_status": state.sync_status if state else "db_ahead",
+        # A new project's says "in_sync" before there are any files
+        "sync_status": state.sync_status if state and state.last_sync_check else "db_ahead",
         "sync_details": (state.conflict_details or "").splitlines() if state else [],
         "last_sync_check": state.last_sync_check if state else None,
         "last_markdown_write": state.last_markdown_write if state else None,

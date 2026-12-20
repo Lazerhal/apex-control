@@ -32,6 +32,7 @@ from src.scribe.validate import SECRET, Report, validate
 
 logger = logging.getLogger(__name__)
 
+OWNER_FILE = ".apex-id"   # in each folder: the project it belongs to
 MAX_FILE_BYTES = 1_000_000
 MAX_DETAILS = 20
 ATTEMPTS = 3
@@ -132,6 +133,10 @@ def _compare_rows(changes: Changes, name: str, table: Table, spec: Field, was, v
         pairs.append((old_key, renamed[key]))
         gone.remove(old_key)
         added.remove(renamed)
+    if not table.prefix and any(row.get(key) not in now for row in added) and any(
+            k not in new and k not in now for k in old):
+        # The new row may be one that APEX has taken out meanwhile, under another name
+        changes.clash(f"{where} a row")
     if gone:
         changes.problems.append(
             f"{where} {len(gone)} row(s) were taken out. Put them back: rows can't be removed here")
@@ -201,31 +206,57 @@ def folder_of(project: Project) -> Path:
     return Path(get_settings().scribe_docs_dir).expanduser() / (project.key or project.apex_id)
 
 
-def owner_of(folder: Path) -> str | None:
-    """The APEX ID in the files of a folder."""
-    try:
-        text = (folder / "docs/project-overview.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    found = re.search(r"^apex_id: *['\"]?([\w-]+)", text[:1000], re.MULTILINE)
-    return found[1] if found else None
+def owner_of(folder: Path) -> tuple[str | None, str | None]:
+    """The APEX ID a folder was made for, and the one its overview names."""
+    def start(path: str) -> str:
+        try:
+            with open(folder / path, "rb") as file:
+                return file.read(1000).decode("utf-8", "replace")
+        except OSError:
+            return ""
+    named = re.search(r"^apex_id: *['\"]?([\w-]+)", start("docs/project-overview.md"), re.MULTILINE)
+    return start(OWNER_FILE).strip() or None, named[1] if named else None
+
+
+def prepare_folder(folder: Path, apex_id: str, other: str | None) -> None:
+    """other: the project whose folder it still is."""
+    folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if other:
+        aside, number = folder.with_name(f"{folder.name}.{other}"), 1
+        while aside.exists():
+            number += 1
+            aside = folder.with_name(f"{folder.name}.{other}.{number}")
+        folder.rename(aside)
+    earlier = folder.with_name(apex_id)
+    if not folder.exists() and earlier.is_dir():
+        earlier.rename(folder)
+    folder.mkdir(exist_ok=True, mode=0o700)
+    if owner_of(folder)[0] != apex_id:
+        (folder / OWNER_FILE).write_text(apex_id + "\n", encoding="utf-8")
 
 
 async def make_folder(session, project: Project) -> Path:
     """The project's folder. A deleted project's one with the same key is moved out of the way, and
     one made before the project had a key is renamed."""
     folder = folder_of(project)
-    folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    owner = owner_of(folder)
-    if owner and owner != project.apex_id and await session.scalar(
-            select(Project.id).where(Project.apex_id == owner)):
-        aside = folder.with_name(f"{folder.name}.{owner}")
-        if not aside.exists():
-            folder.rename(aside)
-    earlier = folder.with_name(project.apex_id)
-    if not folder.exists() and earlier.is_dir():
-        earlier.rename(folder)
+    other, named = await asyncio.to_thread(owner_of, folder)
+    # What the overview names may be a typo
+    if not other and named and await session.scalar(select(Project.id).where(Project.apex_id == named)):
+        other = named
+    await to_the_end(prepare_folder, folder, project.apex_id,
+                     other if other != project.apex_id else None)
     return folder
+
+
+async def to_the_end(function, *arguments):
+    """Runs it in a thread. When the sync is cancelled, as the scheduler does after a while, that
+    waits for the thread: until then the project stays locked, so no other sync gets in between."""
+    running = asyncio.ensure_future(asyncio.to_thread(function, *arguments))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        await asyncio.wait([running])
+        raise
 
 
 def read_files(folder: Path) -> tuple[dict[str, str], dict[str, str]]:
@@ -259,14 +290,27 @@ def write_file(file: Path, text: str, expected: str | None) -> bool:
     if current != (None if expected is None else expected.encode()):
         return False
     handle, name = tempfile.mkstemp(dir=file.parent, prefix=f".{file.name}.")
+    aside = Path(f"{name}.old")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as temporary:
             temporary.write(text)
-        os.replace(name, file)
-    except BaseException:
+        # Someone may have saved it since. So it is taken away and looked at again, and the new one
+        # only goes where there is no file: nothing is ever written over
+        if current is not None:
+            os.rename(file, aside)
+            if aside.read_bytes() != current:
+                return False
+        os.link(name, file)
+        return True
+    except (FileNotFoundError, FileExistsError):
+        return False
+    finally:
         os.unlink(name)
-        raise
-    return True
+        if aside.exists():
+            if file.exists():
+                aside.unlink()
+            else:
+                os.rename(aside, file)
 
 
 # ── One project ───────────────────────────────────────────────────
@@ -389,9 +433,13 @@ async def _sync(session, project: Project, state: DocSyncState) -> Synced:
             continue
         if path in secret:
             waiting.append(f"{path}: not written, it {SECRET}")
+        elif len(text.encode()) > MAX_FILE_BYTES:  # it could not be read again
+            waiting.append(f"{path}: not written, it would be too large")
+            if path in read_in:
+                last[path] = on_disk[path]  # so that it isn't read in again
         elif on_disk.get(path) == text:
             last[path] = text
-        elif await asyncio.to_thread(write_file, folder / path, text, on_disk.get(path)):
+        elif await to_the_end(write_file, folder / path, text, on_disk.get(path)):
             last[path] = text
             written.append(path)
         elif path in read_in:
