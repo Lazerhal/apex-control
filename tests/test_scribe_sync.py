@@ -3,13 +3,15 @@ import asyncio
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as dt_time
 from pathlib import Path
 
 import pytest
 
 from src.db.models import Project
 from src.scribe import sync
-from src.scribe.store import to_column, too_big, zone
+from src.scribe import store
+from src.scribe.store import too_big, zone
 
 MISSING = "*Missing*"
 
@@ -235,6 +237,26 @@ async def test_a_new_row_gets_a_number_that_no_hidden_row_has(docs):
     docs.edit("docs/tasks.md", MISSING, "|Title|Priority|Type|\n|-|-|-|\n|c|low|bug|\n|d|low|bug|")
     await docs.sync()
     assert [t["apex_task_id"] for t in await docs.rows("tasks")][2:] == ["T-003", "T-004"]
+
+
+async def test_a_row_added_today_comes_after_the_ones_made_earlier_today(docs, db, monkeypatch):
+    # In the afternoon, whatever the time of the run: noon would put the new row first
+    day = datetime.now(zone()).date()
+    earlier, later = (datetime.combine(day, dt_time(hour), zone()) for hour in (13, 14))
+    await docs.task(title="a")
+    await db.execute("update tasks set created_at = $1", earlier)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return later.astimezone(tz)
+    monkeypatch.setattr(store, "datetime", Clock)
+    await docs.sync()
+    row = next(line for line in docs.read("docs/tasks.md").splitlines() if "| a |" in line)
+    docs.edit("docs/tasks.md", row, row + "\n|  | b |  | low | bug |  |  |  |  |  |")
+    assert (await docs.sync())["sync_status"] == "in_sync"
+    tasks = await docs.rows("tasks", "title, created_at")
+    assert [(t["title"], t["created_at"]) for t in tasks] == [("a", earlier), ("b", later)]
 
 
 async def test_a_renamed_row_is_the_same_row(docs, db):
@@ -590,15 +612,6 @@ def test_the_largest_amount_a_column_holds():
     assert not too_big(column, 99999999.99) and not too_big(column, -99999999)
     assert too_big(column, 99999999.995) and too_big(column, 100000000)
     assert too_big(column, 10 ** 300) and too_big(column, -1e300)
-
-
-def test_a_moment_from_a_files_date_is_now_only_for_today():
-    column = Project.__table__.columns["created_at"]
-    before = datetime.now(zone())
-    today = to_column(column, before.date().isoformat())
-    assert before <= today <= datetime.now(zone())
-    yesterday = to_column(column, (before.date() - timedelta(days=1)).isoformat())
-    assert yesterday.date() == before.date() - timedelta(days=1) and yesterday.hour == 12
 
 
 async def test_a_file_that_would_become_too_large_is_not_read_in(docs):

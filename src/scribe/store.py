@@ -90,10 +90,7 @@ def to_column(column, value):
     if is_missing(value):
         return None
     if isinstance(column.type, DateTime):
-        now = datetime.now(zone())
-        day = as_day(value)
-        # Today is now, so a row added through a file comes after the ones made earlier today
-        return now if day == now.date() else datetime.combine(day, time(12), zone())
+        return datetime.combine(as_day(value), time(12), zone())
     if isinstance(column.type, Date):
         return as_day(value)
     if isinstance(column.type, Numeric) and column.type.asdecimal:
@@ -232,8 +229,11 @@ class Store:
         table = TABLES[section]
         row = table.model(project_id=self.project.id)
         self._fill(section, row, {k: v for k, v in values.items() if not is_missing(v)})
-        if row.created_at is None:  # the database would give all rows of one sync the same time
-            row.created_at = datetime.now(zone())
+        now = datetime.now(zone())
+        # The database would give all rows of one sync the same time. A row dated today was made
+        # now, so it comes after the ones made earlier today and not at noon
+        if row.created_at is None or row.created_at.astimezone(zone()).date() == now.date():
+            row.created_at = now
         if table.prefix and not values.get(table.key):
             # Of all rows, not only the ones the files show
             ids = await self.session.scalars(select(table.model).where(
