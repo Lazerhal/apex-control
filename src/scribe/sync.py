@@ -7,6 +7,7 @@ a change made in APEX meanwhile isn't undone. A file with anything doubtful in i
 wrong value, something that looks like a secret, a row that was taken out) is not read in, not even
 partly, and not overwritten either: doc_sync_states says why, without what the file says.
 """
+import asyncio
 import logging
 import os
 import re
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 1_000_000
 MAX_DETAILS = 20
+ATTEMPTS = 3
 IN_SYNC, MARKDOWN_AHEAD, DB_AHEAD, CONFLICT = "in_sync", "markdown_ahead", "db_ahead", "conflict"
 CHANGED_IN_BOTH = "was changed both in APEX and in the file"
 # Sections that can't be changed in a file
@@ -80,13 +82,28 @@ def compare(old: dict, new: dict, now: dict, today: str) -> Changes:
                 changes.problems.append(f"{where} can't be changed in this file")
             elif table and table.field == field_name:
                 _compare_rows(changes, name, table, spec, was, value, is_now, where, today)
+            elif name == "handoff":
+                # One handoff is one story: not half of APEX's and half of the file's
+                if any(not _same(current.get(f), before.get(f)) for f in section.fields):
+                    changes.clash(where)
+                changes.handoff = {**(changes.handoff or current), field_name: value}
             elif not _same(is_now, was):
                 changes.clash(where)
-            elif name == "handoff":
-                changes.handoff = {**current, **values}
             else:
                 changes.fields[name, field_name] = value
     return changes
+
+
+def _renamed(old_key: str, key: str, was: list, value: list, added: list) -> dict | None:
+    """The added row that is the old one under another name: all else in it is the same. If that is
+    so for more than one, the one in the same place."""
+    def rest(row):
+        return {c: v for c, v in row.items() if c != key}
+    place = next(n for n, row in enumerate(was) if row.get(key) == old_key)
+    alike = [row for row in added if row.get(key) and rest(row) == rest(was[place])]
+    if len(alike) == 1:
+        return alike[0]
+    return next((row for row in alike if place < len(value) and value[place] is row), None)
 
 
 def _compare_rows(changes: Changes, name: str, table: Table, spec: Field, was, value, is_now,
@@ -107,12 +124,14 @@ def _compare_rows(changes: Changes, name: str, table: Table, spec: Field, was, v
     pairs = [(k, k) for k in new if k in old]
     gone = [k for k in old if k not in new and k in now]
     added = [row for row in value or [] if row.get(key) not in old]
-    if not table.prefix and gone and len(gone) == len(added):
-        pairs += [(k, row.get(key)) for k, row in zip(gone, added)]  # the key itself was changed
-        if not all(new_key for _, new_key in pairs):
-            changes.problems.append(f"{where} a row has no {key}")
-            return
-        gone, added = [], []
+    for old_key in [] if table.prefix else list(gone):
+        if (renamed := _renamed(old_key, key, was, value, added)) is None:
+            continue
+        if renamed[key] in now:
+            changes.clash(f"{where} a row")
+        pairs.append((old_key, renamed[key]))
+        gone.remove(old_key)
+        added.remove(renamed)
     if gone:
         changes.problems.append(
             f"{where} {len(gone)} row(s) were taken out. Put them back: rows can't be removed here")
@@ -182,10 +201,27 @@ def folder_of(project: Project) -> Path:
     return Path(get_settings().scribe_docs_dir).expanduser() / (project.key or project.apex_id)
 
 
-def make_folder(project: Project) -> Path:
-    """The project's folder. One made before the project had a key is renamed."""
+def owner_of(folder: Path) -> str | None:
+    """The APEX ID in the files of a folder."""
+    try:
+        text = (folder / "docs/project-overview.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = re.search(r"^apex_id: *['\"]?([\w-]+)", text[:1000], re.MULTILINE)
+    return found[1] if found else None
+
+
+async def make_folder(session, project: Project) -> Path:
+    """The project's folder. A deleted project's one with the same key is moved out of the way, and
+    one made before the project had a key is renamed."""
     folder = folder_of(project)
     folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    owner = owner_of(folder)
+    if owner and owner != project.apex_id and await session.scalar(
+            select(Project.id).where(Project.apex_id == owner)):
+        aside = folder.with_name(f"{folder.name}.{owner}")
+        if not aside.exists():
+            folder.rename(aside)
     earlier = folder.with_name(project.apex_id)
     if not folder.exists() and earlier.is_dir():
         earlier.rename(folder)
@@ -244,8 +280,21 @@ class Synced:
     written: list[str]   # the files that were written
 
 
+class FileChanged(Exception):
+    """A file was changed after it was read in."""
+
+
 async def sync_project(project_id: uuid.UUID) -> Synced | None:
     """None if there is no such project."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return await _sync_project(project_id)
+        except FileChanged:  # nothing was stored: start again with the file as it is now
+            if attempt == ATTEMPTS - 1:
+                raise
+
+
+async def _sync_project(project_id: uuid.UUID) -> Synced | None:
     async with AsyncSessionLocal() as session:
         # Locked: changes to one project, also those through the API, take turns
         project = await session.scalar(
@@ -282,18 +331,41 @@ async def sync_project(project_id: uuid.UUID) -> Synced | None:
 
 async def _sync(session, project: Project, state: DocSyncState) -> Synced:
     now, today = datetime.now(zone()), datetime.now(zone()).date()
-    store = await Store(session, project).load()
-    folder = make_folder(project)
+    kind = project.type, project.stage
+    folder = await make_folder(session, project)
     last = dict(state.written_files or {})   # the files as APEX last wrote them
-    on_disk, unreadable = read_files(folder)
-    files = write(store.data, project.type, project.stage)
+
+    async def collect():
+        """The documents in the database: as data, as files, checked, and what must stay there."""
+        store = await Store(session, project).load()
+        files = await asyncio.to_thread(write, store.data, *kind)
+        report = await asyncio.to_thread(validate, store.data, *kind, today)
+        secret_in = {p.section for p in report.problems if p.message == SECRET}
+        # The name is in every file, and APEX.md repeats parts of the others
+        secret = {path for path in files if "project-identity" in secret_in or secret_in and (
+            path == ROOT_FILE or secret_in & set(FILES[path]))}
+        return store, files, report, secret
+
+    # Files and parsing in threads: the API runs in this process too
+    on_disk, unreadable = await asyncio.to_thread(read_files, folder)
+    store, files, report, secret = await collect()
 
     left, conflict, read_in = {path: [why] for path, why in unreadable.items()}, False, []
     for path in FILES:
         text = on_disk.get(path)
         if text is None or text == last.get(path) or text == files.get(path):
             continue
-        changes = _changes_in(path, text, last.get(path), files.get(path), project, today)
+        if path in secret:
+            # It could not be written again, and would be read in over and over
+            left[path] = [f"{path}: not read in, as what APEX has for it {SECRET}"]
+            continue
+        changes = await asyncio.to_thread(_changes_in, path, text, last.get(path), files.get(path),
+                                          project.apex_id, *kind, today)
+        for section, row in changes.new_rows:
+            table = TABLES[section]
+            if table.prefix and row.get(table.key) and await store.has_id(section, row[table.key]):
+                changes.problems.append(f"{load()[section].title}: a new row has an ID that is "
+                                        "already used. Leave it empty to get the next one")
         if changes.problems:
             left[path] = [f"{path}: {problem}" for problem in changes.problems]
             conflict = conflict or changes.conflict
@@ -306,23 +378,23 @@ async def _sync(session, project: Project, state: DocSyncState) -> Synced:
         session.expire_all()  # what the database made of it counts, e.g. rounded amounts
         await session.refresh(project)
         await session.refresh(state)
-        store = await Store(session, project).load()
-        files = write(store.data, project.type, project.stage)
+        store, files, report, secret = await collect()
 
-    report = validate(store.data, project.type, project.stage, today)
-    secret_in = {p.section for p in report.problems if p.message == SECRET}
     written, waiting = [], []
-    for path, text in files.items():
+    # The ones that were read in first: if one of those was changed again, all of it is undone
+    for path in sorted(files, key=lambda path: path not in read_in):
+        text = files[path]
         if path in left:
             continue
-        # APEX.md repeats parts of the others
-        if secret_in and (path == ROOT_FILE or secret_in & set(FILES[path])):
+        if path in secret:
             waiting.append(f"{path}: not written, it {SECRET}")
         elif on_disk.get(path) == text:
             last[path] = text
-        elif write_file(folder / path, text, on_disk.get(path)):
+        elif await asyncio.to_thread(write_file, folder / path, text, on_disk.get(path)):
             last[path] = text
             written.append(path)
+        elif path in read_in:
+            raise FileChanged(path)
         else:
             waiting.append(f"{path}: not written, it was being changed just then")
 
@@ -343,22 +415,22 @@ async def _sync(session, project: Project, state: DocSyncState) -> Synced:
     return Synced(report, status, details, read_in, written)
 
 
-def _changes_in(path: str, text: str, last: str | None, current: str | None, project: Project,
-                today) -> Changes:
+def _changes_in(path: str, text: str, last: str | None, current: str | None, apex_id: str,
+                project_type: str, stage: str, today) -> Changes:
     new = parse({path: text})
-    if new.apex_id not in (None, project.apex_id):
+    if new.apex_id not in (None, apex_id):
         return Changes(problems=["belongs to another project"])
     if new.problems:
         # They name the file themselves where that helps
         return Changes(problems=[p.removeprefix(f"{path}: ") for p in new.problems])
-    if wrong := [name for name in new.data if not load()[name].applies(project.type)]:
+    if wrong := [name for name in new.data if not load()[name].applies(project_type)]:
         return Changes(problems=[f"{load()[name].title} is not for this type of project"
                                  for name in wrong])
     old = parse({path: last}).data if last else {}
     now = parse({path: current}).data if current else {}
     changes = compare(old, new.data, now, today.isoformat())
     if not changes.problems:
-        check(changes, project.type, project.stage, now, today)
+        check(changes, project_type, stage, now, today)
     return changes
 
 

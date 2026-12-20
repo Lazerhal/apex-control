@@ -9,7 +9,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Date, DateTime, Numeric, String, select
+from sqlalchemy import Date, DateTime, Numeric, String, null, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
@@ -216,9 +216,9 @@ class Store:
         else:
             if self.extension is None:
                 model = EXTENSIONS[section]
-                # Not the columns' defaults: nobody has said those
+                # Not the columns' defaults, which None would give: nobody has said those
                 self.extension = model(project_id=self.project.id, **{
-                    c.name: None for c in model.__table__.columns if not c.primary_key})
+                    c.name: null() for c in model.__table__.columns if not c.primary_key})
                 self.session.add(self.extension)
             setattr(self.extension, name, to_column(column, value))
 

@@ -272,13 +272,17 @@ async def test_a_type_with_its_own_table(client, db, base):
     made = (await client.post("/api/projects", json={"name": "Cuts", "type": "saas", "key": "DCL"})).json()
     docs = Docs(client, db, made, base / "DCL")
     await docs.sync()
-    docs.edit("docs/saas-extension.md", f"| Free tier enforcement | {MISSING} |",
-              "| Free tier enforcement | server-side |")
     docs.edit("docs/saas-extension.md", f"### Churn risks\n\n{MISSING}", "### Churn risks\n\n- Price")
     assert (await docs.sync())["sync_status"] == "in_sync"
     row = await db.fetchrow("select * from project_ext_saas")
-    assert row["free_tier_enforcement"] == "server-side" and row["churn_risks"] == ["Price"]
-    assert row["growth_levers"] is None
+    assert row["churn_risks"] == ["Price"]
+    # Not the columns' defaults
+    assert [row[c] for c in ("free_tier_enforcement", "growth_levers", "pricing_model", "mrr_usd")] == [
+        None] * 4
+    docs.edit("docs/saas-extension.md", f"| Free tier enforcement | {MISSING} |",
+              "| Free tier enforcement | server-side |")
+    await docs.sync()
+    assert await db.fetchval("select free_tier_enforcement from project_ext_saas") == "server-side"
     assert f"### Growth levers\n\n{MISSING}" in docs.read("docs/saas-extension.md")
 
 
@@ -462,6 +466,110 @@ async def test_a_failed_commit_loses_and_doubles_nothing(docs, monkeypatch):
     assert await docs.rows("tasks") == []
     assert (await docs.sync())["sync_status"] == "in_sync"
     assert [t["title"] for t in await docs.rows("tasks")] == ["c"]
+
+
+NEW_TASKS = "|ID|Title|Priority|Type|\n|-|-|-|-|\n"
+
+
+async def test_a_file_that_can_not_be_written_again_is_not_read_in(docs):
+    await docs.sync()
+    await docs.task(title="Old", description="token=abcdef0123456789xyz")
+    docs.edit("docs/tasks.md", MISSING, NEW_TASKS + "||c|low|bug|")
+    for _ in range(2):
+        result = await docs.sync()
+        assert any("not read in" in d for d in result["sync_details"])
+        assert len(await docs.rows("tasks")) == 1
+
+
+async def test_a_file_saved_again_during_the_sync_is_read_in_once(docs, monkeypatch):
+    await docs.sync()
+    docs.edit("docs/tasks.md", MISSING, NEW_TASKS + "||c|low|bug|")
+    real, saves = sync.write_file, []
+
+    def write_file(file, *args):
+        if file.name == "tasks.md" and not saves:
+            saves.append(docs.edit("docs/tasks.md", "|c|", "|c, and more|"))
+        return real(file, *args)
+    monkeypatch.setattr(sync, "write_file", write_file)
+    assert (await docs.sync())["sync_status"] == "in_sync"
+    assert saves and [t["title"] for t in await docs.rows("tasks")] == ["c, and more"]
+
+
+async def test_a_newer_handoff_in_apex_is_not_overwritten(docs):
+    await docs.sync()
+    docs.write("docs/handoff.md", handoff(datetime.now(zone()).date()))
+    await docs.sync()
+    await docs.client.post(f"{docs.url}/handoffs", json={
+        "session_tool": "Claude Code", "what_was_done": "Something else", "what_remains": "x",
+        "next_model_should": "Go on"})
+    docs.edit("docs/handoff.md", "Go on", "Stop")
+    assert (await docs.sync())["sync_status"] == "conflict"
+    assert [h["what_was_done"] for h in await docs.rows("handoffs")] == ["Built it", "Something else"]
+
+
+async def test_the_files_of_a_deleted_project_with_the_same_key_are_put_aside(docs, client, db, base):
+    await docs.sync()
+    docs.edit("docs/tasks.md", MISSING, "None")
+    await client.delete(docs.url)
+    made = (await client.post("/api/projects", json={
+        "name": "Another", "type": "idea", "key": "APX"})).json()
+    other = Docs(client, db, made, base / "APX")
+    assert (await other.sync())["sync_status"] == "in_sync"
+    assert "Another" in other.read("docs/project-overview.md")
+    assert "None" in (base / f"APX.{docs.project['apex_id']}/docs/tasks.md").read_text()
+
+
+async def test_an_id_of_a_hidden_row_is_not_used_again(docs):
+    task = await docs.task(title="Gone")
+    await docs.client.patch(f"{docs.url}/tasks/{task['id']}", json={"status": "cancelled"})
+    await docs.sync()
+    docs.edit("docs/tasks.md", MISSING, NEW_TASKS + "|T-001|c|low|bug|")
+    result = await docs.sync()
+    assert any("ID that is already used" in d for d in result["sync_details"])
+    assert len(await docs.rows("tasks")) == 1
+
+
+async def issues(docs, *rows):
+    await docs.sync()
+    docs.edit("docs/known-issues.md", MISSING,
+              "|Description|Severity|Type|Fix status|\n|-|-|-|-|\n" + "\n".join(rows))
+    assert (await docs.sync())["sync_status"] == "in_sync"
+
+
+async def test_another_row_in_the_place_of_one_is_not_a_rename(docs):
+    await issues(docs, "|It leaks|high|bug|open|")
+    docs.edit("docs/known-issues.md", "| It leaks | high |", "| Login fails | low |")
+    result = await docs.sync()
+    assert any("taken out" in d for d in result["sync_details"])
+    assert [i["description"] for i in await docs.rows("known_issues")] == ["It leaks"]
+
+
+async def test_rows_that_are_alike_are_renamed_by_place(docs):
+    await issues(docs, "|One|high|bug|open|", "|Two|high|bug|open|")
+    ids = {i["description"]: i["id"] for i in await docs.rows("known_issues")}
+    docs.edit("docs/known-issues.md", "| One |", "| First |")
+    docs.edit("docs/known-issues.md", "| Two |", "| Second |")
+    assert (await docs.sync())["sync_status"] == "in_sync"
+    assert {i["description"]: i["id"] for i in await docs.rows("known_issues")} == {
+        "First": ids["One"], "Second": ids["Two"]}
+
+
+async def test_a_rename_to_a_name_apex_has_by_now_is_a_conflict(docs, db):
+    await issues(docs, "|One|high|bug|open|")
+    await db.execute("insert into known_issues (id, project_id, description, severity, type, "
+                     "fix_status) values (gen_random_uuid(), $1, 'Two', 'low', 'bug', 'open')",
+                     docs.project["id"])
+    docs.edit("docs/known-issues.md", "| One |", "| Two |")
+    assert (await docs.sync())["sync_status"] == "conflict"
+
+
+async def test_a_secret_in_the_name_keeps_every_file_back(client, db, base):
+    made = (await client.post("/api/projects", json={
+        "name": "ghp_" + "a1B2" * 9, "type": "idea", "key": "SEC"})).json()
+    docs = Docs(client, db, made, base / "SEC")
+    assert (await docs.sync())["sync_status"] == "db_ahead"
+    assert not list((base / "SEC").rglob("*.md")) if (base / "SEC").exists() else True
+    assert "a1B2" not in (await db.fetchval("select written_files::text from doc_sync_states"))
 
 
 # ── The job and the API ───────────────────────────────────────────
