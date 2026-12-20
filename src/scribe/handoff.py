@@ -13,26 +13,36 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 
 from src.db.models import ChangeRequest, Decision, DocSyncState, Handoff, KnownIssue, Note, Project, Task
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.scribe.schema import load
-from src.scribe.store import Store, live_projects, zone
+from src.scribe.store import AUTO_TOOL, Store, live_projects, zone
 from src.scribe.sync import sync_project
-from src.scribe.validate import validate
+from src.scribe.validate import SECRETS, validate
 
 logger = logging.getLogger(__name__)
 
-AUTO_TOOL = "APEX (automatic)"
 FIRST_HANDOFF_LOOKS_BACK = timedelta(days=14)
 QUOTED_FOR = timedelta(days=30)   # how long the last handoff by a person or session is repeated
 STAGES = ("active-development", "live")
 MAX_LINES, MAX_LINE, MAX_QUOTE = 25, 200, 1500
 GIT_TIMEOUT_SECONDS = 15
-COVERED = "handoff_commits"   # in projects.metadata: the commits the last automatic handoff went up to
+# In projects.metadata, what the automatic handoffs have covered: the commits they went up to, and the
+# tasks and change requests they named
+MEMORY = "auto_handoff"
+REMEMBERED = 300
+# A task finished in a file has a day, not a time: it may seem to be from before the last handoff
+TASK_DAYS = timedelta(days=3)
+HANDOFF_FILE = "docs/handoff.md"
+LEFT_OUT = "(left out: it looks like it holds a key, token or password)"
 UNDER_WAY = ("queued", "planning", "building", "review", "approved")
+
+
+class GitFailed(Exception):
+    pass
 
 
 @dataclass
@@ -42,36 +52,43 @@ class Outcome:
     refused: str | None = None   # why there may be no handoff yet
 
 
-def one_line(text, limit: int = MAX_LINE) -> str:
-    text = " ".join(str(text or "").split())
+def shortened(text: str, limit: int) -> str:
+    """Checked before it is cut: the part that is left of a secret may not look like one."""
+    if SECRETS.search(text):
+        return LEFT_OUT
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def one_line(text, limit: int = MAX_LINE) -> str:
+    return shortened(" ".join(str(text or "").split()), limit)
 
 
 def listed(lines: list[str]) -> str:
     more = len(lines) - MAX_LINES
-    return "\n".join([f"- {line}" for line in lines[:MAX_LINES]]
+    # Also as a whole: "Decided: token: x" has its parts from different fields
+    return "\n".join([f"- {LEFT_OUT if SECRETS.search(line) else line}" for line in lines[:MAX_LINES]]
                      + ([f"- and {more} more"] if more > 0 else []))
 
 
 # ── Git ───────────────────────────────────────────────────────────
 
 async def commits(local_path: str | None, branch: str | None, since: datetime,
-                  covered: list[str] | None = None) -> tuple[list[str], list[str]]:
-    """(what was merged or committed on the main branch, newest first; the commits that brings us to).
-    Only reads the checkout, and fetches nothing.
+                  covered: list[str] | None = None) -> tuple[list[str], list[str], bool]:
+    """(what was merged or committed on the main branch, newest first; the commits that brings us to;
+    whether any of it is from after `since`). Only reads the checkout, and fetches nothing.
 
-    covered: the commits the last handoff went up to. With those the time doesn't matter: what was
-    merged before that handoff but came into the checkout after it counts too."""
+    covered: the commits the last automatic handoff went up to. With those the time doesn't matter:
+    what was merged before a handoff but came into the checkout after it counts too."""
     folder = Path(local_path).expanduser() if local_path else None
     if folder is None or not (folder / ".git").exists():
-        return [], []
+        return [], [], False
     heads = []
     for ref in (f"refs/remotes/origin/{branch or 'main'}", f"refs/heads/{branch or 'main'}"):
         if head := await _git(folder, "rev-parse", "--verify", "--quiet", ref):
             heads.append(head.strip())
     if not heads:
-        return [], []
-    log = None
+        return [], [], False
+    log, newer = None, False
     options = ["log", "--first-parent", "--no-show-signature", "--max-count=200",
                "--format=%ct%x1f%s%x1f%b%x1e"]
     if covered and all(re.fullmatch(r"[0-9a-f]{40,64}", commit) for commit in covered):
@@ -79,21 +96,29 @@ async def commits(local_path: str | None, branch: str | None, since: datetime,
     by_time = log is None  # also when the history was rewritten and those commits are gone
     if by_time:
         log = await _git(folder, *options, f"--since={since.isoformat()}", *heads, "--")
+        if log is None:
+            raise GitFailed("git log")
     lines = []
-    for entry in (log or "").split("\x1e")[:-1]:
-        when, subject, body = entry.strip("\n").split("\x1f", 2)
-        if by_time and int(when) <= since.timestamp():  # git itself looks at whole seconds
+    for entry in log.split("\x1e"):
+        parts = entry.strip("\n").split("\x1f", 2)
+        if len(parts) != 3 or not parts[0].isdigit():
+            continue  # the end, or a message with such characters in it
+        when, subject, body = parts
+        is_newer = int(when) > since.timestamp()  # git itself looks at whole seconds
+        if by_time and not is_newer:
             continue
+        newer = newer or is_newer
         if merged := re.match(r"Merge pull request #(\d+) ", subject):
             title = next((line for line in body.splitlines() if line.strip()), "")
             lines.append(one_line(f"PR #{merged[1]} merged" + (f": {title}" if title else "")))
         elif subject.strip():
             lines.append(one_line(f"Commit: {subject}"))
-    return lines, heads
+    return lines, heads, newer
 
 
 async def _git(folder: Path, *arguments: str) -> str | None:
-    """What git prints, or None if it failed."""
+    """What git prints, or None if it says no. GitFailed if it doesn't answer, or can't read the
+    repo."""
     process = await asyncio.create_subprocess_exec(
         "git", "-c", "core.fsmonitor=false", "-C", str(folder), *arguments,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -108,28 +133,37 @@ async def _git(folder: Path, *arguments: str) -> str | None:
             process.kill()
             await process.wait()
         if isinstance(e, TimeoutError):
-            logger.warning("git took too long to answer for a handoff")
-            return None
+            raise GitFailed("no answer in time") from None
         raise
+    if process.returncode != 0 and arguments[0] == "rev-parse" and process.returncode != 1:
+        raise GitFailed("the repo can't be read")
     return output.decode("utf-8", "replace") if process.returncode == 0 else None
 
 
 # ── What it says ──────────────────────────────────────────────────
 
-async def what_happened(session, project: Project, since: datetime) -> list[str]:
-    """Everything but the commits."""
+async def what_happened(session, project: Project, since: datetime,
+                        named: list[str]) -> tuple[list[str], list[str]]:
+    """(everything but the commits, what to remember). named: what earlier handoffs remembered."""
     async def rows(model, *conditions, order):
         return list(await session.scalars(
             select(model).where(model.project_id == project.id, *conditions).order_by(order)))
-    lines = []
+    lines, names = [], []
     for cr in await rows(ChangeRequest, ChangeRequest.updated_at > since,
                          ChangeRequest.status.in_(("review", "approved", "merged")),
                          order=ChangeRequest.number):
         what = "merged" if cr.status == "merged" else "built, its PR is open"
+        if f"{cr.key} {what}" in named:
+            continue  # something else about it changed
+        names.append(f"{cr.key} {what}")
         lines.append(f"{cr.key} {what}: {one_line(cr.text, 120)}"
                      + (f" ({cr.pr_url})" if cr.pr_url else ""))
-    for task in await rows(Task, Task.status == "done", Task.completed_at > since,
-                           order=Task.completed_at):
+    finished = or_(Task.completed_at > since, and_(Task.updated_at > since,
+                                                   Task.completed_at > since - TASK_DAYS))
+    for task in await rows(Task, Task.status == "done", finished, order=Task.completed_at):
+        if str(task.id) in named:
+            continue
+        names.append(str(task.id))
         lines.append(f"Task {task.apex_task_id or ''} done: {one_line(task.title)}")
     for issue in await rows(KnownIssue, KnownIssue.resolved_at > since, order=KnownIssue.resolved_at):
         lines.append(f"Issue solved: {one_line(issue.description)}")
@@ -137,7 +171,7 @@ async def what_happened(session, project: Project, since: datetime) -> list[str]
         lines.append(f"Decided: {one_line(decision.title)}: {one_line(decision.decision_made)}")
     for note in await rows(Note, Note.created_at > since, order=Note.created_at):
         lines.append(f"Note: {one_line(note.content)}")
-    return lines
+    return lines, names
 
 
 def _quote(last: Handoff | None, name: str) -> str | None:
@@ -146,8 +180,8 @@ def _quote(last: Handoff | None, name: str) -> str | None:
     if not text or name == "what_is_blocked" and text.rstrip(".").casefold() in (
             "nothing", "none", "nothing that apex knows of"):
         return None
-    text = text if len(text) <= MAX_QUOTE else text[:MAX_QUOTE - 1].rstrip() + "…"
-    return f"From the handoff of {last.session_date} ({last.session_tool or 'no tool given'}):\n{text}"
+    return (f"From the handoff of {last.session_date} ({one_line(last.session_tool) or 'no tool given'}):\n"
+            + shortened(text, MAX_QUOTE))
 
 
 def compose(happened: list[str], store: Store, requests: list[ChangeRequest],
@@ -194,38 +228,57 @@ async def write_handoff(project_id: uuid.UUID) -> Outcome | None:
     """A new handoff if something happened since the last one and the rules allow it. None if there
     is no such project."""
     # First what is in the files: a session may have written its handoff there
-    if await sync_project(project_id) is None:
+    synced = await sync_project(project_id)
+    if synced is None:
         return None
+    if unread := synced.left.get(HANDOFF_FILE):
+        # A new one now would make a conflict of what a session wrote there
+        return await _refused(project_id, "There is a handoff in the file that can't be read in. "
+                              + "; ".join(unread))
     async with AsyncSessionLocal() as session:
         project = await session.scalar(
             select(Project).where(Project.id == project_id, Project.deleted_at.is_(None))
             .with_for_update(key_share=True))
         if project is None:
             return None
-        outcome = await _write(session, project)
+        try:
+            outcome = await _write(session, project)
+        except GitFailed as e:
+            outcome = Outcome(refused=f"Git could not say what was merged: {e}")
         if outcome.handoff:
             await session.commit()
             await session.refresh(outcome.handoff)
     if outcome.handoff:
         await emit("handoff.created", "scribe", module="scribe", project_id=project_id,
                    payload={"handoff_id": str(outcome.handoff.id), "session_tool": AUTO_TOOL})
-        await sync_project(project_id)
+        try:
+            await sync_project(project_id)
+        except Exception:  # it is stored, and the next sync writes the file
+            logger.exception("The handoff of project %s is not in its file yet", project_id)
     elif outcome.refused:
-        await emit("handoff.refused", "scribe", module="scribe", project_id=project_id,
-                   payload={"reason": outcome.refused})
+        return await _refused(project_id, outcome.refused)
     return outcome
+
+
+async def _refused(project_id: uuid.UUID, reason: str) -> Outcome:
+    await emit("handoff.refused", "scribe", module="scribe", project_id=project_id,
+               payload={"reason": reason})
+    return Outcome(refused=reason)
 
 
 async def _write(session, project: Project) -> Outcome:
     store, now = await Store(session, project).load(), datetime.now(zone())
     since = store.handoff.created_at if store.handoff else now - FIRST_HANDOFF_LOOKS_BACK
-    known = project.metadata_ or {}
+    memory = (project.metadata_ or {}).get(MEMORY) or {}
     ours = store.handoff is not None and store.handoff.session_tool == AUTO_TOOL
-    merged, heads = await commits(project.local_path, project.primary_branch, since,
-                                  known.get(COVERED) if ours else None)
-    happened = merged + await what_happened(session, project, since)
-    if not happened:
+    merged, heads, newer = await commits(project.local_path, project.primary_branch, since,
+                                         memory.get("commits"))
+    others, names = await what_happened(session, project, since, memory.get("named") or [])
+    # Commits from before a session's handoff are most likely in it. They are named again, as one may
+    # have come into the checkout later, but are no reason for a new handoff
+    if not others and not newer and not (merged and ours):
         return Outcome(nothing_new=True)
+    happened = merged + others
     last = await session.scalar(
         select(Handoff).where(Handoff.project_id == project.id,
                               Handoff.session_tool.is_distinct_from(AUTO_TOOL),
@@ -247,7 +300,13 @@ async def _write(session, project: Project) -> Outcome:
         return Outcome(refused="; ".join(wrong))
     handoff = Handoff(project_id=project.id, session_date=now.date(), session_tool=AUTO_TOOL, **answers)
     session.add(handoff)
-    project.metadata_ = {**known, COVERED: heads}
+    memory = {"commits": heads or memory.get("commits"),
+              "named": ((memory.get("named") or []) + names)[-REMEMBERED:]}
+    await session.execute(
+        update(Project).where(Project.id == project.id)
+        # Not a change to the project, so its updated_at stays
+        .values(metadata_={**(project.metadata_ or {}), MEMORY: memory}, updated_at=Project.updated_at)
+        .execution_options(synchronize_session=False))
     state = await session.scalar(select(DocSyncState).where(DocSyncState.project_id == project.id))
     if state:
         state.sync_status, state.last_db_write = "db_ahead", now

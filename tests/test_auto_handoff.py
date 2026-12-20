@@ -162,11 +162,24 @@ async def test_no_handoff_while_a_needed_section_is_empty(db, repo, make):
     assert "Local run" in await db.fetchval("select payload::text from events where kind = 'handoff.refused'")
 
 
-async def test_a_secret_is_not_passed_on(db, repo, make):
+async def test_a_secret_is_left_out(db, client, project, repo, make):
     repo.commit("Use ghp_" + "a1B2" * 9)
-    detail = (await make(409))["detail"]
-    assert "key, token or password" in detail and "a1B2" not in detail
-    assert await db.fetchval("select count(*) from handoffs") == 0
+    repo.commit("Fine")
+    # Cut off where it would no longer look like one
+    await client.post(f"/api/projects/{project['id']}/notes", json={
+        "content": "x" * 165 + " postgres://app:Passw0rd99@db"})
+    await db.execute("insert into decisions (id, project_id, title, context, decision_made, rationale, "
+                     "made_by) values (gen_random_uuid(), $1, 'The token', 'c', 'abcdef0123456789', "
+                     "'r', 'me')", project["id"])
+    await client.post(f"/api/projects/{project['id']}/handoffs", json={
+        "session_tool": "x", "what_was_done": "a", "what_remains": "y" * 1480 + " sk-" + "a1B2" * 9,
+        "next_model_should": "c"})
+    await db.execute("update handoffs set created_at = created_at - interval '1 hour'")
+    made = await make()
+    assert "- Commit: Fine" in made["what_was_done"]
+    assert made["what_was_done"].count(auto.LEFT_OUT) == 3
+    assert auto.LEFT_OUT in made["what_remains"]
+    assert not [s for s in ("a1B2", "Passw0rd", "abcdef01") if s in json.dumps(made)]
 
 
 async def change_request(client, db, status, number_text):
@@ -225,9 +238,9 @@ async def test_git_only_reads(repo):
     (repo.path / "file").write_text("x")
     before = {p: p.stat().st_mtime_ns for p in repo.path.rglob("*")}
     since = datetime.now(timezone.utc) - timedelta(days=1)
-    lines, (head,) = await auto.commits(str(repo.path), "main", since)
-    assert lines == ["Commit: One"] and len(head) == 40
-    assert await auto.commits(str(repo.path), "--output=/tmp/x", since) == ([], [])
+    lines, (head,), newer = await auto.commits(str(repo.path), "main", since)
+    assert lines == ["Commit: One"] and len(head) == 40 and newer
+    assert await auto.commits(str(repo.path), "--output=/tmp/x", since) == ([], [], False)
     # Commits that are gone, or no commits at all: by time
     for covered in (["0" * 40], ["--output=/tmp/x"]):
         assert (await auto.commits(str(repo.path), "main", since, covered))[0] == lines
@@ -239,7 +252,101 @@ async def test_git_that_hangs_is_stopped(repo, monkeypatch, tmp_path):
     (tmp_path / "git").chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setattr(auto, "GIT_TIMEOUT_SECONDS", 0.3)
-    assert await auto.commits(str(repo.path), "main", datetime.now(timezone.utc)) == ([], [])
+    with pytest.raises(auto.GitFailed):
+        await auto.commits(str(repo.path), "main", datetime.now(timezone.utc))
+
+
+async def test_when_git_fails_the_commits_wait_for_the_next_handoff(client, project, repo, make,
+                                                                    monkeypatch):
+    repo.commit("Not to be lost")
+    await client.post(f"/api/projects/{project['id']}/notes", json={"content": "x"})
+    real = auto._git
+
+    async def broken(folder, *arguments):
+        if arguments[0] == "log":
+            raise auto.GitFailed("no answer in time")
+        return await real(folder, *arguments)
+    monkeypatch.setattr(auto, "_git", broken)
+    assert "no answer in time" in (await make(409))["detail"]
+    monkeypatch.setattr(auto, "_git", real)
+    assert "Not to be lost" in (await make())["what_was_done"]
+
+
+async def test_a_merge_pulled_after_a_session_handoff_is_not_missed(client, project, repo, make):
+    repo.commit("First")
+    await make()
+    await client.post(f"/api/projects/{project['id']}/handoffs", json={
+        "session_tool": "Claude Code", "what_was_done": "a", "what_remains": "b",
+        "next_model_should": "c"})
+    repo.commit("Pulled later", when=datetime.now(timezone.utc) - timedelta(hours=2))
+    await make(409)  # no reason for a new one by itself
+    await client.post(f"/api/projects/{project['id']}/notes", json={"content": "x"})
+    assert "- Commit: Pulled later" in (await make())["what_was_done"]
+
+
+async def test_a_session_that_leaves_apex_as_the_tool_is_quoted_too(db, client, project, repo, make, base):
+    repo.commit("Work")
+    await make()
+    file = base / "APX/docs/handoff.md"
+    file.write_text(file.read_text().replace("There are no open tasks in APEX.", "The hard part"))
+    await client.post(f"/api/projects/{project['id']}/docs/sync")
+    assert [h["session_tool"] for h in await db.fetch("select * from handoffs order by created_at")] == [
+        "APEX (automatic)", "Not given"]
+    await client.post(f"/api/projects/{project['id']}/notes", json={"content": "x"})
+    made = await make()
+    assert "(Not given):\nThe hard part" in made["what_remains"]
+
+
+async def test_a_handoff_in_the_file_with_a_mistake_is_waited_for(db, client, project, repo, make, base):
+    repo.commit("Work")
+    await make()
+    file = base / "APX/docs/handoff.md"
+    text = file.read_text()
+    file.write_text(text.replace("There are no open tasks in APEX.", "*Missing*"))
+    await client.post(f"/api/projects/{project['id']}/notes", json={"content": "x"})
+    detail = (await make(409))["detail"]
+    assert "What remains: is missing" in detail
+    file.write_text(text.replace("There are no open tasks in APEX.", "Filled in"))
+    await make(409)  # read in now, and nothing happened after it
+    assert "Filled in" in [h["what_remains"] for h in await db.fetch("select * from handoffs")]
+
+
+async def test_a_task_finished_in_a_file_is_not_missed(db, client, project, make):
+    await add_task(client, project, "One", status="done")
+    await make()
+    await add_task(client, project, "Two", status="done")
+    # As the sync stores it: the day, at noon
+    await db.execute("update tasks set completed_at = now() - interval '6 hours'")
+    assert (await make())["what_was_done"] == "- Task T-002 done: Two"
+
+
+async def test_a_change_request_is_named_once_per_step(db, client, project, make):
+    await change_request(client, db, "review", "One")
+    await make()
+    await db.execute("update change_requests set status = 'approved', updated_at = now()")
+    await make(409)
+    await db.execute("update change_requests set status = 'merged', updated_at = now()")
+    assert "APX-1 merged" in (await make())["what_was_done"]
+
+
+async def test_a_handoff_is_not_a_change_to_the_project(db, project, repo, make):
+    repo.commit("Work")
+    before = await db.fetchval("select updated_at from projects")
+    await make()
+    assert await db.fetchval("select updated_at from projects") == before
+
+
+async def test_a_handoff_that_can_not_be_put_in_its_file_yet_is_made(project, repo, make, monkeypatch):
+    repo.commit("Work")
+    real, calls = auto.sync_project, []
+
+    async def sync(project_id):
+        calls.append(project_id)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return await real(project_id)
+    monkeypatch.setattr(auto, "sync_project", sync)
+    await make()
 
 
 async def test_a_merge_that_came_into_the_checkout_late_is_not_missed(client, db, project, repo, make):
