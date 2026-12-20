@@ -184,7 +184,7 @@ def _quote(last: Handoff | None, name: str) -> str | None:
             + shortened(text, MAX_QUOTE))
 
 
-def compose(happened: list[str], store: Store, requests: list[ChangeRequest],
+def compose(happened: str, store: Store, requests: list[ChangeRequest],
             last: Handoff | None) -> dict[str, str]:
     """The four answers. `last`: the last handoff a person or session wrote, if not too old."""
     rank = {priority: n for n, priority in enumerate(("critical", "high", "medium", "low"))}
@@ -206,7 +206,8 @@ def compose(happened: list[str], store: Store, requests: list[ChangeRequest],
     review = next((cr for cr in waiting if cr.status == "review"), None)
     free = next((t for t in tasks if not t.blocked_by), None)
     if review:
-        following = f"See whether {review.key} can be merged: {review.pr_url or 'its PR is in review'}."
+        where = one_line(review.pr_url, 500) or "its PR is in review"
+        following = f"See whether {review.key} can be merged: {where}."
     elif free:
         following = f"Start with {named(free)}." + (
             f"\n{one_line(free.description, 500)}" if free.description else "")
@@ -215,7 +216,7 @@ def compose(happened: list[str], store: Store, requests: list[ChangeRequest],
 
     def both(*parts):
         return "\n\n".join(part for part in parts if part)
-    return {"what_was_done": listed(happened),
+    return {"what_was_done": happened,
             "what_remains": both(remains, _quote(last, "what_remains")),
             "what_is_blocked": both(blocked, _quote(last, "what_is_blocked"))
             or "Nothing that APEX knows of",
@@ -278,7 +279,8 @@ async def _write(session, project: Project) -> Outcome:
     # have come into the checkout later, but are no reason for a new handoff
     if not others and not newer and not (merged and ours):
         return Outcome(nothing_new=True)
-    happened = merged + others
+    # Each cut by itself: many commits must not push the finished tasks out
+    happened = "\n".join(part for part in (listed(merged), listed(others)) if part)
     last = await session.scalar(
         select(Handoff).where(Handoff.project_id == project.id,
                               Handoff.session_tool.is_distinct_from(AUTO_TOOL),

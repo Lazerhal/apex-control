@@ -218,12 +218,21 @@ async def test_decisions_and_issues(db, project, make):
     assert "Ask the owner" in made["next_model_should"]
 
 
-async def test_a_long_list_is_cut(repo, make):
+async def test_a_long_list_is_cut(client, project, repo, make):
     for n in range(30):
         repo.commit(f"Commit {n} " + "x" * 300)
+    await add_task(client, project, "Not pushed out", status="done")
     lines = (await make())["what_was_done"].splitlines()
-    assert len(lines) == 26 and lines[-1] == "- and 5 more"
+    assert lines[25:] == ["- and 5 more", "- Task T-001 done: Not pushed out"]
     assert all(len(line) <= 202 for line in lines)
+
+
+async def test_a_secret_in_a_pr_link_is_left_out(client, db, project, make):
+    await change_request(client, db, "review", "One")
+    await db.execute("update change_requests set pr_url = 'https://me:' || 'hunter22@x.example/7'")
+    made = await make()
+    assert made["next_model_should"] == f"See whether APX-1 can be merged: {auto.LEFT_OUT}."
+    assert "hunter22" not in str(made)
 
 
 @pytest.mark.parametrize("path", [None, "/nowhere/at/all", "/tmp"])
@@ -336,7 +345,7 @@ async def test_a_handoff_is_not_a_change_to_the_project(db, project, repo, make)
     assert await db.fetchval("select updated_at from projects") == before
 
 
-async def test_a_handoff_that_can_not_be_put_in_its_file_yet_is_made(project, repo, make, monkeypatch):
+async def test_a_handoff_that_can_not_be_put_in_its_file_yet_is_made(db, project, repo, make, monkeypatch):
     repo.commit("Work")
     real, calls = auto.sync_project, []
 
@@ -347,6 +356,7 @@ async def test_a_handoff_that_can_not_be_put_in_its_file_yet_is_made(project, re
         return await real(project_id)
     monkeypatch.setattr(auto, "sync_project", sync)
     await make()
+    assert len(calls) == 2 and await db.fetchval("select count(*) from handoffs") == 1
 
 
 async def test_a_merge_that_came_into_the_checkout_late_is_not_missed(client, db, project, repo, make):
