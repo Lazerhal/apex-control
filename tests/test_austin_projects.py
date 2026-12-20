@@ -1,4 +1,5 @@
 """Austin's /project, /note, /task, /missing and /summary, and commands in an edited message."""
+import re
 from types import SimpleNamespace
 
 import httpx
@@ -110,7 +111,8 @@ async def test_summary_shows_the_last_handoff(bot, apx, client):
             "next_model_should": "Run them"})
         assert res.status_code == 201, res.text
     reply = await send(bot, "/summary APX")
-    assert " (Claude Code):\nDone: Second\nRemains: Tests\nBlocked: Nothing\nNext: Run them" in reply
+    assert re.search(r"\n\nLast handoff, \d{4}-\d\d-\d\d \(Claude Code\):\nDone: Second\n"
+                     r"Remains: Tests\nBlocked: Nothing\nNext: Run them\n\n", reply), reply
     assert "Done: First" not in reply
 
 
@@ -139,16 +141,17 @@ async def test_missing_shows_errors_first_and_cuts_the_list(bot, monkeypatch):
     problems = [{"severity": "warning", "text": f"Warn {n}"} for n in range(11)]
     problems.append({"severity": "error", "text": "Tasks, Status: not a status"})
     fake_docs(monkeypatch, {**DOCS, "score": 60, "sync_status": "conflict",
-                            "sync_details": ["tasks.md: changed in both"],
+                            "sync_details": [f"file{n}.md: changed in both" for n in range(12)],
                             "missing": [{"section": "Handoff", "fields": ["What was done", "Next"]},
                                         {"section": "Risks", "fields": []}],
                             "problems": problems})
     reply = await send(bot, "/missing APX")
-    assert reply.startswith("APEX (APX)\nDocuments: 60/100, conflict: see Sync below\n\nMissing:\n"
+    assert reply.startswith("APEX (APX)\nDocuments: 60/100, conflict\n\nMissing:\n"
                             "• Handoff: What was done, Next\n• Risks\n\nProblems (12):\n"
                             "• Tasks, Status: not a status\n• Warn 0\n")
-    assert "Warn 8\n… and 2 more\n\nSync:\n• tasks.md: changed in both" in reply
-    assert "Warn 9" not in reply
+    assert "Warn 8\n… and 2 more\n\nSync:\n• file0.md: changed in both\n" in reply
+    assert reply.endswith("• file9.md: changed in both\n… and 2 more")
+    assert "Warn 9" not in reply and "file10" not in reply
 
 
 @pytest.mark.parametrize("command", ["missing", "summary"])

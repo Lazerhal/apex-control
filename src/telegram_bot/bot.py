@@ -565,7 +565,7 @@ SUMMARY_USAGE = ("Usage:\n/summary <KEY> — a project's last handoff, documents
 PROBLEMS_SHOWN = 10
 SYNC_WORDS = {"in_sync": "in sync", "db_ahead": "APEX has changes not yet written to the files",
               "markdown_ahead": "the files have changes not yet read in",
-              "conflict": "conflict: see Sync below"}
+              "conflict": "conflict"}
 
 
 def docs_line(docs: dict) -> str:
@@ -590,8 +590,11 @@ async def cmd_missing(project: dict, text: str) -> str:
         lines += [f"• {one_line(p['text'])}" for p in problems[:PROBLEMS_SHOWN]]
         if len(problems) > PROBLEMS_SHOWN:
             lines.append(f"… and {len(problems) - PROBLEMS_SHOWN} more")
-    if docs["sync_details"]:
-        lines += ["", "Sync:", *(f"• {one_line(d)}" for d in docs["sync_details"][:PROBLEMS_SHOWN])]
+    details = docs["sync_details"]
+    if details:
+        lines += ["", "Sync:", *(f"• {one_line(d)}" for d in details[:PROBLEMS_SHOWN])]
+        if len(details) > PROBLEMS_SHOWN:
+            lines.append(f"… and {len(details) - PROBLEMS_SHOWN} more")
     if not docs["missing"] and not problems:
         lines += ["", "Nothing is missing."]
     return "\n".join(lines)
