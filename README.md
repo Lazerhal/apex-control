@@ -183,6 +183,15 @@ Every project has the same set of documents: `APEX.md` as the summary, and one f
   and a score from 0 to 100 for how much of what the stage needs is there (the handoff, the known
   issues, the tasks and the environment variables count more). A live project's documents are only
   accepted from 95 on, with no section empty. Paused and retired projects need what an active one does.
+- `src/scribe/sync.py` keeps the files next to the database, every 15 minutes, in
+  `~/.local/state/apex/docs/<KEY>/` (`SCRIBE_DOCS_DIR`). It never touches the projects' repos.
+
+The database is the source. To fill in what is missing, edit the files in that folder: the next sync
+reads the change in (leave the ID of a new task, decision or risk empty). A file is left alone, and
+nothing in it is read in, when something in it is doubtful: it was changed in APEX too, a value is
+wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/docs` shows the score,
+what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
+is only written, never read.
 
 ## Supervisor
 

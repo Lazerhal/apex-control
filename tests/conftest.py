@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -67,6 +68,7 @@ os.environ.update(
     APEX_DASHBOARD_PASSWORD_HASH=CryptContext(schemes=["bcrypt"]).hash(PASSWORD),
     TELEGRAM_BOT_TOKEN=TELEGRAM_TOKEN,
     TELEGRAM_OWNER_CHAT_ID="1",
+    SCRIBE_DOCS_DIR=tempfile.mkdtemp(prefix="apex-test-docs-"),  # never the real documents
     DEBUG="false",
     ENVIRONMENT="test",
 )
@@ -134,6 +136,7 @@ def database():
     finally:
         if CONTAINER:
             subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
+        shutil.rmtree(os.environ["SCRIBE_DOCS_DIR"], ignore_errors=True)
 
 
 @pytest.fixture

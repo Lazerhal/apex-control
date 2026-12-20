@@ -29,7 +29,8 @@ async def create_handoff(project_id: uuid.UUID, data: HandoffCreate, db: AsyncSe
     sync_state = sync.scalar_one_or_none()
     if sync_state:
         sync_state.last_db_write = datetime.now(timezone.utc)
-        sync_state.sync_status = "db_ahead"
+        if sync_state.sync_status == "in_sync":  # a conflict is still one
+            sync_state.sync_status = "db_ahead"
     await db.commit()
     await db.refresh(handoff)
     await emit("handoff.created", "api", module="core", project_id=project_id,

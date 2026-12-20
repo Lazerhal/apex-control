@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     # The key to Hermes (infra/hermes), the same as in its own .env. Without it, Austin can't ask it
     hermes_api_key: str = ""
     scout_searxng_url: str = "http://127.0.0.1:8890"
+    # Where Scribe keeps each project's documents as files. Not inside a project's repo
+    scribe_docs_dir: str = "~/.local/state/apex/docs"
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"
     jwt_algorithm: str = "HS256"

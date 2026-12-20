@@ -205,6 +205,25 @@ class HandoffResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class MissingFields(BaseModel):
+    section: str
+    fields: list[str]
+
+class DocProblem(BaseModel):
+    severity: str
+    text: str
+
+class DocsResponse(BaseModel):
+    score: int
+    accepted: bool
+    missing: list[MissingFields]
+    problems: list[DocProblem]
+    sync_status: str
+    sync_details: list[str]
+    last_sync_check: Optional[datetime]
+    last_markdown_write: Optional[datetime]
+    folder: str
+
 class IdeaCreate(RequestModel):
     title: str = Field(max_length=120)
     raw_description: str

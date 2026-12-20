@@ -73,7 +73,7 @@ class Report:
 SECRET = "holds something that looks like a key, token or password"
 
 
-def _day(value) -> date | None:
+def as_day(value) -> date | None:
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -107,7 +107,7 @@ def _wrong(spec: Field, value) -> str | None:
         return "must be a number"
     elif spec.type == "bool" and not isinstance(value, bool):
         return "must be yes or no"
-    elif spec.type == "date" and _day(value) is None:
+    elif spec.type == "date" and as_day(value) is None:
         return "must be a date such as 2026-12-31"
     elif spec.type == "url" and not (isinstance(value, str)
                                      and re.fullmatch(r"https?://[^\s/]+\S*", value)):
@@ -154,7 +154,7 @@ def _rules(data: dict[str, dict], project_type: str, stage: str, today: date) ->
     """The rules that look at more than one value."""
     problems = []
     if stage in ("active-development", "live"):
-        last = _day((data.get("handoff") or {}).get("last_session_date"))
+        last = as_day((data.get("handoff") or {}).get("last_session_date"))
         if last and today - last > HANDOFF_MAX_AGE:
             problems.append(Problem("warning", "handoff", "last_session_date",
                                     "the last handoff is more than 7 days old"))
