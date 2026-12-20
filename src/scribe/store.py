@@ -101,7 +101,8 @@ def too_big(column, value) -> bool:
     if isinstance(column.type, String) and column.type.length and isinstance(value, str):
         return len(value) > column.type.length
     if isinstance(column.type, Numeric) and column.type.precision and isinstance(value, (int, float)):
-        return abs(value) >= 10 ** (column.type.precision - column.type.scale) - 1
+        places = column.type.scale or 0  # the database rounds first
+        return abs(round(Decimal(str(value)), places)) >= 10 ** (column.type.precision - places)
     return False
 
 

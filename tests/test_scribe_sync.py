@@ -1,4 +1,5 @@
 """Scribe's sync between the database and the files, with a real database and real files."""
+import asyncio
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -6,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from src.db.models import Project
 from src.scribe import sync
-from src.scribe.store import zone
+from src.scribe.store import too_big, zone
 
 MISSING = "*Missing*"
 
@@ -519,6 +521,86 @@ async def test_the_files_of_a_deleted_project_with_the_same_key_are_put_aside(do
     assert "None" in (base / f"APX.{docs.project['apex_id']}/docs/tasks.md").read_text()
 
 
+async def test_a_folder_stays_its_project_s_without_the_overview(docs, client, db, base):
+    for number in (1, 2):  # the second time, the name to put it aside under is taken
+        await docs.sync()
+        docs.write("docs/handoff.md", handoff(datetime.now(zone()).date()))
+        (docs.folder / "docs/project-overview.md").unlink()
+        await client.delete(docs.url)
+        made = (await client.post("/api/projects", json={
+            "name": "Another", "type": "idea", "key": "APX"})).json()
+        other = Docs(client, db, made, base / "APX")
+        assert (await other.sync())["sync_status"] == "in_sync"
+        assert await docs.rows("handoffs") == []
+        await client.delete(other.url)
+        await db.execute("update projects set deleted_at = null where id = $1", docs.project["id"])
+        (base / "APX").rename(base / f"other{number}")
+        (base / "APX").mkdir()
+        (base / "APX/.apex-id").write_text(docs.project["apex_id"])
+    assert len([p for p in base.iterdir() if p.name.startswith("APX.")]) == 2
+
+
+async def test_a_file_too_large_to_read_again_is_not_written(docs, db):
+    await docs.sync()
+    before = docs.read("docs/project-overview.md")
+    await db.execute("update projects set goal = repeat('long ', 250000)")
+    result = await docs.sync()
+    assert result["sync_status"] == "db_ahead" and "too large" in result["sync_details"][0]
+    assert docs.read("docs/project-overview.md") == before
+    await db.execute("update projects set goal = 'Short'")
+    assert (await docs.sync())["sync_status"] == "in_sync"
+    assert "Short" in docs.read("docs/project-overview.md")
+
+
+@pytest.mark.parametrize("by_rename", [True, False])
+def test_a_file_saved_at_the_last_moment_is_not_written_over(tmp_path, monkeypatch, by_rename):
+    file, real = tmp_path / "a.md", sync.os.rename
+    file.write_text("old")
+
+    def rename(source, target):
+        if source == file:  # an editor saves right before it, or right after it
+            if by_rename:
+                real(source, target)
+            file.write_text("saved")
+            if by_rename:
+                return
+        real(source, target)
+    monkeypatch.setattr(sync.os, "rename", rename)
+    assert sync.write_file(file, "new", "old") is False
+    assert file.read_text() == "saved" and [p.name for p in tmp_path.iterdir()] == ["a.md"]
+    monkeypatch.undo()
+    assert sync.write_file(file, "new", "saved") and file.read_text() == "new"
+    assert sync.write_file(tmp_path / "b.md", "new", None) and len(list(tmp_path.iterdir())) == 2
+
+
+async def test_a_cancelled_write_is_waited_for():
+    done = []
+
+    def slow():
+        time.sleep(0.5)
+        done.append(True)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(sync.to_the_end(slow), 0.1)
+    assert done
+
+
+def test_the_largest_amount_a_column_holds():
+    column = Project.__table__.columns["monthly_cost_usd"]
+    assert not too_big(column, 99999999.99) and not too_big(column, -99999999)
+    assert too_big(column, 99999999.995) and too_big(column, 100000000)
+
+
+async def test_a_new_name_for_a_row_that_apex_took_out_is_a_conflict(docs, db):
+    await docs.sync()
+    docs.write("docs/costs.md", docs.read("docs/costs.md")
+               + "\n### Cost items\n\n|Name|Type|Amount USD|\n|-|-|-|\n|Render|fixed-monthly|7|\n")
+    assert (await docs.sync())["sync_status"] == "in_sync"
+    await db.execute("update cost_items set active = false")
+    docs.edit("docs/costs.md", "Render", "Railway")
+    assert (await docs.sync())["sync_status"] == "conflict"
+    assert [c["name"] for c in await docs.rows("cost_items")] == ["Render"]
+
+
 async def test_an_id_of_a_hidden_row_is_not_used_again(docs):
     task = await docs.task(title="Gone")
     await docs.client.patch(f"{docs.url}/tasks/{task['id']}", json={"status": "cancelled"})
@@ -612,6 +694,7 @@ async def test_looking_changes_nothing(docs, db, base):
                      "'open')", docs.project["id"])
     res = await docs.client.get(f"{docs.url}/docs")
     assert res.status_code == 200 and res.json()["last_sync_check"] is None
+    assert res.json()["sync_status"] == "db_ahead"
     assert res.json()["score"] > 0 and not res.json()["problems"]
     assert not base.exists()
     assert await db.fetchval("select apex_risk_id from risks") is None
