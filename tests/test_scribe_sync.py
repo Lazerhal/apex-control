@@ -9,7 +9,7 @@ import pytest
 
 from src.db.models import Project
 from src.scribe import sync
-from src.scribe.store import too_big, zone
+from src.scribe.store import to_column, too_big, zone
 
 MISSING = "*Missing*"
 
@@ -590,6 +590,15 @@ def test_the_largest_amount_a_column_holds():
     assert not too_big(column, 99999999.99) and not too_big(column, -99999999)
     assert too_big(column, 99999999.995) and too_big(column, 100000000)
     assert too_big(column, 10 ** 300) and too_big(column, -1e300)
+
+
+def test_a_moment_from_a_files_date_is_now_only_for_today():
+    column = Project.__table__.columns["created_at"]
+    before = datetime.now(zone())
+    today = to_column(column, before.date().isoformat())
+    assert before <= today <= datetime.now(zone())
+    yesterday = to_column(column, (before.date() - timedelta(days=1)).isoformat())
+    assert yesterday.date() == before.date() - timedelta(days=1) and yesterday.hour == 12
 
 
 async def test_a_file_that_would_become_too_large_is_not_read_in(docs):

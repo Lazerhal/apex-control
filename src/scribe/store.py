@@ -90,7 +90,10 @@ def to_column(column, value):
     if is_missing(value):
         return None
     if isinstance(column.type, DateTime):
-        return datetime.combine(as_day(value), time(12), zone())
+        now = datetime.now(zone())
+        day = as_day(value)
+        # Today is now, so a row added through a file comes after the ones made earlier today
+        return now if day == now.date() else datetime.combine(day, time(12), zone())
     if isinstance(column.type, Date):
         return as_day(value)
     if isinstance(column.type, Numeric) and column.type.asdecimal:
