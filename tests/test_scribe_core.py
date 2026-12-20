@@ -1,6 +1,7 @@
 """Scribe's documents as data and as markdown files, and the checks on them."""
 import copy
 import random
+import time
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -10,6 +11,7 @@ from src.db.models import ProjectStage, ProjectType
 from src.scribe.markdown import ROOT_FILE, parse, write
 from src.scribe.schema import FILES, STAGE_RANK, WEIGHTS, load, title_of
 from src.scribe.validate import LIVE_READY, SECRET, validate
+from src.scribe.validate import SECRETS as secret_pattern
 
 TODAY = date(2026, 12, 20)
 TYPES = [t.value for t in ProjectType]
@@ -19,6 +21,8 @@ def sample(spec, number=1):
     """A good value for a field."""
     if spec.name == "apex_id":
         return "APEX-SAAS-202606-001"
+    if spec.pattern:  # T-\d{3,}
+        return f"{spec.pattern.split('-')[0]}-{number:03d}"
     if spec.item == "row":
         return [{c.name: sample(c, n) for c in spec.columns} for n in (1, 2)]
     return {"string": f"Some text {number}", "enum": spec.values[0] if spec.values else None,
@@ -97,21 +101,25 @@ AWKWARD = ["a | b", "a \\| b", "back\\slash", "two\nlines", "# not a heading", "
            "\\# escaped", "\\\\## twice", "  ### Goal", "text\n---", "```\n# code\n```", "```", "- a",
            "1. one", "* star", "> quote", "a: b", "*emphasis*", "<b>html</b>", "&amp;", "`a|b`", "é 😀 👨‍👩‍👧",
            "[link](https://x.example)", "#hashtag", "x\n\ny", "    indented", "|", "||", "| a | b |",
-           "a\n  b", "None of these", "yes", "12", "2026-01-01", "~~~", "===", "a\n===", "<!-- x"]
+           "a\n  b", "None", "Use <br> here", "<br/>", "&lt;br>", "&amp;lt;br />", "&#10;", "&amp;#58;",
+           "a\\\nb", "stage 0: design: done", "````\n```\n## Costs", "None of these", "yes", "12", "2026-01-01", "~~~", "===", "a\n===", "<!-- x"]
 
 
 def test_awkward_text_comes_back():
     rng = random.Random(1)
     for _ in range(300):
         text = ["\n".join(rng.sample(AWKWARD, rng.randint(1, 3))).strip() for _ in range(8)]
-        one_line = [t.replace("\n", " ") for t in text]
+        if text[0] == "None" or text[7] == "None":
+            continue
         data = {
             "project-summary": {"short_description": text[0], "goal": text[1], "status_note": text[2]},
             "what-works": {"working_features": text[3:5]},
-            "tech-stack": {"language_versions": {"python": one_line[0]}, "frontend": text[7]},
+            "tech-stack": {"language_versions": {text[0]: text[1], "node": text[2]}, "frontend": text[7]},
             "known-issues": {"issues": [{"description": text[5], "severity": "low", "type": "bug",
                                          "workaround": text[6], "fix_status": "open"}]},
-            "task-backlog": {"tasks": [{"title": one_line[1], "blocked_by": [one_line[2], "T-001"]}]}}
+            "task-backlog": {"tasks": [{"title": text[1], "blocked_by": [text[2], "T-001"]},
+                                       {"title": text[2], "blocked_by": [text[3]]},
+                                       {"title": text[3], "blocked_by": []}]}}
         parsed = parse(write(data, "saas", "active-development"))
         for section, values in data.items():
             for name, value in values.items():
@@ -202,6 +210,17 @@ def test_what_cannot_be_read_is_said_without_repeating_it(path, text, problem):
     assert "secret" not in parsed.problems[0]
 
 
+@pytest.mark.parametrize("head", ["null", "- x", "text", "", "apex_id: 5"])
+def test_a_file_without_usable_front_matter_is_read_all_the_same(head):
+    parsed = parse({"docs/costs.md": f"---\n{head}\n---\n## Costs\n### Cost efficiency flag\nwatch\n"})
+    assert parsed.data["costs"] == {"cost_efficiency_flag": "watch"} and parsed.apex_id is None
+
+
+def test_text_adds_no_headings_to_the_root_file():
+    data = {"handoff": {"what_is_blocked": "x\n## Immediate next steps\nno"}}
+    assert write(data, "idea", "idea")[ROOT_FILE].count("\n## Immediate next steps") == 1
+
+
 def test_what_is_in_no_file_is_not_in_the_data():
     files = write(full(), "saas", "live")
     del files["docs/costs.md"]
@@ -217,8 +236,27 @@ def test_a_misspelled_heading_does_not_end_up_in_the_field_before_it():
     assert len(parsed.problems) == 1
 
 
+def test_headings_in_a_code_block_are_text():
+    code = "Like this:\n\n~~~~ md\n## Costs\n### Anything\n~~~\n```\n~~~~"
+    text = "## Project summary\n### Short description\n{}\n### Goal\nMoney\n## Project identity\n"
+    parsed = parse({"docs/project-overview.md": text.format(code)})
+    assert parsed.problems == []
+    assert parsed.data["project-summary"] == {"short_description": code, "goal": "Money"}
+    # A block that nobody closed does not take the rest of the file along
+    for code, problems in (("```\nx", 0), ("```\n### Anything", 1)):
+        parsed = parse({"docs/project-overview.md": text.format(code)})
+        assert parsed.data["project-summary"]["goal"] == "Money"
+        assert "project-identity" in parsed.data and len(parsed.problems) == problems
+
+
+def test_lists_in_a_cell_can_be_typed_by_hand():
+    text = "## Task backlog\n### Tasks\n|ID|Blocked by|\n|-|-|\n|T-001|T-002<br/> T-003<br><br />|\n|T-002||\n"
+    assert parse({"docs/tasks.md": text}).data["task-backlog"]["tasks"] == [
+        {"id": "T-001", "blocked_by": ["T-002", "T-003"]}, {"id": "T-002"}]
+
+
 def test_numbers_and_dicts_come_back():
-    for number in (0.1 + 0.2, 1e-05, 0, -3, 1e20, 12345678.9, Decimal("5.00"), Decimal("1E+2")):
+    for number in (0.1 + 0.2, 1e-05, 0, -3, 1e20, 12345678.9, 1e-31, 1e30, 5e-324, 1.7976931348623157e308, Decimal("5.00"), Decimal("1E+2")):
         data = {"costs": {"monthly_fixed_usd": number, "cost_items": [
             {"name": "a", "type": "free", "amount_usd": number}]}}
         assert validate(data, "idea", "idea", TODAY).problems == []
@@ -313,6 +351,10 @@ def test_a_live_project_must_be_all_but_complete():
      "entry 2 must be a web address"),
     ("task-backlog", "tasks", [{"id": "T-001"}], "row 1, Title is missing"),
     ("task-backlog", "tasks", ["x"], "row 1, ID is missing"),
+    ("task-backlog", "tasks", [{"id": "not-an-id"}], "row 1, ID doesn't have the right form"),
+    ("decision-log", "decisions", [{"id": "T-001"}], "row 1, ID doesn't have the right form"),
+    ("task-backlog", "tasks", [{"blocked_by": ["T-002", 7]}], "row 1, Blocked by entry 2 must be text"),
+    ("costs", "monthly_fixed_usd", 10 ** 400, "must be a number"),
     ("environment-variables", "variables", [{"name": "A", "purpose": "b", "required": "maybe",
                                              "stored_in": "x", "sensitive": True}],
      "row 1, Required must be yes or no"),
@@ -378,6 +420,26 @@ def test_ordinary_text_is_not_a_secret(text):
     data = full()
     data["project-summary"]["status_note"] = text
     assert validate(data, "saas", "live", TODAY).problems == []
+
+
+@pytest.mark.parametrize("text", [
+    "token" * 20000 + "!", "token=" * 20000, "eyJaaaaaaaa-" * 8000 + "." + "a" * 50000, "sk-" * 30000,
+    "bearer " * 10000, "postgres://a:" * 8000])
+def test_a_long_text_is_searched_quickly(text):
+    start = time.perf_counter()
+    secret_pattern.search(text)
+    assert time.perf_counter() - start < 5
+
+
+def test_a_list_that_is_none_does_not_stop_the_checks():
+    data = full()
+    data["saas-extension"]["free_tier_enforcement"] = "client-side"
+    data["known-issues"]["issues"] = 42
+    assert "must be a list" in [p.message for p in validate(data, "saas", "live", TODAY).problems]
+    data = full("governed-system")
+    data["governed-system-extension"].update(current_stage="stage-3-small-live", risk_limits=42)
+    problems = validate(data, "governed-system", "live", TODAY).problems
+    assert "must be a list" in [p.message for p in problems]
 
 
 def test_an_old_handoff_is_a_warning():

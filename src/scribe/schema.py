@@ -129,9 +129,12 @@ def _field(section: str, name: str, spec: dict) -> Field:
     values = tuple(spec.get("values", ()))
     if kind == "enum":
         values += EXTRA_VALUES.get((section, name), ())
+    pattern = PATTERNS.get(name)
+    if numbered := re.fullmatch(r"([A-Z]+-)\{NNN\}", spec.get("format", "")):
+        pattern = numbered[1] + r"\d{3,}"
     return Field(name=name, type="date" if kind == "datetime" else kind,
                  required=spec.get("required", True) is True and "required_if" not in spec,
-                 values=values, max_length=spec.get("max_length"), pattern=PATTERNS.get(name),
+                 values=values, max_length=spec.get("max_length"), pattern=pattern,
                  live_only="required_if" in spec, item=item, columns=columns)
 
 
