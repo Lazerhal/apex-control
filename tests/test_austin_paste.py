@@ -189,9 +189,15 @@ async def test_a_command_addressed_to_this_bot_is_accepted(bot, replies):
 
 @pytest.mark.parametrize("text", ["hello", f"{ZWSP}hello", " hello /help", "  ", ZWSP,
                                   f"{ZWSP}text with / inside", "a/help"])
-async def test_ordinary_messages_are_left_alone(bot, replies, text):
-    ran = await dispatch(bot, make_update(text, command=False))
-    assert ran == [(-1, "log_update")] and replies == []
+async def test_ordinary_messages_go_to_hermes_not_to_a_command(bot, replies, monkeypatch, text):
+    asked = []
+
+    async def ask_hermes(update, text):
+        asked.append(text)
+    monkeypatch.setattr(bot, "ask_hermes", ask_hermes)
+    await dispatch(bot, make_update(text, command=False))
+    shown = text.strip(f"{ZWSP} ")
+    assert asked == ([shown] if shown else []) and replies == []
 
 
 @pytest.mark.parametrize("kwargs", [

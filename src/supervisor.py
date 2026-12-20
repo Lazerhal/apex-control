@@ -6,7 +6,7 @@
 A plain script, no AI. It only looks: it never restarts or changes anything. It checks that
 
 - the services run and don't keep restarting;
-- the API, the dashboard, the model router and Langfuse answer;
+- the API, the dashboard, the model router, Langfuse and Hermes answer;
 - Claude Code is running in Forge's and Remote Control's tmux sessions. systemd can't tell: both
   units stay "active" after it has exited;
 - Forge isn't waiting on a question nobody answered, and Remote Control is connected (as far as
@@ -38,6 +38,7 @@ import httpx
 from src import log_safety
 from src.config import get_settings
 from src.forge_worker.runner import run_command
+from src.hermes import HERMES_URL
 from src.llm import LITELLM_URL
 from src.scheduler.jobs import HEARTBEAT
 
@@ -53,7 +54,8 @@ SERVICES = {
 PAGES = {"The API": "http://127.0.0.1:8001/health", "The dashboard": "http://127.0.0.1:3000/login",
          "The model router (LiteLLM)": f"{LITELLM_URL}/health/liveliness",
          "The model call charts (Langfuse)":
-             "http://127.0.0.1:3900/api/public/health?failIfDatabaseUnavailable=true"}
+             "http://127.0.0.1:3900/api/public/health?failIfDatabaseUnavailable=true",
+         "Hermes": f"{HERMES_URL}/health"}
 SCREENS = {"apex-forge": "Forge", "apex-rc": "Remote Control"}
 
 BACKUP_FOLDER = Path("/mnt/f/APEX-backups")

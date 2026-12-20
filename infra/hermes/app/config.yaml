@@ -16,6 +16,10 @@ platform_toolsets:
   cron: []
 
 agent:
+  # Attempts for one model call. Hermes may redo a failed answer once, so 2 in all: that fits in the
+  # 5 minutes APEX waits (src/hermes.py). Without the recovery rounds it would add after a timeout
+  api_max_retries: 1
+  auto_recovery_cycles: 0
   # Off everywhere, also where no list is given
   disabled_toolsets: [terminal, file, code_execution, browser, web, search, messaging, delegation,
                       cronjob, skills, skills_hub, image_gen, tts, vision]

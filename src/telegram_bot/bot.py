@@ -46,7 +46,10 @@ def owner_only(func):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "APEX Control Bot online.\n\n"
+        "Any message that is not a command goes to Hermes, the local assistant. What you say to it "
+        "stays on your PC (and in this chat).\n\n"
         "Commands:\n"
+        "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
         "/projects — list projects\n"
         "/idea <title> | <description> — log an idea\n"
@@ -488,6 +491,81 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 
+# ── Hermes: ordinary messages, and /new ───────────────────────────
+# Hermes only talks: its answer is shown, and nothing in it is ever run as a command.
+
+# Longer than the API's own worst case: waiting for earlier messages, then the answer
+HERMES_TIMEOUT_SECONDS = 620
+TYPING_SECONDS = 4  # Telegram shows "typing" for 5 seconds
+# Messages and /new are handled one by one, in the order they came in
+hermes_turn = asyncio.Lock()
+
+
+async def show_typing(chat):
+    """Shows "typing" in the chat until cancelled: an answer can take a minute or two."""
+    while True:
+        try:
+            await chat.send_action("typing")
+        except Exception as e:
+            logger.warning("Could not show typing (%s)", type(e).__name__)
+        await asyncio.sleep(TYPING_SECONDS)
+
+
+async def hermes_call(message, path: str, body: dict | None = None):
+    """The API's reply, or None after telling the owner what went wrong."""
+    import httpx
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/hermes/{path}", headers=_api_headers(),
+                                    json=body, timeout=HERMES_TIMEOUT_SECONDS)
+    except Exception as e:
+        logger.error("Hermes request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return None
+    if res.status_code >= 400:
+        await message.reply_text(f"No answer from Hermes ({res.status_code}): {_detail(res)}")
+        return None
+    return res
+
+
+async def ask_hermes(update: Update, text: str):
+    message = update.effective_message
+    typing = asyncio.create_task(show_typing(update.effective_chat))
+    try:
+        res = await hermes_call(message, "chat", {"message": text})
+    finally:
+        typing.cancel()
+    if res is not None:
+        # Plain text, no Markdown: the model's answer may hold anything
+        for piece in split_message(res.json()["answer"]):
+            await message.reply_text(piece, disable_web_page_preview=True)
+
+
+@owner_only
+async def chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A message that is not a command."""
+    _, text = split_invisible_prefix(update.effective_message.text or "")
+    if text:
+        async with hermes_turn:
+            await ask_hermes(update, text)
+
+
+@owner_only
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/new, or /new <first message>"""
+    if getattr(update, "edited_message", None):
+        return  # correcting an old /new must not end the conversation that followed it
+    message = update.effective_message
+    parts = (message.text or "").split(maxsplit=1)
+    async with hermes_turn:
+        if await hermes_call(message, "new") is None:
+            return
+        if len(parts) == 2:
+            await ask_hermes(update, parts[1])
+        else:
+            await message.reply_text("New conversation. Hermes still has the notes it made earlier.")
+
+
 # ── Google: /today and /inbox ─────────────────────────────────────
 # Read-only, and the results go nowhere but the reply: no database, no events, no log lines
 # with content, and never Scout or NVIDIA.
@@ -647,6 +725,7 @@ COMMANDS = {
     "start": (cmd_start, True),
     "forge": (cmd_forge, True),
     "scout": (cmd_scout, False),
+    "new": (cmd_new, False),
     "today": (cmd_today, False),
     "inbox": (cmd_inbox, False),
     "help": (cmd_help, True),
@@ -759,6 +838,9 @@ def build_app() -> Application:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & PASTED_COMMAND, cmd_pasted,
                                    block=False))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
+    # Only new messages: correcting a typo in an old one must not ask it again
+    app.add_handler(MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE, chat_message,
+                                   block=False))
     return app
 
 

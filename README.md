@@ -97,6 +97,7 @@ idea - Log an idea: /idea title | description
 costs - Cost summary
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
 scout - Research a question: /scout question, or /scout private question
+new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
 inbox - The 10 newest emails
 help - Show the command list
@@ -133,7 +134,11 @@ reports to it. It gets no questions or answers either. Models keep answering whi
 after the last one), with the measurements behind them.
 
 `infra/hermes` runs Hermes Agent on `127.0.0.1:8642`, a local assistant in a sandbox: it can reach the
-model router and nothing else. APEX does not use it yet.
+model router and nothing else. Austin passes every message that is not a command on to it, over
+`POST /api/hermes/chat`, in one ongoing conversation until `/new`. That needs `HERMES_API_KEY` in
+APEX's `.env`, the same key as in `infra/hermes/.env`. Each question is a `hermes.chat` row in
+`model_runs`. What was said is only kept by Telegram and by Hermes, not in APEX's database or logs
+(except for the first word, see above). The supervisor reports when Hermes is down.
 
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
 runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
@@ -165,7 +170,7 @@ in systemd, so they also work when the API is down.
 
 `src/supervisor.py`, a plain script without AI, runs every 20 minutes and tells the owner through
 Austin when something is wrong: a service that stopped or keeps restarting, the API, dashboard,
-model router or database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
+model router, Langfuse, Hermes or database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
 does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
 scheduled jobs that fail or don't run, or a failed or missing backup. It sends one message when a problem starts, one a day while it
 lasts, and one when it is over. It only looks: it never restarts or changes anything.
