@@ -376,6 +376,8 @@ class DocSyncState(Base):
     freshness_warning = Column(Boolean, default=False)
     conflict_details = Column(Text)
     schema_version = Column(String(10), default="1.0")
+    # {path: text} of the project's files as APEX last wrote them, to see what someone changed
+    written_files = Column(JSONB)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     project = relationship("Project", back_populates="doc_sync_state")

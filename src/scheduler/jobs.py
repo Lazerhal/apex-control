@@ -34,6 +34,11 @@ async def heartbeat() -> None:
     """Nothing to do: that the run gets recorded is the point."""
 
 
+async def sync_documents() -> None:
+    from src.scribe.sync import sync_all  # here, so that the list of jobs loads without Scribe
+    await sync_all()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -42,4 +47,9 @@ JOBS = (
         # other jobs are at most this late
         trigger=lambda tz: IntervalTrigger(minutes=10, timezone=tz),
         run=heartbeat, timeout_seconds=30, quiet=True),
+    JobSpec(
+        id="scribe-sync", name="Project documents",
+        description="Reads in changed documents, writes them out again and scores them.",
+        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
+        run=sync_documents, timeout_seconds=300, module="scribe", quiet=True),
 )
