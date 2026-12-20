@@ -274,6 +274,7 @@ class Store:
         self.handoff = last
 
 
-async def live_projects(session: AsyncSession) -> list:
-    return list(await session.scalars(
-        select(Project.id).where(Project.deleted_at.is_(None)).order_by(Project.created_at)))
+async def live_projects(session: AsyncSession, stages: tuple[str, ...] = ()) -> list:
+    """The projects that are not deleted, in one of these stages if any are given."""
+    query = select(Project.id).where(Project.deleted_at.is_(None)).order_by(Project.created_at)
+    return list(await session.scalars(query.where(Project.stage.in_(stages)) if stages else query))
