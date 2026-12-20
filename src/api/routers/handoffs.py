@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from src.db.session import get_db
@@ -6,6 +6,7 @@ from src.db.models import Handoff, DocSyncState
 from src.api.dependencies import require_project
 from src.api.schemas import HandoffCreate, HandoffResponse
 from src.events import emit
+from src.scribe.handoff import write_handoff
 from datetime import datetime, date, timezone
 import uuid
 
@@ -37,3 +38,15 @@ async def create_handoff(project_id: uuid.UUID, data: HandoffCreate, db: AsyncSe
                payload={"handoff_id": str(handoff.id), "session_tool": handoff.session_tool})
     handoff.session_date = str(handoff.session_date)
     return handoff
+
+@router.post("/auto", response_model=HandoffResponse, status_code=status.HTTP_201_CREATED)
+async def create_auto_handoff(project_id: uuid.UUID):
+    """Writes the handoff from what APEX knows now, instead of tonight."""
+    outcome = await write_handoff(project_id)
+    if outcome is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if outcome.handoff is None:
+        raise HTTPException(status_code=409, detail=outcome.refused
+                            or "Nothing happened since the last handoff")
+    outcome.handoff.session_date = str(outcome.handoff.session_date)
+    return outcome.handoff

@@ -39,6 +39,11 @@ async def sync_documents() -> None:
     await sync_all()
 
 
+async def write_handoffs() -> None:
+    from src.scribe.handoff import write_handoffs as write
+    await write()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -52,4 +57,9 @@ JOBS = (
         description="Reads in changed documents, writes them out again and scores them.",
         trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
         run=sync_documents, timeout_seconds=300, module="scribe", quiet=True),
+    JobSpec(
+        id="auto-handoff", name="Automatic handoffs",
+        description="Writes a handoff for each project something happened in since its last one.",
+        trigger=lambda tz: CronTrigger(hour=23, minute=40, timezone=tz),
+        run=write_handoffs, timeout_seconds=600, module="scribe"),
 )

@@ -193,6 +193,13 @@ wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/d
 what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
 is only written, never read.
 
+Every night at 23:40, `src/scribe/handoff.py` writes a handoff for each project in development or live
+that something happened in since its last one: merged pull requests and commits (read from the checkout
+in `local_path`, without fetching), finished tasks, change requests, decisions, solved issues and
+notes. No model is involved. The last handoff a person or a session wrote is quoted for 30 days. There
+is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
+`POST /api/projects/{id}/handoffs/auto` writes one at once.
+
 ## Supervisor
 
 `src/supervisor.py`, a plain script without AI, runs every 20 minutes and tells the owner through

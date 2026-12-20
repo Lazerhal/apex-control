@@ -325,6 +325,7 @@ class Synced:
     details: list[str]
     read_in: list[str]   # the files whose changes are now in the database
     written: list[str]   # the files that were written
+    left: dict[str, list[str]]  # the files with changes that were not read in, and why
 
 
 class FileChanged(Exception):
@@ -476,7 +477,7 @@ async def _sync(session, project: Project, state: DocSyncState, too_large: set[s
     state.freshness_warning = any(p.severity == "warning" and p.section == "handoff"
                                   for p in report.problems)
     state.schema_version = SCHEMA_VERSION
-    return Synced(report, status, details, read_in, written)
+    return Synced(report, status, details, read_in, written, left)
 
 
 def _changes_in(path: str, text: str, last: str | None, current: str | None, apex_id: str,

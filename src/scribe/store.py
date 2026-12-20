@@ -22,6 +22,7 @@ from src.scribe.schema import SCHEMA_VERSION, is_missing, load
 from src.scribe.validate import as_day
 
 DONE_TASKS_SHOWN = timedelta(days=30)
+AUTO_TOOL = "APEX (automatic)"   # the tool of a handoff that APEX wrote (handoff.py)
 
 # Fields with a column of their own in projects, by section: {field: column}
 PROJECT_COLUMNS = {
@@ -267,6 +268,8 @@ class Store:
         if last and day == last.session_date:
             day = today
         values = {**values, "last_session_date": day}
+        if values.get("last_session_tool") == AUTO_TOOL:
+            values["last_session_tool"] = "Not given"  # someone changed APEX's: it is theirs now
         if (last is None or last.session_date != day
                 or (last.session_tool or None) != (values.get("last_session_tool") or None)):
             last = Handoff(project_id=self.project.id)
@@ -276,6 +279,7 @@ class Store:
         self.handoff = last
 
 
-async def live_projects(session: AsyncSession) -> list:
-    return list(await session.scalars(
-        select(Project.id).where(Project.deleted_at.is_(None)).order_by(Project.created_at)))
+async def live_projects(session: AsyncSession, stages: tuple[str, ...] = ()) -> list:
+    """The projects that are not deleted, in one of these stages if any are given."""
+    query = select(Project.id).where(Project.deleted_at.is_(None)).order_by(Project.created_at)
+    return list(await session.scalars(query.where(Project.stage.in_(stages)) if stages else query))
