@@ -2,6 +2,7 @@
 import copy
 import random
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 
@@ -192,6 +193,8 @@ Notes that are nobody's field.
     ("docs/what-works.md", "## What works\n### Working features\nsecret", "no list found"),
     ("docs/tech-stack.md", "## Tech stack\n### Language versions\n- secret", "name: value"),
     ("docs/costs.md", "## Costs\n|a|b|\n|-|-|\n|secret|1|", "not a known field"),
+    ("docs/tasks.md", "## Task backlog\n### Tasks\nNone\n### Secret\nx", "not one of its fields"),
+    ("docs/tasks.md", "## Task backlog\n### Tasks\nNone\n## Secret\nx", "not one of its sections"),
 ])
 def test_what_cannot_be_read_is_said_without_repeating_it(path, text, problem):
     parsed = parse({path: text})
@@ -205,6 +208,27 @@ def test_what_is_in_no_file_is_not_in_the_data():
     files["docs/handoff.md"] = "## Handoff\n\n### What remains\n\nMore\n"
     parsed = parse(files)
     assert "costs" not in parsed.data and parsed.data["handoff"] == {"what_remains": "More"}
+
+
+def test_a_misspelled_heading_does_not_end_up_in_the_field_before_it():
+    parsed = parse({"docs/project-overview.md":
+                    "## Project summary\n### Short description\nShort\n### Goals\nMoney\n"})
+    assert parsed.data["project-summary"] == {"short_description": "Short"}
+    assert len(parsed.problems) == 1
+
+
+def test_numbers_and_dicts_come_back():
+    for number in (0.1 + 0.2, 1e-05, 0, -3, 1e20, 12345678.9, Decimal("5.00"), Decimal("1E+2")):
+        data = {"costs": {"monthly_fixed_usd": number, "cost_items": [
+            {"name": "a", "type": "free", "amount_usd": number}]}}
+        assert validate(data, "idea", "idea", TODAY).problems == []
+        assert parse(write(data, "idea", "idea")).data["costs"] == {
+            "monthly_fixed_usd": float(number),
+            "cost_items": [{"name": "a", "type": "free", "amount_usd": float(number)}]}
+    data = {"tech-stack": {"language_versions": {"python": "3.10", "node": "", "url": "http://a:1"}}}
+    parsed = parse(write(data, "idea", "idea"))
+    assert parsed.data["tech-stack"]["language_versions"] == data["tech-stack"]["language_versions"]
+    assert parsed.problems == []
 
 
 def test_files_of_two_projects_are_noticed():
@@ -284,6 +308,9 @@ def test_a_live_project_must_be_all_but_complete():
     ("costs", "monthly_fixed_usd", True, "must be a number"),
     ("tech-stack", "language_versions", "3.12", "names and values"),
     ("what-works", "working_features", "all of it", "must be a list"),
+    ("what-works", "working_features", ["a", 5], "entry 2 must be text"),
+    ("metrics-kpis", "analytics_links", ["https://a.example", "javascript:alert(1)"],
+     "entry 2 must be a web address"),
     ("task-backlog", "tasks", [{"id": "T-001"}], "row 1, Title is missing"),
     ("task-backlog", "tasks", ["x"], "row 1, ID is missing"),
     ("environment-variables", "variables", [{"name": "A", "purpose": "b", "required": "maybe",
@@ -297,6 +324,13 @@ def test_wrong_values_are_found(section, field, value, problem):
     assert any(p.section == section and p.field == field and problem in p.message
                for p in report.problems)
     assert not report.accepted and "secretly" not in " ".join(map(str, report.problems))
+
+
+def test_a_row_may_leave_out_what_has_a_default():
+    data = full()
+    data["environment-variables"]["variables"] = [
+        {"name": "A", "purpose": "b", "required": True, "stored_in": "x"}]
+    assert validate(data, "saas", "live", TODAY).problems == []
 
 
 def test_a_security_task_is_fine():
@@ -313,7 +347,9 @@ SECRETS = [
     "AKIA" + "ABCDEFGH12345678", "re_" + LETTERS[:9] + "_" + LETTERS, "whsec_" + LETTERS,
     "eyJ" + LETTERS + "." + LETTERS + "." + LETTERS, "1234567890:" + LETTERS + "abc",
     "-----BEGIN RSA " + "PRIVATE KEY-----", "postgres://user:" + "hunter22@db.example/x",
-    "Bearer " + LETTERS, "ANTHROPIC_API_KEY=" + LETTERS, 'DB_PASSWORD = "' + LETTERS + '"']
+    "AWS_SECRET_ACCESS_KEY=" + LETTERS, "JWT_SECRET_KEY: " + LETTERS, "ENCRYPTION_KEY=" + LETTERS,
+    "the password: " + LETTERS, '{"api_key": "' + LETTERS + '"}', "xai-" + LETTERS,
+    "Bearer " + LETTERS,"ANTHROPIC_API_KEY=" + LETTERS, 'DB_PASSWORD = "' + LETTERS + '"']
 
 
 @pytest.mark.parametrize("secret", SECRETS)

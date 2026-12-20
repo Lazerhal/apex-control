@@ -7,6 +7,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from src.scribe.schema import WEIGHTS, Field, is_missing, load
 
@@ -18,15 +19,16 @@ SECRETS = re.compile("|".join([
     r"\bsk[-_][A-Za-z0-9_-]{16,}", r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{10,}",
     r"\bwhsec_[A-Za-z0-9]{16,}",
     r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bgithub_pat_[A-Za-z0-9_]{20,}", r"\bglpat-[\w-]{16,}",
-    r"\bnvapi-[\w-]{16,}", r"\bxox[abposr]-[\w-]{10,}", r"\bAIza[\w-]{30,}", r"\bya29\.[\w-]{20,}",
+    r"\bnvapi-[\w-]{16,}", r"\bxai-[\w-]{16,}", r"\bxox[abposr]-[\w-]{10,}",
+    r"\bAIza[\w-]{30,}", r"\bya29\.[\w-]{20,}",
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", r"\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{10,}",
     r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}",                          # a JWT
     r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b",                                # a Telegram bot token
     r"-----BEGIN [A-Z ]*PRIVATE KEY",
     r"\b[a-z][a-z0-9+]{1,20}://[^\s:/@]{0,100}:[^\s:/@<>\[\]{}$*]{3,}@",  # user:password@ in a URL
     r"(?i:\bbearer\s+)(?=[\w.~+/-]*\d)[\w.~+/-]{20,}",
-    # NAME_KEY=value, but not NAME_KEY=<your key>, $VARIABLE or similar
-    r"(?i:\b\w*(?:password|passwd|secret|token|api_?key|private_?key)\s*=\s*)['\"]?"
+    # NAME_KEY=value or name: value, but not NAME_KEY=<your key>, $VARIABLE or similar
+    r"(?i:(?:password|passwd|secret|token|api ?key|private ?key|[_-]key)\w*['\"]?\s*[:=]\s*)['\"]?"
     r"(?=[^\s'\"]*\d)[A-Za-z0-9_+/.~-]{12,}",
 ]))
 
@@ -92,7 +94,8 @@ def _wrong(spec: Field, value) -> str | None:
             return "doesn't have the right form"
     elif spec.type == "enum" and value not in spec.values:
         return f"must be one of {', '.join(spec.values)}"
-    elif spec.type == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))
+    elif spec.type == "number" and (isinstance(value, bool)
+                                    or not isinstance(value, (int, float, Decimal))
                                     or not math.isfinite(value)):
         return "must be a number"
     elif spec.type == "bool" and not isinstance(value, bool):
@@ -123,6 +126,10 @@ def _check_field(section: str, spec: Field, value, problems: list[Problem]) -> N
                 if wrong:
                     problems.append(Problem("error", section, spec.name,
                                             f"row {number}, {column.title} {wrong}"))
+    elif spec.type == "list":
+        for number, entry in enumerate(value, 1):
+            if wrong := _wrong(Field(spec.name, spec.item), entry):
+                problems.append(Problem("error", section, spec.name, f"entry {number} {wrong}"))
 
 
 def _texts(value):

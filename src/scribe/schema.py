@@ -123,7 +123,9 @@ def _field(section: str, name: str, spec: dict) -> Field:
     if found := re.fullmatch(r"list\[(.+)\]", kind):
         kind = "list"
         item = "row" if "schema" in spec else found[1]
-        columns = tuple(_field(section, n, s) for n, s in spec.get("schema", {}).items())
+        # A row may leave out what has a default
+        columns = tuple(_field(section, n, {"required": "default" not in s, **s})
+                        for n, s in spec.get("schema", {}).items())
     values = tuple(spec.get("values", ()))
     if kind == "enum":
         values += EXTRA_VALUES.get((section, name), ())

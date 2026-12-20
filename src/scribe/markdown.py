@@ -2,13 +2,14 @@
 
 In between, documents are plain data: {section: {field: value}}. A field that is missing has no
 value or None; an empty list says that there is nothing to list, which is an answer too. In a file
-those are "*Missing*" and "None".
+those are "*Missing*" and "None". The values in a dict are text ("3.10" is not a number).
 
 Reading a file back gives what was written, also after a person has edited it: the headings and the
 table columns say what is what. Other text around them is not kept.
 """
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import frontmatter
 import yaml
@@ -51,6 +52,8 @@ def _cell(value) -> str:
         return ""
     if isinstance(value, bool):
         return "yes" if value else "no"
+    if isinstance(value, (float, Decimal)):
+        return f"{Decimal(str(value)):f}"  # never 1e-05
     if isinstance(value, list):
         return "<br>".join(_cell(entry) for entry in value) if value else NOTHING
     return _text(value).replace("|", "\\|").replace("\n", "<br>")
@@ -65,10 +68,18 @@ def _in_table(section: Section, spec: Field) -> bool:
     return spec.type in _SHORT or section.name == "project-identity"
 
 
+def _escaped(value) -> str:
+    return _LIKE_HEADING.sub(r"\1\\\2", _text(value))
+
+
+def _unescaped(text: str) -> str:
+    return _ESCAPED_HEADING.sub(r"\1\2", text).strip()
+
+
 def _block(spec: Field, value) -> str:
     """A field with a heading of its own."""
     if spec.type == "string":
-        return _LIKE_HEADING.sub(r"\1\\\2", _text(value))
+        return _escaped(value)
     if not value:
         return NOTHING
     if spec.type == "dict":
@@ -76,7 +87,7 @@ def _block(spec: Field, value) -> str:
     if spec.item == "row":
         return _table([c.title for c in spec.columns],
                       [[_cell(row.get(c.name)) for c in spec.columns] for row in value])
-    return "\n".join("- " + _text(entry).replace("\n", "\n  ") for entry in value)
+    return "\n".join("- " + _escaped(entry).replace("\n", "\n  ") for entry in value)
 
 
 def write_section(section: Section, values: dict, wanted: list[str]) -> str:
@@ -161,7 +172,7 @@ def _value(spec: Field, text: str):
         return {"yes": True, "true": True, "no": False, "false": False}.get(text.lower(), text)
     if spec.type == "number":
         plain = text.replace(",", "").removeprefix("$")
-        if re.fullmatch(r"-?\d{1,15}(\.\d{1,10})?", plain):
+        if re.fullmatch(r"-?\d{1,30}(\.\d{1,30})?", plain):
             return float(plain) if "." in plain else int(plain)
     if spec.type == "enum":
         return next((v for v in spec.values if v == text.lower()), text)
@@ -191,7 +202,7 @@ def _read_list(text: str) -> list[str]:
             entries.append([bullet[1]])
         elif entries:
             entries[-1].append(line.removeprefix("  "))
-    return [entry for lines in entries if (entry := "\n".join(lines).strip())]
+    return [entry for lines in entries if (entry := _unescaped("\n".join(lines)))]
 
 
 def _read_rows(spec: Field, text: str, where: str, problems: list[str]) -> list[dict] | None:
@@ -223,7 +234,7 @@ def _read_block(spec: Field, text: str, where: str, problems: list[str]):
     if text.strip() in ("", MISSING):
         return None
     if spec.type == "string":
-        return _ESCAPED_HEADING.sub(r"\1\2", text).strip()
+        return _unescaped(text)
     if spec.type in _SHORT:  # someone gave it a heading instead of a table row
         return _value(spec, text)
     if text.strip().rstrip(".").casefold() == NOTHING.casefold():
@@ -235,12 +246,15 @@ def _read_block(spec: Field, text: str, where: str, problems: list[str]):
         problems.append(f"{where}: no list found")
         return None
     if spec.type == "dict":
-        pairs = [entry.partition(": ") for entry in entries]
-        if not all(separator for _, separator, _ in pairs):
+        pairs = [re.split(r":(?:\s|$)", entry, maxsplit=1) for entry in entries]
+        if not all(len(pair) == 2 for pair in pairs):
             problems.append(f"{where}: an entry is not written as \"name: value\"")
-        return {k.strip(): v.replace("<br>", "\n").replace("\\|", "|").strip()
-                for k, separator, v in pairs if separator}
+        return {pair[0].strip(): _BREAK.sub("\n", pair[1]).replace("\\|", "|").strip()
+                for pair in pairs if len(pair) == 2}
     return entries
+
+
+_UNKNOWN = object()
 
 
 def _read_section(section: Section, lines: list[str], problems: list[str]) -> dict:
@@ -248,13 +262,17 @@ def _read_section(section: Section, lines: list[str], problems: list[str]) -> di
     blocks, current = {None: []}, None
     for line in lines:
         heading = _HEADING.fullmatch(line)
-        if heading and len(heading[1]) == 3 and (spec := titles.get(heading[2].casefold())):
-            if spec in blocks:
-                problems.append(f"{section.title}: {spec.title} is there twice")
-            current = spec
+        if heading and len(heading[1]) == 3:
+            current = titles.get(heading[2].casefold(), _UNKNOWN)
+            if current is _UNKNOWN:
+                # Not added to the field before it: it may well be a misspelled field
+                problems.append(f"{section.title}: a heading is not one of its fields")
+            elif current in blocks:
+                problems.append(f"{section.title}: {current.title} is there twice")
             blocks[current] = []
         else:
             blocks[current].append(line)
+    blocks.pop(_UNKNOWN, None)
     values = {}
     if table := _read_table("\n".join(blocks.pop(None))):
         for cells in table[1]:
@@ -287,10 +305,13 @@ def parse(files: dict[str, str]) -> Parsed:
         blocks, current = {}, None
         for line in body.split("\n"):
             heading = _HEADING.fullmatch(line)
-            if heading and len(heading[1]) == 2 and (name := titles.get(heading[2].casefold())):
-                if name in blocks:
-                    result.problems.append(f"{path}: {sections[name].title} is there twice")
-                current = name
+            if heading and len(heading[1]) == 2:
+                current = titles.get(heading[2].casefold())
+                if current is None:
+                    result.problems.append(f"{path}: a heading is not one of its sections")
+                    continue
+                if current in blocks:
+                    result.problems.append(f"{path}: {sections[current].title} is there twice")
                 blocks[current] = []
             elif current:
                 blocks[current].append(line)
