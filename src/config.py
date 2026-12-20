@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     scout_searxng_url: str = "http://127.0.0.1:8890"
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
+    # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing
+    # documents, on the local model only. Off until turned on
+    night_batch_enabled: bool = False
+    # Where its drafts go. Never Scribe's folder: a draft is only read in once someone copies it
+    night_drafts_dir: str = "~/.local/state/apex/drafts"
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"
     jwt_algorithm: str = "HS256"

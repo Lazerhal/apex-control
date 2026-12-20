@@ -1,0 +1,217 @@
+"""The overnight batch, with gh, the reviews, the model and Telegram faked."""
+import json
+import os
+import subprocess
+
+import pytest
+
+from src import llm, night_batch
+from src.config import get_settings
+from src.grok_review import ReviewError
+from src.scheduler.jobs import JOBS
+
+EMPTY = """---
+apex_id: APEX-CONT-202607-BAE9
+schema_version: '1.0'
+---
+
+# Hunt Fish
+
+## What works
+
+### Working features
+
+*Missing*
+"""
+FILLED = EMPTY.replace("*Missing*", "- Daily posts are written and published")
+
+
+@pytest.fixture
+def folders(tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "scribe_docs_dir", str(tmp_path / "docs"))
+    monkeypatch.setattr(settings, "night_drafts_dir", str(tmp_path / "drafts"))
+    live = tmp_path / "docs/GGD/docs"
+    live.mkdir(parents=True)
+    (live / "what-works.md").write_text(EMPTY)
+    (live / "costs.md").write_text(EMPTY)  # not one that is drafted
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "README.md").write_text("Hunt Fish Daily posts a fishing report every day.")
+    (repo / "src/app.js").write_text("const key = process.env.OPENAI_API_KEY;")
+    (repo / ".env").write_text("OPENAI_API_KEY=do-not-read")
+    (repo / "node_modules/x").mkdir(parents=True)
+    (repo / "node_modules/x/index.js").write_text("process.env.NOT_OURS")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit",
+                    "-q", "--allow-empty", "-m", "First post"], check=True)
+    return tmp_path, live, repo
+
+
+class FakeModel:
+    def __init__(self, *answers, error=None):
+        self.answers, self.error, self.asked = list(answers), error, []
+
+    async def complete(self, system, user, *, task_type, sensitive):
+        assert sensitive, "private repos may only go to the local model"
+        self.asked.append(user)
+        if self.error:
+            raise self.error
+        return self.answers.pop(0)
+
+
+async def test_a_missing_document_is_drafted_beside_scribes_folder(folders):
+    tmp, live, repo = folders
+    report, model = night_batch.Report(), FakeModel("```markdown\n" + FILLED + "```")
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    draft = tmp / "drafts/GGD/docs/what-works.md"
+    assert draft.read_text() == FILLED and oct(draft.stat().st_mode)[-3:] == "600"
+    assert (live / "what-works.md").read_text() == EMPTY  # never the live file
+    assert report.drafted == {"GGD": ["docs/what-works.md"]} and len(model.asked) == 1
+    asked = model.asked[0]
+    assert "OPENAI_API_KEY" in asked and "fishing report" in asked and "First post" in asked
+    assert "do-not-read" not in asked and "NOT_OURS" not in asked
+    assert "| Name | Purpose" not in asked and '"### Working features" is lines starting with "- "' in asked
+
+
+async def test_a_draft_is_made_once_until_the_file_changes(folders):
+    tmp, live, repo = folders
+    await night_batch.draft_documents(night_batch.Report(), FakeModel(FILLED), [("GGD", str(repo))])
+    model = FakeModel()
+    await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
+    assert not model.asked
+    draft = tmp / "drafts/GGD/docs/what-works.md"
+    os.utime(draft, (1, 1))  # older than the live file now
+    model = FakeModel(FILLED)
+    await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
+    assert len(model.asked) == 1
+
+
+async def test_a_draft_scribe_cannot_read_is_tried_again_then_dropped(folders):
+    tmp, _, repo = folders
+    bad = EMPTY.replace("*Missing*", "| Feature |\n| --- |\n| posts |")
+    report, model = night_batch.Report(), FakeModel(bad, bad)
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert len(model.asked) == 2 and "fix them" in model.asked[1]
+    assert not (tmp / "drafts/GGD/docs/what-works.md").exists() and not report.drafted
+
+
+async def test_a_draft_with_a_value_scribe_refuses_is_not_kept(folders):
+    tmp, live, repo = folders
+    empty = EMPTY.replace("## What works\n\n### Working features",
+                          "## Services integrations\n\n### Services")
+    (live / "what-works.md").unlink()
+    (live / "integrations.md").write_text(empty)
+    row = ("| Name | Purpose | Tier | Monthly cost USD | Dashboard URL | Criticality | Notes |\n"
+           "| --- | --- | --- | --- | --- | --- | --- |\n| Gemini | Posts | Free | 0 |  | {} |  |")
+    model = FakeModel(empty.replace("*Missing*", row.format("High")),
+                      empty.replace("*Missing*", row.format("critical")))
+    report = night_batch.Report()
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert "Criticality is one of: critical, important, optional" in model.asked[0].replace("  Its column ", "")
+    assert "Criticality must be one of" in model.asked[1]
+    assert "| critical |" in (tmp / "drafts/GGD/docs/integrations.md").read_text()
+
+
+async def test_projects_without_a_repo_or_documents_are_skipped(folders):
+    tmp, _, repo = folders
+    model = FakeModel()
+    await night_batch.draft_documents(night_batch.Report(), model, [
+        ("GGD", None), ("GGD", str(tmp / "nowhere")), ("DCL", str(repo)), (None, str(repo))])
+    assert not model.asked
+
+
+async def test_a_model_error_stops_the_drafts_and_is_reported(folders):
+    _, live, repo = folders
+    (live / "tech-stack.md").write_text(EMPTY)
+    report = night_batch.Report()
+    model = FakeModel(error=llm.ProviderError("LiteLLM is down"))
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert len(model.asked) == 1 and report.failed == ["GGD tech-stack: LiteLLM is down"]
+
+
+@pytest.fixture
+def github(monkeypatch):
+    pr = {"author": {"login": "Lazerhal"}, "isCrossRepository": False, "state": "OPEN"}
+    state = {"prs": [{**pr, "number": 1, "headRefOid": "aaaaaaa111"},
+                     {**pr, "number": 2, "headRefOid": "bbbbbbb222"},
+                     {**pr, "number": 3, "headRefOid": "ccccccc333", "author": {"login": "someone"}}],
+             "comments": {1: [{"body": "### Local review of aaaaaaa\n\nNo problems found."}],
+                          2: [{"body": "### Local review of 0000000"}]},
+             "reviewed": [], "fail": set()}
+
+    async def gh(*args):
+        if args[:2] == ("pr", "list"):
+            return json.dumps(state["prs"])
+        if args[:2] == ("pr", "view"):
+            return json.dumps({"comments": state["comments"].get(int(args[2]), [])})
+        raise AssertionError(args)
+
+    async def review(number):
+        if number in state["fail"]:
+            raise ReviewError("The local model gave no review: down")
+        state["reviewed"].append(number)
+
+    monkeypatch.setattr(night_batch, "gh", gh)
+    monkeypatch.setattr(night_batch.local_review, "review", review)
+    return state
+
+
+async def test_open_prs_without_a_review_of_their_latest_commit_are_reviewed(github):
+    report = night_batch.Report()
+    await night_batch.review_open_prs(report)
+    assert github["reviewed"] == [2] and report.reviewed == [2]
+
+
+async def test_a_failed_review_is_reported(github):
+    github["fail"].add(2)
+    report = night_batch.Report()
+    await night_batch.review_open_prs(report)
+    assert report.failed == ["review of #2: The local model gave no review: down"]
+
+
+async def test_turned_off_it_does_nothing(monkeypatch):
+    monkeypatch.setattr(get_settings(), "night_batch_enabled", False)
+
+    async def never(*args, **kwargs):
+        raise AssertionError("ran while turned off")
+    monkeypatch.setattr(night_batch, "review_open_prs", never)
+    monkeypatch.setattr(night_batch, "draft_documents", never)
+    await night_batch.run_night_batch()
+
+
+async def test_the_owner_is_told_and_a_failure_fails_the_job(monkeypatch, github):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "night_batch_enabled", True)
+    monkeypatch.setattr(settings, "telegram_bot_token", "token")
+    monkeypatch.setattr(settings, "telegram_owner_chat_id", "42")
+    github["fail"].add(2)
+    sent = []
+
+    async def send(token, chat, text):
+        sent.append((chat, text))
+        return True
+
+    async def draft(report, model, projects):
+        assert model.name == "local" and model.max_tokens == night_batch.ANSWER_TOKENS
+        report.drafted["GGD"] = ["docs/what-works.md"]
+
+    async def no_projects():
+        return []
+    monkeypatch.setattr(night_batch, "send", send)
+    monkeypatch.setattr(night_batch, "draft_documents", draft)
+    monkeypatch.setattr(night_batch, "projects", no_projects)
+    with pytest.raises(RuntimeError, match="1 parts"):
+        await night_batch.run_night_batch()
+    [(chat, text)] = sent
+    assert chat == "42" and "GGD drafts: what-works" in text and "Not done: review of #2" in text
+
+
+def test_the_job_is_scheduled_at_night():
+    (job,) = [job for job in JOBS if job.id == "night-batch"]
+    assert "hour='1'" in str(job.trigger(get_settings_tz())) and job.timeout_seconds == 3 * 3600
+
+
+def get_settings_tz():
+    from zoneinfo import ZoneInfo
+    return ZoneInfo("America/Chicago")

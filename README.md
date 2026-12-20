@@ -170,6 +170,26 @@ Times are in `APEX_TIMEZONE`. Only one API process runs the scheduler, held by a
 another one tries every 30 seconds to take over. The backup, heartbeat and supervisor timers stay
 in systemd, so they also work when the API is down.
 
+### Overnight batch
+
+The `night-batch` job (`src/night_batch.py`) runs at 1:30 and gives the local model work while
+nobody waits on it. It does nothing until `NIGHT_BATCH_ENABLED=true` is in `.env` (then restart
+the API). Everything goes to the `local` model only (qwen3:14b on this PC), so private repos never
+leave it, and nothing it makes is used without a person:
+
+1. Every open PR of this repo by the owner or the worker without a local review of its latest
+   commit gets one (see Local review).
+2. For each project with a local repo, each of these documents that Scribe shows as missing
+   something is drafted from the repo: project overview, repo access, tech stack, environment
+   variables (names only, read from the code; `.env` files are never read), integrations and what
+   works. A draft is kept only if Scribe reads it back without a problem, and goes to
+   `NIGHT_DRAFTS_DIR/<KEY>/docs/` (default `~/.local/state/apex/drafts`), never to Scribe's folder.
+   Check it, then copy it into Scribe's folder to read it in. A file is drafted again only after
+   it changes.
+
+Austin then tells the owner what was done and what failed. Each question is logged in model_runs
+as `local.review` or `night.doc_draft`.
+
 ## Project documents (Scribe)
 
 Every project has the same set of documents: `APEX.md` as the summary, and one file per subject in
