@@ -244,7 +244,7 @@ async def test_a_row_added_today_comes_after_the_ones_made_earlier_today(docs, d
     day = datetime.now(zone()).date()
     earlier, later = (datetime.combine(day, dt_time(hour), zone()) for hour in (13, 14))
     await docs.task(title="a")
-    await db.execute("update tasks set created_at = $1", earlier)
+    await db.execute("update tasks set created_at = $1 where title = 'a'", earlier)
 
     class Clock(datetime):
         @classmethod
