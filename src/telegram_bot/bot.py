@@ -159,7 +159,6 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    import httpx
     text = " ".join(context.args) if context.args else ""
     if "|" not in text:
         await update.effective_message.reply_text(
@@ -174,24 +173,12 @@ async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
     title = parts[0].strip()
     description = parts[1].strip()
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.post(
-                "http://localhost:8001/api/ideas",
-                headers={"X-Bot-Auth": settings.apex_internal_key},
-                json={"title": title, "raw_description": description, "source": "telegram"},
-                timeout=10
-            )
-            if res.status_code == 201:
-                idea = res.json()
-                await update.effective_message.reply_text(
-                    f"Idea logged\n"
-                    f"Title: {idea['title']}\n"
-                    f"Status: {idea['status']}"
-                )
-            else:
-                await update.effective_message.reply_text(f"Failed to log idea: {res.status_code}")
-    except Exception as e:
-        await update.effective_message.reply_text(f"Error: {e}")
+        idea = await api_json("POST", "/api/ideas", "log the idea", json={
+            "title": title, "raw_description": description, "source": "telegram"})
+        reply = f"Idea logged\nTitle: {idea['title']}\nStatus: {idea['status']}"
+    except ApiProblem as e:
+        reply = str(e)
+    await update.effective_message.reply_text(reply)
 
 
 # ── Forge ─────────────────────────────────────────────────────────

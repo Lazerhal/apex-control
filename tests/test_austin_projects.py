@@ -156,4 +156,5 @@ async def test_an_add_that_may_have_worked_says_to_check_first(bot, monkeypatch,
         return httpx.Response(200, json=[{"id": "1", "key": "APX", "name": "APEX"}])
     monkeypatch.setattr(httpx, "AsyncClient",
                         lambda **kw: real(transport=httpx.MockTransport(handler)))
-    assert "Check whether it was added" in await send(bot, "/note APX Remember")
+    for text in ("/note APX Remember", "/idea Title | Text"):
+        assert "Check whether it was added" in await send(bot, text)
