@@ -313,7 +313,9 @@ async def _write(session, project: Project) -> Outcome:
         .execution_options(synchronize_session=False))
     state = await session.scalar(select(DocSyncState).where(DocSyncState.project_id == project.id))
     if state:
-        state.sync_status, state.last_db_write = "db_ahead", now
+        state.last_db_write = now
+        if state.sync_status == "in_sync":  # a conflict is still one
+            state.sync_status = "db_ahead"
     return Outcome(handoff=handoff)
 
 
