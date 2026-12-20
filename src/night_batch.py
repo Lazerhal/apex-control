@@ -14,6 +14,7 @@ At the end Austin tells the owner what was done. Turned on with NIGHT_BATCH_ENAB
 import asyncio
 import json
 import logging
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -40,6 +41,8 @@ DRAFTED = ("docs/project-overview.md", "docs/repo-access.md", "docs/tech-stack.m
 MISSING = "*Missing*"
 FACTS = 24_000  # characters of repo facts: with the file and the answer, inside 16,384 tokens
 ANSWER_TOKENS = 4096
+MODEL_ERRORS = 3  # in a row, before the drafts stop
+PR_LIMIT = 200
 SKIP_DIRS = {".git", "node_modules", ".next", "dist", "build", ".venv", "venv", "__pycache__",
              "coverage", ".turbo", ".cache"}
 CODE = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py"}
@@ -79,7 +82,7 @@ class Report:
 
 
 async def review_open_prs(report: Report) -> None:
-    prs = json.loads(await gh("pr", "list", "-R", REPO, "--state", "open", "--json",
+    prs = json.loads(await gh("pr", "list", "-R", REPO, "--state", "open", "--limit", str(PR_LIMIT), "--json",
                               "number,headRefOid,author,isCrossRepository,state"))
     for pr in prs:
         try:
@@ -171,7 +174,7 @@ def problems_in(name: str, text: str, identity: dict) -> list[str]:
 
 async def draft_file(model, name: str, current: str, overview: str, repo_facts: str) -> str | None:
     """A draft of one file that Scribe reads and accepts without a problem, or None. Two tries."""
-    identity = parse({"docs/project-overview.md": overview}).data.get("project-identity", {})
+    identity = parse({"docs/project-overview.md": overview}).data["project-identity"]
     problems: list[str] = []
     for _ in range(2):
         ask = (f"Project overview, for context:\n{overview}\n\nRepository facts:\n{repo_facts}\n\n"
@@ -193,35 +196,67 @@ async def projects() -> list[tuple[str | None, str | None]]:
             .order_by(Project.created_at))).all())
 
 
+class ModelDown(Exception):
+    """The model failed several times in a row: the rest would fail the same way."""
+
+
+def _save(target: Path, text: str) -> None:
+    """Whole or not at all, so a draft cut off by a crash is never taken for a finished one."""
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = target.with_name(target.name + ".part")
+    temporary.write_text(text)
+    temporary.chmod(0o600)
+    os.replace(temporary, target)
+
+
+async def draft_project(report: Report, model, key: str, repo: Path, folder: Path, drafts: Path,
+                        errors_in_a_row: list[int]) -> None:
+    overview_file = folder / "docs/project-overview.md"
+    overview = overview_file.read_text() if overview_file.exists() else ""
+    identity = parse({"docs/project-overview.md": overview}).data.get("project-identity", {})
+    if not identity.get("type") or not identity.get("stage"):
+        report.failed.append(f"{key}: its project overview gives no type and stage")
+        return
+    repo_facts = None
+    for name in DRAFTED:
+        live, target = folder / name, drafts / key / name
+        if not live.exists() or MISSING not in (current := live.read_text()):
+            continue
+        if target.exists() and target.stat().st_mtime >= live.stat().st_mtime:
+            continue  # drafted since the file last changed
+        # Reading a repo takes a while: not on the API's event loop
+        repo_facts = repo_facts or await asyncio.to_thread(facts, repo)
+        try:
+            draft = await draft_file(model, name, current, overview, repo_facts)
+            errors_in_a_row[0] = 0
+        except llm.ProviderError as e:
+            report.failed.append(f"{key} {Path(name).stem}: {e}")
+            errors_in_a_row[0] += 1
+            if errors_in_a_row[0] >= MODEL_ERRORS:
+                raise ModelDown from None
+            continue
+        if draft:
+            _save(target, draft)
+            report.drafted.setdefault(key, []).append(name)
+
+
 async def draft_documents(report: Report, model, projects: list[tuple[str | None, str | None]]) -> None:
     settings = get_settings()
     docs, drafts = Path(settings.scribe_docs_dir).expanduser(), Path(settings.night_drafts_dir).expanduser()
+    errors_in_a_row = [0]
     for key, local_path in projects:
         repo = Path(local_path).expanduser() if local_path else None
         folder = docs / (key or "")
         if not key or not repo or not (repo / ".git").exists() or not folder.is_dir():
             continue
-        overview_file = folder / "docs/project-overview.md"
-        overview = overview_file.read_text() if overview_file.exists() else ""
-        repo_facts = None
-        for name in DRAFTED:
-            live, target = folder / name, drafts / key / name
-            if not live.exists() or MISSING not in (current := live.read_text()):
-                continue
-            if target.exists() and target.stat().st_mtime >= live.stat().st_mtime:
-                continue  # drafted since the file last changed
-            # Reading a repo takes a while: not on the API's event loop
-            repo_facts = repo_facts or await asyncio.to_thread(facts, repo)
-            try:
-                draft = await draft_file(model, name, current, overview, repo_facts)
-            except llm.ProviderError as e:
-                report.failed.append(f"{key} {Path(name).stem}: {e}")
-                return  # the model is not answering: the rest would fail the same way
-            if draft:
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                target.write_text(draft)
-                target.chmod(0o600)
-                report.drafted.setdefault(key, []).append(name)
+        try:
+            await draft_project(report, model, key, repo, folder, drafts, errors_in_a_row)
+        except ModelDown:
+            report.failed.append(f"drafts stopped after {MODEL_ERRORS} model errors in a row")
+            return
+        except Exception as e:  # one project's trouble must not cost the others their drafts
+            logger.exception("The drafts of %s failed", key)
+            report.failed.append(f"{key} drafts: {type(e).__name__}")
 
 
 async def run_night_batch() -> None:
@@ -231,12 +266,15 @@ async def run_night_batch() -> None:
         return
     report = Report()
     try:
-        await review_open_prs(report)
-    except ReviewError as e:
-        report.failed.append(f"reviews: {e}")
-    model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS)
-    await draft_documents(report, model, await projects())
-    if (report.reviewed or report.drafted or report.failed) and settings.telegram_bot_token:
-        await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, report.message())
+        try:
+            await review_open_prs(report)
+        except Exception as e:
+            logger.exception("The local reviews failed")
+            report.failed.append(f"reviews: {e if isinstance(e, ReviewError) else type(e).__name__}")
+        model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS)
+        await draft_documents(report, model, await projects())
+    finally:  # what was done is told even if something above failed
+        if (report.reviewed or report.drafted or report.failed) and settings.telegram_bot_token:
+            await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, report.message())
     if report.failed:
         raise RuntimeError(f"{len(report.failed)} parts of the overnight batch failed")

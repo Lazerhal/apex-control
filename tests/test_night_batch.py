@@ -24,6 +24,22 @@ schema_version: '1.0'
 *Missing*
 """
 FILLED = EMPTY.replace("*Missing*", "- Daily posts are written and published")
+OVERVIEW = """---
+apex_id: APEX-CONT-202607-BAE9
+schema_version: '1.0'
+---
+
+# Hunt Fish
+
+## Project identity
+
+| Field | Value |
+| --- | --- |
+| Apex ID | APEX-CONT-202607-BAE9 |
+| Name | Hunt Fish |
+| Type | content-engine |
+| Stage | live |
+"""
 
 
 @pytest.fixture
@@ -35,6 +51,7 @@ def folders(tmp_path, monkeypatch):
     live.mkdir(parents=True)
     (live / "what-works.md").write_text(EMPTY)
     (live / "costs.md").write_text(EMPTY)  # not one that is drafted
+    (live / "project-overview.md").write_text(OVERVIEW)
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "README.md").write_text("Hunt Fish Daily posts a fishing report every day.")
@@ -121,13 +138,57 @@ async def test_projects_without_a_repo_or_documents_are_skipped(folders):
     assert not model.asked
 
 
-async def test_a_model_error_stops_the_drafts_and_is_reported(folders):
-    _, live, repo = folders
+async def test_a_model_error_is_reported_and_the_rest_goes_on(folders):
+    tmp, live, repo = folders
     (live / "tech-stack.md").write_text(EMPTY)
+
+    class OneError(FakeModel):
+        async def complete(self, system, user, **kwargs):
+            self.asked.append(user)
+            if len(self.asked) == 1:
+                raise llm.ProviderError("too long")
+            return FILLED
+    report = night_batch.Report()
+    await night_batch.draft_documents(report, OneError(), [("GGD", str(repo))])
+    assert report.failed == ["GGD tech-stack: too long"]
+    assert report.drafted == {"GGD": ["docs/what-works.md"]}
+
+
+async def test_drafts_stop_after_three_model_errors_in_a_row(folders):
+    _, live, repo = folders
+    for name in ("tech-stack.md", "integrations.md", "repo-access.md"):
+        (live / name).write_text(EMPTY)
     report = night_batch.Report()
     model = FakeModel(error=llm.ProviderError("LiteLLM is down"))
+    await night_batch.draft_documents(report, model, [("GGD", str(repo)), ("GGD", str(repo))])
+    assert len(model.asked) == 3 and report.failed[-1] == "drafts stopped after 3 model errors in a row"
+
+
+async def test_a_project_without_type_and_stage_is_reported(folders):
+    _, live, repo = folders
+    (live / "project-overview.md").write_text(EMPTY)
+    report, model = night_batch.Report(), FakeModel()
     await night_batch.draft_documents(report, model, [("GGD", str(repo))])
-    assert len(model.asked) == 1 and report.failed == ["GGD tech-stack: LiteLLM is down"]
+    assert not model.asked and report.failed == ["GGD: its project overview gives no type and stage"]
+
+
+async def test_one_projects_trouble_does_not_stop_the_others(folders, monkeypatch):
+    tmp, live, repo = folders
+    dcl = tmp / "docs/DCL/docs"
+    dcl.mkdir(parents=True)
+    (dcl / "what-works.md").write_text(EMPTY)
+    (dcl / "project-overview.md").write_text(OVERVIEW)
+    calls = []
+
+    def facts(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired("git", 30)
+        return "facts"
+    monkeypatch.setattr(night_batch, "facts", facts)
+    report = night_batch.Report()
+    await night_batch.draft_documents(report, FakeModel(FILLED), [("GGD", str(repo)), ("DCL", str(repo))])
+    assert report.failed == ["GGD drafts: TimeoutExpired"] and report.drafted == {"DCL": ["docs/what-works.md"]}
 
 
 @pytest.fixture
@@ -205,6 +266,37 @@ async def test_the_owner_is_told_and_a_failure_fails_the_job(monkeypatch, github
         await night_batch.run_night_batch()
     [(chat, text)] = sent
     assert chat == "42" and "GGD drafts: what-works" in text and "Not done: review of #2" in text
+
+
+async def test_the_owner_is_told_even_when_the_drafts_crash(monkeypatch, github):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "night_batch_enabled", True)
+    monkeypatch.setattr(settings, "telegram_bot_token", "token")
+    sent = []
+
+    async def send(token, chat, text):
+        sent.append(text)
+        return True
+
+    async def crash():
+        raise OSError("database is down")
+    monkeypatch.setattr(night_batch, "send", send)
+    monkeypatch.setattr(night_batch, "projects", crash)
+    with pytest.raises(OSError):
+        await night_batch.run_night_batch()
+    assert sent and "Local reviews: #2" in sent[0]
+
+
+async def test_every_open_pr_is_listed(github, monkeypatch):
+    asked = []
+    original = night_batch.gh
+
+    async def gh(*args):
+        asked.append(args)
+        return await original(*args)
+    monkeypatch.setattr(night_batch, "gh", gh)
+    await night_batch.review_open_prs(night_batch.Report())
+    assert ("--limit", "200") == asked[0][asked[0].index("--limit"):asked[0].index("--limit") + 2]
 
 
 def test_the_job_is_scheduled_at_night():
