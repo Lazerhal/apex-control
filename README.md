@@ -21,6 +21,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/dashboard/` — Next.js frontend (panelised)
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
 - `src/scout/` — Scout: web research with sources
+- `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 
 ## Scout
@@ -165,6 +166,20 @@ runs every 10 minutes.
 Times are in `APEX_TIMEZONE`. Only one API process runs the scheduler, held by a lock in Postgres;
 another one tries every 30 seconds to take over. The backup, heartbeat and supervisor timers stay
 in systemd, so they also work when the API is down.
+
+## Project documents (Scribe)
+
+Every project has the same set of documents: `APEX.md` as the summary, and one file per subject in
+`docs/`. Which sections and fields there are, and from which stage on a project needs them, is in
+`src/scribe/APEX_MARKDOWN_SCHEMA.md`, a copy of the schema in `apex-project-templates`.
+
+- `src/scribe/markdown.py` writes the files from a project's data and reads them back, also after
+  someone has edited them. `*Missing*` marks a field the project needs and doesn't have. `None` is an
+  answer: there are none.
+- `src/scribe/validate.py` checks the data: wrong values, anything that looks like a key or password,
+  and a score from 0 to 100 for how much of what the stage needs is there (the handoff, the known
+  issues, the tasks and the environment variables count more). A live project's documents are only
+  accepted from 95 on, with no section empty. Paused and retired projects need what an active one does.
 
 ## Supervisor
 
