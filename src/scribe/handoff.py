@@ -89,8 +89,7 @@ async def commits(local_path: str | None, branch: str | None, since: datetime,
     if not heads:
         return [], [], False
     log, newer = None, False
-    options = ["log", "--first-parent", "--no-show-signature", "--max-count=200",
-               "--format=%ct%x1f%s%x1f%b%x1e"]
+    options = ["log", "--first-parent", "--no-show-signature", "--format=%ct%x1f%s%x1f%b%x1e"]
     if covered and all(re.fullmatch(r"[0-9a-f]{40,64}", commit) for commit in covered):
         log = await _git(folder, *options, *heads, "--not", *covered, "--")
     by_time = log is None  # also when the history was rewritten and those commits are gone
@@ -143,12 +142,13 @@ async def _git(folder: Path, *arguments: str) -> str | None:
 # ── What it says ──────────────────────────────────────────────────
 
 async def what_happened(session, project: Project, since: datetime,
-                        named: list[str]) -> tuple[list[str], list[str]]:
-    """(everything but the commits, what to remember). named: what earlier handoffs remembered."""
+                        named: list[str]) -> tuple[list[list[str]], list[str]]:
+    """(everything but the commits, by kind; what to remember). named: what earlier handoffs
+    remembered."""
     async def rows(model, *conditions, order):
         return list(await session.scalars(
             select(model).where(model.project_id == project.id, *conditions).order_by(order)))
-    lines, names = [], []
+    requests, tasks, lines, names = [], [], [], []
     for cr in await rows(ChangeRequest, ChangeRequest.updated_at > since,
                          ChangeRequest.status.in_(("review", "approved", "merged")),
                          order=ChangeRequest.number):
@@ -156,22 +156,24 @@ async def what_happened(session, project: Project, since: datetime,
         if f"{cr.key} {what}" in named:
             continue  # something else about it changed
         names.append(f"{cr.key} {what}")
-        lines.append(f"{cr.key} {what}: {one_line(cr.text, 120)}"
-                     + (f" ({cr.pr_url})" if cr.pr_url else ""))
+        requests.append(f"{cr.key} {what}: {one_line(cr.text, 120)}"
+                        + (f" ({cr.pr_url})" if cr.pr_url else ""))
     finished = or_(Task.completed_at > since, and_(Task.updated_at > since,
                                                    Task.completed_at > since - TASK_DAYS))
     for task in await rows(Task, Task.status == "done", finished, order=Task.completed_at):
-        if str(task.id) in named:
+        # With the time: it may have been opened again, and finished again
+        name = f"{task.id} {task.completed_at.timestamp()}"
+        if name in named:
             continue
-        names.append(str(task.id))
-        lines.append(f"Task {task.apex_task_id or ''} done: {one_line(task.title)}")
+        names.append(name)
+        tasks.append(f"Task {task.apex_task_id or ''} done: {one_line(task.title)}")
     for issue in await rows(KnownIssue, KnownIssue.resolved_at > since, order=KnownIssue.resolved_at):
         lines.append(f"Issue solved: {one_line(issue.description)}")
     for decision in await rows(Decision, Decision.created_at > since, order=Decision.created_at):
         lines.append(f"Decided: {one_line(decision.title)}: {one_line(decision.decision_made)}")
     for note in await rows(Note, Note.created_at > since, order=Note.created_at):
         lines.append(f"Note: {one_line(note.content)}")
-    return lines, names
+    return [requests, tasks, lines], names
 
 
 def _quote(last: Handoff | None, name: str) -> str | None:
@@ -277,10 +279,10 @@ async def _write(session, project: Project) -> Outcome:
     others, names = await what_happened(session, project, since, memory.get("named") or [])
     # Commits from before a session's handoff are most likely in it. They are named again, as one may
     # have come into the checkout later, but are no reason for a new handoff
-    if not others and not newer and not (merged and ours):
+    if not any(others) and not newer and not (merged and ours):
         return Outcome(nothing_new=True)
-    # Each cut by itself: many commits must not push the finished tasks out
-    happened = "\n".join(part for part in (listed(merged), listed(others)) if part)
+    # Each kind is cut by itself: many commits must not push the finished tasks out
+    happened = "\n".join(listed(lines) for lines in (merged, *others) if lines)
     last = await session.scalar(
         select(Handoff).where(Handoff.project_id == project.id,
                               Handoff.session_tool.is_distinct_from(AUTO_TOOL),

@@ -227,6 +227,23 @@ async def test_a_long_list_is_cut(client, project, repo, make):
     assert all(len(line) <= 202 for line in lines)
 
 
+async def test_every_commit_is_counted(repo, make):
+    for n in range(205):
+        repo.commit(f"Commit {n}")
+    assert (await make())["what_was_done"].endswith("- and 180 more")
+
+
+async def test_a_task_finished_again_is_named_again(client, db, project, make):
+    await add_task(client, project, "One", status="done")
+    await make()
+    url = f"/api/projects/{project['id']}/tasks/{await db.fetchval('select id from tasks')}"
+    await client.patch(url, json={"title": "One, renamed"})
+    await make(409)
+    for status in ("open", "done"):
+        assert (await client.patch(url, json={"status": status})).status_code == 200
+    assert (await make())["what_was_done"] == "- Task T-001 done: One, renamed"
+
+
 async def test_a_secret_in_a_pr_link_is_left_out(client, db, project, make):
     await change_request(client, db, "review", "One")
     await db.execute("update change_requests set pr_url = 'https://me:' || 'hunter22@x.example/7'")
