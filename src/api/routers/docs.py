@@ -25,17 +25,18 @@ async def _state(db: AsyncSession, project_id: uuid.UUID) -> dict:
     with db.no_autoflush:  # only looking: nothing here is stored
         store = await Store(db, project).load()
     report = validate(store.data, project.type, project.stage, datetime.now(zone()).date())
+    folder = folder_of(project)
     return {
         "score": report.score, "accepted": report.accepted,
         "missing": [{"section": load()[name].title, "fields": [
             load()[name].fields[f].title for f in fields]} for name, fields in report.missing.items()],
         "problems": [{"severity": p.severity, "text": str(p)} for p in report.problems],
-        # A new project's says "in_sync" before there are any files
-        "sync_status": state.sync_status if state and state.last_sync_check else "db_ahead",
+        # Without files nothing is in sync: a new project, or one whose folder gets its new key's name
+        "sync_status": state.sync_status if state and folder.is_dir() else "db_ahead",
         "sync_details": (state.conflict_details or "").splitlines() if state else [],
         "last_sync_check": state.last_sync_check if state else None,
         "last_markdown_write": state.last_markdown_write if state else None,
-        "folder": str(folder_of(project)),
+        "folder": str(folder),
     }
 
 

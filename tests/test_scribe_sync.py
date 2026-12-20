@@ -149,6 +149,7 @@ async def test_the_folder_gets_the_key_once_there_is_one(client, db, project, ba
     await without.sync()
     without.edit("docs/project-overview.md", MISSING, "Edited before it had a key")
     await client.patch(without.url, json={"key": "DEMO"})
+    assert (await client.get(f"{without.url}/docs")).json()["sync_status"] == "db_ahead"
     await without.sync()
     assert not without.folder.exists()
     assert "Edited before it had a key" in (base / "DEMO/docs/project-overview.md").read_text()
@@ -588,6 +589,39 @@ def test_the_largest_amount_a_column_holds():
     column = Project.__table__.columns["monthly_cost_usd"]
     assert not too_big(column, 99999999.99) and not too_big(column, -99999999)
     assert too_big(column, 99999999.995) and too_big(column, 100000000)
+    assert too_big(column, 10 ** 300) and too_big(column, -1e300)
+
+
+async def test_a_file_that_would_become_too_large_is_not_read_in(docs):
+    await docs.sync()
+    docs.edit("docs/tasks.md", MISSING,
+              "|Title|Description|Priority|Type|\n|-|-|-|-|\n|c|" + "x" * 999_700 + "|low|bug|")
+    for _ in range(2):
+        result = await docs.sync()
+        assert result["sync_status"] == "markdown_ahead" and "too large" in result["sync_details"][0]
+        assert await docs.rows("tasks") == []
+
+
+async def test_a_conflict_stays_one_after_a_new_handoff(docs, db):
+    await docs.sync()
+    for before, after in (("in_sync", "db_ahead"), ("conflict", "conflict")):
+        await db.execute("update doc_sync_states set sync_status = $1", before)
+        res = await docs.client.post(f"{docs.url}/handoffs", json={
+            "session_tool": "x", "what_was_done": "x", "what_remains": "x", "next_model_should": "x"})
+        assert res.status_code == 201
+        assert (await docs.client.get(f"{docs.url}/docs")).json()["sync_status"] == after
+
+
+async def test_a_folder_in_the_place_of_the_new_key_s_is_put_aside(client, db, project, base):
+    docs = Docs(client, db, project, base / project["apex_id"])
+    await docs.sync()
+    docs.edit("docs/project-overview.md", MISSING, "Edited before it had a key")
+    (base / "DEMO").mkdir()
+    (base / "DEMO/mine.txt").write_text("x")
+    await client.patch(docs.url, json={"key": "DEMO"})
+    await docs.sync()
+    assert "Edited before it had a key" in (base / "DEMO/docs/project-overview.md").read_text()
+    assert (base / "DEMO.unknown/mine.txt").exists()
 
 
 async def test_a_new_name_for_a_row_that_apex_took_out_is_a_conflict(docs, db):
