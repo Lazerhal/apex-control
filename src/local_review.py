@@ -16,6 +16,7 @@ import asyncio
 import re
 import sys
 import tempfile
+from dataclasses import dataclass, field
 
 from src import llm
 from src.config import get_settings
@@ -39,44 +40,61 @@ diff uses exists unless the diff itself removes it.
 - No more than 5 findings. Fewer real ones are better than many guesses."""
 
 
-def parts_of(diff: str, size: int | None = None,
-             limit: int | None = None) -> tuple[list[str], list[str]]:
+@dataclass
+class Parts:
+    parts: list[str] = field(default_factory=list)
+    too_large: list[str] = field(default_factory=list)  # generated, or larger than a part
+    over: list[str] = field(default_factory=list)       # past the last part
+
+
+def parts_of(diff: str, size: int | None = None, limit: int | None = None) -> Parts:
     """The diff in at most limit parts of whole files, each at most size characters, and the
-    names of the files left out: generated, larger than a part, or past the last part."""
+    names of the files left out."""
     size, limit = size or PART, limit or MAX_PARTS
-    parts, left_out = [], []
+    result = Parts()
     for file in re.split(r"(?m)^(?=diff --git )", diff):
         if not file.strip():
             continue
-        if not select_files(file, size)[0]:  # generated, or too large on its own
-            left_out += select_files(file, 0)[1]
-        elif parts and len(parts[-1]) + len(file) <= size:
-            parts[-1] += file
-        elif len(parts) < limit:
-            parts.append(file)
+        if not select_files(file, size)[0]:
+            result.too_large += select_files(file, 0)[1]
+        elif result.parts and len(result.parts[-1]) + len(file) <= size:
+            result.parts[-1] += file
+        elif len(result.parts) < limit:
+            result.parts.append(file)
         else:
-            left_out += select_files(file, 0)[1]
-    return parts, left_out
+            result.over += select_files(file, 0)[1]
+    return result
 
 
 def findings(answer: str) -> list[str]:
-    """The bullets of one answer. An answer with no bullets has no findings."""
-    return [line.rstrip() for line in answer.splitlines() if re.match(r"\s*[-*] \*\*", line)]
+    """The findings of one answer: its bullets or numbered lines. An answer in another shape is
+    kept whole, so that it is never shown as having found nothing."""
+    text = answer.strip()
+    found = [line.rstrip() for line in text.splitlines()
+             if re.match(r"\s*(?:[-*]|\d+[.)]) \*\*", line)]
+    if found or not text or text.rstrip(".") == NO_FINDINGS.rstrip("."):
+        return found
+    return [text]
 
 
-def build_comment(found: list[str], commit: str, model: str, left_out: list[str], parts: int) -> str:
+def _names(names: list[str]) -> str:
+    more = f" and {len(names) - 30} more" if len(names) > 30 else ""
+    return ", ".join(f"`{name}`" for name in names[:30]) + more
+
+
+def build_comment(found: list[str], commit: str, model: str, parts: Parts) -> str:
     """Hides credentials, and makes sure no @ can notify a person or start a bot (@coderabbitai)."""
     text = "\n".join(found) if found else NO_FINDINGS
     text = CREDENTIALS.sub("[redacted]", redact_tokens(text.replace(SAFE_AT, "@")))
     text = cut_text(text, MAX_REVIEW)
-    how = f" in {parts} parts" if parts > 1 else ""
+    how = f" in {len(parts.parts)} parts" if len(parts.parts) > 1 else ""
     sections = [f"### Local review of {commit[:7]}",
                 f"_First-pass review by {model} on this PC, which saw only the diff{how}. "
                 "It is often wrong, and does not approve or block anything._", text]
-    if left_out:
-        names = ", ".join(f"`{name}`" for name in left_out[:30])
-        more = f" and {len(left_out) - 30} more" if len(left_out) > 30 else ""
-        sections.append(f"Not reviewed (generated, or too large): {names}{more}")
+    if parts.too_large:
+        sections.append(f"Not reviewed (generated, or too large): {_names(parts.too_large)}")
+    if parts.over:
+        sections.append(f"Not reviewed (past the limit of {MAX_PARTS} parts): {_names(parts.over)}")
     return "\n\n".join(sections).replace("@", SAFE_AT)
 
 
@@ -87,20 +105,21 @@ async def review(number: int, dry_run: bool = False, model: llm.RoutedModel | No
     visibility = "PUBLIC"
     pr = await read_pr(number)
     check_pr(pr, visibility)
-    parts, left_out = parts_of(await gh("pr", "diff", str(number), "-R", REPO))
-    if not parts:
-        raise ReviewError("There is nothing to review: the diff is empty, generated or too large.")
+    parts = parts_of(await gh("pr", "diff", str(number), "-R", REPO))
+    if not parts.parts:
+        named = f" ({_names(parts.too_large)})" if parts.too_large else ""
+        raise ReviewError(f"There is nothing to review: the diff is empty, generated or too large{named}.")
     if model is None:
         model = llm.RoutedModel(MODEL, get_settings().litellm_apex_key, session_factory=one_session)
     found = []
-    for part in parts:
+    for part in parts.parts:
         try:
             answer = await model.complete(SYSTEM, build_prompt(part),
                                           task_type="local.review", sensitive=True)
         except llm.ProviderError as e:
             raise ReviewError(f"The local model gave no review: {e}") from None
         found += findings(answer)
-    comment = build_comment(found, pr["headRefOid"], model.model, left_out, len(parts))
+    comment = build_comment(found, pr["headRefOid"], model.model, parts)
     # The PR may be closed by now, or have new commits
     now = await read_pr(number)
     check_pr(now, visibility)

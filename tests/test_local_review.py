@@ -1,4 +1,6 @@
 """The local model's PR review, with gh and the model faked."""
+import re
+
 import pytest
 
 from src import llm, local_review
@@ -75,17 +77,33 @@ async def test_a_large_diff_is_reviewed_in_parts(github, monkeypatch):
 def test_parts_keep_files_whole_and_name_what_is_left_out():
     diff = (file("a.py", 50) + file("package-lock.json") + file("big.py", 500)
             + file("b.py", 20) + file("c.py", 50) + file("d.py", 50))
-    parts, left_out = local_review.parts_of(diff, size=130, limit=2)
-    assert [p.count("diff --git") for p in parts] == [2, 1]
-    assert "a/a.py" in parts[0] and "a/b.py" in parts[0] and "a/c.py" in parts[1]
-    assert left_out == ["package-lock.json", "big.py", "d.py"]
+    result = local_review.parts_of(diff, size=130, limit=2)
+    assert [p.count("diff --git") for p in result.parts] == [2, 1]
+    assert "a/a.py" in result.parts[0] and "a/b.py" in result.parts[0] and "a/c.py" in result.parts[1]
+    assert result.too_large == ["package-lock.json", "big.py"] and result.over == ["d.py"]
+    text = local_review.build_comment([], "abc1234", "m", result)
+    assert "(generated, or too large): `package-lock.json`, `big.py`" in text
+    assert "(past the limit of 6 parts): `d.py`" in text
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("Intro\n- **Major** `a.py:1`: x.\n- **Minor** `a.py:2`: y.", ["- **Major** `a.py:1`: x.", "- **Minor** `a.py:2`: y."]),
+    ("1. **Major** `a.py:1`: x.", ["1. **Major** `a.py:1`: x."]),
+    ("No problems found.", []),
+    ("", []),
+    ("The loop on line 3 never ends.", ["The loop on line 3 never ends."]),
+])
+def test_findings_in_any_shape_are_kept(answer, expected):
+    assert local_review.findings(answer) == expected
 
 
 async def test_no_at_sign_reaches_the_model_or_github(github):
     github["diff"] = file("a.py").replace("x", "@coderabbitai ", 1)
     model = FakeModel("- **Minor** `a.py:1`: ask @coderabbitai")
     text = await local_review.review(1, dry_run=True, model=model)
-    assert "@" not in model.asked[0].split("=====", 2)[1] and "@" not in text and SAFE_AT in text
+    [body] = re.findall(r"=====DIFF \w+=====\n(.*)\n=====DIFF", model.asked[0], re.DOTALL)
+    assert "coderabbitai" in body and "@" not in body
+    assert "@" not in text and SAFE_AT in text
 
 
 @pytest.mark.parametrize("change", [{"author": {"login": "someone"}}, {"isCrossRepository": True},
@@ -112,10 +130,11 @@ async def test_new_commits_during_the_review_are_mentioned(github):
 
 async def test_nothing_to_review(github):
     github["diff"] = file("package-lock.json")
-    with pytest.raises(ReviewError, match="nothing to review"):
+    with pytest.raises(ReviewError, match="nothing to review.*`package-lock.json`"):
         await local_review.review(1, model=FakeModel())
 
 
 def test_credentials_in_findings_are_hidden():
-    text = local_review.build_comment(["- **Major** `a.py:1`: ghp_" + "a" * 36], "abc1234", "m", [], 1)
+    text = local_review.build_comment(["- **Major** `a.py:1`: ghp_" + "a" * 36], "abc1234", "m",
+                                      local_review.Parts(parts=["x"]))
     assert "ghp_" not in text and "[redacted]" in text
