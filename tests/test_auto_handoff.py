@@ -298,14 +298,18 @@ async def test_when_git_fails_the_commits_wait_for_the_next_handoff(client, proj
     assert "Not to be lost" in (await make())["what_was_done"]
 
 
-async def test_a_merge_pulled_after_a_session_handoff_is_not_missed(client, project, repo, make):
+async def test_a_merge_pulled_after_a_session_handoff_is_not_missed(client, db, project, repo, make):
+    # Apart in time: the clock of a virtual machine may step back a little between two of them
+    apart = "update handoffs set created_at = created_at - interval '1 minute'"
     repo.commit("First")
     await make()
+    await db.execute(apart)
     await client.post(f"/api/projects/{project['id']}/handoffs", json={
         "session_tool": "Claude Code", "what_was_done": "a", "what_remains": "b",
         "next_model_should": "c"})
     repo.commit("Pulled later", when=datetime.now(timezone.utc) - timedelta(hours=2))
     await make(409)  # no reason for a new one by itself
+    await db.execute(apart)
     await client.post(f"/api/projects/{project['id']}/notes", json={"content": "x"})
     assert "- Commit: Pulled later" in (await make())["what_was_done"]
 
