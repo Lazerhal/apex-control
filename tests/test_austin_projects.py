@@ -1,4 +1,4 @@
-"""Austin's /project, /note and /task, and commands in an edited message."""
+"""Austin's /project, /note, /task, /missing and /summary, and commands in an edited message."""
 from types import SimpleNamespace
 
 import httpx
@@ -92,7 +92,72 @@ async def test_project_shows_the_project_and_its_tasks(bot, apx):
         "Cost: $5.00/mo, revenue: $0.00/mo\n\nUnfinished tasks (1):\nT-001 [medium] Fix the header")
 
 
-@pytest.mark.parametrize("command", ["project", "note", "task"])
+async def test_missing_lists_what_the_documents_lack(bot, apx):
+    reply = await send(bot, "/missing apx")
+    assert reply.startswith("APEX Control (APX)\nDocuments: ")
+    assert "/100, APEX has changes not yet written to the files" in reply  # no folder yet
+    assert "\nMissing:\n• " in reply and "Nothing is missing" not in reply
+
+
+async def test_summary_shows_the_last_handoff(bot, apx, client):
+    await send(bot, "/task APX Fix the header")
+    reply = await send(bot, "/summary APX")
+    assert reply.startswith("APEX Control (APX)\nStage: planning\nStatus: Stage 1\nDocuments: ")
+    assert "\n\nNo handoff yet.\n\nUnfinished tasks (1):\nT-001 [medium] Fix the header" in reply
+    for done in ("First", "Second"):
+        res = await client.post(f"/api/projects/{apx['id']}/handoffs", json={
+            "session_tool": "Claude Code", "what_was_done": done, "what_remains": "Tests",
+            "next_model_should": "Run them"})
+        assert res.status_code == 201, res.text
+    reply = await send(bot, "/summary APX")
+    assert " (Claude Code):\nDone: Second\nRemains: Tests\nBlocked: Nothing\nNext: Run them" in reply
+    assert "Done: First" not in reply
+
+
+def fake_docs(monkeypatch, docs):
+    real = httpx.AsyncClient
+
+    def handler(request):
+        if request.url.path.endswith("/docs"):
+            return httpx.Response(200, json=docs)
+        return httpx.Response(200, json=[{"id": "1", "key": "APX", "name": "APEX"}])
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(handler)))
+
+
+DOCS = {"score": 100, "accepted": True, "missing": [], "problems": [], "sync_status": "in_sync",
+        "sync_details": [], "last_sync_check": None, "last_markdown_write": None, "folder": "/x"}
+
+
+async def test_missing_when_nothing_is_missing(bot, monkeypatch):
+    fake_docs(monkeypatch, DOCS)
+    assert await send(bot, "/missing APX") == (
+        "APEX (APX)\nDocuments: 100/100, in sync\n\nNothing is missing.")
+
+
+async def test_missing_shows_errors_first_and_cuts_the_list(bot, monkeypatch):
+    problems = [{"severity": "warning", "text": f"Warn {n}"} for n in range(11)]
+    problems.append({"severity": "error", "text": "Tasks, Status: not a status"})
+    fake_docs(monkeypatch, {**DOCS, "score": 60, "sync_status": "conflict",
+                            "sync_details": ["tasks.md: changed in both"],
+                            "missing": [{"section": "Handoff", "fields": ["What was done", "Next"]},
+                                        {"section": "Risks", "fields": []}],
+                            "problems": problems})
+    reply = await send(bot, "/missing APX")
+    assert reply.startswith("APEX (APX)\nDocuments: 60/100, conflict: see Sync below\n\nMissing:\n"
+                            "• Handoff: What was done, Next\n• Risks\n\nProblems (12):\n"
+                            "• Tasks, Status: not a status\n• Warn 0\n")
+    assert "Warn 8\n… and 2 more\n\nSync:\n• tasks.md: changed in both" in reply
+    assert "Warn 9" not in reply
+
+
+@pytest.mark.parametrize("command", ["missing", "summary"])
+async def test_missing_and_summary_with_a_text_explain_themselves(bot, apx, command):
+    usage = getattr(bot, f"{command.upper()}_USAGE")
+    assert await send(bot, f"/{command} APX something") == usage
+
+
+@pytest.mark.parametrize("command", ["project", "note", "task", "missing", "summary"])
 async def test_usage_and_unknown_keys(bot, apx, command):
     assert await send(bot, f"/{command}") == getattr(bot, f"{command.upper()}_USAGE")
     assert await send(bot, f"/{command} NOPE") == "No project with the key NOPE. Keys: APX"
@@ -115,7 +180,8 @@ async def test_an_edited_message_adds_nothing_twice(bot, apx, db, text, table):
 @pytest.mark.parametrize("text,expected", [
     ("/start", "Commands:"), ("/help", "Commands:"), ("/status", "Portfolio"),
     ("/projects", "APEX Control"), ("/costs", "Total: $5.00"), ("/idea", "Usage"),
-    ("/project APX", "Stage: planning"), ("/task APX", "No unfinished tasks"), ("/note APX", "no notes")])
+    ("/project APX", "Stage: planning"), ("/task APX", "No unfinished tasks"), ("/note APX", "no notes"),
+    ("/missing APX", "Documents: "), ("/summary APX", "No handoff yet")])
 async def test_an_edited_command_is_answered(bot, apx, text, expected):
     assert expected in await send(bot, text, edited=True)
 
@@ -126,7 +192,8 @@ async def test_an_edited_unknown_command_is_answered(bot):
     assert "Unknown command" in replies[0]
 
 
-@pytest.mark.parametrize("text", ["/project APX", "/note APX", "/task APX"])
+@pytest.mark.parametrize("text", ["/project APX", "/note APX", "/task APX", "/missing APX",
+                                  "/summary APX"])
 async def test_an_api_that_is_down_or_refuses_is_reported(bot, monkeypatch, text):
     real = httpx.AsyncClient
 
