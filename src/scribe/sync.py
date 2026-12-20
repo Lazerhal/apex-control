@@ -221,13 +221,16 @@ def owner_of(folder: Path) -> tuple[str | None, str | None]:
 def prepare_folder(folder: Path, apex_id: str, other: str | None) -> None:
     """other: the project whose folder it still is."""
     folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    earlier = folder.with_name(apex_id)
+    if earlier != folder and earlier.is_dir() and folder.exists() and owner_of(folder)[0] != apex_id:
+        other = other or "unknown"  # the project's files are in the earlier one
     if other:
         aside, number = folder.with_name(f"{folder.name}.{other}"), 1
         while aside.exists():
             number += 1
             aside = folder.with_name(f"{folder.name}.{other}.{number}")
         folder.rename(aside)
-    earlier = folder.with_name(apex_id)
+        logger.warning("The folder %s was not this project's and is now %s", folder.name, aside.name)
     if not folder.exists() and earlier.is_dir():
         earlier.rename(folder)
     folder.mkdir(exist_ok=True, mode=0o700)
@@ -329,17 +332,26 @@ class FileChanged(Exception):
     """A file was changed after it was read in."""
 
 
+class TooLarge(Exception):
+    """With what was read in, the file would be too large to be read again."""
+
+
 async def sync_project(project_id: uuid.UUID) -> Synced | None:
     """None if there is no such project."""
-    for attempt in range(ATTEMPTS):
+    too_large, changed = set(), 0
+    while True:
         try:
-            return await _sync_project(project_id)
-        except FileChanged:  # nothing was stored: start again with the file as it is now
-            if attempt == ATTEMPTS - 1:
+            return await _sync_project(project_id, too_large)
+        # Nothing was stored in either case
+        except TooLarge as e:  # start again without that file
+            too_large.add(str(e))
+        except FileChanged:  # start again with the file as it is now
+            changed += 1
+            if changed == ATTEMPTS:
                 raise
 
 
-async def _sync_project(project_id: uuid.UUID) -> Synced | None:
+async def _sync_project(project_id: uuid.UUID, too_large: set[str]) -> Synced | None:
     async with AsyncSessionLocal() as session:
         # Locked: changes to one project, also those through the API, take turns
         project = await session.scalar(
@@ -353,7 +365,7 @@ async def _sync_project(project_id: uuid.UUID) -> Synced | None:
             state = DocSyncState(project_id=project_id)
             session.add(state)
         before = state.sync_status, state.conflict_details
-        result = await _sync(session, project, state)
+        result = await _sync(session, project, state, too_large)
         # Before the commit: if that fails, the next sync reads the files again
         # and finds the same changes
         apex_id = project.apex_id
@@ -374,7 +386,7 @@ async def _sync_project(project_id: uuid.UUID) -> Synced | None:
     return result
 
 
-async def _sync(session, project: Project, state: DocSyncState) -> Synced:
+async def _sync(session, project: Project, state: DocSyncState, too_large: set[str]) -> Synced:
     now, today = datetime.now(zone()), datetime.now(zone()).date()
     kind = project.type, project.stage
     folder = await make_folder(session, project)
@@ -404,6 +416,9 @@ async def _sync(session, project: Project, state: DocSyncState) -> Synced:
             # It could not be written again, and would be read in over and over
             left[path] = [f"{path}: not read in, as what APEX has for it {SECRET}"]
             continue
+        if path in too_large:
+            left[path] = [f"{path}: not read in, it would become too large"]
+            continue
         changes = await asyncio.to_thread(_changes_in, path, text, last.get(path), files.get(path),
                                           project.apex_id, *kind, today)
         for section, row in changes.new_rows:
@@ -424,6 +439,9 @@ async def _sync(session, project: Project, state: DocSyncState) -> Synced:
         await session.refresh(project)
         await session.refresh(state)
         store, files, report, secret = await collect()
+        for path in read_in:
+            if len(files.get(path, "").encode()) > MAX_FILE_BYTES:
+                raise TooLarge(path)
 
     written, waiting = [], []
     # The ones that were read in first: if one of those was changed again, all of it is undone
@@ -435,8 +453,6 @@ async def _sync(session, project: Project, state: DocSyncState) -> Synced:
             waiting.append(f"{path}: not written, it {SECRET}")
         elif len(text.encode()) > MAX_FILE_BYTES:  # it could not be read again
             waiting.append(f"{path}: not written, it would be too large")
-            if path in read_in:
-                last[path] = on_disk[path]  # so that it isn't read in again
         elif on_disk.get(path) == text:
             last[path] = text
         elif await to_the_end(write_file, folder / path, text, on_disk.get(path)):

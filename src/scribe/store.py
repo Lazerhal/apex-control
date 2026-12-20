@@ -103,7 +103,8 @@ def too_big(column, value) -> bool:
         return len(value) > column.type.length
     if isinstance(column.type, Numeric) and column.type.precision and isinstance(value, (int, float)):
         places = column.type.scale or 0  # the database rounds first
-        return abs(round(Decimal(str(value)), places)) >= 10 ** (column.type.precision - places)
+        limit = 10 ** (column.type.precision - places)
+        return abs(value) >= limit or abs(round(Decimal(str(value)), places)) >= limit
     return False
 
 
