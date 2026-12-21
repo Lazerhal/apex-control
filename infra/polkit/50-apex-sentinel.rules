@@ -1,9 +1,7 @@
-// Sentinel's restarts (src/sentinel.py). Two grants to the user lazerhal, nothing else:
-//
-// 1. Restart the four APEX services below, only from inside the apex-supervisor service (its
-//    cgroup, which no process can join by itself): not from a shell, Forge, the worker or
-//    Remote Control. No start, stop or other unit.
-// 2. Start apex-supervisor itself: one ordinary supervisor round. The drill uses it.
+// Sentinel's restarts (src/sentinel.py). One grant to the user lazerhal, nothing else: restart
+// the four APEX services below, only from inside the apex-supervisor service (its cgroup, which
+// no process can join by itself), not from a shell, Forge, the worker or Remote Control. No
+// start, stop or other unit.
 //
 // Installed by Hunter:
 //   sudo install -m 644 -o root -g root infra/polkit/50-apex-sentinel.rules /etc/polkit-1/rules.d/
@@ -12,14 +10,9 @@ polkit.addRule(function (action, subject) {
     if (action.id != "org.freedesktop.systemd1.manage-units" || subject.user != "lazerhal") {
         return polkit.Result.NOT_HANDLED;
     }
-    var unit = action.lookup("unit");
-    var verb = action.lookup("verb");
-    if (unit == "apex-supervisor.service" && verb == "start") {
-        return polkit.Result.YES;
-    }
     var units = ["apex-api.service", "apex-bot.service", "apex-dashboard.service",
                  "apex-forge-worker.service"];
-    if (verb != "restart" || units.indexOf(unit) < 0) {
+    if (action.lookup("verb") != "restart" || units.indexOf(action.lookup("unit")) < 0) {
         return polkit.Result.NOT_HANDLED;
     }
     try {

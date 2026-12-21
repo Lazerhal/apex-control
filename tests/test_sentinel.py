@@ -336,6 +336,21 @@ async def test_what_was_not_told_is_kept_short(on):
     assert "• line 29" in message
 
 
+async def test_a_restart_whose_result_is_unknown_drops_nothing(on, db, monkeypatch):
+    async def silent(unit):
+        raise sentinel.Unknown(unit)
+    monkeypatch.setattr(sentinel, "unit_state", silent)
+    on.units["apex-bot"] = {"ActiveState": "failed"}
+    [message] = await on.round()
+    assert on.restarted() == ["apex-bot"]
+    assert "Something went wrong while Sentinel restarted it" in message
+    [req] = await requests(db)
+    assert req["outcome"] is None
+    assert await level(db) == "L4"
+    # No 6-hour wait: the next round looks again
+    assert "apex-bot" not in json.loads(on.state_file.read_text())["sentinel"]
+
+
 def test_stuck_services():
     states = {"apex-api": "active", "apex-bot": "failed", "apex-dashboard": "active"}
     problems = {"service:apex-bot": "", f"page:{sentinel.PAGES['apex-api']}": "",

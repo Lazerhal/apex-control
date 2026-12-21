@@ -17,7 +17,7 @@ once per COOLDOWN_SECONDS. Nothing happens during a deploy, nor while the databa
 Off until SENTINEL_RESTART=true. A restart needs root: the polkit rule in
 infra/polkit/50-apex-sentinel.rules lets only the supervisor's own service restart these four
 services, and nothing else. The drill proves it on the live machine: it freezes the dashboard,
-starts a supervisor round, and checks that Sentinel restarted it and that it answers again. Austin
+waits for the timer's next supervisor round, and checks that Sentinel restarted it and that it answers again. Austin
 sends what Sentinel did:
 
     .venv/bin/python -m src.sentinel drill
@@ -71,7 +71,9 @@ SUPERVISOR = "apex-supervisor"
 # Sentinel only restarts it when it is stuck
 DRILL_FILE = Path.home() / ".local/state/apex/sentinel-drill.json"
 DRILL_UNIT = "apex-dashboard"
-DRILL_SECONDS = 1800
+DRILL_SECONDS = 2400
+ROUND_WAIT_SECONDS = 1800  # the timer runs a round 20 minutes after the last one ended
+DRILL_CHECK_EVERY = 10
 
 
 def stuck_services(problems: dict[str, str], states: dict[str, str]) -> dict[str, str]:
@@ -118,13 +120,25 @@ def allowed_units() -> tuple[str, ...]:
     return ()
 
 
-async def unit_state(unit: str) -> tuple[str, int]:
-    """The service's state and its automatic restarts since it was last started by hand."""
-    result = await run_command(["systemctl", "show", "-p", "Id,ActiveState,NRestarts", unit],
-                               cwd="/", timeout=COMMAND_TIMEOUT)
+class Unknown(Exception):
+    """systemctl did not say how the service is."""
+
+
+async def unit_values(unit: str, names: str) -> dict[str, str]:
+    result = await run_command(["systemctl", "show", "-p", names, unit], cwd="/",
+                               timeout=COMMAND_TIMEOUT)
     values = dict(line.split("=", 1) for line in result.out.splitlines() if "=" in line)
+    if not result.ok or "ActiveState" in names and "ActiveState" not in values:
+        raise Unknown(unit)
+    return values
+
+
+async def unit_state(unit: str) -> tuple[str, int]:
+    """The service's state and its automatic restarts since it was last started by hand.
+    Raises Unknown when systemctl does not tell."""
+    values = await unit_values(unit, "Id,ActiveState,NRestarts")
     count = values.get("NRestarts", "")
-    return values.get("ActiveState", "unknown"), int(count) if count.isdigit() else 0
+    return values["ActiveState"], int(count) if count.isdigit() else 0
 
 
 async def answers(url: str | None) -> bool:
@@ -139,14 +153,21 @@ async def answers(url: str | None) -> bool:
 
 async def came_back(unit: str) -> bool:
     """Running, not restarted by systemd since (it would have crashed again), and its page
-    answers, within COME_BACK_SECONDS."""
+    answers, within COME_BACK_SECONDS. Raises Unknown when systemctl did not tell at the last
+    look: then it is not known to have failed."""
     await asyncio.sleep(SETTLE_SECONDS)
     deadline = time.monotonic() + COME_BACK_SECONDS
     while True:
-        state, restarts = await unit_state(unit)
+        try:
+            state, restarts = await unit_state(unit)
+            unknown = None
+        except Unknown as e:
+            state, restarts, unknown = "unknown", 0, e
         if state == "active" and restarts == 0 and await answers(PAGES.get(unit)):
             return True
         if time.monotonic() >= deadline:
+            if unknown:
+                raise unknown
             return False
         await asyncio.sleep(CHECK_EVERY)
 
@@ -202,7 +223,9 @@ async def restart(unit: str, why: str, label: str, starting=lambda: True,
             await approvals.record_outcome(db, await _locked(db, req),
                                            "ok" if back else "failed", "sentinel")
     except Exception as e:
+        # No outcome stored: no 6-hour wait either, so the next round looks again
         logger.error("Sentinel's restart of %s went wrong: %s", unit, type(e).__name__)
+        not_run()
         return (f"{seen}. Something went wrong while Sentinel restarted it ({name} has no "
                 "result): check that it runs"), False
     if back:
@@ -280,10 +303,26 @@ def signal_all(pids: list[int], sig: int) -> list[int]:
     return reached
 
 
+async def next_round(before: str) -> bool:
+    """Waits until a supervisor round that started after `before` (an InvocationID) has
+    ended well."""
+    deadline = time.monotonic() + ROUND_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(DRILL_CHECK_EVERY)
+        try:
+            now = await unit_values(SUPERVISOR, "ActiveState,InvocationID,Result")
+        except Unknown:
+            continue
+        if now.get("InvocationID") != before and now["ActiveState"] == "inactive":
+            return now.get("Result") == "success"
+    return False
+
+
 async def drill(unit: str = DRILL_UNIT) -> int:
-    """Freezes the service (SIGSTOP: it keeps running but answers nothing), starts one
-    supervisor round with Sentinel on for this service, and checks the result. The frozen
-    processes are let go at the end whatever happened."""
+    """Freezes the service (SIGSTOP: it keeps running but answers nothing), waits for the
+    timer's next supervisor round, with Sentinel on for this service, and checks the result.
+    It starts no round itself, so it needs no right to. The frozen processes are let go at the
+    end whatever happened."""
     from src import supervisor
     url = PAGES[unit]
     if not await answers(url):
@@ -294,7 +333,8 @@ async def drill(unit: str = DRILL_UNIT) -> int:
         print(f"Sentinel restarted {unit} less than {COOLDOWN_SECONDS // 3600} hours ago, so it "
               "would not restart it again yet: no drill")
         return 1
-    if (await unit_state(SUPERVISOR))[0] != "inactive":
+    before = await unit_values(SUPERVISOR, "ActiveState,InvocationID")
+    if before["ActiveState"] != "inactive":
         print("A supervisor round is running: try again in a few minutes")
         return 1
     pids = processes(unit)
@@ -305,24 +345,23 @@ async def drill(unit: str = DRILL_UNIT) -> int:
     DRILL_FILE.write_text(json.dumps({"unit": unit, "until": time.time() + DRILL_SECONDS}))
     frozen = []
     try:
-        print(f"{datetime.now():%H:%M:%S} Freezing {unit} ({len(pids)} processes), then "
-              "starting a supervisor round. It takes a few minutes")
+        print(f"{datetime.now():%H:%M:%S} Freezing {unit} ({len(pids)} processes) until the "
+              "next supervisor round has run: up to 20 minutes, then about 3 more")
         frozen = signal_all(pids, signal.SIGSTOP)
         if len(frozen) != len(pids):
             print(f"Could freeze only {len(frozen)} of {len(pids)} processes: no drill")
             return 1
-        # The round runs in its own service, where the polkit rule lets it restart
-        result = await run_command(["systemctl", "--no-ask-password", "start", SUPERVISOR],
-                                   cwd="/", timeout=DRILL_SECONDS)
+        # The timer's round runs in its own service, where the polkit rule lets it restart
+        round_ran = await next_round(before.get("InvocationID", ""))
     finally:
         signal_all(frozen, signal.SIGCONT)  # the old processes, if they are still there
         DRILL_FILE.unlink(missing_ok=True)
     state, _ = await unit_state(unit)
     # Every frozen process gone means systemd restarted it: nothing else ends them
     restarted = set(frozen).isdisjoint(processes(unit))
-    ok = result.ok and state == "active" and restarted and await answers(url)
-    if not result.ok:
-        print(f"The supervisor round did not run as it should: {result.message()}")
+    ok = round_ran and state == "active" and restarted and await answers(url)
+    if not round_ran:
+        print("No supervisor round ran to its end in time: is apex-supervisor.timer running?")
     print(f"{datetime.now():%H:%M:%S} {unit}: {state}, " + (
         "restarted by Sentinel and answering. Austin's message tells the rest" if ok
         else "not restarted as it should be: see journalctl -u apex-supervisor -n 30 and "

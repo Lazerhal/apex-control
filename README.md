@@ -325,8 +325,7 @@ never restarted: that would end their work.
 The restart needs root. The supervisor unit has `NoNewPrivileges=yes`, so not sudo: a polkit rule
 (`infra/polkit/50-apex-sentinel.rules`) lets `systemctl restart` on those four services through only
 from inside the apex-supervisor service, never from a shell, Forge, the worker or Remote Control.
-It also lets lazerhal start apex-supervisor (one ordinary round), which the drill uses. Once,
-after a deploy:
+It allows nothing else. Once, after a deploy:
 
     sudo install -m 644 -o root -g root infra/polkit/50-apex-sentinel.rules /etc/polkit-1/rules.d/
     sudo cp infra/apex-supervisor.service /etc/systemd/system/ && sudo systemctl daemon-reload
@@ -335,9 +334,9 @@ Check that a shell is still refused (it must say "Access denied" or "Interactive
 required"): `systemctl --no-ask-password restart apex-dashboard`.
 
 Then the failure test, on the live machine: it freezes the dashboard (it keeps running but answers
-nothing), starts a supervisor round with Sentinel on for the dashboard only, and checks that
-Sentinel restarted it and that it answers again. Austin sends what Sentinel did. It takes a few
-minutes:
+nothing), waits for the timer's next supervisor round, with Sentinel on for the dashboard only,
+and checks that Sentinel restarted it and that it answers again. Austin sends what Sentinel did.
+The dashboard stays frozen until that round: up to 20 minutes, then about 3 more:
 
     .venv/bin/python -m src.sentinel drill
 

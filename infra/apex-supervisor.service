@@ -6,6 +6,8 @@ Type=oneshot
 User=lazerhal
 WorkingDirectory=/home/lazerhal/repos/apex-control
 Environment=PYTHONPATH=/home/lazerhal/repos/apex-control
+# systemctl's answers in English: Sentinel reads a polkit refusal from them
+Environment=LC_ALL=C
 ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/python -m src.supervisor
 # Two looks a minute apart, then Sentinel's restarts: none starts after 15 minutes (src/sentinel.py)
 TimeoutStartSec=1800
