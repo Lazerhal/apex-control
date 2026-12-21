@@ -272,7 +272,10 @@ class GpuBroker:
                 self._hold, self._last_hold = (now, hold), hold
                 return hold
             # A hold was set or cleared while this read ran: what it read may be from before
-        return hold  # still changing: used this once, cached by none
+        # Still changing after three reads: go by the stronger of this read and the last one kept,
+        # so a stale "no hold" never lets work through. Cached by none
+        moment = datetime.now(timezone.utc)
+        return strongest([h for h in (hold, self._last_hold) if h and h.until > moment])
 
     def forget_hold(self) -> None:
         """The next look reads the holds again: one was just set or cleared."""
@@ -329,7 +332,7 @@ class GpuBroker:
                                          "/gpu clear lets it work again")
                 async with self._cond:
                     reason, why = self._why_not(ticket, hold)
-                    if why == _GO:
+                    if why == _GO and time.monotonic() < deadline:  # no start once the wait is over
                         return self._start(ticket)
                 reading = None
                 if why == _LOAD:
@@ -350,7 +353,8 @@ class GpuBroker:
                             reason = self._too_big(ticket.model, reading)
                             if reason is None and in_time:
                                 return self._start(ticket)
-                    ticket.waiting_for = reason = reason or "the card's memory to be read"
+                    ticket.waiting_for = reason = reason or (
+                        "the card's memory to be read" if why == _LOAD else "its turn")
                     if why == _HELD and stop_on_hold:
                         raise GpuHeldNow(f"the GPU is held: {reason}")
                     left = deadline - time.monotonic()

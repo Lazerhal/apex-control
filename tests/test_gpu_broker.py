@@ -251,6 +251,30 @@ async def test_a_read_that_hangs_does_not_outlast_the_wait(monkeypatch):
     assert broker.status()["waiting"] == []
 
 
+async def test_nothing_starts_once_the_wait_is_over():
+    broker = make()
+    running = Job(broker, QWEN, INTERACTIVE, "running")
+    await running.started.wait()
+    # A free slot on the loaded model, but no time left to take it
+    with pytest.raises(GpuUnavailable, match="waited for its turn"):
+        async with broker.job(QWEN, INTERACTIVE, "late", wait=0):
+            pytest.fail("started after its wait")
+    await running.finish()
+
+
+async def test_reads_that_keep_overlapping_changes_fall_back_to_the_last_hold():
+    class Presence:
+        async def read(self):
+            broker.forget_hold()  # a /gpu change during every read
+            return []  # what each read saw from before the change
+    broker = GpuBroker(Presence(), FakeProbe())
+    broker._last_hold = hold(GAMING)  # kept by another read in the meantime
+    assert (await broker.hold()).level == GAMING
+    with pytest.raises(GpuHeldNow, match="Hunter is gaming"):
+        async with broker.job(QWEN, BATCH, "a", wait=1, stop_on_hold=True):
+            pytest.fail("the stale 'no hold' let it through")
+
+
 def test_the_strongest_hold_counts():
     short_gaming, long_use = hold(GAMING, 5), hold(IN_USE, 300, "morpheus")
     assert strongest([long_use, short_gaming]) is short_gaming
