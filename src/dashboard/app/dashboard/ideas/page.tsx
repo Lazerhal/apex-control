@@ -1,5 +1,5 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '@/lib/api';
 import {
   type Idea,
@@ -70,18 +70,26 @@ export default function IdeasPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Counts loads, so only the newest one's answer reaches the page when two overlap
+  const latestLoad = useRef(0);
+
   // State is set only in the promise's callbacks, after the answer arrives
-  const load = useCallback((): Promise<void> =>
-    apiFetch('/api/ideas')
+  const load = useCallback((): Promise<void> => {
+    const ticket = ++latestLoad.current;
+    return apiFetch('/api/ideas')
       .then((data: Idea[]) => {
+        if (ticket !== latestLoad.current) return;
         setIdeas(data);
         setError(null);
       })
       .catch(e => {
         console.error(e);
-        setError('Could not load ideas.');
+        if (ticket === latestLoad.current) setError('Could not load ideas.');
       })
-      .finally(() => setLoading(false)), []);
+      .finally(() => {
+        if (ticket === latestLoad.current) setLoading(false);
+      });
+  }, []);
 
   useEffect(() => {
     load();
@@ -129,7 +137,9 @@ export default function IdeasPage() {
         <button onClick={() => load()} style={smallButton}>Refresh</button>
         <button
           onClick={() => { setAdding(a => !a); setFormError(null); }}
-          style={{ ...smallButton, borderColor: 'var(--accent)', color: adding ? 'var(--text-secondary)' : 'var(--accent)' }}
+          // The form stays open while a save runs, so its result (or error) is never lost
+          disabled={saving}
+          style={{ ...smallButton, borderColor: 'var(--accent)', color: adding ? 'var(--text-secondary)' : 'var(--accent)', opacity: saving ? 0.6 : 1 }}
         >{adding ? 'Close' : 'New idea'}</button>
       </div>
 
@@ -156,6 +166,7 @@ export default function IdeasPage() {
               onChange={e => setTitle(e.target.value)}
               placeholder="Title"
               aria-label="Idea title"
+              readOnly={saving}
               style={inputStyle}
             />
             <div style={{ fontSize: '11px', fontFamily: 'var(--mono)', marginTop: '4px', color: titleLength > TITLE_MAX ? '#EF4444' : 'var(--text-muted)' }}>
@@ -167,6 +178,7 @@ export default function IdeasPage() {
             onChange={e => setDescription(e.target.value)}
             placeholder="What is it, who is it for, why now?"
             aria-label="Idea description"
+            readOnly={saving}
             rows={4}
             style={{ ...inputStyle, resize: 'vertical' }}
           />

@@ -61,7 +61,7 @@ export function ideaPayload(form: { title: string; description: string }) {
 
 // The message for a failed save, from the API's status code (null when the request never got an answer)
 export function saveError(status: number | null): string {
-  if (status === 422) return 'The API refused the idea. Check the title is 120 characters or fewer.';
+  if (status === 422) return 'The API refused the idea. Check the title and description and try again.';
   if (status === 429) return 'Too many saves at once. Wait a minute and try again.';
   return 'Could not save the idea. Try again.';
 }
