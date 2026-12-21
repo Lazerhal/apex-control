@@ -1,0 +1,98 @@
+"""The Findings page: Oracle's recommendations for every live project, and marking them.
+
+Findings live in the recommendations table. Nothing writes them yet (Oracle's daily
+improvement engine comes later), so the list may well be empty.
+"""
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import case, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import contains_eager
+
+from src.api.schemas import (
+    FINDING_CLOSED_STATUSES, FindingItem, FindingUpdate, ProjectKeyRef, SafeText,
+)
+from src.db.models import Project, Recommendation
+from src.db.session import get_db
+from src.events import emit
+
+router = APIRouter(prefix="/api/findings", tags=["findings"])
+
+# Most severe first. Any other severity sorts after these.
+SEVERITY_ORDER = ("critical", "high", "medium", "low")
+
+
+def _live_findings():
+    return (select(Recommendation).join(Project, Recommendation.project_id == Project.id)
+            .where(Project.deleted_at.is_(None))
+            .options(contains_eager(Recommendation.project)))
+
+
+@router.get("", response_model=list[FindingItem])
+async def list_findings(
+    status: SafeText | None = None,
+    severity: SafeText | None = None,
+    type: SafeText | None = None,
+    project: ProjectKeyRef | None = None,
+    include_closed: bool = False,
+    limit: int = Query(200, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """Findings of every live project, most severe first, then newest first.
+
+    Open findings only (not rejected or done), unless `include_closed` is set or a
+    `status` is named. `project` is a project key such as APX (lower case is accepted).
+    """
+    query = _live_findings()
+    if status:
+        query = query.where(Recommendation.status == status)
+    elif not include_closed:
+        # A finding with no status at all counts as new, so as open
+        query = query.where(Recommendation.status.is_(None)
+                            | Recommendation.status.not_in(FINDING_CLOSED_STATUSES))
+    if severity:
+        query = query.where(Recommendation.severity == severity)
+    if type:
+        query = query.where(Recommendation.type == type)
+    if project:
+        query = query.where(Project.key == project)
+    rank = case({name: n for n, name in enumerate(SEVERITY_ORDER)},
+                value=Recommendation.severity, else_=len(SEVERITY_ORDER))
+    newest = Recommendation.generated_at.desc().nulls_last()
+    result = await db.execute(
+        query.order_by(rank, newest, Recommendation.created_at.desc(), Recommendation.id)
+        .limit(limit))
+    return result.scalars().all()
+
+
+@router.patch("/{finding_id}", response_model=FindingItem)
+async def update_finding(finding_id: uuid.UUID, data: FindingUpdate,
+                         db: AsyncSession = Depends(get_db)):
+    """Mark a finding: reviewed, accepted, rejected, in progress, done, or new again."""
+    result = await db.execute(
+        _live_findings().where(Recommendation.id == finding_id)
+        # The project row stays locked until commit, so it cannot be deleted in between
+        .with_for_update(of=Project, key_share=True))
+    finding = result.scalar_one_or_none()
+    if finding is None:
+        raise HTTPException(status_code=404, detail="Finding not found")
+    previous = finding.status
+    finding.status = data.status
+    # New again means nobody has looked at it yet
+    finding.reviewed_at = None if data.status == "new" else datetime.now(timezone.utc)
+    project_id = finding.project_id
+    await db.commit()
+    # The change this request committed, whatever happens after: another change, or the
+    # project's deletion, may follow before the read below
+    await emit("finding.updated", "api", module="oracle", project_id=project_id,
+               payload={"finding_id": str(finding_id), "from_status": previous,
+                        "finding_status": data.status})
+    # Read back with its project loaded; populate_existing takes the stored values
+    finding = (await db.execute(
+        _live_findings().where(Recommendation.id == finding_id)
+        .execution_options(populate_existing=True))).scalar_one_or_none()
+    if finding is None:  # its project was deleted just now
+        raise HTTPException(status_code=404, detail="Finding not found")
+    return finding
