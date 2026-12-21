@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"
+    # When Austin sends the morning brief, as HH:MM in APEX_TIMEZONE. Empty: no brief
+    morning_brief_time: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -62,6 +64,18 @@ class Settings(BaseSettings):
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError("APEX_TIMEZONE must be an IANA time zone name, e.g. America/Chicago") from None
+        return value
+
+    @field_validator("morning_brief_time")
+    @classmethod
+    def brief_time_is_a_clock_time(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            hour, _, minute = value.partition(":")
+            if not (value.isascii() and hour.isdigit() and minute.isdigit() and len(hour) <= 2
+                    and len(minute) == 2 and int(hour) < 24 and int(minute) < 60):
+                raise ValueError("MORNING_BRIEF_TIME must be a time as HH:MM, e.g. 07:00, or empty")
+            value = f"{int(hour):02d}:{minute}"
         return value
 
     @classmethod

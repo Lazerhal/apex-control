@@ -458,4 +458,4 @@ async def test_the_bot_starts_and_stops_the_notification_watch(monkeypatch):
         await task
     assert task.cancelled()
     built = bot.build_app()
-    assert built.post_init is bot.start_forge_watch and built.post_shutdown is bot.stop_forge_watch
+    assert built.post_init is bot.start_background and built.post_shutdown is bot.stop_background

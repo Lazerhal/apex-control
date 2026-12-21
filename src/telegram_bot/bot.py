@@ -413,6 +413,25 @@ async def stop_forge_watch(app: Application):
         task.cancel()
 
 
+async def start_background(app: Application):
+    """The Forge notifications, and the morning brief if MORNING_BRIEF_TIME is set."""
+    await start_forge_watch(app)
+    if settings.morning_brief_time:
+        app.bot_data["morning_brief"] = asyncio.create_task(
+            morning_brief_loop(app.bot, settings.morning_brief_time))
+        logger.info("Morning brief at %s (%s)", settings.morning_brief_time, settings.apex_timezone)
+
+
+async def stop_background(app: Application):
+    await stop_forge_watch(app)
+    if task := app.bot_data.get("morning_brief"):
+        task.cancel()
+        try:  # it ends before the bot it sends with is closed
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 # ── /project, /note and /task ─────────────────────────────────────
 
 PROJECT_USAGE = "Usage:\n/project <KEY> — a project and its unfinished tasks, e.g. /project APX"
@@ -912,6 +931,177 @@ async def cmd_inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.effective_message.reply_text(piece, disable_web_page_preview=True)
 
 
+# ── Morning brief ─────────────────────────────────────────────────
+
+BRIEF_EMAIL_HOURS = 24  # emails newer than this are in the brief
+BRIEF_RETRY_SECONDS = 300
+BRIEF_TRIES = 3
+BRIEF_LATE_SECONDS = 3 * 3600  # later than this (the PC was asleep), that day's brief is skipped
+
+
+def sent_at(mail: dict) -> datetime | None:
+    try:
+        sent = parsedate_to_datetime(mail.get("date", ""))
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return sent if sent.tzinfo else sent.replace(tzinfo=timezone.utc)
+
+
+def brief_email_lines(emails: list[dict], now: datetime) -> list[str]:
+    # The Date header is the sender's: one far in the future is not believed
+    # In UTC: in one zone Python adds wall-clock hours, 23 or 25 across a clock change
+    now = now.astimezone(timezone.utc)
+    since, until = now - timedelta(hours=BRIEF_EMAIL_HOURS), now + timedelta(minutes=10)
+    new = [m for m in emails if (sent := sent_at(m)) and since <= sent <= until]
+    # All of the newest INBOX_SIZE are new: there may be more
+    more = "+" if len(new) == len(emails) >= INBOX_SIZE else ""
+    if not new:
+        return [f"Email: nothing new in the last {BRIEF_EMAIL_HOURS} hours"]
+    return [f"Email, last {BRIEF_EMAIL_HOURS} hours ({len(new)}{more}):",
+            *(f"• {sender_name(m.get('from'))} — "
+              f"{one_line(decoded(m.get('subject'))) or '(no subject)'}" for m in new)]
+
+
+class GoogleLoginExpired(Exception):
+    pass
+
+
+async def google_read(what: str, read, *args):
+    """A Google helper's answer, or a line saying it could not be read. Only the error type
+    is logged. GoogleLoginExpired: the login has expired, so nothing else will work either."""
+    from src.integrations.google import GoogleAuthError
+    try:
+        return await asyncio.to_thread(read, *args), None
+    except GoogleAuthError:
+        raise GoogleLoginExpired from None
+    except Exception as e:
+        logger.error("Morning brief: could not read the %s: %s", what, type(e).__name__)
+        return None, f"Could not read the {what} this morning."
+
+
+async def brief_google_lines(now: datetime) -> list[str]:
+    """Today's calendar and the new emails; a part Google does not give is a line that says so."""
+    from src.integrations import google
+    zone = now.tzinfo
+    midnight = datetime.combine(now.date(), time.min, tzinfo=zone)
+    end = datetime.combine(now.date() + timedelta(days=1), time.min, tzinfo=zone)
+    try:
+        events, events_problem = await google_read("calendar", google.list_events_between,
+                                                   midnight, end)
+        emails, emails_problem = await google_read("email", google.list_recent_emails, INBOX_SIZE)
+    except GoogleLoginExpired:
+        return [GOOGLE_EXPIRED_REPLY]
+    if events_problem:
+        calendar = [events_problem]
+    else:
+        lines = [line for e in events if (line := safe_event_line(e, now.date(), zone))]
+        calendar = ["Calendar:", *(lines or ["Nothing on the calendar"])]
+    return [*calendar, "", *([emails_problem] if emails_problem else brief_email_lines(emails, now))]
+
+
+async def brief_apex_lines() -> list[str]:
+    """Open tasks and ideas, and each project's documents score."""
+    try:
+        summary = await api_json("GET", "/api/dashboard/summary", "fetch the summary")
+        projects = await api_json("GET", "/api/projects", "fetch the projects")
+        lines = [f"Tasks: {summary['tasks']['open']} open, "
+                 f"{summary['tasks']['critical']} critical. Ideas: {summary['ideas']['new']} new"]
+        scores = [f"{p['key']} {p['completeness_score']}"
+                  for p in sorted((p for p in projects if p["key"]), key=lambda p: p["key"])]
+    except ApiProblem as e:
+        return [str(e)]
+    except Exception as e:  # an answer in another shape: the rest of the brief still goes
+        logger.error("Morning brief: unexpected API answer: %s", type(e).__name__)
+        return ["Could not read the tasks and documents this morning."]
+    if scores:
+        lines.append("Documents: " + ", ".join(scores))
+    return lines
+
+
+async def morning_brief_text(now: datetime) -> str:
+    title = f"Good morning. {now.strftime('%A, %B')} {now.day}"
+    return "\n".join([title, "", *await brief_google_lines(now), "", *await brief_apex_lines()])
+
+
+def seconds_until(clock_time: str, now: datetime) -> float:
+    """Seconds from `now` to the next `clock_time` (HH:MM) in now's time zone; on a day the
+    clocks skip that time, the moment it is reached in the zone's new time."""
+    hour, minute = (int(part) for part in clock_time.split(":"))
+    day = now.date()
+    while True:
+        moment = datetime.combine(day, time(hour, minute), tzinfo=now.tzinfo)
+        # A time that does not exist that day is moved on by the gap, as the clocks are
+        moment = moment.astimezone(timezone.utc)
+        # In UTC: in one zone Python subtracts wall-clock times, across clock changes too
+        if moment > now:
+            return (moment - now.astimezone(timezone.utc)).total_seconds()
+        day += timedelta(days=1)
+
+
+def retry_wait(error: Exception) -> float | None:
+    """Seconds to wait before sending again, or None if sending again cannot help."""
+    from telegram.error import BadRequest, NetworkError, RetryAfter
+    if isinstance(error, RetryAfter):  # Telegram says how long
+        after = error.retry_after
+        return after.total_seconds() if hasattr(after, "total_seconds") else float(after)
+    if isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+        return BRIEF_RETRY_SECONDS  # includes TimedOut
+    return None  # BadRequest, Forbidden (the bot was blocked), and the rest
+
+
+async def send_morning_brief(bot) -> None:
+    text = await morning_brief_text(datetime.now(local_zone()))
+    # Piece by piece: a piece that was sent is not sent again, and one that fails does not
+    # stop the ones after it
+    for n, piece in enumerate(split_message(text), 1):
+        for tries in range(1, BRIEF_TRIES + 1):
+            try:
+                await bot.send_message(chat_id=OWNER_ID, text=piece, disable_web_page_preview=True)
+                break
+            except Exception as e:
+                wait = retry_wait(e)
+                if wait is None or tries == BRIEF_TRIES:
+                    logger.error("Morning brief part %d not sent after %d tries (%s)", n, tries,
+                                 type(e).__name__)
+                    break
+                logger.warning("Morning brief part %d not sent, try %d (%s)", n, tries,
+                               type(e).__name__)
+                await asyncio.sleep(wait)
+
+
+def next_brief(clock_time: str, after: datetime) -> datetime:
+    """The next time the brief is due after `after`, in UTC."""
+    # In UTC, for the same reason as in seconds_until
+    return after.astimezone(timezone.utc) + timedelta(seconds=seconds_until(clock_time, after))
+
+
+async def morning_brief_loop(bot, clock_time: str, step: float = 60):
+    """Sends the brief each day at clock_time. Sleeps in short steps and looks at the wall
+    clock after each, so a PC that was asleep does not move the brief to later in the day."""
+    due = next_brief(clock_time, datetime.now(local_zone()))
+    while True:
+        now = datetime.now(local_zone())
+        left = (due - now).total_seconds()
+        if left > 0:
+            await asyncio.sleep(min(left, step))
+            continue
+        if -left > BRIEF_LATE_SECONDS:
+            logger.warning("Morning brief skipped: %.0f minutes late (the PC was asleep?)",
+                           -left / 60)
+            # The first time after the last one that can still be sent: today's, if it was
+            # missed by less than BRIEF_LATE_SECONDS
+            oldest = now.astimezone(timezone.utc) - timedelta(seconds=BRIEF_LATE_SECONDS)
+            due = next_brief(clock_time, oldest.astimezone(local_zone()))
+            continue
+        try:
+            await send_morning_brief(bot)
+        except Exception as e:
+            logger.error("Morning brief failed: %s", type(e).__name__)
+        # From the time it was due: a clock that steps back a little does not send it twice
+        after = max(datetime.now(timezone.utc), due)
+        due = next_brief(clock_time, after.astimezone(local_zone()))
+
+
 @owner_only
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await cmd_start(update, context)
@@ -1042,7 +1232,7 @@ async def cmd_pasted(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def build_app() -> Application:
     app = (Application.builder().token(settings.telegram_bot_token)
-           .post_init(start_forge_watch).post_shutdown(stop_forge_watch).build())
+           .post_init(start_background).post_shutdown(stop_background).build())
     # Group -1 runs before the commands (group 0), and does not stop them
     app.add_handler(TypeHandler(Update, log_update), group=-1)
     for name, (handler, block) in COMMANDS.items():

@@ -78,6 +78,17 @@ email text goes only into the reply: it is not stored in the database and never 
 or NVIDIA. If the login has expired, Austin replies "Google login expired. Run
 scripts/google_auth.py at the keyboard".
 
+### Morning brief
+
+With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sends the owner a
+brief each day at that time. It holds today's calendar events, the emails from the last 24
+hours (sender and subject only, out of the 10 newest), open and critical tasks, new ideas, and
+each project's documents score. Empty (the default) means no brief. If the calendar, the email
+or the API cannot be read, that part is one line and the rest still comes. A network error from
+Telegram is tried 3 times, 5 minutes apart (or as long as Telegram asks); a refusal such as a
+blocked bot is not tried again. If the PC was asleep and the brief is more than 3 hours late, that
+day's brief is skipped. The bot reads the setting at start: restart `apex-bot` after changing it.
+
 ## Logs and secrets
 
 The API, the bot and the worker call `src/log_safety.install()` at start. It sets the `httpx`
