@@ -121,6 +121,31 @@ async def test_a_draft_of_an_older_version_is_removed_when_the_new_one_fails(fol
     assert report.failed and not draft.exists()
 
 
+async def test_a_draft_of_an_older_version_is_removed_even_when_the_model_fails(folders):
+    tmp, live, repo = folders
+    await night_batch.draft_documents(night_batch.Report(), FakeModel(FILLED), [("GGD", str(repo))])
+    draft = tmp / "drafts/GGD/docs/what-works.md"
+    live_file = live / "what-works.md"
+    live_file.write_text(live_file.read_text() + "\n")
+    model = FakeModel(error=night_batch.llm.ProviderError("down"))
+    await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
+    assert not draft.exists()
+    # The failed try is not taken for a finished one: tried again the next night
+    model = FakeModel(FILLED)
+    await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
+    assert len(model.asked) == 1 and draft.exists()
+
+
+async def test_a_project_draft_folder_linked_into_scribes_folder_is_refused(folders):
+    tmp, live, repo = folders
+    (tmp / "drafts").mkdir()
+    (tmp / "drafts/GGD").symlink_to(tmp / "docs/GGD")
+    report, model = night_batch.Report(), FakeModel(EMPTY)  # unchanged: would remove the "draft"
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert not model.asked and (live / "what-works.md").read_text() == EMPTY
+    assert report.failed == ["GGD what-works: its draft folder leads into Scribe's folder"]
+
+
 async def test_drafts_inside_scribes_folder_are_refused(folders, monkeypatch):
     tmp, live, repo = folders
     monkeypatch.setattr(get_settings(), "night_drafts_dir", str(tmp / "docs"))

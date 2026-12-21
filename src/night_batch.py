@@ -244,6 +244,12 @@ class ModelDown(Exception):
     """The model failed several times in a row: the rest would fail the same way."""
 
 
+def overlap(a: Path, b: Path) -> bool:
+    """Whether two folders are the same or one holds the other, once links are followed."""
+    a, b = a.resolve(), b.resolve()
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
 def _save(target: Path, text: str) -> None:
     """Whole or not at all, so a draft cut off by a crash is never taken for a finished one."""
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -270,6 +276,11 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
         fingerprint = hashlib.sha256(current.encode()).hexdigest()
         if source.exists() and source.read_text().strip() == fingerprint:
             continue  # already tried on this version of the file
+        if overlap(target.parent, live.parent):  # a link in the drafts folder must not reach a live file
+            report.failed.append(f"{key} {Path(name).stem}: its draft folder leads into Scribe's folder")
+            continue
+        # A draft of an older version of the file must not pass for one of this version
+        target.unlink(missing_ok=True)
         # Reading a repo takes a while: not on the API's event loop
         repo_facts = repo_facts or await asyncio.to_thread(facts, repo)
         try:
@@ -285,19 +296,17 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
             continue  # changed while it was drafted: next night, from the new version
         if problems:
             report.failed.append(f"{key} {Path(name).stem}: draft rejected ({problems[0]})")
-        if draft and not problems:
+        elif draft:
             _save(target, draft)
             report.drafted.setdefault(key, []).append(name)
-        else:  # a draft of an older version of the file must not pass for one of this version
-            target.unlink(missing_ok=True)
         _save(source, fingerprint + "\n")
 
 
 async def draft_documents(report: Report, model, projects: list[tuple[str | None, str | None]]) -> None:
     settings = get_settings()
-    docs = Path(settings.scribe_docs_dir).expanduser().resolve()
-    drafts = Path(settings.night_drafts_dir).expanduser().resolve()
-    if drafts == docs or drafts.is_relative_to(docs) or docs.is_relative_to(drafts):
+    docs = Path(settings.scribe_docs_dir).expanduser()
+    drafts = Path(settings.night_drafts_dir).expanduser()
+    if overlap(docs, drafts):
         # Scribe would read the drafts as live documents, with no person checking them first
         report.failed.append("drafts: NIGHT_DRAFTS_DIR must be outside SCRIBE_DOCS_DIR")
         return
