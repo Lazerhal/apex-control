@@ -223,13 +223,14 @@ waits for its turn there: the `local` model (Scout, local reviews, the overnight
 - **Holds.** `/gpu gaming [hours] [reason]` pauses all GPU work: Austin then answers a message with
   "the GPU is paused" at once rather than leaving it waiting. `/gpu using [hours] [reason]` pauses
   only batch work. A hold lasts 4 hours unless given another length (at most 24), and `/gpu clear`
-  ends it early. `/gpu` alone shows what runs, what waits and why. The overnight batch does not
-  start under a hold, and stops when one starts, leaving the rest for the next night.
+  ends every hold early. `/gpu` alone shows what runs, what waits and why. The overnight batch and the local
+  reviews do not wait for a hold to end: the batch does not start under one, and stops at once when
+  one starts, leaving the rest for the next night.
 
 A job waits at most 60 seconds (Scout) or 4 minutes (Hermes) for its turn, and a batch job 15
-minutes, then fails with the reason. The same is at `GET /api/gpu`; holds are set with
+minutes (for another job, not a hold), then fails with the reason. The same is at `GET /api/gpu`; holds are set with
 `PUT /api/gpu/holds/{source}` (`{"level": "in_use" | "gaming", "reason", "minutes"}`, anyone signed
-in) and cleared with `DELETE` (the owner only). The source `morpheus` is for the Windows-side agent,
+in) and cleared with `DELETE`, or all at once with `DELETE /api/gpu/holds` (the owner only). The source `morpheus` is for the Windows-side agent,
 which is not built yet: it will set its hold every minute or so with a 3-minute end, so a hold it
 stops renewing ends by itself. Until then the holds come from `/gpu`.
 
