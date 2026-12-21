@@ -63,24 +63,27 @@ export default function TasksPage() {
   // limit still show; the page filters the rest (keyless projects, search) itself
   const projectKey = projects?.find(p => p.label === project)?.key ?? null;
 
-  // Only the newest load may change the list, so a slow older one cannot overwrite it
+  // Only the newest load may change the list, so a slow older one cannot overwrite it.
+  // State is set only in the promise's callbacks, after the answer arrives, never while
+  // the effect that starts the load is still running.
   const latestLoad = useRef(0);
-  const load = useCallback(async () => {
+  const load = useCallback((): Promise<void> => {
     const request = ++latestLoad.current;
-    try {
-      const result = await api.getAllTasks(taskQuery({
-        includeFinished: showFinished, limit: LIMIT, project: projectKey, priority,
-      }));
-      if (request !== latestLoad.current) return;
-      setTasks(result);
-      setError(null);
-    } catch (e) {
-      if (request !== latestLoad.current) return;
-      console.error(e);
-      setError('Could not load tasks.');
-    } finally {
-      if (request === latestLoad.current) setLoading(false);
-    }
+    const query = taskQuery({ includeFinished: showFinished, limit: LIMIT, project: projectKey, priority });
+    return api.getAllTasks(query).then(
+      (result: BoardTask[]) => {
+        if (request !== latestLoad.current) return;
+        setTasks(result);
+        setError(null);
+        setLoading(false);
+      },
+      (e: unknown) => {
+        if (request !== latestLoad.current) return;
+        console.error(e);
+        setError('Could not load tasks.');
+        setLoading(false);
+      },
+    );
   }, [showFinished, projectKey, priority]);
 
   useEffect(() => { load(); }, [load]);

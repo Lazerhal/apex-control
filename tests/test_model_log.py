@@ -156,14 +156,16 @@ async def test_a_grok_review_is_logged(client, apx, grok_fakes, db, capsys):  # 
     grok_fakes.grok([{**INIT, "model": "grok-4.7"}, {**RESULT, **USAGE}])
     await grok_review.review(39)
     assert capsys.readouterr().out == ""  # no SQL: what it prints is the comment
-    row = await logged(db)
-    assert {name: row[name] for name in (
-        "task_type", "provider", "model", "routing_class", "input_tokens", "output_tokens",
-        "cost_usd", "status", "error")} == {
-        "task_type": "grok.review", "provider": "xai", "model": "grok-4.7", "routing_class": "plan",
-        "input_tokens": 10_212, "output_tokens": 75, "cost_usd": Decimal("0.25"), "status": "ok",
-        "error": None}
-    assert str(row["project_id"]) == apx["id"]
+    # The review, and the check of its one point, each a row
+    rows = {row["task_type"]: dict(row) for row in await db.fetch("select * from model_runs")}
+    assert set(rows) == {"grok.review", "grok.review_check"}
+    for task_type, row in rows.items():
+        assert {name: row[name] for name in (
+            "provider", "model", "routing_class", "input_tokens", "output_tokens", "cost_usd",
+            "status", "error")} == {
+            "provider": "xai", "model": "grok-4.7", "routing_class": "plan", "input_tokens": 10_212,
+            "output_tokens": 75, "cost_usd": Decimal("0.25"), "status": "ok", "error": None}
+        assert str(row["project_id"]) == apx["id"]
 
 
 async def test_a_grok_run_without_a_review_is_logged(client, apx, grok_fakes, db):  # noqa: F811
