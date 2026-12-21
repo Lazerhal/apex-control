@@ -54,6 +54,10 @@ export const api = {
     apiFetch('/api/ideas', { method: 'POST', body: JSON.stringify({ ...data, source: 'dashboard' }) }),
   getIdeas: () => apiFetch('/api/ideas'),
   getEvents: (limit = 20) => apiFetch(`/api/events?limit=${limit}`),
+  // Every live project's tasks, most urgent first (see lib/tasks.ts for the query)
+  getAllTasks: (query = '') => apiFetch(`/api/tasks${query}`),
+  updateTask: (projectId: string, taskId: string, data: { status?: string; priority?: string }) =>
+    apiFetch(`/api/projects/${projectId}/tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(data) }),
 };
 
 export type Project = {
