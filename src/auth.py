@@ -68,19 +68,26 @@ async def get_optional_user(
         return None
 
 
+def _same_key(sent: str, key: str) -> bool:
+    # compare_digest takes the same time wherever the keys differ
+    return bool(key) and hmac.compare_digest(sent.encode(), key.encode())
+
+
 async def get_current_user_or_bot(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)
 ) -> dict:
-    """Accepts either a valid JWT token or the bot auth header."""
-    # Check for bot auth header first
+    """Accepts either a valid JWT token or the bot auth header (X-Bot-Auth).
+
+    X-Bot-Auth holds APEX_INTERNAL_KEY, shared by APEX's own parts, or APEX_OWNER_BOT_KEY, which
+    only Austin holds and sends when it passes on a message from Hunter. Both are the bot; only
+    the second marks the call as one that may carry an owner decision (owner_key)."""
     bot_auth = request.headers.get("X-Bot-Auth")
     if bot_auth:
-        from src.config import get_settings
         s = get_settings()
-        # compare_digest takes the same time wherever the keys differ
-        if s.apex_internal_key and hmac.compare_digest(
-                bot_auth.encode(), s.apex_internal_key.encode()):
+        if _same_key(bot_auth, s.apex_owner_bot_key):
+            return {"sub": "apex-telegram-bot", "type": "bot", "owner_key": True}
+        if _same_key(bot_auth, s.apex_internal_key):
             return {"sub": "apex-telegram-bot", "type": "bot"}
     # Fall through to normal JWT auth
     return await get_current_user(request, credentials)

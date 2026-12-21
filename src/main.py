@@ -22,6 +22,8 @@ async def lifespan(app: FastAPI):
     print(f"APEX Control starting — environment: {settings.environment}")
     if not settings.apex_internal_key:
         print("APEX_INTERNAL_KEY is not set: bot authentication is disabled")
+    if not settings.apex_owner_bot_key:
+        print("APEX_OWNER_BOT_KEY is not set: owner decisions come only from the dashboard")
     async with scheduler_running():
         yield
     print("APEX Control shutting down")
