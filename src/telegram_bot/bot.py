@@ -686,7 +686,9 @@ async def approval_notify_once(bot, watch: ApprovalWatch) -> None:
     notice, so a restart does not send it again. One that keeps failing is given up until the
     bot restarts: it stays on /approvals and the dashboard."""
     waiting = await api_json("GET", "/api/approvals", "fetch the approvals",
-                             params={"status": "pending", "notified": "false", "limit": 100})
+                             # The API's most: given-up ones stay in the answer, so the page is
+                             # wide enough that they do not crowd out new ones
+                             params={"status": "pending", "notified": "false", "limit": 500})
     for req in waiting:  # oldest first
         if req["id"] in watch.sent:
             continue

@@ -127,7 +127,8 @@ class Refused(Exception):
 
 # ── Levels of action types ────────────────────────────────────────
 
-async def type_level(db: AsyncSession, kind: str, lock: bool = False) -> ActionLevel:
+async def type_level(db: AsyncSession, kind: str, lock: bool = False,
+                     share: bool = False) -> ActionLevel:
     """The type's level and clean runs. A sub-type (sentinel.restart.retry) shares its parent's
     record, so a dropped level cannot be dodged with a new name: the nearest stored row of the
     type or a parent, else the master plan's level, kept under the table's name for it (a row
@@ -135,8 +136,9 @@ async def type_level(db: AsyncSession, kind: str, lock: bool = False) -> ActionL
     parts = kind.split(".")
     names = [".".join(parts[:end]) for end in range(len(parts), 0, -1)]
     query = select(ActionLevel).where(ActionLevel.type.in_(names))
-    if lock:
-        query = query.with_for_update()
+    if lock or share:
+        # share: a stored level cannot drop until this transaction ends
+        query = query.with_for_update(read=share and not lock)
     rows = {row.type: row for row in (await db.execute(query)).scalars()}
     if found := next((rows[name] for name in names if name in rows), None):
         return found
@@ -263,7 +265,9 @@ async def create(db: AsyncSession, *, kind: str, title: str, description: str,
     # Held until the request is saved: a /pause at the same moment waits, so it is never
     # approved automatically by a pause it missed
     paused = (await control_state(db, share=True)).paused
-    level = rules.level_for((await type_level(db, kind)).level, max_level, paused=paused)
+    # The level is held the same way: a drop at the same moment waits, so no request is
+    # approved automatically at a level that was just taken away
+    level = rules.level_for((await type_level(db, kind, share=True)).level, max_level, paused=paused)
     moment = now()
     req = ApprovalRequest(
         type=kind, level=level, title=title, description=description,

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Project
@@ -455,7 +456,10 @@ class Worker:
         Nothing while APEX is paused (/pause): queued requests wait for /resume."""
         async with self.sessions() as session:
             # Held until the claim commits: a /pause at the same moment waits for it, so no
-            # build starts after a pause it missed
+            # build starts after a pause it missed. The row is made first, as /pause makes it,
+            # so there is always a row to hold
+            await session.execute(pg_insert(ControlState).values(id=1, paused=False)
+                                  .on_conflict_do_nothing(index_elements=["id"]))
             paused = bool((await session.execute(
                 select(ControlState.paused).where(ControlState.id == 1)
                 .with_for_update(read=True))).scalar_one_or_none())

@@ -219,6 +219,11 @@ async def test_other_dashboard_users_cannot_decide(client, stranger):
     assert (await stranger.post(f"{URL}/{req['key']}/confirm", json={"code": "1"})).status_code == 403
     assert (await stranger.post("/api/control/resume")).status_code == 403
     assert (await stranger.post(f"{URL}/levels/{L4}/promote")).status_code == 403
+    # Nor move a type's level with an outcome
+    auto = await file(client, L4)
+    for outcome in ("ok", "failed"):
+        res = await stranger.post(f"{URL}/{auto['key']}/outcome", json={"outcome": outcome})
+        assert res.status_code == 403
     # They may still look, file and pause
     assert (await stranger.get(URL)).status_code == 200
 

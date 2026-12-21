@@ -239,7 +239,9 @@ async def report_outcome(ref: SafeText, data: ApprovalOutcomeReport, request: Re
     """How an approved action went: the requester reports ok or failed once it has acted, and
     Hunter may mark it corrected, also after an ok. A failure or a correction drops its type back
     one level."""
-    if data.outcome == "corrected":
+    # ok and failed move a type's level, so they come from APEX's own parts (the bot key) or
+    # the owner, never another dashboard sign-in; corrected is the owner's alone
+    if data.outcome == "corrected" or user.get("type") != "bot":
         actor, _ = owner(request, user)
     else:
         actor = _actor(user)
