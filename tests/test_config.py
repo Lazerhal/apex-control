@@ -101,3 +101,16 @@ def test_owner_bot_key_must_not_reuse_another_key(tmp_path, other):
     run = start(tmp_path, **env)
     assert run.returncode != 0 and "APEX_OWNER_BOT_KEY must be a new key of its own" in run.stderr
     assert env["APEX_OWNER_BOT_KEY"] not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("variable", ["APEX_INTERNAL_KEY", "APEX_OWNER_BOT_KEY"])
+def test_a_key_with_a_control_character_stops_startup(tmp_path, variable):
+    key = "k" * 20 + "\x01" + "k" * 20
+    run = start(tmp_path, **{variable: key})
+    assert run.returncode != 0 and f"{variable} must not contain control characters" in run.stderr
+    assert key not in run.stdout + run.stderr
+
+
+def test_outer_spaces_are_dropped_from_the_owner_key():
+    from src.config import Settings
+    assert Settings(apex_owner_bot_key="  " + "o" * 40 + " ").apex_owner_bot_key == "o" * 40

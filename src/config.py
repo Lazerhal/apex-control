@@ -64,9 +64,13 @@ class Settings(BaseSettings):
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
-        if not value.isascii():  # it is sent as an HTTP header
+        # It is sent as an HTTP header: outer spaces would be refused by httpx, so they go
+        value = value.strip()
+        if not value.isascii():
             raise ValueError(f"{name} must contain only ASCII characters")
-        if value and len(value.strip()) < MIN_SECRET_LENGTH:
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError(f"{name} must not contain control characters")
+        if value and len(value) < MIN_SECRET_LENGTH:
             raise ValueError(f"{name} must be at least {MIN_SECRET_LENGTH} characters")
         return value
 
