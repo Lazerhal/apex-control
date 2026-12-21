@@ -1,0 +1,248 @@
+'use client';
+import { useCallback, useEffect, useState } from 'react';
+import { ApiError, apiFetch } from '@/lib/api';
+import {
+  type Idea,
+  type SortMode,
+  TITLE_MAX,
+  ago,
+  charCount,
+  countIdeas,
+  excerpt,
+  filterIdeas,
+  ideaFormError,
+  ideaPayload,
+  saveError,
+  sortIdeas,
+  statusOptions,
+} from '@/lib/ideas';
+
+const STATUS_COLORS: Record<string, string> = {
+  new: '#8B5CF6',
+  promoted: '#10B981',
+  rejected: '#6B7280',
+};
+
+function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
+  return (
+    <button onClick={onClick} style={{
+      padding: '6px 14px', borderRadius: '20px', border: '1px solid',
+      borderColor: active ? 'var(--accent)' : 'var(--border-bright)',
+      background: active ? 'var(--accent)' : 'transparent',
+      color: active ? '#fff' : 'var(--text-secondary)',
+      fontSize: '12px', cursor: 'pointer', fontWeight: active ? '600' : '400',
+    }}>{label}</button>
+  );
+}
+
+function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
+  return (
+    <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 18px', minWidth: '110px' }}>
+      <div style={{ fontSize: '22px', fontWeight: '700', fontFamily: 'var(--mono)', color: color || 'var(--text-primary)' }}>{value}</div>
+      <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</div>
+    </div>
+  );
+}
+
+const inputStyle = {
+  width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '7px',
+  border: '1px solid var(--border-bright)', background: 'var(--bg-base)',
+  color: 'var(--text-primary)', fontSize: '13px', fontFamily: 'inherit',
+} as const;
+
+const smallButton = {
+  padding: '6px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)',
+  background: 'transparent', color: 'var(--text-secondary)', fontSize: '12px', cursor: 'pointer',
+  flexShrink: 0,
+} as const;
+
+export default function IdeasPage() {
+  const [ideas, setIdeas] = useState<Idea[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState('all');
+  const [sort, setSort] = useState<SortMode>('newest');
+  const [search, setSearch] = useState('');
+  const [open, setOpen] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // State is set only in the promise's callbacks, after the answer arrives
+  const load = useCallback((): Promise<void> =>
+    apiFetch('/api/ideas')
+      .then((data: Idea[]) => {
+        setIdeas(data);
+        setError(null);
+      })
+      .catch(e => {
+        console.error(e);
+        setError('Could not load ideas.');
+      })
+      .finally(() => setLoading(false)), []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const save = async () => {
+    const form = { title, description };
+    const problem = ideaFormError(form);
+    if (problem) {
+      setFormError(problem);
+      return;
+    }
+    setSaving(true);
+    setFormError(null);
+    try {
+      const idea: Idea = await apiFetch('/api/ideas', { method: 'POST', body: JSON.stringify(ideaPayload(form)) });
+      setTitle('');
+      setDescription('');
+      setAdding(false);
+      setOpen(idea.id);
+      await load();
+    } catch (e) {
+      console.error(e);
+      setFormError(saveError(e instanceof ApiError ? e.status : null));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const shown = sortIdeas(filterIdeas(ideas, { status, search }), sort);
+  const counts = countIdeas(ideas);
+  const titleLength = charCount(title.trim());
+
+  if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
+
+  return (
+    <div>
+      <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+        <div style={{ flex: 1 }}>
+          <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Ideas</h1>
+          <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
+            Every idea logged from Telegram or here, newest first or by score
+          </p>
+        </div>
+        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button
+          onClick={() => { setAdding(a => !a); setFormError(null); }}
+          style={{ ...smallButton, borderColor: 'var(--accent)', color: adding ? 'var(--text-secondary)' : 'var(--accent)' }}
+        >{adding ? 'Close' : 'New idea'}</button>
+      </div>
+
+      <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
+        <Stat label="New" value={counts.new} color={STATUS_COLORS.new} />
+        <Stat label="Scored" value={counts.scored} color="#10B981" />
+        <Stat label="Total" value={counts.total} color="var(--text-muted)" />
+      </div>
+
+      {error && (
+        <div role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
+          {error}
+        </div>
+      )}
+
+      {adding && (
+        <form
+          onSubmit={e => { e.preventDefault(); save(); }}
+          style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '16px', marginBottom: '20px', display: 'flex', flexDirection: 'column', gap: '10px' }}
+        >
+          <div>
+            <input
+              value={title}
+              onChange={e => setTitle(e.target.value)}
+              placeholder="Title"
+              aria-label="Idea title"
+              style={inputStyle}
+            />
+            <div style={{ fontSize: '11px', fontFamily: 'var(--mono)', marginTop: '4px', color: titleLength > TITLE_MAX ? '#EF4444' : 'var(--text-muted)' }}>
+              {titleLength}/{TITLE_MAX}
+            </div>
+          </div>
+          <textarea
+            value={description}
+            onChange={e => setDescription(e.target.value)}
+            placeholder="What is it, who is it for, why now?"
+            aria-label="Idea description"
+            rows={4}
+            style={{ ...inputStyle, resize: 'vertical' }}
+          />
+          {formError && <div role="alert" style={{ color: '#EF4444', fontSize: '12px' }}>{formError}</div>}
+          <div>
+            <button type="submit" disabled={saving} style={{
+              padding: '8px 16px', borderRadius: '7px', border: 'none', background: 'var(--accent)',
+              color: '#fff', fontSize: '13px', fontWeight: '600', cursor: saving ? 'default' : 'pointer', opacity: saving ? 0.6 : 1,
+            }}>{saving ? 'Saving...' : 'Save idea'}</button>
+          </div>
+        </form>
+      )}
+
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <Chip label="all" active={status === 'all'} onClick={() => setStatus('all')} />
+        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => setStatus(s)} />)}
+      </div>
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <Chip label="newest" active={sort === 'newest'} onClick={() => setSort('newest')} />
+        <Chip label="highest score" active={sort === 'score'} onClick={() => setSort('score')} />
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search ideas"
+          aria-label="Search ideas"
+          style={{ ...inputStyle, width: '220px', padding: '6px 12px', fontSize: '12px', borderRadius: '20px' }}
+        />
+      </div>
+
+      {shown.length === 0 ? (
+        <div style={{ color: 'var(--text-muted)', fontSize: '13px', padding: '24px 0' }}>
+          {ideas.length === 0 ? 'No ideas yet. Log one here or with /idea in Telegram.' : 'No ideas match.'}
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          {shown.map(idea => {
+            const isOpen = open === idea.id;
+            const color = STATUS_COLORS[idea.status] || '#3B82F6';
+            return (
+              <div key={idea.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px' }}>
+                <button
+                  onClick={() => setOpen(isOpen ? null : idea.id)}
+                  aria-expanded={isOpen}
+                  style={{ all: 'unset', cursor: 'pointer', display: 'flex', gap: '12px', alignItems: 'flex-start', width: '100%' }}
+                >
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: '14px', fontWeight: '600', marginBottom: '4px', overflowWrap: 'anywhere' }}>{idea.title}</div>
+                    {!isOpen && (
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>{excerpt(idea.raw_description)}</div>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                    {idea.score_total !== null && (
+                      <span title="Score" style={{ fontFamily: 'var(--mono)', fontSize: '13px', fontWeight: '700' }}>{idea.score_total}</span>
+                    )}
+                    <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '10px', background: `${color}22`, color, fontFamily: 'var(--mono)' }}>{idea.status}</span>
+                  </div>
+                </button>
+                {isOpen && (
+                  <div style={{ marginTop: '10px' }}>
+                    <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
+                    {idea.recommendation && (
+                      <div style={{ fontSize: '12px', marginBottom: '6px' }}>
+                        <span style={{ color: 'var(--text-muted)' }}>Recommendation: </span>{idea.recommendation}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>
+                  from {idea.source} · {ago(idea.created_at)}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
