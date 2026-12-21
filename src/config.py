@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
         # It is sent as an HTTP header: outer spaces would be refused by httpx, so they go
+        if value and not value.strip():
+            raise ValueError(f"{name} must be at least {MIN_SECRET_LENGTH} characters")
         value = value.strip()
         if not value.isascii():
             raise ValueError(f"{name} must contain only ASCII characters")

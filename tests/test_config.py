@@ -114,3 +114,9 @@ def test_a_key_with_a_control_character_stops_startup(tmp_path, variable):
 def test_outer_spaces_are_dropped_from_the_owner_key():
     from src.config import Settings
     assert Settings(apex_owner_bot_key="  " + "o" * 40 + " ").apex_owner_bot_key == "o" * 40
+
+
+@pytest.mark.parametrize("variable", ["APEX_INTERNAL_KEY", "APEX_OWNER_BOT_KEY"])
+def test_a_key_of_only_spaces_stops_startup_instead_of_turning_it_off(tmp_path, variable):
+    run = start(tmp_path, **{variable: " " * 40})
+    assert run.returncode != 0 and f"{variable} must be at least 32" in run.stderr
