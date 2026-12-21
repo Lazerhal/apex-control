@@ -244,8 +244,8 @@ Setup, once: install Grok Build and sign in (`grok login`), turn off training on
 
 A free first pass on an open PR of this repo by the `local` model in LiteLLM (qwen3:14b on this
 PC's GPU), so the diff never leaves the PC. A part of the diff takes 10 to 25 seconds; a large diff
-is reviewed in up to 6 parts of whole files (about 36,000 characters each, what fits in the model's
-16,384 tokens of context), and files that don't fit are named. It refuses the same PRs as the Grok
+is reviewed in up to 6 parts of whole files (at most 28,000 characters each, so even dense code fits
+in the model's 16,384 tokens of context), and files that don't fit are named. It refuses the same PRs as the Grok
 review, and only ever adds a comment. Expect guesses: check each finding against the code before
 acting on it. Each question is logged in model_runs as `local.review`. Run it from the live folder,
 where APEX's settings hold LiteLLM's key.
