@@ -34,6 +34,11 @@ async def heartbeat() -> None:
     """Nothing to do: that the run gets recorded is the point."""
 
 
+async def grok_reviews() -> None:
+    from src.grok_auto_review import review_new_commits
+    await review_new_commits()
+
+
 async def sync_documents() -> None:
     from src.scribe.sync import sync_all  # here, so that the list of jobs loads without Scribe
     await sync_all()
@@ -57,6 +62,13 @@ JOBS = (
         # other jobs are at most this late
         trigger=lambda tz: IntervalTrigger(minutes=10, timezone=tz),
         run=heartbeat, timeout_seconds=30, quiet=True),
+    JobSpec(
+        id="grok-review", name="Grok reviews",
+        description="Grok reviews the latest commit of an open PR that has none yet, one a run, "
+                    "at most GROK_REVIEWS_PER_DAY a day. Off when GROK_AUTO_REVIEW is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
+        # Two Grok calls of at most 20 minutes each, and the reading around them
+        run=grok_reviews, timeout_seconds=50 * 60, quiet=True),
     JobSpec(
         id="scribe-sync", name="Project documents",
         description="Reads in changed documents, writes them out again and scores them.",

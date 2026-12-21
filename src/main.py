@@ -7,7 +7,7 @@ import math
 from src import log_safety
 from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, events
-from src.api.routers import approvals, change_requests, docs, hermes, scout, task_board
+from src.api.routers import approvals, change_requests, docs, findings, hermes, scout, task_board
 from src.api.routers import auth as auth_router
 from src.auth import get_current_user, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
@@ -73,6 +73,7 @@ app.include_router(auth_router.router)
 app.include_router(projects.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(tasks.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(task_board.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(findings.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(notes.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(handoffs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(docs.router, dependencies=[Depends(get_current_user_or_bot)])

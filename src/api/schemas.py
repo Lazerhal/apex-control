@@ -191,6 +191,39 @@ class TaskBoardItem(TaskResponse):
     updated_at: Optional[datetime]
     project: TaskBoardProject
 
+# The statuses a finding may have (APEX_MARKDOWN_SCHEMA.md, section recommendations).
+# Rejected and done mean nothing more is needed; the Findings page leaves them out by default.
+FINDING_STATUSES = ("new", "reviewed", "accepted", "rejected", "in-progress", "done")
+FINDING_CLOSED_STATUSES = ("rejected", "done")
+
+class FindingUpdate(RequestModel):
+    """The only thing the Findings page changes on a finding: its status."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal[FINDING_STATUSES]
+
+class FindingItem(BaseModel):
+    """One finding (a row of recommendations) on the Findings page, with its project."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    generated_at: Optional[datetime]
+    type: str
+    severity: str
+    title: str
+    rationale: str
+    supporting_signals: Optional[list[str]]
+    estimated_effort: Optional[str]
+    expected_benefit: Optional[str]
+    suggested_action: Optional[str]
+    # The column allows null, and the page lists such a finding as new rather than failing
+    status: Optional[str]
+    reviewed_at: Optional[datetime]
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
+    project: TaskBoardProject
+
 class NoteCreate(RequestModel):
     content: str
     source: str = Field(default="dashboard", max_length=50)

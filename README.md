@@ -215,9 +215,9 @@ APEX's `.env`, the same key as in `infra/hermes/.env`. Each question is a `herme
 
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
 runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
-from the Forge worker, `grok.review` from the Grok review. Rows with the routing class `plan` ran
-on a subscription: `cost_usd` is then what the run would have cost at list price, not money spent,
-so leave them out when you add up spending. A Claude Code or Grok run that
+from the Forge worker, `grok.review` and `grok.review_check` from the Grok review. Rows with the
+routing class `plan` ran on a subscription: `cost_usd` is then what the run would have cost at list
+price, not money spent, so leave them out when you add up spending. A Claude Code or Grok run that
 was stopped early has no tokens or cost; a Forge Lite one has the tokens up to then.
 Claude Code sessions that a person works in, Forge and Remote Control included, are not logged.
 
@@ -315,16 +315,41 @@ To pause it: `sudo systemctl stop apex-supervisor.timer`.
     .venv/bin/python -m src.grok_review 39            # review PR #39 and post one comment
     .venv/bin/python -m src.grok_review 39 --dry-run  # print the comment instead
 
-A second opinion from Grok Build on an open PR of this repo, run by hand before a merge. It takes a
-few minutes (a small PR about 4, at most 20). Grok gets
-the diff only (without the npm, yarn, pnpm, Poetry and uv lock files): it has no tools, files, web access, MCP servers or Claude Code
-settings, and the run is stopped if it starts with any. It never edits, pushes, approves or
-merges. PRs from forks or by anyone but the owner and the worker are refused, and so is any run if
-the repo is no longer public. It uses the Grok login and the saved `gh` login (or `GH_CONFIG_DIR`,
-not `GH_TOKEN`) of the user who runs it. Run it from the live folder: only there can it log the run.
+A second opinion from Grok Build on an open PR of this repo, run by hand or by the `grok-review`
+job (below). It takes a few minutes (a small PR about 4, at most 40). Grok gets the diff (without
+the npm, yarn, pnpm, Poetry and uv lock files) and the whole of each changed file at the PR's latest
+commit, with line numbers: files over 60 KB, and files that don't fit beside the diff in 300,000
+characters, go as diff only, and the comment names them. It labels each point sure, likely or hunch;
+the comment lists sure and likely first and hunches under "To check". Then a second Grok call gets
+each point with the code it names (the lines it cites, and where each name in backticks is defined
+or used in the repo at that commit) and keeps or drops it; dropped points stay in the comment,
+folded, with the reason. If that call fails, nothing is dropped. The code comes from a copy of the
+public repo in `~/.cache/apex/grok-review` (about 20 MB, made the first time, updated each run);
+if it can't be read, Grok gets the diff only and nothing is checked.
+
+Grok has no tools, files, web access, MCP servers or Claude Code settings, and the run is stopped if
+it starts with any. It never edits, pushes, approves or merges. PRs from forks or by anyone but the
+owner and the worker are refused, and so is any run if the repo is no longer public: only this public
+repo's code goes to Grok. It uses the Grok login and the saved `gh` login (or `GH_CONFIG_DIR`, not
+`GH_TOKEN`) of the user who runs it. Each review is a `grok.review` row in model_runs and its check
+a `grok.review_check` row. Run it from the live folder: only there can it log the runs.
 
 Setup, once: install Grok Build and sign in (`grok login`), turn off training on your data
 (`/privacy` in Grok), and install its sandbox: `sudo apt install bubblewrap`.
+
+### Automatic Grok reviews
+
+The `grok-review` job (`src/grok_auto_review.py`) runs every 15 minutes in the API and reviews one
+PR a run, the lowest-numbered that needs it: an open PR by the owner or the worker, not a draft,
+not from a fork, whose latest commit has no "Grok review of …" comment from the owner or the worker
+yet. A commit is reviewed once it has been the latest for 10 minutes, so a quick run of pushes gets
+one review. A failed review is tried once more on a later run; if that fails too, the job fails and
+the supervisor reports it.
+
+It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 20; 0 turns
+it off too) caps the reviews a day, counted from model_runs since midnight in `APEX_TIMEZONE`, hand
+runs included: past the cap it waits for the next day, and hand runs still work. Restart the API
+after a change. It needs the API's user to have the Grok and `gh` logins above.
 
 ## Local review
 

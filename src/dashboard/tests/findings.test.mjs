@@ -1,0 +1,239 @@
+// Tests for lib/findings.ts: the Findings page's sorting, filtering, counts and buttons.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const modulePath = fileURLToPath(new URL('../lib/findings.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const findings = compiled.exports;
+
+const APX = { id: 'p1', apex_id: 'SAAS-001', key: 'APX', name: 'APEX' };
+const GGD = { id: 'p2', apex_id: 'CONT-001', key: 'GGD', name: 'GearGame Daily' };
+const NOKEY = { id: 'p3', apex_id: 'PROD-002', key: null, name: 'No key' };
+
+const at = (n) => new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString();
+
+const finding = (n, extra = {}) => ({
+  id: `f-${n}`,
+  project_id: (extra.project ?? APX).id,
+  generated_at: at(n),
+  type: 'bug-fix',
+  severity: 'medium',
+  title: `finding ${n}`,
+  rationale: `why ${n}`,
+  supporting_signals: null,
+  estimated_effort: null,
+  expected_benefit: null,
+  suggested_action: null,
+  status: 'new',
+  reviewed_at: null,
+  created_at: at(n),
+  updated_at: null,
+  project: APX,
+  ...extra,
+});
+
+// The API's statuses, read from src/api/schemas.py, so the page cannot drift from them
+const schemas = readFileSync(fileURLToPath(new URL('../../api/schemas.py', import.meta.url)), 'utf8');
+const pyStrings = (name) => {
+  const match = schemas.match(new RegExp(`^${name}\\s*=\\s*\\(([^)]*)\\)`, 'm'));
+  assert.ok(match, `${name} not found in src/api/schemas.py`);
+  return [...match[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+};
+
+describe('statuses', () => {
+  test('match FINDING_STATUSES and FINDING_CLOSED_STATUSES in src/api/schemas.py', () => {
+    assert.deepEqual(findings.STATUSES, pyStrings('FINDING_STATUSES'));
+    assert.deepEqual(findings.CLOSED_STATUSES, pyStrings('FINDING_CLOSED_STATUSES'));
+  });
+
+  test('a finding with no status is new and open', () => {
+    assert.equal(findings.statusOf({ status: null }), 'new');
+    assert.equal(findings.isClosed({ status: null }), false);
+    assert.equal(findings.isClosed({ status: 'done' }), true);
+    assert.equal(findings.isClosed({ status: 'rejected' }), true);
+    assert.equal(findings.isClosed({ status: 'someday' }), false);
+  });
+});
+
+describe('sortFindings', () => {
+  test('most severe first, then newest, unknown severities last', () => {
+    const list = [
+      finding(1, { severity: 'low' }),
+      finding(2, { severity: 'high' }),
+      finding(3, { severity: 'someday' }),
+      finding(4, { severity: 'high' }),
+      finding(5, { severity: 'critical' }),
+    ];
+    assert.deepEqual(findings.sortFindings(list).map(f => f.id), ['f-5', 'f-4', 'f-2', 'f-1', 'f-3']);
+  });
+
+  test('an undated finding sorts after dated ones, then by when it was stored', () => {
+    const list = [
+      finding(1, { generated_at: null, created_at: at(9) }),
+      finding(2),
+      finding(3, { generated_at: null, created_at: at(1) }),
+    ];
+    assert.deepEqual(findings.sortFindings(list).map(f => f.id), ['f-2', 'f-1', 'f-3']);
+  });
+
+  test('ties are settled by id and the input is left alone', () => {
+    const list = [finding(1, { id: 'b' }), finding(1, { id: 'a' })];
+    assert.deepEqual(findings.sortFindings(list).map(f => f.id), ['a', 'b']);
+    assert.deepEqual(list.map(f => f.id), ['b', 'a']);
+  });
+});
+
+describe('filterFindings', () => {
+  const list = [
+    finding(1, { title: 'Slow search', suggested_action: 'add an index', supporting_signals: ['p95 up 40%'] }),
+    finding(2, { project: GGD, severity: 'high', type: 'cost-reduction', title: 'Cheaper host' }),
+    finding(3, { project: NOKEY, title: 'Docs gap', type: 'doc-fix' }),
+  ];
+  const ids = (filter) => findings.filterFindings(list, filter).map(f => f.id);
+
+  test('by project label, keyless projects by their APEX id', () => {
+    assert.deepEqual(ids({ project: 'GGD' }), ['f-2']);
+    assert.deepEqual(ids({ project: 'PROD-002' }), ['f-3']);
+    assert.deepEqual(ids({ project: 'all' }), ['f-1', 'f-2', 'f-3']);
+  });
+
+  test('by severity and type', () => {
+    assert.deepEqual(ids({ severity: 'high' }), ['f-2']);
+    assert.deepEqual(ids({ type: 'doc-fix' }), ['f-3']);
+    assert.deepEqual(ids({ severity: 'all', type: 'all' }), ['f-1', 'f-2', 'f-3']);
+  });
+
+  test('search needs every word, in the title, rationale, action or signals', () => {
+    assert.deepEqual(ids({ search: 'index' }), ['f-1']);
+    assert.deepEqual(ids({ search: 'P95 slow' }), ['f-1']);
+    assert.deepEqual(ids({ search: 'why' }), ['f-1', 'f-2', 'f-3']);
+    assert.deepEqual(ids({ search: 'index cheaper' }), []);
+    assert.deepEqual(ids({ search: '   ' }), ['f-1', 'f-2', 'f-3']);
+  });
+});
+
+describe('countFindings', () => {
+  test('counts open, new, critical or high, and closed', () => {
+    const counts = findings.countFindings([
+      finding(1),
+      finding(2, { status: null, severity: 'critical' }),
+      finding(3, { status: 'accepted', severity: 'high' }),
+      finding(4, { status: 'done', severity: 'critical' }),
+      finding(5, { status: 'rejected' }),
+    ]);
+    assert.deepEqual(counts, { total: 5, open: 3, new: 2, urgent: 2, closed: 2 });
+  });
+
+  test('an empty list counts nothing', () => {
+    assert.deepEqual(findings.countFindings([]), { total: 0, open: 0, new: 0, urgent: 0, closed: 0 });
+  });
+});
+
+describe('markActions', () => {
+  const statuses = (status) => findings.markActions({ status }).map(a => a.status);
+
+  test('each status offers the next steps', () => {
+    assert.deepEqual(statuses('new'), ['accepted', 'rejected', 'reviewed']);
+    assert.deepEqual(statuses(null), ['accepted', 'rejected', 'reviewed']);
+    // Every finding that is not new can be marked new again
+    assert.deepEqual(statuses('reviewed'), ['accepted', 'rejected', 'new']);
+    assert.deepEqual(statuses('accepted'), ['in-progress', 'done', 'rejected', 'new']);
+    assert.deepEqual(statuses('in-progress'), ['done', 'new']);
+    assert.deepEqual(statuses('done'), ['reviewed', 'new']);
+    assert.deepEqual(statuses('rejected'), ['reviewed', 'new']);
+  });
+
+  test('an unknown status can still be accepted or rejected', () => {
+    assert.deepEqual(statuses('someday'), ['accepted', 'rejected', 'new']);
+  });
+
+  test('every button sets a status the API takes, and never the one it already has', () => {
+    for (const status of [...findings.STATUSES, null, 'someday']) {
+      for (const a of findings.markActions({ status })) {
+        assert.ok(findings.STATUSES.includes(a.status), a.status);
+        assert.notEqual(a.status, findings.statusOf({ status }));
+        assert.ok(a.label.length > 0);
+      }
+    }
+  });
+});
+
+describe('options', () => {
+  test('projectChoices: one per label, sorted, keyless ones by APEX id', () => {
+    assert.deepEqual(findings.projectChoices([
+      { key: 'GGD', apex_id: 'CONT-001' }, { key: null, apex_id: 'PROD-002' },
+      { key: 'APX', apex_id: 'SAAS-001' }, { key: 'APX', apex_id: 'SAAS-009' },
+    ]), [
+      { label: 'APX', key: 'APX' }, { label: 'GGD', key: 'GGD' }, { label: 'PROD-002', key: null },
+    ]);
+  });
+
+  test('projectOptions comes from the findings', () => {
+    assert.deepEqual(findings.projectOptions([finding(1, { project: GGD }), finding(2), finding(3)]), ['APX', 'GGD']);
+  });
+
+  test('severityOptions: the known four first, then others', () => {
+    assert.deepEqual(findings.severityOptions([]), ['critical', 'high', 'medium', 'low']);
+    assert.deepEqual(findings.severityOptions([finding(1, { severity: 'odd' })]),
+      ['critical', 'high', 'medium', 'low', 'odd']);
+  });
+
+  test('typeOptions: present types in the schema order, unknown ones after', () => {
+    assert.deepEqual(findings.typeOptions([
+      finding(1, { type: 'security' }), finding(2, { type: 'zzz' }), finding(3, { type: 'bug-fix' }),
+      finding(4, { type: 'aaa' }), finding(5, { type: 'security' }),
+    ]), ['bug-fix', 'security', 'aaa', 'zzz']);
+    assert.deepEqual(findings.typeOptions([]), []);
+  });
+});
+
+describe('findingQuery and markPath', () => {
+  test('leaves out what is not set', () => {
+    assert.equal(findings.findingQuery({}), '');
+    assert.equal(findings.findingQuery({ project: 'all', severity: 'all' }), '');
+  });
+
+  test('sets what is', () => {
+    assert.equal(findings.findingQuery({ includeClosed: true, project: 'APX', severity: 'high', limit: 500 }),
+      '?include_closed=true&project=APX&severity=high&limit=500');
+  });
+
+  test('markPath escapes the id', () => {
+    assert.equal(findings.markPath({ id: 'abc' }), '/api/findings/abc');
+    assert.equal(findings.markPath({ id: '../x?y' }), '/api/findings/..%2Fx%3Fy');
+  });
+
+  test('markError says when the finding is gone', () => {
+    assert.match(findings.markError('Slow search', 404), /no longer there/);
+    assert.equal(findings.markError('Slow search', 500), 'Could not update "Slow search".');
+    assert.equal(findings.markError('Slow search', null), 'Could not update "Slow search".');
+  });
+});
+
+describe('ago', () => {
+  const now = Date.parse('2026-12-21T12:00:00Z');
+  test('in the largest whole unit', () => {
+    assert.equal(findings.ago('2026-12-21T11:59:40Z', now), 'just now');
+    assert.equal(findings.ago('2026-12-21T11:45:00Z', now), '15 min ago');
+    assert.equal(findings.ago('2026-12-21T09:00:00Z', now), '3 h ago');
+    assert.equal(findings.ago('2026-12-18T12:00:00Z', now), '3 d ago');
+  });
+
+  test('no date or a bad one says so', () => {
+    assert.equal(findings.ago(null, now), 'date unknown');
+    assert.equal(findings.ago('not a date', now), 'date unknown');
+  });
+
+  test('a date in the future counts as just now', () => {
+    assert.equal(findings.ago('2026-12-22T12:00:00Z', now), 'just now');
+  });
+});
