@@ -1,4 +1,4 @@
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     jwt_secret_key: str = Field("", validate_default=True)
     # Shared by the API and the Telegram bot (X-Bot-Auth). Empty turns bot auth off.
     apex_internal_key: str = ""
+    # Austin's own key for owner-only calls (approve, confirm, reject, promote, resume, corrected):
+    # held by the API and the Telegram bot only, never by other parts. Empty: owner decisions
+    # come only from the dashboard
+    apex_owner_bot_key: str = ""
     # APEX's own key to the model router (infra/litellm). Without it, model calls fail
     litellm_apex_key: str = ""
     # The key to Hermes (infra/hermes), the same as in its own .env. Without it, Austin can't ask it
@@ -56,14 +60,31 @@ class Settings(BaseSettings):
             raise ValueError(f"JWT_SECRET_KEY must be set to at least {MIN_SECRET_LENGTH} characters")
         return value
 
-    @field_validator("apex_internal_key")
+    @field_validator("apex_internal_key", "apex_owner_bot_key")
     @classmethod
-    def internal_key_is_long_enough(cls, value: str) -> str:
-        if not value.isascii():  # it is sent as an HTTP header
-            raise ValueError("APEX_INTERNAL_KEY must contain only ASCII characters")
-        if value and len(value.strip()) < MIN_SECRET_LENGTH:
-            raise ValueError(f"APEX_INTERNAL_KEY must be at least {MIN_SECRET_LENGTH} characters")
+    def internal_key_is_long_enough(cls, value: str, info) -> str:
+        name = info.field_name.upper()
+        # It is sent as an HTTP header: outer spaces would be refused by httpx, so they go
+        if value and not value.strip():
+            raise ValueError(f"{name} must be at least {MIN_SECRET_LENGTH} characters")
+        value = value.strip()
+        if not value.isascii():
+            raise ValueError(f"{name} must contain only ASCII characters")
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError(f"{name} must not contain control characters")
+        if value and len(value) < MIN_SECRET_LENGTH:
+            raise ValueError(f"{name} must be at least {MIN_SECRET_LENGTH} characters")
         return value
+
+    @model_validator(mode="after")
+    def owner_bot_key_is_its_own(self):
+        """The owner key is worth something only while nothing else knows it."""
+        key = self.apex_owner_bot_key.strip()
+        others = {str(getattr(self, name)).strip() for name in type(self).model_fields
+                  if name != "apex_owner_bot_key"}
+        if key and key in others:
+            raise ValueError("APEX_OWNER_BOT_KEY must be a new key of its own, not another setting's")
+        return self
 
     @field_validator("apex_timezone")
     @classmethod

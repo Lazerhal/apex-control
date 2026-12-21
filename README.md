@@ -180,6 +180,25 @@ message from `TELEGRAM_OWNER_CHAT_ID` in its private chat. Austin drops everyone
 API also refuses a bot call that does not name the owner. Edited Telegram messages decide
 nothing. Anyone signed in may file, list, cancel or pause; only the owner resumes.
 
+### Austin's own key (`APEX_OWNER_BOT_KEY`)
+
+The owner-only routes (approve, confirm, reject, an outcome of corrected, promote a type, resume,
+and a pause in the owner's name) take a call from Austin only with Austin's own key,
+`APEX_OWNER_BOT_KEY`, in `X-Bot-Auth`, together with the owner's id in `X-Telegram-User`. The
+shared `APEX_INTERNAL_KEY` is never enough for them, whatever header comes with it, so another
+part of APEX that holds the shared key cannot decide in Hunter's name. Austin's own key also
+works wherever the shared key does. It is at least 32 ASCII characters and must not be the same
+as any other key. Set it in `.env`, which the API and the bot both read:
+
+```
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+# APEX_OWNER_BOT_KEY=<that value> in .env, then restart apex-api and the bot
+```
+
+Without it, the API and Austin still start, but owner decisions come only from the dashboard:
+Austin says so instead of sending them. Never put it in the Forge worker's, Hermes's or any
+other part's settings.
+
 `/pause` (or Pause on the Approvals page) stops new Forge builds, skips the overnight batch and
 makes every new request wait for you. Builds already running finish. `/resume` goes on.
 

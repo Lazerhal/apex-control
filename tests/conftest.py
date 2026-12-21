@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 USERNAME, PASSWORD = "tester", "correct-test-password"
 JWT_SECRET = "test-jwt-secret-0123456789-abcdefghij"
 INTERNAL_KEY = "test-internal-key-0123456789-abcdefgh"
+OWNER_BOT_KEY = "test-owner-bot-key-0123456789-abcdefgh"
 TELEGRAM_TOKEN = "test-telegram-token-0123456789-abcdefgh"
 
 
@@ -64,6 +65,7 @@ os.environ.update(
     APEX_SESSION_SECRET="test-session-secret",
     JWT_SECRET_KEY=JWT_SECRET,
     APEX_INTERNAL_KEY=INTERNAL_KEY,
+    APEX_OWNER_BOT_KEY=OWNER_BOT_KEY,
     APEX_DASHBOARD_USERNAME=USERNAME,
     APEX_DASHBOARD_PASSWORD_HASH=CryptContext(schemes=["bcrypt"]).hash(PASSWORD),
     TELEGRAM_BOT_TOKEN=TELEGRAM_TOKEN,
