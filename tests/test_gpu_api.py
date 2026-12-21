@@ -83,6 +83,20 @@ async def test_anyone_signed_in_may_hold_but_only_the_owner_clears(anon, client)
     assert (await client.get("/api/gpu")).json()["hold"]["level"] == "in_use"
 
 
+async def test_only_the_owner_makes_a_hold_weaker_or_shorter(anon, client):
+    assert (await client.put("/api/gpu/holds/manual",
+                             json={"level": "gaming", "minutes": 600})).status_code == 200
+    for body in ({"level": "in_use", "minutes": 900}, {"level": "gaming", "minutes": 1}):
+        res = await anon.put("/api/gpu/holds/manual", json=body, headers=BOT)
+        assert res.status_code == 403 and "weaker or shorter" in res.json()["detail"]
+    # Stronger or longer is fine for anyone
+    assert (await anon.put("/api/gpu/holds/manual", json={"level": "gaming", "minutes": 900},
+                           headers=BOT)).status_code == 200
+    # And the owner may do either
+    res = await client.put("/api/gpu/holds/manual", json={"level": "in_use", "minutes": 5})
+    assert res.status_code == 200 and res.json()["hold"]["level"] == "in_use"
+
+
 @pytest.mark.parametrize("path, body", [
     ("/api/gpu/holds/windows", {"level": "gaming"}),
     ("/api/gpu/holds/manual", {"level": "idle"}),

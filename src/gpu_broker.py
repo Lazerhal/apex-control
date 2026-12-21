@@ -227,6 +227,8 @@ class GpuBroker:
         self._running: list[_Ticket] = []
         self._numbers = itertools.count()
         self._hold: tuple[float, Hold | None] | None = None  # (read at, hold)
+        self._last_hold: Hold | None = None  # the last hold read, cache or not
+        self._generation = 0  # moves on each forget_hold()
         self._sizes: dict[str, int] = {}  # what Ollama said each model takes, once loaded
         self.last_reading: VramReading | None = None
 
@@ -255,18 +257,26 @@ class GpuBroker:
         now = time.monotonic()
         if self._hold and now - self._hold[0] < PRESENCE_CACHE_SECONDS:
             return self._hold[1]
-        try:
-            hold = strongest(await self.presence.read())
-        except Exception as e:
-            # A missing database must not stop Hunter's questions: no hold is known
-            logger.warning("Could not read the GPU holds (%s)", type(e).__name__)
-            hold = None
-        self._hold = (now, hold)
+        for _ in range(3):
+            generation = self._generation
+            try:
+                hold = strongest(await self.presence.read())
+            except Exception as e:
+                # The last hold read stands. With none ever read, a missing database must not
+                # stop Hunter's questions: no hold is known. Not cached: the next look tries again
+                logger.warning("Could not read the GPU holds (%s)", type(e).__name__)
+                last = self._last_hold
+                return last if last and last.until > datetime.now(timezone.utc) else None
+            if generation == self._generation:
+                break
+            # A hold was set or cleared while this read ran: what it read may be from before
+        self._hold, self._last_hold = (now, hold), hold
         return hold
 
     def forget_hold(self) -> None:
         """The next look reads the holds again: one was just set or cleared."""
         self._hold = None
+        self._generation += 1
 
     async def batch_held(self) -> str | None:
         """Why batch work can't start now, or None. For a batch that would rather stop than wait."""

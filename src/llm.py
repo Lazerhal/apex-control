@@ -103,17 +103,19 @@ class RoutedModel:
         self.gpu_kind, self.gpu_wait, self.broker = gpu_kind, gpu_wait, broker
         self.gpu_stop_on_hold = gpu_stop_on_hold
 
-    def _gpu_turn(self, task_type: str):
+    def _gpu_turn(self, task_type: str, wait: float | None):
         if not self.spec.on_this_pc:
             return contextlib.nullcontext()
         broker = self.broker or gpu_broker.get_broker()
-        return broker.job(self.model, self.gpu_kind, task_type, self.gpu_wait,
+        return broker.job(self.model, self.gpu_kind, task_type,
+                          self.gpu_wait if wait is None else wait,
                           stop_on_hold=self.gpu_stop_on_hold)
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
-                       fallback_reason: str | None = None) -> str:
-        """The model's answer. fallback_reason: why an earlier model gave none, if one was asked."""
+                       fallback_reason: str | None = None, gpu_wait: float | None = None) -> str:
+        """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
+        gpu_wait: for this call, how long it may wait for its turn on the GPU."""
         if sensitive and not self.spec.on_this_pc:
             raise ValueError(f"sensitive work must not go to {self.name}")
         run = ModelRun(project_id=project_id, task_type=task_type, model=self.model,
@@ -125,7 +127,7 @@ class RoutedModel:
         started = time.monotonic()
         try:
             try:
-                async with self._gpu_turn(task_type):
+                async with self._gpu_turn(task_type, gpu_wait):
                     started = time.monotonic()  # the time on the model, not in the queue
                     answer = await self._ask(system, user, run)
             except gpu_broker.GpuHeldNow as e:

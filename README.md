@@ -227,10 +227,12 @@ waits for its turn there: the `local` model (Scout, local reviews, the overnight
   reviews do not wait for a hold to end: the batch does not start under one, and stops at once when
   one starts, leaving the rest for the next night.
 
-A job waits at most 60 seconds (Scout) or 4 minutes (Hermes) for its turn, and a batch job 15
-minutes (for another job, not a hold), then fails with the reason. The same is at `GET /api/gpu`; holds are set with
+A job waits for its turn at most 4 minutes (Hermes), what is left of Scout's 400 seconds once the
+local model's own time is kept back (at least a minute; about 3 for `/scout private`), or 15 minutes
+for a batch job (for another job, not a hold), then fails with the reason. A job that has started is
+never stopped for another: Ollama can't pause an answer. The same is at `GET /api/gpu`; holds are set with
 `PUT /api/gpu/holds/{source}` (`{"level": "in_use" | "gaming", "reason", "minutes"}`, anyone signed
-in) and cleared with `DELETE`, or all at once with `DELETE /api/gpu/holds` (the owner only). The source `morpheus` is for the Windows-side agent,
+in; only the owner may make one weaker or shorter) and cleared with `DELETE`, or all at once with `DELETE /api/gpu/holds` (the owner only). The source `morpheus` is for the Windows-side agent,
 which is not built yet: it will set its hold every minute or so with a 3-minute end, so a hold it
 stops renewing ends by itself. Until then the holds come from `/gpu`.
 

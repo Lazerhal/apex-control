@@ -225,6 +225,47 @@ async def test_holds_that_cannot_be_read_hold_nothing_back():
     assert await broker.batch_held() is None
 
 
+async def test_holds_that_cannot_be_read_keep_the_last_one_read():
+    presence = FakePresence(hold(GAMING))
+    broker = GpuBroker(presence, FakeProbe())
+    assert (await broker.hold()).level == GAMING
+    presence.error = OSError("database blip")
+    assert (await broker.hold()).level == GAMING
+    with pytest.raises(GpuUnavailable, match="gaming"):
+        async with broker.job(QWEN, INTERACTIVE, "a", wait=1):
+            pass
+    presence.holds, presence.error = [hold(GAMING, minutes=-1)], OSError("still down")
+    broker._last_hold = presence.holds[0]  # the last one read has ended since
+    assert await broker.hold() is None
+
+
+async def test_a_read_that_overlaps_a_new_hold_is_not_kept(monkeypatch):
+    monkeypatch.setattr(gpu_broker, "PRESENCE_CACHE_SECONDS", 60)
+    gate, reading = asyncio.Event(), asyncio.Event()
+    old = []
+
+    class Presence:
+        def __init__(self):
+            self.holds = []
+
+        async def read(self):
+            holds = list(self.holds)  # what the database had when the read began
+            if not old:
+                old.append(holds)
+                reading.set()
+                await gate.wait()
+            return holds
+    presence = Presence()
+    broker = GpuBroker(presence, FakeProbe())
+    looking = asyncio.create_task(broker.hold())
+    await reading.wait()
+    presence.holds = [hold(GAMING)]  # /gpu gaming, committed meanwhile
+    broker.forget_hold()
+    gate.set()
+    assert (await looking).level == GAMING  # read again, not the stale "no hold"
+    assert (await broker.hold()).level == GAMING
+
+
 async def test_a_model_waits_for_the_memory_to_load_it():
     probe = FakeProbe(free=int(9 * GiB))  # a game holds the rest
     broker = make(probe=probe)

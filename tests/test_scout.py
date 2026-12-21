@@ -152,7 +152,17 @@ async def test_nvidia_failure_falls_back_to_local():
     assert report.fallback_reason == "nvidia: nemotron returned 500"
     about = {"task_type": "scout.research", "sensitive": False, "project_id": "the id"}
     assert models["nvidia"].about == [{**about, "fallback_reason": None}]
-    assert models["local"].about == [{**about, "fallback_reason": "nvidia: nemotron returned 500"}]
+    (local,) = models["local"].about
+    assert local.pop("gpu_wait") >= 60  # what the research's time leaves for the GPU queue
+    assert local == {**about, "fallback_reason": "nvidia: nemotron returned 500"}
+
+
+async def test_a_private_question_may_wait_longer_for_the_gpu():
+    from src.scout import pipeline
+    scout, models, _ = make_scout()
+    await scout.research("Q?", sensitive=True)
+    (about,) = models["local"].about
+    assert about["gpu_wait"] > pipeline.RESEARCH_SECONDS - 5  # the fake model has no deadline
 
 
 async def test_both_failing_is_an_error():

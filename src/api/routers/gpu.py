@@ -1,14 +1,15 @@
 """The GPU broker (src/gpu_broker.py): what runs on the GPU, what waits, and the holds.
 
 Anyone signed in (the dashboard, or Austin with the internal key) may look and set a hold: holding
-GPU work back is always safe. Only the owner clears one, as with /resume. The "morpheus" source is
+GPU work back is always safe. Only the owner clears one, as with /resume, or makes one weaker
+(gaming to in_use) or shorter. The "morpheus" source is
 for the Windows-side agent, which isn't built yet: it will renew its hold every minute or so, with
 a short end time, and get its own key then.
 """
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,14 @@ router = APIRouter(prefix="/api/gpu", tags=["gpu"])
 
 Source = Literal["manual", "morpheus"]
 DEFAULT_MINUTES = {"manual": 4 * 60, "morpheus": 3}
+
+
+def _is_owner(request: Request, user: dict) -> bool:
+    try:
+        owner(request, user)
+        return True
+    except HTTPException:
+        return False
 
 
 def _actor(request: Request, user: dict) -> str:
@@ -65,8 +74,15 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
     now = datetime.now(timezone.utc)
     values = {"level": data.level, "reason": reason, "until": gpu_broker.hold_until(minutes),
               "set_by": actor, "set_at": now}
-    before = (await db.execute(select(GpuPresence.level).where(
-        GpuPresence.source == source, GpuPresence.until > now).with_for_update())).scalar()
+    row = (await db.execute(select(GpuPresence.level, GpuPresence.until).where(
+        GpuPresence.source == source, GpuPresence.until > now).with_for_update())).first()
+    before = row.level if row else None
+    if row and not _is_owner(request, user) and (
+            gpu_broker.HOLD_LEVELS.index(data.level) < gpu_broker.HOLD_LEVELS.index(row.level)
+            or values["until"] < row.until):
+        await db.rollback()
+        raise HTTPException(status_code=403,
+                            detail="Only the owner may make a hold weaker or shorter")
     await db.execute(insert(GpuPresence).values(source=source, **values)
                      .on_conflict_do_update(index_elements=["source"], set_=values))
     await db.commit()
