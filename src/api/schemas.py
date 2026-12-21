@@ -579,3 +579,76 @@ class ControlResponse(BaseModel):
     changed_at: Optional[datetime]
     # False when the switch was already where it was asked to be
     changed: Optional[bool] = None
+
+
+# ── Costs page (GET /api/costs) ──────────────────────────────────
+
+class CostProjectRef(BaseModel):
+    """The project a cost belongs to. deleted: a model run of a project that was since deleted."""
+    id: uuid.UUID
+    apex_id: str
+    key: Optional[str]
+    name: str
+    deleted: bool = False
+
+class CostProjectRow(BaseModel):
+    """One live project: the figures written in its docs, and what the rows below add up to."""
+    project: CostProjectRef
+    stage: str
+    monthly_cost_usd: float      # the estimate in the project's costs section
+    monthly_revenue_usd: float   # written by hand until Ledger reads Stripe and Gumroad
+    cost_efficiency_flag: str
+    items_monthly_usd: float     # its cost items with a fixed price, per month
+    per_use_items: int           # its cost items priced by use, which have no monthly figure
+    model_paid_usd: float        # paid model calls in the window
+    model_plan_usd: float        # runs on a plan or login of its own, at list price: not paid
+
+class CostItemRow(BaseModel):
+    """A cost item from a project's costs section. kind is what the page groups by: recurring
+    (fixed-monthly, fixed-annual), per-use, free, one-time, or other for a type it can't place."""
+    id: uuid.UUID
+    project: CostProjectRef
+    name: str
+    type: str
+    kind: Literal["recurring", "per-use", "free", "one-time", "other"]
+    amount_usd: Optional[float]
+    monthly_usd: Optional[float]  # None when it has no monthly figure (per-use, one-time, other)
+    billing_date: Optional[str]
+    notes: Optional[str]
+
+class CostServiceRow(BaseModel):
+    """An active service a project uses: its vendors."""
+    id: uuid.UUID
+    project: CostProjectRef
+    name: str
+    tier: Optional[str]
+    monthly_cost_usd: Optional[float]
+    criticality: Optional[str]
+
+class ModelSpendRow(BaseModel):
+    """Model runs in the window, for one project (None: no project, shared) and one model."""
+    project: Optional[CostProjectRef]
+    provider: str
+    model: str
+    on_plan: bool         # cost_usd is the list price of runs on a plan: nothing was paid
+    runs: int
+    failed: int
+    unpriced: int         # runs that reported no cost
+    cost_usd: float
+
+class CostTotals(BaseModel):
+    projects_monthly_usd: float   # the projects' own estimates added up
+    items_monthly_usd: float
+    revenue_monthly_usd: float
+    model_paid_usd: float
+    model_plan_usd: float
+    shared_model_paid_usd: float  # paid model calls that belong to no project
+
+class CostsResponse(BaseModel):
+    days: int
+    since: datetime
+    totals: CostTotals
+    projects: list[CostProjectRow]
+    items: list[CostItemRow]
+    services: list[CostServiceRow]
+    models: list[ModelSpendRow]
