@@ -1,0 +1,27 @@
+// Sentinel's restarts (src/sentinel.py). One grant to the user lazerhal, nothing else: restart
+// the four APEX services below, only from inside the apex-supervisor service (its cgroup, which
+// no process can join by itself), not from a shell, Forge, the worker or Remote Control. No
+// start, stop or other unit.
+//
+// Installed by Hunter:
+//   sudo install -m 644 -o root -g root infra/polkit/50-apex-sentinel.rules /etc/polkit-1/rules.d/
+// polkit reads it at once. To take it back, delete that file.
+polkit.addRule(function (action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units" || subject.user != "lazerhal") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var units = ["apex-api.service", "apex-bot.service", "apex-dashboard.service",
+                 "apex-forge-worker.service"];
+    if (action.lookup("verb") != "restart" || units.indexOf(action.lookup("unit")) < 0) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    try {
+        var cgroup = polkit.spawn(["/usr/bin/cat", "/proc/" + subject.pid + "/cgroup"]);
+        if (cgroup.indexOf("/system.slice/apex-supervisor.service\n") >= 0) {
+            return polkit.Result.YES;
+        }
+    } catch (error) {
+        polkit.log("apex-sentinel: could not read the caller's cgroup: " + error);
+    }
+    return polkit.Result.NOT_HANDLED;
+});

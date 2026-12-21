@@ -4,7 +4,8 @@ Anyone signed in (the dashboard, or Austin with the internal key) may file, list
 request, report how an approved one went (ok or failed), and pause APEX. Only the owner may
 approve, confirm, reject, mark a result corrected, move a type up a level, or resume: the
 dashboard user named APEX_DASHBOARD_USERNAME, or Austin passing on a message from
-TELEGRAM_OWNER_CHAT_ID (sent in X-Telegram-User; Austin itself drops everyone else).
+TELEGRAM_OWNER_CHAT_ID: with its own key APEX_OWNER_BOT_KEY (not the shared APEX_INTERNAL_KEY)
+and the sender in X-Telegram-User. Austin itself drops everyone else.
 """
 import re
 import uuid
@@ -43,6 +44,12 @@ def owner(request: Request, user: dict) -> tuple[str, str]:
             and user.get("sub") == settings.apex_dashboard_username):
         return f"dashboard:{user['sub']}"[:100], "dashboard"
     if user.get("type") == "bot":
+        # The shared key, with or without X-Telegram-User, is never enough: only Austin's own key
+        if user.get("owner_key") is not True:
+            detail = ("Owner decisions from Telegram need Austin's own key (APEX_OWNER_BOT_KEY)"
+                      if request.headers.get("X-Telegram-User") else
+                      "Only the owner may decide on approvals")
+            raise HTTPException(status_code=403, detail=detail)
         owner_id = settings.telegram_owner_chat_id.strip()
         sender = (request.headers.get("X-Telegram-User") or "").strip()
         if owner_id and sender == owner_id:

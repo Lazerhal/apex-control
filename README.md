@@ -181,6 +181,25 @@ message from `TELEGRAM_OWNER_CHAT_ID` in its private chat. Austin drops everyone
 API also refuses a bot call that does not name the owner. Edited Telegram messages decide
 nothing. Anyone signed in may file, list, cancel or pause; only the owner resumes.
 
+### Austin's own key (`APEX_OWNER_BOT_KEY`)
+
+The owner-only routes (approve, confirm, reject, an outcome of corrected, promote a type, resume,
+and a pause in the owner's name) take a call from Austin only with Austin's own key,
+`APEX_OWNER_BOT_KEY`, in `X-Bot-Auth`, together with the owner's id in `X-Telegram-User`. The
+shared `APEX_INTERNAL_KEY` is never enough for them, whatever header comes with it, so another
+part of APEX that holds the shared key cannot decide in Hunter's name. Austin's own key also
+works wherever the shared key does. It is at least 32 ASCII characters and must not be the same
+as any other key. Set it in `.env`, which the API and the bot both read:
+
+```
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+# APEX_OWNER_BOT_KEY=<that value> in .env, then restart apex-api and the bot
+```
+
+Without it, the API and Austin still start, but owner decisions come only from the dashboard:
+Austin says so instead of sending them. Never put it in the Forge worker's, Hermes's or any
+other part's settings.
+
 `/pause` (or Pause on the Approvals page) stops new Forge builds, skips the overnight batch and
 makes every new request wait for you. Builds already running finish. `/resume` goes on.
 
@@ -330,7 +349,7 @@ Austin when something is wrong: a service that stopped or keeps restarting, the 
 model router, Langfuse, Hermes or database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
 does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
 scheduled jobs that fail or don't run, or a failed or missing backup. It sends one message when a problem starts, one a day while it
-lasts, and one when it is over. It only looks: it never restarts or changes anything.
+lasts, and one when it is over. It changes nothing, except for Sentinel's restarts (below).
 
 It sends to Telegram itself, so it also works when the bot, the API or the database is down. It
 can't report that the whole PC is off or offline: that is Uptime Kuma's heartbeat.
@@ -343,6 +362,39 @@ Install, once, from the live checkout:
     sudo cp infra/apex-supervisor.service infra/apex-supervisor.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-supervisor.timer
 
 To pause it: `sudo systemctl stop apex-supervisor.timer`.
+
+### Sentinel restarts
+
+systemd restarts a service that crashes (`Restart=always`). With `SENTINEL_RESTART=true`, the
+supervisor also restarts what systemd can't see or gave up on (`src/sentinel.py`): the API, bot,
+dashboard or Forge worker when systemd gave up on it ("failed"), and the API or dashboard when it
+runs but its page did not answer at two looks a minute apart. Each restart is an approval request
+of type `sentinel.restart` (L4: automatic and logged), and Austin says what it did. If the service
+is not back within about a minute, the request's outcome is failed: the type drops to L3, and from
+then on Sentinel only tells Hunter what to run. Not while APEX is paused, during a deploy, while the
+database does not answer, nor more than once in 6 hours per service. Forge and Remote Control are
+never restarted: that would end their work.
+
+The restart needs root. The supervisor unit has `NoNewPrivileges=yes`, so not sudo: a polkit rule
+(`infra/polkit/50-apex-sentinel.rules`) lets `systemctl restart` on those four services through only
+from inside the apex-supervisor service, never from a shell, Forge, the worker or Remote Control.
+It allows nothing else. Once, after a deploy:
+
+    sudo install -m 644 -o root -g root infra/polkit/50-apex-sentinel.rules /etc/polkit-1/rules.d/
+    sudo cp infra/apex-supervisor.service /etc/systemd/system/ && sudo systemctl daemon-reload
+
+Check that a shell is still refused (it must say "Access denied" or "Interactive authentication
+required"): `systemctl --no-ask-password restart apex-dashboard`.
+
+Then the failure test, on the live machine: it freezes the dashboard (it keeps running but answers
+nothing), waits for the timer's next supervisor round, with Sentinel on for the dashboard only,
+and checks that Sentinel restarted it and that it answers again. Austin sends what Sentinel did.
+The dashboard stays frozen until that round: up to 20 minutes, then about 3 more:
+
+    .venv/bin/python -m src.sentinel drill
+
+Once it has passed, add `SENTINEL_RESTART=true` to `.env`; the next round uses it. To take the root
+step back: `sudo rm /etc/polkit-1/rules.d/50-apex-sentinel.rules`.
 
 ## Grok review
 

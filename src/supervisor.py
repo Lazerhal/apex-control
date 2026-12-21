@@ -3,7 +3,8 @@
     .venv/bin/python -m src.supervisor            # one round, as the timer runs it
     .venv/bin/python -m src.supervisor --dry-run  # print the problems; send and save nothing
 
-A plain script, no AI. It only looks: it never restarts or changes anything. It checks that
+A plain script, no AI. It looks, and changes nothing but one thing: once SENTINEL_RESTART is on,
+a stuck API, bot, dashboard or Forge worker is restarted (src/sentinel.py). It checks that
 
 - the services run and don't keep restarting;
 - the API, the dashboard, the model router, Langfuse and Hermes answer;
@@ -35,7 +36,7 @@ from pathlib import Path
 import asyncpg
 import httpx
 
-from src import log_safety
+from src import log_safety, sentinel
 from src.config import get_settings
 from src.forge_worker.runner import run_command
 from src.hermes import HERMES_URL
@@ -51,7 +52,7 @@ SERVICES = {
     "apex-heartbeat.timer": "The heartbeat timer",
     "apex-ollama.socket": "The model router's way to Ollama",
 }
-PAGES = {"The API": "http://127.0.0.1:8001/health", "The dashboard": "http://127.0.0.1:3000/login",
+PAGES = {"The API": sentinel.PAGES["apex-api"], "The dashboard": sentinel.PAGES["apex-dashboard"],
          "The model router (LiteLLM)": f"{LITELLM_URL}/health/liveliness",
          "The model call charts (Langfuse)":
              "http://127.0.0.1:3900/api/public/health?failIfDatabaseUnavailable=true",
@@ -69,6 +70,7 @@ COMMAND_TIMEOUT = 20
 RECHECK_SECONDS = 60       # a deploy or a restart is over by then
 RESTARTS_ALLOWED = 3       # between two rounds
 REMIND_SECONDS = 24 * 3600
+SENTINEL_LINES_KEPT = 8    # of ~250 characters each, while Telegram does not answer
 BACKUP_MAX_HOURS = 26      # it runs every night at 3
 BACKUP_READ_TRIES = 4      # the F: drive's short failures pass within seconds
 BACKUP_READ_WAIT = 5
@@ -96,10 +98,10 @@ async def check_services(previous: dict, seen: dict) -> dict[str, str]:
     for block in result.out.split("\n\n"):
         values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         units[values.get("Id", "").removesuffix(".service")] = values
-    problems, restarts = {}, {}
+    problems, restarts, states = {}, {}, {}
     for unit, label in SERVICES.items():
         values = units.get(unit, {})
-        state = values.get("ActiveState", "unknown")
+        state = states[unit] = values.get("ActiveState", "unknown")
         if state != "active":
             problems[f"service:{unit}"] = f"{label} is not running ({unit}: {state})"
         count = values.get("NRestarts", "")
@@ -113,6 +115,7 @@ async def check_services(previous: dict, seen: dict) -> dict[str, str]:
             problems[f"restarts:{unit}"] = (
                 f"{label} restarted {restarts[unit] - before} times since the last check ({unit})")
     seen["restarts"] = restarts
+    seen["states"] = states  # for Sentinel, this round only
     return problems
 
 
@@ -346,6 +349,7 @@ async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int
     state = load_state(state_file)
     known = state.get("open", {})
     problems, seen = await find_problems(state, settings.database_url)
+    first_look = set(problems)
     if any(name not in known for name in problems):
         # Something new: look twice, so a restart during a deploy is no alarm
         await asyncio.sleep(RECHECK_SECONDS)
@@ -359,9 +363,35 @@ async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int
         logger.info("All is well")
     if dry_run:
         return 0
+
+    def remember(times: dict) -> bool:
+        # Before each restart: a round that is stopped halfway must not restart it again
+        try:
+            save_state(state_file, {**state, "sentinel": times})
+            return True
+        except OSError as e:
+            logger.error("The state could not be saved: %s", type(e).__name__)
+            return False
+
+    # Only what both looks saw: a page that failed once is no reason to restart
+    restarted, over = await sentinel.act(
+        {name: text for name, text in problems.items() if name in first_look},
+        seen, state, SERVICES, remember)
+    seen.pop("states", None)
+    # What Sentinel did in a round whose message did not get through; the newest few, so the
+    # message stays within Telegram's length
+    earlier = state.get("sentinel_lines")
+    if isinstance(earlier, list):
+        restarted = [line for line in earlier if isinstance(line, str)] + restarted
+    restarted = restarted[-SENTINEL_LINES_KEPT:]
+    problems = {name: text for name, text in problems.items() if name not in over}
     message, open_now = compose(problems, known, time.time())
+    if restarted:
+        message = "\n\n".join(filter(None, ["🔁 Sentinel:\n" + "\n".join(
+            f"• {line}" for line in restarted), message]))
     # Saved first as not told: if the message fails, the next round finds the same and tries again
-    untold = {**seen, "open": known, "restarts": state.get("restarts", seen.get("restarts", {}))}
+    untold = {**seen, "open": known, "restarts": state.get("restarts", seen.get("restarts", {})),
+              "sentinel_lines": restarted}
     told = {**seen, "open": open_now}
     try:
         save_state(state_file, untold if message else told)

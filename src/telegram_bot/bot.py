@@ -628,7 +628,9 @@ async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = (message.text or "").split(maxsplit=1)
     reason = parts[1].strip()[:500] if len(parts) == 2 else ""
     try:
-        state = await api_json("POST", "/api/control/pause", "pause APEX", owner=True,
+        # Anyone signed in may pause, so without Austin's own key it still pauses, as the bot
+        state = await api_json("POST", "/api/control/pause", "pause APEX",
+                               owner=bool(settings.apex_owner_bot_key),
                                json={"reason": reason} if reason else None)
     except ApiProblem as e:
         await message.reply_text(str(e))
@@ -876,7 +878,12 @@ async def api_json(method: str, path: str, what: str, owner: bool = False, **kwa
     owner: the call passes on a message from the owner (an approval decision), so it says who
     sent it; only owner_only handlers may set it."""
     import httpx
-    headers = {**_api_headers(), **({"X-Telegram-User": str(OWNER_ID)} if owner else {})}
+    if owner and not settings.apex_owner_bot_key:
+        # The API takes owner decisions only with Austin's own key, never the shared one
+        raise ApiProblem("Owner decisions from Telegram are off: APEX_OWNER_BOT_KEY is not set. "
+                         "Use the dashboard, or add the key and restart the API and the bot.")
+    headers = ({"X-Bot-Auth": settings.apex_owner_bot_key, "X-Telegram-User": str(OWNER_ID)}
+               if owner else _api_headers())
     # It may have been stored all the same
     check_first = ("" if method != "POST" else " Check /approvals before sending it again." if owner
                    else " Check whether it was added before sending it again.")
@@ -1710,6 +1717,8 @@ def build_app() -> Application:
 def run():
     if not settings.apex_internal_key:
         raise SystemExit("APEX_INTERNAL_KEY is not set: the bot cannot call the API")
+    if not settings.apex_owner_bot_key:
+        logger.warning("APEX_OWNER_BOT_KEY is not set: approvals and /resume from Telegram are off")
     logger.info(f"Starting APEX Telegram bot (owner: {OWNER_ID})")
     app = build_app()
     app.run_polling(drop_pending_updates=True)

@@ -5,11 +5,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from src import approval_rules as rules
-from tests.conftest import INTERNAL_KEY, USERNAME
+from tests.conftest import INTERNAL_KEY, OWNER_BOT_KEY, USERNAME
 
 URL = "/api/approvals"
 BOT = {"X-Bot-Auth": INTERNAL_KEY}
-OWNER_BOT = {**BOT, "X-Telegram-User": "1"}  # TELEGRAM_OWNER_CHAT_ID in conftest
+# Austin passing on Hunter's message: its own key, and TELEGRAM_OWNER_CHAT_ID from conftest
+OWNER_BOT = {"X-Bot-Auth": OWNER_BOT_KEY, "X-Telegram-User": "1"}
 # A type at each level, from the master plan's table
 L1, L2, L3, L4 = "oracle.finding", "test.thing", "machine.shutdown", "scribe.doc_fix"
 
@@ -202,7 +203,12 @@ async def test_owner_approves_from_telegram(client, anon):
 
 
 @pytest.mark.parametrize("headers", [BOT, {**BOT, "X-Telegram-User": "2"},
-                                     {**BOT, "X-Telegram-User": ""}])
+                                     {**BOT, "X-Telegram-User": ""},
+                                     # the shared key with the owner's id is no longer enough
+                                     {**BOT, "X-Telegram-User": "1"},
+                                     # nor Austin's own key for someone else's message
+                                     {**OWNER_BOT, "X-Telegram-User": "2"},
+                                     {"X-Bot-Auth": OWNER_BOT_KEY}])
 async def test_only_the_owner_decides_through_the_bot(client, anon, headers):
     req = await file(client)
     for step in ("approve", "reject"):
@@ -210,6 +216,64 @@ async def test_only_the_owner_decides_through_the_bot(client, anon, headers):
         assert res.status_code == 403, step
     assert (await anon.post("/api/control/resume", headers=headers)).status_code == 403
     assert (await client.get(f"{URL}/{req['key']}")).json()["status"] == "pending"
+
+
+async def owner_only_calls(client, anon, headers):
+    """Status codes for every owner-only route, sent with these headers."""
+    req, l3, auto = await file(client), await file(client, L3), await file(client, L4)
+    return {
+        "approve": (await anon.post(f"{URL}/{req['key']}/approve", headers=headers)).status_code,
+        "reject": (await anon.post(f"{URL}/{req['key']}/reject", headers=headers)).status_code,
+        "confirm": (await anon.post(f"{URL}/{l3['key']}/confirm", headers=headers,
+                                    json={"code": "123456"})).status_code,
+        "corrected": (await anon.post(f"{URL}/{auto['key']}/outcome", headers=headers,
+                                      json={"outcome": "corrected"})).status_code,
+        "promote": (await anon.post(f"{URL}/levels/{L2}/promote", headers=headers)).status_code,
+        "resume": (await anon.post("/api/control/resume", headers=headers)).status_code,
+    }
+
+
+async def test_the_shared_key_never_carries_an_owner_decision(client, anon):
+    """Every owner-only route refuses the shared key, even with the owner's Telegram id."""
+    codes = await owner_only_calls(client, anon, {**BOT, "X-Telegram-User": "1"})
+    assert codes == dict.fromkeys(codes, 403)
+    res = await anon.post("/api/control/resume", headers={**BOT, "X-Telegram-User": "1"})
+    assert "APEX_OWNER_BOT_KEY" in res.json()["detail"]
+
+
+async def test_a_wrong_key_is_not_let_in(client, anon):
+    for wrong in (OWNER_BOT_KEY + "x", OWNER_BOT_KEY[:-1], "guess"):
+        codes = await owner_only_calls(client, anon, {"X-Bot-Auth": wrong, "X-Telegram-User": "1"})
+        assert codes == dict.fromkeys(codes, 401), wrong
+
+
+async def test_austin_s_own_key_reaches_every_owner_only_route(client, anon):
+    codes = await owner_only_calls(client, anon, OWNER_BOT)
+    # 403 or 401 would mean the key was refused; the rest is each route's own answer
+    assert not {code for code in codes.values() if code in (401, 403)}, codes
+    assert codes["approve"] == 200 and codes["resume"] == 200
+
+
+async def test_austin_s_own_key_also_works_as_the_bot(client, anon):
+    """Austin's own key is the bot too, so it is not refused where the shared key works."""
+    res = await anon.post("/api/control/pause", headers={"X-Bot-Auth": OWNER_BOT_KEY})
+    assert res.status_code == 200 and res.json()["changed_by"] == "apex-telegram-bot"
+    req = await file(client)
+    res = await anon.post(f"{URL}/{req['key']}/notified", headers={"X-Bot-Auth": OWNER_BOT_KEY},
+                          json={"message_id": "7"})
+    assert res.status_code == 200
+    assert (await anon.get("/api/projects", headers={"X-Bot-Auth": OWNER_BOT_KEY})).status_code == 200
+
+
+async def test_no_owner_key_set_means_no_owner_decisions_from_telegram(client, anon, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "apex_owner_bot_key", "")
+    codes = await owner_only_calls(client, anon, OWNER_BOT)
+    assert codes == dict.fromkeys(codes, 401)
+    # the shared key still works as the bot, and the dashboard owner still decides
+    assert (await anon.get(URL, headers=BOT)).status_code == 200
+    req = await file(client)
+    assert (await client.post(f"{URL}/{req['key']}/approve")).status_code == 200
 
 
 async def test_other_dashboard_users_cannot_decide(client, stranger):
@@ -253,6 +317,8 @@ async def test_an_empty_owner_id_lets_no_bot_decide(client, anon, monkeypatch):
     monkeypatch.setattr(get_settings(), "telegram_owner_chat_id", "")
     req = await file(client)
     res = await anon.post(f"{URL}/{req['key']}/approve", headers={**BOT, "X-Telegram-User": ""})
+    assert res.status_code == 403
+    res = await anon.post(f"{URL}/{req['key']}/approve", headers={**OWNER_BOT, "X-Telegram-User": ""})
     assert res.status_code == 403
 
 
