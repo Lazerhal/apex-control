@@ -24,7 +24,7 @@ const LIMIT = 500;
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
-    <button onClick={onClick} style={{
+    <button onClick={onClick} aria-pressed={active} style={{
       padding: '6px 14px', borderRadius: '20px', border: '1px solid',
       borderColor: active ? 'var(--accent)' : 'var(--border-bright)',
       background: active ? 'var(--accent)' : 'transparent',
@@ -85,11 +85,15 @@ export default function TasksPage() {
 
   useEffect(() => { load(); }, [load]);
 
+  // The newest load, so a refresh after Mark done uses the filters as they are by then
+  const latestLoadFn = useRef(load);
+  useEffect(() => { latestLoadFn.current = load; }, [load]);
+
   const setStatus = async (task: BoardTask, status: string) => {
     setBusy(task.id);
     try {
       await api.updateTask(task.project_id, task.id, { status });
-      await load();
+      await latestLoadFn.current();
     } catch (e) {
       console.error(e);
       setError(`Could not update ${task.apex_task_id || task.title}.`);
