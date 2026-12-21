@@ -448,6 +448,49 @@ async def test_a_sub_type_shares_its_parents_record(client, anon):
     assert rows[L4]["clean_runs"] == 1 and f"{L4}.again" not in rows
 
 
+async def test_a_parent_outside_the_table_does_not_set_a_named_type(client, db):
+    # A record for "core" (not in the table) says nothing about core.restore (L3)
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('core', 'L2', 0)")
+    assert (await file(client, "core.restore"))["level"] == "L3"
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('oracle', 'L4', 0)")
+    assert (await file(client, "oracle.finding"))["level"] == "L1"
+
+
+async def test_filing_stores_the_record_it_holds(client, db):
+    await file(client, L4)
+    assert await db.fetchval("select level from action_levels where type = $1", L4) == "L4"
+    # Sub-types are kept under their table entry
+    await file(client, f"{L4}.more")
+    assert await db.fetchval("select count(*) from action_levels where type like $1", f"{L4}%") == 1
+
+
+async def test_hunter_moves_a_type_up_from_l1(client, anon, db):
+    kind = "core.restore"  # L3 in the table
+    await db.execute("insert into action_levels (type, level, clean_runs) values ($1, 'L1', 0)", kind)
+    res = await anon.post(f"{URL}/levels/{kind}/promote", headers=OWNER_BOT)
+    # No record is possible at L1; back to L3 with its confirm code, never L2
+    assert res.status_code == 200 and res.json()["level"] == "L3"
+    kind = "outreach"  # fixed: never moves up
+    assert (await client.post(f"{URL}/levels/{kind}/promote")).status_code == 409
+    kind = "scribe.scope_change"  # L2
+    await db.execute("insert into action_levels (type, level, clean_runs) values ($1, 'L1', 0)", kind)
+    assert (await client.post(f"{URL}/levels/{kind}/promote")).json()["level"] == "L2"
+
+
+async def test_a_deadline_passed_since_the_sweep_is_checked_under_the_lock(client, db, monkeypatch):
+    from src import approvals as service
+    req = await file(client, L3, expires_in_minutes=5)
+    code = (await client.post(f"{URL}/{req['key']}/approve")).json()["confirm_code"]
+    await db.execute("update approval_requests set expires_at = now() - interval '1 second'")
+
+    async def no_sweep(db):
+        return None
+    monkeypatch.setattr(service, "expire_due", no_sweep)  # the deadline passes after the sweep
+    res = await client.post(f"{URL}/{req['key']}/confirm", json={"code": code})
+    assert res.status_code == 409 and "expired" in res.json()["detail"]
+    assert (await client.get(f"{URL}/{req['key']}")).json()["status"] == "expired"
+
+
 async def test_a_type_outside_the_table_cannot_be_promoted(client, db):
     await db.execute("insert into action_levels (type, level, clean_runs) values ('custom.thing', 'L2', 50)")
     res = await client.post(f"{URL}/levels/custom.thing/promote")

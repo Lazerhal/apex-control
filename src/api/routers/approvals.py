@@ -131,6 +131,8 @@ async def list_approvals(
     since: datetime | None = None,
     # false: only those Austin has not told Hunter about yet
     notified: bool | None = None,
+    # Only requests numbered above this: the next page of waiting ones (they are oldest first)
+    after: int | None = Query(None, ge=0),
     limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
@@ -150,6 +152,8 @@ async def list_approvals(
     if notified is not None:
         told = ApprovalRequest.telegram_message_id.is_not(None)
         query = query.where(told if notified else ~told)
+    if after is not None:
+        query = query.where(ApprovalRequest.number > after)
     waiting = case((ApprovalRequest.status.in_(rules.OPEN), 0), else_=1)
     query = query.order_by(
         waiting,
@@ -166,7 +170,10 @@ async def list_levels(db: AsyncSession = Depends(get_db)):
     stored = {row.type: row for row in (await db.execute(select(ActionLevel))).scalars()}
     rows = [stored.get(kind) or ActionLevel(type=kind, level=level, clean_runs=0)
             for kind, level in rules.ACTION_LEVELS.items() if not kind.startswith("test.")]
-    rows += [row for kind, row in stored.items() if kind not in rules.ACTION_LEVELS]
+    # Filing stores a row for every type it sees; another type shows once it has a record
+    rows += [row for kind, row in stored.items()
+             if kind not in rules.ACTION_LEVELS and not kind.startswith("test.")
+             and (row.changed_at is not None or row.clean_runs)]
     return [_level(row) for row in rows]
 
 

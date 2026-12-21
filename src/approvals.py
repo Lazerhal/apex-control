@@ -131,26 +131,33 @@ async def type_level(db: AsyncSession, kind: str, lock: bool = False,
                      share: bool = False) -> ActionLevel:
     """The type's level and clean runs. A sub-type (sentinel.restart.retry) shares its parent's
     record, so a dropped level cannot be dodged with a new name: the nearest stored row of the
-    type or a parent, else the master plan's level, kept under the table's name for it (a row
-    not yet added; it is added by the caller when something changes)."""
+    type or a parent, but never above the master plan's entry for it (a row for "core" says
+    nothing about core.restore), else the plan's level, kept under the entry's name.
+
+    lock: for changing the record; share: so it cannot change until this transaction ends.
+    Either way the row is made first if it is not there yet, so there is always a row to hold;
+    without them a row not yet stored is returned unsaved."""
     parts = kind.split(".")
-    names = [".".join(parts[:end]) for end in range(len(parts), 0, -1)]
-    query = select(ActionLevel).where(ActionLevel.type.in_(names))
-    if lock or share:
-        # share: a stored level cannot drop until this transaction ends
-        query = query.with_for_update(read=share and not lock)
-    rows = {row.type: row for row in (await db.execute(query)).scalars()}
+    entry = rules._entry(kind, rules.ACTION_LEVELS)
+    depth = len(entry.split(".")) if entry else 1
+    names = [".".join(parts[:end]) for end in range(len(parts), depth - 1, -1)]
+    mode = {"read": share and not lock} if lock or share else None
+
+    def held(query):
+        return query.with_for_update(**mode) if mode else query
+
+    rows = {row.type: row for row in
+            (await db.execute(held(select(ActionLevel).where(ActionLevel.type.in_(names))))).scalars()}
     if found := next((rows[name] for name in names if name in rows), None):
         return found
-    name = rules._entry(kind, rules.ACTION_LEVELS) or kind
-    row = ActionLevel(type=name, level=rules.table_level(kind), clean_runs=0)
-    if lock:
-        # Two first outcomes of a type at once: the second waits here for the first
-        await db.execute(insert(ActionLevel).values(type=name, level=row.level, clean_runs=0)
-                         .on_conflict_do_nothing(index_elements=["type"]))
-        row = (await db.execute(select(ActionLevel).where(ActionLevel.type == name)
-                                .with_for_update())).scalar_one()
-    return row
+    name = entry or kind
+    level = rules.table_level(kind)
+    if mode is None:
+        return ActionLevel(type=name, level=level, clean_runs=0)
+    # Two first uses of a type at once: the second waits here for the first
+    await db.execute(insert(ActionLevel).values(type=name, level=level, clean_runs=0)
+                     .on_conflict_do_nothing(index_elements=["type"]))
+    return (await db.execute(held(select(ActionLevel).where(ActionLevel.type == name)))).scalar_one()
 
 
 async def tell_owner(text: str) -> None:
@@ -176,7 +183,8 @@ async def set_level(db: AsyncSession, kind: str, level: str, actor: str, reason:
 
 
 async def promote(db: AsyncSession, kind: str, actor: str) -> ActionLevel:
-    """Hunter moves a type up one level after a clean record."""
+    """Hunter moves a type up one level after a clean record. From L1 there can be no record
+    (APEX does not act at L1), so there Hunter's word is enough."""
     if rules.never_reason(kind):
         raise Refused(409, f"{kind} is never done at any level")
     if rules.is_fixed(kind):
@@ -190,12 +198,13 @@ async def promote(db: AsyncSession, kind: str, actor: str) -> ActionLevel:
     if level == rules.LEVELS[-1]:
         await db.rollback()
         raise Refused(409, f"{kind} is already {level}, automatic")
-    if runs < rules.PROMOTE_AFTER:
+    if level != "L1" and runs < rules.PROMOTE_AFTER:
         await db.rollback()
         raise Refused(409, f"{kind} has {runs} clean runs at {level}: it can move up after "
                            f"{rules.PROMOTE_AFTER} in a row")
-    return await set_level(db, kind, rules.up(level), actor,
-                           f"moved up by Hunter after {runs} clean runs")
+    return await set_level(db, kind, rules.up(level, kind), actor,
+                           "moved up from L1 by Hunter" if level == "L1"
+                           else f"moved up by Hunter after {runs} clean runs")
 
 
 async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, actor: str) -> None:
@@ -285,12 +294,26 @@ async def create(db: AsyncSession, *, kind: str, title: str, description: str,
     return req
 
 
+async def _refuse_if_expired(db: AsyncSession, req: ApprovalRequest) -> None:
+    """A request whose deadline passed after the last sweep, checked now that it is locked:
+    it expires here instead of being approved late."""
+    if req.status in rules.OPEN and req.expires_at is not None and req.expires_at <= now():
+        req.status, req.decided_by, req.responded_at = "expired", "timeout", now()
+        req.confirm_code_hash = req.confirm_channel = req.confirm_expires_at = None
+        await db.commit()
+        await db.refresh(req)
+        await approval_event("approval.expired", req, "timeout", to="expired")
+        raise Refused(409, f"{rules.key(req.number)} is expired: only a pending request can be "
+                           "approved")
+
+
 async def approve(db: AsyncSession, req: ApprovalRequest, actor: str, channel: str,
                   note: str | None = None) -> str | None:
     """Approves a pending request, or for an L3 one starts its confirm window. Approving an L1
     only records that Hunter has seen it: he acts himself. req must be locked. Returns the confirm
     code when one is needed (shown once, never stored)."""
     name = rules.key(req.number)
+    await _refuse_if_expired(db, req)
     if req.status == "awaiting_confirm":
         raise Refused(409, f"{name} is waiting for its confirm code. Confirm it, or let the "
                            f"{rules.CONFIRM_SECONDS} seconds pass and approve it again")
@@ -318,6 +341,7 @@ async def confirm(db: AsyncSession, req: ApprovalRequest, actor: str, channel: s
     """Completes an L3 approval with its code. A wrong code, another channel or a late one
     ends the confirmation: the request waits again. req must be locked."""
     name = rules.key(req.number)
+    await _refuse_if_expired(db, req)
     if req.status != "awaiting_confirm":
         raise Refused(409, f"{name} is {req.status}: there is nothing to confirm")
     late = req.confirm_expires_at is None or req.confirm_expires_at <= now()

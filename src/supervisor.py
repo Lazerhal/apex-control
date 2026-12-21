@@ -164,6 +164,9 @@ async def check_requests(database_url: str, previous: dict, seen: dict) -> dict[
                 "FROM change_requests r JOIN projects p ON p.id = r.project_id "
                 "WHERE r.status = 'building' OR (r.status = 'queued' AND p.deleted_at IS NULL) "
                 "ORDER BY r.created_at")
+            # While APEX is paused (/pause) the queue waits on purpose
+            paused = bool(await connection.fetchval(
+                "SELECT paused FROM control_state WHERE id = 1"))
             jobs = await connection.fetch(
                 "SELECT apscheduler_id AS id, name, last_result, "
                 "(extract(epoch FROM now() - coalesce(last_run, created_at)) / 60)::int AS minutes "
@@ -180,7 +183,7 @@ async def check_requests(database_url: str, previous: dict, seen: dict) -> dict[
             problems[f"building:{row['key']}"] = (
                 f"{row['key']} has been building for {row['minutes']} minutes")
     waiting = [row for row in rows if row["status"] == "queued" and row["minutes"] >= QUEUED_MAX_MINUTES]
-    if waiting and not building:
+    if waiting and not building and not paused:
         oldest = waiting[0]
         problems[f"queue:{oldest['key']}"] = (
             f"{oldest['key']} has been queued for {oldest['minutes']} minutes "

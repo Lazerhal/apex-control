@@ -175,7 +175,11 @@ def down(level: str) -> str:
     return {"L4": "L3", "L3": "L1", "L2": "L1", "L1": "L1"}[level]
 
 
-def up(level: str) -> str:
+def up(level: str, kind: str | None = None) -> str:
+    """One level up. From L1, a type the master plan puts at L3 or L4 goes back to L3, never
+    to L2, which would skip the confirm code it had."""
+    if level == "L1" and kind and table_level(kind) in ("L3", "L4"):
+        return "L3"
     return LEVELS[min(_rank(level) + 1, len(LEVELS) - 1)]
 
 

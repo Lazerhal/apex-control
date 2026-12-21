@@ -179,11 +179,15 @@ export default function ApprovalsPage() {
       console.error(e);
       setActionError(decisionError(req.key, step, e instanceof ApiError ? e.status : null,
         e instanceof ApiError ? e.detail : null));
-      if (step === 'confirm') forgetCode(req.id); // a failed confirm ends the window
+      // A confirm the API refused ends the window. One that never reached it may not have:
+      // the code is kept, and goes once the request is no longer waiting for it
+      if (step === 'confirm' && e instanceof ApiError) forgetCode(req.id);
     }
-    // Reload either way: a 409 means the request moved on
-    await load();
+    // The buttons come back at once: the reload below can take a while, and the 60 seconds
+    // to confirm keep running meanwhile
     setBusyFor(req.id, false);
+    // Reload either way: a 409 means the request moved on
+    void load();
   };
 
   const togglePause = async () => {
@@ -285,7 +289,8 @@ export default function ApprovalsPage() {
           {shown.map(req => {
             const color = STATUS_COLORS[req.status] || '#6B7280';
             const expanded = open === req.id;
-            const code = codes[req.id];
+            // A code is only good while the request waits for it
+            const code = req.status === 'awaiting_confirm' ? codes[req.id] : undefined;
             const left = code ? secondsLeft(code.expiresAt, now) : 0;
             const isBusy = busy.has(req.id);
             const waitingElsewhere = req.status === 'awaiting_confirm' && !code;
@@ -325,7 +330,9 @@ export default function ApprovalsPage() {
                     <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                       Waiting for its confirm code where it was approved ({secondsLeft(req.confirm_expires_at, now)}s)
                     </span>
-                  ) : canDecide(req) && (rejecting === req.id ? (
+                  ) : null}
+                  {/* Reject stays open while a request waits for its confirm code too */}
+                  {canDecide(req) && (rejecting === req.id ? (
                     <>
                       <input
                         value={rejectNote}
@@ -341,10 +348,12 @@ export default function ApprovalsPage() {
                     </>
                   ) : (
                     <>
-                      <button disabled={isBusy} onClick={() => decide(req, 'approve')}
-                        style={{ ...goodButton, cursor: isBusy ? 'wait' : 'pointer' }}>
-                        {approveLabel(req.level)}
-                      </button>
+                      {req.status === 'pending' && (
+                        <button disabled={isBusy} onClick={() => decide(req, 'approve')}
+                          style={{ ...goodButton, cursor: isBusy ? 'wait' : 'pointer' }}>
+                          {approveLabel(req.level)}
+                        </button>
+                      )}
                       <button disabled={isBusy} onClick={() => { setRejecting(req.id); setRejectNote(''); }}
                         style={{ ...smallButton, cursor: isBusy ? 'wait' : 'pointer' }}>Reject</button>
                     </>

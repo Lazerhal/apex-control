@@ -214,6 +214,34 @@ async def test_newer_requests_are_told_after_many_waiting_ones(bot, client, db):
     assert len(fake.sent) == 1 and new["key"] in fake.sent[0][1]
 
 
+async def test_given_up_notices_are_paged_past(bot, client, monkeypatch):
+    monkeypatch.setattr(bot, "APPROVAL_PAGE", 2)
+    stuck = [await file(client) for _ in range(3)]
+    new = await file(client)
+    watch = bot.ApprovalWatch()
+    watch.sent.update(req["id"] for req in stuck)  # given up earlier, still unnotified
+    fake = FakeBot()
+    await bot.approval_notify_once(fake, watch)
+    assert len(fake.sent) == 1 and new["key"] in fake.sent[0][1]
+
+
+async def test_a_notice_not_recorded_is_recorded_later_not_sent_again(bot, client, monkeypatch):
+    req = await file(client)
+    real = bot.record_notice
+    failing = {"on": True}
+
+    async def record(request_id, message_id):
+        return False if failing["on"] else await real(request_id, message_id)
+    monkeypatch.setattr(bot, "record_notice", record)
+    fake, watch = FakeBot(), bot.ApprovalWatch()
+    await bot.approval_notify_once(fake, watch)
+    assert len(fake.sent) == 1 and req["id"] in watch.unrecorded
+    failing["on"] = False
+    await bot.approval_notify_once(fake, watch)
+    assert len(fake.sent) == 1 and not watch.unrecorded
+    assert (await client.get(f"/api/approvals/{req['key']}")).json()["telegram_message_id"] == "1"
+
+
 async def test_a_suggestion_notice_says_hunter_acts(bot, client):
     req = await file(client, L1)
     fake = FakeBot()
@@ -232,8 +260,13 @@ async def test_the_brief_lists_the_automatic_actions(bot, client, db):
     await db.execute("update approval_requests set created_at = now() - interval '2 days' "
                      "where id = $1::uuid", old["id"])
     lines = await bot.brief_automatic_lines(datetime.now(timezone.utc))
-    assert lines == ["Done automatically since yesterday (1):",
-                     f"{first['key']} Fixed the docs table — undo: restore docs from git"]
+    # Approved is not done: it says how it went once the requester reports it
+    assert lines == ["Approved automatically since yesterday (1):",
+                     f"{first['key']} Fixed the docs table (no result reported yet) — undo: "
+                     "restore docs from git"]
+    await client.post(f"/api/approvals/{first['key']}/outcome", json={"outcome": "ok"})
+    lines = await bot.brief_automatic_lines(datetime.now(timezone.utc))
+    assert lines[1] == f"{first['key']} Fixed the docs table (done) — undo: restore docs from git"
     assert await bot.brief_automatic_lines(datetime(2020, 1, 1, tzinfo=timezone.utc)) != []
 
 

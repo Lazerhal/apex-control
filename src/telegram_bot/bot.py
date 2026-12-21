@@ -210,6 +210,8 @@ MAX_REASON = 500
 # A notice that keeps failing (e.g. Telegram refuses its text) is given up after this many
 # polls, so it cannot hold back the ones after it for long
 MAX_NOTIFY_ATTEMPTS = 20
+APPROVAL_PAGE = 100  # waiting requests read per page by the notice watch
+RECORD_AT_STOP_SECONDS = 5
 
 
 def _api_headers() -> dict:
@@ -677,54 +679,88 @@ class ApprovalWatch:
 
     def __init__(self):
         self.attempts: dict = {}
-        # Sent, but the API did not record it: not sent again while the bot runs
+        # Given up, or sent: not sent again while the bot runs
         self.sent: set = set()
+        # Sent, but the API did not record it yet: id -> Telegram message id, recorded again
+        # on each poll until the API takes it, so a restart does not send it twice
+        self.unrecorded: dict = {}
 
 
 async def approval_notify_once(bot, watch: ApprovalWatch) -> None:
     """Tells Hunter about each waiting request he has not been told about. The API records the
     notice, so a restart does not send it again. One that keeps failing is given up until the
     bot restarts: it stays on /approvals and the dashboard."""
-    waiting = await api_json("GET", "/api/approvals", "fetch the approvals",
-                             # The API's most: given-up ones stay in the answer, so the page is
-                             # wide enough that they do not crowd out new ones
-                             params={"status": "pending", "notified": "false", "limit": 500})
-    for req in waiting:  # oldest first
-        if req["id"] in watch.sent:
-            continue
-        try:
-            sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
-                                          disable_web_page_preview=True)
-        except Exception as e:
-            tries = watch.attempts[req["id"]] = watch.attempts.get(req["id"], 0) + 1
-            if tries < MAX_NOTIFY_ATTEMPTS:
-                logger.warning("Approval notice for %s not sent (%s); trying again",
-                               req["key"], type(e).__name__)
-                continue
-            logger.error("Approval notice for %s given up after %d tries (%s)",
-                         req["key"], tries, type(e).__name__)
-            # Not recorded as told: after a restart it is tried again
-            watch.sent.add(req["id"])
-            watch.attempts.pop(req["id"], None)
-            continue
-        message_id = str(getattr(sent, "message_id", "") or "sent")
-        try:
-            await api_json("POST", f"/api/approvals/{req['id']}/notified", "record the notice",
-                           json={"message_id": message_id})
-        except ApiProblem:
-            logger.warning("Approval notice for %s sent but not recorded", req["key"])
-            watch.sent.add(req["id"])
+    for request_id, message_id in list(watch.unrecorded.items()):
+        if await record_notice(request_id, message_id):
+            watch.unrecorded.pop(request_id, None)
+    after = 0
+    while True:
+        # Page by number: given-up ones stay unnotified in the answer, and are paged past
+        page = await api_json("GET", "/api/approvals", "fetch the approvals",
+                              params={"status": "pending", "notified": "false", "after": after,
+                                      "limit": APPROVAL_PAGE})
+        for req in page:  # oldest first
+            await notify_one(bot, watch, req)
+        if len(page) < APPROVAL_PAGE:
+            return
+        after = page[-1]["number"]
+
+
+async def record_notice(request_id: str, message_id: str) -> bool:
+    try:
+        await api_json("POST", f"/api/approvals/{request_id}/notified", "record the notice",
+                       json={"message_id": message_id})
+    except ApiProblem:
+        return False
+    return True
+
+
+async def notify_one(bot, watch: ApprovalWatch, req: dict) -> None:
+    if req["id"] in watch.sent:
+        return
+    try:
+        sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
+                                      disable_web_page_preview=True)
+    except Exception as e:
+        tries = watch.attempts[req["id"]] = watch.attempts.get(req["id"], 0) + 1
+        if tries < MAX_NOTIFY_ATTEMPTS:
+            logger.warning("Approval notice for %s not sent (%s); trying again",
+                           req["key"], type(e).__name__)
+            return
+        logger.error("Approval notice for %s given up after %d tries (%s)",
+                     req["key"], tries, type(e).__name__)
+        # Not recorded as told: after a restart it is tried again
+        watch.sent.add(req["id"])
         watch.attempts.pop(req["id"], None)
+        return
+    watch.attempts.pop(req["id"], None)
+    # Sent: never sent again by this process; recorded now, or on a later poll, or at shutdown
+    watch.sent.add(req["id"])
+    watch.unrecorded[req["id"]] = str(getattr(sent, "message_id", "") or "sent")
+    if await record_notice(req["id"], watch.unrecorded[req["id"]]):
+        watch.unrecorded.pop(req["id"], None)
+    else:
+        logger.warning("Approval notice for %s sent but not recorded yet", req["key"])
 
 
 async def approval_watch(bot, interval: float = FORGE_POLL_SECONDS):
     watch = ApprovalWatch()
-    while True:
-        try:
-            await approval_notify_once(bot, watch)
-        except Exception as e:
-            logger.warning("Approval notifications: poll failed (%s)", type(e).__name__)
-        await asyncio.sleep(interval)
+    try:
+        while True:
+            try:
+                await approval_notify_once(bot, watch)
+            except Exception as e:
+                logger.warning("Approval notifications: poll failed (%s)", type(e).__name__)
+            await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        # Shutting down: record the notices already sent, so the next start does not send
+        # them again. Bounded, so a stuck API cannot hold the shutdown up
+        for request_id, message_id in list(watch.unrecorded.items()):
+            try:
+                await asyncio.wait_for(record_notice(request_id, message_id), RECORD_AT_STOP_SECONDS)
+            except Exception:  # a timeout too
+                logger.warning("Approval notice for %s sent but not recorded at shutdown", request_id)
+        raise
 
 
 # ── /project, /note and /task ─────────────────────────────────────
@@ -1330,11 +1366,12 @@ async def brief_automatic_lines(now: datetime) -> list[str]:
         if not done:
             return []
         count = len(done) if len(done) <= BRIEF_AUTOMATIC_SHOWN else f"{BRIEF_AUTOMATIC_SHOWN}+"
-        lines = [f"Done automatically since yesterday ({count}):"]
+        # Approved at once when filed: that is not yet done, so each says how it went
+        lines = [f"Approved automatically since yesterday ({count}):"]
         for req in done[:BRIEF_AUTOMATIC_SHOWN]:
             line = f"{req['key']} {one_line(req['title'], 120)}"
-            if req.get("outcome") and req["outcome"] != "ok":
-                line += f" ({req['outcome']})"
+            line += {"ok": " (done)", None: " (no result reported yet)"}.get(
+                req.get("outcome"), f" ({req.get('outcome')})")
             if req.get("undo"):
                 line += f" — undo: {one_line(req['undo'], 120)}"
             lines.append(line)
