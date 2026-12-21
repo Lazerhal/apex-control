@@ -1,0 +1,221 @@
+"""What APEX reads itself, in WSL: the GPU through nvidia-smi, and the CPU, memory and disks of
+the Linux side. Temperatures other than the GPU's, the fans, and Windows' own CPU and memory
+figures come from the Windows side instead (windows.py).
+
+    .venv/bin/python -m src.machine.collect     # print one round of readings; saves nothing
+
+In WSL the CPU and memory figures are WSL's: the share of the CPU WSL uses, and the memory WSL
+was given, not the whole PC's.
+"""
+import argparse
+import asyncio
+import os
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from src.forge_worker.runner import run_command
+from src.machine.sensors import Reading, slug
+
+NVIDIA_SMI_TIMEOUT = 15
+# Where WSL puts nvidia-smi. A systemd service's PATH does not include it
+WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
+GPU_FIELDS = ("index", "name", "utilization.gpu", "memory.used", "memory.total",
+              "temperature.gpu", "fan.speed", "power.draw")
+PROC = Path("/proc")
+
+
+class CollectorError(Exception):
+    """A collector that should work did not. The readings the others took are still saved."""
+
+
+@dataclass(frozen=True)
+class Gpu:
+    """One GPU as nvidia-smi shows it. None: nvidia-smi has no figure for it (in WSL the fan
+    speed often has none). The GPU broker can use the same reading: read_gpus()."""
+    index: int
+    name: str
+    util_pct: float | None
+    vram_used_mb: float | None
+    vram_total_mb: float | None
+    temp_c: float | None
+    fan_pct: float | None
+    power_w: float | None
+
+    @property
+    def vram_used_pct(self) -> float | None:
+        if self.vram_used_mb is None or not self.vram_total_mb:
+            return None
+        return round(100 * self.vram_used_mb / self.vram_total_mb, 1)
+
+    def readings(self) -> list[Reading]:
+        values = {"util_pct": self.util_pct, "vram_used_mb": self.vram_used_mb,
+                  "vram_total_mb": self.vram_total_mb, "vram_used_pct": self.vram_used_pct,
+                  "temp_c": self.temp_c, "fan_pct": self.fan_pct, "power_w": self.power_w}
+        return [Reading(f"gpu{self.index}.{name}", value, "nvidia")
+                for name, value in values.items() if value is not None]
+
+
+def nvidia_smi() -> str | None:
+    """nvidia-smi's path, or None if this machine has none."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    return WSL_NVIDIA_SMI if os.access(WSL_NVIDIA_SMI, os.X_OK) else None
+
+
+def _number(text: str) -> float | None:
+    """A figure from nvidia-smi's CSV: "[N/A]", "[Not Supported]" and the like are none."""
+    try:
+        value = float(text.strip())
+    except ValueError:
+        return None
+    return value
+
+
+def parse_gpus(output: str) -> list[Gpu]:
+    gpus = []
+    for line in output.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) != len(GPU_FIELDS) or not parts[0].isdigit():
+            continue
+        numbers = [_number(part) for part in parts[2:]]
+        gpus.append(Gpu(int(parts[0]), parts[1], *numbers))
+    return gpus
+
+
+async def read_gpus() -> list[Gpu]:
+    """Every GPU's readings now. [] on a machine without nvidia-smi; CollectorError if it is
+    there and fails."""
+    command = nvidia_smi()
+    if command is None:
+        return []
+    result = await run_command(
+        [command, f"--query-gpu={','.join(GPU_FIELDS)}", "--format=csv,noheader,nounits"],
+        cwd="/", timeout=NVIDIA_SMI_TIMEOUT)
+    if not result.ok:
+        # Its output is not passed on: an error message is no reading
+        raise CollectorError(f"nvidia-smi failed (exit code {result.code})")
+    gpus = parse_gpus(result.out)
+    if not gpus:
+        raise CollectorError("nvidia-smi answered with no GPU")
+    return gpus
+
+
+# ── The Linux side ────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class CpuTimes:
+    busy: int
+    total: int
+
+
+def parse_cpu_times(stat: str) -> CpuTimes | None:
+    """The first line of /proc/stat: the time all CPUs spent, in clock ticks."""
+    for line in stat.splitlines():
+        if line.startswith("cpu "):
+            ticks = [int(part) for part in line.split()[1:9]]
+            idle = ticks[3] + ticks[4]  # idle and iowait
+            return CpuTimes(busy=sum(ticks) - idle, total=sum(ticks))
+    return None
+
+
+def cpu_util(before: CpuTimes | None, now: CpuTimes | None) -> float | None:
+    """The share of CPU time spent busy between two looks, so over the last minute when the job
+    runs every minute."""
+    if before is None or now is None or now.total <= before.total:
+        return None
+    return round(100 * (now.busy - before.busy) / (now.total - before.total), 1)
+
+
+def parse_meminfo(text: str) -> dict[str, float]:
+    """MB of memory and swap in total and in use. In use leaves out what the kernel can give back
+    at once (MemAvailable), as free does."""
+    kb = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            kb[name] = int(parts[0])
+    readings = {}
+    if kb.get("MemTotal") and "MemAvailable" in kb:
+        used = kb["MemTotal"] - kb["MemAvailable"]
+        readings.update({"mem.total_mb": kb["MemTotal"] / 1024, "mem.used_mb": used / 1024,
+                         "mem.used_pct": 100 * used / kb["MemTotal"]})
+    if kb.get("SwapTotal") and "SwapFree" in kb:
+        readings["swap.used_pct"] = 100 * (kb["SwapTotal"] - kb["SwapFree"]) / kb["SwapTotal"]
+    return {name: round(value, 1) for name, value in readings.items()}
+
+
+class LinuxCollector:
+    """CPU, memory and disks. Keeps the CPU times from its last look: the first look has no CPU
+    figure yet."""
+
+    def __init__(self, proc: Path = PROC):
+        self.proc = proc
+        self.cpu_before: CpuTimes | None = None
+
+    def read(self, disks: list[str]) -> list[Reading]:
+        values: dict[str, float] = {}
+        now = parse_cpu_times((self.proc / "stat").read_text())
+        if (util := cpu_util(self.cpu_before, now)) is not None:
+            values["cpu.util_pct"] = util
+        self.cpu_before = now
+        load = (self.proc / "loadavg").read_text().split()
+        values["cpu.load_1m"] = float(load[0])
+        values.update(parse_meminfo((self.proc / "meminfo").read_text()))
+        for path in disks:
+            try:
+                usage = shutil.disk_usage(path)
+            except OSError:
+                continue  # a drive that is not there now (an unplugged one) is left out
+            name = f"disk.{slug(path)}"
+            values[f"{name}.used_pct"] = round(100 * usage.used / usage.total, 1) if usage.total else 0.0
+            values[f"{name}.free_gb"] = round(usage.free / 1024 ** 3, 1)
+        return [Reading(sensor, value, "linux") for sensor, value in values.items()]
+
+
+_linux = LinuxCollector()
+
+
+async def collect(disks: list[str]) -> tuple[list[Reading], list[str]]:
+    """One round of readings, and what went wrong. A collector that fails leaves out only its
+    own readings."""
+    readings, problems = [], []
+    try:
+        readings += await asyncio.to_thread(_linux.read, disks)
+    except (OSError, ValueError, IndexError) as e:
+        problems.append(f"the Linux readings failed ({type(e).__name__})")
+    try:
+        for gpu in await read_gpus():
+            readings += gpu.readings()
+    except CollectorError as e:
+        problems.append(str(e))
+    return readings, problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m src.machine.collect",
+                                     description="Print one round of machine readings.")
+    parser.add_argument("--disk", action="append", default=None,
+                        help="a disk to read (default: MACHINE_DISKS)")
+    args = parser.parse_args(argv)
+    from src.machine.sensors import unit_of
+    disks = args.disk
+    if disks is None:
+        from src.config import get_settings
+        disks = get_settings().machine_disk_list
+    # A first look for the CPU figure to compare with
+    _linux.read([])
+    time.sleep(1)
+    readings, problems = asyncio.run(collect(disks))
+    for reading in sorted(readings, key=lambda r: r.sensor):
+        print(f"{reading.sensor:28} {reading.value:>10g} {unit_of(reading.sensor):4} {reading.source}")
+    for problem in problems:
+        print(f"Problem: {problem}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

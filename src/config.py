@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     # a day, hand runs included; 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
     grok_reviews_per_day: int = Field(20, ge=0)
+    # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
+    # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
+    machine_monitor: bool = True
+    machine_alerts: bool = True
+    # The disks to read, as paths, comma separated (e.g. "/,/mnt/f")
+    machine_disks: str = "/"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -86,6 +92,11 @@ class Settings(BaseSettings):
                 raise ValueError("MORNING_BRIEF_TIME must be a time as HH:MM, e.g. 07:00, or empty")
             value = f"{int(hour):02d}:{minute}"
         return value
+
+    @property
+    def machine_disk_list(self) -> list[str]:
+        return list(dict.fromkeys(path.strip() for path in self.machine_disks.split(",")
+                                  if path.strip()))
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,

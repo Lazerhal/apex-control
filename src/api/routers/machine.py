@@ -1,0 +1,89 @@
+"""The Machine page's data: the latest readings, their history, alerts, and readings sent in by
+the Windows side. How they are taken and kept: src/machine.
+"""
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.api.schemas import (
+    MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
+    MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
+    MachineSourceState)
+from src.db.models import MachineAlert
+from src.db.session import get_db
+from src.machine import alerts, store, windows
+from src.machine.sensors import SOURCES, unit_of
+
+router = APIRouter(prefix="/api/machine", tags=["machine"])
+
+# A source counts as connected with a reading this recent (they come once a minute)
+CONNECTED_WITHIN = timedelta(minutes=5)
+MAX_SENSORS = 20
+MAX_HOURS = store.HOURLY_DAYS * 24
+
+
+@router.get("/now", response_model=MachineNowResponse)
+async def machine_now(db: AsyncSession = Depends(get_db)):
+    """The newest reading of each sensor from the last day, whether each source is sending, and
+    the open alerts."""
+    latest = await store.latest(db)
+    seen = await store.last_seen(db)
+    moment = store.now()
+    open_alerts = await db.scalars(select(MachineAlert).where(MachineAlert.ended_at.is_(None))
+                                   .order_by(MachineAlert.started_at.desc()))
+    return MachineNowResponse(
+        sensors=[MachineReadingNow(sensor=r.sensor, value=r.value, unit=unit_of(r.sensor),
+                                   source=r.source, taken_at=r.taken_at) for r in latest],
+        sources=[MachineSourceState(
+            source=source, last_seen=seen.get(source),
+            connected=source in seen and moment - seen[source] <= CONNECTED_WITHIN)
+            for source in SOURCES],
+        alerts=list(open_alerts))
+
+
+@router.get("/history", response_model=MachineHistoryResponse)
+async def machine_history(sensor: list[MachineSensor] = Query(..., max_length=MAX_SENSORS),
+                          hours: int = Query(24, ge=1, le=MAX_HOURS),
+                          db: AsyncSession = Depends(get_db)):
+    """Each sensor named (sensor=gpu0.temp_c&sensor=cpu.util_pct) over the last hours, as at most
+    about 360 points of average, lowest and highest. Up to 7 days from every reading, beyond that
+    from the hourly rows (up to 180 days)."""
+    names = list(dict.fromkeys(sensor))
+    step, resolution, points = await store.history(db, names, hours)
+    return MachineHistoryResponse(
+        hours=hours, step_seconds=step, resolution=resolution,
+        series=[MachineSeries(sensor=name, unit=unit_of(name), points=[
+            MachinePoint(start=start, avg=avg, min=low, max=high)
+            for start, avg, low, high in points[name]]) for name in names])
+
+
+@router.get("/alerts", response_model=list[MachineAlertItem])
+async def machine_alerts(include_ended: bool = True, limit: int = Query(50, ge=1, le=500),
+                         db: AsyncSession = Depends(get_db)):
+    """Alerts, newest first: open ones and, unless include_ended is false, ended ones too (kept
+    for 180 days)."""
+    query = select(MachineAlert)
+    if not include_ended:
+        query = query.where(MachineAlert.ended_at.is_(None))
+    return list(await db.scalars(
+        query.order_by(MachineAlert.started_at.desc(), MachineAlert.id).limit(limit)))
+
+
+@router.get("/rules", response_model=list[MachineRuleItem])
+async def machine_rules():
+    """The alert rules in force: when each starts and ends."""
+    return alerts.rules_summary()
+
+
+@router.post("/readings", response_model=MachineReadingsStored, status_code=201)
+async def add_readings(data: MachineReadingsIn, db: AsyncSession = Depends(get_db)):
+    """Readings from the Windows side (Morpheus, with LibreHardwareMonitor): CPU and board
+    temperatures, fans, and Windows' own CPU and memory figures. See src/machine/windows.py."""
+    try:
+        readings = windows.readings_from([(r.sensor, r.value) for r in data.readings],
+                                         data.taken_at, store.now())
+    except windows.Rejected as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return MachineReadingsStored(stored=await store.save(db, readings))

@@ -1,0 +1,71 @@
+"""What the Windows side sends in: the readings APEX can't take from WSL.
+
+WSL sees the GPU (nvidia-smi) but not the CPU's temperature, the fans, the motherboard or
+Windows' own CPU and memory figures. Those come from LibreHardwareMonitor on Windows, through the
+Windows agent (Morpheus), which is not built yet. Until it is, nothing sends them: the Machine page
+shows the Windows source as not connected, and the alert rules for its sensors stay quiet.
+
+The agent sends them with POST /api/machine/readings (X-Bot-Auth, like Austin), about once a
+minute:
+
+    {"source": "windows", "taken_at": "2026-12-21T21:30:00Z",
+     "readings": [{"sensor": "cpu.temp_c", "value": 61.5}, {"sensor": "fan.cpu_fan.rpm", "value": 980}]}
+
+taken_at is optional (default: when it arrives) and must be within MAX_SKEW of APEX's clock. The
+names follow src/machine/sensors.py. EXPECTED lists the ones the alert rules and the Machine page
+look for; anything else that fits the pattern is kept too.
+"""
+
+from datetime import datetime, timedelta
+
+from src.machine.sensors import Reading, slug, valid_name, valid_value
+
+SOURCE = "windows"
+
+EXPECTED = {
+    "cpu.temp_c": "CPU package temperature",
+    "cpu.power_w": "CPU package power",
+    "host.cpu.util_pct": "Windows' CPU use, all of it (WSL's own is cpu.util_pct)",
+    "host.mem.used_pct": "Windows' memory use",
+    "gpu0.hotspot_c": "GPU hot spot temperature (nvidia-smi only has the core)",
+    "gpu0.fan.rpm": "GPU fan speed, where WSL's nvidia-smi has none",
+    "board.temp_c": "Motherboard temperature",
+    "fan.<name>.rpm": "Each fan LibreHardwareMonitor shows, named with fan_name()",
+    "drive.<letter>.temp_c": "Each drive's temperature, e.g. drive.c.temp_c",
+}
+
+# How far a reading's own time may be from APEX's clock
+MAX_SKEW = timedelta(minutes=10)
+# Readings in one request
+MAX_READINGS = 200
+
+
+class Rejected(ValueError):
+    pass
+
+
+def fan_name(label: str) -> str:
+    """The sensor name for a fan LibreHardwareMonitor shows as label ("CPU Fan #1" is
+    fan.cpu_fan_1.rpm)."""
+    return f"fan.{slug(label)}.rpm"
+
+
+def readings_from(items: list[tuple[str, float]], taken_at: datetime | None,
+                  moment: datetime) -> list[Reading]:
+    """The readings of one request from the Windows side, checked. Raises Rejected."""
+    if taken_at is not None and abs(taken_at - moment) > MAX_SKEW:
+        raise Rejected("taken_at is more than 10 minutes from APEX's clock")
+    if len(items) > MAX_READINGS:
+        raise Rejected(f"at most {MAX_READINGS} readings at once")
+    seen = set()
+    readings = []
+    for sensor, value in items:
+        if not valid_name(sensor):
+            raise Rejected(f"not a sensor name: {sensor[:100]!r}")
+        if not valid_value(value):
+            raise Rejected(f"{sensor}: not a usable value")
+        if sensor in seen:
+            raise Rejected(f"{sensor} is in the list twice")
+        seen.add(sensor)
+        readings.append(Reading(sensor, float(value), SOURCE, taken_at or moment))
+    return readings
