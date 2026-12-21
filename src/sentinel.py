@@ -55,7 +55,8 @@ COMMAND_TIMEOUT = 20
 RESTART_TIMEOUT = 150
 SETTLE_SECONDS = 10        # a service that crashes again right away does so within this
 CHECK_EVERY = 5
-COME_BACK_SECONDS = 60
+# After this it counts as failed, which drops the level: generous, as both start in seconds
+COME_BACK_SECONDS = 120
 COOLDOWN_SECONDS = 6 * 3600
 # No restart starts after this long: the round must end within the supervisor unit's
 # TimeoutStartSec (1800), and then send Austin's message
@@ -65,9 +66,11 @@ NOT_ALLOWED = re.compile(r"access denied|authentication (is )?required|not autho
 DEPLOY_PROGRAM = "apex-deploy"
 CGROUPS = Path("/sys/fs/cgroup/system.slice")
 SUPERVISOR = "apex-supervisor"
-# Written by the drill: Sentinel is on for that one service until then, also while
-# SENTINEL_RESTART is off
+# Written by the drill: Sentinel is on for the dashboard until then, also while SENTINEL_RESTART is
+# off. Only the dashboard: anyone who can write the file can already stop the dashboard, and
+# Sentinel only restarts it when it is stuck
 DRILL_FILE = Path.home() / ".local/state/apex/sentinel-drill.json"
+DRILL_UNIT = "apex-dashboard"
 DRILL_SECONDS = 1800
 
 
@@ -103,13 +106,13 @@ def deploy_running() -> bool:
 
 
 def allowed_units() -> tuple[str, ...]:
-    """What Sentinel may restart now: all four once it is on, else the drill's one service."""
+    """What Sentinel may restart now: all four once it is on, else the dashboard during a drill."""
     if get_settings().sentinel_restart:
         return RESTARTABLE
     try:
         drill = json.loads(DRILL_FILE.read_text())
-        if drill["unit"] in RESTARTABLE and time.time() < float(drill["until"]):
-            return (drill["unit"],)
+        if drill["unit"] == DRILL_UNIT and time.time() < float(drill["until"]):
+            return (DRILL_UNIT,)
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return ()
@@ -155,9 +158,12 @@ async def _locked(db, req):
                              .with_for_update())).scalar_one()
 
 
-async def restart(unit: str, why: str, label: str, starting=lambda: None) -> tuple[str, bool]:
-    """Files the request and, at L4, restarts the service; starting() is called right before.
-    Returns the line for Austin's message and whether the service is back."""
+async def restart(unit: str, why: str, label: str, starting=lambda: None,
+                  not_run=lambda: None) -> tuple[str, bool]:
+    """Files the request and, at L4, restarts the service: starting() is called right before
+    systemctl, not_run() if polkit refused it. Returns the line for Austin's message and whether
+    the service is back. No database session stays open during the restart: the request is
+    saved first, its outcome in a session of its own."""
     from src import approvals
     from src.db.session import AsyncSessionLocal
     seen = f"{label} ({unit}) {WHY[why]}"
@@ -174,26 +180,28 @@ async def restart(unit: str, why: str, label: str, starting=lambda: None) -> tup
                        else f"its restarts wait for your OK now ({req.level})")
             return (f"{seen}. Sentinel did not restart it: {because}. To restart it yourself: "
                     f"sudo systemctl restart {unit}"), False
-        try:
-            starting()
-            result = await run_command(["systemctl", "--no-ask-password", "restart", unit],
-                                       cwd="/", timeout=RESTART_TIMEOUT)
-            if not result.ok and NOT_ALLOWED.search(result.err + result.out):
-                # Not Sentinel's failure: the root step is missing. No outcome, so no drop
-                logger.error("Not allowed to restart %s: the polkit rule is not in place", unit)
-                return (f"{seen}, but Sentinel may not restart it: the polkit rule "
-                        f"(infra/polkit/50-apex-sentinel.rules) is not in place. {name} has no "
-                        "result"), False
-            if not result.ok:
-                # A timeout too: systemd may still be stopping it. What counts is whether it is back
-                logger.error("systemctl restart %s: %s", unit, result.message())
-            back = await came_back(unit)
-            await approvals.record_outcome(db, await _locked(db, req), "ok" if back else "failed",
-                                           "sentinel")
-        except Exception as e:
-            logger.error("Sentinel's restart of %s went wrong: %s", unit, type(e).__name__)
-            return (f"{seen}. Something went wrong while Sentinel restarted it ({name} has no "
-                    "result): check that it runs"), False
+    try:
+        starting()
+        result = await run_command(["systemctl", "--no-ask-password", "restart", unit],
+                                   cwd="/", timeout=RESTART_TIMEOUT)
+        if not result.ok and NOT_ALLOWED.search(result.err + result.out):
+            # Not Sentinel's failure: the root step is missing. No outcome, so no drop
+            logger.error("Not allowed to restart %s: the polkit rule is not in place", unit)
+            not_run()
+            return (f"{seen}, but Sentinel may not restart it: the polkit rule "
+                    f"(infra/polkit/50-apex-sentinel.rules) is not in place. {name} has no "
+                    "result"), False
+        if not result.ok:
+            # A timeout too: systemd may still be stopping it. What counts is whether it is back
+            logger.error("systemctl restart %s: %s", unit, result.message())
+        back = await came_back(unit)
+        async with AsyncSessionLocal() as db:
+            await approvals.record_outcome(db, await _locked(db, req),
+                                           "ok" if back else "failed", "sentinel")
+    except Exception as e:
+        logger.error("Sentinel's restart of %s went wrong: %s", unit, type(e).__name__)
+        return (f"{seen}. Something went wrong while Sentinel restarted it ({name} has no "
+                "result): check that it runs"), False
     if back:
         return f"{seen}. Sentinel restarted it and it is back ({name})", True
     return f"{seen}. Sentinel restarted it, but it is not back ({name}): it needs a look", False
@@ -232,8 +240,13 @@ async def act(problems: dict[str, str], seen: dict, previous: dict, labels: dict
                 # Kept before the restart: a round stopped halfway must not restart it again
                 last[unit] = time.time()
                 remember(dict(last))
+
+            def not_run(unit=unit):
+                # Refused by polkit: nothing was restarted, so the next round may try
+                last.pop(unit, None)
+                remember(dict(last))
             try:
-                line, back = await restart(unit, why, label, starting)
+                line, back = await restart(unit, why, label, starting, not_run)
             except Exception as e:  # filing the request failed: nothing was restarted
                 logger.error("Sentinel could not file a restart of %s: %s", unit, type(e).__name__)
                 line, back = (f"{label} ({unit}) {WHY[why]}. Sentinel could not file its restart "
@@ -264,7 +277,7 @@ def signal_all(pids: list[int], sig: int) -> list[int]:
     return reached
 
 
-async def drill(unit: str = "apex-dashboard") -> int:
+async def drill(unit: str = DRILL_UNIT) -> int:
     """Freezes the service (SIGSTOP: it keeps running but answers nothing), starts one
     supervisor round with Sentinel on for this service, and checks the result. The frozen
     processes are let go at the end whatever happened."""
@@ -282,6 +295,9 @@ async def drill(unit: str = "apex-dashboard") -> int:
         print("A supervisor round is running: try again in a few minutes")
         return 1
     pids = processes(unit)
+    if not pids:
+        print(f"{unit} has no processes to freeze: no drill")
+        return 1
     DRILL_FILE.parent.mkdir(parents=True, exist_ok=True)
     DRILL_FILE.write_text(json.dumps({"unit": unit, "until": time.time() + DRILL_SECONDS}))
     frozen = []
@@ -289,6 +305,9 @@ async def drill(unit: str = "apex-dashboard") -> int:
         print(f"{datetime.now():%H:%M:%S} Freezing {unit} ({len(pids)} processes), then "
               "starting a supervisor round. It takes a few minutes")
         frozen = signal_all(pids, signal.SIGSTOP)
+        if len(frozen) != len(pids):
+            print(f"Could freeze only {len(frozen)} of {len(pids)} processes: no drill")
+            return 1
         # The round runs in its own service, where the polkit rule lets it restart
         result = await run_command(["systemctl", "--no-ask-password", "start", SUPERVISOR],
                                    cwd="/", timeout=DRILL_SECONDS)
@@ -296,7 +315,8 @@ async def drill(unit: str = "apex-dashboard") -> int:
         signal_all(frozen, signal.SIGCONT)  # the old processes, if they are still there
         DRILL_FILE.unlink(missing_ok=True)
     state, _ = await unit_state(unit)
-    restarted = set(pids).isdisjoint(processes(unit))
+    # Every frozen process gone means systemd restarted it: nothing else ends them
+    restarted = set(frozen).isdisjoint(processes(unit))
     ok = result.ok and state == "active" and restarted and await answers(url)
     if not result.ok:
         print(f"The supervisor round did not run as it should: {result.message()}")
@@ -310,13 +330,12 @@ async def drill(unit: str = "apex-dashboard") -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m src.sentinel")
     sub = parser.add_subparsers(dest="command", required=True)
-    one = sub.add_parser("drill", help="freeze a service and check that Sentinel restarts it")
-    one.add_argument("--unit", choices=sorted(PAGES), default="apex-dashboard")
-    args = parser.parse_args(argv)
+    sub.add_parser("drill", help="freeze the dashboard and check that Sentinel restarts it")
+    parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     from src import log_safety
     log_safety.install()
-    return asyncio.run(drill(args.unit))
+    return asyncio.run(drill())
 
 
 if __name__ == "__main__":

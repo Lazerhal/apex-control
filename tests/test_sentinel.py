@@ -181,9 +181,15 @@ async def test_the_drill_turns_it_on_for_its_one_service(world, monkeypatch):  #
             "it and it is back") in message
     assert "• Austin is not running (apex-bot: failed)" in message
 
-    # Not after its time
-    sentinel.DRILL_FILE.write_text(json.dumps({"unit": "apex-api", "until": time.time() - 1}))
+    # Never for another service, and not after its time
+    sentinel.DRILL_FILE.write_text(json.dumps({"unit": "apex-api", "until": time.time() + 60}))
     world.pages[sentinel.PAGES["apex-api"]] = None
+    await world.round()
+    sentinel.DRILL_FILE.write_text(json.dumps({"unit": "apex-dashboard", "until": time.time() - 1}))
+    world.pages[DASHBOARD] = None
+    state = json.loads(world.state_file.read_text())
+    state["sentinel"] = {}
+    world.state_file.write_text(json.dumps(state))
     await world.round()
     assert world.restarted() == ["apex-dashboard"]
 
@@ -198,6 +204,22 @@ async def test_without_the_polkit_rule_nothing_drops(on, db):
     [req] = await requests(db)
     assert req["outcome"] is None
     assert await level(db) == "L4"
+
+    # Nothing was restarted, so no 6-hour wait: once the rule is in place, the next round does it
+    on.restart_refused = False
+    [message] = await on.round()
+    assert on.restarted() == ["apex-bot", "apex-bot"]
+    assert "Sentinel restarted it and it is back" in message
+
+
+async def test_a_stuck_dashboard_that_stays_stuck(on, db):
+    # Its page keeps failing after the restart (the fake pages, not the real dashboard, answer)
+    on.pages[DASHBOARD] = None
+    on.stays_broken = ["apex-dashboard"]
+    [_, message] = await on.round()
+    assert "Sentinel restarted it, but it is not back" in message
+    [req] = await requests(db)
+    assert req["outcome"] == "failed"
 
 
 @pytest.mark.parametrize("unit, state", [
@@ -270,7 +292,7 @@ async def test_a_page_whose_check_failed_is_not_stuck(on, monkeypatch):
 async def test_the_restart_time_is_kept_before_the_restart(on, monkeypatch):
     on.units["apex-bot"] = {"ActiveState": "failed"}
 
-    async def killed(unit, why, label, starting):
+    async def killed(unit, why, label, starting, not_run):
         starting()
         raise SystemExit("the round was stopped")
     monkeypatch.setattr(sentinel, "restart", killed)
