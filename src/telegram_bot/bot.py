@@ -878,6 +878,8 @@ def sent_at(mail: dict) -> datetime | None:
 
 def brief_email_lines(emails: list[dict], now: datetime) -> list[str]:
     # The Date header is the sender's: one far in the future is not believed
+    # In UTC: in one zone Python adds wall-clock hours, 23 or 25 across a clock change
+    now = now.astimezone(timezone.utc)
     since, until = now - timedelta(hours=BRIEF_EMAIL_HOURS), now + timedelta(minutes=10)
     new = [m for m in emails if (sent := sent_at(m)) and since <= sent <= until]
     # All of the newest INBOX_SIZE are new: there may be more
@@ -998,7 +1000,8 @@ async def send_morning_brief(bot) -> None:
 
 def next_brief(clock_time: str, after: datetime) -> datetime:
     """The next time the brief is due after `after`, in UTC."""
-    return (after + timedelta(seconds=seconds_until(clock_time, after))).astimezone(timezone.utc)
+    # In UTC, for the same reason as in seconds_until
+    return after.astimezone(timezone.utc) + timedelta(seconds=seconds_until(clock_time, after))
 
 
 async def morning_brief_loop(bot, clock_time: str, step: float = 60):
@@ -1011,16 +1014,21 @@ async def morning_brief_loop(bot, clock_time: str, step: float = 60):
         if left > 0:
             await asyncio.sleep(min(left, step))
             continue
-        if -left <= BRIEF_LATE_SECONDS:
-            try:
-                await send_morning_brief(bot)
-            except Exception as e:
-                logger.error("Morning brief failed: %s", type(e).__name__)
-        else:
+        if -left > BRIEF_LATE_SECONDS:
             logger.warning("Morning brief skipped: %.0f minutes late (the PC was asleep?)",
                            -left / 60)
+            # The first time after the last one that can still be sent: today's, if it was
+            # missed by less than BRIEF_LATE_SECONDS
+            oldest = now.astimezone(timezone.utc) - timedelta(seconds=BRIEF_LATE_SECONDS)
+            due = next_brief(clock_time, oldest.astimezone(local_zone()))
+            continue
+        try:
+            await send_morning_brief(bot)
+        except Exception as e:
+            logger.error("Morning brief failed: %s", type(e).__name__)
         # From the time it was due: a clock that steps back a little does not send it twice
-        due = next_brief(clock_time, max(datetime.now(local_zone()), due.astimezone(local_zone())))
+        after = max(datetime.now(timezone.utc), due)
+        due = next_brief(clock_time, after.astimezone(local_zone()))
 
 
 @owner_only

@@ -1,6 +1,6 @@
 """Austin's morning brief: today's calendar, new emails, tasks and document scores."""
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -236,6 +236,35 @@ async def test_a_pc_that_slept_through_the_morning_skips_that_brief(bot, monkeyp
         return seconds
     sent = await run_loop(bot, monkeypatch, start, sleeps, until=start + timedelta(days=2, hours=1))
     assert [(s.day, s.hour) for s in sent] == [(10, 7)]
+
+
+@pytest.mark.parametrize("start", [datetime(2026, 3, 7, 6, 0, tzinfo=CHICAGO),
+                                   datetime(2026, 10, 31, 6, 0, tzinfo=CHICAGO)])
+async def test_the_loop_keeps_the_time_across_clock_changes(bot, monkeypatch, start):
+    until = (start.astimezone(timezone.utc) + timedelta(days=2, hours=2)).astimezone(CHICAGO)
+    sent = await run_loop(bot, monkeypatch, start, lambda seconds, now: seconds, until=until)
+    assert [(s.date(), s.hour, s.minute) for s in sent] == [
+        (start.date() + timedelta(days=n), 7, 0) for n in range(3)]
+
+
+async def test_a_pc_asleep_for_a_whole_day_still_sends_todays_brief(bot, monkeypatch):
+    start = datetime(2026, 12, 8, 23, 0, tzinfo=CHICAGO)
+
+    def sleeps(seconds, now):  # asleep from 1:00 on the 9th to 7:02 on the 10th
+        if now.astimezone(CHICAGO).replace(tzinfo=None) == datetime(2026, 12, 9, 1, 0):
+            return seconds + 30 * 3600 + 60
+        return seconds
+    sent = await run_loop(bot, monkeypatch, start, sleeps, until=start + timedelta(days=2, hours=1))
+    # The 9th's brief is skipped; the 10th's goes, 2 minutes late, and only once
+    assert [(s.day, s.hour, s.minute) for s in sent] == [(10, 7, 2)]
+
+
+def test_the_email_window_is_24_real_hours_across_a_clock_change(bot):
+    now = datetime(2026, 3, 8, 7, 0, tzinfo=CHICAGO)  # CDT; a day before was CST
+    recent = mail("A <a@example.com>", "23.5 hours old", "Sat, 07 Mar 2026 06:30:00 -0600")
+    old = mail("B <b@example.com>", "24.5 hours old", "Sat, 07 Mar 2026 05:30:00 -0600")
+    assert bot.brief_email_lines([recent, old], now) == ["Email, last 24 hours (1):",
+                                                         "• A — 23.5 hours old"]
 
 
 async def test_a_brief_a_little_late_still_goes(bot, monkeypatch):
