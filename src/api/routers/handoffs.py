@@ -7,7 +7,8 @@ from src.api.dependencies import require_project
 from src.api.schemas import HandoffCreate, HandoffResponse
 from src.events import emit
 from src.scribe.handoff import write_handoff
-from datetime import datetime, date, timezone
+from src.scribe.store import zone
+from datetime import datetime, timezone
 import uuid
 
 router = APIRouter(prefix="/api/projects/{project_id}/handoffs", tags=["handoffs"])
@@ -24,7 +25,9 @@ async def list_handoffs(project_id: uuid.UUID, db: AsyncSession = Depends(get_db
 @router.post("", response_model=HandoffResponse, status_code=status.HTTP_201_CREATED)
 async def create_handoff(project_id: uuid.UUID, data: HandoffCreate, db: AsyncSession = Depends(get_db)):
     await require_project(db, project_id, lock=True)
-    handoff = Handoff(project_id=project_id, session_date=date.today(), **data.model_dump())
+    # The day in APEX's time zone, as for automatic handoffs; not the machine's (UTC on CI)
+    handoff = Handoff(project_id=project_id, session_date=datetime.now(zone()).date(),
+                      **data.model_dump())
     db.add(handoff)
     sync = await db.execute(select(DocSyncState).where(DocSyncState.project_id == project_id))
     sync_state = sync.scalar_one_or_none()
