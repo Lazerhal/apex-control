@@ -17,7 +17,7 @@ export type BoardTask = {
   type: string;
   estimated_effort: string | null;
   assigned_to: string | null;
-  status: string;
+  status: string | null; // null counts as unfinished
   created_at: string;
   parent_task_id: string | null;
   blocked_by: string[] | null;
@@ -44,7 +44,7 @@ export function priorityRank(priority: string): number {
 }
 
 export function isFinished(task: Pick<BoardTask, 'status'>): boolean {
-  return FINISHED_STATUSES.includes(task.status);
+  return task.status !== null && FINISHED_STATUSES.includes(task.status);
 }
 
 // Blocked by status, or still waiting on something it names, while not finished
@@ -112,16 +112,37 @@ export function projectOptions(tasks: BoardTask[]): string[] {
   return Array.from(new Set(tasks.map(t => projectLabel(t.project)))).sort();
 }
 
+export type ProjectChoice = { label: string; key: string | null };
+
+// One filter chip per live project, from the projects list, so a project shows even when
+// none of its tasks is loaded. Only a project with a key can be filtered by the API.
+export function projectChoices(projects: { key?: string | null; apex_id: string }[]): ProjectChoice[] {
+  const seen = new Map<string, ProjectChoice>();
+  for (const p of projects) {
+    const label = p.key || p.apex_id;
+    if (!seen.has(label)) seen.set(label, { label, key: p.key || null });
+  }
+  return Array.from(seen.values()).sort((a, b) => a.label.localeCompare(b.label));
+}
+
 // The priorities present, most urgent first
 export function priorityOptions(tasks: BoardTask[]): string[] {
   return Array.from(new Set(tasks.map(t => t.priority)))
     .sort((a, b) => priorityRank(a) - priorityRank(b) || a.localeCompare(b));
 }
 
-// The query string for GET /api/tasks
-export function taskQuery(params: { includeFinished?: boolean; limit?: number }): string {
+// The query string for GET /api/tasks. project is a project key such as APX; 'all' or
+// nothing leaves that filter off.
+export function taskQuery(params: {
+  includeFinished?: boolean;
+  limit?: number;
+  project?: string | null;
+  priority?: string;
+}): string {
   const q = new URLSearchParams();
   if (params.includeFinished) q.set('include_finished', 'true');
+  if (params.project && params.project !== 'all') q.set('project', params.project);
+  if (params.priority && params.priority !== 'all') q.set('priority', params.priority);
   if (params.limit) q.set('limit', String(params.limit));
   const s = q.toString();
   return s ? `?${s}` : '';

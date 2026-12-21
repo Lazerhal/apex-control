@@ -132,4 +132,32 @@ describe('options and query', () => {
     assert.equal(tasks.taskQuery({ includeFinished: true, limit: 500 }), '?include_finished=true&limit=500');
     assert.equal(tasks.taskQuery({ limit: 50 }), '?limit=50');
   });
+  test('the query sends the project key and priority unless they are all', () => {
+    assert.equal(tasks.taskQuery({ project: 'APX', priority: 'high', limit: 10 }),
+      '?project=APX&priority=high&limit=10');
+    assert.equal(tasks.taskQuery({ project: 'all', priority: 'all' }), '');
+    assert.equal(tasks.taskQuery({ project: null }), '');
+  });
+  test('project choices come from the projects list, keyed where a key exists', () => {
+    const choices = tasks.projectChoices([
+      { key: 'GGD', apex_id: 'CONT-001' },
+      { key: null, apex_id: 'PROD-002' },
+      { key: 'APX', apex_id: 'SAAS-001' },
+      { apex_id: 'INFRA-001' },
+    ]);
+    assert.deepEqual(choices, [
+      { label: 'APX', key: 'APX' },
+      { label: 'GGD', key: 'GGD' },
+      { label: 'INFRA-001', key: null },
+      { label: 'PROD-002', key: null },
+    ]);
+  });
+});
+
+describe('a task with no status', () => {
+  test('is unfinished and not blocked', () => {
+    assert.equal(tasks.isFinished(task(1, { status: null })), false);
+    assert.equal(tasks.isBlocked(task(1, { status: null })), false);
+    assert.equal(tasks.countTasks([task(1, { status: null })]).open, 1);
+  });
 });

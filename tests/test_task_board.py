@@ -41,13 +41,16 @@ async def test_lists_every_project_with_its_project(client):
     assert by_title["a"]["apex_task_id"] == "T-001"
 
 
-async def test_most_urgent_first_then_newest(client, project):
+async def test_most_urgent_first_then_newest(client, project, db):
     await new_task(client, project, title="low", priority="low")
     await new_task(client, project, title="old high", priority="high")
     await new_task(client, project, title="odd", priority="someday")
     await new_task(client, project, title="new high", priority="high")
     await new_task(client, project, title="critical", priority="critical")
     await new_task(client, project, title="medium")
+    # Set apart explicitly, so the order cannot fall back to the ids
+    await db.execute("update tasks set created_at = now() - interval '1 day' where title = 'old high'")
+    await db.execute("update tasks set created_at = now() where title = 'new high'")
     assert await titles(client) == ["critical", "new high", "old high", "medium", "low", "odd"]
 
 
@@ -84,6 +87,14 @@ async def test_filters_by_priority_and_project_key(client):
     # Lower case keys are accepted
     assert sorted(await titles(client, "?project=apx")) == ["apx high", "apx low"]
     assert await titles(client, "?project=ZZZ") == []
+
+
+async def test_task_without_a_status_counts_as_unfinished(client, project, db):
+    await new_task(client, project, title="no status")
+    await db.execute("update tasks set status = null")
+    res = await client.get("/api/tasks")
+    assert res.status_code == 200, res.text
+    assert [(t["title"], t["status"]) for t in res.json()] == [("no status", None)]
 
 
 async def test_blockers_are_shown(client, project):

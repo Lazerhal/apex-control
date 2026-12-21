@@ -1,15 +1,18 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api } from '@/lib/api';
 import {
   type BoardTask,
+  type ProjectChoice,
   PRIORITY_COLORS,
+  PRIORITY_ORDER,
   countTasks,
   filterTasks,
   isBlocked,
   isFinished,
   priorityOptions,
+  projectChoices,
   projectLabel,
   projectOptions,
   sortTasks,
@@ -50,18 +53,35 @@ export default function TasksPage() {
   const [priority, setPriority] = useState('all');
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectChoice[] | null>(null);
 
+  useEffect(() => {
+    api.getProjects().then(p => setProjects(projectChoices(p))).catch(console.error);
+  }, []);
+
+  // A project with a key, and the priority, are filtered by the API, so tasks past the
+  // limit still show; the page filters the rest (keyless projects, search) itself
+  const projectKey = projects?.find(p => p.label === project)?.key ?? null;
+
+  // Only the newest load may change the list, so a slow older one cannot overwrite it
+  const latestLoad = useRef(0);
   const load = useCallback(async () => {
+    const request = ++latestLoad.current;
     try {
-      setTasks(await api.getAllTasks(taskQuery({ includeFinished: showFinished, limit: LIMIT })));
+      const result = await api.getAllTasks(taskQuery({
+        includeFinished: showFinished, limit: LIMIT, project: projectKey, priority,
+      }));
+      if (request !== latestLoad.current) return;
+      setTasks(result);
       setError(null);
     } catch (e) {
+      if (request !== latestLoad.current) return;
       console.error(e);
       setError('Could not load tasks.');
     } finally {
-      setLoading(false);
+      if (request === latestLoad.current) setLoading(false);
     }
-  }, [showFinished]);
+  }, [showFinished, projectKey, priority]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -79,7 +99,9 @@ export default function TasksPage() {
   };
 
   const shown = sortTasks(filterTasks(tasks, { project, priority, search }));
-  const counts = countTasks(tasks);
+  const counts = countTasks(filterTasks(tasks, { project, priority }));
+  const projectLabels = projects ? projects.map(p => p.label) : projectOptions(tasks);
+  const priorityLabels = Array.from(new Set([...PRIORITY_ORDER, ...priorityOptions(tasks)]));
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
 
@@ -107,11 +129,11 @@ export default function TasksPage() {
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="all projects" active={project === 'all'} onClick={() => setProject('all')} />
-        {projectOptions(tasks).map(p => <Chip key={p} label={p} active={project === p} onClick={() => setProject(p)} />)}
+        {projectLabels.map(p => <Chip key={p} label={p} active={project === p} onClick={() => setProject(p)} />)}
       </div>
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="any priority" active={priority === 'all'} onClick={() => setPriority('all')} />
-        {priorityOptions(tasks).map(p => <Chip key={p} label={p} active={priority === p} onClick={() => setPriority(p)} />)}
+        {priorityLabels.map(p => <Chip key={p} label={p} active={priority === p} onClick={() => setPriority(p)} />)}
         <input
           value={search}
           onChange={e => setSearch(e.target.value)}
@@ -127,13 +149,13 @@ export default function TasksPage() {
 
       {tasks.length >= LIMIT && (
         <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 12px' }}>
-          Showing the first {LIMIT} tasks.
+          Showing the {LIMIT} most urgent tasks; there may be more, and the filters cover only these.
         </p>
       )}
 
       {shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
-          {tasks.length === 0 ? 'No tasks yet. Add one with /task KEY title in Telegram.' : 'No tasks match these filters.'}
+          {tasks.length === 0 && project === 'all' && priority === 'all' && !showFinished ? 'No open tasks. Add one with /task KEY title in Telegram.' : 'No tasks match these filters.'}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -164,7 +186,7 @@ export default function TasksPage() {
                       style={{ background: 'none', border: 'none', padding: 0, color: 'var(--accent)', fontFamily: 'var(--mono)', fontSize: '12px', cursor: 'pointer' }}
                     >{projectLabel(t.project)}</button>
                     <span style={{ color }}>{t.priority}</span>
-                    <span>{t.status}</span>
+                    <span>{t.status ?? 'no status'}</span>
                     {t.assigned_to && <span>{t.assigned_to}</span>}
                     {blocked && (
                       <span style={{ color: PRIORITY_COLORS.high }}>

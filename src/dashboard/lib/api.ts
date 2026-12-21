@@ -63,6 +63,7 @@ export const api = {
 export type Project = {
   id: string;
   apex_id: string;
+  key: string | null;
   name: string;
   type: string;
   stage: string;

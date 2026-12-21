@@ -181,6 +181,8 @@ class TaskBoardProject(BaseModel):
 
 class TaskBoardItem(TaskResponse):
     """One task on the cross-project Tasks page: the task plus what the page shows about it."""
+    # The column allows null, and the page lists such a task as unfinished rather than failing
+    status: Optional[str]
     parent_task_id: Optional[uuid.UUID]
     blocked_by: Optional[list[str]]
     completed_at: Optional[datetime]
