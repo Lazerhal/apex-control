@@ -163,7 +163,7 @@ async def test_sending_retries_only_what_may_work(bot, monkeypatch, projects):
 
 
 async def test_a_piece_that_was_sent_is_not_sent_again(bot, monkeypatch):
-    from telegram.error import NetworkError
+    from telegram.error import BadRequest, NetworkError
 
     async def text(now):
         return "a" * 4000 + "\n\n" + "b" * 100
@@ -175,6 +175,18 @@ async def test_a_piece_that_was_sent_is_not_sent_again(bot, monkeypatch):
     telegram = FakeTelegram(None, NetworkError("down"))
     await bot.send_morning_brief(telegram)
     assert telegram.tries == 3 and [s[0] for s in telegram.sent] == ["a", "b"]
+    # A piece that is refused does not stop the next one
+    telegram = FakeTelegram(BadRequest("bad"))
+    await bot.send_morning_brief(telegram)
+    assert telegram.tries == 2 and [s[0] for s in telegram.sent] == ["b"]
+
+
+async def test_an_api_answer_in_another_shape_is_one_line(bot, monkeypatch):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"odd": 1}))))
+    text = await bot.morning_brief_text(NOW)
+    assert "Calendar:" in text and text.endswith("Could not read the tasks and documents this morning.")
 
 
 class Stop(Exception):

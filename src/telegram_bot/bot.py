@@ -424,6 +424,10 @@ async def stop_background(app: Application):
     await stop_forge_watch(app)
     if task := app.bot_data.get("morning_brief"):
         task.cancel()
+        try:  # it ends before the bot it sends with is closed
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 # ── /project, /note and /task ─────────────────────────────────────
@@ -927,12 +931,15 @@ async def brief_apex_lines() -> list[str]:
     try:
         summary = await api_json("GET", "/api/dashboard/summary", "fetch the summary")
         projects = await api_json("GET", "/api/projects", "fetch the projects")
+        lines = [f"Tasks: {summary['tasks']['open']} open, "
+                 f"{summary['tasks']['critical']} critical. Ideas: {summary['ideas']['new']} new"]
+        scores = [f"{p['key']} {p['completeness_score']}"
+                  for p in sorted((p for p in projects if p["key"]), key=lambda p: p["key"])]
     except ApiProblem as e:
         return [str(e)]
-    lines = [f"Tasks: {summary['tasks']['open']} open, {summary['tasks']['critical']} critical. "
-             f"Ideas: {summary['ideas']['new']} new"]
-    scores = [f"{p['key']} {p['completeness_score']}"
-              for p in sorted((p for p in projects if p["key"]), key=lambda p: p["key"])]
+    except Exception as e:  # an answer in another shape: the rest of the brief still goes
+        logger.error("Morning brief: unexpected API answer: %s", type(e).__name__)
+        return ["Could not read the tasks and documents this morning."]
     if scores:
         lines.append("Documents: " + ", ".join(scores))
     return lines
@@ -971,8 +978,9 @@ def retry_wait(error: Exception) -> float | None:
 
 async def send_morning_brief(bot) -> None:
     text = await morning_brief_text(datetime.now(local_zone()))
-    # Piece by piece: a piece that was sent is not sent again
-    for piece in split_message(text):
+    # Piece by piece: a piece that was sent is not sent again, and one that fails does not
+    # stop the ones after it
+    for n, piece in enumerate(split_message(text), 1):
         for tries in range(1, BRIEF_TRIES + 1):
             try:
                 await bot.send_message(chat_id=OWNER_ID, text=piece, disable_web_page_preview=True)
@@ -980,10 +988,11 @@ async def send_morning_brief(bot) -> None:
             except Exception as e:
                 wait = retry_wait(e)
                 if wait is None or tries == BRIEF_TRIES:
-                    logger.error("Morning brief not sent after %d tries (%s)", tries,
+                    logger.error("Morning brief part %d not sent after %d tries (%s)", n, tries,
                                  type(e).__name__)
-                    return
-                logger.warning("Morning brief not sent, try %d (%s)", tries, type(e).__name__)
+                    break
+                logger.warning("Morning brief part %d not sent, try %d (%s)", n, tries,
+                               type(e).__name__)
                 await asyncio.sleep(wait)
 
 
