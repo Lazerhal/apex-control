@@ -97,8 +97,12 @@ async def test_a_draft_is_made_once_until_the_file_changes(folders):
     model = FakeModel()
     await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
     assert not model.asked
-    draft = tmp / "drafts/GGD/docs/what-works.md"
-    os.utime(draft, (1, 1))  # older than the live file now
+    # Only a new version of the live file is drafted again, whatever the files' times say
+    os.utime(tmp / "drafts/GGD/docs/what-works.md", (1, 1))
+    await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
+    assert not model.asked
+    live_file = live / "what-works.md"
+    live_file.write_text(live_file.read_text() + "\n")
     model = FakeModel(FILLED)
     await night_batch.draft_documents(night_batch.Report(), model, [("GGD", str(repo))])
     assert len(model.asked) == 1
@@ -111,6 +115,50 @@ async def test_a_draft_scribe_cannot_read_is_tried_again_then_dropped(folders):
     await night_batch.draft_documents(report, model, [("GGD", str(repo))])
     assert len(model.asked) == 2 and "fix them" in model.asked[1]
     assert not (tmp / "drafts/GGD/docs/what-works.md").exists() and not report.drafted
+    assert len(report.failed) == 1 and report.failed[0].startswith("GGD what-works: draft rejected (")
+
+
+def test_only_missing_values_may_change():
+    assert night_batch.changed({"a": None, "b": "x", "rows": [{"c": None}]},
+                               {"a": "new", "b": "x", "rows": [{"c": "new"}, {"c": "added"}]}, "S") == []
+    assert night_batch.changed({"b": "x"}, {"b": "y"}, "S") == [
+        "S, b: a value that was there was changed or removed"]
+    assert night_batch.changed({"rows": ["a", "b"]}, {"rows": ["a"]}, "S") == [
+        "S, rows: a value that was there was changed or removed"]
+    assert night_batch.changed({"rows": [{"c": "x"}]}, {"rows": [{"c": None}]}, "S") == [
+        "S, rows 1, c: a value that was there was changed or removed"]
+
+
+@pytest.mark.parametrize("answer,problem", [
+    (FILLED.replace("APEX-CONT-202607-BAE9", "APEX-CONT-202607-AAAA"), "apex_id must stay"),
+])
+async def test_a_draft_for_another_project_is_rejected(folders, answer, problem):
+    tmp, live, repo = folders
+    report = night_batch.Report()
+    model = FakeModel(answer, answer)
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert not report.drafted and problem in report.failed[0], report.failed
+    assert problem in model.asked[1]
+
+
+async def test_a_file_that_changes_while_it_is_drafted_is_not_drafted(folders):
+    tmp, live, repo = folders
+
+    class Editing(FakeModel):
+        async def complete(self, *args, **kwargs):
+            (live / "what-works.md").write_text(EMPTY + "\n")  # a person edits it meanwhile
+            return await super().complete(*args, **kwargs)
+    report, model = night_batch.Report(), Editing(FILLED, FILLED)
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert not report.drafted and not (tmp / "drafts/GGD/docs/what-works.md").exists()
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert len(model.asked) == 2  # the new version is tried the next time
+
+
+def test_short_environment_variable_names_are_found(tmp_path):
+    (tmp_path / "a.py").write_text('os.getenv("TZ")\nprocess.env.CI\nos.environ["DATABASE_URL"]')
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assert "used in the code: CI, DATABASE_URL, TZ" in night_batch.facts(tmp_path)
 
 
 async def test_a_draft_with_a_value_scribe_refuses_is_not_kept(folders):
@@ -224,6 +272,20 @@ async def test_open_prs_without_a_review_of_their_latest_commit_are_reviewed(git
     assert github["reviewed"] == [2] and report.reviewed == [2]
 
 
+async def test_one_pr_whose_comments_cannot_be_read_does_not_stop_the_others(github, monkeypatch):
+    github["prs"].insert(0, {**github["prs"][1], "number": 9, "headRefOid": "9999999000"})
+    original = night_batch.gh
+
+    async def gh(*args):
+        if args[:3] == ("pr", "view", "9"):
+            return "not json"
+        return await original(*args)
+    monkeypatch.setattr(night_batch, "gh", gh)
+    report = night_batch.Report()
+    await night_batch.review_open_prs(report)
+    assert report.reviewed == [2] and report.failed == ["review of #9: JSONDecodeError"]
+
+
 async def test_a_failed_review_is_reported(github):
     github["fail"].add(2)
     report = night_batch.Report()
@@ -282,9 +344,25 @@ async def test_the_owner_is_told_even_when_the_drafts_crash(monkeypatch, github)
         raise OSError("database is down")
     monkeypatch.setattr(night_batch, "send", send)
     monkeypatch.setattr(night_batch, "projects", crash)
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError, match="1 parts"):
         await night_batch.run_night_batch()
-    assert sent and "Local reviews: #2" in sent[0]
+    assert sent and "Local reviews: #2" in sent[0] and "drafts: OSError" in sent[0]
+
+
+async def test_a_report_that_does_not_reach_telegram_fails_the_job(monkeypatch, github):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "night_batch_enabled", True)
+    monkeypatch.setattr(settings, "telegram_bot_token", "token")
+
+    async def refused(token, chat, text):
+        return False
+
+    async def none():
+        return []
+    monkeypatch.setattr(night_batch, "send", refused)
+    monkeypatch.setattr(night_batch, "projects", none)
+    with pytest.raises(RuntimeError, match="did not reach Telegram"):
+        await night_batch.run_night_batch()
 
 
 async def test_every_open_pr_is_listed(github, monkeypatch):

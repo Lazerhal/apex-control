@@ -12,6 +12,7 @@ never leave the PC. Nothing it makes is used without a person:
 At the end Austin tells the owner what was done. Turned on with NIGHT_BATCH_ENABLED=true.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ from src.db.models import Project
 from src.db.session import AsyncSessionLocal
 from src.grok_review import REPO, ReviewError, check_pr, gh
 from src.scribe.markdown import parse
-from src.scribe.schema import FILES, load
+from src.scribe.schema import FILES, is_missing, load
 from src.scribe.validate import validate
 from src.supervisor import send
 
@@ -47,7 +48,7 @@ SKIP_DIRS = {".git", "node_modules", ".next", "dist", "build", ".venv", "venv", 
              "coverage", ".turbo", ".cache"}
 CODE = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py"}
 ENV_NAME = re.compile(r"(?:process\.env\.|import\.meta\.env\.|os\.environ(?:\.get)?\(?\[?[\"']"
-                      r"|getenv\([\"'])([A-Z][A-Z0-9_]{2,})")
+                      r"|getenv\([\"'])([A-Z][A-Z0-9_]+)")  # short ones too: CI, TZ
 ABOUT = ("README.md", "package.json", "requirements.txt", "pyproject.toml", "railway.json",
          "render.yaml", "vercel.json", "netlify.toml", "Dockerfile")
 
@@ -90,15 +91,19 @@ async def review_open_prs(report: Report) -> None:
         except ReviewError:
             continue
         number = pr["number"]
-        comments = json.loads(await gh("pr", "view", str(number), "-R", REPO, "--json", "comments"))
         heading = f"### Local review of {pr['headRefOid'][:7]}"
-        if any(heading in (c.get("body") or "") for c in comments.get("comments", [])):
-            continue
+        # One PR's trouble must not cost the others their review
         try:
+            comments = json.loads(await gh("pr", "view", str(number), "-R", REPO, "--json", "comments"))
+            if any(heading in (c.get("body") or "") for c in comments.get("comments", [])):
+                continue
             await local_review.review(number)
             report.reviewed.append(number)
         except ReviewError as e:
             report.failed.append(f"review of #{number}: {e}")
+        except Exception as e:
+            logger.exception("The local review of #%s failed", number)
+            report.failed.append(f"review of #{number}: {type(e).__name__}")
 
 
 def formats(name: str) -> str:
@@ -162,18 +167,41 @@ def _clean(answer: str) -> str:
     return re.sub(r"^```[a-z]*\n|\n```\s*$", "", answer.strip()) + "\n"
 
 
-def problems_in(name: str, text: str, identity: dict) -> list[str]:
-    """What Scribe would find wrong in this file: how it is written, and its values."""
+def changed(old, new, where: str) -> list[str]:
+    """The values that are there in `old` and that `new` changes or drops. Missing ones may be
+    filled in, and rows added at the end."""
+    if is_missing(old):
+        return []
+    if isinstance(old, dict) and isinstance(new, dict):
+        return [p for k in old for p in changed(old[k], new.get(k), f"{where}, {k}")]
+    if isinstance(old, list) and isinstance(new, list) and len(new) >= len(old):
+        return [p for n, (o, v) in enumerate(zip(old, new), 1) for p in changed(o, v, f"{where} {n}")]
+    return [] if old == new else [f"{where}: a value that was there was changed or removed"]
+
+
+def problems_in(name: str, text: str, identity: dict, current: str | None = None) -> list[str]:
+    """What Scribe would find wrong in this file: how it is written, and its values. With
+    `current`: also another project's ID, and any value of it that was changed."""
     parsed = parse({name: text})
     if parsed.problems:
         return list(parsed.problems)
+    found = []
+    if current is not None:
+        now = parse({name: current})
+        if parsed.apex_id != now.apex_id:
+            found.append(f"apex_id must stay {now.apex_id}")
+        found += [p for section in FILES[name]
+                  for p in changed(now.data.get(section), parsed.data.get(section), section)]
     report = validate(parsed.data, identity.get("type") or "", identity.get("stage") or "",
                       date.today())
-    return [str(p) for p in report.problems if p.section in FILES[name] and p.severity != "warning"]
+    return found + [str(p) for p in report.problems
+                    if p.section in FILES[name] and p.severity != "warning"]
 
 
-async def draft_file(model, name: str, current: str, overview: str, repo_facts: str) -> str | None:
-    """A draft of one file that Scribe reads and accepts without a problem, or None. Two tries."""
+async def draft_file(model, name: str, current: str, overview: str,
+                     repo_facts: str) -> tuple[str | None, list[str]]:
+    """(A draft of one file that Scribe reads and accepts without a problem, or None if the model
+    changed nothing; the problems of the last answer if both tries failed)."""
     identity = parse({"docs/project-overview.md": overview}).data["project-identity"]
     problems: list[str] = []
     for _ in range(2):
@@ -182,10 +210,10 @@ async def draft_file(model, name: str, current: str, overview: str, repo_facts: 
         if problems:
             ask += "\n\nYour last answer had these problems, fix them:\n" + "\n".join(problems[:10])
         answer = _clean(await model.complete(SYSTEM, ask, task_type="night.doc_draft", sensitive=True))
-        problems = problems_in(name, answer, identity)
+        problems = problems_in(name, answer, identity, current)
         if not problems:
-            return answer if answer != current else None
-    return None
+            return (answer if answer != current else None), []
+    return None, problems
 
 
 async def projects() -> list[tuple[str | None, str | None]]:
@@ -220,14 +248,16 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
     repo_facts = None
     for name in DRAFTED:
         live, target = folder / name, drafts / key / name
+        source = target.with_name(target.name + ".source")  # the live file the draft was made from
         if not live.exists() or MISSING not in (current := live.read_text()):
             continue
-        if target.exists() and target.stat().st_mtime >= live.stat().st_mtime:
-            continue  # drafted since the file last changed
+        fingerprint = hashlib.sha256(current.encode()).hexdigest()
+        if source.exists() and source.read_text().strip() == fingerprint:
+            continue  # already tried on this version of the file
         # Reading a repo takes a while: not on the API's event loop
         repo_facts = repo_facts or await asyncio.to_thread(facts, repo)
         try:
-            draft = await draft_file(model, name, current, overview, repo_facts)
+            draft, problems = await draft_file(model, name, current, overview, repo_facts)
             errors_in_a_row[0] = 0
         except llm.ProviderError as e:
             report.failed.append(f"{key} {Path(name).stem}: {e}")
@@ -235,9 +265,14 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
             if errors_in_a_row[0] >= MODEL_ERRORS:
                 raise ModelDown from None
             continue
-        if draft:
+        if live.read_text() != current:
+            continue  # changed while it was drafted: next night, from the new version
+        if problems:
+            report.failed.append(f"{key} {Path(name).stem}: draft rejected ({problems[0]})")
+        elif draft:
             _save(target, draft)
             report.drafted.setdefault(key, []).append(name)
+        _save(source, fingerprint + "\n")
 
 
 async def draft_documents(report: Report, model, projects: list[tuple[str | None, str | None]]) -> None:
@@ -264,17 +299,24 @@ async def run_night_batch() -> None:
     settings = get_settings()
     if not settings.night_batch_enabled:
         return
-    report = Report()
+    report, told = Report(), True
     try:
         try:
             await review_open_prs(report)
         except Exception as e:
             logger.exception("The local reviews failed")
             report.failed.append(f"reviews: {e if isinstance(e, ReviewError) else type(e).__name__}")
-        model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS)
-        await draft_documents(report, model, await projects())
-    finally:  # what was done is told even if something above failed
+        try:
+            model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS)
+            await draft_documents(report, model, await projects())
+        except Exception as e:
+            logger.exception("The drafts failed")
+            report.failed.append(f"drafts: {type(e).__name__}")
+    finally:  # what was done is told even if the job is stopped (its time limit)
         if (report.reviewed or report.drafted or report.failed) and settings.telegram_bot_token:
-            await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, report.message())
+            told = await send(settings.telegram_bot_token, settings.telegram_owner_chat_id,
+                              report.message())
     if report.failed:
         raise RuntimeError(f"{len(report.failed)} parts of the overnight batch failed")
+    if not told:  # the drafts would not be made again: the job's own failure is the notice
+        raise RuntimeError("The overnight batch's report did not reach Telegram")
