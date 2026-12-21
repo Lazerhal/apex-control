@@ -70,6 +70,8 @@ RECHECK_SECONDS = 60       # a deploy or a restart is over by then
 RESTARTS_ALLOWED = 3       # between two rounds
 REMIND_SECONDS = 24 * 3600
 BACKUP_MAX_HOURS = 26      # it runs every night at 3
+BACKUP_READ_TRIES = 4      # the F: drive's short failures pass within seconds
+BACKUP_READ_WAIT = 5
 QUEUED_MAX_MINUTES = 30    # with nothing building
 BUILDING_MAX_MINUTES = 90  # a build may take 45, plus npm ci, the push and the PR
 HEARTBEAT_MAX_MINUTES = 15  # the scheduler's own heartbeat job runs every 10
@@ -202,6 +204,32 @@ async def check_requests(database_url: str, previous: dict, seen: dict) -> dict[
     return problems
 
 
+def _newest_backup() -> float | None:
+    """The time of the newest backup that is not empty, or None if there is none. Not
+    Path.glob: it takes a folder it cannot read for an empty one."""
+    newest = None
+    with os.scandir(BACKUP_FOLDER) as entries:
+        for entry in entries:
+            if entry.name.startswith("apex-") and entry.name.endswith(".dump"):
+                info = entry.stat()
+                if info.st_size and (newest is None or info.st_mtime > newest):
+                    newest = info.st_mtime
+    return newest
+
+
+async def newest_backup() -> float | None:
+    """The F: drive in WSL sometimes fails a read for a moment ("Cannot allocate memory"):
+    tried again a few times before the check counts as failed."""
+    for attempt in range(1, BACKUP_READ_TRIES + 1):
+        try:
+            return await asyncio.to_thread(_newest_backup)
+        except OSError as e:
+            if attempt == BACKUP_READ_TRIES:
+                raise
+            logger.warning("Could not read %s (%s), trying again", BACKUP_FOLDER, type(e).__name__)
+            await asyncio.sleep(BACKUP_READ_WAIT)
+
+
 async def check_backup() -> dict[str, str]:
     result = await run_command(["systemctl", "show", "-p", "Result", "apex-backup"], cwd="/",
                                timeout=COMMAND_TIMEOUT)
@@ -210,8 +238,7 @@ async def check_backup() -> dict[str, str]:
     if result.out.strip() != "Result=success":
         return {"backup": "The last backup failed (apex-backup)"}
     # systemd forgets that at a boot, so the files themselves count too
-    files = [file.stat() for file in BACKUP_FOLDER.glob("apex-*.dump")]
-    newest = max((file.st_mtime for file in files if file.st_size), default=None)
+    newest = await newest_backup()
     if newest is None:
         return {"backup": f"There is no backup in {BACKUP_FOLDER}"}
     hours = (time.time() - newest) / 3600

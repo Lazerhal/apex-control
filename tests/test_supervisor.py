@@ -390,6 +390,32 @@ async def test_no_backup_at_all(world):
     assert "There is no backup in" in text
 
 
+def failing_scandir(monkeypatch, failures):
+    """os.scandir in the supervisor fails `failures` times, as the F: drive does now and then."""
+    real, calls = os.scandir, []
+
+    def scandir(path):
+        calls.append(path)
+        if len(calls) <= failures:
+            raise OSError(12, "Cannot allocate memory")
+        return real(path)
+    monkeypatch.setattr(supervisor.os, "scandir", scandir)
+    monkeypatch.setattr(supervisor, "BACKUP_READ_WAIT", 0)
+    return calls
+
+
+async def test_a_short_read_failure_of_the_backup_folder_is_tried_again(world, monkeypatch):
+    calls = failing_scandir(monkeypatch, 2)
+    assert await world.round() == []
+    assert len(calls) == 3
+
+
+async def test_a_folder_that_cannot_be_read_is_not_called_empty(world, monkeypatch):
+    failing_scandir(monkeypatch, 99)
+    [text] = await world.round()
+    assert "could not check the backup" in text and "There is no backup" not in text
+
+
 async def test_a_broken_check_is_told_and_hides_nothing(world, monkeypatch):
     async def broken():
         raise RuntimeError("private detail")
