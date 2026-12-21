@@ -3,7 +3,8 @@
     .venv/bin/python -m src.supervisor            # one round, as the timer runs it
     .venv/bin/python -m src.supervisor --dry-run  # print the problems; send and save nothing
 
-A plain script, no AI. It only looks: it never restarts or changes anything. It checks that
+A plain script, no AI. It looks, and changes nothing but one thing: once SENTINEL_RESTART is on,
+a stuck API, bot, dashboard or Forge worker is restarted (src/sentinel.py). It checks that
 
 - the services run and don't keep restarting;
 - the API, the dashboard, the model router, Langfuse and Hermes answer;
@@ -35,7 +36,7 @@ from pathlib import Path
 import asyncpg
 import httpx
 
-from src import log_safety
+from src import log_safety, sentinel
 from src.config import get_settings
 from src.forge_worker.runner import run_command
 from src.hermes import HERMES_URL
@@ -51,7 +52,7 @@ SERVICES = {
     "apex-heartbeat.timer": "The heartbeat timer",
     "apex-ollama.socket": "The model router's way to Ollama",
 }
-PAGES = {"The API": "http://127.0.0.1:8001/health", "The dashboard": "http://127.0.0.1:3000/login",
+PAGES = {"The API": sentinel.PAGES["apex-api"], "The dashboard": sentinel.PAGES["apex-dashboard"],
          "The model router (LiteLLM)": f"{LITELLM_URL}/health/liveliness",
          "The model call charts (Langfuse)":
              "http://127.0.0.1:3900/api/public/health?failIfDatabaseUnavailable=true",
@@ -96,10 +97,10 @@ async def check_services(previous: dict, seen: dict) -> dict[str, str]:
     for block in result.out.split("\n\n"):
         values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         units[values.get("Id", "").removesuffix(".service")] = values
-    problems, restarts = {}, {}
+    problems, restarts, states = {}, {}, {}
     for unit, label in SERVICES.items():
         values = units.get(unit, {})
-        state = values.get("ActiveState", "unknown")
+        state = states[unit] = values.get("ActiveState", "unknown")
         if state != "active":
             problems[f"service:{unit}"] = f"{label} is not running ({unit}: {state})"
         count = values.get("NRestarts", "")
@@ -113,6 +114,7 @@ async def check_services(previous: dict, seen: dict) -> dict[str, str]:
             problems[f"restarts:{unit}"] = (
                 f"{label} restarted {restarts[unit] - before} times since the last check ({unit})")
     seen["restarts"] = restarts
+    seen["states"] = states  # for Sentinel, this round only
     return problems
 
 
@@ -359,9 +361,28 @@ async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int
         logger.info("All is well")
     if dry_run:
         return 0
+
+    def remember(times: dict) -> None:
+        # Before each restart: a round that is stopped halfway must not restart it again
+        try:
+            save_state(state_file, {**state, "sentinel": times})
+        except OSError as e:
+            logger.error("The state could not be saved: %s", type(e).__name__)
+
+    restarted, over = await sentinel.act(problems, seen, state, SERVICES, remember)
+    seen.pop("states", None)
+    # What Sentinel did in a round whose message did not get through
+    earlier = state.get("sentinel_lines")
+    if isinstance(earlier, list):
+        restarted = [line for line in earlier if isinstance(line, str)] + restarted
+    problems = {name: text for name, text in problems.items() if name not in over}
     message, open_now = compose(problems, known, time.time())
+    if restarted:
+        message = "\n\n".join(filter(None, ["🔁 Sentinel:\n" + "\n".join(
+            f"• {line}" for line in restarted), message]))
     # Saved first as not told: if the message fails, the next round finds the same and tries again
-    untold = {**seen, "open": known, "restarts": state.get("restarts", seen.get("restarts", {}))}
+    untold = {**seen, "open": known, "restarts": state.get("restarts", seen.get("restarts", {})),
+              "sentinel_lines": restarted}
     told = {**seen, "open": open_now}
     try:
         save_state(state_file, untold if message else told)

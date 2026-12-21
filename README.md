@@ -296,7 +296,7 @@ Austin when something is wrong: a service that stopped or keeps restarting, the 
 model router, Langfuse, Hermes or database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
 does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
 scheduled jobs that fail or don't run, or a failed or missing backup. It sends one message when a problem starts, one a day while it
-lasts, and one when it is over. It only looks: it never restarts or changes anything.
+lasts, and one when it is over. It changes nothing, except for Sentinel's restarts (below).
 
 It sends to Telegram itself, so it also works when the bot, the API or the database is down. It
 can't report that the whole PC is off or offline: that is Uptime Kuma's heartbeat.
@@ -309,6 +309,40 @@ Install, once, from the live checkout:
     sudo cp infra/apex-supervisor.service infra/apex-supervisor.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-supervisor.timer
 
 To pause it: `sudo systemctl stop apex-supervisor.timer`.
+
+### Sentinel restarts
+
+systemd restarts a service that crashes (`Restart=always`). With `SENTINEL_RESTART=true`, the
+supervisor also restarts what systemd can't see or gave up on (`src/sentinel.py`): the API, bot,
+dashboard or Forge worker when systemd gave up on it ("failed"), and the API or dashboard when it
+runs but its page did not answer at two looks a minute apart. Each restart is an approval request
+of type `sentinel.restart` (L4: automatic and logged), and Austin says what it did. If the service
+is not back within about a minute, the request's outcome is failed: the type drops to L3, and from
+then on Sentinel only tells Hunter what to run. Not while APEX is paused, during a deploy, while the
+database does not answer, nor more than once in 6 hours per service. Forge and Remote Control are
+never restarted: that would end their work.
+
+The restart needs root. The supervisor unit has `NoNewPrivileges=yes`, so not sudo: a polkit rule
+(`infra/polkit/50-apex-sentinel.rules`) lets `systemctl restart` on those four services through only
+from inside the apex-supervisor service, never from a shell, Forge, the worker or Remote Control.
+It also lets lazerhal start apex-supervisor (one ordinary round), which the drill uses. Once,
+after a deploy:
+
+    sudo install -m 644 -o root -g root infra/polkit/50-apex-sentinel.rules /etc/polkit-1/rules.d/
+    sudo cp infra/apex-supervisor.service /etc/systemd/system/ && sudo systemctl daemon-reload
+
+Check that a shell is still refused (it must say "Access denied" or "Interactive authentication
+required"): `systemctl --no-ask-password restart apex-dashboard`.
+
+Then the failure test, on the live machine: it freezes the dashboard (it keeps running but answers
+nothing), starts a supervisor round with Sentinel on for the dashboard only, and checks that
+Sentinel restarted it and that it answers again. Austin sends what Sentinel did. It takes a few
+minutes:
+
+    .venv/bin/python -m src.sentinel drill
+
+Once it has passed, add `SENTINEL_RESTART=true` to `.env`; the next round uses it. To take the root
+step back: `sudo rm /etc/polkit-1/rules.d/50-apex-sentinel.rules`.
 
 ## Grok review
 

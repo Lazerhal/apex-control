@@ -7,6 +7,7 @@ User=lazerhal
 WorkingDirectory=/home/lazerhal/repos/apex-control
 Environment=PYTHONPATH=/home/lazerhal/repos/apex-control
 ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/python -m src.supervisor
-TimeoutStartSec=300
+# Two looks a minute apart, then Sentinel's restarts: none starts after 15 minutes (src/sentinel.py)
+TimeoutStartSec=1800
 # It looks into the tmux sessions through their sockets in /tmp, so no PrivateTmp
 NoNewPrivileges=yes
