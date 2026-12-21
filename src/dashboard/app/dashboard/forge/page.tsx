@@ -1,14 +1,16 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '@/lib/api';
 import {
   type ChangeRequest,
   type StatusGroup,
+  GROUP_LABELS,
+  GROUP_ORDER,
   STATUS_COLORS,
   ago,
   canCancel,
   cancelError,
-  cancelQuery,
+  cancelPath,
   countRequests,
   filterRequests,
   prLabel,
@@ -26,9 +28,7 @@ const REFRESH_MS = 30_000;
 
 const GROUPS: { value: StatusGroup | 'all'; label: string }[] = [
   { value: 'all', label: 'all' },
-  { value: 'review', label: 'waiting for review' },
-  { value: 'active', label: 'queued or building' },
-  { value: 'finished', label: 'finished' },
+  ...GROUP_ORDER.map(g => ({ value: g, label: GROUP_LABELS[g] })),
 ];
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
@@ -61,7 +61,12 @@ const smallButton = {
 export default function ForgePage() {
   const [requests, setRequests] = useState<ChangeRequest[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // Kept apart so a later refresh that works never hides a failed cancel
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  // Each load takes a number; only the newest one's answer is used, so a slow older answer
+  // (from the timer, Refresh or a cancel) never overwrites a newer list
+  const latestLoad = useRef(0);
   const [group, setGroup] = useState<StatusGroup | 'all'>('all');
   const [project, setProject] = useState('all');
   const [search, setSearch] = useState('');
@@ -71,17 +76,23 @@ export default function ForgePage() {
   const [busy, setBusy] = useState<string | null>(null);
 
   // State is set only in the promise's callbacks, after the answer arrives
-  const load = useCallback((): Promise<void> =>
-    apiFetch(`/api/change-requests${requestQuery({ limit: LIMIT })}`)
+  const load = useCallback((): Promise<void> => {
+    const id = ++latestLoad.current;
+    return apiFetch(`/api/change-requests${requestQuery({ limit: LIMIT })}`)
       .then((data: ChangeRequest[]) => {
+        if (id !== latestLoad.current) return;
         setRequests(data);
-        setError(null);
+        setLoadError(null);
       })
       .catch(e => {
+        if (id !== latestLoad.current) return;
         console.error(e);
-        setError('Could not load change requests.');
+        setLoadError('Could not load change requests.');
       })
-      .finally(() => setLoading(false)), []);
+      .finally(() => {
+        if (id === latestLoad.current) setLoading(false);
+      });
+  }, []);
 
   useEffect(() => {
     load();
@@ -94,17 +105,15 @@ export default function ForgePage() {
   const cancel = async (cr: ChangeRequest) => {
     setBusy(cr.id);
     setConfirming(null);
-    let failure: string | null = null;
+    setActionError(null);
     try {
-      await apiFetch(`/api/change-requests/${encodeURIComponent(cr.key)}/cancel${cancelQuery(cr.status)}`, { method: 'POST' });
+      await apiFetch(cancelPath(cr), { method: 'POST' });
     } catch (e) {
       console.error(e);
-      failure = cancelError(cr.key, e instanceof ApiError ? e.status : null);
+      setActionError(cancelError(cr.key, e instanceof ApiError ? e.status : null));
     }
-    // Reload either way (a 409 means the request moved on), then show the cancel's own error,
-    // which a successful reload would otherwise clear
+    // Reload either way: a 409 means the request moved on
     await load();
-    if (failure) setError(failure);
     setBusy(null);
   };
 
@@ -127,16 +136,17 @@ export default function ForgePage() {
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Waiting for review" value={counts.review} color={STATUS_COLORS.review} />
+        <Stat label="Approved, to merge" value={counts.merge} color={STATUS_COLORS.approved} />
         <Stat label="Queued or building" value={counts.active} color={STATUS_COLORS.building} />
         <Stat label="Failed" value={counts.failed} color={STATUS_COLORS.failed} />
         <Stat label="Finished" value={counts.finished} color="var(--text-muted)" />
       </div>
 
-      {error && (
-        <div role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
-          {error}
+      {[actionError, loadError].filter(Boolean).map(message => (
+        <div key={message} role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
+          {message}
         </div>
-      )}
+      ))}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
         {GROUPS.map(g => <Chip key={g.value} label={g.label} active={group === g.value} onClick={() => setGroup(g.value)} />)}
@@ -159,7 +169,7 @@ export default function ForgePage() {
         </p>
       )}
 
-      {shown.length === 0 ? (
+      {loadError && requests.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
           {requests.length === 0 ? 'No change requests yet. Start one with /forge KEY request in Telegram.' : 'No change requests match these filters.'}
         </div>

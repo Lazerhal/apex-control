@@ -26,12 +26,25 @@ export const STATUS_ORDER = [
   'merged', 'rejected', 'failed', 'cancelled',
 ];
 
-// The page's tabs: what still needs the worker, what waits for a person, and what is over
-export type StatusGroup = 'active' | 'review' | 'finished';
+// The page's tabs: a PR waiting for review, an approved one waiting to be merged, what still
+// needs the worker, and what is over. Together they hold CR_STATUSES, and finished holds
+// FINISHED, both in src/forge_rules.py (checked in tests/forge.test.mjs).
+export type StatusGroup = 'review' | 'merge' | 'active' | 'finished';
 export const GROUP_STATUSES: Record<StatusGroup, string[]> = {
+  review: ['review'],
+  merge: ['approved'],
   active: ['queued', 'planning', 'building'],
-  review: ['review', 'approved'],
   finished: ['merged', 'rejected', 'failed', 'cancelled'],
+};
+
+// In the order the page shows them, which is also the list's order
+export const GROUP_ORDER: StatusGroup[] = ['review', 'merge', 'active', 'finished'];
+
+export const GROUP_LABELS: Record<StatusGroup, string> = {
+  review: 'waiting for review',
+  merge: 'approved, to merge',
+  active: 'queued or building',
+  finished: 'finished',
 };
 
 export const STATUS_COLORS: Record<string, string> = {
@@ -46,15 +59,18 @@ export const STATUS_COLORS: Record<string, string> = {
   cancelled: '#4B5563',
 };
 
+// A status this page does not know yet counts as active, so it is never hidden as finished
 export function statusGroup(status: string): StatusGroup {
-  if (GROUP_STATUSES.active.includes(status)) return 'active';
-  if (GROUP_STATUSES.review.includes(status)) return 'review';
-  return 'finished';
+  for (const group of ['finished', 'review', 'merge'] as const) {
+    if (GROUP_STATUSES[group].includes(status)) return group;
+  }
+  return 'active';
 }
 
-// Every unfinished status may move to cancelled (TRANSITIONS in src/forge_rules.py)
+// Every known unfinished status may move to cancelled (TRANSITIONS in src/forge_rules.py).
+// An unknown status offers no Cancel: the API would decide, and the page cannot say what it means
 export function canCancel(cr: Pick<ChangeRequest, 'status'>): boolean {
-  return statusGroup(cr.status) !== 'finished';
+  return (['review', 'merge', 'active'] as const).some(g => GROUP_STATUSES[g].includes(cr.status));
 }
 
 // The PR link to show, only when it is an https link to GitHub: the API takes any text here,
@@ -83,7 +99,7 @@ export function sortRequests<T extends Pick<ChangeRequest, 'status' | 'created_a
     const n = STATUS_ORDER.indexOf(s);
     return n === -1 ? STATUS_ORDER.length : n;
   };
-  const groupRank = (s: string) => ['review', 'active', 'finished'].indexOf(statusGroup(s));
+  const groupRank = (s: string) => GROUP_ORDER.indexOf(statusGroup(s));
   return [...requests].sort((a, b) =>
     groupRank(a.status) - groupRank(b.status)
     || (statusGroup(a.status) === 'finished' ? 0 : rank(a.status) - rank(b.status))
@@ -112,14 +128,15 @@ export function filterRequests(requests: ChangeRequest[], filter: RequestFilter)
 
 export type RequestCounts = {
   total: number;
-  active: number;
   review: number;
+  merge: number;
+  active: number;
   finished: number;
   failed: number;
 };
 
 export function countRequests(requests: Pick<ChangeRequest, 'status'>[]): RequestCounts {
-  const counts: RequestCounts = { total: requests.length, active: 0, review: 0, finished: 0, failed: 0 };
+  const counts: RequestCounts = { total: requests.length, review: 0, merge: 0, active: 0, finished: 0, failed: 0 };
   for (const cr of requests) {
     counts[statusGroup(cr.status)] += 1;
     if (cr.status === 'failed') counts.failed += 1;
@@ -157,7 +174,13 @@ export function requestQuery(params: { limit?: number }): string {
   return s ? `?${s}` : '';
 }
 
-// The query string for POST /api/change-requests/{key}/cancel: the API cancels only if the
+// The path to cancel a request. It uses the id (a UUID), never the key, so no text from the
+// list can change which path is called
+export function cancelPath(cr: Pick<ChangeRequest, 'id' | 'status'>): string {
+  return `/api/change-requests/${encodeURIComponent(cr.id)}/cancel${cancelQuery(cr.status)}`;
+}
+
+// The query string for POST /api/change-requests/{id}/cancel: the API cancels only if the
 // status is still the one the page showed, so a request that moved on meanwhile is left alone
 export function cancelQuery(status: string): string {
   return `?${new URLSearchParams({ only_from: status }).toString()}`;

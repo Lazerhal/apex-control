@@ -36,18 +36,39 @@ const cr = (n, extra = {}) => ({
   ...extra,
 });
 
+// The API's own lists, read from src/forge_rules.py, so the page cannot drift from them
+const rules = readFileSync(fileURLToPath(new URL('../../forge_rules.py', import.meta.url)), 'utf8');
+const pyStrings = (name) => {
+  const match = rules.match(new RegExp(`^${name}\\s*=\\s*(?:frozenset\\(\\{)?\\(?([^)}]*)`, 'm'));
+  assert.ok(match, `${name} not found in src/forge_rules.py`);
+  return [...match[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+};
+
 describe('statusGroup and canCancel', () => {
   test('puts each status in its group', () => {
     for (const s of ['queued', 'planning', 'building']) assert.equal(forge.statusGroup(s), 'active');
-    for (const s of ['review', 'approved']) assert.equal(forge.statusGroup(s), 'review');
+    assert.equal(forge.statusGroup('review'), 'review');
+    assert.equal(forge.statusGroup('approved'), 'merge');
     for (const s of ['merged', 'rejected', 'failed', 'cancelled']) assert.equal(forge.statusGroup(s), 'finished');
   });
-  test('covers every status the API knows, in order', () => {
-    assert.deepEqual(forge.STATUS_ORDER, [
-      'queued', 'planning', 'building', 'review', 'approved', 'merged', 'rejected', 'failed', 'cancelled',
-    ]);
-    const grouped = Object.values(forge.GROUP_STATUSES).flat().sort();
-    assert.deepEqual(grouped, [...forge.STATUS_ORDER].sort());
+  test('knows exactly the statuses in src/forge_rules.py, in its order', () => {
+    const apiStatuses = pyStrings('CR_STATUSES');
+    assert.equal(apiStatuses.length, 9);
+    assert.deepEqual(forge.STATUS_ORDER, apiStatuses);
+    assert.deepEqual(Object.values(forge.GROUP_STATUSES).flat().sort(), [...apiStatuses].sort());
+  });
+  test('counts as finished exactly FINISHED in src/forge_rules.py', () => {
+    const finished = pyStrings('FINISHED');
+    assert.equal(finished.length, 4);
+    assert.deepEqual([...forge.GROUP_STATUSES.finished].sort(), [...finished].sort());
+  });
+  test('has a label for every group, in order', () => {
+    assert.deepEqual(forge.GROUP_ORDER, ['review', 'merge', 'active', 'finished']);
+    for (const g of forge.GROUP_ORDER) assert.ok(forge.GROUP_LABELS[g]);
+  });
+  test('never hides an unknown status as finished, and offers no cancel for it', () => {
+    assert.equal(forge.statusGroup('paused'), 'active');
+    assert.equal(forge.canCancel({ status: 'paused' }), false);
   });
   test('offers cancel only before a request is finished', () => {
     assert.equal(forge.canCancel({ status: 'queued' }), true);
@@ -114,6 +135,7 @@ describe('filterRequests', () => {
   ];
   test('filters by group', () => {
     assert.deepEqual(forge.filterRequests(list, { group: 'review' }).map(c => c.key), ['APX-1']);
+    assert.deepEqual(forge.filterRequests(list, { group: 'merge' }).map(c => c.key), []);
     assert.deepEqual(forge.filterRequests(list, { group: 'active' }).map(c => c.key), ['GGD-2']);
     assert.deepEqual(forge.filterRequests(list, { group: 'finished' }).map(c => c.key), ['APX-3']);
     assert.equal(forge.filterRequests(list, { group: 'all' }).length, 3);
@@ -135,10 +157,10 @@ describe('filterRequests', () => {
 describe('counts and options', () => {
   test('counts each group and the failures', () => {
     const counts = forge.countRequests([
-      { status: 'queued' }, { status: 'building' }, { status: 'review' },
+      { status: 'queued' }, { status: 'building' }, { status: 'review' }, { status: 'approved' },
       { status: 'failed' }, { status: 'merged' }, { status: 'failed' },
     ]);
-    assert.deepEqual(counts, { total: 6, active: 2, review: 1, finished: 3, failed: 2 });
+    assert.deepEqual(counts, { total: 7, review: 1, merge: 1, active: 2, finished: 3, failed: 2 });
   });
   test('lists each project key once, sorted', () => {
     assert.deepEqual(forge.projectOptions([{ project_key: 'GGD' }, { project_key: 'APX' }, { project_key: 'GGD' }]),
@@ -171,6 +193,10 @@ describe('queries and errors', () => {
   });
   test('cancelQuery cancels only from the status shown', () => {
     assert.equal(forge.cancelQuery('review'), '?only_from=review');
+  });
+  test('cancelPath uses the id, never the key', () => {
+    assert.equal(forge.cancelPath({ id: '0b8f6c1e-1111-4222-8333-444455556666', status: 'approved' }),
+      '/api/change-requests/0b8f6c1e-1111-4222-8333-444455556666/cancel?only_from=approved');
   });
   test('cancelError explains a status that moved on', () => {
     assert.match(forge.cancelError('APX-3', 409), /APX-3 changed/);
