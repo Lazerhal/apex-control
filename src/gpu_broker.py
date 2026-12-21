@@ -66,6 +66,7 @@ HEADROOM_BYTES = 256 * 2**20  # left over for Windows' own changes while a model
 WAIT_SECONDS = {INTERACTIVE: 60, BATCH: 15 * 60}
 CHECK_SECONDS = 5         # how often a waiting job looks again at holds and memory
 PRESENCE_CACHE_SECONDS = 5
+PRESENCE_TIMEOUT = 5      # for one read of the holds; a slower one counts as failed
 PROBE_TIMEOUT = 3
 OLLAMA_URL = "http://127.0.0.1:11434"  # Ollama itself, on this PC
 NVIDIA_SMI = ("nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi")  # the second is where WSL keeps it
@@ -118,7 +119,7 @@ class StoredPresence:
         sessions = self.session_factory
         if sessions is None:
             from src.db.session import AsyncSessionLocal as sessions
-        async with sessions() as session:
+        async with asyncio.timeout(PRESENCE_TIMEOUT), sessions() as session:
             rows = (await session.scalars(
                 select(GpuPresence).where(GpuPresence.until > datetime.now(timezone.utc)))).all()
         return [Hold(level=row.level, source=row.source, until=row.until, reason=row.reason,
@@ -268,10 +269,10 @@ class GpuBroker:
                 last = self._last_hold
                 return last if last and last.until > datetime.now(timezone.utc) else None
             if generation == self._generation:
-                break
+                self._hold, self._last_hold = (now, hold), hold
+                return hold
             # A hold was set or cleared while this read ran: what it read may be from before
-        self._hold, self._last_hold = (now, hold), hold
-        return hold
+        return hold  # still changing: used this once, cached by none
 
     def forget_hold(self) -> None:
         """The next look reads the holds again: one was just set or cleared."""
@@ -311,9 +312,18 @@ class GpuBroker:
         async with self._cond:
             self._waiting.append(ticket)
             self._waiting.sort(key=lambda t: t.order)
+        async def within(read):
+            """A read inside what is left of the wait: a hung one must not outlast it."""
+            try:
+                async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                    return await read
+            except TimeoutError:
+                raise GpuUnavailable("no turn on the GPU: reading the holds or the card took "
+                                     "longer than the wait") from None
+
         try:
             while True:
-                hold = await self.hold()
+                hold = await within(self.hold())
                 if hold and hold.level == GAMING and ticket.kind == INTERACTIVE:
                     raise GpuUnavailable(f"the GPU is paused: {hold.describe()}. "
                                          "/gpu clear lets it work again")
@@ -324,22 +334,23 @@ class GpuBroker:
                 reading = None
                 if why == _LOAD:
                     # Not under the lock: the queue keeps moving while the card is read
-                    reading = await self._read_memory()
+                    reading = await within(self._read_memory())
                     # A hold may have come while the card was read
-                    hold = await self.hold()
+                    hold = await within(self.hold())
                     if hold and hold.level == GAMING and ticket.kind == INTERACTIVE:
                         raise GpuUnavailable(f"the GPU is paused: {hold.describe()}. "
                                              "/gpu clear lets it work again")
                 async with self._cond:
                     if reading is not None:
+                        in_time = time.monotonic() < deadline  # no start once the wait is over
                         reason, why = self._why_not(ticket, hold)  # it may have changed meanwhile
-                        if why == _GO:
+                        if why == _GO and in_time:
                             return self._start(ticket)
                         if why == _LOAD:
                             reason = self._too_big(ticket.model, reading)
-                            if reason is None:
+                            if reason is None and in_time:
                                 return self._start(ticket)
-                    ticket.waiting_for = reason
+                    ticket.waiting_for = reason = reason or "the card's memory to be read"
                     if why == _HELD and stop_on_hold:
                         raise GpuHeldNow(f"the GPU is held: {reason}")
                     left = deadline - time.monotonic()
@@ -371,11 +382,12 @@ class GpuBroker:
         """(what the ticket waits for, why): _GO if it may start now, _LOAD if it may once the
         card has room for its model, _HELD if a hold keeps it, else _WAIT. Called with the lock
         held."""
+        # A hold first: a job that would rather stop learns of it wherever it is in the queue
+        if hold and (hold.level == GAMING or ticket.kind == BATCH):
+            return hold.describe(), _HELD
         if self._waiting[0] is not ticket:
             ahead = self._waiting[0]
             return f"{ahead.name} ({ahead.kind}), ahead of it in the queue", _WAIT
-        if hold and (hold.level == GAMING or ticket.kind == BATCH):
-            return hold.describe(), _HELD
         if self._running:
             loaded = self._running[0].model
             if loaded != ticket.model:
@@ -424,8 +436,13 @@ def get_broker() -> GpuBroker:
     global _broker
     if _broker is None:
         from src.config import get_settings
-        _broker = GpuBroker(StoredPresence(), enabled=get_settings().gpu_broker)
+        _broker = GpuBroker(StoredPresence(), make_probe(), enabled=get_settings().gpu_broker)
     return _broker
+
+
+def make_probe() -> VramProbe:
+    """How this process's broker reads the card. Tests put one in that reads no card."""
+    return VramProbe()
 
 
 def reset_broker() -> None:

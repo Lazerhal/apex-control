@@ -707,22 +707,24 @@ async def cmd_gpu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if not args:
             state = await api_json("GET", "/api/gpu", "read the GPU's state")
-            await message.reply_text(gpu_reply(state))
+            await send_parts(message, gpu_reply(state))
             return
         word = args[0].lower()
         if word == "clear" and len(args) == 1:
             state = await api_json("DELETE", "/api/gpu/holds", "clear the GPU holds", owner=True)
             first = "GPU holds cleared." if state.get("changed") else "There was no GPU hold."
-            await message.reply_text(f"{first}\n{gpu_reply(state)}")
+            await send_parts(message, f"{first}\n{gpu_reply(state)}")
             return
         if word not in GPU_LEVELS:
             await message.reply_text(GPU_USAGE)
             return
         rest, hours = args[1:], GPU_DEFAULT_HOURS
-        if rest and re.fullmatch(r"\d{1,2}(\.\d)?", rest[0]):
+        # Any number first is the hours, also one out of range: never part of the reason
+        if rest and re.fullmatch(r"[-+]?(\d+(\.\d*)?|\.\d+)", rest[0]):
             hours = float(rest.pop(0))
-            if not 0 < hours <= GPU_MAX_HOURS:
-                await message.reply_text(f"Hours must be more than 0 and at most {GPU_MAX_HOURS}.")
+            if not 1 / 60 <= hours <= GPU_MAX_HOURS:
+                await message.reply_text(f"Hours must be at least a minute and at most "
+                                         f"{GPU_MAX_HOURS}, e.g. /gpu gaming 0.5 for half an hour.")
                 return
         body = {"level": GPU_LEVELS[word], "minutes": max(1, round(hours * 60))}
         if rest:
@@ -731,7 +733,13 @@ async def cmd_gpu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ApiProblem as e:
         await message.reply_text(str(e))
         return
-    await message.reply_text(f"{gpu_reply(state)}\n/gpu clear to let it go on.")
+    await send_parts(message, f"{gpu_reply(state)}\n/gpu clear to let it go on.")
+
+
+async def send_parts(message, text: str) -> None:
+    """A reply that may be longer than one Telegram message: a long queue, say."""
+    for piece in split_message(text):
+        await message.reply_text(piece)
 
 
 PROMOTE_USAGE = ("Usage:\n/promote <type> — move an action type up one level once Austin has "

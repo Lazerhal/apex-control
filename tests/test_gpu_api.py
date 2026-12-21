@@ -150,9 +150,31 @@ async def test_gpu_usage(bot, text):
     assert (await send(bot, text)).startswith("Usage:\n/gpu")
 
 
-async def test_gpu_hours_are_checked(bot, client):
-    assert await send(bot, "/gpu gaming 25") == "Hours must be more than 0 and at most 24."
+@pytest.mark.parametrize("hours", ["25", "-1", "100", "0", "0.001"])
+async def test_gpu_hours_are_checked(bot, client, hours):
+    assert (await send(bot, f"/gpu gaming {hours} raid")).startswith(
+        "Hours must be at least a minute and at most 24")
     assert (await client.get("/api/gpu")).json()["hold"] is None
+
+
+async def test_gpu_hours_can_be_a_fraction(bot, client):
+    await send(bot, "/gpu using 0.25")
+    until = datetime.fromisoformat((await client.get("/api/gpu")).json()["hold"]["until"])
+    assert timedelta(minutes=14) < until - datetime.now(timezone.utc) <= timedelta(minutes=15)
+
+
+async def test_a_long_gpu_reply_is_split(bot, monkeypatch):
+    from tests.test_austin_projects import message
+    waiting = [{"name": f"job {n}", "kind": "batch", "model": "qwen3:14b", "seconds": n,
+                "waiting_for": "a free slot " + "x" * 60} for n in range(200)]
+
+    async def state(*args, **kwargs):
+        return {"enabled": True, "hold": None, "running": [], "waiting": waiting, "memory": None}
+    monkeypatch.setattr(bot, "api_json", state)
+    update, replies = message("/gpu")
+    await bot.cmd_gpu(update, None)
+    assert len(replies) > 1 and all(len(r) <= 4096 for r in replies)
+    assert "job 199" in replies[-1]
 
 
 async def test_a_hold_is_not_set_by_an_edited_message(bot, client):

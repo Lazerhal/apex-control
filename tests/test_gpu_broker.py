@@ -211,6 +211,46 @@ async def test_a_hold_set_while_the_card_is_read_counts(kind, level, error):
     assert broker.status()["running"] == broker.status()["waiting"] == []
 
 
+async def test_a_batch_behind_others_stops_on_a_hold_at_once():
+    broker = make()
+    running = Job(broker, QWEN, BATCH, "running")
+    await running.started.wait()
+    ahead = Job(broker, GPT, INTERACTIVE, "hermes.chat")  # waits for qwen to finish
+    await settle()
+    broker.presence.holds = [hold(IN_USE)]
+    with pytest.raises(GpuHeldNow):
+        async with broker.job(QWEN, BATCH, "local.review", wait=60, stop_on_hold=True):
+            pass
+    await running.finish()
+    await ahead.started.wait()
+    await ahead.finish()
+
+
+async def test_a_read_that_keeps_overlapping_changes_is_not_cached():
+    class Presence:
+        async def read(self):
+            broker.forget_hold()  # a /gpu change during every read
+            return []
+    broker = GpuBroker(Presence(), FakeProbe())
+    assert await broker.hold() is None
+    assert broker._hold is None and broker._last_hold is None
+
+
+async def test_a_read_that_hangs_does_not_outlast_the_wait(monkeypatch):
+    monkeypatch.setattr(gpu_broker, "PRESENCE_TIMEOUT", 60)
+
+    class Hung:
+        async def read(self):
+            await asyncio.sleep(60)
+    broker = GpuBroker(Hung(), FakeProbe())
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(GpuUnavailable, match="took longer than the wait"):
+        async with broker.job(QWEN, INTERACTIVE, "a", wait=0.1):
+            pass
+    assert asyncio.get_running_loop().time() - started < 2
+    assert broker.status()["waiting"] == []
+
+
 def test_the_strongest_hold_counts():
     short_gaming, long_use = hold(GAMING, 5), hold(IN_USE, 300, "morpheus")
     assert strongest([long_use, short_gaming]) is short_gaming

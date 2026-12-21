@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,19 +44,24 @@ def _actor(request: Request, user: dict) -> str:
 
 
 async def _status(db: AsyncSession, changed: bool | None = None) -> GpuStatusResponse:
+    """The holds from one read, and the one that counts among them: the same rule as the broker's."""
     rows = (await db.scalars(select(GpuPresence)
                              .where(GpuPresence.until > datetime.now(timezone.utc))
                              .order_by(GpuPresence.source))).all()
     await db.commit()
     holds = [GpuHold(source=r.source, level=r.level, reason=r.reason, until=r.until,
                      set_by=r.set_by) for r in rows]
-    broker = gpu_broker.get_broker()
-    broker.forget_hold()
-    await broker.hold()  # this process goes by the holds just read too
-    status = broker.status()
-    counts = status["hold"]
-    hold = next((h for h in holds if counts and h.source == counts["source"]), None)
+    counts = gpu_broker.strongest([gpu_broker.Hold(level=h.level, source=h.source, until=h.until)
+                                   for h in holds])
+    hold = next((h for h in holds if counts and h.source == counts.source), None)
+    status = gpu_broker.get_broker().status()
     return GpuStatusResponse(**{**status, "hold": hold}, holds=holds, changed=changed)
+
+
+async def _one_writer(db: AsyncSession, source: str) -> None:
+    """Changes to a source's hold take turns, also while it has no row to lock yet."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                     {"key": f"gpu_presence:{source}"})
 
 
 @router.get("", response_model=GpuStatusResponse)
@@ -74,6 +79,7 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
     now = datetime.now(timezone.utc)
     values = {"level": data.level, "reason": reason, "until": gpu_broker.hold_until(minutes),
               "set_by": actor, "set_at": now}
+    await _one_writer(db, source)
     row = (await db.execute(select(GpuPresence.level, GpuPresence.until).where(
         GpuPresence.source == source, GpuPresence.until > now).with_for_update())).first()
     before = row.level if row else None
@@ -86,6 +92,7 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
     await db.execute(insert(GpuPresence).values(source=source, **values)
                      .on_conflict_do_update(index_elements=["source"], set_=values))
     await db.commit()
+    gpu_broker.get_broker().forget_hold()  # at once: the next job must see it
     changed = before != data.level
     # Morpheus renews its hold every minute or so: only a new level is worth an event
     if changed:
@@ -97,9 +104,12 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
 async def _clear(request: Request, user: dict, db: AsyncSession,
                  sources: tuple[str, ...]) -> GpuStatusResponse:
     actor, _ = owner(request, user)
+    for source in sorted(sources):  # in one order, so two clears never wait on each other
+        await _one_writer(db, source)
     gone = (await db.execute(delete(GpuPresence).where(GpuPresence.source.in_(sources))
                              .returning(GpuPresence.source, GpuPresence.until))).all()
     await db.commit()
+    gpu_broker.get_broker().forget_hold()
     cleared = sorted(source for source, until in gone if until > datetime.now(timezone.utc))
     for source in cleared:
         await emit("gpu.hold.cleared", "api", module="core", actor=actor[:50],
