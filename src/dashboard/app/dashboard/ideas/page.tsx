@@ -109,6 +109,10 @@ export default function IdeasPage() {
       setTitle('');
       setDescription('');
       setAdding(false);
+      // Show the new idea even if the reload fails, and clear the filters so it isn't hidden
+      setIdeas(prev => [idea, ...prev.filter(i => i.id !== idea.id)]);
+      setStatus('all');
+      setSearch('');
       setOpen(idea.id);
       await load();
     } catch (e) {
@@ -222,7 +226,8 @@ export default function IdeasPage() {
                 <button
                   onClick={() => setOpen(isOpen ? null : idea.id)}
                   aria-expanded={isOpen}
-                  style={{ all: 'unset', cursor: 'pointer', display: 'flex', gap: '12px', alignItems: 'flex-start', width: '100%' }}
+                  // Plain styles rather than all: 'unset', so the browser's keyboard focus ring stays
+                  style={{ background: 'none', border: 'none', padding: 0, margin: 0, color: 'inherit', font: 'inherit', textAlign: 'left', cursor: 'pointer', display: 'flex', gap: '12px', alignItems: 'flex-start', width: '100%' }}
                 >
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: '14px', fontWeight: '600', marginBottom: '4px', overflowWrap: 'anywhere' }}>{idea.title}</div>
