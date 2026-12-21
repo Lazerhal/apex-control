@@ -188,7 +188,7 @@ export function cancelQuery(status: string): string {
 
 // What to tell the person when a cancel fails, from the API's status code
 export function cancelError(key: string, status: number | null): string {
-  if (status === 409) return `${key} changed before it could be cancelled. The list is refreshed; check it and try again.`;
+  if (status === 409) return `${key} changed before it could be cancelled. Check the list and try again.`;
   if (status === 404) return `${key} no longer exists.`;
   return `Could not cancel ${key}.`;
 }

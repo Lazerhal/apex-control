@@ -33,7 +33,7 @@ const GROUPS: { value: StatusGroup | 'all'; label: string }[] = [
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
-    <button onClick={onClick} style={{
+    <button onClick={onClick} aria-pressed={active} style={{
       padding: '6px 14px', borderRadius: '20px', border: '1px solid',
       borderColor: active ? 'var(--accent)' : 'var(--border-bright)',
       background: active ? 'var(--accent)' : 'transparent',
@@ -73,7 +73,8 @@ export default function ForgePage() {
   const [open, setOpen] = useState<string | null>(null);
   // The request whose Cancel was pressed once and now asks to be confirmed
   const [confirming, setConfirming] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  // The requests whose cancel is in flight, each on its own, so one finishing never frees another
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
 
   // State is set only in the promise's callbacks, after the answer arrives
   const load = useCallback((): Promise<void> => {
@@ -103,7 +104,7 @@ export default function ForgePage() {
   }, [load]);
 
   const cancel = async (cr: ChangeRequest) => {
-    setBusy(cr.id);
+    setBusy(prev => new Set(prev).add(cr.id));
     setConfirming(null);
     setActionError(null);
     try {
@@ -114,7 +115,11 @@ export default function ForgePage() {
     }
     // Reload either way: a 409 means the request moved on
     await load();
-    setBusy(null);
+    setBusy(prev => {
+      const next = new Set(prev);
+      next.delete(cr.id);
+      return next;
+    });
   };
 
   const shown = sortRequests(filterRequests(requests, { group, project, search }));
@@ -211,13 +216,13 @@ export default function ForgePage() {
                   {canCancel(cr) && (confirming === cr.id ? (
                     <>
                       <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Cancel {cr.key}?</span>
-                      <button disabled={busy === cr.id} onClick={() => cancel(cr)}
+                      <button disabled={busy.has(cr.id)} onClick={() => cancel(cr)}
                         style={{ ...smallButton, borderColor: '#EF444480', color: '#EF4444' }}>Yes, cancel</button>
                       <button onClick={() => setConfirming(null)} style={smallButton}>Keep</button>
                     </>
                   ) : (
-                    <button disabled={busy === cr.id} onClick={() => setConfirming(cr.id)}
-                      style={{ ...smallButton, cursor: busy === cr.id ? 'wait' : 'pointer' }}>Cancel</button>
+                    <button disabled={busy.has(cr.id)} onClick={() => setConfirming(cr.id)}
+                      style={{ ...smallButton, cursor: busy.has(cr.id) ? 'wait' : 'pointer' }}>Cancel</button>
                   ))}
                 </div>
                 {expanded && (
