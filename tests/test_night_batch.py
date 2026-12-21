@@ -108,6 +108,31 @@ async def test_a_draft_is_made_once_until_the_file_changes(folders):
     assert len(model.asked) == 1
 
 
+async def test_a_draft_of_an_older_version_is_removed_when_the_new_one_fails(folders):
+    tmp, live, repo = folders
+    await night_batch.draft_documents(night_batch.Report(), FakeModel(FILLED), [("GGD", str(repo))])
+    draft = tmp / "drafts/GGD/docs/what-works.md"
+    assert draft.exists()
+    live_file = live / "what-works.md"
+    live_file.write_text(live_file.read_text() + "\n")
+    bad = EMPTY.replace("*Missing*", "| Feature |\n| --- |\n| posts |")
+    report = night_batch.Report()
+    await night_batch.draft_documents(report, FakeModel(bad, bad), [("GGD", str(repo))])
+    assert report.failed and not draft.exists()
+
+
+async def test_drafts_inside_scribes_folder_are_refused(folders, monkeypatch):
+    tmp, live, repo = folders
+    monkeypatch.setattr(get_settings(), "night_drafts_dir", str(tmp / "docs"))
+    report, model = night_batch.Report(), FakeModel(FILLED)
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert not model.asked and (live / "what-works.md").read_text() == EMPTY
+    assert report.failed == ["drafts: NIGHT_DRAFTS_DIR must be outside SCRIBE_DOCS_DIR"]
+    monkeypatch.setattr(get_settings(), "night_drafts_dir", str(tmp / "docs/GGD/drafts"))
+    await night_batch.draft_documents(report, model, [("GGD", str(repo))])
+    assert not model.asked and len(report.failed) == 2
+
+
 async def test_a_draft_scribe_cannot_read_is_tried_again_then_dropped(folders):
     tmp, _, repo = folders
     bad = EMPTY.replace("*Missing*", "| Feature |\n| --- |\n| posts |")
@@ -327,7 +352,35 @@ async def test_the_owner_is_told_and_a_failure_fails_the_job(monkeypatch, github
     with pytest.raises(RuntimeError, match="1 parts"):
         await night_batch.run_night_batch()
     [(chat, text)] = sent
-    assert chat == "42" and "GGD drafts: what-works" in text and "Not done: review of #2" in text
+    assert chat == "42" and "GGD drafts: what-works" in text and "Not done:\n- review of #2" in text
+
+
+async def test_a_long_report_is_sent_whole_in_parts(monkeypatch, github):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "night_batch_enabled", True)
+    monkeypatch.setattr(settings, "telegram_bot_token", "token")
+    sent = []
+
+    async def send(token, chat, text):
+        sent.append(text)
+        return len(sent) != 2  # the second part is refused
+
+    async def draft(report, model, projects):
+        report.failed.extend(f"GGD file {n}: " + "x" * 300 for n in range(40))
+
+    async def no_projects():
+        return []
+    monkeypatch.setattr(night_batch, "send", send)
+    monkeypatch.setattr(night_batch, "draft_documents", draft)
+    monkeypatch.setattr(night_batch, "projects", no_projects)
+    with pytest.raises(RuntimeError):
+        await night_batch.run_night_batch()
+    assert len(sent) >= 3 and all(len(part) <= night_batch.MESSAGE_LIMIT for part in sent)
+    assert "GGD file 39:" in sent[-1] and "\n".join(sent).count("GGD file") == 40
+
+
+def test_a_line_longer_than_a_message_is_cut_into_messages():
+    assert night_batch.parts("a\n" + "b" * 9, limit=4) == ["a", "bbbb", "bbbb", "b"]
 
 
 async def test_the_owner_is_told_even_when_the_drafts_crash(monkeypatch, github):

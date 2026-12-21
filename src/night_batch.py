@@ -44,6 +44,7 @@ FACTS = 24_000  # characters of repo facts: with the file and the answer, inside
 ANSWER_TOKENS = 4096
 MODEL_ERRORS = 3  # in a row, before the drafts stop
 PR_LIMIT = 200
+MESSAGE_LIMIT = 4000  # what supervisor.send passes on to Telegram
 SKIP_DIRS = {".git", "node_modules", ".next", "dist", "build", ".venv", "venv", "__pycache__",
              "coverage", ".turbo", ".cache"}
 CODE = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py"}
@@ -78,8 +79,23 @@ class Report:
         if self.drafted:
             lines.append(f"Drafts are in {get_settings().night_drafts_dir}, to check before copying in.")
         if self.failed:
-            lines.append("Not done: " + "; ".join(self.failed))
+            lines.append("Not done:")
+            lines.extend(f"- {failure}" for failure in self.failed)
         return "\n".join(lines)
+
+
+def parts(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
+    """The text in messages Telegram takes whole, split between lines where it can be."""
+    out: list[str] = []
+    for line in text.split("\n"):
+        while len(line) > limit:
+            out.append(line[:limit])
+            line = line[limit:]
+        if out and len(out[-1]) + 1 + len(line) <= limit:
+            out[-1] += "\n" + line
+        else:
+            out.append(line)
+    return out
 
 
 async def review_open_prs(report: Report) -> None:
@@ -269,15 +285,22 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
             continue  # changed while it was drafted: next night, from the new version
         if problems:
             report.failed.append(f"{key} {Path(name).stem}: draft rejected ({problems[0]})")
-        elif draft:
+        if draft and not problems:
             _save(target, draft)
             report.drafted.setdefault(key, []).append(name)
+        else:  # a draft of an older version of the file must not pass for one of this version
+            target.unlink(missing_ok=True)
         _save(source, fingerprint + "\n")
 
 
 async def draft_documents(report: Report, model, projects: list[tuple[str | None, str | None]]) -> None:
     settings = get_settings()
-    docs, drafts = Path(settings.scribe_docs_dir).expanduser(), Path(settings.night_drafts_dir).expanduser()
+    docs = Path(settings.scribe_docs_dir).expanduser().resolve()
+    drafts = Path(settings.night_drafts_dir).expanduser().resolve()
+    if drafts == docs or drafts.is_relative_to(docs) or docs.is_relative_to(drafts):
+        # Scribe would read the drafts as live documents, with no person checking them first
+        report.failed.append("drafts: NIGHT_DRAFTS_DIR must be outside SCRIBE_DOCS_DIR")
+        return
     errors_in_a_row = [0]
     for key, local_path in projects:
         repo = Path(local_path).expanduser() if local_path else None
@@ -314,8 +337,9 @@ async def run_night_batch() -> None:
             report.failed.append(f"drafts: {type(e).__name__}")
     finally:  # what was done is told even if the job is stopped (its time limit)
         if (report.reviewed or report.drafted or report.failed) and settings.telegram_bot_token:
-            told = await send(settings.telegram_bot_token, settings.telegram_owner_chat_id,
-                              report.message())
+            for part in parts(report.message()):
+                told = await send(settings.telegram_bot_token, settings.telegram_owner_chat_id,
+                                  part) and told
     if report.failed:
         raise RuntimeError(f"{len(report.failed)} parts of the overnight batch failed")
     if not told:  # the drafts would not be made again: the job's own failure is the notice
