@@ -26,9 +26,11 @@ from src.grok_review import (CREDENTIALS, MAX_REVIEW, REPO, SAFE_AT, ReviewError
 from src.log_safety import redact_tokens
 
 MODEL = "local"
-# num_ctx is 16,384 tokens for "local" (infra/litellm/app/config.yaml). The prompt and an answer
-# of MAX_ANSWER_TOKENS leave about 14,000 tokens for the diff: about 36,000 characters of code
-PART = 36_000
+# num_ctx is 16,384 tokens for "local" (infra/litellm/app/config.yaml), and Ollama drops the start
+# of a longer question without saying so. The prompt (under 1,000 tokens) and an answer of
+# MAX_ANSWER_TOKENS leave about 14,000 tokens for the diff. Dense code can be 2.5 characters a
+# token, so a part is at most 28,000 characters (11,200 tokens at that rate)
+PART = 28_000
 MAX_PARTS = 6
 NO_FINDINGS = "No problems found."
 # What the local model gets wrong most when it sees only part of a file
@@ -67,11 +69,16 @@ def parts_of(diff: str, size: int | None = None, limit: int | None = None) -> Pa
 
 
 def findings(answer: str) -> list[str]:
-    """The findings of one answer: its bullets or numbered lines. An answer in another shape is
-    kept whole, so that it is never shown as having found nothing."""
+    """The findings of one answer: its bullets or numbered lines, each with the indented lines
+    under it. An answer in another shape is kept whole, so that it is never shown as having found
+    nothing."""
     text = answer.strip()
-    found = [line.rstrip() for line in text.splitlines()
-             if re.match(r"\s*(?:[-*]|\d+[.)]) \*\*", line)]
+    found = []
+    for line in text.splitlines():
+        if re.match(r"\s*(?:[-*]|\d+[.)]) \*\*", line):
+            found.append(line.rstrip())
+        elif found and line.strip() and line[:1].isspace():  # the finding goes on
+            found[-1] += "\n" + line.rstrip()
     if found or not text or text.rstrip(".") == NO_FINDINGS.rstrip("."):
         return found
     return [text]
@@ -79,7 +86,9 @@ def findings(answer: str) -> list[str]:
 
 def _names(names: list[str]) -> str:
     more = f" and {len(names) - 30} more" if len(names) > 30 else ""
-    return ", ".join(f"`{name}`" for name in names[:30]) + more
+    # A file's name can hold a token too
+    return ", ".join(f"`{CREDENTIALS.sub('[redacted]', redact_tokens(name))}`"
+                     for name in names[:30]) + more
 
 
 def build_comment(found: list[str], commit: str, model: str, parts: Parts) -> str:
@@ -106,6 +115,9 @@ async def review(number: int, dry_run: bool = False, model: llm.RoutedModel | No
     pr = await read_pr(number)
     check_pr(pr, visibility)
     parts = parts_of(await gh("pr", "diff", str(number), "-R", REPO))
+    # The diff must be the commit the comment names
+    if (await read_pr(number))["headRefOid"] != pr["headRefOid"]:
+        raise ReviewError("The PR got a new commit just now. Run this again.")
     if not parts.parts:
         named = f" ({_names(parts.too_large)})" if parts.too_large else ""
         raise ReviewError(f"There is nothing to review: the diff is empty, generated or too large{named}.")

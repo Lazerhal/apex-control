@@ -29,7 +29,7 @@ class FakeModel:
 def github(monkeypatch):
     state = {"diff": file("src/a.py"), "pr": {"author": {"login": "Lazerhal"}, "headRefOid": "abc1234def",
                                             "isCrossRepository": False, "state": "OPEN"},
-             "comments": [], "later": None}
+             "comments": [], "later": None, "later_from": 3}  # read 2: right after the diff
 
     async def gh(*args):
         if args[:2] == ("pr", "diff"):
@@ -44,7 +44,7 @@ def github(monkeypatch):
 
     async def read_pr(number):
         reads.append(number)
-        return state["later"] if state["later"] and len(reads) > 1 else state["pr"]
+        return state["later"] if state["later"] and len(reads) >= state["later_from"] else state["pr"]
 
     monkeypatch.setattr(local_review, "gh", gh)
     monkeypatch.setattr(local_review, "read_pr", read_pr)
@@ -126,6 +126,29 @@ async def test_new_commits_during_the_review_are_mentioned(github):
     github["later"] = {**github["pr"], "headRefOid": "fffffff000"}
     text = await local_review.review(1, dry_run=True, model=FakeModel("No problems found."))
     assert "Not reviewed: newer commits, up to fffffff" in text
+
+
+async def test_a_commit_while_the_diff_is_fetched_gives_no_review(github):
+    github["later"], github["later_from"] = {**github["pr"], "headRefOid": "fffffff000"}, 2
+    model = FakeModel()
+    with pytest.raises(ReviewError, match="new commit just now"):
+        await local_review.review(1, model=model)
+    assert not model.asked and not github["comments"]
+
+
+def test_a_finding_keeps_its_indented_lines():
+    answer = ("- **Major** `a.py:1`: breaks.\n  Fails when x is None.\n  Fix: check it.\n"
+              "Not a finding\n- **Minor** `a.py:2`: odd.")
+    assert local_review.findings(answer) == [
+        "- **Major** `a.py:1`: breaks.\n  Fails when x is None.\n  Fix: check it.",
+        "- **Minor** `a.py:2`: odd."]
+
+
+def test_credentials_in_file_names_are_hidden():
+    name = "keys/ghp_" + "a" * 36 + ".txt"
+    text = local_review.build_comment([], "abc1234", "m",
+                                      local_review.Parts(parts=["x"], too_large=[name], over=[name]))
+    assert "ghp_" not in text and text.count("[redacted]") == 2
 
 
 async def test_nothing_to_review(github):
