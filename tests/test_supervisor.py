@@ -62,6 +62,7 @@ class World:
         # What a systemctl restart does: refused (no polkit rule), or the service stays broken
         # or it ends with an error although the service came back (systemd took long to stop it)
         self.restart_refused, self.stays_broken, self.restart_slow = False, [], False
+        self.past_restarts = []
 
     def save(self):
         (self.folder / "world.json").write_text(json.dumps(
@@ -69,14 +70,19 @@ class World:
              "restart_refused": self.restart_refused, "stays_broken": self.stays_broken,
              "restart_slow": self.restart_slow}))
 
-    def restarted(self) -> list[str]:
+    def this_round(self) -> list[str]:
         log = self.folder / "restarts.log"
         return log.read_text().split() if log.exists() else []
 
+    def restarted(self) -> list[str]:
+        """Every restart so far, in order."""
+        return self.past_restarts + self.this_round()
+
     def fixed(self, url: str) -> bool:
-        """A stuck page answers again once its service was restarted."""
+        """A stuck page answers again once its service was restarted in this round. A page
+        made to fail in a later round fails again."""
         unit = next((unit for unit, page in sentinel.PAGES.items() if page == url), None)
-        return (unit in self.restarted() and unit not in self.stays_broken
+        return (unit in self.this_round() and unit not in self.stays_broken
                 and not self.restart_refused)
 
     def answer(self, request: httpx.Request) -> httpx.Response:
@@ -102,6 +108,8 @@ class World:
         for url in list(self.pages):
             if self.fixed(url):
                 del self.pages[url]
+        self.past_restarts += self.this_round()
+        (self.folder / "restarts.log").unlink(missing_ok=True)
         return self.sent
 
 

@@ -301,6 +301,41 @@ async def test_the_restart_time_is_kept_before_the_restart(on, monkeypatch):
     assert "apex-bot" in json.loads(on.state_file.read_text())["sentinel"]
 
 
+async def test_no_restart_when_its_time_cannot_be_saved(on, monkeypatch):
+    def full(*args):
+        raise OSError("disk full")
+    monkeypatch.setattr(supervisor, "save_state", full)
+    on.units["apex-bot"] = {"ActiveState": "failed"}
+    [message] = await on.round()
+    assert on.restarted() == []
+    assert "Sentinel did not restart it: the supervisor can't save its state" in message
+
+
+async def test_a_page_that_failed_at_only_one_look_is_not_restarted(on, monkeypatch):
+    # The dashboard's problem is already open; this round it answers at the first look and
+    # fails only at the second (a new problem elsewhere makes the round look twice)
+    state = {"open": {f"page:{DASHBOARD}": {"text": "The dashboard does not answer", "since": 1,
+                                             "told": 1e12}}, "sentinel": {}}
+    on.state_file.parent.mkdir(parents=True, exist_ok=True)
+    on.state_file.write_text(json.dumps(state))
+    on.units["apex-bot"] = {"ActiveState": "inactive"}
+
+    async def fails_now(seconds):
+        on.pages[DASHBOARD] = None
+    monkeypatch.setattr(supervisor.asyncio, "sleep", fails_now)
+    await on.round()
+    assert on.restarted() == []
+
+
+async def test_what_was_not_told_is_kept_short(on):
+    state = {"sentinel_lines": [f"line {n}" for n in range(30)]}
+    on.state_file.parent.mkdir(parents=True, exist_ok=True)
+    on.state_file.write_text(json.dumps(state))
+    [message] = await on.round()
+    assert message.count("• line") == supervisor.SENTINEL_LINES_KEPT
+    assert "• line 29" in message
+
+
 def test_stuck_services():
     states = {"apex-api": "active", "apex-bot": "failed", "apex-dashboard": "active"}
     problems = {"service:apex-bot": "", f"page:{sentinel.PAGES['apex-api']}": "",

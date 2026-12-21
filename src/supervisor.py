@@ -70,6 +70,7 @@ COMMAND_TIMEOUT = 20
 RECHECK_SECONDS = 60       # a deploy or a restart is over by then
 RESTARTS_ALLOWED = 3       # between two rounds
 REMIND_SECONDS = 24 * 3600
+SENTINEL_LINES_KEPT = 8    # of ~250 characters each, while Telegram does not answer
 BACKUP_MAX_HOURS = 26      # it runs every night at 3
 BACKUP_READ_TRIES = 4      # the F: drive's short failures pass within seconds
 BACKUP_READ_WAIT = 5
@@ -348,6 +349,7 @@ async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int
     state = load_state(state_file)
     known = state.get("open", {})
     problems, seen = await find_problems(state, settings.database_url)
+    first_look = set(problems)
     if any(name not in known for name in problems):
         # Something new: look twice, so a restart during a deploy is no alarm
         await asyncio.sleep(RECHECK_SECONDS)
@@ -362,19 +364,26 @@ async def run_round(state_file: Path = STATE_FILE, dry_run: bool = False) -> int
     if dry_run:
         return 0
 
-    def remember(times: dict) -> None:
+    def remember(times: dict) -> bool:
         # Before each restart: a round that is stopped halfway must not restart it again
         try:
             save_state(state_file, {**state, "sentinel": times})
+            return True
         except OSError as e:
             logger.error("The state could not be saved: %s", type(e).__name__)
+            return False
 
-    restarted, over = await sentinel.act(problems, seen, state, SERVICES, remember)
+    # Only what both looks saw: a page that failed once is no reason to restart
+    restarted, over = await sentinel.act(
+        {name: text for name, text in problems.items() if name in first_look},
+        seen, state, SERVICES, remember)
     seen.pop("states", None)
-    # What Sentinel did in a round whose message did not get through
+    # What Sentinel did in a round whose message did not get through; the newest few, so the
+    # message stays within Telegram's length
     earlier = state.get("sentinel_lines")
     if isinstance(earlier, list):
         restarted = [line for line in earlier if isinstance(line, str)] + restarted
+    restarted = restarted[-SENTINEL_LINES_KEPT:]
     problems = {name: text for name, text in problems.items() if name not in over}
     message, open_now = compose(problems, known, time.time())
     if restarted:

@@ -158,7 +158,7 @@ async def _locked(db, req):
                              .with_for_update())).scalar_one()
 
 
-async def restart(unit: str, why: str, label: str, starting=lambda: None,
+async def restart(unit: str, why: str, label: str, starting=lambda: True,
                   not_run=lambda: None) -> tuple[str, bool]:
     """Files the request and, at L4, restarts the service: starting() is called right before
     systemctl, not_run() if polkit refused it. Returns the line for Austin's message and whether
@@ -181,7 +181,10 @@ async def restart(unit: str, why: str, label: str, starting=lambda: None,
             return (f"{seen}. Sentinel did not restart it: {because}. To restart it yourself: "
                     f"sudo systemctl restart {unit}"), False
     try:
-        starting()
+        if not starting():
+            # Without the time saved, the next round could restart it again at once
+            return (f"{seen}. Sentinel did not restart it: the supervisor can't save its state "
+                    f"({name} has no result)"), False
         result = await run_command(["systemctl", "--no-ask-password", "restart", unit],
                                    cwd="/", timeout=RESTART_TIMEOUT)
         if not result.ok and NOT_ALLOWED.search(result.err + result.out):
@@ -208,7 +211,7 @@ async def restart(unit: str, why: str, label: str, starting=lambda: None,
 
 
 async def act(problems: dict[str, str], seen: dict, previous: dict, labels: dict[str, str],
-              remember=lambda times: None) -> tuple[list[str], set[str]]:
+              remember=lambda times: True) -> tuple[list[str], set[str]]:
     """Restarts what is stuck. Returns the lines for Austin's message and the problems that are
     over because their service is back. Keeps the restart times in seen["sentinel"], and has
     remember save them right before each restart."""
@@ -236,10 +239,10 @@ async def act(problems: dict[str, str], seen: dict, previous: dict, labels: dict
                 logger.info("A deploy is running: Sentinel restarts nothing")
                 break
 
-            def starting(unit=unit):
+            def starting(unit=unit) -> bool:
                 # Kept before the restart: a round stopped halfway must not restart it again
                 last[unit] = time.time()
-                remember(dict(last))
+                return remember(dict(last)) is not False
 
             def not_run(unit=unit):
                 # Refused by polkit: nothing was restarted, so the next round may try
