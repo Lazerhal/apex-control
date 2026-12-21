@@ -203,7 +203,8 @@ export default function FindingsPage() {
         </p>
       )}
 
-      {loadError && findings.length === 0 ? null : shown.length === 0 ? (
+      {/* A failed load says nothing about what the filters match: only its error shows */}
+      {loadError && shown.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
           {findings.length === 0 && !filtered && !showClosed ? (
             <>

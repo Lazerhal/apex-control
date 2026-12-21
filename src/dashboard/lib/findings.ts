@@ -141,8 +141,14 @@ export function countFindings(findings: Finding[]): FindingCounts {
 export type MarkAction = { label: string; status: string };
 
 // The buttons a finding offers, in the order shown. A status this page does not know counts
-// as open, so it can still be accepted or rejected.
+// as open, so it can still be accepted or rejected. Any finding that is not new can be marked
+// new again, which clears when it was reviewed.
 export function markActions(finding: Pick<Finding, 'status'>): MarkAction[] {
+  const actions = statusActions(finding);
+  return statusOf(finding) === 'new' ? actions : [...actions, { label: 'Mark new', status: 'new' }];
+}
+
+function statusActions(finding: Pick<Finding, 'status'>): MarkAction[] {
   switch (statusOf(finding)) {
     case 'new':
       return [{ label: 'Accept', status: 'accepted' }, { label: 'Reject', status: 'rejected' },

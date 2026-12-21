@@ -82,14 +82,17 @@ async def update_finding(finding_id: uuid.UUID, data: FindingUpdate,
     finding.status = data.status
     # New again means nobody has looked at it yet
     finding.reviewed_at = None if data.status == "new" else datetime.now(timezone.utc)
+    project_id = finding.project_id
     await db.commit()
+    # The change this request committed, whatever happens after: another change, or the
+    # project's deletion, may follow before the read below
+    await emit("finding.updated", "api", module="oracle", project_id=project_id,
+               payload={"finding_id": str(finding_id), "from_status": previous,
+                        "finding_status": data.status})
     # Read back with its project loaded; populate_existing takes the stored values
     finding = (await db.execute(
         _live_findings().where(Recommendation.id == finding_id)
         .execution_options(populate_existing=True))).scalar_one_or_none()
     if finding is None:  # its project was deleted just now
         raise HTTPException(status_code=404, detail="Finding not found")
-    await emit("finding.updated", "api", module="oracle", project_id=finding.project_id,
-               payload={"finding_id": str(finding.id), "from_status": previous,
-                        "finding_status": finding.status})
     return finding

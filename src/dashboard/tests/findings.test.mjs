@@ -144,15 +144,16 @@ describe('markActions', () => {
   test('each status offers the next steps', () => {
     assert.deepEqual(statuses('new'), ['accepted', 'rejected', 'reviewed']);
     assert.deepEqual(statuses(null), ['accepted', 'rejected', 'reviewed']);
-    assert.deepEqual(statuses('reviewed'), ['accepted', 'rejected']);
-    assert.deepEqual(statuses('accepted'), ['in-progress', 'done', 'rejected']);
-    assert.deepEqual(statuses('in-progress'), ['done']);
-    assert.deepEqual(statuses('done'), ['reviewed']);
-    assert.deepEqual(statuses('rejected'), ['reviewed']);
+    // Every finding that is not new can be marked new again
+    assert.deepEqual(statuses('reviewed'), ['accepted', 'rejected', 'new']);
+    assert.deepEqual(statuses('accepted'), ['in-progress', 'done', 'rejected', 'new']);
+    assert.deepEqual(statuses('in-progress'), ['done', 'new']);
+    assert.deepEqual(statuses('done'), ['reviewed', 'new']);
+    assert.deepEqual(statuses('rejected'), ['reviewed', 'new']);
   });
 
   test('an unknown status can still be accepted or rejected', () => {
-    assert.deepEqual(statuses('someday'), ['accepted', 'rejected']);
+    assert.deepEqual(statuses('someday'), ['accepted', 'rejected', 'new']);
   });
 
   test('every button sets a status the API takes, and never the one it already has', () => {
