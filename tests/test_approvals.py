@@ -256,6 +256,8 @@ async def test_austin_s_own_key_reaches_every_owner_only_route(client, anon):
 
 async def test_austin_s_own_key_also_works_as_the_bot(client, anon):
     """Austin's own key is the bot too, so it is not refused where the shared key works."""
+    res = await anon.post("/api/control/pause", headers={"X-Bot-Auth": OWNER_BOT_KEY})
+    assert res.status_code == 200 and res.json()["changed_by"] == "apex-telegram-bot"
     req = await file(client)
     res = await anon.post(f"{URL}/{req['key']}/notified", headers={"X-Bot-Auth": OWNER_BOT_KEY},
                           json={"message_id": "7"})

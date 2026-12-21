@@ -74,8 +74,9 @@ class Settings(BaseSettings):
     def owner_bot_key_is_its_own(self):
         """The owner key is worth something only while nothing else knows it."""
         key = self.apex_owner_bot_key.strip()
-        if key and key in {self.apex_internal_key.strip(), self.telegram_bot_token.strip(),
-                           self.jwt_secret_key.strip()}:
+        others = {str(getattr(self, name)).strip() for name in type(self).model_fields
+                  if name != "apex_owner_bot_key"}
+        if key and key in others:
             raise ValueError("APEX_OWNER_BOT_KEY must be a new key of its own, not another setting's")
         return self
 

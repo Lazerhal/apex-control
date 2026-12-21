@@ -89,9 +89,15 @@ def test_short_or_non_ascii_owner_bot_key_stops_startup(tmp_path, module):
     assert key not in run.stdout + run.stderr
 
 
-@pytest.mark.parametrize("other", ["APEX_INTERNAL_KEY", "TELEGRAM_BOT_TOKEN", "JWT_SECRET_KEY"])
+@pytest.mark.parametrize("other", ["APEX_INTERNAL_KEY", "TELEGRAM_BOT_TOKEN", "JWT_SECRET_KEY",
+                                   "APEX_SESSION_SECRET", "HERMES_API_KEY", "LITELLM_APEX_KEY",
+                                   "GITHUB_TOKEN", "ANTHROPIC_API_KEY"])
 def test_owner_bot_key_must_not_reuse_another_key(tmp_path, other):
     """The shared key, or any other secret, as the owner key would let its holders decide."""
-    run = start(tmp_path, APEX_OWNER_BOT_KEY=os.environ[other])
+    shared = "s" * 40
+    env = {"APEX_OWNER_BOT_KEY": shared, other: shared}
+    if other == "JWT_SECRET_KEY":
+        env = {"APEX_OWNER_BOT_KEY": os.environ[other]}
+    run = start(tmp_path, **env)
     assert run.returncode != 0 and "APEX_OWNER_BOT_KEY must be a new key of its own" in run.stderr
-    assert os.environ[other] not in run.stdout + run.stderr
+    assert env["APEX_OWNER_BOT_KEY"] not in run.stdout + run.stderr

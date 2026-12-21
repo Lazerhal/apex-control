@@ -314,7 +314,7 @@ async def pause(request: Request, data: PauseRequest | None = None,
                 db: AsyncSession = Depends(get_db),
                 user: dict = Depends(get_current_user_or_bot)):
     """Anyone signed in may pause: stopping work is always safe. Only the owner resumes."""
-    if user.get("type") == "bot" and (user.get("owner_key") or request.headers.get("X-Telegram-User")):
+    if user.get("type") == "bot" and request.headers.get("X-Telegram-User"):
         actor, _ = owner(request, user)
     else:
         actor = _actor(user)
