@@ -1,0 +1,92 @@
+"""The GPU broker (src/gpu_broker.py): what runs on the GPU, what waits, and the holds.
+
+Anyone signed in (the dashboard, or Austin with the internal key) may look and set a hold: holding
+GPU work back is always safe. Only the owner clears one, as with /resume. The "morpheus" source is
+for the Windows-side agent, which isn't built yet: it will renew its hold every minute or so, with
+a short end time, and get its own key then.
+"""
+from datetime import datetime, timezone
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src import gpu_broker
+from src.api.routers.approvals import owner
+from src.api.schemas import GpuHold, GpuHoldRequest, GpuStatusResponse
+from src.auth import get_current_user_or_bot
+from src.db.models import GpuPresence
+from src.db.session import get_db
+from src.events import emit
+
+router = APIRouter(prefix="/api/gpu", tags=["gpu"])
+
+Source = Literal["manual", "morpheus"]
+DEFAULT_MINUTES = {"manual": 4 * 60, "morpheus": 3}
+
+
+def _actor(request: Request, user: dict) -> str:
+    """Who set it: "telegram" for the owner's message through Austin, else the signed-in user."""
+    if user.get("type") == "bot" and request.headers.get("X-Telegram-User"):
+        return owner(request, user)[0]
+    return str(user.get("sub") or "unknown")[:100]
+
+
+async def _status(db: AsyncSession, changed: bool | None = None) -> GpuStatusResponse:
+    rows = (await db.scalars(select(GpuPresence)
+                             .where(GpuPresence.until > datetime.now(timezone.utc))
+                             .order_by(GpuPresence.source))).all()
+    await db.commit()
+    holds = [GpuHold(source=r.source, level=r.level, reason=r.reason, until=r.until,
+                     set_by=r.set_by) for r in rows]
+    broker = gpu_broker.get_broker()
+    broker.forget_hold()
+    await broker.hold()  # this process goes by the holds just read too
+    status = broker.status()
+    counts = status["hold"]
+    hold = next((h for h in holds if counts and h.source == counts["source"]), None)
+    return GpuStatusResponse(**{**status, "hold": hold}, holds=holds, changed=changed)
+
+
+@router.get("", response_model=GpuStatusResponse)
+async def get_status(db: AsyncSession = Depends(get_db)):
+    return await _status(db)
+
+
+@router.put("/holds/{source}", response_model=GpuStatusResponse)
+async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
+                   db: AsyncSession = Depends(get_db),
+                   user: dict = Depends(get_current_user_or_bot)):
+    actor = _actor(request, user)
+    minutes = data.minutes or DEFAULT_MINUTES[source]
+    reason = (data.reason or "").strip() or None
+    now = datetime.now(timezone.utc)
+    values = {"level": data.level, "reason": reason, "until": gpu_broker.hold_until(minutes),
+              "set_by": actor, "set_at": now}
+    before = (await db.execute(select(GpuPresence.level).where(
+        GpuPresence.source == source, GpuPresence.until > now).with_for_update())).scalar()
+    await db.execute(insert(GpuPresence).values(source=source, **values)
+                     .on_conflict_do_update(index_elements=["source"], set_=values))
+    await db.commit()
+    changed = before != data.level
+    # Morpheus renews its hold every minute or so: only a new level is worth an event
+    if changed:
+        await emit("gpu.hold.set", "api", module="core", actor=actor[:50],
+                   payload={"source": source, "level": data.level, "minutes": minutes})
+    return await _status(db, changed=changed)
+
+
+@router.delete("/holds/{source}", response_model=GpuStatusResponse)
+async def clear_hold(source: Source, request: Request, db: AsyncSession = Depends(get_db),
+                     user: dict = Depends(get_current_user_or_bot)):
+    actor, _ = owner(request, user)
+    gone = (await db.execute(delete(GpuPresence).where(GpuPresence.source == source)
+                             .returning(GpuPresence.until))).scalars().all()
+    await db.commit()
+    changed = any(until > datetime.now(timezone.utc) for until in gone)
+    if changed:
+        await emit("gpu.hold.cleared", "api", module="core", actor=actor[:50],
+                   payload={"source": source})
+    return await _status(db, changed=changed)

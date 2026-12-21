@@ -1,0 +1,387 @@
+"""The GPU broker: one queue for every job on this PC's GPU.
+
+Every call to a model on this PC goes through here first: the "local" model in LiteLLM (Scout, the
+local reviews, the overnight batch's drafts) and Hermes. A job says which Ollama model it needs and
+whether someone waits on it:
+
+- interactive: Austin's replies (Hermes, /scout private) and, later, voice memos. They go first.
+- batch: the overnight batch and the local reviews. They take turns behind interactive jobs, and
+  never take the last slot, so a question from Hunter does not wait behind them.
+
+The card holds one model at a time (OLLAMA_MAX_LOADED_MODELS=1) and answers two questions at once
+(OLLAMA_NUM_PARALLEL=2, infra/ollama). So jobs for the loaded model share its two slots, and a job
+for another model waits until the GPU is clear. Before a model is loaded, the broker checks that the
+card has the memory for it: Windows and its games use the same card, and a model that does not fit
+spills onto the processor and makes both slow.
+
+Holds pause the GPU work while Hunter uses the PC. A hold has a level and an end time:
+
+- in_use: Hunter is using the PC. Batch jobs wait; his own questions still run.
+- gaming: everything waits. An interactive job is refused at once, with the reason, rather than
+  leaving Austin silent for minutes.
+
+Each hold comes from a source, one row each in gpu_presence: "manual" (/gpu in Telegram, or the
+API) and "morpheus", the Windows-side agent, which isn't built yet. Morpheus will set its row
+every minute or so with a short end time, so a hold it stops renewing ends by itself. The
+strongest hold that has not ended counts.
+
+The broker lives in the process that runs the jobs (the API, which also runs the scheduler). A
+local review run by hand from a shell has a queue of its own, but sees the same holds and checks
+the card's memory the same way. GPU_BROKER=false turns it all off: jobs then run at once, as before.
+"""
+import asyncio
+import contextlib
+import dataclasses
+import itertools
+import logging
+import shutil
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from typing import Protocol
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+INTERACTIVE, BATCH = "interactive", "batch"
+KINDS = (INTERACTIVE, BATCH)
+
+IDLE, IN_USE, GAMING = "idle", "in_use", "gaming"
+HOLD_LEVELS = (IN_USE, GAMING)  # what a source can set; no row means idle
+_STRENGTH = {IDLE: 0, IN_USE: 1, GAMING: 2}
+SOURCES = ("manual", "morpheus")
+
+# OLLAMA_NUM_PARALLEL in infra/ollama/apex.conf: questions the loaded model answers at once
+SLOTS = 2
+# What each model takes on the card, in Ollama's own (decimal) gigabytes, as measured in
+# infra/ollama/README.md with the context LiteLLM gives it. Once Ollama has loaded a model, the size
+# it reports is used instead
+MODEL_BYTES = {
+    "qwen3:14b": int(11.6e9),    # "local": num_ctx 16384, q8_0 cache, 2 slots
+    "gpt-oss:20b": int(14.3e9),  # "agent" (Hermes): num_ctx 65536, q8_0 cache, 2 slots
+}
+HEADROOM_BYTES = 256 * 2**20  # left over for Windows' own changes while a model loads
+# How long a job waits for the GPU before it is given up, unless its caller says otherwise
+WAIT_SECONDS = {INTERACTIVE: 60, BATCH: 15 * 60}
+CHECK_SECONDS = 5         # how often a waiting job looks again at holds and memory
+PRESENCE_CACHE_SECONDS = 5
+PROBE_TIMEOUT = 3
+OLLAMA_URL = "http://127.0.0.1:11434"  # Ollama itself, on this PC
+NVIDIA_SMI = ("nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi")  # the second is where WSL keeps it
+GB = 1e9
+
+
+class GpuUnavailable(Exception):
+    """The job did not get the GPU. The message is safe to show and to store."""
+
+
+# ── Holds ─────────────────────────────────────────────────────────
+
+@dataclasses.dataclass(frozen=True)
+class Hold:
+    level: str           # in_use or gaming
+    source: str          # manual or morpheus
+    until: datetime
+    reason: str | None = None
+    set_by: str | None = None
+
+    def describe(self) -> str:
+        what = "Hunter is gaming" if self.level == GAMING else "the PC is in use"
+        return f"{what} ({self.reason})" if self.reason else what
+
+
+class PresenceSource(Protocol):
+    """Where the holds come from. read() gives the holds that have not ended yet."""
+
+    async def read(self) -> list[Hold]: ...
+
+
+class StoredPresence:
+    """The holds in gpu_presence. Each source (/gpu, the API, Morpheus) writes its own row."""
+
+    def __init__(self, session_factory=None):
+        self.session_factory = session_factory
+
+    async def read(self) -> list[Hold]:
+        from sqlalchemy import select
+
+        from src.db.models import GpuPresence
+        sessions = self.session_factory
+        if sessions is None:
+            from src.db.session import AsyncSessionLocal as sessions
+        async with sessions() as session:
+            rows = (await session.scalars(
+                select(GpuPresence).where(GpuPresence.until > datetime.now(timezone.utc)))).all()
+        return [Hold(level=row.level, source=row.source, until=row.until, reason=row.reason,
+                     set_by=row.set_by) for row in rows]
+
+
+def strongest(holds: list[Hold]) -> Hold | None:
+    """The hold that counts: gaming before in_use, then the one that lasts longest."""
+    holds = [h for h in holds if h.level in HOLD_LEVELS]
+    return max(holds, key=lambda h: (_STRENGTH[h.level], h.until), default=None)
+
+
+# ── The card's memory ─────────────────────────────────────────────
+
+@dataclasses.dataclass(frozen=True)
+class VramReading:
+    free_bytes: int | None              # None: nvidia-smi could not be asked
+    total_bytes: int | None
+    loaded: dict[str, int]              # what Ollama has on the card now, by model name
+    read_at: float = 0.0
+
+
+class VramProbe:
+    """Free memory from nvidia-smi (under WSL it also counts what Windows uses), and what Ollama
+    holds from its /api/ps. Either can be missing: what is missing is not checked."""
+
+    def __init__(self, ollama_url: str = OLLAMA_URL, transport=None,
+                 run: Callable[..., Awaitable[tuple[int, bytes]]] | None = None):
+        self.ollama_url, self.transport = ollama_url, transport
+        self._run = run or _run
+        self._warned = False
+
+    async def read(self) -> VramReading:
+        free, total = await self._smi()
+        return VramReading(free_bytes=free, total_bytes=total, loaded=await self._ollama(),
+                           read_at=time.time())
+
+    async def _smi(self) -> tuple[int | None, int | None]:
+        command = next((path for path in map(shutil.which, NVIDIA_SMI) if path), None)
+        if command is None:
+            if not self._warned:
+                logger.warning("nvidia-smi was not found: the GPU broker can't check free memory")
+                self._warned = True
+            return None, None
+        try:
+            code, out = await self._run(command, "--query-gpu=memory.free,memory.total",
+                                        "--format=csv,noheader,nounits")
+            if code != 0:
+                raise ValueError(f"exit code {code}")
+            # The first card. MiB, as nvidia-smi gives them
+            free, total = (int(part.strip()) * 2**20
+                           for part in out.decode().strip().splitlines()[0].split(","))
+            return free, total
+        except Exception as e:
+            logger.warning("Could not read the GPU's memory (%s)", type(e).__name__)
+            return None, None
+
+    async def _ollama(self) -> dict[str, int]:
+        try:
+            async with httpx.AsyncClient(transport=self.transport, trust_env=False,
+                                         timeout=PROBE_TIMEOUT) as client:
+                response = await client.get(f"{self.ollama_url}/api/ps")
+            response.raise_for_status()
+            models = response.json().get("models") or []
+            return {m["name"]: int(m.get("size_vram") or 0) for m in models
+                    if isinstance(m, dict) and isinstance(m.get("name"), str)}
+        except Exception as e:
+            logger.info("Could not ask Ollama what it has loaded (%s)", type(e).__name__)
+            return {}
+
+
+async def _run(*command: str) -> tuple[int, bytes]:
+    process = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT):
+            out, _ = await process.communicate()
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        raise
+    return process.returncode, out
+
+
+# ── The queue ─────────────────────────────────────────────────────
+
+@dataclasses.dataclass(eq=False)
+class _Ticket:
+    model: str
+    kind: str
+    name: str
+    order: tuple[int, int]
+    since: float
+    waiting_for: str = "its turn"
+
+
+class GpuBroker:
+    def __init__(self, presence: PresenceSource, probe: VramProbe | None = None, slots: int = SLOTS,
+                 check_seconds: float = CHECK_SECONDS, enabled: bool = True):
+        self.presence, self.probe = presence, probe or VramProbe()
+        self.slots, self.check_seconds, self.enabled = slots, check_seconds, enabled
+        self._cond = asyncio.Condition()
+        self._waiting: list[_Ticket] = []
+        self._running: list[_Ticket] = []
+        self._numbers = itertools.count()
+        self._hold: tuple[float, Hold | None] | None = None  # (read at, hold)
+        self._sizes: dict[str, int] = {}  # what Ollama said each model takes, once loaded
+        self.last_reading: VramReading | None = None
+
+    # The one call a job makes
+    @contextlib.asynccontextmanager
+    async def job(self, model: str, kind: str, name: str, wait: float | None = None):
+        """Holds a place on the GPU for the block. Raises GpuUnavailable if it gets none."""
+        if kind not in KINDS:
+            raise ValueError(f"kind must be one of {KINDS}")
+        if not self.enabled:
+            yield
+            return
+        ticket = _Ticket(model=model, kind=kind, name=name[:100], since=time.monotonic(),
+                         order=(KINDS.index(kind), next(self._numbers)))
+        await self._acquire(ticket, WAIT_SECONDS[kind] if wait is None else wait)
+        try:
+            yield
+        finally:
+            await self._release(ticket)
+
+    async def hold(self) -> Hold | None:
+        """The hold that counts now, read at most every few seconds."""
+        now = time.monotonic()
+        if self._hold and now - self._hold[0] < PRESENCE_CACHE_SECONDS:
+            return self._hold[1]
+        try:
+            hold = strongest(await self.presence.read())
+        except Exception as e:
+            # A missing database must not stop Hunter's questions: no hold is known
+            logger.warning("Could not read the GPU holds (%s)", type(e).__name__)
+            hold = None
+        self._hold = (now, hold)
+        return hold
+
+    def forget_hold(self) -> None:
+        """The next look reads the holds again: one was just set or cleared."""
+        self._hold = None
+
+    async def batch_held(self) -> str | None:
+        """Why batch work can't start now, or None. For a batch that would rather stop than wait."""
+        if not self.enabled:
+            return None
+        hold = await self.hold()
+        return f"the GPU is held: {hold.describe()}" if hold else None
+
+    def status(self) -> dict:
+        now = time.monotonic()
+        hold = self._hold[1] if self._hold else None
+
+        def row(t: _Ticket, waiting: bool) -> dict:
+            out = {"name": t.name, "model": t.model, "kind": t.kind,
+                   "seconds": int(now - t.since)}
+            return {**out, "waiting_for": t.waiting_for} if waiting else out
+        reading = self.last_reading
+        return {
+            "enabled": self.enabled, "slots": self.slots,
+            "hold": dataclasses.asdict(hold) if hold else None,
+            "running": [row(t, False) for t in self._running],
+            "waiting": [row(t, True) for t in self._waiting],
+            "memory": None if reading is None else {
+                "free_gb": None if reading.free_bytes is None else round(reading.free_bytes / GB, 1),
+                "total_gb": None if reading.total_bytes is None else round(reading.total_bytes / GB, 1),
+                "loaded": {name: round(size / GB, 1) for name, size in reading.loaded.items()},
+                "read_at": datetime.fromtimestamp(reading.read_at, timezone.utc)},
+        }
+
+    async def _acquire(self, ticket: _Ticket, wait: float) -> None:
+        deadline = time.monotonic() + wait
+        async with self._cond:
+            self._waiting.append(ticket)
+            self._waiting.sort(key=lambda t: t.order)
+        try:
+            while True:
+                hold = await self.hold()
+                if hold and hold.level == GAMING and ticket.kind == INTERACTIVE:
+                    raise GpuUnavailable(f"the GPU is paused: {hold.describe()}. "
+                                         "/gpu clear lets it work again")
+                async with self._cond:
+                    reason = await self._why_not(ticket, hold)
+                    if reason is None:
+                        self._waiting.remove(ticket)
+                        self._running.append(ticket)
+                        logger.info("GPU job started: %s (%s, %s)", ticket.name, ticket.kind,
+                                    ticket.model)
+                        return
+                    ticket.waiting_for = reason
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise GpuUnavailable(f"no turn on the GPU: waited for {reason}")
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(min(self.check_seconds, left)):
+                            await self._cond.wait()
+        except BaseException:
+            async with self._cond:
+                if ticket in self._waiting:
+                    self._waiting.remove(ticket)
+                self._cond.notify_all()  # the ones behind it may go now
+            raise
+
+    async def _release(self, ticket: _Ticket) -> None:
+        async with self._cond:
+            if ticket in self._running:
+                self._running.remove(ticket)
+            self._cond.notify_all()
+
+    async def _why_not(self, ticket: _Ticket, hold: Hold | None) -> str | None:
+        """None if the ticket may start now, else what it waits for. Called with the lock held."""
+        if self._waiting[0] is not ticket:
+            ahead = self._waiting[0]
+            return f"{ahead.name} ({ahead.kind}), ahead of it in the queue"
+        if hold and (hold.level == GAMING or ticket.kind == BATCH):
+            return hold.describe()
+        if self._running:
+            loaded = self._running[0].model
+            if loaded != ticket.model:
+                return f"{loaded} to finish its jobs"
+            # Batch never takes the last slot: it stays free for Hunter's questions
+            limit = self.slots if ticket.kind == INTERACTIVE else max(1, self.slots - 1)
+            if len(self._running) >= limit:
+                return "a free slot"
+            return None
+        return await self._room_for(ticket.model)
+
+    async def _room_for(self, model: str) -> str | None:
+        """None if the card has the memory to load the model (or has it loaded already)."""
+        try:
+            reading = await self.probe.read()
+        except Exception as e:
+            logger.warning("Could not read the GPU's memory (%s)", type(e).__name__)
+            return None
+        self.last_reading = reading
+        for name, size in reading.loaded.items():
+            if size:
+                self._sizes[name] = size
+        if model in reading.loaded or reading.free_bytes is None:
+            return None
+        need = self._sizes.get(model) or MODEL_BYTES.get(model)
+        if need is None:
+            return None  # a model the broker knows nothing about: Ollama decides
+        # Ollama unloads what it has on the card to load another model
+        room = reading.free_bytes + sum(reading.loaded.values())
+        if room >= need + HEADROOM_BYTES:
+            return None
+        return (f"GPU memory: {room / GB:.1f} GB free, {model} needs "
+                f"{(need + HEADROOM_BYTES) / GB:.1f} GB")
+
+
+# ── The broker of this process ────────────────────────────────────
+
+_broker: GpuBroker | None = None
+
+
+def get_broker() -> GpuBroker:
+    global _broker
+    if _broker is None:
+        from src.config import get_settings
+        _broker = GpuBroker(StoredPresence(), enabled=get_settings().gpu_broker)
+    return _broker
+
+
+def reset_broker() -> None:
+    """For tests: the next get_broker() makes a new one."""
+    global _broker
+    _broker = None
+
+
+def hold_until(minutes: int) -> datetime:
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)

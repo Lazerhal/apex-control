@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     # a day, hand runs included; 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
     grok_reviews_per_day: int = Field(20, ge=0)
+    # The GPU broker (src/gpu_broker.py): one queue for every job on this PC's GPU, paused by /gpu
+    # holds. False: local model calls run at once, as before
+    gpu_broker: bool = True
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"

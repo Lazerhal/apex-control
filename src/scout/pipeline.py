@@ -7,6 +7,7 @@ import re
 import uuid
 from dataclasses import dataclass
 
+from src.gpu_broker import INTERACTIVE
 from src.llm import ProviderError, RoutedModel
 from src.scout.web import SearchError, clean, fetch_pages, search
 
@@ -14,6 +15,9 @@ from src.scout.web import SearchError, clean, fetch_pages, search
 # They still search the web.
 LOCAL_ONLY_KEYS = frozenset({"VLF", "BAT"})
 MAX_ANSWER_CHARS = 20_000
+# How long the local model's call waits for the GPU. Austin gives the whole research 400 seconds:
+# the search, NVIDIA's 125 and the local model's 185 leave about this much
+LOCAL_GPU_WAIT_SECONDS = 60
 
 SYSTEM_PROMPT = """You are Scout, a research assistant. Answer the user's question using the \
 web pages provided.
@@ -72,9 +76,11 @@ class Scout:
 
     @classmethod
     def from_settings(cls, settings) -> "Scout":
+        # Someone waits on the answer: the local model's call goes ahead of batch work on the GPU
         return cls(settings.scout_searxng_url, {
-            provider: RoutedModel(name, settings.litellm_apex_key)
-            for provider, name in (("nvidia", "nemotron"), ("local", "local"))})
+            "nvidia": RoutedModel("nemotron", settings.litellm_apex_key),
+            "local": RoutedModel("local", settings.litellm_apex_key, gpu_kind=INTERACTIVE,
+                                 gpu_wait=LOCAL_GPU_WAIT_SECONDS)})
 
     async def research(self, question: str, project_key: str | None = None,
                        sensitive: bool = False, project_id: uuid.UUID | None = None) -> Report:

@@ -121,6 +121,7 @@ confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
 promote - Move an action type up a level after a clean record: /promote type
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
+gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
@@ -205,6 +206,36 @@ reports to it. It gets no questions or answers either. Models keep answering whi
 
 `infra/ollama` holds the settings for the local models (two questions at once, loaded for 30 minutes
 after the last one), with the measurements behind them.
+
+### GPU broker
+
+`src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch) and Hermes.
+
+- **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
+  local model) go ahead of the overnight batch and the local reviews. Batch work never takes the
+  last of Ollama's two slots, so a question from Hunter never waits behind it.
+- **One model at a time.** Jobs for the loaded model share its two slots. A job for the other model
+  (qwen3:14b for `local`, gpt-oss:20b for Hermes) waits until the GPU is clear.
+- **Memory first.** Before a model is loaded, the broker reads the card's free memory with
+  `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
+  and waits until the model fits. Without `nvidia-smi` that check is left out.
+- **Holds.** `/gpu gaming [hours] [reason]` pauses all GPU work: Austin then answers a message with
+  "the GPU is paused" at once rather than leaving it waiting. `/gpu using [hours] [reason]` pauses
+  only batch work. A hold lasts 4 hours unless given another length (at most 24), and `/gpu clear`
+  ends it early. `/gpu` alone shows what runs, what waits and why. The overnight batch does not
+  start under a hold, and stops when one starts, leaving the rest for the next night.
+
+A job waits at most 60 seconds (Scout) or 4 minutes (Hermes) for its turn, and a batch job 15
+minutes, then fails with the reason. The same is at `GET /api/gpu`; holds are set with
+`PUT /api/gpu/holds/{source}` (`{"level": "in_use" | "gaming", "reason", "minutes"}`, anyone signed
+in) and cleared with `DELETE` (the owner only). The source `morpheus` is for the Windows-side agent,
+which is not built yet: it will set its hold every minute or so with a 3-minute end, so a hold it
+stops renewing ends by itself. Until then the holds come from `/gpu`.
+
+The queue lives in the API process, which runs the scheduler too. A local review started by hand
+from a shell has a queue of its own, but sees the same holds and checks memory the same way.
+`GPU_BROKER=false` in `.env` turns the broker off: local calls then run at once, as before.
 
 `infra/hermes` runs Hermes Agent on `127.0.0.1:8642`, a local assistant in a sandbox: it can reach the
 model router and nothing else. Austin passes every message that is not a command on to it, over

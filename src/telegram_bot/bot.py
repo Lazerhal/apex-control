@@ -70,6 +70,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/promote <type> — move an action type up a level after a clean record\n"
         "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
         "/resume — go on after /pause\n"
+        "/gpu — what runs on the GPU and what waits\n"
+        "/gpu gaming [hours] [reason] — pause all GPU work (4 hours unless you say)\n"
+        "/gpu using [hours] [reason] — pause batch work, your own questions still run\n"
+        "/gpu clear — let GPU work go on\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -648,6 +652,85 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              else "APEX was not paused.")
 
 
+GPU_USAGE = ("Usage:\n/gpu — what runs on the GPU and what waits\n"
+             "/gpu gaming [hours] [reason] — pause all GPU work, e.g. /gpu gaming 3 raid night\n"
+             "/gpu using [hours] [reason] — pause batch work; your own questions still run\n"
+             "/gpu clear — let GPU work go on")
+GPU_LEVELS = {"gaming": "gaming", "using": "in_use"}
+GPU_DEFAULT_HOURS = 4
+GPU_MAX_HOURS = 24
+
+
+def gpu_job_line(job: dict) -> str:
+    line = f"- {one_line(job['name'], 60)} ({job['kind']}, {one_line(job['model'], 30)}, {job['seconds']}s)"
+    return line + (f": waiting for {one_line(job['waiting_for'], 120)}" if job.get("waiting_for") else "")
+
+
+def gpu_reply(state: dict) -> str:
+    lines = []
+    if not state["enabled"]:
+        lines.append("The GPU broker is off (GPU_BROKER=false): local model calls run at once.")
+    hold = state.get("hold")
+    if hold:
+        what = "all GPU work (gaming)" if hold["level"] == "gaming" else "batch work (PC in use)"
+        until = datetime.fromisoformat(hold["until"]).astimezone(local_zone())
+        reason = f": {one_line(hold['reason'], 100)}" if hold.get("reason") else ""
+        lines.append(f"GPU held{reason}. Pausing {what} until {clock(until)}, "
+                     f"set by {hold['source']}.")
+    else:
+        lines.append("GPU free: no hold.")
+    running, waiting = state["running"], state["waiting"]
+    lines.append("Running:" if running else "Nothing running.")
+    lines.extend(gpu_job_line(job) for job in running)
+    if waiting:
+        lines.append("Waiting:")
+        lines.extend(gpu_job_line(job) for job in waiting)
+    memory = state.get("memory")
+    if memory and memory.get("free_gb") is not None:
+        loaded = ", ".join(f"{one_line(name, 30)} {size} GB" for name, size in memory["loaded"].items())
+        lines.append(f"Memory: {memory['free_gb']} of {memory['total_gb']} GB free"
+                     + (f", loaded: {loaded}" if loaded else ""))
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_gpu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    words = (message.text or "").split(maxsplit=1)
+    args = words[1].split() if len(words) == 2 else []
+    if args and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if not args:
+            state = await api_json("GET", "/api/gpu", "read the GPU's state")
+            await message.reply_text(gpu_reply(state))
+            return
+        word = args[0].lower()
+        if word == "clear" and len(args) == 1:
+            state = await api_json("DELETE", "/api/gpu/holds/manual", "clear the GPU hold", owner=True)
+            first = "GPU hold cleared." if state.get("changed") else "There was no GPU hold of yours."
+            await message.reply_text(f"{first}\n{gpu_reply(state)}")
+            return
+        if word not in GPU_LEVELS:
+            await message.reply_text(GPU_USAGE)
+            return
+        rest, hours = args[1:], GPU_DEFAULT_HOURS
+        if rest and re.fullmatch(r"\d{1,2}(\.\d)?", rest[0]):
+            hours = float(rest.pop(0))
+            if not 0 < hours <= GPU_MAX_HOURS:
+                await message.reply_text(f"Hours must be more than 0 and at most {GPU_MAX_HOURS}.")
+                return
+        body = {"level": GPU_LEVELS[word], "minutes": max(1, round(hours * 60))}
+        if rest:
+            body["reason"] = " ".join(rest)[:200]
+        state = await api_json("PUT", "/api/gpu/holds/manual", "hold the GPU", owner=True, json=body)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(f"{gpu_reply(state)}\n/gpu clear to let it go on.")
+
+
 PROMOTE_USAGE = ("Usage:\n/promote <type> — move an action type up one level once Austin has "
                  "offered it, e.g. /promote scribe.scope_change")
 ACTION_TYPE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
@@ -1055,8 +1138,8 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── Hermes: ordinary messages, and /new ───────────────────────────
 # Hermes only talks: its answer is shown, and nothing in it is ever run as a command.
 
-# Longer than the API's own worst case: waiting for earlier messages, then the answer
-HERMES_TIMEOUT_SECONDS = 620
+# Longer than the API's own worst case: waiting for earlier messages, for the GPU, then the answer
+HERMES_TIMEOUT_SECONDS = 860
 TYPING_SECONDS = 4  # Telegram shows "typing" for 5 seconds
 # Messages and /new are handled one by one, in the order they came in
 hermes_turn = asyncio.Lock()
@@ -1511,6 +1594,7 @@ COMMANDS = {
     "promote": (cmd_promote, True),
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),
+    "gpu": (cmd_gpu, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")

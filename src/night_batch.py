@@ -9,6 +9,10 @@ never leave the PC. Nothing it makes is used without a person:
    from the project's repo into night_drafts_dir/<KEY>/, never into Scribe's own folder. A draft
    is kept only if Scribe can read it back without a problem. Copying it in is a person's choice.
 
+Both run as batch jobs on the GPU broker (src/gpu_broker.py): behind Hunter's own questions, and
+not while a hold is on the GPU (/gpu). A hold stops the rest of the night's work, which is left for
+the next night rather than waiting for the GPU.
+
 At the end Austin tells the owner what was done. Turned on with NIGHT_BATCH_ENABLED=true.
 """
 import asyncio
@@ -24,7 +28,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from src import llm, local_review
+from src import gpu_broker, llm, local_review
 from src.config import get_settings
 from src.db.models import Project
 from src.db.session import AsyncSessionLocal
@@ -69,6 +73,7 @@ class Report:
     reviewed: list[int] = field(default_factory=list)
     drafted: dict[str, list[str]] = field(default_factory=dict)
     failed: list[str] = field(default_factory=list)
+    held: str | None = None  # why the rest was left for the next night
 
     def message(self) -> str:
         lines = ["🌙 Overnight batch"]
@@ -78,6 +83,8 @@ class Report:
             lines.append(f"{key} drafts: " + ", ".join(Path(n).stem for n in names))
         if self.drafted:
             lines.append(f"Drafts are in {get_settings().night_drafts_dir}, to check before copying in.")
+        if self.held:
+            lines.append(f"Stopped early, the rest is for the next night: {self.held}")
         if self.failed:
             lines.append("Not done:")
             lines.extend(f"- {failure}" for failure in self.failed)
@@ -98,6 +105,16 @@ def parts(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     return out
 
 
+class GpuHeld(Exception):
+    """A hold is on the GPU (/gpu): the rest of tonight's work waits for the next night."""
+
+
+async def check_gpu() -> None:
+    reason = await gpu_broker.get_broker().batch_held()
+    if reason:
+        raise GpuHeld(reason)
+
+
 async def review_open_prs(report: Report) -> None:
     prs = json.loads(await gh("pr", "list", "-R", REPO, "--state", "open", "--limit", str(PR_LIMIT), "--json",
                               "number,headRefOid,author,isCrossRepository,state"))
@@ -107,6 +124,7 @@ async def review_open_prs(report: Report) -> None:
         except ReviewError:
             continue
         number = pr["number"]
+        await check_gpu()
         heading = f"### Local review of {pr['headRefOid'][:7]}"
         # One PR's trouble must not cost the others their review
         try:
@@ -283,6 +301,7 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
         target.unlink(missing_ok=True)
         # Reading a repo takes a while: not on the API's event loop
         repo_facts = repo_facts or await asyncio.to_thread(facts, repo)
+        await check_gpu()
         try:
             draft, problems = await draft_file(model, name, current, overview, repo_facts)
             errors_in_a_row[0] = 0
@@ -321,6 +340,8 @@ async def draft_documents(report: Report, model, projects: list[tuple[str | None
         except ModelDown:
             report.failed.append(f"drafts stopped after {MODEL_ERRORS} model errors in a row")
             return
+        except GpuHeld:
+            raise
         except Exception as e:  # one project's trouble must not cost the others their drafts
             logger.exception("The drafts of %s failed", key)
             report.failed.append(f"{key} drafts: {type(e).__name__}")
@@ -344,18 +365,29 @@ async def run_night_batch() -> None:
     report, told = Report(), True
     try:
         try:
-            await review_open_prs(report)
-        except Exception as e:
-            logger.exception("The local reviews failed")
-            report.failed.append(f"reviews: {e if isinstance(e, ReviewError) else type(e).__name__}")
-        try:
-            model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS)
-            await draft_documents(report, model, await projects())
-        except Exception as e:
-            logger.exception("The drafts failed")
-            report.failed.append(f"drafts: {type(e).__name__}")
+            await check_gpu()
+            try:
+                await review_open_prs(report)
+            except GpuHeld:
+                raise
+            except Exception as e:
+                logger.exception("The local reviews failed")
+                report.failed.append(f"reviews: {e if isinstance(e, ReviewError) else type(e).__name__}")
+            try:
+                model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS,
+                                        gpu_kind=gpu_broker.BATCH)
+                await draft_documents(report, model, await projects())
+            except GpuHeld:
+                raise
+            except Exception as e:
+                logger.exception("The drafts failed")
+                report.failed.append(f"drafts: {type(e).__name__}")
+        except GpuHeld as e:
+            logger.info("Overnight batch stopped: %s", e)
+            report.held = str(e)
     finally:  # what was done is told even if the job is stopped (its time limit)
-        if (report.reviewed or report.drafted or report.failed) and settings.telegram_bot_token:
+        if (report.reviewed or report.drafted or report.failed or report.held) \
+                and settings.telegram_bot_token:
             for part in parts(report.message()):
                 told = await send(settings.telegram_bot_token, settings.telegram_owner_chat_id,
                                   part) and told

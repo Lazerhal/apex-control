@@ -2,9 +2,11 @@
 
 LiteLLM also reports each call to Langfuse (infra/langfuse), for charts. What goes in and what comes
 out is not logged, only the task, model, tokens, time and cost. Work that is sensitive can only go
-to a model on this PC: asking for another one is refused here.
+to a model on this PC: asking for another one is refused here. A model on this PC is asked only once
+the GPU broker (src/gpu_broker.py) gives the call its turn.
 """
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -14,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
+from src import gpu_broker
 from src.db.models import ModelRun
 from src.model_log import count, log_run
 
@@ -77,13 +80,27 @@ class RoutedModel:
     """One of MODELS, asked through LiteLLM."""
 
     def __init__(self, name: str, api_key: str, transport=None, session_factory=None,
-                 max_tokens: int = MAX_ANSWER_TOKENS):
-        """transport is for tests. session_factory defaults to the app's sessions."""
+                 max_tokens: int = MAX_ANSWER_TOKENS, gpu_kind: str = gpu_broker.BATCH,
+                 gpu_wait: float | None = None, broker: gpu_broker.GpuBroker | None = None):
+        """transport is for tests. session_factory defaults to the app's sessions.
+
+        gpu_kind: for a model on this PC, "interactive" when someone waits on the answer, else
+        "batch". gpu_wait: how long a call may wait for its turn (the broker's default if None).
+        broker defaults to this process's."""
+        if gpu_kind not in gpu_broker.KINDS:
+            raise ValueError(f"gpu_kind must be one of {gpu_broker.KINDS}")
         self.name, self.spec = name, MODELS[name]
         self.model = self.spec.model
         self.api_key = api_key.strip()
         self.transport, self.session_factory = transport, session_factory
         self.max_tokens = max_tokens
+        self.gpu_kind, self.gpu_wait, self.broker = gpu_kind, gpu_wait, broker
+
+    def _gpu_turn(self, task_type: str):
+        if not self.spec.on_this_pc:
+            return contextlib.nullcontext()
+        broker = self.broker or gpu_broker.get_broker()
+        return broker.job(self.model, self.gpu_kind, task_type, self.gpu_wait)
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
@@ -99,7 +116,12 @@ class RoutedModel:
                        status="failed", error="cut off")  # until it turns out otherwise
         started = time.monotonic()
         try:
-            answer = await self._ask(system, user, run)
+            try:
+                async with self._gpu_turn(task_type):
+                    started = time.monotonic()  # the time on the model, not in the queue
+                    answer = await self._ask(system, user, run)
+            except gpu_broker.GpuUnavailable as e:
+                raise ProviderError(str(e)) from None
             run.status, run.error = "ok", None
             return answer
         except ProviderError as e:

@@ -164,6 +164,15 @@ async def dispose_engine(database):
 # ── API clients ───────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
+def fresh_gpu_broker():
+    """Each test gets a new GPU broker: no queue, and no holds remembered from another test."""
+    from src import gpu_broker
+    gpu_broker.reset_broker()
+    yield
+    gpu_broker.reset_broker()
+
+
+@pytest.fixture(autouse=True)
 def forget_failed_logins():
     from src.rate_limit import login_limiter
     login_limiter.reset()
