@@ -1,0 +1,226 @@
+"""Approval requests and the pause switch. The rules: src/approval_rules.py and src/approvals.py.
+
+Anyone signed in (the dashboard, or Austin with the internal key) may file, list and cancel a
+request, and may pause APEX. Only the owner may approve, confirm, reject or resume: the
+dashboard user named APEX_DASHBOARD_USERNAME, or Austin passing on a message from
+TELEGRAM_OWNER_CHAT_ID (sent in X-Telegram-User; Austin itself drops everyone else).
+"""
+import re
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import case, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src import approval_rules as rules
+from src import approvals
+from src.api.schemas import (ApprovalConfirm, ApprovalCreate, ApprovalDecision,
+                             ApprovalDecisionResponse, ApprovalNotified, ApprovalResponse,
+                             ApprovalStatus, ControlResponse, PauseRequest, SafeText)
+from src.auth import get_current_user_or_bot
+from src.config import get_settings
+from src.db.models import ApprovalRequest, Project
+from src.db.session import get_db
+
+router = APIRouter(prefix="/api/approvals", tags=["approvals"])
+control_router = APIRouter(prefix="/api/control", tags=["control"])
+
+REF_PATTERN = re.compile(r"^(?:a-?)?(\d{1,9})$", re.IGNORECASE)
+
+
+def _actor(user: dict) -> str:
+    return str(user.get("sub") or "unknown")[:100]
+
+
+def owner(request: Request, user: dict) -> tuple[str, str]:
+    """(who decided, the channel) for the owner; 403 for anyone else."""
+    settings = get_settings()
+    if (user.get("type") == "dashboard" and settings.apex_dashboard_username
+            and user.get("sub") == settings.apex_dashboard_username):
+        return f"dashboard:{user['sub']}"[:100], "dashboard"
+    if user.get("type") == "bot":
+        owner_id = settings.telegram_owner_chat_id.strip()
+        sender = (request.headers.get("X-Telegram-User") or "").strip()
+        if owner_id and sender == owner_id:
+            return "telegram", "telegram"
+    raise HTTPException(status_code=403, detail="Only the owner may decide on approvals")
+
+
+def _response(req: ApprovalRequest, project_key: str | None, code: str | None = None):
+    fields = {name: getattr(req, name) for name in ApprovalResponse.model_fields
+              if name not in ("key", "project_key")}
+    model = ApprovalDecisionResponse if code else ApprovalResponse
+    extra = {"confirm_code": code} if code else {}
+    return model(**fields, key=rules.key(req.number), project_key=project_key, **extra)
+
+
+def _query():
+    return (select(ApprovalRequest, Project.key)
+            .outerjoin(Project, Project.id == ApprovalRequest.project_id))
+
+
+async def _find(db: AsyncSession, ref: str, lock: bool = False) -> tuple[ApprovalRequest, str | None]:
+    """The request with this id, number or key (A-12). 404 if none."""
+    query = _query()
+    match = REF_PATTERN.match(ref.strip())
+    if match:
+        query = query.where(ApprovalRequest.number == int(match.group(1)))
+    else:
+        try:
+            query = query.where(ApprovalRequest.id == uuid.UUID(ref))
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Approval request not found") from None
+    if lock:
+        # Decisions on one request take turns, so each sees the latest status
+        query = query.with_for_update(of=ApprovalRequest)
+    row = (await db.execute(query)).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Approval request not found")
+    return row[0], row[1]
+
+
+async def _decide(db: AsyncSession, ref: str, step):
+    await approvals.expire_due(db)
+    req, project_key = await _find(db, ref, lock=True)
+    try:
+        code = await step(req)
+    except approvals.Refused as e:
+        await db.rollback()
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return _response(req, project_key, code)
+
+
+@router.post("", response_model=ApprovalResponse, status_code=status.HTTP_201_CREATED)
+async def create_approval(data: ApprovalCreate, db: AsyncSession = Depends(get_db)):
+    project = None
+    if data.project:
+        project = (await db.execute(select(Project).where(
+            Project.key == data.project, Project.deleted_at.is_(None)))).scalar_one_or_none()
+        if project is None:
+            raise HTTPException(status_code=404, detail=f"No project with key {data.project}")
+    req = await approvals.create(
+        db, kind=data.type, risk_level=data.risk_level, title=data.title.strip(),
+        description=data.description, requested_by=data.requested_by.strip(),
+        proposed_action=data.proposed_action, project_id=project.id if project else None,
+        expires_in_minutes=data.expires_in_minutes, min_tier=data.min_tier)
+    return _response(req, project.key if project else None)
+
+
+@router.get("", response_model=list[ApprovalResponse])
+async def list_approvals(
+    status: ApprovalStatus | Literal["open"] | None = None,
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """Waiting requests first (oldest first: the longest wait), then the rest, newest first."""
+    await approvals.expire_due(db)
+    query = _query()
+    if status == "open":
+        query = query.where(ApprovalRequest.status.in_(rules.OPEN))
+    elif status:
+        query = query.where(ApprovalRequest.status == status)
+    waiting = case((ApprovalRequest.status.in_(rules.OPEN), 0), else_=1)
+    query = query.order_by(
+        waiting,
+        case((ApprovalRequest.status.in_(rules.OPEN), ApprovalRequest.number), else_=None),
+        ApprovalRequest.number.desc(),
+    ).limit(limit)
+    return [_response(req, key) for req, key in (await db.execute(query)).all()]
+
+
+@router.get("/{ref}", response_model=ApprovalResponse)
+async def get_approval(ref: SafeText, db: AsyncSession = Depends(get_db)):
+    await approvals.expire_due(db)
+    return _response(*await _find(db, ref))
+
+
+@router.post("/{ref}/approve", response_model=ApprovalDecisionResponse)
+async def approve_approval(ref: SafeText, request: Request,
+                           data: ApprovalDecision | None = None,
+                           db: AsyncSession = Depends(get_db),
+                           user: dict = Depends(get_current_user_or_bot)):
+    actor, channel = owner(request, user)
+    note = data.note if data else None
+    return await _decide(db, ref, lambda req: approvals.approve(db, req, actor, channel, note))
+
+
+@router.post("/{ref}/confirm", response_model=ApprovalResponse)
+async def confirm_approval(ref: SafeText, data: ApprovalConfirm, request: Request,
+                           db: AsyncSession = Depends(get_db),
+                           user: dict = Depends(get_current_user_or_bot)):
+    actor, channel = owner(request, user)
+    await approvals.expire_due(db)
+    req, project_key = await _find(db, ref, lock=True)
+    try:
+        await approvals.confirm(db, req, actor, channel, data.code.strip())
+    except approvals.Refused as e:
+        # The failed confirmation itself is kept: the request waits again
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return _response(req, project_key)
+
+
+@router.post("/{ref}/reject", response_model=ApprovalResponse)
+async def reject_approval(ref: SafeText, request: Request,
+                          data: ApprovalDecision | None = None,
+                          db: AsyncSession = Depends(get_db),
+                          user: dict = Depends(get_current_user_or_bot)):
+    actor, _ = owner(request, user)
+    note = data.note if data else None
+    return await _decide(db, ref, lambda req: approvals.reject(db, req, actor, note))
+
+
+@router.post("/{ref}/cancel", response_model=ApprovalResponse)
+async def cancel_approval(ref: SafeText, db: AsyncSession = Depends(get_db),
+                          user: dict = Depends(get_current_user_or_bot)):
+    actor = _actor(user)
+    return await _decide(db, ref, lambda req: approvals.cancel(db, req, actor))
+
+
+@router.post("/{ref}/notified", response_model=ApprovalResponse)
+async def mark_notified(ref: SafeText, data: ApprovalNotified, db: AsyncSession = Depends(get_db),
+                        user: dict = Depends(get_current_user_or_bot)):
+    """Austin records that it told Hunter, so a restart does not tell him again."""
+    if user.get("type") != "bot":
+        raise HTTPException(status_code=403, detail="Only Austin records its notices")
+    req, project_key = await _find(db, ref, lock=True)
+    req.telegram_message_id = data.message_id
+    await db.commit()
+    await db.refresh(req)
+    return _response(req, project_key)
+
+
+# ── The pause switch ──────────────────────────────────────────────
+
+def _control(state, changed: bool | None = None) -> ControlResponse:
+    return ControlResponse(paused=state.paused, reason=state.reason, changed_by=state.changed_by,
+                           changed_at=state.changed_at, changed=changed)
+
+
+@control_router.get("", response_model=ControlResponse)
+async def get_control(db: AsyncSession = Depends(get_db)):
+    state = await approvals.control_state(db)
+    await db.commit()
+    return _control(state)
+
+
+@control_router.post("/pause", response_model=ControlResponse)
+async def pause(request: Request, data: PauseRequest | None = None,
+                db: AsyncSession = Depends(get_db),
+                user: dict = Depends(get_current_user_or_bot)):
+    """Anyone signed in may pause: stopping work is always safe. Only the owner resumes."""
+    if user.get("type") == "bot" and request.headers.get("X-Telegram-User"):
+        actor, _ = owner(request, user)
+    else:
+        actor = _actor(user)
+    reason = ((data.reason or "").strip() or None) if data else None
+    state, changed = await approvals.set_paused(db, True, actor, reason)
+    return _control(state, changed)
+
+
+@control_router.post("/resume", response_model=ControlResponse)
+async def resume(request: Request, db: AsyncSession = Depends(get_db),
+                 user: dict = Depends(get_current_user_or_bot)):
+    actor, _ = owner(request, user)
+    state, changed = await approvals.set_paused(db, False, actor)
+    return _control(state, changed)

@@ -113,6 +113,12 @@ missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
 costs - Cost summary
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
+approvals - What is waiting for your yes or no
+approve - Approve a request: /approve A-n, optionally with a note
+reject - Reject a request: /reject A-n, optionally with a reason
+confirm - Finish approving a high-risk request: /confirm A-n code, within 60 seconds
+pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
+resume - Go on after /pause
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
@@ -130,6 +136,33 @@ For debugging, the bot logs every update it receives at INFO: the update id, the
 whether the sender is the owner, and only the first word of the text (invisible characters in
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
+
+## Approvals
+
+Anything in APEX that wants to do something you should decide on files an approval request
+(`POST /api/approvals`, or `src.approvals.create` in process). Austin tells you about each new one
+in Telegram, and the dashboard's Approvals page lists them. Rules: `src/approval_rules.py`.
+
+| Tier | When | What you do |
+| --- | --- | --- |
+| auto | low risk | nothing: approved at once and only logged (never while paused) |
+| approve | medium risk, and any `money.`, `outreach.`, `deploy.`, `machine.`, `secrets.` or `merge.` type | `/approve A-n`, or Approve on the dashboard |
+| confirm | high risk, and any `money.`, `machine.shutdown`, `machine.reboot` or `secrets.` type | approve, then `/confirm A-n code` (or the dashboard's Confirm) within 60 seconds |
+
+A requester may ask for a stricter tier, never a looser one. A late or wrong code, or one sent
+from the other place (a Telegram code on the dashboard), ends the confirmation and the request
+waits again; approve it again for a new code. Codes are stored only as hashes and shown once.
+
+Only the owner decides: the dashboard user `APEX_DASHBOARD_USERNAME`, or Austin passing on a
+message from `TELEGRAM_OWNER_CHAT_ID` in its private chat. Austin drops everyone else, and the
+API also refuses a bot call that does not name the owner. Edited Telegram messages decide
+nothing. Anyone signed in may file, list, cancel or pause; only the owner resumes.
+
+`/pause` (or Pause on the Approvals page) stops new Forge builds, skips the overnight batch and
+makes every new request wait for you. Builds already running finish. `/resume` goes on.
+
+To try it at the keyboard: `.venv/bin/python -m src.approvals demo` files a medium-risk test
+request that does nothing when decided; `--risk high` files one that needs `/confirm`.
 
 ## Model router
 

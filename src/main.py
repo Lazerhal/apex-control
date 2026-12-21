@@ -7,7 +7,7 @@ import math
 from src import log_safety
 from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, events
-from src.api.routers import change_requests, docs, hermes, scout, task_board
+from src.api.routers import approvals, change_requests, docs, hermes, scout, task_board
 from src.api.routers import auth as auth_router
 from src.auth import get_current_user, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
@@ -82,6 +82,8 @@ app.include_router(events.router, dependencies=[Depends(get_current_user_or_bot)
 app.include_router(change_requests.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(scout.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(hermes.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(approvals.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(approvals.control_router, dependencies=[Depends(get_current_user_or_bot)])
 
 @app.get("/health")
 async def health():

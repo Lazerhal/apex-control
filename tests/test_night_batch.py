@@ -353,6 +353,17 @@ async def test_turned_off_it_does_nothing(monkeypatch):
     await night_batch.run_night_batch()
 
 
+async def test_paused_it_does_nothing(monkeypatch, client):
+    monkeypatch.setattr(get_settings(), "night_batch_enabled", True)
+    assert (await client.post("/api/control/pause")).status_code == 200
+
+    async def never(*args, **kwargs):
+        raise AssertionError("ran while paused")
+    monkeypatch.setattr(night_batch, "review_open_prs", never)
+    monkeypatch.setattr(night_batch, "draft_documents", never)
+    await night_batch.run_night_batch()
+
+
 async def test_the_owner_is_told_and_a_failure_fails_the_job(monkeypatch, github):
     settings = get_settings()
     monkeypatch.setattr(settings, "night_batch_enabled", True)

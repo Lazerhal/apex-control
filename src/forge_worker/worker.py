@@ -18,7 +18,7 @@ from pathlib import Path
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from src.db.models import ChangeRequest, Handoff, ModelRun, Project
+from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
 from src.forge_worker import lite
@@ -127,6 +127,7 @@ class Worker:
         self.engine = engine
         self.sessions = async_sessionmaker(engine, expire_on_commit=False)
         self.recovered = False
+        self.paused = False  # whether the last claim found APEX paused (/pause), to log changes once
         self.cleanup_problems: dict[str, str] = {}  # key -> why its cleanup last failed
         self.cleanup_retry_at: dict[str, float] = {}  # key -> time.monotonic() to try again
 
@@ -450,8 +451,17 @@ class Worker:
             await self.event("forge.job_failed", job, "error", error=cr.error)
 
     async def claim(self) -> Job | None:
-        """Moves the oldest queued request to building, or to failed if its model is not supported."""
+        """Moves the oldest queued request to building, or to failed if its model is not supported.
+        Nothing while APEX is paused (/pause): queued requests wait for /resume."""
         async with self.sessions() as session:
+            paused = bool((await session.execute(
+                select(ControlState.paused).where(ControlState.id == 1))).scalar_one_or_none())
+            if paused != self.paused:
+                self.paused = paused
+                logger.info("APEX is paused: no new builds until /resume" if paused
+                            else "APEX resumed: building queued requests again")
+            if paused:
+                return None
             row = (await session.execute(
                 select(ChangeRequest, Project)
                 .join(Project, Project.id == ChangeRequest.project_id)

@@ -60,4 +60,12 @@ describe('apiFetch', () => {
     reply(429);
     assert.equal((await apiFetch('/x').catch((e) => e)).retryAfter, null);
   });
+  test("an error carries the API's detail when it gave one as text", async () => {
+    globalThis.fetch = async () => new Response('{"detail": "A-3 is approved"}', { status: 409 });
+    assert.equal((await apiFetch('/x').catch((e) => e)).detail, 'A-3 is approved');
+    globalThis.fetch = async () => new Response('{"detail": [{"msg": "x"}]}', { status: 422 });
+    assert.equal((await apiFetch('/x').catch((e) => e)).detail, null);
+    globalThis.fetch = async () => new Response('<html>', { status: 500 });
+    assert.equal((await apiFetch('/x').catch((e) => e)).detail, null);
+  });
 });

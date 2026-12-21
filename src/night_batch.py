@@ -326,10 +326,20 @@ async def draft_documents(report: Report, model, projects: list[tuple[str | None
             report.failed.append(f"{key} drafts: {type(e).__name__}")
 
 
+async def apex_paused() -> bool:
+    from src.approvals import is_paused
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        return await is_paused(db)
+
+
 async def run_night_batch() -> None:
     """The scheduled job."""
     settings = get_settings()
     if not settings.night_batch_enabled:
+        return
+    if await apex_paused():
+        logger.info("APEX is paused (/pause): no overnight batch tonight")
         return
     report, told = Report(), True
     try:
