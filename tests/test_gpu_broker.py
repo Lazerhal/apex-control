@@ -226,16 +226,6 @@ async def test_a_batch_behind_others_stops_on_a_hold_at_once():
     await ahead.finish()
 
 
-async def test_a_read_that_keeps_overlapping_changes_is_not_cached():
-    class Presence:
-        async def read(self):
-            broker.forget_hold()  # a /gpu change during every read
-            return []
-    broker = GpuBroker(Presence(), FakeProbe())
-    assert await broker.hold() is None
-    assert broker._hold is None and broker._last_hold is None
-
-
 async def test_a_read_that_hangs_does_not_outlast_the_wait(monkeypatch):
     monkeypatch.setattr(gpu_broker, "PRESENCE_TIMEOUT", 60)
 
@@ -262,17 +252,33 @@ async def test_nothing_starts_once_the_wait_is_over():
     await running.finish()
 
 
-async def test_reads_that_keep_overlapping_changes_fall_back_to_the_last_hold():
+async def test_reads_that_keep_overlapping_changes_are_never_used(monkeypatch):
+    monkeypatch.setattr(gpu_broker, "BATCH_CHECK_SECONDS", 0.05)
+
     class Presence:
         async def read(self):
+            await asyncio.sleep(0.001)
             broker.forget_hold()  # a /gpu change during every read
             return []  # what each read saw from before the change
     broker = GpuBroker(Presence(), FakeProbe())
-    broker._last_hold = hold(GAMING)  # kept by another read in the meantime
-    assert (await broker.hold()).level == GAMING
-    with pytest.raises(GpuHeldNow, match="Hunter is gaming"):
-        async with broker.job(QWEN, BATCH, "a", wait=1, stop_on_hold=True):
-            pytest.fail("the stale 'no hold' let it through")
+    with pytest.raises(GpuUnavailable, match="took longer than the wait"):
+        async with broker.job(QWEN, BATCH, "a", wait=0.05):
+            pytest.fail("a stale 'no hold' let it through")
+    assert await broker.batch_held() == "the GPU holds kept changing while they were read"
+
+
+async def test_a_read_that_overlaps_one_change_is_read_again():
+    reads = []
+
+    class Presence:
+        async def read(self):
+            reads.append(1)
+            if len(reads) == 1:
+                broker.forget_hold()  # /gpu gaming, committed during the first read
+                return []
+            return [hold(GAMING)]
+    broker = GpuBroker(Presence(), FakeProbe())
+    assert (await broker.hold()).level == GAMING and len(reads) == 2
 
 
 def test_the_strongest_hold_counts():

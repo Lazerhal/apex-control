@@ -67,6 +67,7 @@ WAIT_SECONDS = {INTERACTIVE: 60, BATCH: 15 * 60}
 CHECK_SECONDS = 5         # how often a waiting job looks again at holds and memory
 PRESENCE_CACHE_SECONDS = 5
 PRESENCE_TIMEOUT = 5      # for one read of the holds; a slower one counts as failed
+BATCH_CHECK_SECONDS = 30  # for the batch's own look at the holds (batch_held)
 PROBE_TIMEOUT = 3
 OLLAMA_URL = "http://127.0.0.1:11434"  # Ollama itself, on this PC
 NVIDIA_SMI = ("nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi")  # the second is where WSL keeps it
@@ -258,7 +259,7 @@ class GpuBroker:
         now = time.monotonic()
         if self._hold and now - self._hold[0] < PRESENCE_CACHE_SECONDS:
             return self._hold[1]
-        for _ in range(3):
+        while True:  # a caller bounds it: _acquire by its wait, batch_held by a time limit
             generation = self._generation
             try:
                 hold = strongest(await self.presence.read())
@@ -271,11 +272,9 @@ class GpuBroker:
             if generation == self._generation:
                 self._hold, self._last_hold = (now, hold), hold
                 return hold
-            # A hold was set or cleared while this read ran: what it read may be from before
-        # Still changing after three reads: go by the stronger of this read and the last one kept,
-        # so a stale "no hold" never lets work through. Cached by none
-        moment = datetime.now(timezone.utc)
-        return strongest([h for h in (hold, self._last_hold) if h and h.until > moment])
+            # A hold was set or cleared while this read ran: what it read may be from before, so
+            # it is never used. Read again
+            await asyncio.sleep(0)
 
     def forget_hold(self) -> None:
         """The next look reads the holds again: one was just set or cleared."""
@@ -286,7 +285,11 @@ class GpuBroker:
         """Why batch work can't start now, or None. For a batch that would rather stop than wait."""
         if not self.enabled:
             return None
-        hold = await self.hold()
+        try:
+            async with asyncio.timeout(BATCH_CHECK_SECONDS):
+                hold = await self.hold()
+        except TimeoutError:  # the holds keep changing: stop rather than guess
+            return "the GPU holds kept changing while they were read"
         return f"the GPU is held: {hold.describe()}" if hold else None
 
     def status(self) -> dict:
