@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.schemas import (
@@ -63,6 +63,9 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
     """Every live project's costs, cost items and services, and model spend over the last
     `days` days, with model runs that belong to no project listed as shared."""
     since = datetime.now(timezone.utc) - timedelta(days=days)
+    # Every query below reads one snapshot: a project made or deleted meanwhile is either in
+    # all of the answer (its summary, items, services and spend) or in none of it
+    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
 
     projects = list(await db.scalars(
         select(Project).where(Project.deleted_at.is_(None)).order_by(Project.name, Project.id)))
@@ -77,11 +80,6 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
         .where(Project.deleted_at.is_(None),
                Service.status.is_(None) | (Service.status == "active"))
         .order_by(Service.monthly_cost_usd.desc().nulls_last(), Service.name, Service.id)))
-
-    # A project made after the first query above can already have items or services here
-    missing = {i.project_id for i in items} | {s.project_id for s in services}
-    if missing := missing - set(live):
-        live.update({p.id: p for p in await db.scalars(select(Project).where(Project.id.in_(missing)))})
 
     on_plan = (ModelRun.routing_class == ON_A_PLAN).label("on_plan")
     spend = (await db.execute(

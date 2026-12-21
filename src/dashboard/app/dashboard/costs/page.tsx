@@ -182,7 +182,9 @@ export default function CostsPage() {
   const kinds = countKinds(data.items);
   const { paid, plan } = splitModels(data.models);
   const shared = sharedModels(data.models);
-  const options = projectOptions(data.projects);
+  const live = projectOptions(data.projects);
+  // A chosen project that has gone since (deleted) stays a chip, so the filter can be cleared
+  const options = project === 'all' || live.includes(project) ? live : [...live, project];
 
   return (
     <div>
@@ -191,7 +193,8 @@ export default function CostsPage() {
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Model spend over</span>
         {WINDOWS.map(w => <Chip key={w} label={`${w} days`} active={days === w} onClick={() => setDays(w)} />)}
-        {days !== shownDays && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading {days} days...</span>}
+        {/* A failed load is not still loading: its error shows instead, over the older data */}
+        {days !== shownDays && !loadError && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading {days} days...</span>}
       </div>
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
@@ -252,7 +255,7 @@ export default function CostsPage() {
             <Chip key={k} label={`${KIND_LABELS[k]} (${kinds[k]})`} active={kind === k} onClick={() => setKind(k)} />
           ))}
         </div>
-        {options.length > 1 && (
+        {(options.length > 1 || project !== 'all') && (
           <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap' }}>
             <Chip label="all projects" active={project === 'all'} onClick={() => setProject('all')} />
             {options.map(p => <Chip key={p} label={p} active={project === p} onClick={() => setProject(p)} />)}
