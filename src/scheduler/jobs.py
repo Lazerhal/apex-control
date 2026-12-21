@@ -44,6 +44,11 @@ async def write_handoffs() -> None:
     await write()
 
 
+async def night_batch() -> None:
+    from src.night_batch import run_night_batch
+    await run_night_batch()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -62,4 +67,11 @@ JOBS = (
         description="Writes a handoff for each project something happened in since its last one.",
         trigger=lambda tz: CronTrigger(hour=23, minute=40, timezone=tz),
         run=write_handoffs, timeout_seconds=600, module="scribe"),
+    JobSpec(
+        id="night-batch", name="Overnight batch",
+        description="Local reviews of open PRs and drafts of missing documents, on the local model. "
+                    "Does nothing until NIGHT_BATCH_ENABLED is true.",
+        # After the handoffs, before the 3:00 backup. At most 6 files a project, 2 tries each
+        trigger=lambda tz: CronTrigger(hour=1, minute=30, timezone=tz),
+        run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
 )

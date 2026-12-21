@@ -76,12 +76,14 @@ def _cost(response: httpx.Response, free: bool) -> Decimal | None:
 class RoutedModel:
     """One of MODELS, asked through LiteLLM."""
 
-    def __init__(self, name: str, api_key: str, transport=None, session_factory=None):
+    def __init__(self, name: str, api_key: str, transport=None, session_factory=None,
+                 max_tokens: int = MAX_ANSWER_TOKENS):
         """transport is for tests. session_factory defaults to the app's sessions."""
         self.name, self.spec = name, MODELS[name]
         self.model = self.spec.model
         self.api_key = api_key.strip()
         self.transport, self.session_factory = transport, session_factory
+        self.max_tokens = max_tokens
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
@@ -121,7 +123,7 @@ class RoutedModel:
                     f"{LITELLM_URL}/v1/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     json={"model": self.name, "temperature": 0.2, "stream": False,
-                          "max_tokens": MAX_ANSWER_TOKENS,
+                          "max_tokens": self.max_tokens,
                           # What the call is called in Langfuse
                           "metadata": {"trace_name": run.task_type,
                                        "generation_name": run.task_type},

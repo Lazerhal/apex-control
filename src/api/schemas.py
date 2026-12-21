@@ -170,6 +170,25 @@ class TaskResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class TaskBoardProject(BaseModel):
+    """The project a task on the cross-project Tasks page belongs to."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    apex_id: str
+    key: Optional[str]
+    name: str
+
+class TaskBoardItem(TaskResponse):
+    """One task on the cross-project Tasks page: the task plus what the page shows about it."""
+    # The column allows null, and the page lists such a task as unfinished rather than failing
+    status: Optional[str]
+    parent_task_id: Optional[uuid.UUID]
+    blocked_by: Optional[list[str]]
+    completed_at: Optional[datetime]
+    updated_at: Optional[datetime]
+    project: TaskBoardProject
+
 class NoteCreate(RequestModel):
     content: str
     source: str = Field(default="dashboard", max_length=50)
