@@ -331,7 +331,7 @@ OTHER_CHATS = [
 ]
 ALL_COMMANDS = ["cmd_start", "cmd_help", "cmd_status", "cmd_projects", "cmd_costs", "cmd_idea",
                 "cmd_forge", "cmd_scout", "cmd_today", "cmd_inbox", "cmd_new",
-                "cmd_project", "cmd_note", "cmd_task",
+                "cmd_project", "cmd_note", "cmd_task", "cmd_missing", "cmd_summary",
                 "chat_message", "unknown_command"]
 
 
