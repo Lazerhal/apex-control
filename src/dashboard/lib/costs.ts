@@ -176,9 +176,10 @@ export function splitModels(models: ModelSpend[]): { paid: ModelSpend[]; plan: M
   };
 }
 
-// Model runs that belong to no project: the only shared costs APEX can see so far
+// Paid model runs that belong to no project: the only shared costs APEX can see so far. Runs on
+// a plan cost nothing extra, so they are not costs here (the "On a plan" table lists them)
 export function sharedModels(models: ModelSpend[]): ModelSpend[] {
-  return models.filter(m => m.project === null);
+  return models.filter(m => m.project === null && !m.on_plan);
 }
 
 // One line about a group of runs: "12 runs, 1 failed, 2 with no cost reported"

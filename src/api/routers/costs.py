@@ -78,6 +78,11 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
                Service.status.is_(None) | (Service.status == "active"))
         .order_by(Service.monthly_cost_usd.desc().nulls_last(), Service.name, Service.id)))
 
+    # A project made after the first query above can already have items or services here
+    missing = {i.project_id for i in items} | {s.project_id for s in services}
+    if missing := missing - set(live):
+        live.update({p.id: p for p in await db.scalars(select(Project).where(Project.id.in_(missing)))})
+
     on_plan = (ModelRun.routing_class == ON_A_PLAN).label("on_plan")
     spend = (await db.execute(
         select(ModelRun.project_id, ModelRun.provider, ModelRun.model, on_plan,

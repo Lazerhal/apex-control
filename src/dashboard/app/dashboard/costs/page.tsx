@@ -349,10 +349,10 @@ export default function CostsPage() {
 
       <Section title="Shared costs" note="Costs that belong to no one project.">
         {shared.length > 0 && <div style={{ marginBottom: '12px' }}><ModelTable rows={shared} valueLabel="Cost" /></div>}
-        <Empty>
-          {shared.length === 0 ? `No model runs without a project in the last ${shownDays} days. ` : ''}
+        {shared.length === 0 && <Empty>No paid model runs without a project in the last {shownDays} days.</Empty>}
+        <p style={{ margin: '10px 0 0', fontSize: '12px', color: 'var(--text-muted)' }}>
           Shared subscriptions and bills, and income from Stripe and Gumroad, arrive with Ledger in Stage 4.
-        </Empty>
+        </p>
       </Section>
     </div>
   );

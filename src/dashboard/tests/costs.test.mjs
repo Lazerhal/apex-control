@@ -120,8 +120,9 @@ describe('model spend', () => {
     assert.deepEqual(plan.map(m => m.model), ['claude']);
   });
   test('runs without a project are the shared ones', () => {
-    const shared = costs.sharedModels([run('a'), run('b', { project: null })]);
-    assert.deepEqual(shared.map(m => m.model), ['b']);
+    const shared = costs.sharedModels([run('a'), run('b', { project: null }),
+      run('c', { project: null, on_plan: true })]);
+    assert.deepEqual(shared.map(m => m.model), ['b']);  // a run on a plan is no shared cost
   });
   test('says how runs went', () => {
     assert.equal(costs.runsLabel({ runs: 1, failed: 0, unpriced: 0 }), '1 run');
