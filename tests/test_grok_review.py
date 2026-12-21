@@ -1,8 +1,11 @@
 """The Grok reviewer, with fake gh, grok and bwrap programs: nothing here reaches GitHub or xAI."""
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -10,8 +13,36 @@ from src import grok_review
 from src.grok_review import ReviewError
 
 AT = grok_review.SAFE_AT
-SHA = "a" * 40
-DIFF = ("diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n"
+APP = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get('/etc/hostname')\ndef hostname():\n    return 1\n"
+HELPERS = ("def load_settings(path):\n    return {}\n\n\nclass Settings:\n    name = 'x'\n")
+
+
+def git(folder, *args) -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+           "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+    return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True,
+                          text=True, env=env).stdout.strip()
+
+
+def make_origin(files: dict[str, str], pr: int = 39) -> tuple[Path, str]:
+    """A repo standing in for GitHub's: the files on main, and the PR's commit at
+    refs/pull/<pr>/head. Returns the folder and the commit."""
+    folder = Path(tempfile.mkdtemp(prefix="grok-origin-"))
+    git(folder, "init", "-q", "-b", "main")
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    git(folder, "add", "-A")
+    git(folder, "commit", "-q", "-m", "PR")
+    commit = git(folder, "rev-parse", "HEAD")
+    git(folder, "update-ref", f"refs/pull/{pr}/head", commit)
+    return folder, commit
+
+
+ORIGIN, SHA = make_origin({"src/app.py": APP, "src/helpers.py": HELPERS,
+                           "web/package-lock.json": "LOCKFILE-LINE\n"})
+DIFF = ("diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -6 +6 @@\n"
         "-x = 1\n+@app.get('/etc/hostname')\n"
         "diff --git a/web/package-lock.json b/web/package-lock.json\n+LOCKFILE-LINE\n")
 INIT = {"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}
@@ -33,6 +64,12 @@ elif args[:2] == ["pr", "view"]:
     (here / "gh.json").write_text(json.dumps(state))
 elif args[:2] == ["pr", "diff"]:
     sys.stdout.write(state["diff"])
+elif args[:2] == ["pr", "list"]:
+    print(json.dumps(state.get("open", [])))
+elif args[0] == "api" and "/comments" in args[1]:
+    number, page = args[1].split("/issues/")[1].split("/")[0], args[1].split("page=")[-1]
+    comments = state.get("comments", {{}}).get(number, [])
+    print(json.dumps(comments[(int(page) - 1) * 100:int(page) * 100]))
 elif args[:2] == ["pr", "comment"]:
     if state.get("comment_fails"):
         sys.exit("HTTP 403: token=abc123secret")
@@ -47,10 +84,15 @@ import json, os, pathlib, sys, time
 here = pathlib.Path({folder!r})
 args = sys.argv[1:]
 prompt = pathlib.Path(args[args.index("--prompt-file") + 1]).read_text()
-(here / "grok.json").write_text(json.dumps({{
-    "args": args, "env": dict(os.environ), "prompt": prompt, "cwd": os.getcwd(),
-    "cwd_files": os.listdir("."), "home_files": os.listdir(os.environ["HOME"])}}))
+calls = here / "grok.jsonl"
+done = len(calls.read_text().splitlines()) if calls.exists() else 0
+with open(calls, "a") as log:
+    log.write(json.dumps({{
+        "args": args, "env": dict(os.environ), "prompt": prompt, "cwd": os.getcwd(),
+        "cwd_files": os.listdir("."), "home_files": os.listdir(os.environ["HOME"])}}) + "\\n")
 script = json.loads((here / "script.json").read_text())
+if "calls" in script:  # one script for each call, the last one for any more
+    script = script["calls"][min(done, len(script["calls"]) - 1)]
 sys.stderr.write(script.get("stderr", ""))
 sys.stderr.flush()
 if script.get("leave_behind"):
@@ -87,10 +129,20 @@ class Fakes:
     def grok(self, events, **more):
         (self.folder / "script.json").write_text(json.dumps({"events": events, **more}))
 
+    def grok_answers(self, *answers: str):
+        """One answer for each call: the review, then the check step."""
+        (self.folder / "script.json").write_text(json.dumps({"calls": [
+            {"events": [INIT, {**RESULT, "result": answer}]} for answer in answers]}))
+
+    @property
+    def calls(self) -> list[dict]:
+        path = self.folder / "grok.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
     @property
     def seen(self) -> dict | None:
-        path = self.folder / "grok.json"
-        return json.loads(path.read_text()) if path.exists() else None
+        """What the review's call got: the first one."""
+        return self.calls[0] if self.calls else None
 
     @property
     def comment(self) -> str | None:
@@ -107,13 +159,15 @@ def fakes(tmp_path, monkeypatch):
     fakes = Fakes(tmp_path)
     monkeypatch.setenv("PATH", f"{fakes.bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
     monkeypatch.setenv("HOME", str(tmp_path))  # never the real Grok in ~/.local/bin
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)  # the repo's copy goes in tmp_path too
+    monkeypatch.setattr(grok_review, "REPO_URL", str(ORIGIN))  # never GitHub
     return fakes
 
 
 async def test_posts_one_comment(fakes):
     url = await grok_review.review(39)
     assert url == "https://github.com/x/pull/1#issuecomment-1"
-    assert "Grok review of aaaaaaa" in fakes.comment
+    assert f"Grok review of {SHA[:7]}" in fakes.comment
     assert "**Major** `src/app.py:1`" in fakes.comment
     assert "Not reviewed (generated, or too large): `web/package-lock.json`" in fakes.comment
     # It reads the PR and comments: no other gh command, and only on this repo
@@ -270,7 +324,7 @@ async def test_new_commit_while_reading_the_diff(fakes):
 async def test_new_commit_during_the_review_is_mentioned(fakes):
     fakes.github(pull(), pull(), pull(headRefOid="b" * 40))
     await grok_review.review(39)
-    assert "Grok review of aaaaaaa" in fakes.comment
+    assert f"Grok review of {SHA[:7]}" in fakes.comment
     assert "Not reviewed: newer commits, up to bbbbbbb" in fakes.comment
 
 
@@ -361,3 +415,179 @@ def test_command_line(fakes, capsys):
     assert grok_review.main(["39"]) == 1
     err = capsys.readouterr().err
     assert "No review: gh pr comment failed" in err and "abc123secret" not in err
+
+
+# ── Whole files ───────────────────────────────────────────────────
+
+async def test_whole_changed_files_go_with_the_diff(fakes):
+    await grok_review.review(39)
+    prompt = fakes.seen["prompt"]
+    assert "the whole of each changed file" in prompt
+    # The changed file, whole and numbered, at the PR's commit; no unchanged or generated file
+    assert "FILE src/app.py=====" in prompt
+    assert f"    6  {AT}app.get('/etc/hostname')" in prompt and "    3  app = FastAPI()" in prompt
+    assert "load_settings" not in prompt and "LOCKFILE-LINE" not in prompt
+    assert "@" not in prompt
+    assert "saw the diff and the whole changed files" in fakes.comment
+
+
+async def test_a_file_too_large_goes_as_diff_only(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "MAX_FILE", 20)
+    await grok_review.review(39)
+    assert "FILE src/app.py" not in fakes.seen["prompt"]
+    assert "too large, so you only have their diff: src/app.py" in fakes.seen["prompt"]
+    assert "Diff only (too large to send whole): `src/app.py`" in fakes.comment
+
+
+async def test_files_that_do_not_fit_beside_the_diff_go_as_diff_only(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "MAX_DIFF", len(DIFF) + 100)
+    await grok_review.review(39)
+    assert "FILE src/app.py" not in fakes.seen["prompt"]
+    assert "Diff only (too large to send whole): `src/app.py`" in fakes.comment
+
+
+async def test_without_the_code_the_review_is_of_the_diff_only(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "REPO_URL", str(fakes.folder / "nowhere"))
+    await grok_review.review(39)
+    assert "You only get the diff." in fakes.seen["prompt"] and "FILE " not in fakes.seen["prompt"]
+    assert len(fakes.calls) == 1  # nothing to check against
+    assert "which saw only the diff." in fakes.comment
+
+
+async def test_the_copy_of_the_repo_is_kept_and_updated(fakes):
+    await grok_review.review(39)
+    folder = grok_review.cache_folder()
+    assert (folder / "HEAD").exists() and str(fakes.folder) in str(folder)
+    origin, newer = make_origin({"src/app.py": APP + "# newer\n"})
+    git(ORIGIN, "fetch", "-q", str(origin), f"+{newer}:refs/pull/39/head")
+    try:
+        code = await grok_review.fetch_code(39, newer)
+        assert (await code.read("src/app.py")).endswith("# newer\n")
+    finally:
+        git(ORIGIN, "update-ref", "refs/pull/39/head", SHA)
+
+
+async def test_a_commit_that_is_not_there_is_refused(fakes):
+    with pytest.raises(ReviewError, match="could not be fetched"):
+        await grok_review.fetch_code(39, "b" * 40)
+
+
+@pytest.mark.parametrize("diff, expected", [
+    ("diff --git a/a.py b/a.py\nindex 1..2\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n", ["a.py"]),
+    ("diff --git a/a.py b/a.py\ndeleted file mode 100644\n--- a/a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", []),
+    ("diff --git a/i.png b/i.png\nnew file mode 100644\nBinary files /dev/null and b/i.png differ\n", []),
+    ('diff --git "a/\\303\\251.py" "b/\\303\\251.py"\n+x\n', []),
+    # A line in a hunk that looks like git's own is not
+    ("diff --git a/a.md b/a.md\n@@ -1 +1 @@\n+Binary files are not text\n", ["a.md"]),
+])
+def test_which_files_are_sent_whole(diff, expected):
+    assert grok_review.whole_file_names(diff) == expected
+
+
+# ── Labels, and the check step ────────────────────────────────────
+
+SURE = "- **Major** (sure) `src/app.py:6`: the route serves `/etc/hostname`. Fix: drop it."
+HUNCH = ("- **Critical** (hunch) `src/app.py:7`: `load_settings` may not exist.\n"
+         "  To check: where `load_settings` is defined.")
+LIKELY = "- **Minor** (likely) `src/app.py:3`: `FastAPI` is built at import."
+BARE = "- **Minor** `src/app.py:8`: returns 1."
+
+
+async def test_hunches_come_last_under_to_check(fakes):
+    fakes.grok_answers("\n".join((HUNCH, SURE, BARE, LIKELY)), "1: keep: fine\n2: keep: fine")
+    await grok_review.review(39)
+    comment = fakes.comment
+    assert "(sure|likely|hunch)" in fakes.seen["prompt"] and "To check:" in fakes.seen["prompt"]
+    firm, to_check = comment.split("#### To check")
+    assert firm.index("(sure)") < firm.index("(likely)")
+    assert "(hunch)" not in firm and "returns 1" not in firm
+    # A point without a label counts as a hunch. A hunch keeps its own lines
+    assert to_check.index("(hunch)") < to_check.index("returns 1")
+    assert "  To check: where `load_settings` is defined." in to_check
+
+
+async def test_the_check_step_drops_points_the_code_disproves(fakes, db):
+    fakes.grok_answers("\n".join((SURE, HUNCH)),
+                       "1: keep: the route is new.\n2. DROP - `load_settings` is defined in "
+                       "src/helpers.py:1, @coderabbitai.")
+    await grok_review.review(39)
+    check = fakes.calls[1]["prompt"]
+    # The check gets the points, the lines they cite and where each name is defined
+    assert "FINDING 1=====" in check and "FINDING 2=====" in check
+    assert "src/app.py:2-8\n" in check and f"    6  {AT}app.get('/etc/hostname')" in check
+    assert "`load_settings`: 1 place\n" in check and "    1  def load_settings(path):" in check
+    assert "@" not in check
+    comment = fakes.comment
+    standing, dropped = comment.split("<details>")
+    assert SURE in standing and "load_settings" not in standing
+    assert "Dropped after checking (1)</summary>" in dropped
+    assert f"_Dropped: `load_settings` is defined in src/helpers.py:1, {AT}coderabbitai._" in dropped
+    assert "No problems left" not in comment and "checked each point against the code" in comment
+    # Both calls are logged
+    assert sorted(row["task_type"] for row in await db.fetch("select task_type from model_runs")) \
+        == ["grok.review", "grok.review_check"]
+
+
+async def test_a_point_without_a_verdict_stands(fakes):
+    fakes.grok_answers("\n".join((SURE, LIKELY)), "I think they are both fine.")
+    await grok_review.review(39)
+    assert SURE in fakes.comment and LIKELY in fakes.comment and "<details>" not in fakes.comment
+
+
+async def test_all_points_dropped(fakes):
+    fakes.grok_answers(SURE, "1: drop: no.")
+    await grok_review.review(39)
+    assert "No problems left after checking." in fakes.comment
+
+
+async def test_a_failed_check_drops_nothing(fakes):
+    fakes.grok_answers(SURE, "")  # an empty answer is a failed call
+    await grok_review.review(39)
+    assert SURE in fakes.comment and "The check of its points failed, so none was dropped." in fakes.comment
+
+
+async def test_no_problems_needs_no_check(fakes):
+    fakes.grok_answers("No problems found.")
+    await grok_review.review(39)
+    assert len(fakes.calls) == 1 and "No problems found." in fakes.comment
+
+
+async def test_names_that_are_nowhere_are_said_to_be_missing(fakes):
+    code = await grok_review.fetch_code(39, SHA)
+    point = grok_review.parse_points("- **Major** (hunch) `missing_helper()` and `src/nope.py:3` and "
+                                     "`src/helpers.py`: x")[0][0]
+    found = await grok_review.point_code(code, point, [])
+    assert "`missing_helper`: not found in the repo at this commit" in found
+    assert "src/nope.py: no such file at this commit" in found
+    assert "src/helpers.py: 6 lines" in found
+
+
+async def test_definitions_come_before_uses(fakes):
+    origin, commit = make_origin({"a/use.py": "from b import thing\nthing()\n",
+                                  "b/__init__.py": "x = 1\n\n\ndef thing():\n    pass\n"}, pr=7)
+    grok_review.REPO_URL = str(origin)  # the fakes fixture puts it back
+    code = await grok_review.fetch_code(7, commit)
+    point = grok_review.parse_points("- **Minor** (likely) `thing`: x")[0][0]
+    found = await grok_review.point_code(code, point, ["a/use.py"])
+    assert found.index("b/__init__.py:2-5") < found.index("a/use.py:1-2")
+    assert found.count("a/use.py") == 1  # its two places are shown once
+
+
+@pytest.mark.parametrize("answer, verdicts", [
+    ("1: keep: yes\n2: drop: no", [("keep", "yes"), ("drop", "no")]),
+    ("**1**: **Drop** — defined at x.py:3\n2) keep", [("drop", "defined at x.py:3"), ("keep", "")]),
+    ("Finding 2: drop: twice\n2: keep: again\n9: drop: none", [("", ""), ("drop", "twice")]),
+])
+def test_verdicts_are_read(answer, verdicts):
+    points = [grok_review.Point("Major", "sure", "a"), grok_review.Point("Minor", "hunch", "b")]
+    grok_review.apply_verdicts(points, answer)
+    assert [(point.verdict, point.reason) for point in points] == verdicts
+
+
+def test_points_are_read():
+    points, rest = grok_review.parse_points(
+        "Some words first.\n" + "\n".join((SURE, HUNCH, "- **Major** [Likely] `x:1`: y", "- a list")))
+    assert [(point.severity, point.label) for point in points] == [
+        ("Major", "sure"), ("Critical", "hunch"), ("Major", "likely")]
+    assert points[1].text == HUNCH
+    assert rest == "Some words first.\n- a list"
