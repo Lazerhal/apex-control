@@ -10,7 +10,7 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import enum
 from src.db.base import Base
-from src.approval_rules import RISK_LEVELS, STATUSES as APPROVAL_STATUSES, TIERS
+from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES, STATUSES as APPROVAL_STATUSES
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
 
 
@@ -385,12 +385,14 @@ class DocSyncState(Base):
 
 
 class ApprovalRequest(Base):
-    """Something waiting for Hunter's yes or no. Rules and tiers: src/approval_rules.py."""
+    """Something APEX wants to do that Hunter decides on, or is told about. Rules and levels:
+    src/approval_rules.py."""
     __tablename__ = "approval_requests"
     __table_args__ = (
         CheckConstraint(f"status IN {sql_list(APPROVAL_STATUSES)}", name="ck_approval_requests_status"),
-        CheckConstraint(f"risk_level IN {sql_list(RISK_LEVELS)}", name="ck_approval_requests_risk"),
-        CheckConstraint(f"tier IN {sql_list(TIERS)}", name="ck_approval_requests_tier"),
+        CheckConstraint(f"level IN {sql_list(APPROVAL_LEVELS)}", name="ck_approval_requests_level"),
+        CheckConstraint(f"outcome IS NULL OR outcome IN {sql_list(APPROVAL_OUTCOMES)}",
+                        name="ck_approval_requests_outcome"),
         Index("idx_approval_requests_status_created", "status", "created_at"),
     )
 
@@ -399,8 +401,7 @@ class ApprovalRequest(Base):
     number = Column(Integer, Identity(), nullable=False, unique=True)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"))
     type = Column(String(50), nullable=False)
-    risk_level = Column(String(10), nullable=False)
-    tier = Column(String(10), nullable=False, server_default="approve")
+    level = Column(String(2), nullable=False, server_default="L2")
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=False)
     proposed_action = Column(JSONB, nullable=False)
@@ -417,10 +418,34 @@ class ApprovalRequest(Base):
     confirm_code_hash = Column(String(64))
     confirm_channel = Column(String(20))
     confirm_expires_at = Column(DateTime(timezone=True))
+    # How to undo it, where it can be: shown with the L4 actions in the morning brief
+    undo = Column(Text)
+    # Once acted on: ok, failed or corrected (src/approval_rules.py OUTCOMES), and by whom
+    outcome = Column(String(10))
+    outcome_by = Column(String(100))
+    outcome_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     project = relationship("Project", back_populates="approval_requests")
+
+
+class ActionLevel(Base):
+    """A type's level once it has moved from the master plan's table (src/approval_rules.py),
+    and its clean runs in a row since its level last changed. No row: the table's level, no runs."""
+    __tablename__ = "action_levels"
+    __table_args__ = (
+        CheckConstraint(f"level IN {sql_list(APPROVAL_LEVELS)}", name="ck_action_levels_level"),
+    )
+
+    type = Column(String(50), primary_key=True)
+    level = Column(String(2), nullable=False)
+    clean_runs = Column(Integer, nullable=False, server_default="0")
+    # Set once Austin has offered to move it up, so it is offered once per level
+    offered_at = Column(DateTime(timezone=True))
+    changed_by = Column(String(100))
+    changed_at = Column(DateTime(timezone=True))
+    reason = Column(Text)
 
 
 class ControlState(Base):

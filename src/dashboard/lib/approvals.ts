@@ -7,11 +7,14 @@ export type Approval = {
   project_id: string | null;
   project_key: string | null;
   type: string;
-  risk_level: string;
-  tier: string;
+  level: string;
   title: string;
   description: string;
   proposed_action: Record<string, unknown>;
+  undo: string | null;
+  outcome: string | null;
+  outcome_at: string | null;
+  apex_may_act: boolean;
   requested_by: string;
   status: string;
   expires_at: string | null;
@@ -24,8 +27,22 @@ export type Approval = {
   updated_at: string;
 };
 
-// The answer to an approve: a high-risk request also brings the code to confirm it with
+// The answer to an approve: an L3 request also brings the code to confirm it with
 export type ApproveAnswer = Approval & { confirm_code?: string | null };
+
+// An action type's level now (GET /api/approvals/levels)
+export type ActionLevel = {
+  type: string;
+  level: string;
+  level_name: string;
+  table_level: string;
+  fixed: boolean;
+  clean_runs: number;
+  promote_after: number;
+  changed_by: string | null;
+  changed_at: string | null;
+  reason: string | null;
+};
 
 export type ControlState = {
   paused: boolean;
@@ -36,7 +53,14 @@ export type ControlState = {
 
 // The same statuses as src/approval_rules.py (checked in tests/approvals.test.mjs)
 export const STATUSES = ['pending', 'awaiting_confirm', 'approved', 'rejected', 'expired', 'cancelled'];
-export const RISK_LEVELS = ['low', 'medium', 'high'];
+// The same levels as LEVELS and LEVEL_NAMES in src/approval_rules.py (checked in the tests)
+export const LEVELS = ['L1', 'L2', 'L3', 'L4'];
+export const LEVEL_NAMES: Record<string, string> = {
+  L1: 'Suggest',
+  L2: 'Draft, then approve',
+  L3: 'Confirm, then execute',
+  L4: 'Automatic',
+};
 // How long a confirm code works: CONFIRM_SECONDS in src/approval_rules.py
 export const CONFIRM_SECONDS = 60;
 
@@ -65,11 +89,24 @@ export const STATUS_COLORS: Record<string, string> = {
   cancelled: '#4B5563',
 };
 
-export const RISK_COLORS: Record<string, string> = {
-  low: '#10B981',
-  medium: '#F59E0B',
-  high: '#EF4444',
+export const LEVEL_COLORS: Record<string, string> = {
+  L1: '#60A5FA',
+  L2: '#F59E0B',
+  L3: '#EF4444',
+  L4: '#10B981',
 };
+
+// A level with its name, e.g. "L3 Confirm, then execute"; an unknown level as it is
+export function levelLabel(level: string): string {
+  return LEVEL_NAMES[level] ? `${level} ${LEVEL_NAMES[level]}` : level;
+}
+
+// What the Approve button says: an L1 is only marked as seen, an L3 asks for its code next
+export function approveLabel(level: string): string {
+  if (level === 'L1') return 'Mark as seen';
+  if (level === 'L3') return 'Approve (then confirm)';
+  return 'Approve';
+}
 
 // A status this page does not know yet counts as waiting, so it is never hidden as done
 export function statusGroup(status: string): Group {
@@ -111,14 +148,15 @@ export function filterApprovals(requests: Approval[], filter: ApprovalFilter): A
   });
 }
 
-export type ApprovalCounts = Record<Group, number> & { total: number; highWaiting: number };
+export type ApprovalCounts = Record<Group, number> & { total: number; confirmWaiting: number; automatic: number };
 
-export function countApprovals(requests: Pick<Approval, 'status' | 'risk_level'>[]): ApprovalCounts {
-  const counts: ApprovalCounts = { total: requests.length, waiting: 0, approved: 0, rejected: 0, ended: 0, highWaiting: 0 };
+export function countApprovals(requests: Pick<Approval, 'status' | 'level' | 'decided_by'>[]): ApprovalCounts {
+  const counts: ApprovalCounts = { total: requests.length, waiting: 0, approved: 0, rejected: 0, ended: 0, confirmWaiting: 0, automatic: 0 };
   for (const req of requests) {
     const group = statusGroup(req.status);
     counts[group] += 1;
-    if (group === 'waiting' && req.risk_level === 'high') counts.highWaiting += 1;
+    if (group === 'waiting' && req.level === 'L3') counts.confirmWaiting += 1;
+    if (req.decided_by === 'auto') counts.automatic += 1;
   }
   return counts;
 }
@@ -156,7 +194,7 @@ export function actionText(action: Record<string, unknown> | null | undefined, m
 // Who decided, in words
 export function decidedBy(value: string | null): string {
   if (!value) return '';
-  if (value === 'auto') return 'automatically (low risk)';
+  if (value === 'auto') return 'automatically (L4)';
   if (value === 'timeout') return 'nobody, it expired';
   if (value === 'telegram') return 'you, in Telegram';
   if (value.startsWith('dashboard:')) return 'you, on the dashboard';

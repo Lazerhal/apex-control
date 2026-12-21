@@ -82,8 +82,9 @@ scripts/google_auth.py at the keyboard".
 
 With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sends the owner a
 brief each day at that time. It holds today's calendar events, the emails from the last 24
-hours (sender and subject only, out of the 10 newest), open and critical tasks, new ideas, and
-each project's documents score. Empty (the default) means no brief. If the calendar, the email
+hours (sender and subject only, out of the 10 newest), what APEX did automatically (L4
+approvals) in the last day with how to undo each where it can be, open and critical tasks, new
+ideas, and each project's documents score. Empty (the default) means no brief. If the calendar, the email
 or the API cannot be read, that part is one line and the rest still comes. A network error from
 Telegram is tried 3 times, 5 minutes apart (or as long as Telegram asks); a refusal such as a
 blocked bot is not tried again. If the PC was asleep and the brief is more than 3 hours late, that
@@ -116,7 +117,8 @@ forge - Queue a Forge change request: /forge KEY request, /forge status, or /for
 approvals - What is waiting for your yes or no
 approve - Approve a request: /approve A-n, optionally with a note
 reject - Reject a request: /reject A-n, optionally with a reason
-confirm - Finish approving a high-risk request: /confirm A-n code, within 60 seconds
+confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
+promote - Move an action type up a level after a clean record: /promote type
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
 scout - Research a question: /scout question, or /scout private question
@@ -139,19 +141,39 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
 
 ## Approvals
 
-Anything in APEX that wants to do something you should decide on files an approval request
+Anything in APEX that wants to act on something you should know about files an approval request
 (`POST /api/approvals`, or `src.approvals.create` in process). Austin tells you about each new one
-in Telegram, and the dashboard's Approvals page lists them. Rules: `src/approval_rules.py`.
+in Telegram, and the dashboard's Approvals page lists them. Its type (a dotted name such as
+`scribe.doc_fix`) sets its level, from the master plan's "Approval levels by action type" table
+(`ACTION_LEVELS` in `src/approval_rules.py`; a sub-type takes its parent's level, an unknown type
+is L2):
 
-| Tier | When | What you do |
+| Level | What happens | What you do |
 | --- | --- | --- |
-| auto | low risk | nothing: approved at once and only logged (never while paused) |
-| approve | medium risk, and any `money.`, `outreach.`, `deploy.`, `machine.`, `secrets.` or `merge.` type | `/approve A-n`, or Approve on the dashboard |
-| confirm | high risk, and any `money.`, `machine.shutdown`, `machine.reboot` or `secrets.` type | approve, then `/confirm A-n code` (or the dashboard's Confirm) within 60 seconds |
+| L1 Suggest | APEX recommends; it never carries it out (`apex_may_act` stays false) | act yourself; `/approve A-n` marks it seen |
+| L2 Draft, then approve | APEX prepares it and waits | `/approve A-n`, or Approve on the dashboard |
+| L3 Confirm, then execute | APEX acts once you confirm | approve, then `/confirm A-n code` (or the dashboard's Confirm) within 60 seconds |
+| L4 Automatic | approved at once, logged, and listed in the next morning brief with how to undo it | nothing; while paused it waits like an L2 |
 
-A requester may ask for a stricter tier, never a looser one. A late or wrong code, or one sent
-from the other place (a Telegram code on the dashboard), ends the confirmation and the request
-waits again; approve it again for a new code. Codes are stored only as hashes and shown once.
+Never at any level (filing one is refused): live trading or moving real money, pushing to main,
+merging (you merge every PR), sending private code or business data to outside models, and acting
+on anything that needs a secret APEX does not have.
+
+A requester may ask for a level that asks more of you (`max_level`), never less: an L3 type asked
+for at L2 stays L3, with its confirm code. After it acts it reports
+`POST /api/approvals/A-n/outcome` with `ok` or `failed` (not for an L1: you acted, not APEX); you
+may mark a result `corrected`, also after an ok or a failure. A failure or a correction drops the
+type back one level at once (L4 to L3, L2 to L1, and L3 to L1, never to L2, which would take away
+the confirm code) and Austin says so. A sub-type (`sentinel.restart.retry`) shares its parent's
+level and record. Only runs filed at the type's current level, since its last change, count: after
+20 clean ones in a row Austin offers to move it up one level, which only you can do:
+`/promote <type>`. Money, secrets, deploys, outreach, shutdown and reboot never move up, nor do
+types outside the master plan's table. The dashboard lists every type's level and clean runs
+(`GET /api/approvals/levels`).
+
+A late or wrong code, or one sent from the other place (a Telegram code on the dashboard), ends
+the confirmation and the request waits again; approve it again for a new code. Codes are stored
+only as hashes and shown once.
 
 Only the owner decides: the dashboard user `APEX_DASHBOARD_USERNAME`, or Austin passing on a
 message from `TELEGRAM_OWNER_CHAT_ID` in its private chat. Austin drops everyone else, and the
@@ -161,8 +183,9 @@ nothing. Anyone signed in may file, list, cancel or pause; only the owner resume
 `/pause` (or Pause on the Approvals page) stops new Forge builds, skips the overnight batch and
 makes every new request wait for you. Builds already running finish. `/resume` goes on.
 
-To try it at the keyboard: `.venv/bin/python -m src.approvals demo` files a medium-risk test
-request that does nothing when decided; `--risk high` files one that needs `/confirm`.
+To try it at the keyboard: `.venv/bin/python -m src.approvals demo` files an L2 test request
+that does nothing when decided; `--level L3` files one that needs `/confirm`, `--level L1` a
+suggestion.
 
 ## Model router
 

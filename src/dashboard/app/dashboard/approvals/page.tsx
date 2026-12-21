@@ -7,12 +7,15 @@ import {
   type ControlState,
   type Group,
   type Step,
+  type ActionLevel,
   GROUP_LABELS,
   GROUP_ORDER,
-  RISK_COLORS,
+  LEVEL_COLORS,
   STATUS_COLORS,
   actionText,
   ago,
+  approveLabel,
+  levelLabel,
   canDecide,
   countApprovals,
   decidedBy,
@@ -86,6 +89,7 @@ export default function ApprovalsPage() {
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [codes, setCodes] = useState<Record<string, Code>>({});
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [levels, setLevels] = useState<ActionLevel[]>([]);
   const [now, setNow] = useState(() => Date.now());
 
   // State is set only in the promise's callbacks, after the answers arrive
@@ -94,12 +98,16 @@ export default function ApprovalsPage() {
     return Promise.allSettled([
       apiFetch(`/api/approvals?limit=${LIMIT}`),
       apiFetch('/api/control'),
-    ]).then(([list, state]) => {
+      apiFetch('/api/approvals/levels'),
+    ]).then(([list, state, levelList]) => {
       if (id !== latestLoad.current) return;
       if (list.status === 'fulfilled') setApprovals(list.value as Approval[]);
       else console.error(list.reason);
       if (state.status === 'fulfilled') setControl(state.value as ControlState);
       else console.error(state.reason);
+      // The levels are a reference below the list: without them the page still works
+      if (levelList.status === 'fulfilled') setLevels(levelList.value as ActionLevel[]);
+      else console.error(levelList.reason);
       const problems = [
         list.status === 'rejected' ? 'Could not load approval requests.' : null,
         state.status === 'rejected' ? 'Could not check whether APEX is paused.' : null,
@@ -204,7 +212,9 @@ export default function ApprovalsPage() {
         <div style={{ flex: 1 }}>
           <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Approvals</h1>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
-            What APEX is waiting for you to decide. High-risk requests need a second press within 60 seconds.
+            What APEX is waiting for you to decide, and what it did on its own. Each action type has a level:
+            L1 APEX suggests and you act, L2 you approve, L3 you approve and then confirm within 60 seconds,
+            L4 automatic and listed in the morning brief.
           </p>
         </div>
         <button onClick={() => load()} style={smallButton}>Refresh</button>
@@ -236,7 +246,8 @@ export default function ApprovalsPage() {
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Waiting for you" value={counts.waiting} color={STATUS_COLORS.pending} />
-        <Stat label="High risk waiting" value={counts.highWaiting} color={RISK_COLORS.high} />
+        <Stat label="L3 waiting (confirm)" value={counts.confirmWaiting} color={LEVEL_COLORS.L3} />
+        <Stat label="Done automatically" value={counts.automatic} color={LEVEL_COLORS.L4} />
         <Stat label="Approved" value={counts.approved} color={STATUS_COLORS.approved} />
         <Stat label="Rejected" value={counts.rejected} color="var(--text-muted)" />
       </div>
@@ -296,7 +307,7 @@ export default function ApprovalsPage() {
                       </span>
                     </div>
                     <div style={{ display: 'flex', gap: '10px', fontSize: '12px', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
-                      <span style={{ color: RISK_COLORS[req.risk_level] || 'var(--text-muted)' }}>{req.risk_level} risk</span>
+                      <span style={{ color: LEVEL_COLORS[req.level] || 'var(--text-muted)' }}>{levelLabel(req.level)}</span>
                       <span style={{ color }}>{req.status.replace('_', ' ')}</span>
                       <span>{req.type}</span>
                       <span>from {req.requested_by}</span>
@@ -306,7 +317,7 @@ export default function ApprovalsPage() {
                   </button>
                   {code && left > 0 ? (
                     <>
-                      <span style={{ fontSize: '12px', color: '#EF4444' }}>High risk: confirm within {left}s</span>
+                      <span style={{ fontSize: '12px', color: '#EF4444' }}>L3: confirm within {left}s</span>
                       <button disabled={isBusy} onClick={() => decide(req, 'confirm', { code: code.code })}
                         style={{ ...dangerButton, cursor: isBusy ? 'wait' : 'pointer' }}>Confirm {req.key}</button>
                     </>
@@ -332,7 +343,7 @@ export default function ApprovalsPage() {
                     <>
                       <button disabled={isBusy} onClick={() => decide(req, 'approve')}
                         style={{ ...goodButton, cursor: isBusy ? 'wait' : 'pointer' }}>
-                        {req.tier === 'confirm' ? 'Approve (then confirm)' : 'Approve'}
+                        {approveLabel(req.level)}
                       </button>
                       <button disabled={isBusy} onClick={() => { setRejecting(req.id); setRejectNote(''); }}
                         style={{ ...smallButton, cursor: isBusy ? 'wait' : 'pointer' }}>Reject</button>
@@ -350,7 +361,9 @@ export default function ApprovalsPage() {
                       {actionText(req.proposed_action)}
                     </pre>
                     <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 14px', fontSize: '12px', fontFamily: 'var(--mono)' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>tier</span><span>{req.tier}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>level</span><span>{levelLabel(req.level)}{req.level === 'L1' ? ' (you act on it; APEX does not)' : ''}</span>
+                      {req.undo && <><span style={{ color: 'var(--text-muted)' }}>undo</span><span style={{ whiteSpace: 'pre-wrap' }}>{req.undo}</span></>}
+                      {req.outcome && <><span style={{ color: 'var(--text-muted)' }}>outcome</span><span>{req.outcome}</span></>}
                       <span style={{ color: 'var(--text-muted)' }}>created</span><span>{new Date(req.created_at).toLocaleString()}</span>
                       {req.expires_at && <><span style={{ color: 'var(--text-muted)' }}>expires</span><span>{new Date(req.expires_at).toLocaleString()}</span></>}
                       {req.decided_by && <><span style={{ color: 'var(--text-muted)' }}>decided by</span><span>{decidedBy(req.decided_by)}</span></>}
@@ -364,6 +377,37 @@ export default function ApprovalsPage() {
           })}
         </div>
       )}
+
+      {levels.length > 0 && (
+        <div style={{ marginTop: '28px' }}>
+          <h2 style={{ fontSize: '15px', fontWeight: '600', margin: '0 0 4px' }}>Levels by action type</h2>
+          <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 10px' }}>
+            From the master plan. A failure or a correction drops a type back one level; after a clean record
+            Austin offers to move it up, which only you can do (/promote in Telegram).
+          </p>
+          <div style={{ border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
+                <tr style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)', textAlign: 'left' }}>
+                  <th style={cell}>Type</th><th style={cell}>Level now</th><th style={cell}>Plan</th><th style={cell}>Clean runs</th>
+                </tr>
+              </thead>
+              <tbody>
+                {levels.map(row => (
+                  <tr key={row.type} style={{ borderTop: '1px solid var(--border)' }}>
+                    <td style={{ ...cell, fontFamily: 'var(--mono)' }}>{row.type}</td>
+                    <td style={{ ...cell, color: LEVEL_COLORS[row.level] || 'inherit' }} title={row.reason ?? undefined}>{levelLabel(row.level)}</td>
+                    <td style={cell}>{row.table_level}{row.fixed ? ', fixed' : ''}</td>
+                    <td style={cell}>{row.fixed || row.level === 'L4' ? '—' : `${row.clean_runs} of ${row.promote_after}`}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+
+const cell = { padding: '7px 12px', fontWeight: 'normal' } as const;

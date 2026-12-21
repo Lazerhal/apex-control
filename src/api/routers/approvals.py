@@ -1,12 +1,14 @@
 """Approval requests and the pause switch. The rules: src/approval_rules.py and src/approvals.py.
 
 Anyone signed in (the dashboard, or Austin with the internal key) may file, list and cancel a
-request, and may pause APEX. Only the owner may approve, confirm, reject or resume: the
+request, report how an approved one went (ok or failed), and pause APEX. Only the owner may
+approve, confirm, reject, mark a result corrected, move a type up a level, or resume: the
 dashboard user named APEX_DASHBOARD_USERNAME, or Austin passing on a message from
 TELEGRAM_OWNER_CHAT_ID (sent in X-Telegram-User; Austin itself drops everyone else).
 """
 import re
 import uuid
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -15,12 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
 from src import approvals
-from src.api.schemas import (ApprovalConfirm, ApprovalCreate, ApprovalDecision,
-                             ApprovalDecisionResponse, ApprovalNotified, ApprovalResponse,
+from src.api.schemas import (ActionLevelResponse, ApprovalConfirm, ApprovalCreate,
+                             ApprovalDecision, ApprovalDecisionResponse, ApprovalLevel,
+                             ApprovalNotified, ApprovalOutcomeReport, ApprovalResponse,
                              ApprovalStatus, ControlResponse, PauseRequest, SafeText)
 from src.auth import get_current_user_or_bot
 from src.config import get_settings
-from src.db.models import ApprovalRequest, Project
+from src.db.models import ActionLevel, ApprovalRequest, Project
 from src.db.session import get_db
 
 router = APIRouter(prefix="/api/approvals", tags=["approvals"])
@@ -49,10 +52,19 @@ def owner(request: Request, user: dict) -> tuple[str, str]:
 
 def _response(req: ApprovalRequest, project_key: str | None, code: str | None = None):
     fields = {name: getattr(req, name) for name in ApprovalResponse.model_fields
-              if name not in ("key", "project_key")}
+              if name not in ("key", "project_key", "apex_may_act")}
     model = ApprovalDecisionResponse if code else ApprovalResponse
     extra = {"confirm_code": code} if code else {}
-    return model(**fields, key=rules.key(req.number), project_key=project_key, **extra)
+    return model(**fields, key=rules.key(req.number), project_key=project_key,
+                 apex_may_act=req.status == "approved" and req.level != "L1", **extra)
+
+
+def _level(row) -> ActionLevelResponse:
+    return ActionLevelResponse(
+        type=row.type, level=row.level, level_name=rules.LEVEL_NAMES[row.level],
+        table_level=rules.table_level(row.type), fixed=rules.is_fixed(row.type),
+        clean_runs=row.clean_runs, promote_after=rules.PROMOTE_AFTER,
+        changed_by=row.changed_by, changed_at=row.changed_at, reason=row.reason)
 
 
 def _query():
@@ -99,17 +111,26 @@ async def create_approval(data: ApprovalCreate, db: AsyncSession = Depends(get_d
             Project.key == data.project, Project.deleted_at.is_(None)))).scalar_one_or_none()
         if project is None:
             raise HTTPException(status_code=404, detail=f"No project with key {data.project}")
-    req = await approvals.create(
-        db, kind=data.type, risk_level=data.risk_level, title=data.title.strip(),
-        description=data.description, requested_by=data.requested_by.strip(),
-        proposed_action=data.proposed_action, project_id=project.id if project else None,
-        expires_in_minutes=data.expires_in_minutes, min_tier=data.min_tier)
+    try:
+        req = await approvals.create(
+            db, kind=data.type, title=data.title.strip(),
+            description=data.description, requested_by=data.requested_by.strip(),
+            proposed_action=data.proposed_action, project_id=project.id if project else None,
+            expires_in_minutes=data.expires_in_minutes, max_level=data.max_level,
+            undo=(data.undo or "").strip() or None)
+    except approvals.Refused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
     return _response(req, project.key if project else None)
 
 
 @router.get("", response_model=list[ApprovalResponse])
 async def list_approvals(
     status: ApprovalStatus | Literal["open"] | None = None,
+    level: ApprovalLevel | None = None,
+    # Only requests filed at or after this time, e.g. the automatic ones of the last day
+    since: datetime | None = None,
+    # false: only those Austin has not told Hunter about yet
+    notified: bool | None = None,
     limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
@@ -120,6 +141,15 @@ async def list_approvals(
         query = query.where(ApprovalRequest.status.in_(rules.OPEN))
     elif status:
         query = query.where(ApprovalRequest.status == status)
+    if level:
+        query = query.where(ApprovalRequest.level == level)
+    if since:
+        if since.tzinfo is None:
+            raise HTTPException(status_code=422, detail="since needs a time zone, e.g. ...Z")
+        query = query.where(ApprovalRequest.created_at >= since)
+    if notified is not None:
+        told = ApprovalRequest.telegram_message_id.is_not(None)
+        query = query.where(told if notified else ~told)
     waiting = case((ApprovalRequest.status.in_(rules.OPEN), 0), else_=1)
     query = query.order_by(
         waiting,
@@ -127,6 +157,31 @@ async def list_approvals(
         ApprovalRequest.number.desc(),
     ).limit(limit)
     return [_response(req, key) for req, key in (await db.execute(query)).all()]
+
+
+@router.get("/levels", response_model=list[ActionLevelResponse])
+async def list_levels(db: AsyncSession = Depends(get_db)):
+    """Every type in the master plan's table, and any other type that has moved, with its level
+    now and its clean runs towards moving up."""
+    stored = {row.type: row for row in (await db.execute(select(ActionLevel))).scalars()}
+    rows = [stored.get(kind) or ActionLevel(type=kind, level=level, clean_runs=0)
+            for kind, level in rules.ACTION_LEVELS.items() if not kind.startswith("test.")]
+    rows += [row for kind, row in stored.items() if kind not in rules.ACTION_LEVELS]
+    return [_level(row) for row in rows]
+
+
+@router.post("/levels/{kind}/promote", response_model=ActionLevelResponse)
+async def promote_level(kind: str, request: Request, db: AsyncSession = Depends(get_db),
+                        user: dict = Depends(get_current_user_or_bot)):
+    """Hunter moves a type up one level once it has a clean record."""
+    actor, _ = owner(request, user)
+    if not re.fullmatch(rules.TYPE_PATTERN, kind) or len(kind) > 50:
+        raise HTTPException(status_code=404, detail="No such action type")
+    try:
+        row = await approvals.promote(db, kind, actor)
+    except approvals.Refused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return _level(row)
 
 
 @router.get("/{ref}", response_model=ApprovalResponse)
@@ -175,6 +230,26 @@ async def cancel_approval(ref: SafeText, db: AsyncSession = Depends(get_db),
                           user: dict = Depends(get_current_user_or_bot)):
     actor = _actor(user)
     return await _decide(db, ref, lambda req: approvals.cancel(db, req, actor))
+
+
+@router.post("/{ref}/outcome", response_model=ApprovalResponse)
+async def report_outcome(ref: SafeText, data: ApprovalOutcomeReport, request: Request,
+                         db: AsyncSession = Depends(get_db),
+                         user: dict = Depends(get_current_user_or_bot)):
+    """How an approved action went: the requester reports ok or failed once it has acted, and
+    Hunter may mark it corrected, also after an ok. A failure or a correction drops its type back
+    one level."""
+    if data.outcome == "corrected":
+        actor, _ = owner(request, user)
+    else:
+        actor = _actor(user)
+    req, project_key = await _find(db, ref, lock=True)
+    try:
+        await approvals.record_outcome(db, req, data.outcome, actor)
+    except approvals.Refused as e:
+        await db.rollback()
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return _response(req, project_key)
 
 
 @router.post("/{ref}/notified", response_model=ApprovalResponse)

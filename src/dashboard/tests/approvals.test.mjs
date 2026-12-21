@@ -22,11 +22,14 @@ const req = (n, extra = {}) => ({
   project_id: null,
   project_key: null,
   type: 'test.thing',
-  risk_level: 'medium',
-  tier: 'approve',
+  level: 'L2',
   title: `Request ${n}`,
   description: 'why',
   proposed_action: {},
+  undo: null,
+  outcome: null,
+  outcome_at: null,
+  apex_may_act: false,
   requested_by: 'sentinel',
   status: 'pending',
   expires_at: null,
@@ -49,9 +52,12 @@ const pyStrings = (name) => {
 };
 
 describe('the lists match src/approval_rules.py', () => {
-  test('statuses and risk levels', () => {
+  test('statuses and levels', () => {
     assert.deepEqual(lib.STATUSES, pyStrings('STATUSES'));
-    assert.deepEqual(lib.RISK_LEVELS, pyStrings('RISK_LEVELS'));
+    assert.deepEqual(lib.LEVELS, pyStrings('LEVELS'));
+    const names = rules.match(/^LEVEL_NAMES = \{([^}]*)\}/m)[1];
+    assert.deepEqual(lib.LEVEL_NAMES,
+      Object.fromEntries([...names.matchAll(/"(L\d)": "([^"]+)"/g)].map(m => [m[1], m[2]])));
     assert.deepEqual(Object.values(lib.GROUP_STATUSES).flat().sort(), [...lib.STATUSES].sort());
   });
   test('waiting is exactly OPEN', () => {
@@ -97,11 +103,12 @@ describe('sortApprovals', () => {
 
 describe('filterApprovals and countApprovals', () => {
   const list = [req(1), req(2, { status: 'approved', title: 'Deploy APX', project_key: 'APX' }),
-    req(3, { status: 'expired' }), req(4, { risk_level: 'high', status: 'awaiting_confirm' })];
+    req(3, { status: 'expired' }), req(4, { level: 'L3', status: 'awaiting_confirm' }),
+    req(5, { level: 'L4', status: 'approved', decided_by: 'auto' })];
   test('by group', () => {
     assert.deepEqual(lib.filterApprovals(list, { group: 'waiting' }).map(r => r.number), [1, 4]);
     assert.deepEqual(lib.filterApprovals(list, { group: 'ended' }).map(r => r.number), [3]);
-    assert.equal(lib.filterApprovals(list, { group: 'all' }).length, 4);
+    assert.equal(lib.filterApprovals(list, { group: 'all' }).length, 5);
   });
   test('by words, all of them, in any case', () => {
     assert.deepEqual(lib.filterApprovals(list, { search: 'apx deploy' }).map(r => r.number), [2]);
@@ -110,7 +117,19 @@ describe('filterApprovals and countApprovals', () => {
   });
   test('counts', () => {
     assert.deepEqual(lib.countApprovals(list),
-      { total: 4, waiting: 2, approved: 1, rejected: 0, ended: 1, highWaiting: 1 });
+      { total: 5, waiting: 2, approved: 2, rejected: 0, ended: 1, confirmWaiting: 1, automatic: 1 });
+  });
+});
+
+describe('levels', () => {
+  test('a level with its name', () => {
+    assert.equal(lib.levelLabel('L3'), 'L3 Confirm, then execute');
+    assert.equal(lib.levelLabel('L9'), 'L9');
+  });
+  test('the Approve button says what it does', () => {
+    assert.equal(lib.approveLabel('L1'), 'Mark as seen');
+    assert.equal(lib.approveLabel('L2'), 'Approve');
+    assert.equal(lib.approveLabel('L3'), 'Approve (then confirm)');
   });
 });
 
@@ -146,7 +165,7 @@ describe('paths and messages', () => {
     assert.ok(lib.actionText({ a: 'x'.repeat(100) }, 20).endsWith('…'));
   });
   test('who decided, in words', () => {
-    assert.equal(lib.decidedBy('auto'), 'automatically (low risk)');
+    assert.equal(lib.decidedBy('auto'), 'automatically (L4)');
     assert.equal(lib.decidedBy('telegram'), 'you, in Telegram');
     assert.equal(lib.decidedBy('dashboard:hunter'), 'you, on the dashboard');
     assert.equal(lib.decidedBy('timeout'), 'nobody, it expired');

@@ -454,8 +454,11 @@ class Worker:
         """Moves the oldest queued request to building, or to failed if its model is not supported.
         Nothing while APEX is paused (/pause): queued requests wait for /resume."""
         async with self.sessions() as session:
+            # Held until the claim commits: a /pause at the same moment waits for it, so no
+            # build starts after a pause it missed
             paused = bool((await session.execute(
-                select(ControlState.paused).where(ControlState.id == 1))).scalar_one_or_none())
+                select(ControlState.paused).where(ControlState.id == 1)
+                .with_for_update(read=True))).scalar_one_or_none())
             if paused != self.paused:
                 self.paused = paused
                 logger.info("APEX is paused: no new builds until /resume" if paused

@@ -1,15 +1,17 @@
-"""Approval requests and the pause switch: the rules in one place, for the API and for parts of
-APEX that file requests themselves. Tiers and statuses: src/approval_rules.py.
+"""Approval requests, the levels of action types, and the pause switch: the rules in one place,
+for the API and for parts of APEX that file requests themselves. Levels and statuses:
+src/approval_rules.py.
 
 Try it at the keyboard (needs the database; Austin tells you about the request):
 
-    python -m src.approvals demo                # a medium-risk test request: /approve A-n
-    python -m src.approvals demo --risk high    # high risk: /approve A-n, then /confirm A-n <code>
+    python -m src.approvals demo                # L2: /approve A-n
+    python -m src.approvals demo --level L3     # /approve A-n, then /confirm A-n <code>
 """
 import argparse
 import asyncio
 import hashlib
 import hmac
+import logging
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -19,8 +21,11 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src.db.models import ApprovalRequest, ControlState
+from src.config import get_settings
+from src.db.models import ActionLevel, ApprovalRequest, ControlState
 from src.events import emit
+
+logger = logging.getLogger(__name__)
 
 
 def now() -> datetime:
@@ -42,7 +47,7 @@ def code_matches(code: str, stored_hash: str | None) -> bool:
 def event_payload(req: ApprovalRequest, **extra) -> dict:
     # No title, description or action: those can say more than the activity feed should
     return {"approval_id": str(req.id), "key": rules.key(req.number), "type": req.type,
-            "risk_level": req.risk_level, "tier": req.tier, **extra}
+            "level": req.level, **extra}
 
 
 async def approval_event(kind: str, req: ApprovalRequest, actor: str, status: str = "ok",
@@ -53,13 +58,14 @@ async def approval_event(kind: str, req: ApprovalRequest, actor: str, status: st
 
 # ── The pause switch ──────────────────────────────────────────────
 
-async def control_state(db: AsyncSession, lock: bool = False) -> ControlState:
-    """The one control row, made on first use."""
+async def control_state(db: AsyncSession, lock: bool = False, share: bool = False) -> ControlState:
+    """The one control row, made on first use. lock: for changing it; share: so it cannot change
+    (a /pause waits) until this transaction ends."""
     await db.execute(insert(ControlState).values(id=1, paused=False)
                      .on_conflict_do_nothing(index_elements=["id"]))
     query = select(ControlState).where(ControlState.id == 1)
-    if lock:
-        query = query.with_for_update()
+    if lock or share:
+        query = query.with_for_update(read=share and not lock)
     return (await db.execute(query)).scalar_one()
 
 
@@ -111,30 +117,6 @@ async def expire_due(db: AsyncSession) -> None:
         await approval_event("approval.confirm_lapsed", req, "timeout", to="pending")
 
 
-async def create(db: AsyncSession, *, kind: str, risk_level: str, title: str, description: str,
-                 requested_by: str, proposed_action: dict | None = None,
-                 project_id: uuid.UUID | None = None, expires_in_minutes: int | None = None,
-                 min_tier: str | None = None) -> ApprovalRequest:
-    """Files a request. A low-risk one whose type allows it is approved at once, unless paused."""
-    paused = await is_paused(db)
-    tier = rules.tier_for(risk_level, kind, min_tier, paused=paused)
-    moment = now()
-    req = ApprovalRequest(
-        type=kind, risk_level=risk_level, tier=tier, title=title, description=description,
-        proposed_action=proposed_action or {}, requested_by=requested_by[:100],
-        project_id=project_id, status="pending",
-        expires_at=moment + timedelta(minutes=expires_in_minutes) if expires_in_minutes else None)
-    if tier == "auto":
-        req.status, req.decided_by, req.responded_at = "approved", "auto", moment
-    db.add(req)
-    await db.commit()
-    await db.refresh(req)
-    await approval_event("approval.requested", req, requested_by, to="pending")
-    if tier == "auto":
-        await approval_event("approval.approved", req, "auto", to="approved")
-    return req
-
-
 class Refused(Exception):
     """A decision that cannot be made: status is the HTTP code to answer with."""
 
@@ -143,10 +125,167 @@ class Refused(Exception):
         self.status, self.detail = status, detail
 
 
+# ── Levels of action types ────────────────────────────────────────
+
+async def type_level(db: AsyncSession, kind: str, lock: bool = False) -> ActionLevel:
+    """The type's level and clean runs. A sub-type (sentinel.restart.retry) shares its parent's
+    record, so a dropped level cannot be dodged with a new name: the nearest stored row of the
+    type or a parent, else the master plan's level, kept under the table's name for it (a row
+    not yet added; it is added by the caller when something changes)."""
+    parts = kind.split(".")
+    names = [".".join(parts[:end]) for end in range(len(parts), 0, -1)]
+    query = select(ActionLevel).where(ActionLevel.type.in_(names))
+    if lock:
+        query = query.with_for_update()
+    rows = {row.type: row for row in (await db.execute(query)).scalars()}
+    if found := next((rows[name] for name in names if name in rows), None):
+        return found
+    name = rules._entry(kind, rules.ACTION_LEVELS) or kind
+    row = ActionLevel(type=name, level=rules.table_level(kind), clean_runs=0)
+    if lock:
+        # Two first outcomes of a type at once: the second waits here for the first
+        await db.execute(insert(ActionLevel).values(type=name, level=row.level, clean_runs=0)
+                         .on_conflict_do_nothing(index_elements=["type"]))
+        row = (await db.execute(select(ActionLevel).where(ActionLevel.type == name)
+                                .with_for_update())).scalar_one()
+    return row
+
+
+async def tell_owner(text: str) -> None:
+    """A message from Austin to Hunter. Best effort: the change it reports is already made."""
+    from src.supervisor import send  # imported late: the supervisor's module is heavier
+    settings = get_settings()
+    if not (settings.telegram_bot_token and settings.telegram_owner_chat_id):
+        return
+    if not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, text):
+        logger.warning("Austin could not send: %s", text.split("\n")[0])
+
+
+async def set_level(db: AsyncSession, kind: str, level: str, actor: str, reason: str) -> ActionLevel:
+    """Moves a type to a level, with no clean runs yet at it. Commits."""
+    row = await type_level(db, kind, lock=True)
+    before = row.level
+    row.level, row.clean_runs, row.offered_at = level, 0, None
+    row.changed_by, row.changed_at, row.reason = actor[:100], now(), reason
+    await db.commit()
+    await emit("approval.level_changed", "api", module="core", actor=actor[:50],
+               payload={"type": kind, "from": before, "to": level, "reason": reason})
+    return row
+
+
+async def promote(db: AsyncSession, kind: str, actor: str) -> ActionLevel:
+    """Hunter moves a type up one level after a clean record."""
+    if rules.never_reason(kind):
+        raise Refused(409, f"{kind} is never done at any level")
+    if rules.is_fixed(kind):
+        raise Refused(409, f"{kind} stays at its level: the master plan does not let it move up")
+    if not rules.in_table(kind):
+        raise Refused(409, f"{kind} is not in the master plan's table, so it stays at "
+                           f"{rules.DEFAULT_LEVEL}")
+    row = await type_level(db, kind, lock=True)
+    kind = row.type  # a sub-type moves with its parent
+    level, runs = row.level, row.clean_runs  # read before a rollback expires them
+    if level == rules.LEVELS[-1]:
+        await db.rollback()
+        raise Refused(409, f"{kind} is already {level}, automatic")
+    if runs < rules.PROMOTE_AFTER:
+        await db.rollback()
+        raise Refused(409, f"{kind} has {runs} clean runs at {level}: it can move up after "
+                           f"{rules.PROMOTE_AFTER} in a row")
+    return await set_level(db, kind, rules.up(level), actor,
+                           f"moved up by Hunter after {runs} clean runs")
+
+
+async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, actor: str) -> None:
+    """The requester reports how an approved action went, or Hunter corrects it. A failure or a
+    correction drops the type back one level, and Austin says so; a clean run counts towards
+    moving up, and Austin offers that once the record is long enough. req must be locked.
+    A correction may follow an ok or a failure (Hunter checks later; after a failure the level
+    is not dropped twice); nothing else replaces an outcome.
+
+    Only a request filed at the type's current level, after its last change, counts towards
+    moving up: one filed lower, or before a drop, says nothing about the level it has now."""
+    name = rules.key(req.number)
+    if req.status != "approved":
+        raise Refused(409, f"{name} is {req.status}: only an approved request has an outcome")
+    if req.level == "L1":
+        raise Refused(409, f"{name} was a suggestion (L1): APEX did not act, Hunter did")
+    if req.outcome and not (req.outcome in ("ok", "failed") and outcome == "corrected"):
+        raise Refused(409, f"{name} already has its outcome: {req.outcome}"
+                      + (". Only Hunter's correction may follow it" if req.outcome != "corrected"
+                         else ""))
+    after_failure = req.outcome == "failed"
+    req.outcome, req.outcome_by, req.outcome_at = outcome, actor[:100], now()
+    row = await type_level(db, req.type, lock=True)
+    current = req.level == row.level and (row.changed_at is None or req.created_at >= row.changed_at)
+    message = None
+    if after_failure:
+        pass  # the failure already dropped the level and reset the record
+    elif outcome == "ok" and not current:
+        pass  # recorded, but not counted
+    elif outcome == "ok":
+        row.clean_runs += 1
+        if (row.clean_runs >= rules.PROMOTE_AFTER and row.offered_at is None
+                and row.level != rules.LEVELS[-1] and not rules.is_fixed(row.type)
+                and rules.in_table(row.type)):
+            row.offered_at = now()
+            message = (f"{row.type} has {row.clean_runs} clean runs in a row at {row.level}. "
+                       f"To let it move up to {rules.up(row.level)} "
+                       f"({rules.LEVEL_NAMES[rules.up(row.level)]}): /promote {row.type}")
+    else:
+        before = row.level
+        row.clean_runs, row.offered_at = 0, None
+        if before != rules.LEVELS[0]:
+            row.level = rules.down(before)
+            row.changed_by, row.changed_at = actor[:100], now()
+            row.reason = f"{name} {outcome}"
+        message = (f"{name} ({req.type}) {outcome}: " + (
+            f"{row.type} drops back from {before} to {row.level} "
+            f"({rules.LEVEL_NAMES[row.level]})." if row.level != before
+            else f"{row.type} stays at {before}, the lowest level."))
+    await db.commit()
+    await db.refresh(req)
+    await approval_event(f"approval.outcome_{outcome}", req, actor, level_now=row.level)
+    if message:
+        await tell_owner(message)
+
+
+# ── Requests ──────────────────────────────────────────────────────
+
+async def create(db: AsyncSession, *, kind: str, title: str, description: str,
+                 requested_by: str, proposed_action: dict | None = None,
+                 project_id: uuid.UUID | None = None, expires_in_minutes: int | None = None,
+                 max_level: str | None = None, undo: str | None = None) -> ApprovalRequest:
+    """Files a request at its type's level (or max_level, if lower). An L4 one is approved at
+    once, unless APEX is paused. A type that is never done is refused."""
+    if why := rules.never_reason(kind):
+        raise Refused(422, f"Never done at any level: {why}")
+    # Held until the request is saved: a /pause at the same moment waits, so it is never
+    # approved automatically by a pause it missed
+    paused = (await control_state(db, share=True)).paused
+    level = rules.level_for((await type_level(db, kind)).level, max_level, paused=paused)
+    moment = now()
+    req = ApprovalRequest(
+        type=kind, level=level, title=title, description=description,
+        proposed_action=proposed_action or {}, requested_by=requested_by[:100],
+        project_id=project_id, status="pending", undo=undo,
+        expires_at=moment + timedelta(minutes=expires_in_minutes) if expires_in_minutes else None)
+    if level == "L4":
+        req.status, req.decided_by, req.responded_at = "approved", "auto", moment
+    db.add(req)
+    await db.commit()
+    await db.refresh(req)
+    await approval_event("approval.requested", req, requested_by, to="pending")
+    if level == "L4":
+        await approval_event("approval.approved", req, "auto", to="approved")
+    return req
+
+
 async def approve(db: AsyncSession, req: ApprovalRequest, actor: str, channel: str,
                   note: str | None = None) -> str | None:
-    """Approves a pending request, or for the confirm tier starts its confirm window.
-    req must be locked. Returns the confirm code when one is needed (shown once, never stored)."""
+    """Approves a pending request, or for an L3 one starts its confirm window. Approving an L1
+    only records that Hunter has seen it: he acts himself. req must be locked. Returns the confirm
+    code when one is needed (shown once, never stored)."""
     name = rules.key(req.number)
     if req.status == "awaiting_confirm":
         raise Refused(409, f"{name} is waiting for its confirm code. Confirm it, or let the "
@@ -155,7 +294,7 @@ async def approve(db: AsyncSession, req: ApprovalRequest, actor: str, channel: s
         raise Refused(409, f"{name} is {req.status}: only a pending request can be approved")
     if note is not None:
         req.response_note = note
-    if req.tier == "confirm":
+    if req.level == "L3":
         code = new_code()
         req.status = "awaiting_confirm"
         req.confirm_code_hash, req.confirm_channel = hash_code(code), channel
@@ -172,7 +311,7 @@ async def approve(db: AsyncSession, req: ApprovalRequest, actor: str, channel: s
 
 
 async def confirm(db: AsyncSession, req: ApprovalRequest, actor: str, channel: str, code: str) -> None:
-    """Completes a high-risk approval with its code. A wrong code, another channel or a late one
+    """Completes an L3 approval with its code. A wrong code, another channel or a late one
     ends the confirmation: the request waits again. req must be locked."""
     name = rules.key(req.number)
     if req.status != "awaiting_confirm":
@@ -225,16 +364,17 @@ async def cancel(db: AsyncSession, req: ApprovalRequest, actor: str) -> None:
 
 # ── A test request from the keyboard ──────────────────────────────
 
-async def _demo(risk: str) -> None:
+async def _demo(level: str) -> None:
     from src.db.session import AsyncSessionLocal, engine
     try:
         async with AsyncSessionLocal() as db:
             req = await create(
-                db, kind="test.demo", risk_level=risk, title=f"Test approval ({risk} risk)",
+                db, kind="test.demo_confirm" if level == "L3" else "test.demo",
+                max_level=level, title=f"Test approval ({level})",
                 description="A test request from python -m src.approvals demo. Approving or "
                             "rejecting it does nothing.",
                 requested_by="demo", expires_in_minutes=60)
-        print(f"{rules.key(req.number)}: {req.status}, tier {req.tier}")
+        print(f"{rules.key(req.number)}: {req.status}, level {req.level}")
     finally:
         await engine.dispose()
 
@@ -243,9 +383,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m src.approvals")
     sub = parser.add_subparsers(dest="command", required=True)
     demo = sub.add_parser("demo", help="file a test request that does nothing when decided")
-    demo.add_argument("--risk", choices=rules.RISK_LEVELS, default="medium")
+    demo.add_argument("--level", choices=("L1", "L2", "L3"), default="L2")
     args = parser.parse_args()
-    asyncio.run(_demo(args.risk))
+    asyncio.run(_demo(args.level))
 
 
 if __name__ == "__main__":

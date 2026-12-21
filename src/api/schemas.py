@@ -2,8 +2,8 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Fie
 from typing import Annotated, Literal, Optional
 from datetime import datetime
 from src.db.models import ProjectStage, ProjectType
-from src.approval_rules import (RISK_LEVELS, STATUSES as APPROVAL_STATUSES, TIERS,
-                                TYPE_PATTERN as APPROVAL_TYPE_PATTERN)
+from src.approval_rules import (LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES,
+                                STATUSES as APPROVAL_STATUSES, TYPE_PATTERN as APPROVAL_TYPE_PATTERN)
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN
 import math
 import uuid
@@ -407,8 +407,8 @@ class MessageResponse(BaseModel):
 # ── Approvals ─────────────────────────────────────────────────────
 
 ApprovalStatus = Literal[APPROVAL_STATUSES]
-RiskLevel = Literal[RISK_LEVELS]
-Tier = Literal[TIERS]
+ApprovalLevel = Literal[APPROVAL_LEVELS]
+ApprovalOutcome = Literal[APPROVAL_OUTCOMES]
 
 
 def _not_blank(value):
@@ -420,8 +420,8 @@ def _not_blank(value):
 class ApprovalCreate(RequestModel):
     model_config = ConfigDict(extra="forbid")
 
+    # Its type sets its level (src/approval_rules.py ACTION_LEVELS)
     type: str = Field(min_length=1, max_length=50, pattern=APPROVAL_TYPE_PATTERN)
-    risk_level: RiskLevel
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=20_000)
     # What will be done once approved: shown on the dashboard, read by whoever asked
@@ -430,8 +430,10 @@ class ApprovalCreate(RequestModel):
     requested_by: str = Field(min_length=1, max_length=100)
     project: Optional[ProjectKeyRef] = None
     expires_in_minutes: Optional[int] = Field(default=None, ge=1, le=60 * 24 * 30)
-    # A tier at least this strict; the rules may make it stricter, never looser
-    min_tier: Optional[Tier] = None
+    # At most this level: a requester may ask for more of Hunter than its type needs, never less
+    max_level: Optional[ApprovalLevel] = None
+    # How to undo it, where it can be: shown with automatic (L4) actions in the morning brief
+    undo: Optional[str] = Field(default=None, max_length=500)
 
     @field_validator("title", "description", "requested_by")
     @classmethod
@@ -483,11 +485,13 @@ class ApprovalResponse(BaseModel):
     project_id: Optional[uuid.UUID]
     project_key: Optional[str]
     type: str
-    risk_level: str
-    tier: str
+    level: str
     title: str
     description: str
     proposed_action: dict
+    undo: Optional[str]
+    outcome: Optional[str]
+    outcome_at: Optional[datetime]
     requested_by: str
     status: str
     expires_at: Optional[datetime]
@@ -498,12 +502,35 @@ class ApprovalResponse(BaseModel):
     confirm_expires_at: Optional[datetime]
     created_at: datetime
     updated_at: datetime
+    # Whether the requester may now carry it out: approved, and not an L1 (Hunter acts on those)
+    apex_may_act: bool
 
 
 class ApprovalDecisionResponse(ApprovalResponse):
     # Only in the answer to an approve that needs confirming: the code to send back within
     # confirm_expires_at. It is never stored or shown again
     confirm_code: Optional[str] = None
+
+
+class ApprovalOutcomeReport(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # ok counts towards moving the type up; failed or corrected drops it back one level
+    outcome: ApprovalOutcome
+
+
+class ActionLevelResponse(BaseModel):
+    type: str
+    level: str
+    level_name: str
+    # The master plan's level, and whether it may ever move up
+    table_level: str
+    fixed: bool
+    clean_runs: int
+    promote_after: int
+    changed_by: Optional[str]
+    changed_at: Optional[datetime]
+    reason: Optional[str]
 
 
 class PauseRequest(RequestModel):

@@ -1,4 +1,4 @@
-"""Approval requests and the pause switch: /api/approvals and /api/control."""
+"""Approval requests, levels and the pause switch: /api/approvals and /api/control."""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -10,10 +10,12 @@ from tests.conftest import INTERNAL_KEY, USERNAME
 URL = "/api/approvals"
 BOT = {"X-Bot-Auth": INTERNAL_KEY}
 OWNER_BOT = {**BOT, "X-Telegram-User": "1"}  # TELEGRAM_OWNER_CHAT_ID in conftest
+# A type at each level, from the master plan's table
+L1, L2, L3, L4 = "oracle.finding", "test.thing", "machine.shutdown", "scribe.doc_fix"
 
 
-async def file(client, risk="medium", kind="test.thing", **extra):
-    body = {"type": kind, "risk_level": risk, "title": "Do the thing",
+async def file(client, kind=L2, **extra):
+    body = {"type": kind, "title": "Do the thing",
             "description": "Why it matters", "requested_by": "sentinel", **extra}
     res = await client.post(URL, json=body)
     assert res.status_code == 201, res.text
@@ -38,78 +40,134 @@ async def stranger(app):
         yield c
 
 
-# ── Tiers ─────────────────────────────────────────────────────────
+@pytest.fixture
+def told(monkeypatch):
+    """What Austin tells Hunter about levels."""
+    from src import approvals
+    messages = []
 
-@pytest.mark.parametrize("risk, kind, asked, paused, tier", [
-    ("low", "test.x", None, False, "auto"),
-    ("low", "test.x", None, True, "approve"),
-    ("medium", "test.x", None, False, "approve"),
-    ("high", "test.x", None, False, "confirm"),
-    ("low", "test.x", "confirm", False, "confirm"),
-    ("high", "test.x", "auto", False, "confirm"),  # asking never lowers it
-    ("low", "outreach.email", None, False, "approve"),
-    ("low", "deploy.apx", None, False, "approve"),
-    ("low", "money.pay", None, False, "confirm"),
-    ("medium", "machine.shutdown", None, False, "confirm"),
-    ("low", "machine.mode", None, False, "approve"),
-    ("low", "secrets.rotate", None, False, "confirm"),
+    async def tell(text):
+        messages.append(text)
+    monkeypatch.setattr(approvals, "tell_owner", tell)
+    return messages
+
+
+# ── Levels ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("kind, level", [
+    ("scribe.doc_fix", "L4"), ("scribe.scope_change", "L2"), ("hermes.memo_to_item", "L4"),
+    ("oracle.finding", "L1"), ("oracle.park_project", "L3"), ("idea.score", "L4"),
+    ("idea.to_spec", "L2"), ("idea.scaffold", "L3"), ("forge.code_change", "L2"),
+    ("deploy.apx", "L3"), ("sentinel.restart", "L4"), ("machine.shutdown", "L3"),
+    ("machine.ups_shutdown", "L4"), ("money.subscription_cancel", "L1"),
+    ("outreach.email", "L2"), ("core.backup", "L4"), ("core.restore", "L3"),
+    ("core.db_change", "L2"), ("secrets.rotate", "L1"),
+    ("forge.code_change.docs", "L2"),  # a sub-type takes its parent's level
+    ("test.unknown", "L2"), ("sentinel", "L2"),  # unknown: waits for an OK
 ])
-def test_tier_for(risk, kind, asked, paused, tier):
-    assert rules.tier_for(risk, kind, asked, paused=paused) == tier
+def test_table_level(kind, level):
+    assert rules.table_level(kind) == level
 
 
-def test_lists_match_risk_tiers():
-    assert set(rules.RISK_TIER) == set(rules.RISK_LEVELS)
-    assert set(rules.RISK_TIER.values()) <= set(rules.TIERS)
+@pytest.mark.parametrize("base, asked, paused, level", [
+    ("L4", None, False, "L4"), ("L4", None, True, "L2"), ("L4", "L3", False, "L3"),
+    ("L2", "L4", False, "L2"),  # asking never gives less of Hunter
+    ("L3", "L2", False, "L3"),  # an L2 asks less than an L3: the confirm code stays
+    ("L2", "L3", False, "L3"), ("L3", "L1", False, "L1"), ("L3", None, True, "L3"),
+])
+def test_level_for(base, asked, paused, level):
+    assert rules.level_for(base, asked, paused=paused) == level
+
+
+def test_lists_hold_together():
+    assert set(rules.ACTION_LEVELS.values()) <= set(rules.LEVELS)
+    assert set(rules.LEVEL_NAMES) == set(rules.LEVELS)
     assert rules.OPEN | rules.FINISHED == set(rules.STATUSES)
     assert not rules.OPEN & rules.FINISHED
+    # One level back, but never from L3 to L2, which would drop the confirm code
+    assert [rules.down(level) for level in rules.LEVELS] == ["L1", "L1", "L1", "L3"]
+    assert (rules.up("L1"), rules.up("L3"), rules.up("L4")) == ("L2", "L4", "L4")
+    assert set(rules.DEMANDS) == set(rules.LEVELS)
+    assert not set(rules.NEVER) & set(rules.ACTION_LEVELS)
+
+
+@pytest.mark.parametrize("kind", ["money.trade", "money.trade.crypto", "git.push_main",
+                                  "forge.merge", "outside_model.private", "secrets.use_missing"])
+async def test_never_at_any_level(client, db, kind):
+    res = await client.post(URL, json={"type": kind, "title": "t", "description": "d",
+                                       "requested_by": "x", "max_level": "L1"})
+    assert res.status_code == 422 and "Never done at any level" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from approval_requests") == 0
 
 
 # ── Filing ────────────────────────────────────────────────────────
 
-async def test_file_a_medium_request(client, db):
+async def test_file_an_l2_request(client, db):
     req = await file(client, proposed_action={"do": "x"})
-    assert (req["status"], req["tier"], req["key"], req["requested_by"]) == (
-        "pending", "approve", f"A-{req['number']}", "sentinel")
+    assert (req["status"], req["level"], req["key"], req["requested_by"]) == (
+        "pending", "L2", f"A-{req['number']}", "sentinel")
     assert req["proposed_action"] == {"do": "x"} and req["decided_by"] is None
+    assert req["apex_may_act"] is False and req["outcome"] is None
     assert "confirm_code" not in req and "confirm_code_hash" not in req
     (event,) = await core_events(db)
     assert event["kind"] == "approval.requested" and event["payload"]["key"] == req["key"]
+    assert event["payload"]["level"] == "L2"
     assert "Do the thing" not in str(event) and "Why it matters" not in str(event)
 
 
-async def test_low_risk_is_approved_at_once_and_logged(client, db):
-    req = await file(client, risk="low")
-    assert (req["status"], req["tier"], req["decided_by"]) == ("approved", "auto", "auto")
+async def test_l4_is_approved_at_once_and_logged(client, db):
+    req = await file(client, L4, undo="git revert the commit")
+    assert (req["status"], req["level"], req["decided_by"]) == ("approved", "L4", "auto")
+    assert req["apex_may_act"] is True and req["undo"] == "git revert the commit"
     assert [e["kind"] for e in await core_events(db)] == ["approval.requested", "approval.approved"]
 
 
-async def test_low_risk_waits_while_paused(client):
+async def test_l4_waits_while_paused(client):
     assert (await client.post("/api/control/pause")).status_code == 200
-    req = await file(client, risk="low")
-    assert (req["status"], req["tier"]) == ("pending", "approve")
+    req = await file(client, L4)
+    assert (req["status"], req["level"]) == ("pending", "L2")
+
+
+async def test_a_requester_may_ask_for_a_lower_level(client):
+    req = await file(client, L4, max_level="L2")
+    assert (req["status"], req["level"]) == ("pending", "L2")
+    req = await file(client, L2, max_level="L4")
+    assert req["level"] == "L2"
+    # Not to skip a confirm code: an L3 type asked for at L2 stays L3
+    req = await file(client, "deploy.apx", max_level="L2")
+    assert req["level"] == "L3"
+    assert (await client.post(f"{URL}/{req['key']}/approve")).json()["confirm_code"]
+
+
+async def test_l1_is_seen_not_carried_out(client):
+    req = await file(client, L1)
+    assert (req["status"], req["level"]) == ("pending", "L1")
+    res = await client.post(f"{URL}/{req['key']}/approve")
+    body = res.json()
+    assert res.status_code == 200 and body["confirm_code"] is None
+    assert (body["status"], body["apex_may_act"]) == ("approved", False)
 
 
 async def test_bot_may_file(anon):
     res = await anon.post(URL, headers=BOT, json={
-        "type": "forge.retry", "risk_level": "medium", "title": "t", "description": "d",
-        "requested_by": "forge"})
+        "type": "forge.code_change", "title": "t", "description": "d", "requested_by": "forge"})
     assert res.status_code == 201 and res.json()["status"] == "pending"
 
 
 async def test_anonymous_is_refused(anon):
     assert (await anon.get(URL)).status_code == 401
     assert (await anon.post(URL, json={})).status_code == 401
+    assert (await anon.get(f"{URL}/levels")).status_code == 401
     assert (await anon.post("/api/control/pause")).status_code == 401
 
 
 @pytest.mark.parametrize("change", [
-    {"type": "Not A Type"}, {"type": "x..y"}, {"risk_level": "extreme"}, {"title": "  "},
-    {"description": ""}, {"requested_by": " "}, {"min_tier": "never"},
-    {"expires_in_minutes": 0}, {"unknown": 1}, {"title": "x" * 201},
+    {"type": "Not A Type"}, {"type": "x..y"}, {"risk_level": "low"}, {"title": "  "},
+    {"description": ""}, {"requested_by": " "}, {"max_level": "L5"}, {"min_tier": "auto"},
+    {"expires_in_minutes": 0}, {"unknown": 1}, {"title": "x" * 201}, {"undo": "x" * 501},
 ])
 async def test_bad_requests_are_refused(client, change):
-    body = {"type": "test.x", "risk_level": "medium", "title": "t", "description": "d",
+    body = {"type": "test.x", "title": "t", "description": "d",
             "requested_by": "sentinel", **change}
     assert (await client.post(URL, json=body)).status_code == 422
 
@@ -118,7 +176,7 @@ async def test_project_by_key(client, project, db):
     await client.patch(f"/api/projects/{project['id']}", json={"key": "DEM"})
     req = await file(client, project="dem")
     assert (req["project_key"], req["project_id"]) == ("DEM", project["id"])
-    res = await client.post(URL, json={"type": "t", "risk_level": "low", "title": "t",
+    res = await client.post(URL, json={"type": "t", "title": "t",
                                        "description": "d", "requested_by": "x", "project": "ZZZ"})
     assert res.status_code == 404
 
@@ -132,7 +190,7 @@ async def test_owner_approves_from_the_dashboard(client, db):
     body = res.json()
     assert (body["status"], body["decided_by"], body["response_note"]) == (
         "approved", f"dashboard:{USERNAME}", "fine")
-    assert body["confirm_code"] is None and body["responded_at"]
+    assert body["confirm_code"] is None and body["responded_at"] and body["apex_may_act"] is True
     again = await client.post(f"{URL}/{req['id']}/approve")
     assert again.status_code == 409
 
@@ -155,11 +213,12 @@ async def test_only_the_owner_decides_through_the_bot(client, anon, headers):
 
 
 async def test_other_dashboard_users_cannot_decide(client, stranger):
-    req = await file(client, risk="high")
+    req = await file(client, L3)
     for step in ("approve", "reject"):
         assert (await stranger.post(f"{URL}/{req['key']}/{step}")).status_code == 403
     assert (await stranger.post(f"{URL}/{req['key']}/confirm", json={"code": "1"})).status_code == 403
     assert (await stranger.post("/api/control/resume")).status_code == 403
+    assert (await stranger.post(f"{URL}/levels/{L4}/promote")).status_code == 403
     # They may still look, file and pause
     assert (await stranger.get(URL)).status_code == 200
 
@@ -195,14 +254,15 @@ async def test_unknown_refs_are_404(client):
         assert (await client.post(f"{URL}/{ref}/approve")).status_code == 404
 
 
-# ── The confirm window ────────────────────────────────────────────
+# ── The confirm window (L3) ───────────────────────────────────────
 
-async def test_high_risk_needs_the_code(client, db):
-    req = await file(client, risk="high")
-    assert req["tier"] == "confirm"
+async def test_l3_needs_the_code(client, db):
+    req = await file(client, L3)
+    assert req["level"] == "L3"
     res = await client.post(f"{URL}/{req['key']}/approve")
     body = res.json()
     assert res.status_code == 200 and body["status"] == "awaiting_confirm"
+    assert body["apex_may_act"] is False
     code = body["confirm_code"]
     assert len(code) == rules.CONFIRM_CODE_DIGITS and code.isdigit()
     left = datetime.fromisoformat(body["confirm_expires_at"]) - datetime.now(timezone.utc)
@@ -218,13 +278,14 @@ async def test_high_risk_needs_the_code(client, db):
     res = await client.post(f"{URL}/{req['key']}/confirm", json={"code": code})
     assert res.status_code == 200, res.text
     assert (res.json()["status"], res.json()["decided_by"]) == ("approved", f"dashboard:{USERNAME}")
+    assert res.json()["apex_may_act"] is True
     kinds = [e["kind"] for e in await core_events(db)]
     assert kinds == ["approval.requested", "approval.awaiting_confirm", "approval.approved"]
     assert code not in str(await core_events(db))
 
 
 async def test_a_wrong_code_ends_the_confirmation(client):
-    req = await file(client, risk="high")
+    req = await file(client, L3)
     code = (await client.post(f"{URL}/{req['key']}/approve")).json()["confirm_code"]
     wrong = "0" * 6 if code != "0" * 6 else "1" * 6
     res = await client.post(f"{URL}/{req['key']}/confirm", json={"code": wrong})
@@ -235,7 +296,7 @@ async def test_a_wrong_code_ends_the_confirmation(client):
 
 
 async def test_a_late_code_does_not_approve(client, db):
-    req = await file(client, risk="high")
+    req = await file(client, L3)
     code = (await client.post(f"{URL}/{req['key']}/approve")).json()["confirm_code"]
     await db.execute("update approval_requests set confirm_expires_at = now() - interval '1 second'")
     res = await client.post(f"{URL}/{req['key']}/confirm", json={"code": code})
@@ -245,7 +306,7 @@ async def test_a_late_code_does_not_approve(client, db):
 
 
 async def test_a_lapsed_window_is_seen_on_reading(client, db):
-    req = await file(client, risk="high")
+    req = await file(client, L3)
     await client.post(f"{URL}/{req['key']}/approve")
     await db.execute("update approval_requests set confirm_expires_at = now() - interval '1 second'")
     assert (await client.get(f"{URL}/{req['key']}")).json()["status"] == "pending"
@@ -253,7 +314,7 @@ async def test_a_lapsed_window_is_seen_on_reading(client, db):
 
 
 async def test_confirm_where_it_was_approved(client, anon):
-    req = await file(client, risk="high")
+    req = await file(client, L3)
     code = (await anon.post(f"{URL}/{req['key']}/approve", headers=OWNER_BOT)).json()["confirm_code"]
     res = await client.post(f"{URL}/{req['key']}/confirm", json={"code": code})
     assert res.status_code == 409 and "where it was approved" in res.json()["detail"]
@@ -269,10 +330,164 @@ async def test_confirm_needs_a_confirmation(client):
 
 
 async def test_reject_while_awaiting_confirm(client):
-    req = await file(client, risk="high")
+    req = await file(client, L3)
     code = (await client.post(f"{URL}/{req['key']}/approve")).json()["confirm_code"]
     assert (await client.post(f"{URL}/{req['key']}/reject")).json()["status"] == "rejected"
     assert (await client.post(f"{URL}/{req['key']}/confirm", json={"code": code})).status_code == 409
+
+
+# ── Outcomes: moving between levels ───────────────────────────────
+
+async def levels(client) -> dict:
+    return {row["type"]: row for row in (await client.get(f"{URL}/levels")).json()}
+
+
+async def test_levels_list_the_master_plan_table(client):
+    rows = await levels(client)
+    assert rows[L4]["level"] == rows[L4]["table_level"] == "L4"
+    assert rows["money"]["fixed"] is True and rows[L4]["fixed"] is False
+    assert rows[L4]["promote_after"] == rules.PROMOTE_AFTER and rows[L4]["clean_runs"] == 0
+    assert not any(kind.startswith("test.") for kind in rows)
+
+
+async def test_a_failure_drops_the_type_back_one_level(client, anon, db, told):
+    req = await file(client, L4)
+    res = await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    assert res.status_code == 200 and res.json()["outcome"] == "failed"
+    assert (await levels(client))[L4]["level"] == "L3"
+    assert told == [f"{req['key']} ({L4}) failed: {L4} drops back from L4 to L3 (Confirm, then execute)."]
+    # The next request of that type waits for the confirm window
+    assert (await file(client, L4))["level"] == "L3"
+    # An outcome is given once
+    again = await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    assert again.status_code == 409
+    assert "approval.outcome_failed" in [e["kind"] for e in await core_events(db)]
+
+
+async def test_hunter_corrects_after_an_ok(client, anon, told):
+    req = await file(client, L4)
+    await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    assert (await levels(client))[L4]["clean_runs"] == 1
+    # Only the owner says it was corrected
+    res = await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "corrected"})
+    assert res.status_code == 403
+    res = await anon.post(f"{URL}/{req['key']}/outcome", headers=OWNER_BOT, json={"outcome": "corrected"})
+    assert res.status_code == 200
+    row = (await levels(client))[L4]
+    assert (row["level"], row["clean_runs"]) == ("L3", 0) and "corrected" in told[0]
+
+
+async def test_a_correction_may_follow_a_failure_without_a_second_drop(client, anon, told):
+    req = await file(client, L4)
+    await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    res = await anon.post(f"{URL}/{req['key']}/outcome", headers=OWNER_BOT, json={"outcome": "corrected"})
+    assert res.status_code == 200 and res.json()["outcome"] == "corrected"
+    assert (await levels(client))[L4]["level"] == "L3" and len(told) == 1
+    # And nothing after a correction
+    res = await anon.post(f"{URL}/{req['key']}/outcome", headers=OWNER_BOT, json={"outcome": "corrected"})
+    assert res.status_code == 409
+
+
+async def test_an_l3_failure_drops_to_l1_not_l2(client, anon, db, told):
+    kind = "core.restore"  # L3
+    await db.execute("insert into action_levels (type, level, clean_runs) values ($1, 'L3', 0)", kind)
+    req = await file(client, kind)
+    code = (await client.post(f"{URL}/{req['key']}/approve")).json()["confirm_code"]
+    await client.post(f"{URL}/{req['key']}/confirm", json={"code": code})
+    await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    assert (await levels(client))[kind]["level"] == "L1"
+    assert "drops back from L3 to L1 (Suggest)" in told[0]
+
+
+async def test_the_lowest_level_stays(client, anon, told):
+    # Two filed at L2; the first failure drops the type to L1, the second finds it there
+    first, second = await file(client, "outreach"), await file(client, "outreach")
+    for req in (first, second):
+        await client.post(f"{URL}/{req['key']}/approve")
+    for req in (first, second):
+        await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    assert (await levels(client))["outreach"]["level"] == "L1" and "lowest level" in told[1]
+
+
+async def test_a_suggestion_has_no_outcome(client):
+    req = await file(client, L1)
+    await client.post(f"{URL}/{req['key']}/approve")
+    res = await client.post(f"{URL}/{req['key']}/outcome", json={"outcome": "ok"})
+    assert res.status_code == 409 and "suggestion" in res.json()["detail"]
+
+
+async def test_only_runs_at_the_current_level_count(client, anon):
+    # Filed lower than the type's level: says nothing about L4
+    low = await file(client, L4, max_level="L2")
+    await client.post(f"{URL}/{low['key']}/approve")
+    await anon.post(f"{URL}/{low['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    assert (await levels(client))[L4]["clean_runs"] == 0
+    # Filed before a drop: says nothing about the level after it
+    old, failing = await file(client, L4), await file(client, L4)
+    await anon.post(f"{URL}/{failing['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    res = await anon.post(f"{URL}/{old['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    assert res.status_code == 200 and res.json()["outcome"] == "ok"
+    assert (await levels(client))[L4]["clean_runs"] == 0
+
+
+async def test_a_sub_type_shares_its_parents_record(client, anon):
+    req = await file(client, L4)
+    await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    # A new name does not get the table's L4 back
+    assert (await file(client, f"{L4}.retry"))["level"] == "L3"
+    sub = await file(client, f"{L4}.again")
+    code = (await client.post(f"{URL}/{sub['key']}/approve")).json()["confirm_code"]
+    await client.post(f"{URL}/{sub['key']}/confirm", json={"code": code})
+    await anon.post(f"{URL}/{sub['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    rows = await levels(client)
+    assert rows[L4]["clean_runs"] == 1 and f"{L4}.again" not in rows
+
+
+async def test_a_type_outside_the_table_cannot_be_promoted(client, db):
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('custom.thing', 'L2', 50)")
+    res = await client.post(f"{URL}/levels/custom.thing/promote")
+    assert res.status_code == 409 and "not in the master plan's table" in res.json()["detail"]
+
+
+async def test_only_approved_requests_have_an_outcome(client):
+    req = await file(client)
+    res = await client.post(f"{URL}/{req['key']}/outcome", json={"outcome": "ok"})
+    assert res.status_code == 409
+
+
+async def test_moving_up_needs_a_clean_record_and_hunter(client, anon, db, told):
+    kind = "scribe.scope_change"  # L2
+    for _ in range(rules.PROMOTE_AFTER - 1):
+        req = await file(client, kind)
+        await client.post(f"{URL}/{req['key']}/approve")
+        await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    res = await anon.post(f"{URL}/levels/{kind}/promote", headers=OWNER_BOT)
+    assert res.status_code == 409 and f"after {rules.PROMOTE_AFTER}" in res.json()["detail"]
+    assert told == []
+    req = await file(client, kind)
+    await client.post(f"{URL}/{req['key']}/approve")
+    await anon.post(f"{URL}/{req['key']}/outcome", headers=BOT, json={"outcome": "ok"})
+    assert told == [f"{kind} has {rules.PROMOTE_AFTER} clean runs in a row at L2. To let it move "
+                    f"up to L3 (Confirm, then execute): /promote {kind}"]
+    # Not by the bot on its own
+    assert (await anon.post(f"{URL}/levels/{kind}/promote", headers=BOT)).status_code == 403
+    res = await anon.post(f"{URL}/levels/{kind}/promote", headers=OWNER_BOT)
+    assert res.status_code == 200, res.text
+    assert (res.json()["level"], res.json()["clean_runs"], res.json()["changed_by"]) == ("L3", 0, "telegram")
+    assert (await file(client, kind))["level"] == "L3"
+
+
+@pytest.mark.parametrize("kind", ["money", "secrets.rotate", "deploy.apx", "outreach.email",
+                                  "machine.shutdown", "machine.reboot"])
+async def test_fixed_types_never_move_up(client, db, kind):
+    await db.execute("insert into action_levels (type, level, clean_runs) values ($1, $2, 50)",
+                     kind, rules.table_level(kind))
+    res = await client.post(f"{URL}/levels/{kind}/promote")
+    assert res.status_code == 409 and "does not let it move up" in res.json()["detail"]
+
+
+async def test_never_types_cannot_be_promoted(client):
+    assert (await client.post(f"{URL}/levels/forge.merge/promote")).status_code == 409
 
 
 # ── Expiry and the list ───────────────────────────────────────────
@@ -289,8 +504,8 @@ async def test_list_shows_waiting_first(client):
     first = await file(client)
     done = await file(client)
     await client.post(f"{URL}/{done['key']}/reject")
-    second = await file(client, risk="high")
-    auto = await file(client, risk="low")
+    second = await file(client, L3)
+    auto = await file(client, L4)
     keys = [r["key"] for r in (await client.get(URL)).json()]
     assert keys == [first["key"], second["key"], auto["key"], done["key"]]
     open_keys = [r["key"] for r in (await client.get(f"{URL}?status=open")).json()]
@@ -299,6 +514,18 @@ async def test_list_shows_waiting_first(client):
     assert [r["key"] for r in rejected] == [done["key"]]
     assert (await client.get(f"{URL}?status=nope")).status_code == 422
     assert len((await client.get(f"{URL}?limit=1")).json()) == 1
+
+
+async def test_list_the_automatic_ones_of_a_day(client, db):
+    old = await file(client, L4)
+    await db.execute("update approval_requests set created_at = now() - interval '2 days' "
+                     "where id = $1::uuid", old["id"])
+    new = await file(client, L4)
+    await file(client)
+    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    found = (await client.get(URL, params={"level": "L4", "status": "approved", "since": since})).json()
+    assert [r["key"] for r in found] == [new["key"]]
+    assert (await client.get(URL, params={"since": "2026-12-21T00:00:00"})).status_code == 422
 
 
 async def test_notified_is_for_the_bot(client, anon):

@@ -66,7 +66,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/approvals — what is waiting for your yes or no\n"
         "/approve <A-n> [note] — approve a request\n"
         "/reject <A-n> [reason] — reject a request\n"
-        "/confirm <A-n> <code> — finish approving a high-risk request (within 60 seconds)\n"
+        "/confirm <A-n> <code> — finish approving an L3 request (within 60 seconds)\n"
+        "/promote <type> — move an action type up a level after a clean record\n"
         "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
         "/resume — go on after /pause\n"
         "/scout <question> — research a question on the web\n"
@@ -433,6 +434,10 @@ async def stop_background(app: Application):
     await stop_forge_watch(app)
     if task := app.bot_data.get("approval_watch"):
         task.cancel()
+        try:  # a notice being sent is recorded before the bot closes
+            await task
+        except asyncio.CancelledError:
+            pass
     if task := app.bot_data.get("morning_brief"):
         task.cancel()
         try:  # it ends before the bot it sends with is closed
@@ -484,13 +489,15 @@ def when(iso: str | None) -> str:
 
 def approval_line(req: dict) -> str:
     status = "" if req["status"] == "pending" else f", {req['status'].replace('_', ' ')}"
-    return (f"{req['key']} [{req['risk_level']} risk{status}] {one_line(req['title'])}"
+    return (f"{req['key']} [{req['level']}{status}] {one_line(req['title'])}"
             f" — from {one_line(req['requested_by'], 40)}")
 
 
 def approval_notice(req: dict) -> str:
     """The message that tells Hunter about a new request."""
-    lines = [f"Approval needed: {req['key']} ({req['risk_level']} risk)", one_line(req["title"], 200)]
+    heading = ("Suggestion" if req["level"] == "L1" else "Approval needed")
+    lines = [f"{heading}: {req['key']} ({req['level']}, {one_line(req['type'], 50)})",
+             one_line(req["title"], 200)]
     origin = f"From {one_line(req['requested_by'], 40)}"
     if req.get("project_key"):
         origin += f", project {req['project_key']}"
@@ -503,9 +510,13 @@ def approval_notice(req: dict) -> str:
     lines.append("")
     if req.get("expires_at"):
         lines.append(f"Expires {when(req['expires_at'])}.")
-    if req["tier"] == "confirm":
-        lines.append("High risk: approving asks for a code to /confirm within 60 seconds.")
-    lines.append(f"/approve {req['key']} · /reject {req['key']} <reason>")
+    if req["level"] == "L3":
+        lines.append("L3: approving asks for a code to /confirm within 60 seconds.")
+    if req["level"] == "L1":
+        lines.append("APEX only suggests this: you act on it yourself.")
+        lines.append(f"/approve {req['key']} when seen · /reject {req['key']} <reason>")
+    else:
+        lines.append(f"/approve {req['key']} · /reject {req['key']} <reason>")
     return "\n".join(lines)
 
 
@@ -554,8 +565,11 @@ async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if req["status"] == "awaiting_confirm" and req.get("confirm_code"):
         await message.reply_text(
-            f"{req['key']} is high risk: {one_line(req['title'])}\n"
+            f"{req['key']} is L3 (confirm, then execute): {one_line(req['title'])}\n"
             f"To approve it, send within 60 seconds:\n/confirm {req['key']} {req['confirm_code']}")
+    elif req["level"] == "L1":
+        await message.reply_text(f"{req['key']} marked as seen: {one_line(req['title'])}. "
+                                 "APEX does not act on it; it is yours to do.")
     else:
         await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}")
 
@@ -632,6 +646,32 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              else "APEX was not paused.")
 
 
+PROMOTE_USAGE = ("Usage:\n/promote <type> — move an action type up one level once Austin has "
+                 "offered it, e.g. /promote scribe.scope_change")
+ACTION_TYPE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
+
+
+@owner_only
+async def cmd_promote(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    parts = (message.text or "").split()
+    kind = parts[1].lower() if len(parts) == 2 else ""
+    if not ACTION_TYPE.fullmatch(kind) or len(kind) > 50:
+        await message.reply_text(PROMOTE_USAGE)
+        return
+    try:
+        row = await api_json("POST", f"/api/approvals/levels/{kind}/promote", f"move {kind} up",
+                             owner=True)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(f"{row['type']} is now {row['level']} ({row['level_name']}). "
+                             "A failure or a correction drops it back one level.")
+
+
 class ApprovalWatch:
     """Notices that failed to send, and how often, so one that keeps failing is given up."""
 
@@ -643,11 +683,12 @@ class ApprovalWatch:
 
 async def approval_notify_once(bot, watch: ApprovalWatch) -> None:
     """Tells Hunter about each waiting request he has not been told about. The API records the
-    notice, so a restart does not send it again."""
+    notice, so a restart does not send it again. One that keeps failing is given up until the
+    bot restarts: it stays on /approvals and the dashboard."""
     waiting = await api_json("GET", "/api/approvals", "fetch the approvals",
-                             params={"status": "pending", "limit": 100})
+                             params={"status": "pending", "notified": "false", "limit": 100})
     for req in waiting:  # oldest first
-        if req.get("telegram_message_id") or req["id"] in watch.sent:
+        if req["id"] in watch.sent:
             continue
         try:
             sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
@@ -660,8 +701,11 @@ async def approval_notify_once(bot, watch: ApprovalWatch) -> None:
                 continue
             logger.error("Approval notice for %s given up after %d tries (%s)",
                          req["key"], tries, type(e).__name__)
-            sent = None
-        message_id = str(getattr(sent, "message_id", "") or "not-sent")
+            # Not recorded as told: after a restart it is tried again
+            watch.sent.add(req["id"])
+            watch.attempts.pop(req["id"], None)
+            continue
+        message_id = str(getattr(sent, "message_id", "") or "sent")
         try:
             await api_json("POST", f"/api/approvals/{req['id']}/notified", "record the notice",
                            json={"message_id": message_id})
@@ -1271,9 +1315,42 @@ async def brief_apex_lines() -> list[str]:
     return lines
 
 
+BRIEF_AUTOMATIC_SHOWN = 10
+
+
+async def brief_automatic_lines(now: datetime) -> list[str]:
+    """What APEX did on its own (L4) in the last day, with how to undo it where it can be."""
+    since = (now - timedelta(days=1)).astimezone(timezone.utc).isoformat()
+    try:
+        done = await api_json("GET", "/api/approvals", "fetch the automatic actions",
+                              params={"level": "L4", "status": "approved", "since": since,
+                                      "limit": BRIEF_AUTOMATIC_SHOWN + 1})
+        if not done:
+            return []
+        count = len(done) if len(done) <= BRIEF_AUTOMATIC_SHOWN else f"{BRIEF_AUTOMATIC_SHOWN}+"
+        lines = [f"Done automatically since yesterday ({count}):"]
+        for req in done[:BRIEF_AUTOMATIC_SHOWN]:
+            line = f"{req['key']} {one_line(req['title'], 120)}"
+            if req.get("outcome") and req["outcome"] != "ok":
+                line += f" ({req['outcome']})"
+            if req.get("undo"):
+                line += f" — undo: {one_line(req['undo'], 120)}"
+            lines.append(line)
+    except ApiProblem as e:
+        return [str(e)]
+    except Exception as e:  # an answer in another shape: the rest of the brief still goes
+        logger.error("Morning brief: unexpected approvals answer: %s", type(e).__name__)
+        return ["Could not read what was done automatically."]
+    if len(done) > BRIEF_AUTOMATIC_SHOWN:
+        lines.append("… and more on the dashboard's Approvals page")
+    return lines
+
+
 async def morning_brief_text(now: datetime) -> str:
     title = f"Good morning. {now.strftime('%A, %B')} {now.day}"
-    return "\n".join([title, "", *await brief_google_lines(now), "", *await brief_apex_lines()])
+    automatic = await brief_automatic_lines(now)
+    return "\n".join([title, "", *await brief_google_lines(now),
+                      *(["", *automatic] if automatic else []), "", *await brief_apex_lines()])
 
 
 def seconds_until(clock_time: str, now: datetime) -> float:
@@ -1392,6 +1469,7 @@ COMMANDS = {
     "approve": (cmd_approve, True),
     "reject": (cmd_reject, True),
     "confirm": (cmd_confirm, True),
+    "promote": (cmd_promote, True),
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),
 }
