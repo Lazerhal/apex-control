@@ -104,7 +104,17 @@ async def _decide(db: AsyncSession, ref: str, step):
 
 
 @router.post("", response_model=ApprovalResponse, status_code=status.HTTP_201_CREATED)
-async def create_approval(data: ApprovalCreate, db: AsyncSession = Depends(get_db)):
+async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSession = Depends(get_db),
+                          user: dict = Depends(get_current_user_or_bot)):
+    # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
+    # file one that way; anyone else's waits for an OK
+    automatic = user.get("type") == "bot"
+    if not automatic:
+        try:
+            owner(request, user)
+            automatic = True
+        except HTTPException:
+            pass
     project = None
     if data.project:
         project = (await db.execute(select(Project).where(
@@ -117,7 +127,7 @@ async def create_approval(data: ApprovalCreate, db: AsyncSession = Depends(get_d
             description=data.description, requested_by=data.requested_by.strip(),
             proposed_action=data.proposed_action, project_id=project.id if project else None,
             expires_in_minutes=data.expires_in_minutes, max_level=data.max_level,
-            undo=(data.undo or "").strip() or None)
+            undo=(data.undo or "").strip() or None, automatic=automatic)
     except approvals.Refused as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return _response(req, project.key if project else None)
@@ -268,6 +278,10 @@ async def mark_notified(ref: SafeText, data: ApprovalNotified, db: AsyncSession 
     if user.get("type") != "bot":
         raise HTTPException(status_code=403, detail="Only Austin records its notices")
     req, project_key = await _find(db, ref, lock=True)
+    # Once only: a notice already recorded is not replaced
+    if req.telegram_message_id is not None and req.telegram_message_id != data.message_id:
+        raise HTTPException(status_code=409, detail=f"{rules.key(req.number)}'s notice is "
+                                                    "already recorded")
     req.telegram_message_id = data.message_id
     await db.commit()
     await db.refresh(req)

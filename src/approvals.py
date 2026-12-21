@@ -246,14 +246,18 @@ async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, a
     else:
         before = row.level
         row.clean_runs, row.offered_at = 0, None
-        if before != rules.LEVELS[0]:
+        # One drop per level: a request filed lower, or before the last change, already
+        # counted against the level it was filed at
+        if current and before != rules.LEVELS[0]:
             row.level = rules.down(before)
             row.changed_by, row.changed_at = actor[:100], now()
             row.reason = f"{name} {outcome}"
         message = (f"{name} ({req.type}) {outcome}: " + (
             f"{row.type} drops back from {before} to {row.level} "
             f"({rules.LEVEL_NAMES[row.level]})." if row.level != before
-            else f"{row.type} stays at {before}, the lowest level."))
+            else f"{row.type} stays at {before}, the lowest level." if before == rules.LEVELS[0]
+            else f"{row.type} stays at {before}: its level changed since {name} was filed, "
+                 "and its clean runs start again."))
     await db.commit()
     await db.refresh(req)
     await approval_event(f"approval.outcome_{outcome}", req, actor, level_now=row.level)
@@ -266,9 +270,11 @@ async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, a
 async def create(db: AsyncSession, *, kind: str, title: str, description: str,
                  requested_by: str, proposed_action: dict | None = None,
                  project_id: uuid.UUID | None = None, expires_in_minutes: int | None = None,
-                 max_level: str | None = None, undo: str | None = None) -> ApprovalRequest:
+                 max_level: str | None = None, undo: str | None = None,
+                 automatic: bool = True) -> ApprovalRequest:
     """Files a request at its type's level (or max_level, if lower). An L4 one is approved at
-    once, unless APEX is paused. A type that is never done is refused."""
+    once, unless APEX is paused or automatic is False (filed by someone who is neither APEX
+    nor Hunter): then it waits for an OK like an L2. A type that is never done is refused."""
     if why := rules.never_reason(kind):
         raise Refused(422, f"Never done at any level: {why}")
     # Held until the request is saved: a /pause at the same moment waits, so it is never
@@ -276,7 +282,8 @@ async def create(db: AsyncSession, *, kind: str, title: str, description: str,
     paused = (await control_state(db, share=True)).paused
     # The level is held the same way: a drop at the same moment waits, so no request is
     # approved automatically at a level that was just taken away
-    level = rules.level_for((await type_level(db, kind, share=True)).level, max_level, paused=paused)
+    level = rules.level_for((await type_level(db, kind, share=True)).level, max_level,
+                            paused=paused or not automatic)
     moment = now()
     req = ApprovalRequest(
         type=kind, level=level, title=title, description=description,

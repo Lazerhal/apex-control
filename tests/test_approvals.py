@@ -226,6 +226,26 @@ async def test_other_dashboard_users_cannot_decide(client, stranger):
         assert res.status_code == 403
     # They may still look, file and pause
     assert (await stranger.get(URL)).status_code == 200
+    # but what they file at L4 waits for an OK instead of being approved at once
+    res = await stranger.post(URL, json={"type": L4, "title": "t", "description": "d",
+                                         "requested_by": "someone"})
+    assert res.status_code == 201 and (res.json()["status"], res.json()["level"]) == ("pending", "L2")
+
+
+async def test_a_notice_is_recorded_once(client, anon):
+    req = await file(client)
+    path = f"{URL}/{req['key']}/notified"
+    assert (await anon.post(path, headers=BOT, json={"message_id": "7"})).status_code == 200
+    assert (await anon.post(path, headers=BOT, json={"message_id": "7"})).status_code == 200
+    assert (await anon.post(path, headers=BOT, json={"message_id": "8"})).status_code == 409
+
+
+async def test_an_older_failure_does_not_drop_the_type_again(client, anon, told):
+    old, failing = await file(client, L4), await file(client, L4)
+    await anon.post(f"{URL}/{failing['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    await anon.post(f"{URL}/{old['key']}/outcome", headers=BOT, json={"outcome": "failed"})
+    assert (await levels(client))[L4]["level"] == "L3"
+    assert "stays at L3: its level changed since" in told[1]
 
 
 async def test_an_empty_owner_id_lets_no_bot_decide(client, anon, monkeypatch):
