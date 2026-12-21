@@ -97,6 +97,8 @@ projects - List projects
 project - One project and its unfinished tasks: /project KEY
 task - Add a task: /task KEY title, or /task KEY for the unfinished ones
 note - Add a note: /note KEY text, or /note KEY for the last ones
+summary - Last handoff, documents score and open tasks: /summary KEY
+missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
 costs - Cost summary
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
