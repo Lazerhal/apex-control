@@ -9,7 +9,9 @@ was given, not the whole PC's.
 """
 import argparse
 import asyncio
+import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -18,12 +20,23 @@ from pathlib import Path
 from src.forge_worker.runner import run_command
 from src.machine.sensors import Reading, slug
 
+logger = logging.getLogger(__name__)
+
 NVIDIA_SMI_TIMEOUT = 15
+# A disk that does not answer within this is skipped (a dead network or USB drive in WSL can
+# hang in the kernel); it is not asked again until that look has ended
+DISK_TIMEOUT = 5
 # Where WSL puts nvidia-smi. A systemd service's PATH does not include it
 WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
 GPU_FIELDS = ("index", "name", "utilization.gpu", "memory.used", "memory.total",
               "temperature.gpu", "fan.speed", "power.draw")
 PROC = Path("/proc")
+
+# The sensors these collectors read. Nothing else may send them (windows.py): two sources for one
+# sensor would mix in its history and its alerts
+OWN_SENSORS = re.compile(
+    r"^(gpu\d+\.(util_pct|vram_used_mb|vram_total_mb|vram_used_pct|temp_c|fan_pct|power_w)"
+    r"|cpu\.(util_pct|load_1m)|mem\..+|swap\..+|disk\..+)$")
 
 
 class CollectorError(Exception):
@@ -149,14 +162,14 @@ def parse_meminfo(text: str) -> dict[str, float]:
 
 
 class LinuxCollector:
-    """CPU, memory and disks. Keeps the CPU times from its last look: the first look has no CPU
+    """CPU and memory. Keeps the CPU times from its last look: the first look has no CPU
     figure yet."""
 
     def __init__(self, proc: Path = PROC):
         self.proc = proc
         self.cpu_before: CpuTimes | None = None
 
-    def read(self, disks: list[str]) -> list[Reading]:
+    def read(self) -> list[Reading]:
         values: dict[str, float] = {}
         now = parse_cpu_times((self.proc / "stat").read_text())
         if (util := cpu_util(self.cpu_before, now)) is not None:
@@ -165,18 +178,47 @@ class LinuxCollector:
         load = (self.proc / "loadavg").read_text().split()
         values["cpu.load_1m"] = float(load[0])
         values.update(parse_meminfo((self.proc / "meminfo").read_text()))
-        for path in disks:
-            try:
-                usage = shutil.disk_usage(path)
-            except OSError:
-                continue  # a drive that is not there now (an unplugged one) is left out
-            name = f"disk.{slug(path)}"
-            values[f"{name}.used_pct"] = round(100 * usage.used / usage.total, 1) if usage.total else 0.0
-            values[f"{name}.free_gb"] = round(usage.free / 1024 ** 3, 1)
         return [Reading(sensor, value, "linux") for sensor, value in values.items()]
 
 
 _linux = LinuxCollector()
+# Disk looks that have not ended yet, by path
+_disk_looks: dict[str, asyncio.Future] = {}
+
+
+def disk_readings(path: str, usage) -> list[Reading]:
+    name = f"disk.{slug(path)}"
+    used = round(100 * usage.used / usage.total, 1) if usage.total else 0.0
+    return [Reading(f"{name}.used_pct", used, "linux"),
+            Reading(f"{name}.free_gb", round(usage.free / 1024 ** 3, 1), "linux")]
+
+
+async def read_disks(disks: list[str], timeout: float = DISK_TIMEOUT) -> tuple[list[Reading], list[str]]:
+    """Free space on each disk. One that is not there now (an unplugged drive) is left out; one
+    that does not answer in time is a problem, and is not asked again until its look ends, so
+    stuck looks don't pile up a thread a minute."""
+    readings, problems = [], []
+    for path in disks:
+        look = _disk_looks.get(path)
+        if look is not None and not look.done():
+            problems.append(f"the disk {path} has still not answered")
+            continue
+        look = asyncio.ensure_future(asyncio.to_thread(shutil.disk_usage, path))
+        try:
+            usage = await asyncio.wait_for(asyncio.shield(look), timeout)
+        except TimeoutError:
+            _disk_looks[path] = look
+            # Its result or error is of no use any more, once it comes
+            look.add_done_callback(lambda done: done.cancelled() or done.exception())
+            problems.append(f"the disk {path} did not answer within {timeout:g} seconds")
+            continue
+        except OSError:
+            continue
+        finally:
+            if look.done():
+                _disk_looks.pop(path, None)
+        readings += disk_readings(path, usage)
+    return readings, problems
 
 
 async def collect(disks: list[str]) -> tuple[list[Reading], list[str]]:
@@ -184,9 +226,12 @@ async def collect(disks: list[str]) -> tuple[list[Reading], list[str]]:
     own readings."""
     readings, problems = [], []
     try:
-        readings += await asyncio.to_thread(_linux.read, disks)
+        readings += await asyncio.to_thread(_linux.read)
     except (OSError, ValueError, IndexError) as e:
         problems.append(f"the Linux readings failed ({type(e).__name__})")
+    found, trouble = await read_disks(disks)
+    readings += found
+    problems += trouble
     try:
         for gpu in await read_gpus():
             readings += gpu.readings()
@@ -207,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         from src.config import get_settings
         disks = get_settings().machine_disk_list
     # A first look for the CPU figure to compare with
-    _linux.read([])
+    _linux.read()
     time.sleep(1)
     readings, problems = asyncio.run(collect(disks))
     for reading in sorted(readings, key=lambda r: r.sensor):

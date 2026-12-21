@@ -544,6 +544,8 @@ class MachineAlert(Base):
     __tablename__ = "machine_alerts"
     __table_args__ = (
         CheckConstraint("severity IN ('warning', 'critical')", name="ck_machine_alerts_severity"),
+        CheckConstraint("ended_why IS NULL OR ended_why IN ('clear', 'stale')",
+                        name="ck_machine_alerts_ended_why"),
         Index("uq_machine_alerts_open", "rule", "sensor", unique=True,
               postgresql_where=text("ended_at IS NULL")),
         Index("idx_machine_alerts_started", "started_at"),
@@ -559,6 +561,8 @@ class MachineAlert(Base):
     peak = Column(Float, nullable=False)
     started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     ended_at = Column(DateTime(timezone=True))
+    # clear: back under the clear level; stale: the sensor stopped sending
+    ended_why = Column(String(10))
     # The approval requests (sentinel.monitor.alert) that told Hunter it started and ended, and
     # when the message went out; not yet told: tried again on the next run
     start_request_id = Column(UUID(as_uuid=True), ForeignKey("approval_requests.id", ondelete="SET NULL"))

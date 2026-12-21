@@ -38,6 +38,11 @@ REQUESTED_BY = "sentinel"
 REQUEST_EXPIRES_MINUTES = 24 * 60
 # Readings may come a little late or early: the last n readings must lie within n + this
 SLACK_MINUTES = 2
+# n readings a minute apart span n - 1 minutes, give or take this
+SPREAD_SLACK = timedelta(seconds=20)
+# An open alert whose sensor has sent nothing for this long is closed as stale, once APEX itself
+# has been taking readings all that time (so not just after the PC woke up)
+STALE_MINUTES = 30
 # An ended alert whose message never went out is given up after this
 TELL_WITHIN = timedelta(hours=24)
 
@@ -96,6 +101,10 @@ def start_text(rule: Rule, alert: MachineAlert) -> str:
 
 
 def end_text(rule: Rule, alert: MachineAlert) -> str:
+    if alert.ended_why == "stale":
+        return (f"❔ {rule.name_of(alert.sensor)} has sent no readings for {STALE_MINUTES} minutes, "
+                f"so its alert is closed (last {fmt(alert.sensor, alert.value)}, highest "
+                f"{fmt(alert.sensor, alert.peak)})")
     return (f"✅ {rule.name_of(alert.sensor)} is back to {fmt(alert.sensor, alert.value)} "
             f"(highest {fmt(alert.sensor, alert.peak)}, over the limit for "
             f"{duration(alert.started_at, alert.ended_at)})")
@@ -107,9 +116,20 @@ def rule_by_id(rule_id: str) -> Rule | None:
 
 def judge(rule: Rule, readings: list[tuple[datetime, float]], moment: datetime) -> str | None:
     """"over" if the last rule.minutes readings are all over the limit, "clear" if all at or under
-    the clear level, else None. readings are newest first."""
-    last = readings[:rule.minutes]
-    if len(last) < rule.minutes or last[-1][0] < moment - timedelta(minutes=rule.minutes + SLACK_MINUTES):
+    the clear level, else None. readings are newest first. Only one reading a minute counts, and
+    they must span the minutes the rule asks for: the same reading sent three times in a second
+    is not three minutes."""
+    last, minutes = [], set()
+    for taken_at, value in readings:
+        minute = int(taken_at.timestamp() // 60)
+        if minute not in minutes:
+            minutes.add(minute)
+            last.append((taken_at, value))
+        if len(last) == rule.minutes:
+            break
+    if (len(last) < rule.minutes
+            or last[-1][0] < moment - timedelta(minutes=rule.minutes + SLACK_MINUTES)
+            or last[0][0] - last[-1][0] < timedelta(minutes=rule.minutes - 1) - SPREAD_SLACK):
         return None  # not enough recent readings to tell
     if all(value > rule.over for _, value in last):
         return "over"
@@ -134,11 +154,11 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
                 continue
             newest = readings[0][1]
             verdict = judge(rule, readings, moment)
-            alert = open_alerts.get((rule.id, sensor))
+            alert = open_alerts.pop((rule.id, sensor), None)
             if alert:
                 alert.value, alert.peak = newest, max(alert.peak, newest)
                 if verdict == "clear":
-                    alert.ended_at = moment
+                    alert.ended_at, alert.ended_why = moment, "clear"
                     ended.append(alert)
             elif verdict == "over":
                 alert = MachineAlert(rule=rule.id, sensor=sensor, severity=rule.severity,
@@ -147,6 +167,15 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
                                      started_at=moment)
                 db.add(alert)
                 started.append(alert)
+    # What is left had no recent readings: a disk that is gone, nvidia-smi failing, the Windows
+    # side stopped. Closed once it has been silent for STALE_MINUTES while APEX kept reading
+    if open_alerts and await store.was_reading(db, moment - timedelta(minutes=STALE_MINUTES)):
+        silent_since = moment - timedelta(minutes=STALE_MINUTES)
+        for alert in open_alerts.values():
+            last = await store.sensor_last_seen(db, alert.sensor)
+            if last is None or last < silent_since:
+                alert.ended_at, alert.ended_why = moment, "stale"
+                ended.append(alert)
     await db.commit()
     for alert in started:
         await emit("machine.alert_started", "sentinel", module="sentinel", target=alert.sensor[:50],
@@ -155,7 +184,7 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
     for alert in ended:
         await emit("machine.alert_ended", "sentinel", module="sentinel", target=alert.sensor[:50],
                    payload={"rule": alert.rule, "sensor": alert.sensor, "value": alert.value,
-                            "peak": alert.peak})
+                            "peak": alert.peak, "why": alert.ended_why})
     return started, ended
 
 
@@ -166,6 +195,14 @@ async def _send(text: str) -> bool:
         logger.warning("Machine alert not sent: Telegram is not set up")
         return True  # nowhere to send it: trying again would not help
     return await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, text)
+
+
+async def _request(db: AsyncSession, request_id, lock: bool = False) -> ApprovalRequest | None:
+    query = select(ApprovalRequest).where(ApprovalRequest.id == request_id).execution_options(
+        populate_existing=True)
+    if lock:
+        query = query.with_for_update()
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str) -> bool:
@@ -182,12 +219,12 @@ async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str) -> 
         setattr(alert, f"{which}_request_id", req.id)
         await db.commit()
         request_id = req.id
-    req = (await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id)
-                            .with_for_update())).scalar_one_or_none()
+    req = await _request(db, request_id)
     told = True
     if req is not None and req.status == "approved" and req.level == "L4" and req.outcome is None:
+        await db.commit()  # nothing stays held while Telegram answers
         told = await _send(text)
-        if told:
+        if told and (req := await _request(db, request_id, lock=True)) and req.outcome is None:
             await approvals.record_outcome(db, req, "ok", REQUESTED_BY)
     # Otherwise it waits for Hunter, and Austin's approval notice is the message; or he has
     # already decided on it, or it is gone
@@ -220,9 +257,17 @@ async def tell_all(db: AsyncSession) -> int:
             alert.end_told_at = moment  # given up: too old, or its rule is gone
             await db.commit()
             continue
+        if alert.start_told_at is None and alert.start_request_id is not None:
+            # Its start was filed but never sent (Telegram was down all along): the end message
+            # goes out on the start's request, which then has its outcome, and says it all
+            if await tell(db, alert, "start", end_text(rule, alert)):
+                alert.end_told_at = alert.start_told_at
+                await db.commit()
+            else:
+                unsent += 1
+            continue
         if alert.start_told_at is None:
-            # Never told it started (Telegram was down all along): the end message says it all
-            alert.start_told_at = moment
+            alert.start_told_at = moment  # never filed: the end message says it all
         if not await tell(db, alert, "end", end_text(rule, alert)):
             unsent += 1
     return unsent

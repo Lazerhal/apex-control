@@ -12,12 +12,14 @@ minute:
      "readings": [{"sensor": "cpu.temp_c", "value": 61.5}, {"sensor": "fan.cpu_fan.rpm", "value": 980}]}
 
 taken_at is optional (default: when it arrives) and must be within MAX_SKEW of APEX's clock. The
-names follow src/machine/sensors.py. EXPECTED lists the ones the alert rules and the Machine page
+names follow src/machine/sensors.py, and may not be one APEX reads itself (collect.OWN_SENSORS),
+so no sensor has two sources. EXPECTED lists the ones the alert rules and the Machine page
 look for; anything else that fits the pattern is kept too.
 """
 
 from datetime import datetime, timedelta
 
+from src.machine.collect import OWN_SENSORS
 from src.machine.sensors import Reading, slug, valid_name, valid_value
 
 SOURCE = "windows"
@@ -64,6 +66,8 @@ def readings_from(items: list[tuple[str, float]], taken_at: datetime | None,
             raise Rejected(f"not a sensor name: {sensor[:100]!r}")
         if not valid_value(value):
             raise Rejected(f"{sensor}: not a usable value")
+        if OWN_SENSORS.match(sensor):
+            raise Rejected(f"{sensor} is read by APEX itself in WSL, not sent in")
         if sensor in seen:
             raise Rejected(f"{sensor} is in the list twice")
         seen.add(sensor)

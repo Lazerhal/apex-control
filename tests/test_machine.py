@@ -1,4 +1,5 @@
 """Machine readings (src/machine): collectors, history, alerts, the jobs and the API."""
+import asyncio
 import math
 import os
 import stat
@@ -134,13 +135,39 @@ def test_linux_collector(tmp_path):
     (tmp_path / "loadavg").write_text("0.52 0.40 0.30 1/200 999\n")
     (tmp_path / "meminfo").write_text("MemTotal: 2048 kB\nMemAvailable: 1024 kB\n")
     linux = collect.LinuxCollector(proc=tmp_path)
-    first = {r.sensor: r.value for r in linux.read(["/", "/no/such/disk"])}
+    first = {r.sensor: r.value for r in linux.read()}
     assert "cpu.util_pct" not in first  # nothing to compare with yet
     assert first["cpu.load_1m"] == 0.52 and first["mem.used_pct"] == 50.0
-    assert 0 <= first["disk.root.used_pct"] <= 100 and "disk.root.free_gb" in first
-    assert not any(name.startswith("disk.no_such") for name in first)
     (tmp_path / "stat").write_text("cpu  150 0 150 900 0 0 0 0\n")
-    assert {r.sensor: r.value for r in linux.read([])}["cpu.util_pct"] == 50.0
+    assert {r.sensor: r.value for r in linux.read()}["cpu.util_pct"] == 50.0
+
+
+async def test_disks():
+    found, problems = await collect.read_disks(["/", "/no/such/disk"])
+    named = {r.sensor: r.value for r in found}
+    assert set(named) == {"disk.root.used_pct", "disk.root.free_gb"} and problems == []
+    assert 0 <= named["disk.root.used_pct"] <= 100
+
+
+async def test_a_disk_that_hangs_is_skipped_until_it_answers(monkeypatch):
+    import threading
+    release = threading.Event()
+    real = collect.shutil.disk_usage
+
+    def usage(path):
+        if path == "/hung":
+            release.wait(5)
+        return real("/")
+    monkeypatch.setattr(collect.shutil, "disk_usage", usage)
+    found, problems = await collect.read_disks(["/hung", "/"], timeout=0.1)
+    assert [r.sensor for r in found] == ["disk.root.used_pct", "disk.root.free_gb"]
+    assert problems == ["the disk /hung did not answer within 0.1 seconds"]
+    found, problems = await collect.read_disks(["/hung"], timeout=0.1)
+    assert found == [] and problems == ["the disk /hung has still not answered"]
+    release.set()
+    await asyncio.sleep(0.2)
+    found, problems = await collect.read_disks(["/hung"], timeout=1)
+    assert len(found) == 2 and problems == []
 
 
 async def test_one_failing_collector_leaves_the_others(monkeypatch):
@@ -172,14 +199,20 @@ async def test_hours_are_rolled_up_and_old_rows_deleted(session, db):
                      "(date_trunc('hour', now()) - interval '20 minutes', 'nvidia', 'gpu0.temp_c', 60),"
                      "(date_trunc('hour', now()) + interval '1 second', 'nvidia', 'gpu0.temp_c', 99),"
                      "(now() - interval '8 days', 'nvidia', 'gpu0.temp_c', 10)")
-    assert await store.roll_up(session) == 1  # the hour that is not over yet waits
+    # Six days back still counts: the job may not have run for days
+    await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
+                     "(date_trunc('hour', now()) - interval '6 days', 'nvidia', 'gpu0.temp_c', 5)")
+    assert await store.roll_up(session) == 2  # the hour that is not over yet waits
+    await db.execute("delete from machine_readings_hourly where hour < now() - interval '2 days'")
     row = await db.fetchrow("select * from machine_readings_hourly")
     assert (row["min_value"], row["max_value"], row["avg_value"], row["samples"]) == (40, 60, 50, 2)
     # A late reading changes the hour on the next run
     await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                      "(date_trunc('hour', now()) - interval '30 minutes', 'nvidia', 'gpu0.temp_c', 80)")
-    await store.roll_up(session)
-    assert await db.fetchval("select samples from machine_readings_hourly") == 3
+    assert await store.roll_up(session) == 2
+    assert await db.fetchval("select samples from machine_readings_hourly "
+                             "where hour > now() - interval '1 day'") == 3
+    await db.execute("delete from machine_readings_hourly where hour < now() - interval '2 days'")
     await db.execute("insert into machine_readings_hourly values "
                      "('gpu0.temp_c', now() - interval '200 days', 'nvidia', 1, 1, 1, 1)")
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
@@ -215,6 +248,14 @@ def test_judging_the_last_readings():
     assert alerts.judge(RULE, readings(79, 70, 60), moment) is None  # between the two levels
     late = [(moment - timedelta(minutes=i + 10), v) for i, v in enumerate((90, 90, 90))]
     assert alerts.judge(RULE, late, moment) is None  # old readings tell nothing about now
+    # The same reading sent three times in a second is not three minutes
+    again = [(moment - timedelta(seconds=i), 90) for i in range(5)]
+    assert alerts.judge(RULE, again, moment) is None
+    assert alerts.judge(RULE, again + readings(90, 90, 90)[1:], moment) == "over"
+    # Three distinct minutes but only seconds apart (12:00:59, 12:01:00, 12:02:01) is not enough
+    edge = datetime(2026, 12, 21, 12, 2, 1, tzinfo=timezone.utc)
+    close = [(edge, 90), (edge - timedelta(seconds=61), 90), (edge - timedelta(seconds=62), 90)]
+    assert alerts.judge(RULE, close, edge) is None
 
 
 def test_rules_match_only_their_sensors():
@@ -289,6 +330,38 @@ async def test_a_message_that_failed_is_sent_again_without_filing_again(session,
     assert await db.fetchval("select outcome from approval_requests") == "ok"
 
 
+async def test_a_silent_sensor_closes_its_alert_as_stale(session, db, sent):
+    await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
+                     "started_at, start_told_at) values (gen_random_uuid(), 'cpu_temp', 'cpu.temp_c', "
+                     "'warning', 90, 93, 95, now() - interval '2 hours', now() - interval '2 hours')")
+    await add(db, "cpu.temp_c", 93, minutes_ago=40, source="windows")
+    # Just woken up: APEX itself has no readings from 30 minutes ago, so it waits
+    await add(db, "cpu.util_pct", 5, minutes_ago=0, source="linux")
+    assert await alerts.evaluate(session) == ([], [])
+    await add(db, "cpu.util_pct", 5, minutes_ago=30, source="linux")
+    started, ended = await alerts.evaluate(session)
+    assert not started and [a.ended_why for a in ended] == ["stale"]
+    await alerts.tell_all(session)
+    assert sent == ["❔ CPU temperature has sent no readings for 30 minutes, so its alert is closed "
+                    "(last 93°C, highest 95°C)"]
+
+
+async def test_a_start_never_sent_goes_out_with_the_end(session, db, sent):
+    sent.ok = False
+    await series(db, "gpu0.temp_c", [90, 90, 90])
+    await alerts.evaluate(session)
+    assert await alerts.tell_all(session) == 1
+    sent.ok = True
+    await db.execute("delete from machine_readings")
+    await series(db, "gpu0.temp_c", [70, 70, 70])
+    await alerts.evaluate(session)
+    assert await alerts.tell_all(session) == 0
+    assert sent[-1].startswith("✅ GPU 0 temperature is back to 70°C")
+    # One request, the start's, and it has its outcome
+    assert [tuple(r) for r in await db.fetch("select outcome from approval_requests")] == [("ok",)]
+    assert await db.fetchval("select end_told_at = start_told_at from machine_alerts")
+
+
 async def test_an_end_never_told_is_given_up_after_a_day(session, db, sent):
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
                      "started_at, ended_at) values (gen_random_uuid(), 'gpu_temp', 'gpu0.temp_c', "
@@ -313,7 +386,8 @@ def readings_now(monkeypatch):
 
 
 async def test_the_readings_job_saves_and_alerts(db, readings_now, sent):
-    await series(db, "gpu0.temp_c", [90, 90])
+    await add(db, "gpu0.temp_c", 90, minutes_ago=2)
+    await add(db, "gpu0.temp_c", 90, minutes_ago=1)
     readings_now.readings = [Reading("gpu0.temp_c", 92, "nvidia")]
     await jobs.take_readings()
     assert await db.fetchval("select count(*) from machine_readings") == 3
@@ -419,7 +493,7 @@ async def test_alerts_and_rules(client, db):
     every = (await client.get("/api/machine/alerts")).json()
     assert [a["sensor"] for a in every] == ["gpu0.temp_c", "gpu1.temp_c"]
     open_ = (await client.get("/api/machine/alerts", params={"include_ended": "false"})).json()
-    assert [a["sensor"] for a in open_] == ["gpu0.temp_c"]
+    assert [a["sensor"] for a in open_] == ["gpu0.temp_c"] and open_[0]["ended_why"] is None
     rules = (await client.get("/api/machine/rules")).json()
     assert {"id": "gpu_temp", "sensors": "gpu*.temp_c", "label": "GPU {} temperature", "over": 85,
             "clear": 78, "minutes": 3, "severity": "warning", "unit": "°C"} in rules
@@ -451,6 +525,9 @@ async def test_the_windows_side_sends_readings(anon, db):
     {"readings": [{"sensor": "cpu.temp_c", "value": 1}, {"sensor": "cpu.temp_c", "value": 2}]},
     {"readings": [{"sensor": "cpu.temp_c", "value": 1e12}]},
     {"readings": [{"sensor": f"s{i}.x_c", "value": 1} for i in range(201)]},
+    {"readings": [{"sensor": "gpu0.temp_c", "value": 1}]},  # APEX reads it itself
+    {"readings": [{"sensor": "mem.used_pct", "value": 1}]},
+    {"readings": [{"sensor": "disk.c.used_pct", "value": 1}]},
     {"taken_at": "2026-01-01T00:00:00"},  # no time zone
     {"taken_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()},
     {"taken_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()},

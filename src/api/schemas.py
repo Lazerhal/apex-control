@@ -685,6 +685,7 @@ class MachineAlertItem(BaseModel):
     peak: float
     started_at: datetime
     ended_at: Optional[datetime]
+    ended_why: Optional[Literal["clear", "stale"]]  # back under the limit, or no readings any more
 
 class MachineNowResponse(BaseModel):
     sensors: list[MachineReadingNow]

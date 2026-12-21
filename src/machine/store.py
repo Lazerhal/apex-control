@@ -18,9 +18,6 @@ RAW_DAYS = 7
 HOURLY_DAYS = 180
 # Ended alerts are kept this long
 ALERT_DAYS = 180
-# The rollup writes the hours of this long back each time, so a few missed runs (the PC was off)
-# are made up for
-ROLLUP_HOURS = 48
 # A history answer has at most about this many points per sensor
 MAX_POINTS = 360
 ORIGIN = datetime(2000, 1, 3, tzinfo=timezone.utc)  # a Monday at 0:00, so days and weeks line up
@@ -43,15 +40,18 @@ async def save(db: AsyncSession, readings: list[Reading], taken_at: datetime | N
 
 
 async def roll_up(db: AsyncSession) -> int:
-    """Writes each complete hour of the last ROLLUP_HOURS as one row per sensor, again if it was
-    written before (a reading sent in late counts too). Commits. Returns the rows written."""
+    """Writes each complete hour whose readings are all still kept as one row per sensor, again if
+    it was written before (a reading sent in late counts too), so however long the job did not run
+    no hour is lost before prune() deletes its readings. Commits. Returns the rows written."""
     this_hour = func.date_trunc("hour", func.now())
+    # The oldest hour may have lost readings to prune() already: it was written before that
+    first_hour = func.date_trunc("hour", func.now() - timedelta(days=RAW_DAYS)) + timedelta(hours=1)
     hour = func.date_trunc("hour", MachineReading.taken_at).label("hour")
     rows = select(
         MachineReading.sensor, hour, func.min(MachineReading.source),
         func.min(MachineReading.value), func.max(MachineReading.value),
         func.avg(MachineReading.value), func.count(),
-    ).where(MachineReading.taken_at >= this_hour - timedelta(hours=ROLLUP_HOURS),
+    ).where(MachineReading.taken_at >= first_hour,
             MachineReading.taken_at < this_hour).group_by(MachineReading.sensor, hour)
     statement = insert(MachineReadingHourly).from_select(
         ["sensor", "hour", "source", "min_value", "max_value", "avg_value", "samples"], rows)
@@ -112,6 +112,19 @@ async def last_seen(db: AsyncSession) -> dict[str, datetime]:
     rows = await db.execute(select(MachineReading.source, func.max(MachineReading.taken_at))
                             .group_by(MachineReading.source))
     return {source: moment for source, moment in rows}
+
+
+async def sensor_last_seen(db: AsyncSession, sensor: str) -> datetime | None:
+    return await db.scalar(select(func.max(MachineReading.taken_at))
+                           .where(MachineReading.sensor == sensor))
+
+
+async def was_reading(db: AsyncSession, moment: datetime,
+                      within: timedelta = timedelta(minutes=2)) -> bool:
+    """Whether any reading was saved within a couple of minutes of moment: APEX was running then."""
+    return bool(await db.scalar(select(func.count()).select_from(
+        select(MachineReading.id).where(MachineReading.taken_at.between(
+            moment - within, moment + within)).limit(1).subquery())))
 
 
 def bucket_seconds(hours: int, smallest: int) -> int:
