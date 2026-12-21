@@ -31,9 +31,10 @@ SETTLE_SECONDS = 10 * 60
 TRIES = 2
 PAGE = 100
 
-_first_seen: dict[str, float] = {}  # commit -> when it was first the latest of its PR
-_tries: dict[str, int] = {}
-_reviewed: set[str] = set()  # commits that have a review comment
+# Keyed by (PR number, commit): two PRs can share a head commit, and each needs its own review
+_first_seen: dict[tuple[int, str], float] = {}  # -> when it was first the latest of its PR
+_tries: dict[tuple[int, str], int] = {}
+_reviewed: set[tuple[int, str]] = set()  # those with a review comment
 
 
 async def reviews_today() -> int:
@@ -79,17 +80,17 @@ async def review_new_commits(now=time.monotonic) -> str | None:
     if not settings.grok_auto_review or settings.grok_reviews_per_day <= 0:
         return None
     prs = sorted((pr for pr in await open_prs() if wanted(pr)), key=lambda pr: pr["number"])
-    latest = {pr["headRefOid"] for pr in prs}
+    latest = {(pr["number"], pr["headRefOid"]) for pr in prs}
     for memory in (_first_seen, _tries):
-        for commit in memory.keys() - latest:
-            del memory[commit]
+        for seen in memory.keys() - latest:
+            del memory[seen]
     _reviewed.intersection_update(latest)
     due = []
     for pr in prs:
-        commit = pr["headRefOid"]
-        first = _first_seen.setdefault(commit, now())
-        if (now() - first >= SETTLE_SECONDS and commit not in _reviewed
-                and _tries.get(commit, 0) < TRIES):
+        seen = (pr["number"], pr["headRefOid"])
+        first = _first_seen.setdefault(seen, now())
+        if (now() - first >= SETTLE_SECONDS and seen not in _reviewed
+                and _tries.get(seen, 0) < TRIES):
             due.append(pr)
     if not due:
         return None
@@ -98,24 +99,25 @@ async def review_new_commits(now=time.monotonic) -> str | None:
         return None
     for pr in due:
         number, commit = pr["number"], pr["headRefOid"]
+        seen = (number, commit)
         if await has_review(number, commit):
-            _reviewed.add(commit)
+            _reviewed.add(seen)
             continue
-        _tries[commit] = _tries.get(commit, 0) + 1
+        _tries[seen] = _tries.get(seen, 0) + 1
         try:
-            url = await review(number)
+            url = await review(number, settled=commit)
         except NothingToReview as e:
             # Final for this commit: the next due PR gets this run instead
             logger.info("Grok review of PR #%s at %s skipped: %s", number, commit[:7], e)
-            _reviewed.add(commit)
+            _reviewed.add(seen)
             continue
         except ReviewError as e:
             logger.warning("Grok review of PR #%s at %s failed (try %s of %s): %s",
-                           number, commit[:7], _tries[commit], TRIES, e)
-            if _tries[commit] >= TRIES:
+                           number, commit[:7], _tries[seen], TRIES, e)
+            if _tries[seen] >= TRIES:
                 raise
             return None
-        _reviewed.add(commit)
+        _reviewed.add(seen)
         logger.info("Grok reviewed PR #%s at %s: %s", number, commit[:7], url)
         return url  # one a run: a review takes minutes
     return None

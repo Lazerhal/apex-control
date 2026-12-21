@@ -18,7 +18,9 @@ HELPERS = ("def load_settings(path):\n    return {}\n\n\nclass Settings:\n    na
 
 
 def git(folder, *args) -> str:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+    # Without any inherited GIT_* setting (GIT_DIR, GIT_WORK_TREE...), so only the test repo is touched
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@t", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
     return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True,
@@ -108,7 +110,7 @@ sys.exit(script.get("exit", 0))
 
 def pull(**changes) -> dict:
     return {"author": {"login": "Lazerhal"}, "headRefOid": SHA, "isCrossRepository": False,
-            "state": "OPEN", **changes}
+            "isDraft": False, "state": "OPEN", **changes}
 
 
 class Fakes:
@@ -457,6 +459,30 @@ async def test_a_failed_search_is_an_error_not_no_match(fakes):
     code.commit = "f" * 40  # not in the repo: git grep fails for another reason
     with pytest.raises(ReviewError, match="git grep failed"):
         await code.find("app")
+
+
+async def test_a_failed_read_is_an_error_not_a_missing_file(fakes):
+    code = await grok_review.fetch_code(39, SHA)
+    assert await code.read("src/nope.py") is None and await code.read("src") is None
+    assert await code.read("../etc/passwd") is None and await code.read("/etc/passwd") is None
+    assert (await code.read("src/app.py")).startswith("from fastapi")
+    code.commit = "f" * 40
+    with pytest.raises(ReviewError, match="git ls-tree failed"):
+        await code.read("src/app.py")
+
+
+async def test_no_folder_for_the_copy_means_a_diff_only_review(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "cache_folder", lambda: Path("/proc/no-such/apex-control.git"))
+    await grok_review.review(39)
+    assert "You only get the diff." in fakes.seen["prompt"]
+    assert "which saw only the diff." in fakes.comment
+
+
+async def test_a_draft_is_reviewed_by_hand_but_not_automatically(fakes):
+    fakes.github(pull(isDraft=True))
+    assert await grok_review.review(39, dry_run=True)
+    with pytest.raises(ReviewError, match="draft"):
+        await grok_review.review(39, dry_run=True, settled=SHA)
 
 
 async def test_without_the_code_the_review_is_of_the_diff_only(fakes, monkeypatch):

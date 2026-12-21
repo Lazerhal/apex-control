@@ -202,11 +202,12 @@ async def gh(*args: str) -> str:
 
 async def read_pr(number: int) -> dict:
     return json.loads(await gh("pr", "view", str(number), "-R", REPO, "--json",
-                               "author,headRefOid,isCrossRepository,state"))
+                               "author,headRefOid,isCrossRepository,isDraft,state"))
 
 
-def check_pr(pr: dict, visibility: str) -> None:
-    """Raises unless this PR's diff may go to Grok: public repo, our own branch, our own author."""
+def check_pr(pr: dict, visibility: str, drafts: bool = True) -> None:
+    """Raises unless this PR's diff may go to Grok: public repo, our own branch, our own author.
+    drafts=False: a draft is refused too (the automatic reviews leave drafts alone)."""
     if visibility != "PUBLIC":
         raise ReviewError(f"{REPO} is not public, so its code may not be sent to Grok.")
     author = (pr.get("author") or {}).get("login")
@@ -216,6 +217,8 @@ def check_pr(pr: dict, visibility: str) -> None:
         raise ReviewError("The PR comes from a fork.")
     if pr.get("state") != "OPEN":
         raise ReviewError(f"The PR is {str(pr.get('state')).lower()}, not open.")
+    if not drafts and pr.get("isDraft") is not False:
+        raise ReviewError("The PR is a draft. Automatic reviews leave drafts alone.")
 
 
 def _diff_parts(diff: str):
@@ -281,14 +284,22 @@ class Code:
         self._lines: dict[str, list[str] | None] = {}
 
     async def read(self, path: str, limit: int | None = None) -> str | None:
-        """The file's text, or None if it is not there, larger than limit (MAX_FILE), or not text."""
-        try:
-            size = int(await _git(self.folder, "cat-file", "-s", f"{self.commit}:{path}"))
-            if size > (MAX_FILE if limit is None else limit):
-                return None
-            text = await _git(self.folder, "cat-file", "blob", f"{self.commit}:{path}")
-        except (ReviewError, ValueError):
+        """The file's text, or None if it is not there, larger than limit (MAX_FILE), or not text.
+        A failed git command is a ReviewError, never None, so a broken lookup is not reported as
+        a missing file."""
+        if not path or path.startswith("/") or ".." in path.split("/"):
+            return None  # not a path inside the repo
+        # One entry, "mode type object size<TAB>path", or nothing if there is no such path
+        entries = (await _git(self.folder, "ls-tree", "-z", "-l", self.commit, "--", path)).split("\0")
+        entry = next((e for e in entries if e.partition("\t")[2] == path), None)
+        if entry is None:
             return None
+        fields = entry.partition("\t")[0].split()
+        if len(fields) != 4 or fields[1] != "blob" or not fields[3].isdigit():
+            return None  # a folder or a submodule
+        if int(fields[3]) > (MAX_FILE if limit is None else limit):
+            return None
+        text = await _git(self.folder, "cat-file", "blob", fields[2])
         return None if "\0" in text or "\ufffd" in text else text
 
     async def lines(self, path: str) -> list[str] | None:
@@ -327,8 +338,11 @@ async def fetch_code(number: int, commit: str) -> Code:
     folder = cache_folder()
     if not (folder / "HEAD").exists():
         shutil.rmtree(folder, ignore_errors=True)  # what a cut-off first copy left
-        folder.parent.mkdir(parents=True, exist_ok=True)
-        copy = Path(tempfile.mkdtemp(prefix="copy-", dir=folder.parent))
+        try:
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            copy = Path(tempfile.mkdtemp(prefix="copy-", dir=folder.parent))
+        except OSError as e:  # the review goes on with the diff only
+            raise ReviewError(f"No folder for the copy of the repo ({e.strerror}).") from None
         try:
             await _git(copy, "clone", "--bare", "--quiet", REPO_URL, str(copy))
             copy.rename(folder)
@@ -721,12 +735,18 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
     return "\n\n".join(parts).replace("@", SAFE_AT)
 
 
-async def review(number: int, dry_run: bool = False) -> str:
-    """Reviews the PR and posts the comment. Returns the comment's URL, or with dry_run its text."""
+async def review(number: int, dry_run: bool = False, settled: str | None = None) -> str:
+    """Reviews the PR and posts the comment. Returns the comment's URL, or with dry_run its text.
+
+    settled: the automatic review's commit. Only that commit is reviewed (a newer one has not
+    waited its settle time), and a PR that is, or becomes, a draft is refused."""
     visibility = json.loads(await gh("repo", "view", REPO, "--json", "visibility"))["visibility"]
+    drafts = settled is None
     pr = await read_pr(number)
-    check_pr(pr, visibility)
+    check_pr(pr, visibility, drafts)
     commit = pr["headRefOid"]
+    if settled is not None and commit != settled:
+        raise ReviewError(f"The PR moved on to {commit[:7]}; it is reviewed once it has settled.")
     raw = await gh("pr", "diff", str(number), "-R", REPO)
     diff, left_out = select_files(raw)
     if (await read_pr(number))["headRefOid"] != commit:
@@ -761,7 +781,7 @@ async def review(number: int, dry_run: bool = False) -> str:
                             points=points, checked=checked)
     # That took minutes: the PR may be closed by now, or have new commits
     now = await read_pr(number)
-    check_pr(now, visibility)
+    check_pr(now, visibility, drafts)
     if now["headRefOid"] != commit:
         comment += f"\n\nNot reviewed: newer commits, up to {now['headRefOid'][:7]}"
     if dry_run:

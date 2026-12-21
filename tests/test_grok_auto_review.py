@@ -102,7 +102,7 @@ async def test_the_daily_cap_counts_every_review(fakes, monkeypatch, fresh, db):
     fakes.github(open=[listed()])
     clock = Clock()
     assert await run_twice(clock)  # 1 of 2 so far: the check step doesn't count
-    fakes.github(open=[listed(commit="d" * 40)])
+    fakes.github(pull(headRefOid="d" * 40), open=[listed(commit="d" * 40)])
     clock.now += 1
     assert await run_twice(clock) is None  # 2 of 2
     assert len(fakes.calls) == 2
@@ -137,7 +137,7 @@ async def test_a_commit_with_nothing_to_review_is_skipped_for_good(fakes):
     fakes.github(open=[listed()], diff="diff --git a/package-lock.json b/package-lock.json\n+x\n")
     clock = Clock()
     assert await run_twice(clock) is None  # not a failure: nothing is raised
-    assert SHA in auto._reviewed and fakes.seen is None
+    assert (39, SHA) in auto._reviewed and fakes.seen is None
     calls = len(fakes.gh_calls)
     clock.now += SETTLE
     assert await auto.review_new_commits(clock) is None
@@ -148,8 +148,32 @@ async def test_a_new_commit_starts_over(fakes):
     fakes.github(open=[listed(commit="e" * 40)])
     clock = Clock()
     await auto.review_new_commits(clock)
-    assert set(auto._first_seen) == {"e" * 40}
+    assert set(auto._first_seen) == {(39, "e" * 40)}
     fakes.github(open=[listed()])
     clock.now += SETTLE
     assert await auto.review_new_commits(clock) is None  # the new commit has to settle first
-    assert set(auto._first_seen) == {SHA}
+    assert set(auto._first_seen) == {(39, SHA)}
+
+
+async def test_two_prs_with_one_commit_each_get_a_review(fakes):
+    fakes.github(open=[listed(number=39), listed(number=41)])
+    clock = Clock()
+    assert await run_twice(clock)
+    assert (39, SHA) in auto._reviewed and (41, SHA) not in auto._reviewed
+    assert await auto.review_new_commits(clock)  # #41 is not taken for done
+    assert [call[2] for call in fakes.gh_calls if call[:2] == ["pr", "comment"]] == ["39", "41"]
+
+
+async def test_only_the_settled_commit_is_reviewed(fakes):
+    # Listed at SHA, but the PR moved on by the time the review reads it
+    fakes.github(pull(headRefOid="b" * 40), open=[listed()])
+    clock = Clock()
+    assert await run_twice(clock) is None  # one failed try, only logged
+    assert fakes.seen is None and fakes.comment is None
+
+
+async def test_a_pr_made_a_draft_during_the_review_gets_no_comment(fakes):
+    fakes.github(pull(isDraft=False), pull(isDraft=False), pull(isDraft=True), open=[listed()])
+    clock = Clock()
+    assert await run_twice(clock) is None
+    assert fakes.seen is not None and fakes.comment is None
