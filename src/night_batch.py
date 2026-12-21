@@ -133,6 +133,8 @@ async def review_open_prs(report: Report) -> None:
                 continue
             await local_review.review(number)
             report.reviewed.append(number)
+        except llm.GpuHeldError as e:
+            raise GpuHeld(str(e)) from None
         except ReviewError as e:
             report.failed.append(f"review of #{number}: {e}")
         except Exception as e:
@@ -305,6 +307,8 @@ async def draft_project(report: Report, model, key: str, repo: Path, folder: Pat
         try:
             draft, problems = await draft_file(model, name, current, overview, repo_facts)
             errors_in_a_row[0] = 0
+        except llm.GpuHeldError as e:  # not a model error: the rest waits for the next night
+            raise GpuHeld(str(e)) from None
         except llm.ProviderError as e:
             report.failed.append(f"{key} {Path(name).stem}: {e}")
             errors_in_a_row[0] += 1
@@ -375,7 +379,7 @@ async def run_night_batch() -> None:
                 report.failed.append(f"reviews: {e if isinstance(e, ReviewError) else type(e).__name__}")
             try:
                 model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS,
-                                        gpu_kind=gpu_broker.BATCH)
+                                        gpu_kind=gpu_broker.BATCH, gpu_stop_on_hold=True)
                 await draft_documents(report, model, await projects())
             except GpuHeld:
                 raise

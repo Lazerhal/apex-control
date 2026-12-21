@@ -78,15 +78,28 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
     return await _status(db, changed=changed)
 
 
+async def _clear(request: Request, user: dict, db: AsyncSession,
+                 sources: tuple[str, ...]) -> GpuStatusResponse:
+    actor, _ = owner(request, user)
+    gone = (await db.execute(delete(GpuPresence).where(GpuPresence.source.in_(sources))
+                             .returning(GpuPresence.source, GpuPresence.until))).all()
+    await db.commit()
+    cleared = sorted(source for source, until in gone if until > datetime.now(timezone.utc))
+    for source in cleared:
+        await emit("gpu.hold.cleared", "api", module="core", actor=actor[:50],
+                   payload={"source": source})
+    return await _status(db, changed=bool(cleared))
+
+
+@router.delete("/holds", response_model=GpuStatusResponse)
+async def clear_holds(request: Request, db: AsyncSession = Depends(get_db),
+                      user: dict = Depends(get_current_user_or_bot)):
+    """Every hold, from every source: what /gpu clear does. Morpheus sets its own again on its next
+    report if Hunter is still gaming."""
+    return await _clear(request, user, db, gpu_broker.SOURCES)
+
+
 @router.delete("/holds/{source}", response_model=GpuStatusResponse)
 async def clear_hold(source: Source, request: Request, db: AsyncSession = Depends(get_db),
                      user: dict = Depends(get_current_user_or_bot)):
-    actor, _ = owner(request, user)
-    gone = (await db.execute(delete(GpuPresence).where(GpuPresence.source == source)
-                             .returning(GpuPresence.until))).scalars().all()
-    await db.commit()
-    changed = any(until > datetime.now(timezone.utc) for until in gone)
-    if changed:
-        await emit("gpu.hold.cleared", "api", module="core", actor=actor[:50],
-                   payload={"source": source})
-    return await _status(db, changed=changed)
+    return await _clear(request, user, db, (source,))

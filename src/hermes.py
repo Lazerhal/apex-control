@@ -27,11 +27,11 @@ CONNECT_TIMEOUT = 5
 # For one answer. A model that hangs is given up on earlier: LiteLLM cuts it off after 2 minutes and
 # Hermes asks at most twice. That matters as Hermes works on when its caller has left
 ANSWER_SECONDS = 300
-# How long a question waits for the ones before it
-QUEUE_SECONDS = 300
-# Then how long it waits for the GPU: longer than one call to "local" (185 seconds), the longest a
-# batch job holds the GPU while another model waits to load
+# How long a question waits for the GPU: longer than one call to "local" (185 seconds), the longest
+# a batch job holds the GPU while another model waits to load
 GPU_WAIT_SECONDS = 240
+# How long a question waits for the one before it: that one's wait for the GPU and its answer
+QUEUE_SECONDS = GPU_WAIT_SECONDS + ANSWER_SECONDS
 SESSION_FILE = Path.home() / ".local/state/apex/hermes-session"
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 

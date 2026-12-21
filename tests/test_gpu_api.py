@@ -7,9 +7,10 @@ import pytest
 from src import gpu_broker, hermes as hermes_module, night_batch
 from src.config import get_settings
 from src.hermes import Hermes, HermesError
-from src.llm import ProviderError, RoutedModel
+from src.llm import GpuHeldError, ProviderError, RoutedModel
 from tests.conftest import INTERNAL_KEY
 from tests.test_austin_projects import bot, send  # noqa: F401 (bot is a fixture)
+from tests.test_night_batch import folders  # noqa: F401 (a fixture)
 
 BOT = {"X-Bot-Auth": INTERNAL_KEY}
 
@@ -111,8 +112,23 @@ async def test_gpu_from_telegram(bot, client):
     until = datetime.fromisoformat(hold["until"]) - datetime.now(timezone.utc)
     assert timedelta(minutes=119) < until <= timedelta(minutes=120)
     assert "Pausing batch work (PC in use)" in await send(bot, "/gpu using")
-    assert (await send(bot, "/gpu clear")).startswith("GPU hold cleared.\nGPU free")
-    assert (await send(bot, "/gpu clear")).startswith("There was no GPU hold of yours.")
+    assert (await send(bot, "/gpu clear")).startswith("GPU holds cleared.\nGPU free")
+    assert (await send(bot, "/gpu clear")).startswith("There was no GPU hold.")
+
+
+async def test_gpu_clear_ends_every_source_s_hold(bot, client, db):
+    await client.put("/api/gpu/holds/morpheus", json={"level": "gaming", "minutes": 600})
+    await client.put("/api/gpu/holds/manual", json={"level": "in_use"})
+    assert (await send(bot, "/gpu clear")).startswith("GPU holds cleared.\nGPU free")
+    assert await db.fetchval("select count(*) from gpu_presence") == 0
+    events = await db.fetch("select payload from events where kind = 'gpu.hold.cleared' order by seq")
+    assert [e["payload"] for e in events] in (
+        ['{"source": "manual"}', '{"source": "morpheus"}'],
+        [{"source": "manual"}, {"source": "morpheus"}])
+
+
+async def test_clearing_every_hold_is_for_the_owner(anon):
+    assert (await anon.delete("/api/gpu/holds", headers=BOT)).status_code == 403
 
 
 @pytest.mark.parametrize("text", ["/gpu nap", "/gpu clear now", "/gpu free"])
@@ -240,6 +256,43 @@ async def test_the_overnight_batch_stops_while_the_gpu_is_held(client, monkeypat
     await night_batch.run_night_batch()  # not a failure
     assert sent == ["🌙 Overnight batch\nStopped early, the rest is for the next night: "
                     "the GPU is held: the PC is in use (editing)"]
+
+
+async def test_a_batch_call_under_a_hold_fails_at_once(client):
+    await client.put("/api/gpu/holds/manual", json={"level": "in_use"})
+    model = RoutedModel("local", "key", httpx.MockTransport(lambda r: pytest.fail("asked")),
+                        gpu_stop_on_hold=True, gpu_wait=600)
+    with pytest.raises(GpuHeldError, match="the GPU is held: the PC is in use"):
+        await model.complete("s", "u", task_type="night.doc_draft", sensitive=True)
+
+
+async def test_a_hold_during_a_draft_leaves_the_rest_for_the_next_night(folders):
+    _, live, repo = folders
+
+    class Held:
+        async def complete(self, *args, **kwargs):
+            raise GpuHeldError("the GPU is held: Hunter is gaming")
+    report = night_batch.Report()
+    with pytest.raises(night_batch.GpuHeld, match="Hunter is gaming"):
+        await night_batch.draft_documents(report, Held(), [("GGD", str(repo))])
+    assert (report.failed, report.drafted) == ([], {})  # not counted as a model error
+
+
+async def test_a_held_local_review_stops_the_reviews(monkeypatch):
+    async def gh(*args):
+        if args[:2] == ("pr", "list"):
+            return ('[{"number": 1, "headRefOid": "1abcdefg", "author": {"login": "Lazerhal"}, '
+                    '"isCrossRepository": false, "state": "OPEN"}]')
+        return '{"comments": []}'
+
+    async def review(number):
+        raise GpuHeldError("the GPU is held: Hunter is gaming")
+    monkeypatch.setattr(night_batch, "gh", gh)
+    monkeypatch.setattr(night_batch.local_review, "review", review)
+    report = night_batch.Report()
+    with pytest.raises(night_batch.GpuHeld, match="Hunter is gaming"):
+        await night_batch.review_open_prs(report)
+    assert report.failed == []
 
 
 async def test_a_hold_during_the_batch_stops_the_rest(client, monkeypatch):

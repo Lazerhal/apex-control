@@ -52,6 +52,10 @@ class ProviderError(Exception):
     """The model gave no answer. The message is safe to show and to store."""
 
 
+class GpuHeldError(ProviderError):
+    """A hold on the GPU (/gpu) kept a call that was made with gpu_stop_on_hold."""
+
+
 def _clean(answer) -> str:
     if not isinstance(answer, str):
         raise ProviderError("the reply held no answer")
@@ -81,12 +85,14 @@ class RoutedModel:
 
     def __init__(self, name: str, api_key: str, transport=None, session_factory=None,
                  max_tokens: int = MAX_ANSWER_TOKENS, gpu_kind: str = gpu_broker.BATCH,
-                 gpu_wait: float | None = None, broker: gpu_broker.GpuBroker | None = None):
+                 gpu_wait: float | None = None, broker: gpu_broker.GpuBroker | None = None,
+                 gpu_stop_on_hold: bool = False):
         """transport is for tests. session_factory defaults to the app's sessions.
 
         gpu_kind: for a model on this PC, "interactive" when someone waits on the answer, else
         "batch". gpu_wait: how long a call may wait for its turn (the broker's default if None).
-        broker defaults to this process's."""
+        gpu_stop_on_hold: fail at once with GpuHeldError while a hold keeps the call, rather than
+        wait for it to end. broker defaults to this process's."""
         if gpu_kind not in gpu_broker.KINDS:
             raise ValueError(f"gpu_kind must be one of {gpu_broker.KINDS}")
         self.name, self.spec = name, MODELS[name]
@@ -95,12 +101,14 @@ class RoutedModel:
         self.transport, self.session_factory = transport, session_factory
         self.max_tokens = max_tokens
         self.gpu_kind, self.gpu_wait, self.broker = gpu_kind, gpu_wait, broker
+        self.gpu_stop_on_hold = gpu_stop_on_hold
 
     def _gpu_turn(self, task_type: str):
         if not self.spec.on_this_pc:
             return contextlib.nullcontext()
         broker = self.broker or gpu_broker.get_broker()
-        return broker.job(self.model, self.gpu_kind, task_type, self.gpu_wait)
+        return broker.job(self.model, self.gpu_kind, task_type, self.gpu_wait,
+                          stop_on_hold=self.gpu_stop_on_hold)
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
@@ -120,6 +128,8 @@ class RoutedModel:
                 async with self._gpu_turn(task_type):
                     started = time.monotonic()  # the time on the model, not in the queue
                     answer = await self._ask(system, user, run)
+            except gpu_broker.GpuHeldNow as e:
+                raise GpuHeldError(str(e)) from None
             except gpu_broker.GpuUnavailable as e:
                 raise ProviderError(str(e)) from None
             run.status, run.error = "ok", None

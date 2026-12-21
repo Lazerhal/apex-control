@@ -76,6 +76,14 @@ class GpuUnavailable(Exception):
     """The job did not get the GPU. The message is safe to show and to store."""
 
 
+class GpuHeldNow(GpuUnavailable):
+    """A hold kept a job that asked not to wait for one (stop_on_hold)."""
+
+
+# What a waiting job waits for
+_GO, _LOAD, _HELD, _WAIT = "go", "load", "held", "wait"
+
+
 # ── Holds ─────────────────────────────────────────────────────────
 
 @dataclasses.dataclass(frozen=True)
@@ -190,7 +198,9 @@ async def _run(*command: str) -> tuple[int, bytes]:
             out, _ = await process.communicate()
     except TimeoutError:
         process.kill()
-        await process.wait()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(PROBE_TIMEOUT):
+                await process.wait()
         raise
     return process.returncode, out
 
@@ -222,8 +232,11 @@ class GpuBroker:
 
     # The one call a job makes
     @contextlib.asynccontextmanager
-    async def job(self, model: str, kind: str, name: str, wait: float | None = None):
-        """Holds a place on the GPU for the block. Raises GpuUnavailable if it gets none."""
+    async def job(self, model: str, kind: str, name: str, wait: float | None = None,
+                  stop_on_hold: bool = False):
+        """Holds a place on the GPU for the block. Raises GpuUnavailable if it gets none.
+        stop_on_hold: raise GpuHeldNow at once when a hold keeps it, rather than wait for the
+        hold to end (for a batch that leaves its work for another night)."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {KINDS}")
         if not self.enabled:
@@ -231,7 +244,7 @@ class GpuBroker:
             return
         ticket = _Ticket(model=model, kind=kind, name=name[:100], since=time.monotonic(),
                          order=(KINDS.index(kind), next(self._numbers)))
-        await self._acquire(ticket, WAIT_SECONDS[kind] if wait is None else wait)
+        await self._acquire(ticket, WAIT_SECONDS[kind] if wait is None else wait, stop_on_hold)
         try:
             yield
         finally:
@@ -283,7 +296,7 @@ class GpuBroker:
                 "read_at": datetime.fromtimestamp(reading.read_at, timezone.utc)},
         }
 
-    async def _acquire(self, ticket: _Ticket, wait: float) -> None:
+    async def _acquire(self, ticket: _Ticket, wait: float, stop_on_hold: bool) -> None:
         deadline = time.monotonic() + wait
         async with self._cond:
             self._waiting.append(ticket)
@@ -295,14 +308,25 @@ class GpuBroker:
                     raise GpuUnavailable(f"the GPU is paused: {hold.describe()}. "
                                          "/gpu clear lets it work again")
                 async with self._cond:
-                    reason = await self._why_not(ticket, hold)
-                    if reason is None:
-                        self._waiting.remove(ticket)
-                        self._running.append(ticket)
-                        logger.info("GPU job started: %s (%s, %s)", ticket.name, ticket.kind,
-                                    ticket.model)
-                        return
+                    reason, why = self._why_not(ticket, hold)
+                    if why == _GO:
+                        return self._start(ticket)
+                reading = None
+                if why == _LOAD:
+                    # Not under the lock: the queue keeps moving while the card is read
+                    reading = await self._read_memory()
+                async with self._cond:
+                    if reading is not None:
+                        reason, why = self._why_not(ticket, hold)  # it may have changed meanwhile
+                        if why == _GO:
+                            return self._start(ticket)
+                        if why == _LOAD:
+                            reason = self._too_big(ticket.model, reading)
+                            if reason is None:
+                                return self._start(ticket)
                     ticket.waiting_for = reason
+                    if why == _HELD and stop_on_hold:
+                        raise GpuHeldNow(f"the GPU is held: {reason}")
                     left = deadline - time.monotonic()
                     if left <= 0:
                         raise GpuUnavailable(f"no turn on the GPU: waited for {reason}")
@@ -316,41 +340,52 @@ class GpuBroker:
                 self._cond.notify_all()  # the ones behind it may go now
             raise
 
+    def _start(self, ticket: _Ticket) -> None:
+        """Called with the lock held."""
+        self._waiting.remove(ticket)
+        self._running.append(ticket)
+        logger.info("GPU job started: %s (%s, %s)", ticket.name, ticket.kind, ticket.model)
+
     async def _release(self, ticket: _Ticket) -> None:
         async with self._cond:
             if ticket in self._running:
                 self._running.remove(ticket)
             self._cond.notify_all()
 
-    async def _why_not(self, ticket: _Ticket, hold: Hold | None) -> str | None:
-        """None if the ticket may start now, else what it waits for. Called with the lock held."""
+    def _why_not(self, ticket: _Ticket, hold: Hold | None) -> tuple[str | None, str]:
+        """(what the ticket waits for, why): _GO if it may start now, _LOAD if it may once the
+        card has room for its model, _HELD if a hold keeps it, else _WAIT. Called with the lock
+        held."""
         if self._waiting[0] is not ticket:
             ahead = self._waiting[0]
-            return f"{ahead.name} ({ahead.kind}), ahead of it in the queue"
+            return f"{ahead.name} ({ahead.kind}), ahead of it in the queue", _WAIT
         if hold and (hold.level == GAMING or ticket.kind == BATCH):
-            return hold.describe()
+            return hold.describe(), _HELD
         if self._running:
             loaded = self._running[0].model
             if loaded != ticket.model:
-                return f"{loaded} to finish its jobs"
+                return f"{loaded} to finish its jobs", _WAIT
             # Batch never takes the last slot: it stays free for Hunter's questions
             limit = self.slots if ticket.kind == INTERACTIVE else max(1, self.slots - 1)
             if len(self._running) >= limit:
-                return "a free slot"
-            return None
-        return await self._room_for(ticket.model)
+                return "a free slot", _WAIT
+            return None, _GO
+        return None, _LOAD
 
-    async def _room_for(self, model: str) -> str | None:
-        """None if the card has the memory to load the model (or has it loaded already)."""
+    async def _read_memory(self) -> VramReading:
         try:
             reading = await self.probe.read()
         except Exception as e:
             logger.warning("Could not read the GPU's memory (%s)", type(e).__name__)
-            return None
+            return VramReading(free_bytes=None, total_bytes=None, loaded={})
         self.last_reading = reading
         for name, size in reading.loaded.items():
             if size:
                 self._sizes[name] = size
+        return reading
+
+    def _too_big(self, model: str, reading: VramReading) -> str | None:
+        """None if the card has the memory to load the model (or has it loaded already)."""
         if model in reading.loaded or reading.free_bytes is None:
             return None
         need = self._sizes.get(model) or MODEL_BYTES.get(model)

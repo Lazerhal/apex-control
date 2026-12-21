@@ -708,8 +708,8 @@ async def cmd_gpu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         word = args[0].lower()
         if word == "clear" and len(args) == 1:
-            state = await api_json("DELETE", "/api/gpu/holds/manual", "clear the GPU hold", owner=True)
-            first = "GPU hold cleared." if state.get("changed") else "There was no GPU hold of yours."
+            state = await api_json("DELETE", "/api/gpu/holds", "clear the GPU holds", owner=True)
+            first = "GPU holds cleared." if state.get("changed") else "There was no GPU hold."
             await message.reply_text(f"{first}\n{gpu_reply(state)}")
             return
         if word not in GPU_LEVELS:
@@ -1139,7 +1139,7 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Hermes only talks: its answer is shown, and nothing in it is ever run as a command.
 
 # Longer than the API's own worst case: waiting for earlier messages, for the GPU, then the answer
-HERMES_TIMEOUT_SECONDS = 860
+HERMES_TIMEOUT_SECONDS = 1100
 TYPING_SECONDS = 4  # Telegram shows "typing" for 5 seconds
 # Messages and /new are handled one by one, in the order they came in
 hermes_turn = asyncio.Lock()

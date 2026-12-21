@@ -6,7 +6,8 @@ import httpx
 import pytest
 
 from src import gpu_broker
-from src.gpu_broker import (BATCH, GAMING, IN_USE, INTERACTIVE, GpuBroker, GpuUnavailable, Hold,
+from src.gpu_broker import (BATCH, GAMING, IN_USE, INTERACTIVE, GpuBroker, GpuHeldNow,
+                            GpuUnavailable, Hold,
                             StoredPresence, VramProbe, VramReading, strongest)
 
 QWEN, GPT = "qwen3:14b", "gpt-oss:20b"
@@ -151,6 +152,47 @@ async def test_in_use_holds_batch_work_but_not_questions():
             pass
     assert broker.status()["waiting"] == []
     assert await broker.batch_held() == "the GPU is held: the PC is in use"
+
+
+async def test_a_batch_that_would_rather_stop_is_not_kept_waiting():
+    broker = make(hold(IN_USE, reason="editing"))
+    with pytest.raises(GpuHeldNow, match=r"the GPU is held: the PC is in use \(editing\)"):
+        async with broker.job(QWEN, BATCH, "night.doc_draft", wait=600, stop_on_hold=True):
+            pass
+    assert broker.status()["waiting"] == []
+    # Waiting for anything else is still waiting
+    broker.presence.holds = []
+    running = Job(broker, GPT, INTERACTIVE, "hermes.chat")
+    await running.started.wait()
+    batch = Job(broker, QWEN, BATCH, "night.doc_draft")
+    await settle()
+    assert not batch.task.done()
+    await running.finish()
+    await batch.started.wait()
+    await batch.finish()
+
+
+async def test_the_queue_is_not_locked_while_the_card_is_read():
+    gate, reading = asyncio.Event(), asyncio.Event()
+
+    class SlowProbe:
+        async def read(self):
+            reading.set()
+            await gate.wait()
+            return VramReading(free_bytes=16 * GiB, total_bytes=16 * GiB, loaded={})
+    broker = make(probe=SlowProbe())
+    first = Job(broker, QWEN, BATCH, "a")
+    await reading.wait()
+    assert not broker._cond.locked()
+    asked = Job(broker, QWEN, INTERACTIVE, "scout.research")  # joins the queue meanwhile
+    await settle()
+    assert [w["name"] for w in broker.status()["waiting"]] == ["scout.research", "a"]
+    gate.set()
+    # The interactive job came first while the card was read, so it starts first
+    await asked.started.wait()
+    await asked.finish()
+    await first.started.wait()
+    await first.finish()
 
 
 def test_the_strongest_hold_counts():
