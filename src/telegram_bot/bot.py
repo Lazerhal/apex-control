@@ -63,6 +63,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
         "/forge status — the last 5 change requests\n"
         "/forge cancel <KEY-n> — cancel a queued or building request\n"
+        "/approvals — what is waiting for your yes or no\n"
+        "/approve <A-n> [note] — approve a request\n"
+        "/reject <A-n> [reason] — reject a request\n"
+        "/confirm <A-n> <code> — finish approving a high-risk request (within 60 seconds)\n"
+        "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
+        "/resume — go on after /pause\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -416,6 +422,7 @@ async def stop_forge_watch(app: Application):
 async def start_background(app: Application):
     """The Forge notifications, and the morning brief if MORNING_BRIEF_TIME is set."""
     await start_forge_watch(app)
+    app.bot_data["approval_watch"] = asyncio.create_task(approval_watch(app.bot))
     if settings.morning_brief_time:
         app.bot_data["morning_brief"] = asyncio.create_task(
             morning_brief_loop(app.bot, settings.morning_brief_time))
@@ -424,12 +431,254 @@ async def start_background(app: Application):
 
 async def stop_background(app: Application):
     await stop_forge_watch(app)
+    if task := app.bot_data.get("approval_watch"):
+        task.cancel()
     if task := app.bot_data.get("morning_brief"):
         task.cancel()
         try:  # it ends before the bot it sends with is closed
             await task
         except asyncio.CancelledError:
             pass
+
+
+# ── Approvals: /approvals /approve /reject /confirm /pause /resume ─
+
+APPROVE_USAGE = ("Usage:\n/approve <A-n> [note] — approve a request, e.g. /approve A-3\n"
+                 "/approvals — what is waiting")
+REJECT_USAGE = ("Usage:\n/reject <A-n> [reason] — reject a request, e.g. /reject A-3 not now\n"
+                "/approvals — what is waiting")
+CONFIRM_USAGE = ("Usage:\n/confirm <A-n> <code> — the code Austin sent when you approved, within "
+                 "60 seconds, e.g. /confirm A-3 123456")
+APPROVAL_REF = re.compile(r"^(?:A-?)?\d{1,9}$", re.IGNORECASE)
+NOT_DECIDED_ON_EDIT = ("Edited messages are not acted on, so an old command never decides "
+                       "anything. Send it as a new message.")
+APPROVALS_SHOWN = 10
+APPROVAL_DESCRIPTION_CHARS = 600
+NOTE_LIMIT = 2000  # the API's limit for a note or reason
+PAUSED_MEANS = ("The Forge worker starts no new builds, the overnight batch is skipped and nothing "
+                "is approved automatically. Work already running finishes.")
+
+
+def approval_ref(text: str) -> str | None:
+    """A-12 from "a-12", "A12" or "12"; None if it is not a reference."""
+    text = text.strip()
+    if not APPROVAL_REF.fullmatch(text):
+        return None
+    return f"A-{int(re.sub(r'(?i)^a-?', '', text))}"
+
+
+def decision_parts(update: Update) -> tuple[str | None, str]:
+    """(the request's reference, the rest of the message) for /approve, /reject, /confirm."""
+    parts = (update.effective_message.text or "").split(maxsplit=2)
+    ref = approval_ref(parts[1]) if len(parts) >= 2 else None
+    return ref, parts[2].strip() if len(parts) == 3 else ""
+
+
+def when(iso: str | None) -> str:
+    """A time from the API in APEX_TIMEZONE, like "Dec 21 3:05 PM"."""
+    if not iso:
+        return ""
+    moment = datetime.fromisoformat(iso).astimezone(local_zone())
+    return f"{moment:%b} {moment.day} {clock(moment)}"
+
+
+def approval_line(req: dict) -> str:
+    status = "" if req["status"] == "pending" else f", {req['status'].replace('_', ' ')}"
+    return (f"{req['key']} [{req['risk_level']} risk{status}] {one_line(req['title'])}"
+            f" — from {one_line(req['requested_by'], 40)}")
+
+
+def approval_notice(req: dict) -> str:
+    """The message that tells Hunter about a new request."""
+    lines = [f"Approval needed: {req['key']} ({req['risk_level']} risk)", one_line(req["title"], 200)]
+    origin = f"From {one_line(req['requested_by'], 40)}"
+    if req.get("project_key"):
+        origin += f", project {req['project_key']}"
+    lines.append(origin)
+    description = (req.get("description") or "").strip()
+    if description:
+        if len(description) > APPROVAL_DESCRIPTION_CHARS:
+            description = description[:APPROVAL_DESCRIPTION_CHARS - 1].rstrip() + "…"
+        lines += ["", description]
+    lines.append("")
+    if req.get("expires_at"):
+        lines.append(f"Expires {when(req['expires_at'])}.")
+    if req["tier"] == "confirm":
+        lines.append("High risk: approving asks for a code to /confirm within 60 seconds.")
+    lines.append(f"/approve {req['key']} · /reject {req['key']} <reason>")
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_approvals(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    try:
+        waiting = await api_json("GET", "/api/approvals", "fetch the approvals",
+                                 params={"status": "open", "limit": APPROVALS_SHOWN + 1})
+        control = await api_json("GET", "/api/control", "check whether APEX is paused")
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    lines = []
+    if control.get("paused"):
+        reason = f" ({one_line(control['reason'])})" if control.get("reason") else ""
+        lines += [f"APEX is paused{reason}. /resume to go on.", ""]
+    if not waiting:
+        lines.append("Nothing is waiting for approval.")
+    else:
+        count = str(len(waiting)) if len(waiting) <= APPROVALS_SHOWN else f"{APPROVALS_SHOWN}+"
+        lines.append(f"Waiting for you ({count}):")
+        lines += [approval_line(r) for r in waiting[:APPROVALS_SHOWN]]
+        if len(waiting) > APPROVALS_SHOWN:
+            lines.append("… and more on the dashboard's Approvals page")
+        lines += ["", "/approve A-n · /reject A-n <reason>"]
+    for piece in split_message("\n".join(lines)):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
+@owner_only
+async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    ref, note = decision_parts(update)
+    if ref is None:
+        await message.reply_text(APPROVE_USAGE)
+        return
+    try:
+        req = await api_json("POST", f"/api/approvals/{ref}/approve", f"approve {ref}", owner=True,
+                             json={"note": note[:NOTE_LIMIT]} if note else None)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    if req["status"] == "awaiting_confirm" and req.get("confirm_code"):
+        await message.reply_text(
+            f"{req['key']} is high risk: {one_line(req['title'])}\n"
+            f"To approve it, send within 60 seconds:\n/confirm {req['key']} {req['confirm_code']}")
+    else:
+        await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}")
+
+
+@owner_only
+async def cmd_reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    ref, reason = decision_parts(update)
+    if ref is None:
+        await message.reply_text(REJECT_USAGE)
+        return
+    try:
+        req = await api_json("POST", f"/api/approvals/{ref}/reject", f"reject {ref}", owner=True,
+                             json={"note": reason[:NOTE_LIMIT]} if reason else None)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(f"{req['key']} rejected: {one_line(req['title'])}")
+
+
+@owner_only
+async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    ref, code = decision_parts(update)
+    code = code.split()[0] if code else ""
+    if ref is None or not code.isdigit():
+        await message.reply_text(CONFIRM_USAGE)
+        return
+    try:
+        req = await api_json("POST", f"/api/approvals/{ref}/confirm", f"confirm {ref}", owner=True,
+                             json={"code": code})
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}")
+
+
+@owner_only
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    reason = parts[1].strip()[:500] if len(parts) == 2 else ""
+    try:
+        state = await api_json("POST", "/api/control/pause", "pause APEX", owner=True,
+                               json={"reason": reason} if reason else None)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    first = "APEX paused." if state.get("changed") else "APEX was already paused."
+    await message.reply_text(f"{first} {PAUSED_MEANS}\n/resume to go on.")
+
+
+@owner_only
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        state = await api_json("POST", "/api/control/resume", "resume APEX", owner=True)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text("APEX resumed: queued builds start again." if state.get("changed")
+                             else "APEX was not paused.")
+
+
+class ApprovalWatch:
+    """Notices that failed to send, and how often, so one that keeps failing is given up."""
+
+    def __init__(self):
+        self.attempts: dict = {}
+        # Sent, but the API did not record it: not sent again while the bot runs
+        self.sent: set = set()
+
+
+async def approval_notify_once(bot, watch: ApprovalWatch) -> None:
+    """Tells Hunter about each waiting request he has not been told about. The API records the
+    notice, so a restart does not send it again."""
+    waiting = await api_json("GET", "/api/approvals", "fetch the approvals",
+                             params={"status": "pending", "limit": 100})
+    for req in waiting:  # oldest first
+        if req.get("telegram_message_id") or req["id"] in watch.sent:
+            continue
+        try:
+            sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
+                                          disable_web_page_preview=True)
+        except Exception as e:
+            tries = watch.attempts[req["id"]] = watch.attempts.get(req["id"], 0) + 1
+            if tries < MAX_NOTIFY_ATTEMPTS:
+                logger.warning("Approval notice for %s not sent (%s); trying again",
+                               req["key"], type(e).__name__)
+                continue
+            logger.error("Approval notice for %s given up after %d tries (%s)",
+                         req["key"], tries, type(e).__name__)
+            sent = None
+        message_id = str(getattr(sent, "message_id", "") or "not-sent")
+        try:
+            await api_json("POST", f"/api/approvals/{req['id']}/notified", "record the notice",
+                           json={"message_id": message_id})
+        except ApiProblem:
+            logger.warning("Approval notice for %s sent but not recorded", req["key"])
+            watch.sent.add(req["id"])
+        watch.attempts.pop(req["id"], None)
+
+
+async def approval_watch(bot, interval: float = FORGE_POLL_SECONDS):
+    watch = ApprovalWatch()
+    while True:
+        try:
+            await approval_notify_once(bot, watch)
+        except Exception as e:
+            logger.warning("Approval notifications: poll failed (%s)", type(e).__name__)
+        await asyncio.sleep(interval)
 
 
 # ── /project, /note and /task ─────────────────────────────────────
@@ -456,14 +705,18 @@ class ApiProblem(Exception):
     """The API did not do what was asked; the text is for the owner."""
 
 
-async def api_json(method: str, path: str, what: str, **kwargs):
-    """The API's answer as data. `what` says in the error what did not work: "add the note"."""
+async def api_json(method: str, path: str, what: str, owner: bool = False, **kwargs):
+    """The API's answer as data. `what` says in the error what did not work: "add the note".
+    owner: the call passes on a message from the owner (an approval decision), so it says who
+    sent it; only owner_only handlers may set it."""
     import httpx
+    headers = {**_api_headers(), **({"X-Telegram-User": str(OWNER_ID)} if owner else {})}
     # It may have been stored all the same
-    check_first = " Check whether it was added before sending it again." if method == "POST" else ""
+    check_first = ("" if method != "POST" else " Check /approvals before sending it again." if owner
+                   else " Check whether it was added before sending it again.")
     try:
         async with httpx.AsyncClient() as client:
-            res = await client.request(method, f"{API_URL}{path}", headers=_api_headers(),
+            res = await client.request(method, f"{API_URL}{path}", headers=headers,
                                        timeout=10, **kwargs)
     except Exception as e:
         logger.error("Could not %s: %s", what, type(e).__name__)
@@ -1135,6 +1388,12 @@ COMMANDS = {
     "task": (cmd_task, True),
     "missing": (cmd_missing, True),
     "summary": (cmd_summary, True),
+    "approvals": (cmd_approvals, True),
+    "approve": (cmd_approve, True),
+    "reject": (cmd_reject, True),
+    "confirm": (cmd_confirm, True),
+    "pause": (cmd_pause, True),
+    "resume": (cmd_resume, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")

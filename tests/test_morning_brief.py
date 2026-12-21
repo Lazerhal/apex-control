@@ -286,6 +286,7 @@ async def test_the_brief_starts_only_when_a_time_is_set(bot, monkeypatch):
         await asyncio.sleep(3600)
     monkeypatch.setattr(bot, "morning_brief_loop", loop)
     monkeypatch.setattr(bot, "forge_watch", watch)
+    monkeypatch.setattr(bot, "approval_watch", watch)
     for clock_time, expected in (("", []), ("07:00", ["07:00"])):
         monkeypatch.setattr(bot.settings, "morning_brief_time", clock_time)
         application = SimpleNamespace(bot_data={}, bot=object())
@@ -297,7 +298,7 @@ async def test_the_brief_starts_only_when_a_time_is_set(bot, monkeypatch):
         for task in tasks:
             with pytest.raises(asyncio.CancelledError):
                 await task
-    assert set(application.bot_data) == {"forge_watch", "morning_brief"}
+    assert set(application.bot_data) == {"forge_watch", "approval_watch", "morning_brief"}
 
 
 @pytest.mark.parametrize("value,expected", [("", ""), ("  ", ""), ("7:00", "07:00"),
