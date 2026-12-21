@@ -40,25 +40,25 @@ async def save(db: AsyncSession, readings: list[Reading], taken_at: datetime | N
 
 
 async def roll_up(db: AsyncSession) -> int:
-    """Writes each complete hour whose readings are all still kept as one row per sensor, again if
-    it was written before (a reading sent in late counts too), so however long the job did not run
-    no hour is lost before prune() deletes its readings. Commits. Returns the rows written."""
+    """Writes each complete hour that still has readings as one row per sensor, again if it was
+    written before (a reading sent in late counts too), so however long the job did not run no
+    hour is lost before prune() deletes its readings. A row is only replaced by one with at least
+    as many readings: the oldest hour may have lost some to prune() since it was written. Commits.
+    Returns the rows written."""
     this_hour = func.date_trunc("hour", func.now())
-    # The oldest hour may have lost readings to prune() already: it was written before that
-    first_hour = func.date_trunc("hour", func.now() - timedelta(days=RAW_DAYS)) + timedelta(hours=1)
     hour = func.date_trunc("hour", MachineReading.taken_at).label("hour")
     rows = select(
         MachineReading.sensor, hour, func.min(MachineReading.source),
         func.min(MachineReading.value), func.max(MachineReading.value),
         func.avg(MachineReading.value), func.count(),
-    ).where(MachineReading.taken_at >= first_hour,
-            MachineReading.taken_at < this_hour).group_by(MachineReading.sensor, hour)
+    ).where(MachineReading.taken_at < this_hour).group_by(MachineReading.sensor, hour)
     statement = insert(MachineReadingHourly).from_select(
         ["sensor", "hour", "source", "min_value", "max_value", "avg_value", "samples"], rows)
     statement = statement.on_conflict_do_update(
         index_elements=["sensor", "hour"],
         set_={name: statement.excluded[name]
-              for name in ("source", "min_value", "max_value", "avg_value", "samples")})
+              for name in ("source", "min_value", "max_value", "avg_value", "samples")},
+        where=statement.excluded.samples >= MachineReadingHourly.samples)
     result = await db.execute(statement)
     await db.commit()
     return result.rowcount or 0

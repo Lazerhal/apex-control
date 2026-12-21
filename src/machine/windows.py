@@ -11,7 +11,8 @@ minute:
     {"source": "windows", "taken_at": "2026-12-21T21:30:00Z",
      "readings": [{"sensor": "cpu.temp_c", "value": 61.5}, {"sensor": "fan.cpu_fan.rpm", "value": 980}]}
 
-taken_at is optional (default: when it arrives) and must be within MAX_SKEW of APEX's clock. The
+taken_at is optional (default: when it arrives) and must be within MAX_SKEW of APEX's clock: the
+alert rules only judge readings of the last few minutes. Leave it out if the clocks may differ. The
 names follow src/machine/sensors.py, and may not be one APEX reads itself (collect.OWN_SENSORS),
 so no sensor has two sources. EXPECTED lists the ones the alert rules and the Machine page
 look for; anything else that fits the pattern is kept too.
@@ -36,8 +37,9 @@ EXPECTED = {
     "drive.<letter>.temp_c": "Each drive's temperature, e.g. drive.c.temp_c",
 }
 
-# How far a reading's own time may be from APEX's clock
-MAX_SKEW = timedelta(minutes=10)
+# How far a reading's own time may be from APEX's clock. No more than the alert rules' slack
+# (alerts.SLACK_MINUTES), or a slow clock's readings would never count
+MAX_SKEW = timedelta(minutes=2)
 # Readings in one request
 MAX_READINGS = 200
 
@@ -56,7 +58,8 @@ def readings_from(items: list[tuple[str, float]], taken_at: datetime | None,
                   moment: datetime) -> list[Reading]:
     """The readings of one request from the Windows side, checked. Raises Rejected."""
     if taken_at is not None and abs(taken_at - moment) > MAX_SKEW:
-        raise Rejected("taken_at is more than 10 minutes from APEX's clock")
+        raise Rejected("taken_at is more than 2 minutes from APEX's clock: leave it out to use "
+                       "the time it arrives")
     if len(items) > MAX_READINGS:
         raise Rejected(f"at most {MAX_READINGS} readings at once")
     seen = set()

@@ -194,25 +194,31 @@ async def test_save_and_latest(session, db):
 
 
 async def test_hours_are_rolled_up_and_old_rows_deleted(session, db):
+    hour = "date_trunc('hour', now())"
     await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
-                     "(date_trunc('hour', now()) - interval '50 minutes', 'nvidia', 'gpu0.temp_c', 40),"
-                     "(date_trunc('hour', now()) - interval '20 minutes', 'nvidia', 'gpu0.temp_c', 60),"
-                     "(date_trunc('hour', now()) + interval '1 second', 'nvidia', 'gpu0.temp_c', 99),"
-                     "(now() - interval '8 days', 'nvidia', 'gpu0.temp_c', 10)")
-    # Six days back still counts: the job may not have run for days
-    await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
-                     "(date_trunc('hour', now()) - interval '6 days', 'nvidia', 'gpu0.temp_c', 5)")
+                     f"({hour} - interval '50 minutes', 'nvidia', 'gpu0.temp_c', 40),"
+                     f"({hour} - interval '20 minutes', 'nvidia', 'gpu0.temp_c', 60),"
+                     f"({hour} + interval '1 second', 'nvidia', 'gpu0.temp_c', 99),"
+                     # The job may not have run for longer than readings are kept: still written
+                     f"({hour} - interval '9 days', 'nvidia', 'gpu0.temp_c', 10)")
     assert await store.roll_up(session) == 2  # the hour that is not over yet waits
-    await db.execute("delete from machine_readings_hourly where hour < now() - interval '2 days'")
-    row = await db.fetchrow("select * from machine_readings_hourly")
+    old = await db.fetchval("select samples from machine_readings_hourly "
+                            "where hour < now() - interval '8 days'")
+    assert old == 1
+    row = await db.fetchrow("select * from machine_readings_hourly where hour > now() - interval '1 day'")
     assert (row["min_value"], row["max_value"], row["avg_value"], row["samples"]) == (40, 60, 50, 2)
     # A late reading changes the hour on the next run
     await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
-                     "(date_trunc('hour', now()) - interval '30 minutes', 'nvidia', 'gpu0.temp_c', 80)")
-    assert await store.roll_up(session) == 2
+                     f"({hour} - interval '30 minutes', 'nvidia', 'gpu0.temp_c', 80)")
+    await store.roll_up(session)
     assert await db.fetchval("select samples from machine_readings_hourly "
                              "where hour > now() - interval '1 day'") == 3
-    await db.execute("delete from machine_readings_hourly where hour < now() - interval '2 days'")
+    # An hour that lost readings to the prune keeps the row written while it had them all
+    await db.execute("update machine_readings_hourly set samples = 60, avg_value = 33 "
+                     "where hour < now() - interval '8 days'")
+    await store.roll_up(session)
+    assert await db.fetchval("select avg_value from machine_readings_hourly "
+                             "where hour < now() - interval '8 days'") == 33
     await db.execute("insert into machine_readings_hourly values "
                      "('gpu0.temp_c', now() - interval '200 days', 'nvidia', 1, 1, 1, 1)")
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
@@ -293,6 +299,27 @@ async def test_an_alert_starts_is_told_and_ends(session, db, sent):
                                                "order by seq")]
     assert kinds == ["machine.alert_started", "machine.alert_ended"]
     assert await db.fetchval("select count(*) from machine_alerts where end_told_at is not null") == 1
+
+
+async def test_the_opening_peak_is_from_the_minutes_judged(session, db, sent):
+    await series(db, "gpu0.temp_c", [95, 90, 88])
+    for _ in range(3):  # repeats in the newest minute
+        await add(db, "gpu0.temp_c", 87, minutes_ago=0.01)
+    (alert,), _ = await alerts.evaluate(session)
+    assert alert.peak == 95
+
+
+async def test_without_telegram_alerts_wait_untold(session, db, sent, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "telegram_bot_token", "")
+    await series(db, "gpu0.temp_c", [90, 90, 90])
+    await alerts.evaluate(session)
+    assert await alerts.tell_all(session) == 0
+    assert sent == [] and await db.fetchval("select count(*) from approval_requests") == 0
+    assert await db.fetchval("select start_told_at from machine_alerts") is None
+    monkeypatch.setattr(get_settings(), "telegram_bot_token", "set-now")
+    await alerts.tell_all(session)
+    assert len(sent) == 1
 
 
 async def test_while_paused_the_alert_waits_as_an_approval_notice(session, db, sent):
@@ -510,7 +537,7 @@ async def test_the_windows_side_sends_readings(anon, db):
     assert [tuple(r) for r in rows] == [("windows", "cpu.temp_c", 61.5),
                                         ("windows", "fan.cpu_fan_1.rpm", 980)]
     # Its own time, when near APEX's clock
-    when = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    when = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
     res = await anon.post("/api/machine/readings", headers=BOT, json={
         "source": "windows", "taken_at": when, "readings": [{"sensor": "board.temp_c", "value": 40}]})
     assert res.status_code == 201, res.text
@@ -529,6 +556,7 @@ async def test_the_windows_side_sends_readings(anon, db):
     {"readings": [{"sensor": "mem.used_pct", "value": 1}]},
     {"readings": [{"sensor": "disk.c.used_pct", "value": 1}]},
     {"taken_at": "2026-01-01T00:00:00"},  # no time zone
+    {"taken_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()},
     {"taken_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()},
     {"taken_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()},
 ])

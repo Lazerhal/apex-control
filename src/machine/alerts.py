@@ -114,11 +114,8 @@ def rule_by_id(rule_id: str) -> Rule | None:
     return next((rule for rule in RULES if rule.id == rule_id), None)
 
 
-def judge(rule: Rule, readings: list[tuple[datetime, float]], moment: datetime) -> str | None:
-    """"over" if the last rule.minutes readings are all over the limit, "clear" if all at or under
-    the clear level, else None. readings are newest first. Only one reading a minute counts, and
-    they must span the minutes the rule asks for: the same reading sent three times in a second
-    is not three minutes."""
+def last_minutes(rule: Rule, readings: list[tuple[datetime, float]]) -> list[tuple[datetime, float]]:
+    """The newest reading of each of the last rule.minutes minutes that have one, newest first."""
     last, minutes = [], set()
     for taken_at, value in readings:
         minute = int(taken_at.timestamp() // 60)
@@ -127,6 +124,15 @@ def judge(rule: Rule, readings: list[tuple[datetime, float]], moment: datetime) 
             last.append((taken_at, value))
         if len(last) == rule.minutes:
             break
+    return last
+
+
+def judge(rule: Rule, readings: list[tuple[datetime, float]], moment: datetime) -> str | None:
+    """"over" if the last rule.minutes readings are all over the limit, "clear" if all at or under
+    the clear level, else None. readings are newest first. Only one reading a minute counts, and
+    they must span the minutes the rule asks for: the same reading sent three times in a second
+    is not three minutes."""
+    last = last_minutes(rule, readings)
     if (len(last) < rule.minutes
             or last[-1][0] < moment - timedelta(minutes=rule.minutes + SLACK_MINUTES)
             or last[0][0] - last[-1][0] < timedelta(minutes=rule.minutes - 1) - SPREAD_SLACK):
@@ -163,7 +169,7 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
             elif verdict == "over":
                 alert = MachineAlert(rule=rule.id, sensor=sensor, severity=rule.severity,
                                      threshold=rule.over, value=newest,
-                                     peak=max(value for _, value in readings[:rule.minutes]),
+                                     peak=max(value for _, value in last_minutes(rule, readings)),
                                      started_at=moment)
                 db.add(alert)
                 started.append(alert)
@@ -188,12 +194,14 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
     return started, ended
 
 
+def can_send() -> bool:
+    settings = get_settings()
+    return bool(settings.telegram_bot_token and settings.telegram_owner_chat_id)
+
+
 async def _send(text: str) -> bool:
     from src.supervisor import send  # Austin's token, straight to Telegram, as the supervisor does
     settings = get_settings()
-    if not (settings.telegram_bot_token and settings.telegram_owner_chat_id):
-        logger.warning("Machine alert not sent: Telegram is not set up")
-        return True  # nowhere to send it: trying again would not help
     return await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, text)
 
 
@@ -236,7 +244,10 @@ async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str) -> 
 
 async def tell_all(db: AsyncSession) -> int:
     """Sends every alert message not sent yet: open alerts' starts, then ended alerts' ends.
-    Returns how many could not be sent."""
+    Returns how many could not be sent. Without Telegram set up nothing is filed or sent: the
+    alerts wait untold, and go out once it is (an ended one only within TELL_WITHIN)."""
+    if not can_send():
+        return 0
     unsent = 0
     moment = store.now()
     starts = list(await db.scalars(
