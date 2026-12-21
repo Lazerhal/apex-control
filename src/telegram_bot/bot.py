@@ -55,6 +55,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/project <KEY> — one project and its unfinished tasks\n"
         "/task <KEY> <title> — add a task (without a title: the unfinished tasks)\n"
         "/note <KEY> <text> — add a note (without a text: the last notes)\n"
+        "/summary <KEY> — last handoff, documents score and open tasks\n"
+        "/missing <KEY> — what the project's documents still lack\n"
         "/idea <title> | <description> — log an idea\n"
         "/costs — cost summary\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
@@ -573,6 +575,75 @@ async def cmd_task(project: dict, text: str) -> str:
     return f"{task['apex_task_id']} added to {project['name']}: {one_line(task['title'])}"
 
 
+# ── /missing and /summary ─────────────────────────────────────────
+
+MISSING_USAGE = ("Usage:\n/missing <KEY> — what a project's documents still lack, and their score, "
+                 "e.g. /missing APX")
+SUMMARY_USAGE = ("Usage:\n/summary <KEY> — a project's last handoff, documents score and open "
+                 "tasks, e.g. /summary APX")
+PROBLEMS_SHOWN = 10
+SYNC_WORDS = {"in_sync": "in sync", "db_ahead": "APEX has changes not yet written to the files",
+              "markdown_ahead": "the files have changes not yet read in",
+              "conflict": "conflict"}
+
+
+def docs_line(docs: dict) -> str:
+    sync = SYNC_WORDS.get(docs["sync_status"], docs["sync_status"])
+    return f"Documents: {docs['score']}/100, {sync}"
+
+
+@project_command(MISSING_USAGE, adds=False)
+async def cmd_missing(project: dict, text: str) -> str:
+    if text:
+        return MISSING_USAGE
+    docs = await api_json("GET", f"/api/projects/{project['id']}/docs", "fetch the documents")
+    lines = [f"{project['name']} ({project['key']})", docs_line(docs)]
+    if docs["missing"]:
+        lines += ["", "Missing:"]
+        lines += [f"• {m['section']}: {', '.join(m['fields'])}" if m["fields"]
+                  else f"• {m['section']}" for m in docs["missing"]]
+    # Critical (a value shaped like a secret) first, then errors, then warnings
+    rank = {"critical": 0, "error": 1}
+    problems = sorted(docs["problems"], key=lambda p: rank.get(p["severity"], 2))
+    if problems:
+        lines += ["", f"Problems ({len(problems)}):"]
+        lines += [f"• {one_line(p['text'])}" for p in problems[:PROBLEMS_SHOWN]]
+        if len(problems) > PROBLEMS_SHOWN:
+            lines.append(f"… and {len(problems) - PROBLEMS_SHOWN} more")
+    details = docs["sync_details"]
+    if details:
+        lines += ["", "Sync:", *(f"• {one_line(d)}" for d in details[:PROBLEMS_SHOWN])]
+        if len(details) > PROBLEMS_SHOWN:
+            lines.append(f"… and {len(details) - PROBLEMS_SHOWN} more")
+    if not docs["missing"] and not problems:
+        lines += ["", "Nothing is missing."]
+    return "\n".join(lines)
+
+
+@project_command(SUMMARY_USAGE, adds=False)
+async def cmd_summary(project: dict, text: str) -> str:
+    if text:
+        return SUMMARY_USAGE
+    base = f"/api/projects/{project['id']}"
+    handoffs = await api_json("GET", f"{base}/handoffs", "fetch the handoffs")
+    docs = await api_json("GET", f"{base}/docs", "fetch the documents")
+    tasks = await api_json("GET", f"{base}/tasks", "fetch the tasks")
+    lines = [f"{project['name']} ({project['key']})", f"Stage: {project['stage']}"]
+    if project["status_note"]:
+        lines.append(f"Status: {project['status_note']}")
+    lines.append(docs_line(docs))
+    if handoffs:
+        last = handoffs[0]  # the newest first
+        tool = f" ({last['session_tool']})" if last["session_tool"] else ""
+        lines += ["", f"Last handoff, {last['session_date']}{tool}:"]
+        lines += [f"{label}: {last[name]}" for label, name in (
+            ("Done", "what_was_done"), ("Remains", "what_remains"),
+            ("Blocked", "what_is_blocked"), ("Next", "next_model_should"))]
+    else:
+        lines += ["", "No handoff yet."]
+    return "\n".join([*lines, "", *open_task_lines(tasks)])
+
+
 # ── Scout ─────────────────────────────────────────────────────────
 
 SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
@@ -1062,6 +1133,8 @@ COMMANDS = {
     "project": (cmd_project, True),
     "note": (cmd_note, True),
     "task": (cmd_task, True),
+    "missing": (cmd_missing, True),
+    "summary": (cmd_summary, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")

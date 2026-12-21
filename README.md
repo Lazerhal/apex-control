@@ -108,6 +108,8 @@ projects - List projects
 project - One project and its unfinished tasks: /project KEY
 task - Add a task: /task KEY title, or /task KEY for the unfinished ones
 note - Add a note: /note KEY text, or /note KEY for the last ones
+summary - Last handoff, documents score and open tasks: /summary KEY
+missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
 costs - Cost summary
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
@@ -247,6 +249,19 @@ not `GH_TOKEN`) of the user who runs it. Run it from the live folder: only there
 
 Setup, once: install Grok Build and sign in (`grok login`), turn off training on your data
 (`/privacy` in Grok), and install its sandbox: `sudo apt install bubblewrap`.
+
+## Local review
+
+    .venv/bin/python -m src.local_review 39            # review PR #39 and post one comment
+    .venv/bin/python -m src.local_review 39 --dry-run  # print the comment instead
+
+A free first pass on an open PR of this repo by the `local` model in LiteLLM (qwen3:14b on this
+PC's GPU), so the diff never leaves the PC. A part of the diff takes 10 to 25 seconds; a large diff
+is reviewed in up to 6 parts of whole files (at most 28,000 characters each, so even dense code fits
+in the model's 16,384 tokens of context), and files that don't fit are named. It refuses the same PRs as the Grok
+review, and only ever adds a comment. Expect guesses: check each finding against the code before
+acting on it. Each question is logged in model_runs as `local.review`. Run it from the live folder,
+where APEX's settings hold LiteLLM's key.
 
 ## Forge worker
 
