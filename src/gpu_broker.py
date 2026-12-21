@@ -137,7 +137,7 @@ def strongest(holds: list[Hold]) -> Hold | None:
 class VramReading:
     free_bytes: int | None              # None: nvidia-smi could not be asked
     total_bytes: int | None
-    loaded: dict[str, int]              # what Ollama has on the card now, by model name
+    loaded: dict[str, int] | None       # what Ollama has on the card now; None: Ollama didn't say
     read_at: float = 0.0
 
 
@@ -176,7 +176,7 @@ class VramProbe:
             logger.warning("Could not read the GPU's memory (%s)", type(e).__name__)
             return None, None
 
-    async def _ollama(self) -> dict[str, int]:
+    async def _ollama(self) -> dict[str, int] | None:
         try:
             async with httpx.AsyncClient(transport=self.transport, trust_env=False,
                                          timeout=PROBE_TIMEOUT) as client:
@@ -187,7 +187,7 @@ class VramProbe:
                     if isinstance(m, dict) and isinstance(m.get("name"), str)}
         except Exception as e:
             logger.info("Could not ask Ollama what it has loaded (%s)", type(e).__name__)
-            return {}
+            return None
 
 
 async def _run(*command: str) -> tuple[int, bytes]:
@@ -292,7 +292,7 @@ class GpuBroker:
             "memory": None if reading is None else {
                 "free_gb": None if reading.free_bytes is None else round(reading.free_bytes / GB, 1),
                 "total_gb": None if reading.total_bytes is None else round(reading.total_bytes / GB, 1),
-                "loaded": {name: round(size / GB, 1) for name, size in reading.loaded.items()},
+                "loaded": {name: round(size / GB, 1) for name, size in (reading.loaded or {}).items()},
                 "read_at": datetime.fromtimestamp(reading.read_at, timezone.utc)},
         }
 
@@ -315,6 +315,11 @@ class GpuBroker:
                 if why == _LOAD:
                     # Not under the lock: the queue keeps moving while the card is read
                     reading = await self._read_memory()
+                    # A hold may have come while the card was read
+                    hold = await self.hold()
+                    if hold and hold.level == GAMING and ticket.kind == INTERACTIVE:
+                        raise GpuUnavailable(f"the GPU is paused: {hold.describe()}. "
+                                             "/gpu clear lets it work again")
                 async with self._cond:
                     if reading is not None:
                         reason, why = self._why_not(ticket, hold)  # it may have changed meanwhile
@@ -377,16 +382,17 @@ class GpuBroker:
             reading = await self.probe.read()
         except Exception as e:
             logger.warning("Could not read the GPU's memory (%s)", type(e).__name__)
-            return VramReading(free_bytes=None, total_bytes=None, loaded={})
+            return VramReading(free_bytes=None, total_bytes=None, loaded=None)
         self.last_reading = reading
-        for name, size in reading.loaded.items():
+        for name, size in (reading.loaded or {}).items():
             if size:
                 self._sizes[name] = size
         return reading
 
     def _too_big(self, model: str, reading: VramReading) -> str | None:
         """None if the card has the memory to load the model (or has it loaded already)."""
-        if model in reading.loaded or reading.free_bytes is None:
+        # What can't be read is not checked: with Ollama silent, the model may be loaded already
+        if reading.loaded is None or reading.free_bytes is None or model in reading.loaded:
             return None
         need = self._sizes.get(model) or MODEL_BYTES.get(model)
         if need is None:

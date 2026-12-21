@@ -687,7 +687,8 @@ def gpu_reply(state: dict) -> str:
         lines.extend(gpu_job_line(job) for job in waiting)
     memory = state.get("memory")
     if memory and memory.get("free_gb") is not None:
-        loaded = ", ".join(f"{one_line(name, 30)} {size} GB" for name, size in memory["loaded"].items())
+        loaded = ", ".join(f"{one_line(name, 30)} {size} GB"
+                           for name, size in (memory.get("loaded") or {}).items())
         lines.append(f"Memory: {memory['free_gb']} of {memory['total_gb']} GB free"
                      + (f", loaded: {loaded}" if loaded else ""))
     return "\n".join(lines)

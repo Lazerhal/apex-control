@@ -157,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         print(asyncio.run(review(args.pr, args.dry_run)))
-    except ReviewError as e:
+    except (ReviewError, llm.GpuHeldError) as e:
         print(f"No review: {e}", file=sys.stderr)
         return 1
     return 0

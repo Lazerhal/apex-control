@@ -195,6 +195,22 @@ async def test_the_queue_is_not_locked_while_the_card_is_read():
     await first.finish()
 
 
+@pytest.mark.parametrize("kind, level, error", [
+    (INTERACTIVE, GAMING, GpuUnavailable), (BATCH, IN_USE, GpuHeldNow)])
+async def test_a_hold_set_while_the_card_is_read_counts(kind, level, error):
+    presence = FakePresence()
+
+    class Probe:
+        async def read(self):
+            presence.holds = [hold(level)]  # set by /gpu just now
+            return VramReading(free_bytes=16 * GiB, total_bytes=16 * GiB, loaded={})
+    broker = GpuBroker(presence, Probe(), check_seconds=0.01)
+    with pytest.raises(error):
+        async with broker.job(QWEN, kind, "a", wait=1, stop_on_hold=True):
+            pytest.fail("started under the hold")
+    assert broker.status()["running"] == broker.status()["waiting"] == []
+
+
 def test_the_strongest_hold_counts():
     short_gaming, long_use = hold(GAMING, 5), hold(IN_USE, 300, "morpheus")
     assert strongest([long_use, short_gaming]) is short_gaming
@@ -247,13 +263,14 @@ async def test_the_size_ollama_reports_is_used_once_seen():
 
 @pytest.mark.parametrize("reading", [
     VramReading(free_bytes=None, total_bytes=None, loaded={}),  # no nvidia-smi
-    VramReading(free_bytes=0, total_bytes=16 * GiB, loaded={})])
+    VramReading(free_bytes=0, total_bytes=16 * GiB, loaded={}),
+    VramReading(free_bytes=0, total_bytes=16 * GiB, loaded=None)])  # Ollama didn't answer
 async def test_an_unknown_card_or_model_is_not_checked(reading):
     class Probe:
         async def read(self):
             return reading
     broker = make(probe=Probe())
-    if reading.free_bytes is None:
+    if reading.free_bytes is None or reading.loaded is None:
         async with broker.job(QWEN, BATCH, "a", wait=1):
             pass
     async with broker.job("whisper-large-v3", INTERACTIVE, "voice memo", wait=1):
@@ -348,7 +365,7 @@ async def test_the_probe_gives_what_it_can(monkeypatch):
     def down(request):
         raise httpx.ConnectError("no ollama")
     reading = await VramProbe(transport=httpx.MockTransport(down)).read()
-    assert (reading.free_bytes, reading.loaded) == (None, {})
+    assert (reading.free_bytes, reading.loaded) == (None, None)
 
     monkeypatch.setattr(gpu_broker.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
 

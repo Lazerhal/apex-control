@@ -295,6 +295,16 @@ async def test_a_held_local_review_stops_the_reviews(monkeypatch):
     assert report.failed == []
 
 
+def test_a_local_review_by_hand_under_a_hold_says_so(monkeypatch, capsys):
+    from src import local_review
+
+    async def held(number, dry_run=False):
+        raise GpuHeldError("the GPU is held: Hunter is gaming")
+    monkeypatch.setattr(local_review, "review", held)
+    assert local_review.main(["7"]) == 1
+    assert capsys.readouterr().err == "No review: the GPU is held: Hunter is gaming\n"
+
+
 async def test_a_hold_during_the_batch_stops_the_rest(client, monkeypatch):
     calls = []
 
