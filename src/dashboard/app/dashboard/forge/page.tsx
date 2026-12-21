@@ -1,0 +1,237 @@
+'use client';
+import { useCallback, useEffect, useState } from 'react';
+import { ApiError, apiFetch } from '@/lib/api';
+import {
+  type ChangeRequest,
+  type StatusGroup,
+  STATUS_COLORS,
+  ago,
+  canCancel,
+  cancelError,
+  cancelQuery,
+  countRequests,
+  filterRequests,
+  prLabel,
+  projectOptions,
+  requestQuery,
+  safePrUrl,
+  sortRequests,
+  summary,
+} from '@/lib/forge';
+
+// The API's own maximum; the page says so when the list may be cut off
+const LIMIT = 500;
+// The worker moves requests along on its own, so the list refreshes itself this often
+const REFRESH_MS = 30_000;
+
+const GROUPS: { value: StatusGroup | 'all'; label: string }[] = [
+  { value: 'all', label: 'all' },
+  { value: 'review', label: 'waiting for review' },
+  { value: 'active', label: 'queued or building' },
+  { value: 'finished', label: 'finished' },
+];
+
+function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
+  return (
+    <button onClick={onClick} style={{
+      padding: '6px 14px', borderRadius: '20px', border: '1px solid',
+      borderColor: active ? 'var(--accent)' : 'var(--border-bright)',
+      background: active ? 'var(--accent)' : 'transparent',
+      color: active ? '#fff' : 'var(--text-secondary)',
+      fontSize: '12px', cursor: 'pointer', fontWeight: active ? '600' : '400',
+    }}>{label}</button>
+  );
+}
+
+function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
+  return (
+    <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 18px', minWidth: '110px' }}>
+      <div style={{ fontSize: '22px', fontWeight: '700', fontFamily: 'var(--mono)', color: color || 'var(--text-primary)' }}>{value}</div>
+      <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</div>
+    </div>
+  );
+}
+
+const smallButton = {
+  padding: '6px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)',
+  background: 'transparent', color: 'var(--text-secondary)', fontSize: '12px', cursor: 'pointer',
+  flexShrink: 0,
+} as const;
+
+export default function ForgePage() {
+  const [requests, setRequests] = useState<ChangeRequest[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [group, setGroup] = useState<StatusGroup | 'all'>('all');
+  const [project, setProject] = useState('all');
+  const [search, setSearch] = useState('');
+  const [open, setOpen] = useState<string | null>(null);
+  // The request whose Cancel was pressed once and now asks to be confirmed
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  // State is set only in the promise's callbacks, after the answer arrives
+  const load = useCallback((): Promise<void> =>
+    apiFetch(`/api/change-requests${requestQuery({ limit: LIMIT })}`)
+      .then((data: ChangeRequest[]) => {
+        setRequests(data);
+        setError(null);
+      })
+      .catch(e => {
+        console.error(e);
+        setError('Could not load change requests.');
+      })
+      .finally(() => setLoading(false)), []);
+
+  useEffect(() => {
+    load();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') load();
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  const cancel = async (cr: ChangeRequest) => {
+    setBusy(cr.id);
+    setConfirming(null);
+    let failure: string | null = null;
+    try {
+      await apiFetch(`/api/change-requests/${encodeURIComponent(cr.key)}/cancel${cancelQuery(cr.status)}`, { method: 'POST' });
+    } catch (e) {
+      console.error(e);
+      failure = cancelError(cr.key, e instanceof ApiError ? e.status : null);
+    }
+    // Reload either way (a 409 means the request moved on), then show the cancel's own error,
+    // which a successful reload would otherwise clear
+    await load();
+    if (failure) setError(failure);
+    setBusy(null);
+  };
+
+  const shown = sortRequests(filterRequests(requests, { group, project, search }));
+  const counts = countRequests(requests);
+
+  if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
+
+  return (
+    <div>
+      <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+        <div style={{ flex: 1 }}>
+          <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Forge</h1>
+          <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
+            Change requests from queue to merged PR, waiting for review first
+          </p>
+        </div>
+        <button onClick={() => load()} style={smallButton}>Refresh</button>
+      </div>
+
+      <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
+        <Stat label="Waiting for review" value={counts.review} color={STATUS_COLORS.review} />
+        <Stat label="Queued or building" value={counts.active} color={STATUS_COLORS.building} />
+        <Stat label="Failed" value={counts.failed} color={STATUS_COLORS.failed} />
+        <Stat label="Finished" value={counts.finished} color="var(--text-muted)" />
+      </div>
+
+      {error && (
+        <div role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
+          {error}
+        </div>
+      )}
+
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+        {GROUPS.map(g => <Chip key={g.value} label={g.label} active={group === g.value} onClick={() => setGroup(g.value)} />)}
+      </div>
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <Chip label="all projects" active={project === 'all'} onClick={() => setProject('all')} />
+        {projectOptions(requests).map(p => <Chip key={p} label={p} active={project === p} onClick={() => setProject(p)} />)}
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search requests"
+          aria-label="Search requests"
+          style={{ marginLeft: 'auto', padding: '7px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)', background: 'var(--bg-surface)', color: 'var(--text-primary)', fontSize: '13px', minWidth: '200px' }}
+        />
+      </div>
+
+      {requests.length >= LIMIT && (
+        <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 12px' }}>
+          Showing the newest {LIMIT} requests.
+        </p>
+      )}
+
+      {shown.length === 0 ? (
+        <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
+          {requests.length === 0 ? 'No change requests yet. Start one with /forge KEY request in Telegram.' : 'No change requests match these filters.'}
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          {shown.map(cr => {
+            const color = STATUS_COLORS[cr.status] || '#6B7280';
+            const pr = safePrUrl(cr.pr_url);
+            const expanded = open === cr.id;
+            return (
+              <div key={cr.id} style={{
+                background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px',
+                padding: '12px 16px', borderLeft: `3px solid ${color}`,
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                  <button
+                    onClick={() => setOpen(expanded ? null : cr.id)}
+                    aria-expanded={expanded}
+                    style={{ flex: 1, minWidth: 0, background: 'none', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit' }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', marginBottom: '4px' }}>
+                      <span style={{ fontSize: '12px', fontFamily: 'var(--mono)', color: 'var(--text-secondary)', flexShrink: 0 }}>{cr.key}</span>
+                      <span style={{ fontSize: '14px', fontWeight: '500', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {summary(cr.text)}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '10px', fontSize: '12px', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
+                      <span style={{ color }}>{cr.status}</span>
+                      <span>{cr.model}</span>
+                      <span title={cr.created_at}>{ago(cr.created_at)}</span>
+                      {cr.turns_used > 0 && <span>{cr.turns_used} turns</span>}
+                    </div>
+                  </button>
+                  {pr && (
+                    <a href={pr} target="_blank" rel="noopener noreferrer"
+                      style={{ fontSize: '12px', fontFamily: 'var(--mono)', color: 'var(--accent)', flexShrink: 0 }}
+                    >{prLabel(cr)}</a>
+                  )}
+                  {canCancel(cr) && (confirming === cr.id ? (
+                    <>
+                      <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Cancel {cr.key}?</span>
+                      <button disabled={busy === cr.id} onClick={() => cancel(cr)}
+                        style={{ ...smallButton, borderColor: '#EF444480', color: '#EF4444' }}>Yes, cancel</button>
+                      <button onClick={() => setConfirming(null)} style={smallButton}>Keep</button>
+                    </>
+                  ) : (
+                    <button disabled={busy === cr.id} onClick={() => setConfirming(cr.id)}
+                      style={{ ...smallButton, cursor: busy === cr.id ? 'wait' : 'pointer' }}>Cancel</button>
+                  ))}
+                </div>
+                {expanded && (
+                  <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)', fontSize: '13px' }}>
+                    <p style={{ margin: '0 0 10px', whiteSpace: 'pre-wrap', color: 'var(--text-secondary)', lineHeight: 1.5 }}>{cr.text}</p>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 14px', fontSize: '12px', fontFamily: 'var(--mono)' }}>
+                      <span style={{ color: 'var(--text-muted)' }}>project</span><span>{cr.project_key}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>requested by</span><span>{cr.requested_by}</span>
+                      {cr.branch && <><span style={{ color: 'var(--text-muted)' }}>branch</span><span>{cr.branch}</span></>}
+                      <span style={{ color: 'var(--text-muted)' }}>created</span><span>{new Date(cr.created_at).toLocaleString()}</span>
+                      {cr.finished_at && <><span style={{ color: 'var(--text-muted)' }}>finished</span><span>{new Date(cr.finished_at).toLocaleString()}</span></>}
+                    </div>
+                    {cr.error && (
+                      <pre style={{ margin: '10px 0 0', padding: '10px', borderRadius: '7px', background: '#EF444415', color: '#EF4444', fontSize: '12px', whiteSpace: 'pre-wrap', overflowX: 'auto' }}>
+                        {cr.error}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
