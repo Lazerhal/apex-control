@@ -28,8 +28,9 @@ NVIDIA_SMI_TIMEOUT = 15
 DISK_TIMEOUT = 5
 # Where WSL puts nvidia-smi. A systemd service's PATH does not include it
 WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
-GPU_FIELDS = ("index", "name", "utilization.gpu", "memory.used", "memory.total",
-              "temperature.gpu", "fan.speed", "power.draw")
+# The name last: nvidia-smi does not quote it, and it may hold a comma
+GPU_FIELDS = ("index", "utilization.gpu", "memory.used", "memory.total",
+              "temperature.gpu", "fan.speed", "power.draw", "name")
 PROC = Path("/proc")
 
 # The sensors these collectors read. Nothing else may send them (windows.py): two sources for one
@@ -90,11 +91,11 @@ def _number(text: str) -> float | None:
 def parse_gpus(output: str) -> list[Gpu]:
     gpus = []
     for line in output.splitlines():
-        parts = [part.strip() for part in line.split(",")]
+        parts = [part.strip() for part in line.split(",", len(GPU_FIELDS) - 1)]
         if len(parts) != len(GPU_FIELDS) or not parts[0].isdigit():
             continue
-        numbers = [_number(part) for part in parts[2:]]
-        gpus.append(Gpu(int(parts[0]), parts[1], *numbers))
+        numbers = [_number(part) for part in parts[1:-1]]
+        gpus.append(Gpu(int(parts[0]), parts[-1], *numbers))
     return gpus
 
 
@@ -198,7 +199,14 @@ async def read_disks(disks: list[str], timeout: float = DISK_TIMEOUT) -> tuple[l
     that does not answer in time is a problem, and is not asked again until its look ends, so
     stuck looks don't pile up a thread a minute."""
     readings, problems = [], []
+    named: dict[str, str] = {}
     for path in disks:
+        # Two paths that make the same sensor name would mix in one series
+        name = slug(path)
+        if named.setdefault(name, path) != path:
+            problems.append(f"the disks {named[name]} and {path} both make disk.{name}: "
+                            f"{path} is left out")
+            continue
         look = _disk_looks.get(path)
         if look is not None and not look.done():
             problems.append(f"the disk {path} has still not answered")

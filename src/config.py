@@ -95,8 +95,8 @@ class Settings(BaseSettings):
 
     @property
     def machine_disk_list(self) -> list[str]:
-        return list(dict.fromkeys(path.strip() for path in self.machine_disks.split(",")
-                                  if path.strip()))
+        return list(dict.fromkeys(os.path.normpath(path.strip())
+                                  for path in self.machine_disks.split(",") if path.strip()))
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,

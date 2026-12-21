@@ -75,8 +75,8 @@ def test_slug():
 
 # ── Collectors ────────────────────────────────────────────────────
 
-NVIDIA_OUTPUT = ("0, NVIDIA GeForce RTX 4070, 12, 9876, 12282, 54, [N/A], 35.21\n"
-                 "1, Other, [Not Supported], 0, 0, 40, 30, 10\n")
+NVIDIA_OUTPUT = ("0, 12, 9876, 12282, 54, [N/A], 35.21, NVIDIA GeForce RTX 4070\n"
+                 "1, [Not Supported], 0, 0, 40, 30, 10, Other, with a comma\n")
 
 
 def test_nvidia_smi_output():
@@ -86,6 +86,7 @@ def test_nvidia_smi_output():
     named = {r.sensor: r.value for r in gpu.readings()}
     assert "gpu0.fan_pct" not in named and named["gpu0.vram_total_mb"] == 12282
     assert all(r.source == "nvidia" for r in gpu.readings())
+    assert other.name == "Other, with a comma" and other.temp_c == 40
     # No total: no share; no figure: no reading
     assert other.vram_used_pct is None and "gpu1.util_pct" not in {r.sensor for r in other.readings()}
 
@@ -147,6 +148,9 @@ async def test_disks():
     named = {r.sensor: r.value for r in found}
     assert set(named) == {"disk.root.used_pct", "disk.root.free_gb"} and problems == []
     assert 0 <= named["disk.root.used_pct"] <= 100
+    # Two paths that would share a name: the second is left out, and said so
+    found, problems = await collect.read_disks(["/tmp/a_b", "/tmp/a/b"])
+    assert problems == ["the disks /tmp/a_b and /tmp/a/b both make disk.tmp_a_b: /tmp/a/b is left out"]
 
 
 async def test_a_disk_that_hangs_is_skipped_until_it_answers(monkeypatch):
@@ -302,7 +306,7 @@ async def test_an_alert_starts_is_told_and_ends(session, db, sent):
 
 
 async def test_the_opening_peak_is_from_the_minutes_judged(session, db, sent):
-    await series(db, "gpu0.temp_c", [95, 90, 88])
+    await series(db, "gpu0.temp_c", [99, 95, 90, 88])  # 99 is a minute before the three judged
     for _ in range(3):  # repeats in the newest minute
         await add(db, "gpu0.temp_c", 87, minutes_ago=0.01)
     (alert,), _ = await alerts.evaluate(session)
@@ -389,6 +393,19 @@ async def test_a_start_never_sent_goes_out_with_the_end(session, db, sent):
     assert await db.fetchval("select end_told_at = start_told_at from machine_alerts")
 
 
+async def test_a_request_that_is_gone_is_filed_again(session, db, sent):
+    from src import approvals
+    await approvals.set_paused(session, True, "test")
+    await series(db, "gpu0.temp_c", [90, 90, 90])
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)  # waits as an approval notice
+    await approvals.set_paused(session, False, "test")
+    await db.execute("update approval_requests set status = 'cancelled'")
+    await db.execute("update machine_alerts set start_told_at = null")
+    assert await alerts.tell_all(session) == 0
+    assert len(sent) == 1 and await db.fetchval("select count(*) from approval_requests") == 2
+
+
 async def test_an_end_never_told_is_given_up_after_a_day(session, db, sent):
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
                      "started_at, ended_at) values (gen_random_uuid(), 'gpu_temp', 'gpu0.temp_c', "
@@ -455,7 +472,7 @@ def test_the_jobs_are_scheduled():
 
 def test_settings_disk_list(monkeypatch):
     from src.config import Settings
-    settings = Settings(machine_disks=" /, /mnt/f ,,/ ")
+    settings = Settings(machine_disks=" /, /mnt/f ,,/ , /mnt/f/")
     assert settings.machine_disk_list == ["/", "/mnt/f"]
 
 

@@ -213,7 +213,8 @@ async def _request(db: AsyncSession, request_id, lock: bool = False) -> Approval
     return (await db.execute(query)).scalar_one_or_none()
 
 
-async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str) -> bool:
+async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str,
+               refile: bool = True) -> bool:
     """Tells Hunter that an alert started or ended (which: "start" or "end"), through an approval
     request at sentinel.monitor's level. True once he has been told, or the request waits for him
     (Austin's approval notice tells him then). Commits."""
@@ -228,14 +229,19 @@ async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str) -> 
         await db.commit()
         request_id = req.id
     req = await _request(db, request_id)
+    if req is None or req.status in ("expired", "cancelled"):
+        # Gone, or ended before it reached Hunter: filed again, once
+        setattr(alert, f"{which}_request_id", None)
+        await db.commit()
+        return await tell(db, alert, which, text, refile=False) if refile else False
     told = True
-    if req is not None and req.status == "approved" and req.level == "L4" and req.outcome is None:
+    if req.status == "approved" and req.level == "L4" and req.outcome is None:
         await db.commit()  # nothing stays held while Telegram answers
         told = await _send(text)
         if told and (req := await _request(db, request_id, lock=True)) and req.outcome is None:
             await approvals.record_outcome(db, req, "ok", REQUESTED_BY)
-    # Otherwise it waits for Hunter, and Austin's approval notice is the message; or he has
-    # already decided on it, or it is gone
+    # Otherwise it waits for Hunter and Austin's approval notice is the message, or he has
+    # already decided on it, or it was sent before
     if told:
         setattr(alert, f"{which}_told_at", store.now())
     await db.commit()
