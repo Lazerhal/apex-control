@@ -140,6 +140,8 @@ async def test_missing_when_nothing_is_missing(bot, monkeypatch):
 async def test_missing_shows_errors_first_and_cuts_the_list(bot, monkeypatch):
     problems = [{"severity": "warning", "text": f"Warn {n}"} for n in range(11)]
     problems.append({"severity": "error", "text": "Tasks, Status: not a status"})
+    problems += [{"severity": "error", "text": f"Err {n}"} for n in range(10)]
+    problems.append({"severity": "critical", "text": "Env, Value: looks like a secret"})
     fake_docs(monkeypatch, {**DOCS, "score": 60, "sync_status": "conflict",
                             "sync_details": [f"file{n}.md: changed in both" for n in range(12)],
                             "missing": [{"section": "Handoff", "fields": ["What was done", "Next"]},
@@ -147,11 +149,12 @@ async def test_missing_shows_errors_first_and_cuts_the_list(bot, monkeypatch):
                             "problems": problems})
     reply = await send(bot, "/missing APX")
     assert reply.startswith("APEX (APX)\nDocuments: 60/100, conflict\n\nMissing:\n"
-                            "• Handoff: What was done, Next\n• Risks\n\nProblems (12):\n"
-                            "• Tasks, Status: not a status\n• Warn 0\n")
-    assert "Warn 8\n… and 2 more\n\nSync:\n• file0.md: changed in both\n" in reply
+                            "• Handoff: What was done, Next\n• Risks\n\nProblems (23):\n"
+                            "• Env, Value: looks like a secret\n• Tasks, Status: not a status\n"
+                            "• Err 0\n")
+    assert "Err 7\n… and 13 more\n\nSync:\n• file0.md: changed in both\n" in reply
     assert reply.endswith("• file9.md: changed in both\n… and 2 more")
-    assert "Warn 9" not in reply and "file10" not in reply
+    assert "Warn" not in reply and "Err 8" not in reply and "file10" not in reply
 
 
 @pytest.mark.parametrize("command", ["missing", "summary"])

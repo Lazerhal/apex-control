@@ -583,8 +583,9 @@ async def cmd_missing(project: dict, text: str) -> str:
         lines += ["", "Missing:"]
         lines += [f"• {m['section']}: {', '.join(m['fields'])}" if m["fields"]
                   else f"• {m['section']}" for m in docs["missing"]]
-    # Errors before warnings
-    problems = sorted(docs["problems"], key=lambda p: p["severity"] != "error")
+    # Critical (a value shaped like a secret) first, then errors, then warnings
+    rank = {"critical": 0, "error": 1}
+    problems = sorted(docs["problems"], key=lambda p: rank.get(p["severity"], 2))
     if problems:
         lines += ["", f"Problems ({len(problems)}):"]
         lines += [f"• {one_line(p['text'])}" for p in problems[:PROBLEMS_SHOWN]]
