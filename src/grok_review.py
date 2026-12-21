@@ -179,6 +179,10 @@ class ReviewError(Exception):
     """Why there is no review, in words for the person who asked for one."""
 
 
+class NothingToReview(ReviewError):
+    """The commit has nothing Grok may review: trying it again cannot help."""
+
+
 def error_end(text: str) -> str:
     """The end of a program's error output, where the cause usually is, safe to show."""
     return cut_text(scrub(text.strip()), MAX_LOGGED, keep_end=True)
@@ -294,13 +298,21 @@ class Code:
         return self._lines[path]
 
     async def find(self, name: str) -> list[tuple[str, int, str]]:
-        """Where the name is, as a whole word: (path, line number, line), at most 3 per file."""
+        """Where the name is, as a whole word: (path, line number, line), at most 3 per file.
+        Only "no match" is an empty list: any other failure of git grep is a ReviewError, so a
+        point is never dropped as "not found" because the search itself broke."""
+        args = ["grep", "-z", "-n", "-I", "-w", "-F", "-m", "3", "-e", name, self.commit, "--", ".",
+                *(f":(exclude,glob)**/{generated}" for generated in GENERATED)]
         try:
-            out = await _git(self.folder, "grep", "-z", "-n", "-I", "-w", "-F", "-m", "3", "-e", name,
-                             self.commit, "--", ".",
-                             *(f":(exclude,glob)**/{generated}" for generated in GENERATED))
-        except ReviewError:
-            return []  # git grep fails when nothing matches
+            result = await run_command(["git", "-C", str(self.folder), *args],
+                                       cwd=tempfile.gettempdir(), timeout=GIT_TIMEOUT)
+        except OSError as e:
+            raise ReviewError(f"git could not be started ({e.strerror}).") from None
+        if result.code == 1 and not result.err.strip():
+            return []  # git grep exits 1 when nothing matches
+        if not result.ok:
+            raise ReviewError(f"git grep failed: {error_end(result.message())}")
+        out = result.out
         found = []
         for line in out.splitlines():
             fields = line.split("\0")
@@ -720,7 +732,7 @@ async def review(number: int, dry_run: bool = False) -> str:
     if (await read_pr(number))["headRefOid"] != commit:
         raise ReviewError("The PR got a new commit just now. Run this again.")
     if not diff:
-        raise ReviewError("There is nothing to review: the diff is empty, generated or too large.")
+        raise NothingToReview("There is nothing to review: the diff is empty, generated or too large.")
     changed = whole_file_names(diff)
     try:
         code = await fetch_code(number, commit)
@@ -729,10 +741,11 @@ async def review(number: int, dry_run: bool = False) -> str:
         # A review of the diff alone is still worth having
         logger.warning("Grok review of PR #%s: only the diff, the code could not be read: %s", number, e)
         code, files, diff_only = None, [], []
+    # Whole files only if at least one went in: all of them can be too large
+    whole = bool(files)
     run = new_run()
     try:
-        answer = await ask_grok(build_review_prompt(diff, files, diff_only, whole=code is not None),
-                                run=run)
+        answer = await ask_grok(build_review_prompt(diff, files, diff_only, whole=whole), run=run)
     finally:
         if run.duration_ms is not None:
             await log_run(run, one_session, project_key="APX")
@@ -744,7 +757,7 @@ async def review(number: int, dry_run: bool = False) -> str:
         except ReviewError as e:
             logger.warning("Grok review of PR #%s: the check step failed: %s", number, e)
             checked = False
-    comment = build_comment(answer, commit, left_out, diff_only, whole=code is not None,
+    comment = build_comment(answer, commit, left_out, diff_only, whole=whole,
                             points=points, checked=checked)
     # That took minutes: the PR may be closed by now, or have new commits
     now = await read_pr(number)

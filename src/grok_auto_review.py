@@ -23,7 +23,7 @@ from sqlalchemy import func, select
 
 from src.config import get_settings
 from src.db.models import ModelRun
-from src.grok_review import AUTHORS, REPO, ReviewError, gh, one_session, review
+from src.grok_review import AUTHORS, REPO, NothingToReview, ReviewError, gh, one_session, review
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,11 @@ async def review_new_commits(now=time.monotonic) -> str | None:
         _tries[commit] = _tries.get(commit, 0) + 1
         try:
             url = await review(number)
+        except NothingToReview as e:
+            # Final for this commit: the next due PR gets this run instead
+            logger.info("Grok review of PR #%s at %s skipped: %s", number, commit[:7], e)
+            _reviewed.add(commit)
+            continue
         except ReviewError as e:
             logger.warning("Grok review of PR #%s at %s failed (try %s of %s): %s",
                            number, commit[:7], _tries[commit], TRIES, e)

@@ -133,6 +133,17 @@ async def test_a_failing_review_is_tried_twice_then_reported(fakes):
     assert len(fakes.calls) == 2 and fakes.comment is None
 
 
+async def test_a_commit_with_nothing_to_review_is_skipped_for_good(fakes):
+    fakes.github(open=[listed()], diff="diff --git a/package-lock.json b/package-lock.json\n+x\n")
+    clock = Clock()
+    assert await run_twice(clock) is None  # not a failure: nothing is raised
+    assert SHA in auto._reviewed and fakes.seen is None
+    calls = len(fakes.gh_calls)
+    clock.now += SETTLE
+    assert await auto.review_new_commits(clock) is None
+    assert [call[:2] for call in fakes.gh_calls[calls:]] == [["pr", "list"]]
+
+
 async def test_a_new_commit_starts_over(fakes):
     fakes.github(open=[listed(commit="e" * 40)])
     clock = Clock()

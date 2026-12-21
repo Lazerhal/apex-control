@@ -435,7 +435,8 @@ async def test_a_file_too_large_goes_as_diff_only(fakes, monkeypatch):
     monkeypatch.setattr(grok_review, "MAX_FILE", 20)
     await grok_review.review(39)
     assert "FILE src/app.py" not in fakes.seen["prompt"]
-    assert "too large, so you only have their diff: src/app.py" in fakes.seen["prompt"]
+    # The only changed file is too large: no file goes whole, so it is a diff-only review
+    assert "You only get the diff." in fakes.seen["prompt"]
     assert "Diff only (too large to send whole): `src/app.py`" in fakes.comment
 
 
@@ -444,6 +445,18 @@ async def test_files_that_do_not_fit_beside_the_diff_go_as_diff_only(fakes, monk
     await grok_review.review(39)
     assert "FILE src/app.py" not in fakes.seen["prompt"]
     assert "Diff only (too large to send whole): `src/app.py`" in fakes.comment
+    # No file went whole, so neither Grok nor the comment says one did
+    assert "You only get the diff." in fakes.seen["prompt"]
+    assert "the whole of each changed file" not in fakes.seen["prompt"]
+    assert "which saw only the diff." in fakes.comment
+
+
+async def test_a_failed_search_is_an_error_not_no_match(fakes):
+    code = await grok_review.fetch_code(39, SHA)
+    assert await code.find("no_such_name_anywhere") == []
+    code.commit = "f" * 40  # not in the repo: git grep fails for another reason
+    with pytest.raises(ReviewError, match="git grep failed"):
+        await code.find("app")
 
 
 async def test_without_the_code_the_review_is_of_the_diff_only(fakes, monkeypatch):
