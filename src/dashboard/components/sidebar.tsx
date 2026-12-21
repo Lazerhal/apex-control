@@ -10,6 +10,7 @@ const NAV = [
   { href: '/dashboard/costs', label: 'Costs', icon: '◎' },
   { href: '/dashboard/findings', label: 'Findings', icon: '◉' },
   { href: '/dashboard/forge', label: 'Forge', icon: '⚒' },
+  { href: '/dashboard/approvals', label: 'Approvals', icon: '✓' },
 ];
 
 export default function Sidebar() {

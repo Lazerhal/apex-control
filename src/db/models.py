@@ -3,13 +3,14 @@ from datetime import datetime, date
 from sqlalchemy import (
     Column, String, Text, Boolean, Integer, BigInteger, Numeric, Float, LargeBinary, Unicode,
     DateTime, Date, ForeignKey, ARRAY, Enum as SAEnum,
-    UniqueConstraint, CheckConstraint, Index, text
+    UniqueConstraint, CheckConstraint, Index, Identity, text
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import enum
 from src.db.base import Base
+from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES, STATUSES as APPROVAL_STATUSES
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
 
 
@@ -384,25 +385,82 @@ class DocSyncState(Base):
 
 
 class ApprovalRequest(Base):
+    """Something APEX wants to do that Hunter decides on, or is told about. Rules and levels:
+    src/approval_rules.py."""
     __tablename__ = "approval_requests"
+    __table_args__ = (
+        CheckConstraint(f"status IN {sql_list(APPROVAL_STATUSES)}", name="ck_approval_requests_status"),
+        CheckConstraint(f"level IN {sql_list(APPROVAL_LEVELS)}", name="ck_approval_requests_level"),
+        CheckConstraint(f"outcome IS NULL OR outcome IN {sql_list(APPROVAL_OUTCOMES)}",
+                        name="ck_approval_requests_outcome"),
+        Index("idx_approval_requests_status_created", "status", "created_at"),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # The short reference, A-<number>, for Telegram and the dashboard
+    number = Column(Integer, Identity(), nullable=False, unique=True)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"))
     type = Column(String(50), nullable=False)
-    risk_level = Column(String(10), nullable=False)
+    level = Column(String(2), nullable=False, server_default="L2")
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=False)
     proposed_action = Column(JSONB, nullable=False)
     requested_by = Column(String(100), nullable=False)
-    status = Column(String(20), default="pending")
+    status = Column(String(20), nullable=False, server_default="pending")
     expires_at = Column(DateTime(timezone=True))
+    # Set once Austin has told Hunter about it, so a restart does not tell him again
     telegram_message_id = Column(String(100))
+    # dashboard:<username>, telegram, auto or the requester (a cancel)
+    decided_by = Column(String(100))
     responded_at = Column(DateTime(timezone=True))
     response_note = Column(Text)
+    # While awaiting_confirm: the code's hash, where it was asked for, and until when it works
+    confirm_code_hash = Column(String(64))
+    confirm_channel = Column(String(20))
+    confirm_expires_at = Column(DateTime(timezone=True))
+    # How to undo it, where it can be: shown with the L4 actions in the morning brief
+    undo = Column(Text)
+    # Once acted on: ok, failed or corrected (src/approval_rules.py OUTCOMES), and by whom
+    outcome = Column(String(10))
+    outcome_by = Column(String(100))
+    outcome_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     project = relationship("Project", back_populates="approval_requests")
+
+
+class ActionLevel(Base):
+    """A type's level once it has moved from the master plan's table (src/approval_rules.py),
+    and its clean runs in a row since its level last changed. No row: the table's level, no runs."""
+    __tablename__ = "action_levels"
+    __table_args__ = (
+        CheckConstraint(f"level IN {sql_list(APPROVAL_LEVELS)}", name="ck_action_levels_level"),
+    )
+
+    type = Column(String(50), primary_key=True)
+    level = Column(String(2), nullable=False)
+    clean_runs = Column(Integer, nullable=False, server_default="0")
+    # Set once Austin has offered to move it up, so it is offered once per level
+    offered_at = Column(DateTime(timezone=True))
+    changed_by = Column(String(100))
+    changed_at = Column(DateTime(timezone=True))
+    reason = Column(Text)
+
+
+class ControlState(Base):
+    """APEX-wide switches, one row (id 1). paused: /pause in Telegram or Pause on the dashboard.
+
+    While paused the Forge worker starts no new build, the overnight batch does not run and no
+    approval request is approved automatically. Work already running finishes."""
+    __tablename__ = "control_state"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_control_state_one_row"),)
+
+    id = Column(Integer, primary_key=True, default=1)
+    paused = Column(Boolean, nullable=False, server_default=text("false"))
+    reason = Column(Text)
+    changed_by = Column(String(100))
+    changed_at = Column(DateTime(timezone=True))
 
 
 class MachineState(Base):

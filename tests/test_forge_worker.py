@@ -1662,6 +1662,26 @@ async def test_claim_skips_a_request_someone_else_has_locked(client, apx, worker
     assert (await cr_row(db, "APX-1"))["status"] == "queued"
 
 
+async def test_claim_waits_while_apex_is_paused(client, apx, worker, db, caplog):
+    await new_cr(client, text="one")
+    assert (await client.post("/api/control/pause")).status_code == 200
+    caplog.set_level("INFO")
+    assert await worker.claim() is None
+    assert await worker.claim() is None
+    assert (await cr_row(db))["status"] == "queued"
+    assert caplog.text.count("APEX is paused") == 1
+    assert (await client.post("/api/control/resume")).status_code == 200
+    job = await worker.claim()
+    assert job.key == "APX-1" and "APEX resumed" in caplog.text
+
+
+async def test_claim_makes_the_pause_row_to_hold_it(client, apx, worker, db):
+    await db.execute("delete from control_state")
+    await new_cr(client, text="one")
+    assert (await worker.claim()).key == "APX-1"
+    assert await db.fetchval("select paused from control_state where id = 1") is False
+
+
 async def test_run_forever_keeps_going_after_a_poll_error(worker, monkeypatch):
     calls = []
 

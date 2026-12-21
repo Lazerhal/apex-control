@@ -16,9 +16,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from src.db.models import ChangeRequest, Handoff, ModelRun, Project
+from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
 from src.forge_worker import lite
@@ -127,6 +128,7 @@ class Worker:
         self.engine = engine
         self.sessions = async_sessionmaker(engine, expire_on_commit=False)
         self.recovered = False
+        self.paused = False  # whether the last claim found APEX paused (/pause), to log changes once
         self.cleanup_problems: dict[str, str] = {}  # key -> why its cleanup last failed
         self.cleanup_retry_at: dict[str, float] = {}  # key -> time.monotonic() to try again
 
@@ -450,8 +452,23 @@ class Worker:
             await self.event("forge.job_failed", job, "error", error=cr.error)
 
     async def claim(self) -> Job | None:
-        """Moves the oldest queued request to building, or to failed if its model is not supported."""
+        """Moves the oldest queued request to building, or to failed if its model is not supported.
+        Nothing while APEX is paused (/pause): queued requests wait for /resume."""
         async with self.sessions() as session:
+            # Held until the claim commits: a /pause at the same moment waits for it, so no
+            # build starts after a pause it missed. The row is made first, as /pause makes it,
+            # so there is always a row to hold
+            await session.execute(pg_insert(ControlState).values(id=1, paused=False)
+                                  .on_conflict_do_nothing(index_elements=["id"]))
+            paused = bool((await session.execute(
+                select(ControlState.paused).where(ControlState.id == 1)
+                .with_for_update(read=True))).scalar_one_or_none())
+            if paused != self.paused:
+                self.paused = paused
+                logger.info("APEX is paused: no new builds until /resume" if paused
+                            else "APEX resumed: building queued requests again")
+            if paused:
+                return None
             row = (await session.execute(
                 select(ChangeRequest, Project)
                 .join(Project, Project.id == ChangeRequest.project_id)

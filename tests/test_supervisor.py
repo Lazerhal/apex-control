@@ -272,6 +272,13 @@ async def test_stuck_queue(world, add_request):
     assert "private text" not in text
 
 
+async def test_a_paused_queue_is_not_stuck(world, add_request, db):
+    await add_request(1, "queued", supervisor.QUEUED_MAX_MINUTES + 1)
+    await db.execute("insert into control_state (id, paused) values (1, true) "
+                     "on conflict (id) do update set paused = true")
+    assert await world.round() == []
+
+
 async def test_the_next_stuck_request_is_told_too(world, add_request, db):
     await add_request(1, "queued", 60)
     await add_request(2, "queued", 50)

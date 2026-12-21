@@ -4,11 +4,14 @@ export class ApiError extends Error {
   status: number;
   // Seconds the server asked the client to wait (Retry-After), if it said
   retryAfter: number | null;
-  constructor(status: number, retryAfter: number | null = null) {
+  // The API's own explanation (its "detail"), when it gave one as text
+  detail: string | null;
+  constructor(status: number, retryAfter: number | null = null, detail: string | null = null) {
     super(`API error: ${status}`);
     this.name = 'ApiError';
     this.status = status;
     this.retryAfter = retryAfter;
+    this.detail = detail;
   }
 }
 
@@ -31,7 +34,14 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
       }
     }
     const header = Number(res.headers.get('retry-after'));
-    throw new ApiError(res.status, Number.isFinite(header) && header > 0 ? header : null);
+    let detail: string | null = null;
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === 'string') detail = body.detail;
+    } catch {
+      // not JSON: no detail
+    }
+    throw new ApiError(res.status, Number.isFinite(header) && header > 0 ? header : null, detail);
   }
   return res.json();
 }

@@ -2,6 +2,8 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Fie
 from typing import Annotated, Literal, Optional
 from datetime import datetime
 from src.db.models import ProjectStage, ProjectType
+from src.approval_rules import (LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES,
+                                STATUSES as APPROVAL_STATUSES, TYPE_PATTERN as APPROVAL_TYPE_PATTERN)
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN
 import math
 import uuid
@@ -434,6 +436,149 @@ class HermesChatResponse(BaseModel):
 
 class MessageResponse(BaseModel):
     message: str
+
+# ── Approvals ─────────────────────────────────────────────────────
+
+ApprovalStatus = Literal[APPROVAL_STATUSES]
+ApprovalLevel = Literal[APPROVAL_LEVELS]
+ApprovalOutcome = Literal[APPROVAL_OUTCOMES]
+
+
+def _not_blank(value):
+    if value is not None and not value.strip():
+        raise ValueError("cannot be blank")
+    return value
+
+
+class ApprovalCreate(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Its type sets its level (src/approval_rules.py ACTION_LEVELS)
+    type: str = Field(min_length=1, max_length=50, pattern=APPROVAL_TYPE_PATTERN)
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=20_000)
+    # What will be done once approved: shown on the dashboard, read by whoever asked
+    proposed_action: dict = Field(default_factory=dict)
+    # The part of APEX asking, e.g. sentinel or forge
+    requested_by: str = Field(min_length=1, max_length=100)
+    project: Optional[ProjectKeyRef] = None
+    expires_in_minutes: Optional[int] = Field(default=None, ge=1, le=60 * 24 * 30)
+    # At most this level: a requester may ask for more of Hunter than its type needs, never less
+    max_level: Optional[ApprovalLevel] = None
+    # How to undo it, where it can be: shown with automatic (L4) actions in the morning brief
+    undo: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("title", "description", "requested_by")
+    @classmethod
+    def not_blank(cls, value):
+        return _not_blank(value)
+
+    @field_validator("proposed_action")
+    @classmethod
+    def small_enough(cls, value):
+        if _depth(value) > MAX_PAYLOAD_DEPTH:
+            raise ValueError(f"must be nested at most {MAX_PAYLOAD_DEPTH} levels deep")
+        return value
+
+
+def _depth(value) -> int:
+    depth, pending = 0, [(value, 1)]
+    while pending:
+        item, level = pending.pop()
+        depth = max(depth, level)
+        if isinstance(item, dict):
+            pending.extend((v, level + 1) for v in item.values())
+        elif isinstance(item, list):
+            pending.extend((v, level + 1) for v in item)
+    return depth
+
+
+class ApprovalDecision(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: Optional[str] = Field(default=None, max_length=2_000)
+
+
+class ApprovalConfirm(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=20)
+
+
+class ApprovalNotified(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: str = Field(min_length=1, max_length=100)
+
+
+class ApprovalResponse(BaseModel):
+    id: uuid.UUID
+    number: int
+    key: str
+    project_id: Optional[uuid.UUID]
+    project_key: Optional[str]
+    type: str
+    level: str
+    title: str
+    description: str
+    proposed_action: dict
+    undo: Optional[str]
+    outcome: Optional[str]
+    outcome_at: Optional[datetime]
+    requested_by: str
+    status: str
+    expires_at: Optional[datetime]
+    telegram_message_id: Optional[str]
+    decided_by: Optional[str]
+    responded_at: Optional[datetime]
+    response_note: Optional[str]
+    confirm_expires_at: Optional[datetime]
+    created_at: datetime
+    updated_at: datetime
+    # Whether the requester may now carry it out: approved, and not an L1 (Hunter acts on those)
+    apex_may_act: bool
+
+
+class ApprovalDecisionResponse(ApprovalResponse):
+    # Only in the answer to an approve that needs confirming: the code to send back within
+    # confirm_expires_at. It is never stored or shown again
+    confirm_code: Optional[str] = None
+
+
+class ApprovalOutcomeReport(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # ok counts towards moving the type up; failed or corrected drops it back one level
+    outcome: ApprovalOutcome
+
+
+class ActionLevelResponse(BaseModel):
+    type: str
+    level: str
+    level_name: str
+    # The master plan's level, and whether it may ever move up
+    table_level: str
+    fixed: bool
+    clean_runs: int
+    promote_after: int
+    changed_by: Optional[str]
+    changed_at: Optional[datetime]
+    reason: Optional[str]
+
+
+class PauseRequest(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class ControlResponse(BaseModel):
+    paused: bool
+    reason: Optional[str]
+    changed_by: Optional[str]
+    changed_at: Optional[datetime]
+    # False when the switch was already where it was asked to be
+    changed: Optional[bool] = None
 
 
 # ── Costs page (GET /api/costs) ──────────────────────────────────
