@@ -124,6 +124,7 @@ pause - Pause APEX: no new builds, no overnight batch, nothing approved automati
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
 mode - Machine mode: /mode, or /mode normal, quiet, covert or high
+ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
@@ -458,6 +459,67 @@ approval notice is the message. A message that could not be sent is tried again 
 `MACHINE_MONITOR=false` turns the readings off, `MACHINE_ALERTS=false` only the alerts. When
 `nvidia-smi` is there but fails, or a message can't be sent, the job counts as failed and the
 supervisor says so; the other readings are still saved.
+
+## UPS and the safe shutdown
+
+`src/machine/power.py` watches the UPS (the APC Smart-UPS SMART1500RM2UN) every 15 seconds (the
+`ups-watch` job), keeps the power event log, and after a power loss shuts the PC down safely.
+Reading the UPS is `src/machine/ups.py`; it is off until `UPS_SOURCE` says where to read it:
+
+| `UPS_SOURCE` | Where the UPS's state comes from |
+| --- | --- |
+| `off` (default) | nowhere: nothing is watched |
+| `morpheus` | the UPS on USB to Windows, which sees it as a battery: the Windows agent's `ups.*` readings, once a minute |
+| `nut` | a NUT `upsd` (`usbhid-ups` driver) on `UPS_HOST:UPS_PORT` (3493), UPS `UPS_NAME` |
+| `apcupsd` | apcupsd's network server on `UPS_HOST:UPS_PORT` (3551), as `apcaccess` reads it |
+
+`UPS_HOST` may only be this PC (127.0.0.1, or the Windows host on WSL's network), checked at start
+and before each read: a false "on battery" could shut the PC down. Neither daemon needs a login.
+
+When mains goes, Austin says so at once, with the charge, the runtime and the time APEX will shut
+down: the cancel window, `UPS_CANCEL_MINUTES` (5). `/ups cancel` in Austin, or Cancel shutdown on
+the Machine page, stops it for this outage (owner only); mains coming back stops it too. At the
+window's end, still on battery, APEX files a `machine.ups_shutdown` approval request, the master
+plan's one automatic shutdown (L4): approved at once, unless APEX is paused or the type was
+dropped after a failure, when it waits for `/approve` like any other. Then the flow runs:
+
+1. Pause APEX (`/pause`: no new builds, nothing approved automatically) and hold all GPU work
+   (a `ups` hold).
+2. Save each project's markdown documents (a Scribe sync).
+3. Stop the containers of the compose projects in `UPS_STOP_PROJECTS` (hermes, langfuse,
+   litellm, searxng). APEX's own Postgres is never stopped: APEX needs it until the end. Which
+   containers it stopped is noted in `UPS_STATE_DIR` first, since their restart policy would
+   keep them down after the reboot.
+4. Ask the Windows agent to shut Windows down (its `ups_shutdown` action, in 60 seconds). The
+   agent does it only while Windows itself sees the PC on the UPS's battery.
+
+A step that fails is logged and the next one still runs. If Windows wasn't shut down, APEX starts
+the containers again, stays paused and says what failed; the outcome counts against the type
+(it drops to L3, and from then on the shutdown waits for your OK), unless the agent couldn't be
+reached or power came back at the last moment. When APEX runs again after the shutdown, it starts
+the stopped containers and tells you; it stays paused until `/resume`.
+
+A battery at `UPS_CRITICAL_CHARGE_PCT` (30%) or `UPS_CRITICAL_RUNTIME_MIN` (8 minutes), or one the
+UPS says is low, starts the flow at once, even after a cancel: the PC would lose power anyway.
+No reading for 2 minutes is a lost signal, told once; a countdown already going on goes on.
+
+`UPS_SHUTDOWN=false` (the default) logs and tells, and never shuts down: turn it on once the drill
+has passed. `GET /api/machine/power` gives the settings, the last reading, the outage and flow,
+the event log and any containers waiting to start; the Machine page's Power section shows it.
+
+    .venv/bin/python -m src.machine.power status
+    .venv/bin/python -m src.machine.power drill                  # simulated power loss, dry
+    .venv/bin/python -m src.machine.power drill --cancel-minutes 1
+    .venv/bin/python -m src.machine.power drill --real --confirm "shut down"   # the real steps
+
+The drill runs a simulated power loss (a UPS on battery, draining) through the real watch, with
+Austin's real messages, each starting "Drill:". Dry, it files no request and pauses, stops and
+shuts down nothing, and `/ups cancel` ends it. `--real` files the request and runs the real
+steps; the agent then shuts Windows down only if the UPS really is on battery, so with the UPS on
+mains it ends at the agent's refusal (APEX starts the containers again and stays paused: `/resume`
+after). The full test is a real one: the UPS unplugged from the wall, with `UPS_SHUTDOWN=true` and
+a short `UPS_CANCEL_MINUTES`. The drill refuses to start during a real outage, and the job takes
+no round while it runs.
 
 ## Grok review
 

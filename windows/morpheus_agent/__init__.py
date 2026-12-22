@@ -8,11 +8,12 @@ It runs as its own Windows service and does three things:
   so the GPU broker keeps local model work off the GPU.
 - It takes a small, fixed list of actions from APEX Core (ALLOWED in actions.py): switch the
   Windows power plan, set the display timeout, switch the Fan Control config, load an OpenRGB
-  profile, and report the UPS's state. Anything else is refused and logged. Only a caller with
-  the key, from an allowed address (localhost by default), is heard.
+  profile, report the UPS's state, and, as the last step of APEX's UPS-safe shutdown, shut
+  Windows down while it sees the PC on the UPS's battery itself. Anything else is refused and
+  logged. Only a caller with the key, from an allowed address (localhost by default), is heard.
 
 It uses only the Python standard library, plus pywin32 for the Windows service itself, so the
 same code is tested in APEX's CI on Linux. Setup and removal: README.md in this folder.
 """
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"

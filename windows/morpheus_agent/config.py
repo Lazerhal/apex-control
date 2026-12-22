@@ -35,6 +35,9 @@ class Config:
     drive_letters: dict[str, str] = field(default_factory=dict)
     ignore_fans: tuple[str, ...] = ()
     ups: bool = True
+    # How long Windows waits after APEX's safe shutdown asks it (ups_shutdown), for Austin's
+    # message and the last writes
+    ups_shutdown_seconds: int = 60
     power_plans: dict[str, str] = field(default_factory=dict)
     display_timeout_max_minutes: int = 240
     fan_control_exe: str = ""
@@ -133,7 +136,7 @@ def parse(raw: dict, key: str) -> Config:
         raise ConfigError("the settings file must hold one JSON object")
     known = {"apex_url", "key_file", "listen_host", "listen_port", "allowed_clients",
              "readings_every_seconds", "lhm_url", "drive_letters", "ignore_fans", "ups",
-             "power_plans", "display_timeout_max_minutes", "fan_control", "openrgb", "games",
+             "ups_shutdown_seconds", "power_plans", "display_timeout_max_minutes", "fan_control", "openrgb", "games",
              "log_dir"}
     if unknown := sorted(set(raw) - known - {k for k in raw if k.startswith("_")}):
         raise ConfigError(f"unknown settings: {', '.join(unknown)}")
@@ -198,6 +201,7 @@ def parse(raw: dict, key: str) -> Config:
         drive_letters={k: v.lower() for k, v in letters.items()},
         ignore_fans=_strings(raw.get("ignore_fans", []), "ignore_fans"),
         ups=ups,
+        ups_shutdown_seconds=_int(raw, "ups_shutdown_seconds", 60, 10, 600),
         power_plans=_choices(raw.get("power_plans", {}), "power_plans", _guid),
         display_timeout_max_minutes=_int(raw, "display_timeout_max_minutes", 240, 1, 600),
         fan_control_exe=fan_exe if fan_configs else "",

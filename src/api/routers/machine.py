@@ -1,6 +1,7 @@
 """The Machine page's data: the latest readings, their history, alerts, and readings sent in by
 the Windows side. How they are taken and kept: src/machine. Also the Windows agent (Morpheus):
-whether APEX reaches it, and asking it for an action (src/machine/morpheus.py).
+whether APEX reaches it, and asking it for an action (src/machine/morpheus.py). And the UPS
+watch: the power event log, and Hunter's cancel of a safe shutdown (src/machine/power.py).
 """
 from datetime import timedelta
 
@@ -15,10 +16,11 @@ from src.api.schemas import (
     MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
     MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
     MachineModeIn, MachineModes, MachineSourceState, MorpheusActionFiled, MorpheusActionIn,
-    MorpheusStatus)
-from src.db.models import MachineAlert
+    MorpheusStatus, PowerNow, PowerSettings, PowerStatus)
+from src.config import get_settings
+from src.db.models import ApprovalRequest, MachineAlert
 from src.db.session import get_db
-from src.machine import alerts, modes, morpheus, store, windows
+from src.machine import alerts, modes, morpheus, power, store, windows
 from src.machine.sensors import SOURCES, unit_of
 
 router = APIRouter(prefix="/api/machine", tags=["machine"])
@@ -156,6 +158,48 @@ async def ask_mode(data: MachineModeIn, request: Request,
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
                                status=req.status, outcome=req.outcome)
+
+
+async def _power_status(db: AsyncSession) -> PowerStatus:
+    settings = get_settings()
+    st = await power.state(db)
+    events = await power.recent_events(db)
+    key = None
+    if st.request_id is not None:
+        number = await db.scalar(select(ApprovalRequest.number)
+                                 .where(ApprovalRequest.id == st.request_id))
+        key = approval_rules.key(number) if number is not None else None
+    await db.commit()
+    return PowerStatus(
+        settings=PowerSettings(source=settings.ups_source, shutdown=settings.ups_shutdown,
+                               cancel_minutes=settings.ups_cancel_minutes,
+                               critical_charge_pct=settings.ups_critical_charge_pct,
+                               critical_runtime_min=settings.ups_critical_runtime_min,
+                               stop_projects=settings.ups_stop_project_list),
+        now=PowerNow.model_validate(st).model_copy(update={"request_key": key}),
+        events=list(events), stopped_containers=power.read_stopped())
+
+
+@router.get("/power", response_model=PowerStatus)
+async def power_status(db: AsyncSession = Depends(get_db)):
+    """The UPS watch: its settings, the UPS's last reading, the outage going on and how far the
+    safe-shutdown flow got, the power event log (newest first) and the containers waiting to be
+    started again."""
+    return await _power_status(db)
+
+
+@router.post("/power/cancel", response_model=PowerStatus)
+async def power_cancel(request: Request, user: dict = Depends(get_current_user_or_bot),
+                       db: AsyncSession = Depends(get_db)):
+    """Hunter stops the safe shutdown for this outage (/ups cancel), while the cancel window
+    runs or its request waits. Owner only: anyone else stopping it could leave the PC to lose
+    power hard. A battery that gets low still starts it."""
+    actor, _ = owner(request, user)
+    try:
+        await power.cancel(db, actor)
+    except power.CannotCancel as e:
+        raise HTTPException(status_code=409, detail=str(e)) from None
+    return await _power_status(db)
 
 
 @agent_router.post("/readings", response_model=MachineReadingsStored, status_code=201)
