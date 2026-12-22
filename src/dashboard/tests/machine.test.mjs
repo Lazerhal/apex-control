@@ -1,0 +1,243 @@
+// Tests for lib/machine.ts: the Machine page's sensor names, values, alert rules and charts.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const modulePath = fileURLToPath(new URL('../lib/machine.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const m = compiled.exports;
+
+// The API's own figures, read from its source, so the page cannot drift from them
+const py = path => readFileSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), 'utf8');
+const router = py('api/routers/machine.py');
+const store = py('machine/store.py');
+const sensorsPy = py('machine/sensors.py');
+const alertsPy = py('machine/alerts.py');
+const windowsPy = py('machine/windows.py');
+
+// The alert rules as GET /api/machine/rules gives them (rules_summary in alerts.py)
+const unitOf = sensor => {
+  const last = sensor.split('.').pop();
+  for (const [end, unit] of [['_pct', '%'], ['_c', '°C'], ['_mb', 'MB'], ['_gb', 'GB'], ['_w', 'W'], ['_rpm', 'rpm']]) {
+    if (last.endsWith(end) || last === end.slice(1)) return unit;
+  }
+  return '';
+};
+const RULES = [...alertsPy.matchAll(/Rule\("([^"]+)", "([^"]+)", "([^"]+)", over=([\d.]+), clear=([\d.]+), minutes=(\d+)/g)]
+  .map(([, id, sensors, label, over, clear, minutes]) => ({
+    id, sensors, label, over: Number(over), clear: Number(clear), minutes: Number(minutes), severity: 'warning', unit: unitOf(sensors),
+  }));
+
+const point = (iso, avg, extra = {}) => ({ start: iso, avg, min: avg, max: avg, ...extra });
+const at = minutes => new Date(Date.UTC(2026, 11, 21, 12, 0) + minutes * 60_000).toISOString();
+
+describe('the API it reads', () => {
+  test('ranges stay inside what the history API takes', () => {
+    const days = Number(store.match(/^HOURLY_DAYS = (\d+)/m)[1]);
+    assert.match(router, /^MAX_HOURS = store\.HOURLY_DAYS \* 24$/m);
+    for (const r of m.RANGES) {
+      assert.ok(r.hours >= 1 && r.hours <= days * 24, `${r.label} is outside 1 to ${days * 24} hours`);
+    }
+    assert.equal(Math.max(...m.RANGES.map(r => r.hours)), days * 24);
+  });
+  test('asks for no more sensors at once than the API takes', () => {
+    assert.equal(m.MAX_HISTORY_SENSORS, Number(router.match(/^MAX_SENSORS = (\d+)/m)[1]));
+    const many = Array.from({ length: 30 }, (_, i) => `fan.f${i}.rpm`);
+    const q = new URLSearchParams(m.historyQuery(many, 24).slice(1));
+    assert.equal(q.getAll('sensor').length, m.MAX_HISTORY_SENSORS);
+    assert.equal(q.get('hours'), '24');
+  });
+  test('names every source the API reports', () => {
+    const sources = [...sensorsPy.match(/^SOURCES = \(([^)]*)\)/m)[1].matchAll(/"([^"]+)"/g)].map(x => x[1]);
+    assert.deepEqual(Object.keys(m.SOURCE_LABELS).sort(), sources.sort());
+  });
+  test('read every alert rule', () => {
+    const count = (alertsPy.match(/^\s+Rule\(/gm) || []).length;
+    assert.ok(count > 0);
+    assert.equal(RULES.length, count);
+  });
+});
+
+describe('sensor names', () => {
+  test('gives each of APEX\'s own sensors a group and a name', () => {
+    for (const [sensor, group, label] of [
+      ['gpu0.util_pct', 'gpu', 'GPU 0 use'],
+      ['gpu0.vram_used_pct', 'gpu', 'GPU 0 VRAM used'],
+      ['gpu1.temp_c', 'gpu', 'GPU 1 temperature'],
+      ['cpu.util_pct', 'cpu', 'WSL CPU use'],
+      ['mem.used_pct', 'memory', 'WSL memory used'],
+      ['swap.used_pct', 'memory', 'WSL swap used'],
+      ['disk.root.used_pct', 'disks', '/ used'],
+      ['disk.mnt_f.free_gb', 'disks', '/mnt/f free'],
+    ]) assert.deepEqual(m.describeSensor(sensor), { group, label }, sensor);
+  });
+  test('has a place for every sensor the Windows agent will send', () => {
+    const block = windowsPy.match(/^EXPECTED = \{([\s\S]*?)^\}/m);
+    assert.ok(block, 'EXPECTED not found in src/machine/windows.py');
+    const names = [...block[1].matchAll(/^\s+"([^"]+)":/gm)].map(x => x[1].replace('<name>', 'cpu_fan_1').replace('<letter>', 'c'));
+    assert.ok(names.length >= 5);
+    for (const name of names) assert.notEqual(m.describeSensor(name).group, 'other', name);
+    assert.deepEqual(m.describeSensor('fan.cpu_fan_1.rpm'), { group: 'fans', label: 'cpu fan 1' });
+    assert.deepEqual(m.describeSensor('drive.c.temp_c'), { group: 'temps', label: 'Drive C' });
+    assert.equal(m.describeSensor('gpu0.fan.rpm').label, 'GPU 0 fan speed');
+  });
+  test('keeps anything else as it came', () => {
+    assert.deepEqual(m.describeSensor('psu.out_w'), { group: 'other', label: 'psu.out_w' });
+  });
+  test('shows amounts under their percentage, not on their own', () => {
+    const r = (sensor, value) => ({ sensor, value, unit: '', source: 'linux', taken_at: at(0) });
+    const all = [r('gpu0.vram_used_pct', 81), r('gpu0.vram_used_mb', 13312), r('gpu0.vram_total_mb', 16384),
+      r('mem.used_pct', 70), r('mem.used_mb', 700), r('mem.total_mb', 1000), r('disk.root.used_pct', 41), r('disk.root.free_gb', 580)];
+    const shown = m.groupReadings(all).flatMap(g => g.readings.map(x => x.sensor));
+    assert.deepEqual(shown, ['gpu0.vram_used_pct', 'mem.used_pct', 'disk.root.used_pct']);
+    assert.equal(m.detailOf('gpu0.vram_used_pct', all), '13.0 GB of 16.0 GB');
+    assert.equal(m.detailOf('mem.used_pct', all), '700 MB of 1000 MB');
+    assert.equal(m.detailOf('disk.root.used_pct', all), '580 GB free');
+    assert.equal(m.detailOf('cpu.util_pct', all), null);
+    // With no percentage, the amount still shows on its own
+    assert.deepEqual(m.groupReadings([r('gpu0.vram_used_mb', 1)]).flatMap(g => g.readings.map(x => x.sensor)), ['gpu0.vram_used_mb']);
+  });
+  test('groups readings in the page order, the main figures first', () => {
+    const r = sensor => ({ sensor, value: 1, unit: '', source: 'linux', taken_at: at(0) });
+    const groups = m.groupReadings([r('disk.root.used_pct'), r('mem.used_pct'), r('gpu0.temp_c'), r('gpu0.util_pct'), r('cpu.load_1m'), r('cpu.util_pct')]);
+    assert.deepEqual(groups.map(g => g.group), ['gpu', 'cpu', 'memory', 'disks']);
+    assert.deepEqual(groups[0].readings.map(x => x.sensor), ['gpu0.util_pct', 'gpu0.temp_c']);
+    assert.deepEqual(groups[1].readings.map(x => x.sensor), ['cpu.util_pct', 'cpu.load_1m']);
+  });
+});
+
+describe('values', () => {
+  test('writes values as Austin\'s alerts do', () => {
+    assert.equal(m.fmtValue(61.53, '°C'), '61.5°C');
+    assert.equal(m.fmtValue(97, '%'), '97%');
+    assert.equal(m.fmtValue(980, 'rpm'), '980 rpm');
+    assert.equal(m.fmtValue(123.4, 'W'), '123 W');
+    assert.equal(m.fmtValue(2.5, ''), '2.5');
+    assert.equal(m.fmtValue(-0.02, '°C'), '0.0°C');
+    assert.equal(m.fmtValue(-3, '°C'), '-3°C');
+  });
+  test('shows large MB figures in GB, and nothing as a dash', () => {
+    assert.equal(m.fmtValue(16384, 'MB'), '16.0 GB');
+    assert.equal(m.fmtValue(512, 'MB'), '512 MB');
+    assert.equal(m.fmtValue(null, '%'), '—');
+    assert.equal(m.fmtValue(NaN, '%'), '—');
+  });
+  test('says how long ago and how long', () => {
+    const now = Date.parse(at(0));
+    assert.equal(m.ago(null, now), 'never');
+    assert.equal(m.ago(at(-0.5), now), 'just now');
+    assert.equal(m.ago(at(-5), now), '5m ago');
+    assert.equal(m.ago(at(-180), now), '3h ago');
+    assert.equal(m.ago(at(-60 * 72), now), '3d ago');
+    assert.equal(m.lasted(at(0), at(1)), '1 minute');
+    assert.equal(m.lasted(at(0), at(12)), '12 minutes');
+    assert.equal(m.lasted(at(0), at(210)), '3.5 hours');
+    assert.equal(m.lasted(at(0), null, Date.parse(at(60 * 72))), '3.0 days');
+  });
+});
+
+describe('alert rules', () => {
+  test('finds the rule that watches a sensor, as alerts.py does', () => {
+    assert.equal(m.ruleFor('gpu0.temp_c', RULES).id, 'gpu_temp');
+    assert.equal(m.ruleFor('disk.mnt_f.used_pct', RULES).id, 'disk_full');
+    assert.equal(m.ruleFor('disk.mnt.f.used_pct', RULES), null, '* is one name part');
+    assert.equal(m.ruleFor('gpu0.util_pct', RULES), null);
+  });
+  test('names a rule for one sensor and for all it watches', () => {
+    const gpu = RULES.find(r => r.id === 'gpu_temp');
+    const disk = RULES.find(r => r.id === 'disk_full');
+    assert.equal(m.ruleName(gpu, 'gpu0.temp_c'), 'GPU 0 temperature');
+    assert.equal(m.ruleName(disk, 'disk.mnt_f.used_pct'), 'Disk mnt f');
+    assert.equal(m.ruleTitle(gpu), 'GPU temperature');
+    assert.equal(m.ruleTitle(disk), 'Disk');
+    assert.equal(m.ruleTitle(RULES.find(r => r.id === 'cpu_temp')), 'CPU temperature');
+  });
+  test('tells over, near and fine apart', () => {
+    const rule = RULES.find(r => r.id === 'gpu_temp'); // over 85, clear 78
+    assert.equal(m.levelOf(86, rule), 'over');
+    assert.equal(m.levelOf(85, rule), 'near');
+    assert.equal(m.levelOf(79, rule), 'near');
+    assert.equal(m.levelOf(78, rule), 'ok');
+    assert.equal(m.levelOf(500, null), 'ok');
+  });
+  test('lists open alerts first, then newest', () => {
+    const a = (id, started, ended = null, why = null) => ({ id, rule: 'gpu_temp', sensor: 'gpu0.temp_c', severity: 'warning', threshold: 85, value: 90, peak: 91, started_at: at(started), ended_at: ended === null ? null : at(ended), ended_why: why });
+    const sorted = m.sortAlerts([a('old', -100, -90, 'clear'), a('open', -200), a('new', -10, -5, 'stale')]);
+    assert.deepEqual(sorted.map(x => x.id), ['open', 'new', 'old']);
+    assert.equal(m.alertState(sorted[0]), 'open');
+    assert.equal(m.alertState(sorted[1]), 'ended: no readings');
+    assert.equal(m.alertState(sorted[2]), 'ended: back under');
+    assert.equal(m.alertTitle(sorted[0], RULES), 'GPU 0 temperature');
+  });
+});
+
+describe('charts', () => {
+  test('makes a chart for each kind of sensor there is, and none for the rest', () => {
+    const charts = m.chartsFor(['gpu0.util_pct', 'gpu0.vram_used_pct', 'gpu0.vram_used_mb', 'gpu0.temp_c', 'cpu.util_pct', 'cpu.load_1m', 'mem.used_pct', 'disk.root.used_pct', 'disk.root.free_gb']);
+    assert.deepEqual(charts.map(c => c.id), ['gpu', 'temps', 'cpu', 'memory', 'disks']);
+    assert.deepEqual(charts[0].sensors, ['gpu0.util_pct', 'gpu0.vram_used_pct']);
+    for (const c of charts) assert.ok(c.sensors.every(s => m.describeSensor(s)), c.id);
+  });
+  test('splits a chart with more lines than it has colours', () => {
+    const fans = Array.from({ length: 6 }, (_, i) => `fan.f${i}.rpm`);
+    const charts = m.chartsFor(fans);
+    assert.deepEqual(charts.map(c => [c.id, c.title, c.sensors.length]), [['fans', 'Fans', 4], ['fans-2', 'Fans (2)', 2]]);
+    assert.equal(m.LINE_COLORS.length, m.MAX_LINES);
+  });
+  test('puts the Windows agent\'s temperatures with the GPU\'s', () => {
+    const charts = m.chartsFor(['gpu0.temp_c', 'cpu.temp_c', 'board.temp_c', 'gpu0.hotspot_c']);
+    assert.deepEqual(charts.map(c => c.id), ['temps']);
+    assert.deepEqual(charts[0].sensors, ['gpu0.temp_c', 'gpu0.hotspot_c', 'cpu.temp_c', 'board.temp_c']);
+  });
+  test('breaks a line where readings stopped', () => {
+    const pts = [point(at(0), 1), point(at(1), 1), point(at(2), 1), point(at(30), 1), point(at(31), 1)];
+    assert.deepEqual(m.runsOf(pts, 60).map(r => r.length), [3, 2]);
+    assert.deepEqual(m.runsOf([], 60), []);
+  });
+  test('picks a y range from 0 to a round number, 0 to 100 for percentages', () => {
+    const s = (vals) => [{ sensor: 'x', unit: '°C', points: vals.map((v, i) => point(at(i), v)) }];
+    assert.deepEqual(m.yDomain(s([40, 72]), '%'), [0, 100]);
+    assert.deepEqual(m.yDomain(s([40, 72]), '°C'), [0, 80]);
+    assert.deepEqual(m.yDomain(s([40, 72]), '°C', [85]), [0, 100]);
+    assert.deepEqual(m.yDomain(s([400, 980]), 'rpm'), [0, 1200]);
+    assert.deepEqual(m.yDomain(s([-3, 5]), '°C'), [-3, 6]);
+    assert.deepEqual(m.yDomain([], 'W'), [0, 1]);
+    assert.equal(m.niceCeil(1029), 1200);
+    assert.equal(m.niceCeil(210), 250);
+    assert.equal(m.niceCeil(0.3), 0.3);
+    assert.equal(m.niceCeil(0.7), 0.8);
+  });
+  test('finds the nearest point to a moment', () => {
+    const pts = [point(at(0), 1), point(at(10), 2), point(at(20), 3)];
+    assert.equal(m.nearestPoint(pts, Date.parse(at(4))).avg, 1);
+    assert.equal(m.nearestPoint(pts, Date.parse(at(6))).avg, 2);
+    assert.equal(m.nearestPoint(pts, Date.parse(at(99))).avg, 3);
+    assert.equal(m.nearestPoint(pts, Date.parse(at(-99))).avg, 1);
+    assert.equal(m.nearestPoint([pts[0]], Date.parse(at(5))).avg, 1);
+    assert.equal(m.nearestPoint([], 0), null);
+  });
+  test('draws each alert limit once', () => {
+    const limits = m.chartLimits(['gpu0.temp_c', 'gpu1.temp_c', 'cpu.temp_c', 'board.temp_c'], RULES);
+    assert.deepEqual(limits.map(l => l.over), [85, 90]);
+    assert.equal(limits[0].label, 'alert over 85°C');
+  });
+  test('sums up a series', () => {
+    assert.deepEqual(m.summarize([point(at(0), 2, { min: 1, max: 3 }), point(at(1), 4, { min: 4, max: 9 })]), { min: 1, avg: 3, max: 9 });
+    assert.equal(m.summarize([]), null);
+  });
+  test('labels time by the range', () => {
+    const t = Date.parse('2026-12-21T18:30:00Z');
+    assert.equal(m.timeLabel(t, 24, 'America/Chicago'), '12:30 PM');
+    assert.equal(m.timeLabel(t, 168, 'America/Chicago'), 'Mon 12 PM');
+    assert.equal(m.timeLabel(t, 720, 'America/Chicago'), 'Dec 21');
+    assert.deepEqual(m.timeTicks(0, 100, 4), [0, 25, 50, 75, 100]);
+  });
+});

@@ -1,0 +1,539 @@
+'use client';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { apiFetch } from '@/lib/api';
+import {
+  type Chart,
+  type GpuStatus,
+  type MachineAlert,
+  type MachineHistory,
+  type MachineNow,
+  type MachineRule,
+  type MachineSeries,
+  GROUP_LABELS,
+  LEVEL_STYLE,
+  LINE_COLORS,
+  RANGES,
+  SOURCE_LABELS,
+  ago,
+  alertState,
+  alertTitle,
+  chartLimits,
+  chartsFor,
+  describeSensor,
+  detailOf,
+  fmtValue,
+  groupReadings,
+  historyQuery,
+  lasted,
+  levelOf,
+  nearestPoint,
+  ruleFor,
+  ruleTitle,
+  runsOf,
+  sortAlerts,
+  summarize,
+  timeLabel,
+  timeTicks,
+  yDomain,
+} from '@/lib/machine';
+
+// Readings come once a minute, so the page refreshes itself as often
+const REFRESH_MS = 60_000;
+// Recent alerts listed below the charts (the API keeps 180 days)
+const ALERT_LIMIT = 50;
+
+type Data = {
+  now: MachineNow;
+  rules: MachineRule[];
+  alerts: MachineAlert[];
+  gpu: GpuStatus | null; // null: the broker could not be read; the rest of the page still shows
+  charts: Chart[];
+  history: Record<string, MachineHistory | null>; // by chart id; null: that chart failed to load
+  hours: number;
+  loadedAt: number;
+};
+
+function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
+  return (
+    <button onClick={onClick} aria-pressed={active} style={{
+      padding: '6px 14px', borderRadius: '20px', border: '1px solid',
+      borderColor: active ? 'var(--accent)' : 'var(--border-bright)',
+      background: active ? 'var(--accent)' : 'transparent',
+      color: active ? '#fff' : 'var(--text-secondary)',
+      fontSize: '12px', cursor: 'pointer', fontWeight: active ? '600' : '400',
+    }}>{label}</button>
+  );
+}
+
+function Section({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
+  return (
+    <section style={{ marginBottom: '28px' }}>
+      <h2 style={{ fontSize: '15px', fontWeight: '600', margin: '0 0 4px' }}>{title}</h2>
+      {note && <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 12px' }}>{note}</p>}
+      {children}
+    </section>
+  );
+}
+
+function Empty({ children }: { children: ReactNode }) {
+  return (
+    <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
+      {children}
+    </div>
+  );
+}
+
+const card = { background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px' } as const;
+const table = {
+  width: '100%', borderCollapse: 'collapse', fontSize: '13px',
+  background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px',
+} as const;
+const th = {
+  textAlign: 'left', padding: '9px 12px', fontSize: '11px', fontWeight: '500', color: 'var(--text-muted)',
+  textTransform: 'uppercase', letterSpacing: '0.04em', borderBottom: '1px solid var(--border)',
+} as const;
+const td = { padding: '9px 12px', borderBottom: '1px solid var(--border)', verticalAlign: 'top' } as const;
+const num = { ...td, fontFamily: 'var(--mono)', textAlign: 'right', whiteSpace: 'nowrap' } as const;
+const thNum = { ...th, textAlign: 'right' } as const;
+const smallButton = {
+  padding: '6px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)',
+  background: 'transparent', color: 'var(--text-secondary)', fontSize: '12px', cursor: 'pointer',
+  flexShrink: 0,
+} as const;
+
+function SourceCard({ source, lastSeen, connected, now }: { source: string; lastSeen: string | null; connected: boolean; now: number }) {
+  const info = SOURCE_LABELS[source] ?? { name: source, what: '' };
+  return (
+    <div style={{ ...card, flex: '1 1 200px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+        <span aria-hidden style={{ width: '8px', height: '8px', borderRadius: '50%', background: connected ? 'var(--success)' : 'var(--text-muted)' }} />
+        {info.name}
+        <span style={{ fontWeight: 400, fontSize: '12px', color: connected ? 'var(--success)' : 'var(--text-muted)' }}>
+          {connected ? 'sending' : 'not sending'}
+        </span>
+      </div>
+      <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
+        {info.what}. Last reading {ago(lastSeen, now)}.
+      </div>
+    </div>
+  );
+}
+
+function ReadingRow({ sensor, value, unit, rules, detail }: { sensor: string; value: number; unit: string; rules: MachineRule[]; detail: string | null }) {
+  const rule = ruleFor(sensor, rules);
+  const level = levelOf(value, rule);
+  const style = LEVEL_STYLE[level];
+  const pct = unit === '%' ? Math.max(0, Math.min(100, value)) : null;
+  return (
+    <div style={{ padding: '6px 0' }} title={sensor}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', fontSize: '13px' }}>
+        <span style={{ flex: 1, color: 'var(--text-secondary)' }}>{describeSensor(sensor).label}</span>
+        {level !== 'ok' && (
+          <span style={{ fontSize: '11px', color: style.color }}>{style.icon} {style.label}</span>
+        )}
+        <span style={{ fontFamily: 'var(--mono)', fontWeight: 600 }}>{fmtValue(value, unit)}</span>
+      </div>
+      {detail && <div style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'right', fontFamily: 'var(--mono)' }}>{detail}</div>}
+      {pct !== null && (
+        <div aria-hidden style={{ height: '4px', borderRadius: '2px', background: 'var(--bg-elevated)', marginTop: '4px', overflow: 'hidden' }}>
+          <div style={{ width: `${pct}%`, height: '100%', borderRadius: '2px', background: level === 'ok' ? 'var(--accent)' : style.color }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── The history chart ────────────────────────────────────────────
+
+const W = 640;
+const H = 220;
+const M = { left: 48, right: 14, top: 12, bottom: 26 };
+
+function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history: MachineHistory; rules: MachineRule[]; loadedAt: number }) {
+  const [hoverT, setHoverT] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const series: MachineSeries[] = chart.sensors.map(s =>
+    history.series.find(x => x.sensor === s) ?? { sensor: s, unit: chart.unit, points: [] });
+  const limits = chartLimits(chart.sensors, rules);
+  const [y0, y1] = yDomain(series, chart.unit, limits.map(l => l.over));
+  const end = loadedAt;
+  const start = end - history.hours * 3_600_000;
+  const x = (t: number) => M.left + ((t - start) / (end - start)) * (W - M.left - M.right);
+  const y = (v: number) => H - M.bottom - ((v - y0) / (y1 - y0 || 1)) * (H - M.top - M.bottom);
+  const hasPoints = series.some(s => s.points.length > 0);
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => y0 + (y1 - y0) * f);
+  const ticks = timeTicks(start, end, 4);
+
+  const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width) return;
+    const vx = ((e.clientX - rect.left) / rect.width) * W;
+    if (vx < M.left || vx > W - M.right) { setHoverT(null); return; }
+    setHoverT(start + ((vx - M.left) / (W - M.left - M.right)) * (end - start));
+  };
+
+  const hovered = hoverT === null ? [] : series.map((s, i) => ({ s, i, p: nearestPoint(s.points, hoverT) }))
+    .filter(h => h.p && Math.abs(Date.parse(h.p.start) - hoverT) <= 2.5 * history.step_seconds * 1000);
+  const hoverX = hovered.length ? x(Date.parse(hovered[0].p!.start)) : null;
+
+  return (
+    <div style={{ ...card, position: 'relative' }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', marginBottom: '6px', flexWrap: 'wrap' }}>
+        <h3 style={{ fontSize: '13px', fontWeight: 600, margin: 0 }}>{chart.title}</h3>
+        {series.length === 1 && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{describeSensor(series[0].sensor).label}</span>}
+      </div>
+      {series.length > 1 && (
+        <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', marginBottom: '6px', fontSize: '12px', color: 'var(--text-secondary)' }}>
+          {series.map((s, i) => (
+            <span key={s.sensor} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span aria-hidden style={{ width: '12px', height: '2px', borderRadius: '1px', background: LINE_COLORS[i] }} />
+              {describeSensor(s.sensor).label}
+            </span>
+          ))}
+        </div>
+      )}
+      {!hasPoints ? <Empty>No readings in this range yet.</Empty> : (
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }}
+          role="img" aria-label={`${chart.title} over the last ${history.hours} hours`}
+          onMouseMove={onMove} onMouseLeave={() => setHoverT(null)}>
+          {yTicks.map(v => (
+            <g key={v}>
+              <line x1={M.left} x2={W - M.right} y1={y(v)} y2={y(v)} stroke="var(--border)" strokeWidth={1} />
+              <text x={M.left - 6} y={y(v) + 4} textAnchor="end" fontSize={10} fill="var(--text-muted)" fontFamily="var(--mono)">
+                {fmtValue(v, chart.unit)}
+              </text>
+            </g>
+          ))}
+          {ticks.map((t, i) => (
+            <text key={t} x={x(t)} y={H - 8} fontSize={10} fill="var(--text-muted)"
+              textAnchor={i === 0 ? 'start' : i === ticks.length - 1 ? 'end' : 'middle'}>
+              {timeLabel(t, history.hours)}
+            </text>
+          ))}
+          {limits.map(l => (
+            <g key={l.over}>
+              <line x1={M.left} x2={W - M.right} y1={y(l.over)} y2={y(l.over)} stroke="var(--danger)" strokeOpacity={0.6} strokeWidth={1} strokeDasharray="4 4" />
+              <text x={W - M.right} y={y(l.over) - 4 < M.top + 8 ? y(l.over) + 12 : y(l.over) - 4} textAnchor="end" fontSize={10} fill="var(--text-muted)">{l.label}</text>
+            </g>
+          ))}
+          {series.map((s, i) => runsOf(s.points, history.step_seconds).map((run, j) => {
+            const line = run.map((p, k) => `${k ? 'L' : 'M'}${x(Date.parse(p.start)).toFixed(1)},${y(p.avg).toFixed(1)}`).join('');
+            const band = series.length === 1 && run.length > 1
+              ? run.map((p, k) => `${k ? 'L' : 'M'}${x(Date.parse(p.start)).toFixed(1)},${y(p.max).toFixed(1)}`).join('')
+                + [...run].reverse().map(p => `L${x(Date.parse(p.start)).toFixed(1)},${y(p.min).toFixed(1)}`).join('') + 'Z'
+              : null;
+            return (
+              <g key={`${s.sensor}-${j}`}>
+                {band && <path d={band} fill={LINE_COLORS[i]} fillOpacity={0.15} stroke="none" />}
+                {run.length === 1
+                  ? <circle cx={x(Date.parse(run[0].start))} cy={y(run[0].avg)} r={2} fill={LINE_COLORS[i]} />
+                  : <path d={line} fill="none" stroke={LINE_COLORS[i]} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />}
+              </g>
+            );
+          }))}
+          {hoverX !== null && (
+            <g pointerEvents="none">
+              <line x1={hoverX} x2={hoverX} y1={M.top} y2={H - M.bottom} stroke="var(--text-muted)" strokeWidth={1} />
+              {hovered.map(h => (
+                <circle key={h.s.sensor} cx={hoverX} cy={y(h.p!.avg)} r={4} fill={LINE_COLORS[h.i]} stroke="var(--bg-surface)" strokeWidth={2} />
+              ))}
+            </g>
+          )}
+        </svg>
+      )}
+      {hoverX !== null && hovered.length > 0 && (
+        <div role="status" style={{
+          position: 'absolute', top: '44px', left: `calc(${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'})`,
+          width: '240px', background: 'var(--bg-elevated)', border: '1px solid var(--border-bright)', borderRadius: '8px',
+          padding: '8px 10px', fontSize: '12px', pointerEvents: 'none', boxShadow: '0 4px 12px #0006',
+        }}>
+          <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>
+            {new Date(Date.parse(hovered[0].p!.start)).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+          </div>
+          {hovered.map(h => (
+            <div key={h.s.sensor} style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
+              <span aria-hidden style={{ width: '8px', height: '8px', borderRadius: '50%', background: LINE_COLORS[h.i], flexShrink: 0 }} />
+              <span style={{ flex: 1, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{describeSensor(h.s.sensor).label}</span>
+              <span style={{ fontFamily: 'var(--mono)', color: 'var(--text-primary)' }}>{fmtValue(h.p!.avg, chart.unit)}</span>
+              {h.p!.max !== h.p!.min && (
+                <span style={{ fontFamily: 'var(--mono)', color: 'var(--text-muted)', fontSize: '11px' }}>
+                  {fmtValue(h.p!.min, chart.unit)}–{fmtValue(h.p!.max, chart.unit)}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {hasPoints && (
+        <details style={{ marginTop: '6px' }}>
+          <summary style={{ fontSize: '11px', color: 'var(--text-muted)', cursor: 'pointer' }}>As a table</summary>
+          <table style={{ ...table, marginTop: '6px', fontSize: '12px' }}>
+            <thead><tr><th style={th}>Sensor</th><th style={thNum}>Lowest</th><th style={thNum}>Average</th><th style={thNum}>Highest</th></tr></thead>
+            <tbody>
+              {series.map(s => {
+                const sum = summarize(s.points);
+                return (
+                  <tr key={s.sensor}>
+                    <td style={td}>{describeSensor(s.sensor).label}</td>
+                    <td style={num}>{fmtValue(sum?.min, chart.unit)}</td>
+                    <td style={num}>{fmtValue(sum?.avg, chart.unit)}</td>
+                    <td style={num}>{fmtValue(sum?.max, chart.unit)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </details>
+      )}
+    </div>
+  );
+}
+
+// ── The page ─────────────────────────────────────────────────────
+
+async function loadHistory(chart: Chart, hours: number): Promise<MachineHistory | null> {
+  try {
+    return await apiFetch(`/api/machine/history${historyQuery(chart.sensors, hours)}`);
+  } catch (e) {
+    console.error(e);
+    return null;
+  }
+}
+
+export default function MachinePage() {
+  const [data, setData] = useState<Data | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [hours, setHours] = useState(24);
+  // Each load takes a number; only the newest one's answer is used, so a slow older answer
+  // (from the timer, Refresh or a new range) never overwrites a newer one
+  const latestLoad = useRef(0);
+
+  const load = useCallback((span: number): Promise<void> => {
+    const id = ++latestLoad.current;
+    return Promise.all([
+      apiFetch('/api/machine/now') as Promise<MachineNow>,
+      apiFetch('/api/machine/rules') as Promise<MachineRule[]>,
+      apiFetch(`/api/machine/alerts?limit=${ALERT_LIMIT}`) as Promise<MachineAlert[]>,
+      (apiFetch('/api/gpu') as Promise<GpuStatus>).catch(e => { console.error(e); return null; }),
+    ])
+      .then(async ([now, rules, alerts, gpu]) => {
+        const charts = chartsFor(now.sensors.map(r => r.sensor));
+        const loaded = await Promise.all(charts.map(c => loadHistory(c, span)));
+        if (id !== latestLoad.current) return;
+        setData({
+          now, rules, alerts, gpu, charts, hours: span, loadedAt: Date.now(),
+          history: Object.fromEntries(charts.map((c, i) => [c.id, loaded[i]])),
+        });
+        setLoadError(loaded.some(h => h === null) ? 'Some charts could not be loaded.' : null);
+      })
+      .catch(e => {
+        if (id !== latestLoad.current) return;
+        console.error(e);
+        setLoadError('Could not load the machine readings.');
+      })
+      .finally(() => {
+        if (id === latestLoad.current) setLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    load(hours);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') load(hours);
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [hours, load]);
+
+  if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
+
+  const header = (
+    <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+      <div style={{ flex: 1 }}>
+        <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Machine</h1>
+        <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
+          The build node&apos;s GPU, CPU, memory, disks and temperatures, with their history and alerts
+        </p>
+      </div>
+      <button onClick={() => load(hours)} style={smallButton}>Refresh</button>
+    </div>
+  );
+  const errorBox = loadError && (
+    <div role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
+      {loadError}
+    </div>
+  );
+
+  // A failed first load shows only the error, never an empty page that looks like no readings
+  if (!data) return <div>{header}{errorBox}</div>;
+
+  const { now, rules, gpu, charts, history, loadedAt } = data;
+  const groups = groupReadings(now.sensors);
+  const windows = now.sources.find(s => s.source === 'windows');
+  const openAlerts = sortAlerts(now.alerts);
+  const alerts = sortAlerts(data.alerts);
+
+  return (
+    <div>
+      {header}
+      {errorBox}
+
+      <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
+        {now.sources.map(s => <SourceCard key={s.source} source={s.source} lastSeen={s.last_seen} connected={s.connected} now={loadedAt} />)}
+      </div>
+
+      {openAlerts.length > 0 && (
+        <div role="alert" style={{ marginBottom: '20px', padding: '12px 14px', borderRadius: '10px', border: '1px solid #EF444460', background: '#EF444415' }}>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--danger)', marginBottom: '6px' }}>
+            ▲ {openAlerts.length === 1 ? '1 alert is open' : `${openAlerts.length} alerts are open`}
+          </div>
+          {openAlerts.map(a => (
+            <div key={a.id} style={{ fontSize: '13px', color: 'var(--text-primary)', marginTop: '2px' }}>
+              {alertTitle(a, rules)} at <b style={{ fontFamily: 'var(--mono)' }}>{fmtValue(a.value, describeUnit(a.sensor, rules, now))}</b>,
+              over {fmtValue(a.threshold, describeUnit(a.sensor, rules, now))} for {lasted(a.started_at, null, loadedAt)}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <Section title="Now" note="The newest reading of each sensor. Austin sends an alert when one stays over its limit.">
+        {groups.length === 0 ? <Empty>No readings in the last day. The readings job runs every minute in apex-api.</Empty> : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '12px' }}>
+            {groups.map(g => (
+              <div key={g.group} style={card}>
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '4px' }}>{GROUP_LABELS[g.group]}</div>
+                {g.readings.map(r => <ReadingRow key={r.sensor} sensor={r.sensor} value={r.value} unit={r.unit} rules={rules} detail={detailOf(r.sensor, now.sensors)} />)}
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
+                  {ago(g.readings.reduce((a, r) => (r.taken_at > a ? r.taken_at : a), g.readings[0].taken_at), loadedAt)}
+                </div>
+              </div>
+            ))}
+            {windows && !windows.connected && (
+              <div style={{ ...card, borderStyle: 'dashed' }}>
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '4px' }}>From Windows</div>
+                <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: 0, lineHeight: 1.5 }}>
+                  CPU, motherboard, drive and GPU hot spot temperatures, fan speeds and Windows&apos; own CPU and memory use show here once the Windows agent (Morpheus) sends them.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </Section>
+
+      <Section title="History" note={data.hours > 24 * 7
+        ? 'Each point is an average of hourly figures. The table under a chart has the lowest and highest.'
+        : 'Each point is an average of the readings in it. A gap means no readings then.'}>
+        <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
+          {RANGES.map(r => <Chip key={r.hours} label={r.label} active={hours === r.hours} onClick={() => setHours(r.hours)} />)}
+          {hours !== data.hours && !loadError && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading...</span>}
+        </div>
+        {charts.length === 0 ? <Empty>Charts show once there are readings.</Empty> : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))', gap: '12px' }}>
+            {charts.map(c => history[c.id]
+              ? <LineChart key={c.id} chart={c} history={history[c.id]!} rules={rules} loadedAt={loadedAt} />
+              : <div key={c.id} style={card}><h3 style={{ fontSize: '13px', fontWeight: 600, margin: '0 0 6px' }}>{c.title}</h3><Empty>This chart could not be loaded.</Empty></div>)}
+          </div>
+        )}
+      </Section>
+
+      <Section title="GPU broker" note="Local model calls wait in one queue so the GPU never runs out of memory. Holds are set with /gpu in Austin.">
+        {!gpu ? <Empty>The GPU broker could not be read.</Empty> : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '12px' }}>
+            <div style={card}>
+              <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                {gpu.enabled ? `On, ${gpu.slots} ${gpu.slots === 1 ? 'job' : 'jobs'} at once` : 'Off (GPU_BROKER is not set)'}
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                {gpu.hold
+                  ? <>Held for <b>{gpu.hold.level === 'gaming' ? 'gaming' : 'PC in use'}</b> ({gpu.hold.source}) until {new Date(gpu.hold.until).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}{gpu.hold.reason ? `: ${gpu.hold.reason}` : ''}</>
+                  : 'No hold: GPU work runs as it comes.'}
+              </div>
+              {gpu.memory && (
+                <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '6px' }}>
+                  VRAM free {fmtValue(gpu.memory.free_gb, 'GB')} of {fmtValue(gpu.memory.total_gb, 'GB')}, read {ago(gpu.memory.read_at, loadedAt)}
+                  {Object.keys(gpu.memory.loaded).length > 0 && <> · loaded: {Object.entries(gpu.memory.loaded).map(([m, gb]) => `${m} (${fmtValue(gb, 'GB')})`).join(', ')}</>}
+                </div>
+              )}
+            </div>
+            <div style={card}>
+              <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '4px' }}>Running</div>
+              {gpu.running.length === 0 ? <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Nothing</div>
+                : gpu.running.map((j, i) => <div key={i} style={{ fontSize: '12px' }}>{j.name} <span style={{ color: 'var(--text-muted)' }}>{j.model} · {j.kind} · {j.seconds}s</span></div>)}
+              <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '10px 0 4px' }}>Waiting</div>
+              {gpu.waiting.length === 0 ? <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Nothing</div>
+                : gpu.waiting.map((j, i) => <div key={i} style={{ fontSize: '12px' }}>{j.name} <span style={{ color: 'var(--text-muted)' }}>{j.model} · {j.seconds}s{j.waiting_for ? ` · for ${j.waiting_for}` : ''}</span></div>)}
+            </div>
+          </div>
+        )}
+      </Section>
+
+      <Section title="Recent alerts" note={`The last ${ALERT_LIMIT}, open ones first. Alerts only tell: nothing on the machine is changed.`}>
+        {alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={table}>
+              <thead>
+                <tr>
+                  <th style={th}>Alert</th>
+                  <th style={thNum}>Peak</th>
+                  <th style={thNum}>Limit</th>
+                  <th style={th}>Started</th>
+                  <th style={th}>Lasted</th>
+                  <th style={th}>State</th>
+                </tr>
+              </thead>
+              <tbody>
+                {alerts.map(a => {
+                  const unit = describeUnit(a.sensor, rules, now);
+                  return (
+                    <tr key={a.id}>
+                      <td style={td}>
+                        {alertTitle(a, rules)}
+                        <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{a.sensor}</div>
+                      </td>
+                      <td style={num}>{fmtValue(a.peak, unit)}</td>
+                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtValue(a.threshold, unit)}</td>
+                      <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                        {new Date(a.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                      </td>
+                      <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>{lasted(a.started_at, a.ended_at, loadedAt)}</td>
+                      <td style={{ ...td, whiteSpace: 'nowrap', color: a.ended_at ? 'var(--text-muted)' : 'var(--danger)' }}>
+                        {a.ended_at ? '' : '▲ '}{alertState(a)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <details style={{ marginTop: '12px' }}>
+          <summary style={{ fontSize: '12px', color: 'var(--text-muted)', cursor: 'pointer' }}>Alert rules ({rules.length})</summary>
+          <div style={{ overflowX: 'auto', marginTop: '8px' }}>
+            <table style={table}>
+              <thead><tr><th style={th}>Watches</th><th style={thNum}>Starts over</th><th style={thNum}>Ends at</th><th style={th}>For</th></tr></thead>
+              <tbody>
+                {rules.map(r => (
+                  <tr key={r.id}>
+                    <td style={td}>{ruleTitle(r)}<div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{r.sensors}</div></td>
+                    <td style={num}>{fmtValue(r.over, r.unit)}</td>
+                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtValue(r.clear, r.unit)}</td>
+                    <td style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} minutes in a row</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </Section>
+
+      <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+        Machine modes, fans, lights, the UPS and shutdown controls arrive with the Windows agent later in Stage 3.
+      </p>
+    </div>
+  );
+}
+
+// The unit of an alert's sensor: its rule's, else the reading's, else none
+function describeUnit(sensor: string, rules: MachineRule[], now: MachineNow): string {
+  return ruleFor(sensor, rules)?.unit ?? now.sensors.find(r => r.sensor === sensor)?.unit ?? '';
+}
