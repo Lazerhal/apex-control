@@ -10,7 +10,7 @@ What it does:
   LibreHardwareMonitor, plus the UPS's battery state, sent to `POST /api/machine/readings`. They
   show on the Machine page and feed the alert rules (`src/machine/alerts.py`).
 - **Gaming hold:** while a program from its `games` list runs, it holds the GPU (`gaming`, 3
-  minutes, renewed every minute), so the GPU broker keeps local model work off the GPU.
+  minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
   switch the power plan, set the display timeout, switch the Fan Control config, load an OpenRGB
   profile, report the UPS's state. Anything else is refused and written to `actions.log`.
