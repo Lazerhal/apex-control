@@ -36,8 +36,9 @@ SETTLE_SECONDS = 10 * 60
 START_WITHIN_SECONDS = 8 * 60
 # About the longest one review takes with its main steps at their time limits: six gh calls, two
 # git calls (the code) and two Grok calls (the review and its check). Normally a few minutes. The
-# grok-review job's limit (src/scheduler/jobs.py) leaves room for this after the start window; a
-# review the limit still cuts off uses up no try
+# grok-review job's limit (src/scheduler/jobs.py) leaves room for this after the start window. It
+# is not a hard bound (per-file git calls come on top): a review the limit still cuts off counts
+# as a try
 REVIEW_MOST_SECONDS = (6 * gr.GH_TIMEOUT + 2 * gr.GIT_TIMEOUT
                        + 2 * (gr.START_TIMEOUT + gr.GROK_TIMEOUT + gr.EXIT_TIMEOUT))
 TRIES = 2
@@ -158,7 +159,10 @@ async def _review_one(pr: dict, settings, now, started: float, final: list[str])
             final.append(f"PR #{number} at {commit[:7]}: {e}")
         return ""  # the PRs after it still get theirs
     except asyncio.CancelledError:
-        _tries[seen] -= 1  # cut off by the job's limit: not a failed try, so it is tried again
+        # Cut off by the job's limit: a try all the same, so a review that always runs too long
+        # is given up on, not started again on every run ahead of the others
+        logger.error("Grok review of PR #%s at %s cut off by the job's limit (try %s of %s)",
+                     number, commit[:7], _tries[seen], TRIES)
         raise
     _reviewed.add(seen)
     logger.info("Grok reviewed PR #%s at %s: %s", number, commit[:7], url)

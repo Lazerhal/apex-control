@@ -179,19 +179,25 @@ async def test_every_pr_given_up_on_is_named(fakes, monkeypatch):
         await auto.review_new_commits(clock)
 
 
-async def test_a_review_cut_off_by_the_job_limit_uses_no_try(fakes, monkeypatch):
+async def test_a_review_always_cut_off_is_given_up_on(fakes, monkeypatch):
     import asyncio
-    fakes.github(open=[listed()])
+    fakes.github(open=[listed(number=39), listed(number=41)])
     clock = Clock()
+    reviewed = []
 
     async def cut_off(number, settled):
-        raise asyncio.CancelledError
+        if number == 39:
+            raise asyncio.CancelledError
+        reviewed.append(number)
+        return "https://github.com/x/pull/41#c"
     monkeypatch.setattr(auto, "review", cut_off)
     assert await auto.review_new_commits(clock) == []
+    for _ in range(auto.TRIES):
+        clock.now += SETTLE
+        with pytest.raises(asyncio.CancelledError):
+            await auto.review_new_commits(clock)
     clock.now += SETTLE
-    with pytest.raises(asyncio.CancelledError):
-        await auto.review_new_commits(clock)
-    assert auto._tries[(39, SHA)] == 0
+    assert await auto.review_new_commits(clock) == ["https://github.com/x/pull/41#c"]  # not stuck
 
 
 async def test_a_pr_given_up_on_is_named_when_a_later_step_fails(fakes, monkeypatch):
