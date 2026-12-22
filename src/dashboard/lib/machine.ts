@@ -177,16 +177,14 @@ export function compareSensors(a: string, b: string): number {
   return rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 
-// The sensors that add detail to a percentage (amounts in use, of the total, free) and the
-// percentage they belong with: gpu0.vram_used_mb goes with gpu0.vram_used_pct
-function detailParent(sensor: string): string | null {
-  let m = sensor.match(/^(gpu\d+)\.vram_(used|total)_mb$/);
-  if (m) return `${m[1]}.vram_used_pct`;
-  m = sensor.match(/^mem\.(used|total)_mb$/);
-  if (m) return 'mem.used_pct';
+// True when a reading shows inside its percentage's detail line (detailOf) rather than on its own:
+// an amount in use or free, with its percentage there; a total only with the amount in use too,
+// since the detail line shows the total only beside it
+function shownAsDetail(sensor: string, names: Set<string>): boolean {
+  let m = sensor.match(/^(gpu\d+\.vram_|mem\.)(used|total)_mb$/);
+  if (m) return names.has(`${m[1]}used_pct`) && names.has(`${m[1]}used_mb`);
   m = sensor.match(/^(disk\..+)\.free_gb$/);
-  if (m) return `${m[1]}.used_pct`;
-  return null;
+  return Boolean(m && names.has(`${m[1]}.used_pct`));
 }
 
 // The line under a percentage on the Now cards: "13.0 GB of 16.0 GB", "580 GB free"
@@ -215,8 +213,7 @@ export function groupReadings(readings: MachineReading[]): { group: SensorGroup;
   const by = new Map<SensorGroup, MachineReading[]>();
   const names = new Set(readings.map(r => r.sensor));
   for (const r of readings) {
-    const parent = detailParent(r.sensor);
-    if (parent && names.has(parent)) continue;
+    if (shownAsDetail(r.sensor, names)) continue;
     const { group } = describeSensor(r.sensor);
     by.set(group, [...(by.get(group) ?? []), r]);
   }
@@ -408,6 +405,36 @@ export function yDomain(series: MachineSeries[], unit: string, limits: number[] 
   for (const l of limits) high = Math.max(high, l);
   if (low < 0) low = -niceCeil(-low);
   return [low, niceCeil(high * 1.05)];
+}
+
+// What a hover over a chart shows: the bucket nearest the moment among all lines, and each line's
+// point in that very bucket (a line with none there, in a gap, is left out), so the marks and the
+// tooltip's time always agree. within: how far from the moment a bucket may be, in ms
+export function hoverPoints<T extends { points: MachinePoint[] }>(series: T[], t: number, within: number):
+  { start: number; hits: { index: number; point: MachinePoint }[] } | null {
+  let best: number | null = null;
+  for (const s of series) {
+    const p = nearestPoint(s.points, t);
+    if (!p) continue;
+    const start = Date.parse(p.start);
+    if (Math.abs(start - t) <= within && (best === null || Math.abs(start - t) < Math.abs(best - t))) best = start;
+  }
+  if (best === null) return null;
+  const hits: { index: number; point: MachinePoint }[] = [];
+  series.forEach((s, index) => {
+    const point = s.points.find(p => Date.parse(p.start) === best);
+    if (point) hits.push({ index, point });
+  });
+  return { start: best, hits };
+}
+
+// When a GPU hold ends: a time today, else with its day ("Tue 1:30 AM")
+export function untilLabel(iso: string, now: number = Date.now(), timeZone?: string): string {
+  const day = (ms: number) => new Date(ms).toLocaleDateString('en-US', { timeZone });
+  const end = Date.parse(iso);
+  const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit', timeZone };
+  if (day(end) !== day(now)) options.weekday = 'short';
+  return new Date(end).toLocaleString('en-US', options);
 }
 
 // The point nearest a moment, in points sorted by start (null when there are none)

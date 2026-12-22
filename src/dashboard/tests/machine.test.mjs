@@ -102,6 +102,10 @@ describe('sensor names', () => {
     assert.equal(m.detailOf('mem.used_pct', all), '700 MB of 1000 MB');
     assert.equal(m.detailOf('disk.root.used_pct', all), '580 GB free');
     assert.equal(m.detailOf('cpu.util_pct', all), null);
+    // A total with no amount in use stays on its own: the detail line couldn't show it
+    const noUsed = [r('gpu0.vram_used_pct', 81), r('gpu0.vram_total_mb', 16384)];
+    assert.deepEqual(m.groupReadings(noUsed).flatMap(g => g.readings.map(x => x.sensor)), ['gpu0.vram_used_pct', 'gpu0.vram_total_mb']);
+    assert.equal(m.detailOf('gpu0.vram_used_pct', noUsed), null);
     // With no percentage, the amount still shows on its own
     assert.deepEqual(m.groupReadings([r('gpu0.vram_used_mb', 1)]).flatMap(g => g.readings.map(x => x.sensor)), ['gpu0.vram_used_mb']);
   });
@@ -223,6 +227,25 @@ describe('charts', () => {
     assert.equal(m.nearestPoint(pts, Date.parse(at(-99))).avg, 1);
     assert.equal(m.nearestPoint([pts[0]], Date.parse(at(5))).avg, 1);
     assert.equal(m.nearestPoint([], 0), null);
+  });
+  test('a hover shows one bucket, for every line that has a point in it', () => {
+    const a = { points: [point(at(0), 1), point(at(1), 2), point(at(2), 3)] };
+    const b = { points: [point(at(0), 10), point(at(2), 30)] }; // no point at minute 1
+    let h = m.hoverPoints([a, b], Date.parse(at(1)), 150_000);
+    assert.equal(h.start, Date.parse(at(1)));
+    assert.deepEqual(h.hits.map(x => [x.index, x.point.avg]), [[0, 2]]);
+    h = m.hoverPoints([a, b], Date.parse(at(1.9)), 150_000);
+    assert.deepEqual(h.hits.map(x => [x.index, x.point.avg]), [[0, 3], [1, 30]]);
+    // Only b reaches minute 2; a hover there leaves a out rather than mark it at another time
+    h = m.hoverPoints([{ points: [point(at(0), 1)] }, b], Date.parse(at(2)), 150_000);
+    assert.deepEqual(h.hits.map(x => x.index), [1]);
+    assert.equal(m.hoverPoints([a], Date.parse(at(60)), 150_000), null);
+    assert.equal(m.hoverPoints([{ points: [] }], 0, 150_000), null);
+  });
+  test('says the day a GPU hold ends when it is not today', () => {
+    const now = Date.parse('2026-12-21T22:00:00Z'); // 4 PM in Chicago
+    assert.equal(m.untilLabel('2026-12-22T01:30:00Z', now, 'America/Chicago'), '7:30 PM');
+    assert.equal(m.untilLabel('2026-12-22T07:30:00Z', now, 'America/Chicago'), 'Tue 1:30 AM');
   });
   test('draws each alert limit once', () => {
     const limits = m.chartLimits(['gpu0.temp_c', 'gpu1.temp_c', 'cpu.temp_c', 'board.temp_c'], RULES);

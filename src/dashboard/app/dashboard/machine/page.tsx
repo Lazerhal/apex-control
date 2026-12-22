@@ -24,9 +24,9 @@ import {
   fmtValue,
   groupReadings,
   historyQuery,
+  hoverPoints,
   lasted,
   levelOf,
-  nearestPoint,
   ruleFor,
   ruleTitle,
   runsOf,
@@ -34,6 +34,7 @@ import {
   summarize,
   timeLabel,
   timeTicks,
+  untilLabel,
   yDomain,
 } from '@/lib/machine';
 
@@ -172,9 +173,10 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
     setHoverT(start + ((vx - M.left) / (W - M.left - M.right)) * (end - start));
   };
 
-  const hovered = hoverT === null ? [] : series.map((s, i) => ({ s, i, p: nearestPoint(s.points, hoverT) }))
-    .filter(h => h.p && Math.abs(Date.parse(h.p.start) - hoverT) <= 2.5 * history.step_seconds * 1000);
-  const hoverX = hovered.length ? x(Date.parse(hovered[0].p!.start)) : null;
+  // Every mark and the tooltip's time are one bucket; a line with no point in it is left out
+  const hover = hoverT === null ? null : hoverPoints(series, hoverT, 2.5 * history.step_seconds * 1000);
+  const hovered = hover ? hover.hits.map(({ index, point }) => ({ s: series[index], i: index, p: point })) : [];
+  const hoverX = hover && hovered.length ? x(hover.start) : null;
 
   return (
     <div style={{ ...card, position: 'relative' }}>
@@ -305,9 +307,14 @@ export default function MachinePage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [hours, setHours] = useState(24);
+  // A range that failed to load, until another range is picked
+  const [rangeError, setRangeError] = useState<string | null>(null);
   // Each load takes a number; only the newest one's answer is used, so a slow older answer
   // (from the timer, Refresh or a new range) never overwrites a newer one
   const latestLoad = useRef(0);
+  // The range the charts show now. A new range that fails to load sets the chips back to it, so
+  // the pressed chip never names a span the charts are not showing
+  const shownHours = useRef<number | null>(null);
 
   const load = useCallback((span: number): Promise<void> => {
     const id = ++latestLoad.current;
@@ -321,6 +328,7 @@ export default function MachinePage() {
         const charts = chartsFor(now.sensors.map(r => r.sensor));
         const loaded = await Promise.all(charts.map(c => loadHistory(c, span)));
         if (id !== latestLoad.current) return;
+        shownHours.current = span;
         setData({
           now, rules, alerts, gpu, charts, hours: span, loadedAt: Date.now(),
           history: Object.fromEntries(charts.map((c, i) => [c.id, loaded[i]])),
@@ -330,7 +338,14 @@ export default function MachinePage() {
       .catch(e => {
         if (id !== latestLoad.current) return;
         console.error(e);
-        setLoadError('Could not load the machine readings.');
+        const shown = shownHours.current;
+        if (shown !== null && shown !== span) {
+          // Kept apart from loadError: the reload of the range shown, which follows, clears that one
+          setRangeError(`Could not load ${RANGES.find(r => r.hours === span)?.label ?? `${span} hours`}; the charts still show ${RANGES.find(r => r.hours === shown)?.label ?? `${shown} hours`}.`);
+          setHours(shown);
+        } else {
+          setLoadError('Could not load the machine readings.');
+        }
       })
       .finally(() => {
         if (id === latestLoad.current) setLoading(false);
@@ -424,8 +439,9 @@ export default function MachinePage() {
         ? 'Each point is an average of hourly figures. The table under a chart has the lowest and highest.'
         : 'Each point is an average of the readings in it. A gap means no readings then.'}>
         <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
-          {RANGES.map(r => <Chip key={r.hours} label={r.label} active={hours === r.hours} onClick={() => setHours(r.hours)} />)}
+          {RANGES.map(r => <Chip key={r.hours} label={r.label} active={hours === r.hours} onClick={() => { setRangeError(null); setHours(r.hours); }} />)}
           {hours !== data.hours && !loadError && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading...</span>}
+          {rangeError && <span role="alert" style={{ fontSize: '12px', color: 'var(--danger)' }}>{rangeError}</span>}
         </div>
         {charts.length === 0 ? <Empty>Charts show once there are readings.</Empty> : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))', gap: '12px' }}>
@@ -445,7 +461,7 @@ export default function MachinePage() {
               </div>
               <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
                 {gpu.hold
-                  ? <>Held for <b>{gpu.hold.level === 'gaming' ? 'gaming' : 'PC in use'}</b> ({gpu.hold.source}) until {new Date(gpu.hold.until).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}{gpu.hold.reason ? `: ${gpu.hold.reason}` : ''}</>
+                  ? <>Held for <b>{gpu.hold.level === 'gaming' ? 'gaming' : 'PC in use'}</b> ({gpu.hold.source}) until {untilLabel(gpu.hold.until, loadedAt)}{gpu.hold.reason ? `: ${gpu.hold.reason}` : ''}</>
                   : 'No hold: GPU work runs as it comes.'}
               </div>
               {gpu.memory && (
