@@ -100,7 +100,8 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    py -3.12 morpheus_service.py start
    ```
 
-   Its logs: `C:\ProgramData\APEX\Morpheus\logs\agent.log` and `actions.log`. If it can't start,
+   Its logs: `C:\ProgramData\APEX\Morpheus\logs\agent.log` and `actions.log` (beside them,
+   `done.json` remembers the last hour's approvals, so none runs twice). If it can't start,
    Event Viewer (Windows Logs > Application, source ApexMorpheus) says why.
 
 8. **Can APEX reach it?** In WSL:

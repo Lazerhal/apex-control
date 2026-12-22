@@ -12,10 +12,12 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import socket
 import threading
-from collections import OrderedDict
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from . import VERSION
 from .actions import ALLOWED, Failed, Refused, Runner, check, choices
@@ -24,8 +26,9 @@ from .config import Config
 MAX_BODY = 4096
 # How long a request waits for the action before it. Then it gets 503, and APEX tries again
 LOCK_WAIT = 5
-# How many done approvals the agent remembers, so a repeated one is not run twice
-REMEMBERED = 200
+# How long the agent remembers an approval it started or did, so a repeat is never run twice
+KEEP_SECONDS = 3600
+MAX_REMEMBERED = 5000
 audit = logging.getLogger("morpheus.actions")
 logger = logging.getLogger("morpheus")
 
@@ -46,10 +49,59 @@ def allowed_client(address: str, allowed: tuple[str, ...]) -> bool:
     return any(ip in ipaddress.ip_network(net, strict=False) for net in allowed)
 
 
-def make_server(cfg: Config, runner: Runner) -> ThreadingHTTPServer:
+class Done:
+    """The approvals the agent started or finished in the last KEEP_SECONDS, kept in a file
+    (done.json in log_dir) so a restart remembers them too. APEX asks again only within 30
+    minutes of an approval, so an hour covers every repeat. Without log_dir: in memory only."""
+
+    def __init__(self, path: Path | None, clock=time.time):
+        self.path, self.clock = path, clock
+        self.items: dict[str, dict] = {}
+        if path is not None and path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.items = {k: v for k, v in loaded.items() if isinstance(v, dict)
+                                  and v.get("state") in ("started", "done")
+                                  and isinstance(v.get("at"), (int, float))}
+            except (OSError, ValueError):
+                logger.warning("done.json could not be read: starting with an empty one")
+        self._drop_old()
+
+    def _drop_old(self) -> None:
+        oldest = self.clock() - KEEP_SECONDS
+        self.items = {k: v for k, v in self.items.items() if v["at"] >= oldest}
+        while len(self.items) > MAX_REMEMBERED:
+            self.items.pop(min(self.items, key=lambda k: self.items[k]["at"]))
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        part = self.path.with_suffix(".tmp")
+        try:
+            part.write_text(json.dumps(self.items), encoding="utf-8")
+            os.replace(part, self.path)
+        except OSError as e:
+            logger.warning("done.json could not be written (%s)", type(e).__name__)
+
+    def get(self, key: str) -> dict | None:
+        self._drop_old()
+        return self.items.get(key)
+
+    def put(self, key: str, state: str, result: dict | None = None) -> None:
+        self.items[key] = {"state": state, "at": self.clock(), "result": result or {}}
+        self._drop_old()
+        self._save()
+
+    def forget(self, key: str) -> None:
+        if self.items.pop(key, None) is not None:
+            self._save()
+
+
+def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> ThreadingHTTPServer:
     lock = threading.Lock()
-    # The last actions done, by APEX's approval (request): one approval is done once
-    done: OrderedDict = OrderedDict()
+    if done is None:
+        done = Done(Path(cfg.log_dir) / "done.json" if cfg.log_dir else None)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "apex-morpheus"
@@ -123,23 +175,30 @@ def make_server(cfg: Config, runner: Runner) -> ThreadingHTTPServer:
                 self._record("failed", action, value, request, "another action is still running")
                 return self._answer(503, {"failed": "another action is still running"})
             # The same approval again (APEX missed the answer and asks once more): the answer it
-            # missed, not the action a second time, which could undo a later one
-            # (A UPS read is always read anew)
-            seen = (str(request), action, json.dumps(value)) \
+            # missed, not the action a second time, which could undo a later one. A UPS read is
+            # always read anew
+            seen = json.dumps([str(request), action, value]) \
                 if request and action != "ups_status" else None
-            if seen is not None and seen in done:
-                result = done[seen]
+            before = done.get(seen) if seen is not None else None
+            if before is not None:
                 lock.release()
-                self._record("done", action, value, request, "already done: not run again")
-                return self._answer(200, {"action": action, "value": value, **result,
-                                          "repeated": True})
+                if before["state"] == "done":
+                    self._record("done", action, value, request, "already done: not run again")
+                    return self._answer(200, {"action": action, "value": value,
+                                              **before["result"], "repeated": True})
+                # Started, and the agent stopped before it could say how it went
+                why = "it may already have been done before the agent restarted: not run again"
+                self._record("refused", action, value, request, why)
+                return self._answer(409, {"refused": why})
             try:
+                if seen is not None:
+                    done.put(seen, "started")
                 result = runner.run(plan)
                 if seen is not None:
-                    done[seen] = result
-                    while len(done) > REMEMBERED:
-                        done.popitem(last=False)
+                    done.put(seen, "done", result)
             except Failed as e:
+                if seen is not None:
+                    done.forget(seen)  # it failed: APEX records that and does not ask again
                 self._record("failed", action, value, request, str(e))
                 return self._answer(502, {"failed": str(e)})
             except Exception as e:  # never the whole server

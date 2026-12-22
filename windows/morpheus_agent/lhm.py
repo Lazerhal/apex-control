@@ -163,9 +163,8 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
         return [s for s in all_sensors if s["kind"] == kind and s["type"] == sort
                 and (key is None or s["key"] == key)]
 
-    def first_hardware(kind, makers=None):
-        return next((s["key"] for s in all_sensors if s["kind"] == kind
-                     and (makers is None or s["maker"] in makers)), None)
+    def first_hardware(kind):
+        return next((s["key"] for s in all_sensors if s["kind"] == kind), None)
 
     cpu = first_hardware("cpu")
     if cpu is not None:
@@ -184,8 +183,10 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
         out["host.mem.used_pct"] = memory["value"]
     if board := _pick(of("board", "temperature"), BOARD_TEMPS):
         out["board.temp_c"] = board["value"]
-    # gpu0 is NVIDIA's first GPU, as nvidia-smi in WSL counts them: never an integrated one
-    gpu = first_hardware("gpu", NVIDIA)
+    # gpu0 is the NVIDIA GPU that nvidia-smi in WSL calls 0: never an integrated one. With more
+    # than one NVIDIA GPU, which of them is 0 can't be told from here, so none is sent as gpu0
+    nvidia = {s["key"] for s in all_sensors if s["kind"] == "gpu" and s["maker"] in NVIDIA}
+    gpu = next(iter(nvidia)) if len(nvidia) == 1 else None
     if gpu is not None:
         if hotspot := _pick(of("gpu", "temperature", gpu), HOTSPOT):
             out["gpu0.hotspot_c"] = hotspot["value"]

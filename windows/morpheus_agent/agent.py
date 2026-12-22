@@ -46,7 +46,7 @@ class Agent:
         self.read_ups = read_ups
         self.running = running
         self.stopping = threading.Event()
-        self._last_problem: str | None = None
+        self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
@@ -61,49 +61,69 @@ class Agent:
             found += power.readings(self.read_ups())
         return found[:MAX_READINGS], problems
 
-    def _say(self, problem: str) -> None:
-        """A problem goes in the log once, not every minute; its end is logged too."""
-        if problem != self._last_problem:
+    def _say(self, part: str, problems: list[str]) -> None:
+        """A problem goes in the log once, not every round; its end is logged too. The readings
+        and the gaming hold each keep their own."""
+        problem = "; ".join(problems) or None
+        last = self._problems.get(part)
+        if problem and problem != last:
             logger.warning(problem)
-        self._last_problem = problem
+        elif not problem and last:
+            logger.info("Working again (was: %s)", last)
+        self._problems[part] = problem
 
-    def round(self) -> None:
-        """One round: send the readings, then the GPU hold if a game runs."""
+    def readings_round(self) -> None:
+        """Sends the readings."""
         readings, problems = self.readings()
         if readings:
             try:
                 self.apex.send_readings(readings)
             except ApexError as e:
                 problems.append(str(e))
-        game = None
-        if self.cfg.games:
-            running = self.running()
-            if running is None:
-                # tasklist failed: a game that ran last round may still run, so keep its hold
-                # going until tasklist answers again
-                problems.append("tasklist did not answer: the GPU hold stays as it was")
-                game = self._last_game
-            else:
-                game = presence.game_running(self.cfg.games, running)
-            self._last_game = game
+        self._say("readings", problems)
+
+    def presence_round(self) -> None:
+        """Renews the GPU hold if a game runs."""
+        if not self.cfg.games:
+            return
+        problems = []
+        running = self.running()
+        if running is None:
+            # tasklist failed: a game that ran last round may still run, so keep its hold
+            # going until tasklist answers again
+            problems.append("tasklist did not answer: the GPU hold stays as it was")
+            game = self._last_game
+        else:
+            game = presence.game_running(self.cfg.games, running)
+        self._last_game = game
         if game:
             try:
                 self.apex.hold_gpu(game, presence.HOLD_MINUTES)
             except ApexError as e:
                 problems.append(str(e))
-        if problems:
-            self._say("; ".join(problems))
-        elif self._last_problem:
-            logger.info("Working again (was: %s)", self._last_problem)
-            self._last_problem = None
+        self._say("presence", problems)
 
-    def loop(self) -> None:
+    def round(self) -> None:
+        """Both, once (python -m morpheus_agent check, and the tests)."""
+        self.readings_round()
+        self.presence_round()
+
+    def _repeat(self, work, every: float, name: str) -> None:
         while not self.stopping.is_set():
             try:
-                self.round()
+                work()
             except Exception:  # a bad round never ends the agent
-                logger.exception("A round went wrong")
-            self.stopping.wait(self.cfg.readings_every_seconds)
+                logger.exception("A %s round went wrong", name)
+            self.stopping.wait(every)
+
+    def loop(self) -> None:
+        """The readings every readings_every_seconds, and the gaming hold on its own, every
+        presence.EVERY_SECONDS, so a slow readings round never lets the hold run out."""
+        holds = threading.Thread(target=self._repeat, name="morpheus-presence", daemon=True,
+                                 args=(self.presence_round, presence.EVERY_SECONDS, "presence"))
+        holds.start()
+        self._repeat(self.readings_round, self.cfg.readings_every_seconds, "readings")
+        holds.join(timeout=5)
 
     def serve(self) -> None:
         """Runs until stop(): the server in its own thread, the rounds in this one."""

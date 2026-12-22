@@ -67,7 +67,6 @@ def test_the_example_settings_file_is_valid():
     ({"openrgb": {"host": "10.0.0.2"}}, "openrgb.host"),
     ({"games": ["notepad"]}, "games"),
     ({"listen_port": 80}, "listen_port"),
-    ({"readings_every_seconds": 600}, "GPU hold never runs out"),
     ({"listen_host": "localhost"}, "listen_host"),
     ({"allowed_clients": ["nowhere"]}, "allowed_clients"),
     ({"fan_control": {"exe": "x.exe", "configs": {"quiet": "C:/fan.txt"}}}, ".json"),
@@ -192,6 +191,11 @@ def test_gpu0_is_the_nvidia_card_not_an_integrated_one():
     only_amd = node("Sensor", children=[node("PC", children=[
         gpu("/gpu-amd/0", "AMD Radeon(TM) Graphics", "amd", "50.0 °C")])])
     assert lhm.readings(only_amd) == []
+    # Two NVIDIA cards: which is nvidia-smi's 0 can't be told, so neither is sent as gpu0
+    two = node("Sensor", children=[node("PC", children=[
+        gpu("/gpu-nvidia/0", "NVIDIA GeForce RTX 4090", "nvidia", "66.0 °C"),
+        gpu("/gpu-nvidia/1", "NVIDIA GeForce RTX 3060", "nvidia", "55.0 °C")])])
+    assert lhm.readings(two) == []
 
 
 OLD_TREE = node("Sensor", children=[node("PC", ImageURL="images_icon/computer.png", children=[
@@ -473,6 +477,47 @@ def test_one_approval_is_done_once(served):
     assert commands.ran.count(("powercfg", "/setactive", HIGH)) == 2
 
 
+def test_a_restart_remembers_what_was_done_and_what_was_cut_off(cfg, tmp_path):
+    from windows.morpheus_agent.server import KEEP_SECONDS, Done
+    path = tmp_path / "done.json"
+    body = {"action": "power_plan", "value": "high_performance", "request": "A-9"}
+    key = json.dumps([body["request"], body["action"], body["value"]])
+
+    def post(done, body):
+        commands = Commands()
+        server = make_server(replace(cfg, listen_port=0), actions.Runner(cfg, command=commands),
+                             done=done)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/actions",
+                                     data=json.dumps(body).encode(), method="POST",
+                                     headers={"X-Morpheus-Key": KEY})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as res:
+                status, answer = res.status, json.loads(res.read())
+        except urllib.error.HTTPError as e:
+            status, answer = e.code, json.loads(e.read())
+        server.shutdown()
+        server.server_close()
+        return status, answer, commands.ran
+
+    status, _, ran = post(Done(path), body)
+    assert status == 200 and len(ran) == 2
+    # After a restart: the answer again, nothing run
+    status, answer, ran = post(Done(path), body)
+    assert status == 200 and answer["repeated"] is True and ran == []
+    # Cut off mid-way by a restart: never run a second time
+    other = {**body, "request": "A-10"}
+    cut = Done(path)
+    cut.put(json.dumps([other["request"], other["action"], other["value"]]), "started")
+    status, answer, ran = post(Done(path), other)
+    assert status == 409 and "not run again" in answer["refused"] and ran == []
+    # An hour on, it is forgotten
+    later = Done(path, clock=lambda: __import__("time").time() + KEEP_SECONDS + 1)
+    assert later.get(key) is None
+    path.write_text("{broken")
+    assert Done(path).items == {}
+
+
 def test_a_failed_action_says_so(served):
     send, log, commands = served
     commands.code = 2
@@ -584,6 +629,30 @@ def test_when_tasklist_fails_the_hold_is_kept_going(cfg):
         agent.round()
     # Renewed while tasklist didn't answer, then let run out once it said the game was gone
     assert fake.holds == [("game.exe", 3)] * 3
+
+
+def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):
+    """However long the readings take, or however far apart they are, the hold goes on."""
+    fake = FakeApex()
+    monkeypatch.setattr(presence, "EVERY_SECONDS", 0.02)
+    agent = Agent(replace(cfg, readings_every_seconds=600), apex=fake, read_tree=lambda: OLD_TREE,
+                  read_ups=lambda: None, running=lambda: {"game.exe"})
+    runner = threading.Thread(target=agent.loop, daemon=True)
+    runner.start()
+    for _ in range(200):
+        if len(fake.holds) >= 5:
+            break
+        threading.Event().wait(0.01)
+    agent.stop()
+    runner.join(timeout=5)
+    assert len(fake.readings) == 1 and len(fake.holds) >= 5
+
+
+def test_one_failed_renewal_never_lets_the_hold_run_out():
+    # The worst gap between two renewals with one failed call between them: each round's wait,
+    # tasklist's longest run and APEX's longest call, twice, after the renewal that worked
+    worst = 2 * (presence.EVERY_SECONDS + presence.TASKLIST_SECONDS + apex.TIMEOUT) + apex.TIMEOUT
+    assert worst < presence.HOLD_MINUTES * 60 - 30  # with half a minute to spare
 
 
 def test_a_problem_is_logged_once_and_its_end_too(cfg, caplog):
