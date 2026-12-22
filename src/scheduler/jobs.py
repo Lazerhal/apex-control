@@ -74,11 +74,12 @@ JOBS = (
         run=heartbeat, timeout_seconds=30, quiet=True),
     JobSpec(
         id="grok-review", name="Grok reviews",
-        description="Grok reviews the latest commit of an open PR that has none yet, one a run, "
-                    "at most GROK_REVIEWS_PER_DAY a day. Off when GROK_AUTO_REVIEW is false.",
+        description="Grok reviews the latest commit of each open PR that has none yet, at most "
+                    "GROK_REVIEWS_PER_DAY a day. Off when GROK_AUTO_REVIEW is false.",
         trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
-        # Two Grok calls of at most 20 minutes each, and the reading around them
-        run=grok_reviews, timeout_seconds=50 * 60, quiet=True),
+        # The last review starts within 8 minutes and takes about an hour at most (every step at
+        # its limit): at least START_WITHIN_SECONDS + REVIEW_MOST_SECONDS of grok_auto_review
+        run=grok_reviews, timeout_seconds=75 * 60, quiet=True),
     JobSpec(
         id="scribe-sync", name="Project documents",
         description="Reads in changed documents, writes them out again and scores them.",
