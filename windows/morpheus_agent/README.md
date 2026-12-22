@@ -121,16 +121,18 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
      172.24.18.5/20, so 172.24.16.0/20). In `morpheus.json` set `"listen_host"` to the Windows
      host's address and add WSL's network to `"allowed_clients"` (the agent refuses any other
      caller). In APEX's `.env` set `MORPHEUS_URL=http://<that address>:8766`; APEX takes only
-     loopback or WSL's current gateway, so the key never goes elsewhere. Let the port through
-     Windows' firewall for WSL only, in an admin PowerShell:
+     loopback or WSL's current gateway, so the key never goes elsewhere. `"apex_url"` stays
+     `http://127.0.0.1:8001` (Windows reaches WSL on localhost either way, and the agent takes
+     no other address for APEX). Let the port through Windows' firewall for WSL's network only
+     (the one from `ip -4 addr show eth0`, here 172.24.16.0/20), in an admin PowerShell:
 
      ```powershell
-     New-NetFirewallRule -DisplayName "APEX Morpheus (WSL)" -Direction Inbound -Protocol TCP -LocalPort 8766 -RemoteAddress 172.16.0.0/12 -Action Allow
+     New-NetFirewallRule -DisplayName "APEX Morpheus (WSL)" -Direction Inbound -Protocol TCP -LocalPort 8766 -RemoteAddress 172.24.16.0/20 -Action Allow
      ```
 
      Restart the service and `sudo systemctl restart apex-api`, then run the curl above with
      the new address. NAT's addresses can change when Windows restarts; if APEX stops reaching
-     the agent after a restart, redo these three settings (or switch to mirrored).
+     the agent after a restart, redo these settings and the firewall rule (or switch to mirrored).
 
 9. **Try one action** from WSL:
 

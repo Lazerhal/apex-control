@@ -316,7 +316,7 @@ async def test_an_l4_request_survives_an_agent_that_is_down(agent, db):
     assert await db.fetchval("select status from approval_requests") == "approved"
 
 
-async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, agent, db):
+async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, agent, db, told):
     key = (await client.post("/api/machine/actions",
                              json={"action": "display_timeout", "value": 10})).json()["key"]
     agent.down = True
@@ -330,6 +330,41 @@ async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, a
     async with AsyncSessionLocal() as session:
         assert (await morpheus.carry_out_approved(session))["failed"] == 1
     assert await db.fetchval("select outcome from approval_requests") == "failed"
+    # Never tried: not counted against machine.control, so later requests still run
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
+        in (None, "L2")
+    assert any("not carried out" in m and "keeps its level" in m for m in told)
+
+
+async def test_an_action_cut_short_by_a_restart_is_not_counted_and_not_run_again(client, agent,
+                                                                                  db, told):
+    """The agent had started it and restarted before it could say how it went: its 409."""
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    agent.status = 409
+    agent.answer = {"refused": "it may already have been done before the agent restarted: "
+                               "not run again"}
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["failed"] == 1
+    row = await db.fetchrow("select outcome, outcome_by from approval_requests")
+    assert tuple(row) == ("failed", "morpheus (not counted)")
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
+        in (None, "L2")
+    assert any("may or may not have happened" in m for m in told)
+    # The next one still runs
+    agent.status, agent.answer = 200, None
+    nxt = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, nxt)
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["ok"] == 1
+    # Hunter's correction after an uncounted failure still drops the level: it did go wrong
+    res = await client.post(f"/api/approvals/{key}/outcome", json={"outcome": "corrected"})
+    assert res.status_code == 200, res.text
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
+        == "L1"
 
 
 async def test_a_scheduled_mode_change_runs_at_once(agent, db):

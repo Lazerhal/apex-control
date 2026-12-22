@@ -72,6 +72,9 @@ def test_the_example_settings_file_is_valid():
     ({"allowed_clients": ["nowhere"]}, "allowed_clients"),
     ({"fan_control": {"exe": "x.exe", "configs": {"quiet": "C:/fan.txt"}}}, ".json"),
     ({"apex_url": "ftp://apex"}, "apex_url"),
+    # Every call to APEX carries the key: it never goes to another machine
+    ({"apex_url": "http://192.168.1.20:8001"}, "apex_url must be on this PC"),
+    ({"apex_url": "https://apex.example.com"}, "apex_url must be on this PC"),
 ])
 def test_bad_settings_are_refused(tmp_path, change, message):
     with pytest.raises(config.ConfigError, match=message):
@@ -432,6 +435,23 @@ def served(cfg):
     audit.removeHandler(log)
     server.shutdown()
     server.server_close()
+
+
+def test_a_client_that_connects_and_stalls_is_cut_off(cfg, monkeypatch):
+    import time
+    from windows.morpheus_agent import server as server_module
+    monkeypatch.setattr(server_module, "READ_SECONDS", 0.3)
+    server = make_server(replace(cfg, listen_port=0), actions.Runner(cfg, command=Commands()))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as sock:
+            sock.sendall(b"GET /health HTTP/1.1\r\n")  # and never the rest
+            started = time.monotonic()
+            assert sock.recv(1024) == b""  # the agent hung up
+            assert time.monotonic() - started < 3
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_health_lists_what_apex_may_ask_for(served):

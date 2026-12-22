@@ -207,7 +207,11 @@ async def promote(db: AsyncSession, kind: str, actor: str) -> ActionLevel:
                            else f"moved up by Hunter after {runs} clean runs")
 
 
-async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, actor: str) -> None:
+NOT_COUNTED = " (not counted)"  # on outcome_by: recorded with counts=False
+
+
+async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, actor: str,
+                         counts: bool = True) -> None:
     """The requester reports how an approved action went, or Hunter corrects it. A failure or a
     correction drops the type back one level, and Austin says so; a clean run counts towards
     moving up, and Austin offers that once the record is long enough. req must be locked.
@@ -215,7 +219,10 @@ async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, a
     is not dropped twice); nothing else replaces an outcome.
 
     Only a request filed at the type's current level, after its last change, counts towards
-    moving up: one filed lower, or before a drop, says nothing about the level it has now."""
+    moving up: one filed lower, or before a drop, says nothing about the level it has now.
+
+    counts=False records the outcome without counting it either way: the requester could not
+    tell how it went, or never got to try (the caller tells Hunter why)."""
     name = rules.key(req.number)
     if req.status != "approved":
         raise Refused(409, f"{name} is {req.status}: only an approved request has an outcome")
@@ -225,12 +232,16 @@ async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, a
         raise Refused(409, f"{name} already has its outcome: {req.outcome}"
                       + (". Only Hunter's correction may follow it" if req.outcome != "corrected"
                          else ""))
-    after_failure = req.outcome == "failed"
-    req.outcome, req.outcome_by, req.outcome_at = outcome, actor[:100], now()
+    # A failure that wasn't counted dropped nothing, so Hunter's correction after it still does
+    after_failure = req.outcome == "failed" and not (req.outcome_by or "").endswith(NOT_COUNTED)
+    actor = f"{actor[:100 - len(NOT_COUNTED)]}{NOT_COUNTED}" if not counts else actor[:100]
+    req.outcome, req.outcome_by, req.outcome_at = outcome, actor, now()
     row = await type_level(db, req.type, lock=True)
     current = req.level == row.level and (row.changed_at is None or req.created_at >= row.changed_at)
     message = None
-    if after_failure:
+    if not counts:
+        pass  # recorded, not counted: nothing showed how the action itself went
+    elif after_failure:
         pass  # the failure already dropped the level and reset the record
     elif outcome == "ok" and not current:
         pass  # recorded, but not counted

@@ -61,6 +61,11 @@ class AgentRefused(Exception):
     """The agent answered with a refusal or a failure: the request failed."""
 
 
+class AgentUnsure(AgentRefused):
+    """The agent had started this approval and restarted before it could tell how it went
+    (its 409): it won't run it again, and nobody knows whether it happened."""
+
+
 def configured() -> bool:
     return bool(get_settings().apex_morpheus_key)
 
@@ -90,6 +95,8 @@ async def call(method: str, path: str, body: dict | None = None,
     if res.status_code in RETRY_STATUSES:
         # Busy with another action, or not ready: not this action's failure, so try again
         raise AgentError(f"Morpheus is busy: {why}")
+    if res.status_code == 409:
+        raise AgentUnsure(f"Morpheus: {why}")
     if res.status_code >= 400:
         raise AgentRefused(f"Morpheus: {why}")
     return data
@@ -182,15 +189,18 @@ def _open(request_id):
                    ApprovalRequest.status == "approved", ApprovalRequest.outcome.is_(None)))
 
 
-async def _record(db: AsyncSession, request_id, outcome: str) -> str | None:
+async def _record(db: AsyncSession, request_id, outcome: str, counts: bool = True,
+                  note: str | None = None) -> str | None:
     """Stores the outcome, the row held only for that: unless Hunter or anyone else gave it one
-    meanwhile."""
+    meanwhile. An outcome that doesn't count comes with a note for Hunter."""
     from src import approvals
     req = (await db.execute(_open(request_id).with_for_update())).scalar_one_or_none()
     if req is None:
         await db.rollback()
         return None
-    await approvals.record_outcome(db, req, outcome, "morpheus")
+    await approvals.record_outcome(db, req, outcome, "morpheus", counts=counts)
+    if note:
+        await approvals.tell_owner(f"{note} {req.type} keeps its level.")
     return outcome
 
 
@@ -213,20 +223,32 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
     action = proposed.get("action")
     late = req.responded_at is not None and approvals.now() - req.responded_at > CARRY_OUT_WITHIN
+    name = rules.key(req.number)
+    # Only a try the agent answered counts for or against machine.control's level: a request
+    # never tried, or one whose result nobody knows, records "failed" without dropping it, so
+    # one of them can't stop every later action
     if not isinstance(action, str) or action not in ACTIONS or late:
-        logger.warning("%s not carried out: %s", rules.key(req.number),
-                       "too late" if late else "not a Morpheus action")
-        return await _record(db, request_id, "failed")
+        why = (f"Morpheus didn't answer within {int(CARRY_OUT_WITHIN.total_seconds() // 60)} "
+               "minutes of the OK" if late else "it isn't a Morpheus action")
+        logger.warning("%s not carried out: %s", name, why)
+        return await _record(db, request_id, "failed", counts=False,
+                             note=f"{name} ({req.title}) was not carried out: {why}.")
     try:
         await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
-                                        "request": rules.key(req.number)}, transport=transport)
+                                        "request": name}, transport=transport)
         outcome = "ok"
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
-        logger.warning("%s waits: %s", rules.key(req.number), e)
+        logger.warning("%s waits: %s", name, e)
         return None
+    except AgentUnsure as e:
+        logger.warning("%s: %s", name, e)
+        return await _record(db, request_id, "failed", counts=False, note=(
+            f"{name} ({req.title}): Morpheus restarted while carrying it out, so it may or may "
+            "not have happened, and it won't be tried again. Check the PC, and file it again "
+            "if it didn't happen."))
     except AgentRefused as e:
-        logger.warning("%s failed: %s", rules.key(req.number), e)
+        logger.warning("%s failed: %s", name, e)
         outcome = "failed"
     return await _record(db, request_id, outcome)
 

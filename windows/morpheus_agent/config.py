@@ -174,7 +174,9 @@ def parse(raw: dict, key: str) -> Config:
     if not isinstance(rgb_host, str) or not _is_local(rgb_host):
         raise ConfigError("openrgb.host must be this PC (127.0.0.1)")
     return Config(
-        apex_url=_url(raw["apex_url"], "apex_url"),
+        # APEX runs in WSL on this PC, which Windows reaches on localhost (WSL forwards it, NAT
+        # or mirrored): every call carries the agent's key, so it never goes to another machine
+        apex_url=_url(raw["apex_url"], "apex_url", local_only=True),
         key=key,
         listen_host=listen_host,
         listen_port=_int(raw, "listen_port", 8766, 1024, 65535),

@@ -24,6 +24,8 @@ from .actions import ALLOWED, Failed, Refused, Runner, check, choices
 from .config import Config
 
 MAX_BODY = 4096
+# The longest the agent waits on one read from a caller (a stalled client is cut off)
+READ_SECONDS = 10
 # How long a request waits for the action before it. Then it gets 503, and APEX tries again
 LOCK_WAIT = 5
 # How long the agent remembers an approval it started or did, so a repeat is never run twice
@@ -125,6 +127,9 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
     class Handler(BaseHTTPRequestHandler):
         server_version = "apex-morpheus"
         sys_version = ""
+        # A client that connects and then stalls gives its thread up after this many seconds
+        # (the request line, headers and body), not never
+        timeout = READ_SECONDS
 
         def log_message(self, fmt, *args):  # the actions log says what matters
             pass
