@@ -117,6 +117,8 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
+  // Set at once, before the next render: a double click files one request, not two
+  const askingNow = useRef(false);
 
   const load = useCallback(() => apiFetch('/api/machine/modes')
     .then((modes: MachineModes) => { setState(modes); setError(null); })
@@ -125,6 +127,8 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
   useEffect(() => { load(); }, [load, loadedAt]);
 
   async function ask(mode: MachineMode) {
+    if (askingNow.current) return;
+    askingNow.current = true;
     setAsking(mode.name);
     setNote(null);
     try {
@@ -133,6 +137,7 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
     } catch (e) {
       setNote(e instanceof ApiError && e.detail ? e.detail : `Could not ask for ${mode.label}.`);
     } finally {
+      askingNow.current = false;
       setAsking(null);
       load();
     }

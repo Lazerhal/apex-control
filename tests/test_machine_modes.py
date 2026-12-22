@@ -203,6 +203,17 @@ async def test_a_later_request_never_overtakes_a_mode_switched_halfway(client, a
     assert (state["current"]["key"], state["waiting"]) == (second, None)
 
 
+async def test_the_waiting_mode_shown_is_the_one_that_runs_next(client, agent):
+    agent.busy = "display_timeout"
+    first = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    second = (await client.post("/api/machine/mode", json={"mode": "high_performance"})).json()["key"]
+    await approve(client, first)
+    await approve(client, second)
+    await carry_out()
+    waiting = (await client.get("/api/machine/modes")).json()["waiting"]
+    assert (waiting["key"], waiting["status"]) == (first, "approved")
+
+
 async def test_an_automatic_single_action_waits_behind_a_mode_switched_halfway(client, agent, db):
     agent.busy = "display_timeout"
     key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]

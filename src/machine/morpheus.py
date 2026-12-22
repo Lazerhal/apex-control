@@ -267,7 +267,9 @@ async def last_mode(db: AsyncSession) -> dict[str, Any]:
         ApprovalRequest.level != "L1",
         (ApprovalRequest.status.in_(rules.OPEN))
         | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
-        .order_by(ApprovalRequest.created_at.desc()).limit(1))).first()
+        # The one the actions job runs next (oldest approval first), else the newest pending
+        .order_by(ApprovalRequest.responded_at.asc().nulls_last(),
+                  ApprovalRequest.created_at.desc()).limit(1))).first()
 
     def brief(req, at):
         if req is None:
