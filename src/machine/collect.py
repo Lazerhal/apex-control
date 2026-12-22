@@ -9,10 +9,12 @@ was given, not the whole PC's.
 """
 import argparse
 import asyncio
+import hashlib
 import logging
 import os
 import re
 import shutil
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,10 @@ NVIDIA_SMI_TIMEOUT = 15
 # A disk that does not answer within this is skipped (a dead network or USB drive in WSL can
 # hang in the kernel); it is not asked again until that look has ended
 DISK_TIMEOUT = 5
+# All disks together get at most this, so the job (50 seconds) still has time for the GPU and saving
+DISK_BUDGET = 15
+# A disk's part of the sensor name; a longer one is cut and made unique with a hash of its path
+DISK_NAME_CHARS = 40
 # Where WSL puts nvidia-smi. A systemd service's PATH does not include it
 WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
 # The name last: nvidia-smi does not quote it, and it may hold a comma
@@ -187,22 +193,36 @@ _linux = LinuxCollector()
 _disk_looks: dict[str, asyncio.Future] = {}
 
 
+def disk_name(path: str) -> str:
+    """The disk's part of its sensor names: "/" is root, "/mnt/f" is mnt_f. Kept short, so a long
+    path still fits the sensor column."""
+    name = slug(path)
+    if len(name) > DISK_NAME_CHARS:
+        digest = hashlib.sha256(path.encode()).hexdigest()[:8]
+        name = f"{name[:DISK_NAME_CHARS - 9].rstrip('_')}_{digest}"
+    return name
+
+
 def disk_readings(path: str, usage) -> list[Reading]:
-    name = f"disk.{slug(path)}"
+    name = f"disk.{disk_name(path)}"
     used = round(100 * usage.used / usage.total, 1) if usage.total else 0.0
     return [Reading(f"{name}.used_pct", used, "linux"),
             Reading(f"{name}.free_gb", round(usage.free / 1024 ** 3, 1), "linux")]
 
 
-async def read_disks(disks: list[str], timeout: float = DISK_TIMEOUT) -> tuple[list[Reading], list[str]]:
+async def read_disks(disks: list[str], timeout: float = DISK_TIMEOUT,
+                     budget: float = DISK_BUDGET) -> tuple[list[Reading], list[str]]:
     """Free space on each disk. One that is not there now (an unplugged drive) is left out; one
     that does not answer in time is a problem, and is not asked again until its look ends, so
-    stuck looks don't pile up a thread a minute."""
+    stuck looks don't pile up a thread a minute. All of them together take at most budget
+    seconds: what was read by then is kept."""
     readings, problems = [], []
     named: dict[str, str] = {}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget
     for path in disks:
         # Two paths that make the same sensor name would mix in one series
-        name = slug(path)
+        name = disk_name(path)
         if named.setdefault(name, path) != path:
             problems.append(f"the disks {named[name]} and {path} both make disk.{name}: "
                             f"{path} is left out")
@@ -211,16 +231,23 @@ async def read_disks(disks: list[str], timeout: float = DISK_TIMEOUT) -> tuple[l
         if look is not None and not look.done():
             problems.append(f"the disk {path} has still not answered")
             continue
+        wait = min(timeout, deadline - loop.time())
+        if wait <= 0:
+            problems.append(f"no time was left to read the disk {path}")
+            continue
         look = asyncio.ensure_future(asyncio.to_thread(shutil.disk_usage, path))
         try:
-            usage = await asyncio.wait_for(asyncio.shield(look), timeout)
+            usage = await asyncio.wait_for(asyncio.shield(look), wait)
         except TimeoutError:
             _disk_looks[path] = look
             # Its result or error is of no use any more, once it comes
             look.add_done_callback(lambda done: done.cancelled() or done.exception())
-            problems.append(f"the disk {path} did not answer within {timeout:g} seconds")
+            problems.append(f"the disk {path} did not answer within {wait:.3g} seconds")
             continue
-        except OSError:
+        except FileNotFoundError:
+            continue  # not there now (an unplugged drive): left out
+        except OSError as e:
+            problems.append(f"the disk {path} could not be read ({type(e).__name__})")
             continue
         finally:
             if look.done():
@@ -262,7 +289,13 @@ def main(argv: list[str] | None = None) -> int:
     # A first look for the CPU figure to compare with
     _linux.read()
     time.sleep(1)
-    readings, problems = asyncio.run(collect(disks))
+    # Not asyncio.run: its end waits for every thread, so a disk that hangs would hold the
+    # command for minutes
+    loop = asyncio.new_event_loop()
+    try:
+        readings, problems = loop.run_until_complete(collect(disks))
+    finally:
+        loop.close()
     for reading in sorted(readings, key=lambda r: r.sensor):
         print(f"{reading.sensor:28} {reading.value:>10g} {unit_of(reading.sensor):4} {reading.source}")
     for problem in problems:
@@ -271,4 +304,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    code = main()
+    if any(not look.done() for look in _disk_looks.values()):
+        # A disk still hangs in the kernel: Python would wait for its thread before exiting
+        sys.stdout.flush()
+        os._exit(code)
+    raise SystemExit(code)

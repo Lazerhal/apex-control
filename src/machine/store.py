@@ -7,7 +7,7 @@ minute. The rollup job writes those hours and deletes what is past its time.
 import math
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Float, cast, delete, func, literal, select
+from sqlalchemy import delete, func, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -119,12 +119,19 @@ async def sensor_last_seen(db: AsyncSession, sensor: str) -> datetime | None:
                            .where(MachineReading.sensor == sensor))
 
 
-async def was_reading(db: AsyncSession, moment: datetime,
-                      within: timedelta = timedelta(minutes=2)) -> bool:
-    """Whether any reading was saved within a couple of minutes of moment: APEX was running then."""
-    return bool(await db.scalar(select(func.count()).select_from(
-        select(MachineReading.id).where(MachineReading.taken_at.between(
-            moment - within, moment + within)).limit(1).subquery())))
+async def collected_throughout(db: AsyncSession, since: datetime,
+                               max_gap: timedelta = timedelta(minutes=3)) -> bool:
+    """Whether APEX's own collectors (nvidia, linux) saved readings all the way from since until
+    now, with no gap longer than max_gap: the PC was awake and APEX running the whole time."""
+    minute = func.date_trunc("minute", MachineReading.taken_at)
+    times = list(await db.scalars(
+        select(minute).where(MachineReading.source.in_(("nvidia", "linux")),
+                             MachineReading.taken_at >= since - max_gap)
+        .group_by(minute).order_by(minute)))
+    points = [since] + [t for t in times if t > since] + [now()]
+    if not times or times[0] > since:
+        return False
+    return all(later - earlier <= max_gap for earlier, later in zip(points, points[1:]))
 
 
 def bucket_seconds(hours: int, smallest: int) -> int:
@@ -137,26 +144,43 @@ def bucket_seconds(hours: int, smallest: int) -> int:
 async def history(db: AsyncSession, sensors: list[str], hours: int) -> tuple[int, str, dict]:
     """Each sensor's readings over the last hours, as points of (start, average, lowest,
     highest), oldest first. From the raw readings while they reach back that far, else from the
-    hourly rows. Returns the length of a point in seconds, where it came from, and the points."""
-    since = now() - timedelta(hours=hours)
+    hourly rows, with the last hour or two (not rolled up yet) from the raw readings. Returns the
+    length of a point in seconds, where it came from, and the points."""
+    moment = now()
+    since = moment - timedelta(hours=hours)
+    raw = MachineReading
     if hours <= RAW_DAYS * 24:
-        step = bucket_seconds(hours, 60)
-        table, moment, source = MachineReading, MachineReading.taken_at, "readings"
-        average, lowest, highest = (func.avg(MachineReading.value), func.min(MachineReading.value),
-                                    func.max(MachineReading.value))
+        step, source, cutoff = bucket_seconds(hours, 60), "readings", since
     else:
-        step = bucket_seconds(hours, 3600)
-        table, moment, source = MachineReadingHourly, MachineReadingHourly.hour, "hourly"
-        # Each hour counts as many times as it had readings
-        average = (func.sum(MachineReadingHourly.avg_value * MachineReadingHourly.samples)
-                   / cast(func.sum(MachineReadingHourly.samples), Float))
-        lowest, highest = func.min(MachineReadingHourly.min_value), func.max(MachineReadingHourly.max_value)
-    start = func.date_bin(literal(timedelta(seconds=step)), moment, literal(ORIGIN)).label("start")
-    rows = await db.execute(
-        select(table.sensor, start, average, lowest, highest)
-        .where(table.sensor.in_(sensors), moment >= since)
-        .group_by(table.sensor, start).order_by(table.sensor, start))
+        step, source = bucket_seconds(hours, 3600), "hourly"
+        # The hour before this one is rolled up only at 5 past: both come from the raw readings
+        cutoff = moment.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    width = literal(timedelta(seconds=step))
+    parts = []
+    if source == "hourly":
+        hourly = MachineReadingHourly
+        start = func.date_bin(width, hourly.hour, literal(ORIGIN)).label("start")
+        parts.append(select(
+            hourly.sensor, start, func.sum(hourly.avg_value * hourly.samples),
+            func.sum(hourly.samples), func.min(hourly.min_value), func.max(hourly.max_value))
+            .where(hourly.sensor.in_(sensors), hourly.hour >= since, hourly.hour < cutoff)
+            .group_by(hourly.sensor, start))
+    start = func.date_bin(width, raw.taken_at, literal(ORIGIN)).label("start")
+    parts.append(select(
+        raw.sensor, start, func.sum(raw.value), func.count(), func.min(raw.value), func.max(raw.value))
+        .where(raw.sensor.in_(sensors), raw.taken_at >= max(since, cutoff))
+        .group_by(raw.sensor, start))
+    # A point that falls on both sides of the cutoff gets the readings of both
+    merged: dict[tuple, list] = {}
+    for part in parts:
+        for sensor, began, total, count, low, high in await db.execute(part):
+            if not count:
+                continue
+            known = merged.setdefault((sensor, began), [0.0, 0, low, high])
+            known[0] += total
+            known[1] += count
+            known[2], known[3] = min(known[2], low), max(known[3], high)
     points: dict[str, list] = {sensor: [] for sensor in sensors}
-    for sensor, began, avg, low, high in rows:
-        points[sensor].append((began, round(avg, 2), low, high))
+    for (sensor, began), (total, count, low, high) in sorted(merged.items()):
+        points[sensor].append((began, round(total / count, 2), low, high))
     return step, source, points

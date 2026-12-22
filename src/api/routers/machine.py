@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth import get_current_user_or_bot
 from src.api.schemas import (
     MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
     MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
@@ -78,9 +79,15 @@ async def machine_rules():
 
 
 @router.post("/readings", response_model=MachineReadingsStored, status_code=201)
-async def add_readings(data: MachineReadingsIn, db: AsyncSession = Depends(get_db)):
+async def add_readings(data: MachineReadingsIn, user: dict = Depends(get_current_user_or_bot),
+                       db: AsyncSession = Depends(get_db)):
     """Readings from the Windows side (Morpheus, with LibreHardwareMonitor): CPU and board
-    temperatures, fans, and Windows' own CPU and memory figures. See src/machine/windows.py."""
+    temperatures, fans, and Windows' own CPU and memory figures. See src/machine/windows.py.
+    Only with the bot key (X-Bot-Auth): readings can start alerts, so no dashboard login sends
+    them."""
+    if user.get("type") != "bot":
+        raise HTTPException(status_code=403, detail="Only the Windows agent sends readings, "
+                                                    "with the bot key")
     try:
         readings = windows.readings_from([(r.sensor, r.value) for r in data.readings],
                                          data.taken_at, store.now())

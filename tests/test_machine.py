@@ -148,9 +148,22 @@ async def test_disks():
     named = {r.sensor: r.value for r in found}
     assert set(named) == {"disk.root.used_pct", "disk.root.free_gb"} and problems == []
     assert 0 <= named["disk.root.used_pct"] <= 100
+    # A long path is cut to fit the sensor column, and kept unique
+    long_path = "/mnt/" + "x" * 120
+    name = collect.disk_name(long_path)
+    assert len(name) == collect.DISK_NAME_CHARS and name != collect.disk_name(long_path + "y")
+    assert sensors.valid_name(f"disk.{name}.used_pct")
     # Two paths that would share a name: the second is left out, and said so
     found, problems = await collect.read_disks(["/tmp/a_b", "/tmp/a/b"])
     assert problems == ["the disks /tmp/a_b and /tmp/a/b both make disk.tmp_a_b: /tmp/a/b is left out"]
+
+
+async def test_a_disk_that_cannot_be_read_is_a_problem(monkeypatch):
+    def usage(path):
+        raise PermissionError(13, "no")
+    monkeypatch.setattr(collect.shutil, "disk_usage", usage)
+    found, problems = await collect.read_disks(["/x"])
+    assert found == [] and problems == ["the disk /x could not be read (PermissionError)"]
 
 
 async def test_a_disk_that_hangs_is_skipped_until_it_answers(monkeypatch):
@@ -159,7 +172,7 @@ async def test_a_disk_that_hangs_is_skipped_until_it_answers(monkeypatch):
     real = collect.shutil.disk_usage
 
     def usage(path):
-        if path == "/hung":
+        if path.startswith("/hung"):
             release.wait(5)
         return real("/")
     monkeypatch.setattr(collect.shutil, "disk_usage", usage)
@@ -168,6 +181,9 @@ async def test_a_disk_that_hangs_is_skipped_until_it_answers(monkeypatch):
     assert problems == ["the disk /hung did not answer within 0.1 seconds"]
     found, problems = await collect.read_disks(["/hung"], timeout=0.1)
     assert found == [] and problems == ["the disk /hung has still not answered"]
+    # All disks share one budget: what is left after it is not read this round
+    found, problems = await collect.read_disks(["/hung2", "/"], timeout=1, budget=0.1)
+    assert found == [] and problems[1] == "no time was left to read the disk /"
     release.set()
     await asyncio.sleep(0.2)
     found, problems = await collect.read_disks(["/hung"], timeout=1)
@@ -306,11 +322,16 @@ async def test_an_alert_starts_is_told_and_ends(session, db, sent):
 
 
 async def test_the_opening_peak_is_from_the_minutes_judged(session, db, sent):
-    await series(db, "gpu0.temp_c", [99, 95, 90, 88])  # 99 is a minute before the three judged
-    for _ in range(3):  # repeats in the newest minute
-        await add(db, "gpu0.temp_c", 87, minutes_ago=0.01)
+    minute = "date_trunc('minute', now())"
+    await db.execute(
+        "insert into machine_readings (taken_at, source, sensor, value) values "
+        f"({minute} - interval '170 seconds', 'nvidia', 'gpu0.temp_c', 99),"  # before the judged minutes
+        f"({minute} - interval '115 seconds', 'nvidia', 'gpu0.temp_c', 97),"  # in a judged minute,
+        f"({minute} - interval '105 seconds', 'nvidia', 'gpu0.temp_c', 95),"  # behind its newest
+        f"({minute} - interval '30 seconds', 'nvidia', 'gpu0.temp_c', 90),"
+        f"({minute}, 'nvidia', 'gpu0.temp_c', 88), ({minute}, 'nvidia', 'gpu0.temp_c', 87)")
     (alert,), _ = await alerts.evaluate(session)
-    assert alert.peak == 95
+    assert alert.peak == 97
 
 
 async def test_without_telegram_alerts_wait_untold(session, db, sent, monkeypatch):
@@ -335,7 +356,35 @@ async def test_while_paused_the_alert_waits_as_an_approval_notice(session, db, s
     assert sent == []  # Austin's approval notice tells Hunter instead
     req = await db.fetchrow("select level, status from approval_requests")
     assert (req["level"], req["status"]) == ("L2", "pending")
+    # Told once Austin's notice has gone out
+    assert await db.fetchval("select start_told_at from machine_alerts") is None
+    await db.execute("update approval_requests set telegram_message_id = '7'")
+    assert await alerts.tell_all(session) == 0
     assert await db.fetchval("select start_told_at is not null from machine_alerts")
+    assert await db.fetchval("select count(*) from approval_requests") == 1
+
+
+async def test_a_notice_that_never_went_out_is_filed_again_once_expired(session, db, sent):
+    from src import approvals
+    await approvals.set_paused(session, True, "test")
+    await series(db, "mem.used_pct", [96] * 5, source="linux")
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)
+    await db.execute("update approval_requests set status = 'expired'")
+    await alerts.tell_all(session)
+    assert await db.fetchval("select count(*) from approval_requests") == 2
+    assert await db.fetchval("select start_told_at from machine_alerts") is None
+
+
+async def test_an_open_alert_keeps_its_highest_reading(session, db, sent):
+    await series(db, "gpu0.temp_c", [90, 90, 90])
+    (alert,), _ = await alerts.evaluate(session)
+    await db.execute("update machine_alerts set started_at = now() - interval '10 minutes'")
+    # Two readings since the last run: the 99 is not the newest, but it counts
+    await add(db, "gpu0.temp_c", 99, minutes_ago=0.02)
+    await add(db, "gpu0.temp_c", 94, minutes_ago=0.01)
+    await alerts.evaluate(session)
+    assert await db.fetchval("select peak from machine_alerts") == 99
 
 
 async def test_a_dropped_level_is_followed(session, db, sent):
@@ -369,7 +418,12 @@ async def test_a_silent_sensor_closes_its_alert_as_stale(session, db, sent):
     # Just woken up: APEX itself has no readings from 30 minutes ago, so it waits
     await add(db, "cpu.util_pct", 5, minutes_ago=0, source="linux")
     assert await alerts.evaluate(session) == ([], [])
+    # A reading 31 minutes ago but a sleep since: still not long enough awake
+    await add(db, "cpu.util_pct", 5, minutes_ago=31, source="linux")
     await add(db, "cpu.util_pct", 5, minutes_ago=30, source="linux")
+    assert await alerts.evaluate(session) == ([], [])
+    for minute in range(1, 30):  # awake and reading the whole time
+        await add(db, "cpu.util_pct", 5, minutes_ago=minute, source="linux")
     started, ended = await alerts.evaluate(session)
     assert not started and [a.ended_why for a in ended] == ["stale"]
     await alerts.tell_all(session)
@@ -522,6 +576,14 @@ async def test_long_history_comes_from_the_hours(client, db):
     assert (point["min"], point["max"], point["avg"]) == (40, 80, 53.75)  # weighted by readings
 
 
+async def test_long_history_includes_the_hours_not_rolled_up_yet(client, db):
+    await add(db, "gpu0.temp_c", 70, minutes_ago=1)
+    res = await client.get("/api/machine/history", params={"sensor": "gpu0.temp_c", "hours": 24 * 30})
+    body = res.json()
+    assert body["resolution"] == "hourly"
+    assert [p["max"] for p in body["series"][0]["points"]] == [70]
+
+
 @pytest.mark.parametrize("params", [
     {}, {"sensor": "GPU0"}, {"sensor": "gpu0.temp_c", "hours": 0},
     {"sensor": "gpu0.temp_c", "hours": 180 * 24 + 1}, {"sensor": [f"s{i}.x_c" for i in range(21)]}])
@@ -543,10 +605,12 @@ async def test_alerts_and_rules(client, db):
             "clear": 78, "minutes": 3, "severity": "warning", "unit": "°C"} in rules
 
 
-async def test_the_windows_side_sends_readings(anon, db):
+async def test_the_windows_side_sends_readings(anon, client, db):
     body = {"source": "windows", "readings": [{"sensor": "cpu.temp_c", "value": 61.5},
                                               {"sensor": "fan.cpu_fan_1.rpm", "value": 980}]}
     assert (await anon.post("/api/machine/readings", json=body)).status_code == 401
+    # Readings can start alerts: a dashboard login may not send them
+    assert (await client.post("/api/machine/readings", json=body)).status_code == 403
     res = await anon.post("/api/machine/readings", json=body, headers=BOT)
     assert res.status_code == 201, res.text
     assert res.json() == {"stored": 2}
@@ -577,9 +641,9 @@ async def test_the_windows_side_sends_readings(anon, db):
     {"taken_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()},
     {"taken_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()},
 ])
-async def test_the_windows_side_is_checked(client, db, change):
+async def test_the_windows_side_is_checked(anon, db, change):
     body = {"source": "windows", "readings": [{"sensor": "cpu.temp_c", "value": 61.5}], **change}
-    res = await client.post("/api/machine/readings", json=body)
+    res = await anon.post("/api/machine/readings", json=body, headers=BOT)
     assert res.status_code == 422, res.text
     assert await db.fetchval("select count(*) from machine_readings") == 0
 
