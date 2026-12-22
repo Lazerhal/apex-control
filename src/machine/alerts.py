@@ -187,6 +187,16 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
         for alert in open_alerts.values():
             last = await store.sensor_last_seen(db, alert.sensor)
             if last is None or last < silent_since:
+                # Its readings since the last run, too old for the window above, still count,
+                # up to the reading the silence was judged by (not one saved since)
+                highest = (await store.peak_since(db, alert.sensor, alert.started_at, last)
+                           if last is not None else None)
+                if highest is not None:
+                    alert.peak = max(v for v in (alert.peak, highest) if v is not None)
+                    # And its last figure is that same last reading, as the end message says
+                    final = await store.last_value(db, alert.sensor, alert.started_at, last)
+                    if final is not None:
+                        alert.value = final
                 alert.ended_at, alert.ended_why = moment, "stale"
                 ended.append(alert)
     await db.commit()
@@ -241,10 +251,11 @@ async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str,
         await db.commit()
         request_id = req.id
     req = await _request(db, request_id)
-    if req is not None and req.status in ("expired", "cancelled") and req.telegram_message_id:
-        pass  # Austin's notice went out before it ended: told, nothing to file again
-    elif req is None or req.status in ("expired", "cancelled"):
-        # Gone, or ended before it reached Hunter: filed again, once
+    if req is not None and (req.status == "cancelled"
+                            or (req.status == "expired" and req.telegram_message_id)):
+        pass  # someone cancelled it, or Austin's notice went out before it expired: final
+    elif req is None or req.status == "expired":
+        # Gone, or expired before it reached Hunter: filed again, once
         setattr(alert, f"{which}_request_id", None)
         await db.commit()
         return await tell(db, alert, which, text, refile=False) if refile else FAILED
@@ -292,7 +303,9 @@ async def tell_all(db: AsyncSession) -> int:
             await db.commit()
             continue
         if alert.start_told_at is None and alert.start_request_id is not None:
-            start = await _request(db, alert.start_request_id)
+            # One read, under the lock, decides what the start needs, so a decision made in
+            # between (APEX resumed and it was approved, or Hunter acted on it) can't slip past
+            start = await _request(db, alert.start_request_id, lock=True)
             if start and start.status == "approved" and start.level == "L4" and start.outcome is None:
                 # Its start was filed but never sent (Telegram was down all along): the end
                 # message goes out on the start's request, which then has its outcome
@@ -302,8 +315,13 @@ async def tell_all(db: AsyncSession) -> int:
                     await db.commit()
                 unsent += result == FAILED
                 continue
+            # Still waiting for Austin's notice: withdrawn, so "over the limit" does not come
+            # after the recovery. One whose notice went out, or that Hunter began confirming,
+            # stays as it is: he has seen it, and it expires
+            if start is not None and start.status == "pending" and start.telegram_message_id is None:
+                await approvals.cancel(db, start, REQUESTED_BY)
         if alert.start_told_at is None:
-            alert.start_told_at = moment  # never told: the end message says it all
+            alert.start_told_at = moment  # told by its notice, or never: the end message follows
         if await tell(db, alert, "end", end_text(rule, alert)) == FAILED:
             unsent += 1
     return unsent
