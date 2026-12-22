@@ -77,12 +77,17 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
                    db: AsyncSession = Depends(get_db),
                    user: dict = Depends(get_current_user_bot_or_morpheus)):
     """Sets or moves a source's hold. The Windows agent sets only the morpheus one, and may
-    change it as it likes: the row is its own, and the owner's holds are in other rows."""
+    change it as it likes within DEFAULT_MINUTES["morpheus"]: the row is its own, and the
+    owner's holds are in other rows."""
     agent = user.get("type") == "morpheus"
     if agent and source != "morpheus":
         raise HTTPException(status_code=403, detail="The Windows agent sets only its own hold")
     actor = _actor(request, user)
     minutes = data.minutes or DEFAULT_MINUTES[source]
+    if agent:
+        # The agent renews every 30 seconds for a few minutes ahead: its key can never park
+        # GPU jobs for longer than that, whatever it asks for
+        minutes = min(minutes, DEFAULT_MINUTES["morpheus"])
     reason = (data.reason or "").strip() or None
     now = datetime.now(timezone.utc)
     values = {"level": data.level, "reason": reason, "until": gpu_broker.hold_until(minutes),
