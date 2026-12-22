@@ -138,6 +138,13 @@ async def collected_throughout(db: AsyncSession, since: datetime,
     return all(later - earlier <= max_gap for earlier, later in zip(points, points[1:]))
 
 
+async def last_value(db: AsyncSession, sensor: str) -> float | None:
+    """The sensor's newest reading."""
+    return await db.scalar(select(MachineReading.value).where(MachineReading.sensor == sensor)
+                           .order_by(MachineReading.taken_at.desc(), MachineReading.id.desc())
+                           .limit(1))
+
+
 async def peak_since(db: AsyncSession, sensor: str, since: datetime) -> float | None:
     return await db.scalar(select(func.max(MachineReading.value))
                            .where(MachineReading.sensor == sensor, MachineReading.taken_at >= since))

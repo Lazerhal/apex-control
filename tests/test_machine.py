@@ -463,11 +463,13 @@ async def test_a_stale_close_keeps_the_highest_reading(session, db, sent):
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
                      "started_at, start_told_at) values (gen_random_uuid(), 'cpu_temp', 'cpu.temp_c', "
                      "'warning', 90, 93, 93, now() - interval '40 minutes', now() - interval '40 minutes')")
-    await add(db, "cpu.temp_c", 99, minutes_ago=39, source="windows")  # then the sensor stopped
+    await add(db, "cpu.temp_c", 99, minutes_ago=39, source="windows")
+    await add(db, "cpu.temp_c", 96, minutes_ago=38, source="windows")  # then the sensor stopped
     for minute in range(0, 33):
         await add(db, "cpu.util_pct", 5, minutes_ago=minute, source="linux")
     _, ended = await alerts.evaluate(session)
-    assert [(a.ended_why, a.peak) for a in ended] == [("stale", 99)]
+    # Its highest reading, and its last one, as the end message says
+    assert [(a.ended_why, a.peak, a.value) for a in ended] == [("stale", 99, 96)]
 
 
 async def test_a_gap_across_the_start_of_the_silence_is_a_gap(session, db, sent):
@@ -536,6 +538,22 @@ async def test_an_end_withdraws_a_start_still_waiting(session, db, sent):
     rows = [tuple(r) for r in await db.fetch(
         "select proposed_action->>'message', status from approval_requests order by number")]
     assert rows == [("start", "cancelled"), ("end", "pending")]
+
+
+async def test_an_end_leaves_a_start_whose_notice_went_out(session, db, sent):
+    from src import approvals
+    await approvals.set_paused(session, True, "test")
+    await series(db, "mem.used_pct", [96] * 5, source="linux")
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)
+    await db.execute("update approval_requests set telegram_message_id = '7'")  # Austin told him
+    await db.execute("delete from machine_readings")
+    await series(db, "mem.used_pct", [50] * 5, source="linux")
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)
+    rows = [tuple(r) for r in await db.fetch(
+        "select proposed_action->>'message', status from approval_requests order by number")]
+    assert rows == [("start", "pending"), ("end", "pending")]
 
 
 async def test_an_end_never_told_is_given_up_after_a_day(session, db, sent):
