@@ -47,6 +47,8 @@ CARRY_OUT_WITHIN = timedelta(minutes=30)
 # up to 5 seconds for another action to end). A call that still times out waits for the next
 # round: every action sets a state, so doing it twice does no harm
 TIMEOUT = httpx.Timeout(60, connect=5)
+# /health answers at once: a status check never ties up the API waiting on a stalled host
+HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
 
@@ -64,13 +66,14 @@ def configured() -> bool:
 
 
 async def call(method: str, path: str, body: dict | None = None,
-               transport: httpx.AsyncBaseTransport | None = None) -> dict:
+               transport: httpx.AsyncBaseTransport | None = None,
+               timeout: httpx.Timeout = TIMEOUT) -> dict:
     """One call to the agent, with the key. Raises AgentError or AgentRefused."""
     settings = get_settings()
     if not settings.apex_morpheus_key:
         raise AgentError("APEX_MORPHEUS_KEY is not set, so APEX does not call Morpheus")
     try:
-        async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=TIMEOUT,
+        async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=timeout,
                                      transport=transport, follow_redirects=False) as client:
             res = await client.request(method, path, json=body,
                                        headers={"X-Morpheus-Key": settings.apex_morpheus_key})
@@ -98,7 +101,7 @@ async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str,
         return {"configured": False, "reachable": False, "version": None, "choices": None,
                 "error": "APEX_MORPHEUS_KEY is not set"}
     try:
-        data = await call("GET", "/health", transport=transport)
+        data = await call("GET", "/health", transport=transport, timeout=HEALTH_TIMEOUT)
     except (AgentError, AgentRefused) as e:
         return {"configured": True, "reachable": False, "version": None, "choices": None,
                 "error": str(e)}

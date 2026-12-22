@@ -366,7 +366,9 @@ class FakeOpenRgb:
                 elif kind == actions.REQUEST_PROFILE_LIST:
                     body = struct.pack("<H", len(self.profiles)) + b"".join(
                         struct.pack("<H", len(p) + 1) + p.encode() + b"\x00" for p in self.profiles)
-                    self.reply(conn, kind, struct.pack("<I", len(body)) + body)
+                    # As OpenRGB's ProfileManager::GetProfileListDescription lays it out: a
+                    # uint32 data_size (counting itself), then the uint16 count and the names
+                    self.reply(conn, kind, struct.pack("<I", 4 + len(body)) + body)
                 elif kind == actions.REQUEST_LOAD_PROFILE:
                     self.loaded.append(data.rstrip(b"\x00").decode())
                     return
@@ -693,6 +695,18 @@ def test_when_tasklist_fails_the_hold_is_kept_going(cfg):
         agent.round()
     # Renewed while tasklist didn't answer, then let run out once it said the game was gone
     assert fake.holds == [("game.exe", 3)] * 3
+
+
+def test_a_tasklist_that_never_answers_again_lets_the_hold_run_out(cfg):
+    fake = FakeApex()
+    answers = iter([{"game.exe"}] + [None] * (presence.UNKNOWN_ROUNDS + 5) + [{"game.exe"}])
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: next(answers))
+    for _ in range(presence.UNKNOWN_ROUNDS + 7):
+        agent.presence_round()
+    # The first renewal, UNKNOWN_ROUNDS more while not knowing, none after; then the game again
+    assert len(fake.holds) == 1 + presence.UNKNOWN_ROUNDS + 1
+    assert presence.UNKNOWN_ROUNDS * presence.EVERY_SECONDS <= presence.HOLD_MINUTES * 60
 
 
 def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):

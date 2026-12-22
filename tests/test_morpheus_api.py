@@ -30,6 +30,7 @@ class FakeAgent:
 
     def __init__(self, status=200, answer=None, down=False):
         self.calls, self.status, self.answer, self.down = [], status, answer, down
+        self.timeouts = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -53,8 +54,9 @@ def agent(monkeypatch):
     fake = FakeAgent()
     real = morpheus.call
 
-    async def call(method, path, body=None, transport=None):
-        return await real(method, path, body, transport=fake.transport())
+    async def call(method, path, body=None, transport=None, **kw):
+        fake.timeouts.append(kw.get("timeout", morpheus.TIMEOUT))
+        return await real(method, path, body, transport=fake.transport(), **kw)
     monkeypatch.setattr(morpheus, "call", call)
     return fake
 
@@ -136,6 +138,8 @@ async def test_the_status_says_whether_the_agent_answers(client, agent):
                           "actions": morpheus.ACTIONS, "choices": {"power_plan": ["balanced"]},
                           "error": None}
     assert agent.calls[0][:3] == ("GET", "/health", MORPHEUS_KEY)
+    # A stalled host ties up a status check for seconds, not an action's minute
+    assert agent.timeouts == [morpheus.HEALTH_TIMEOUT] and morpheus.HEALTH_TIMEOUT.read <= 5
     agent.down = True
     state = (await client.get("/api/machine/agent")).json()
     assert state["reachable"] is False and "did not answer" in state["error"]
@@ -197,7 +201,7 @@ async def test_while_the_agent_works_no_row_is_locked_and_no_other_round_runs_it
     seen = {}
     real = morpheus.call
 
-    async def slow_call(method, path, body=None, transport=None):
+    async def slow_call(method, path, body=None, transport=None, **kw):
         # Hunter's /approve or /deny on this row must not wait on the agent
         seen["locked"] = await db.fetchval(
             "select id from approval_requests where id = $1 for update skip locked",

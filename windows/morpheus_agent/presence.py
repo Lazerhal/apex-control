@@ -17,6 +17,10 @@ EVERY_SECONDS = 30
 TASKLIST_SECONDS = 20
 # The longest a renewal waits for APEX in all (apex.DEADLINE: the call is cut off then)
 CALL_SECONDS = 10
+# While tasklist fails, the last game's hold is renewed for at most this many rounds in a row
+# (HOLD_MINUTES' worth), then let run out: a tasklist that never answers again can't keep the
+# GPU from local models for good
+UNKNOWN_ROUNDS = HOLD_MINUTES * 60 // EVERY_SECONDS
 
 
 def running_programs() -> set[str] | None:

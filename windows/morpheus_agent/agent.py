@@ -48,6 +48,7 @@ class Agent:
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
+        self._unknown = 0  # presence rounds in a row that tasklist did not answer
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
         """The readings to send, and what could not be read."""
@@ -90,10 +91,18 @@ class Agent:
         running = self.running()
         if running is None:
             # tasklist failed: a game that ran last round may still run, so keep its hold
-            # going until tasklist answers again
-            problems.append("tasklist did not answer: the GPU hold stays as it was")
-            game = self._last_game
+            # going, but only for a while: after UNKNOWN_ROUNDS in a row it runs out
+            self._unknown += 1
+            if self._unknown > presence.UNKNOWN_ROUNDS:
+                game = None
+                if self._last_game:
+                    problems.append("tasklist has not answered for "
+                                    f"{presence.HOLD_MINUTES} minutes: the GPU hold runs out")
+            else:
+                game = self._last_game
+                problems.append("tasklist did not answer: the GPU hold stays as it was")
         else:
+            self._unknown = 0
             game = presence.game_running(self.cfg.games, running)
         self._last_game = game
         if game:

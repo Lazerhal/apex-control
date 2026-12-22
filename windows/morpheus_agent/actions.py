@@ -188,7 +188,9 @@ def _reply(sock: socket.socket, kind: int) -> bytes:
 
 
 def profile_names(data: bytes) -> list[str]:
-    """The names in an answer to REQUEST_PROFILE_LIST."""
+    """The names in an answer to REQUEST_PROFILE_LIST. OpenRGB's ProfileManager::
+    GetProfileListDescription writes a uint32 data_size first, then the uint16 count at offset 4,
+    then each name as a uint16 length and the name with its NUL."""
     try:
         (count,) = struct.unpack_from("<H", data, 4)
         names, at = [], 6
