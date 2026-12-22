@@ -1,0 +1,261 @@
+"""The four machine modes (src/machine/modes.py): one approval request each, carried out by the
+Windows agent step by step, from the API, Austin's /mode and the Machine page."""
+import httpx
+import pytest
+
+from src.api.schemas import MachineModeIn
+from src.machine import modes, morpheus
+from tests.conftest import MORPHEUS_KEY
+from tests.test_austin_projects import bot, send  # noqa: F401 (bot is a fixture)
+from tests.test_morpheus_api import FakeAgent, approve, told  # noqa: F401 (told is a fixture)
+
+ALL_CHOICES = {"power_plan": ["balanced", "high_performance", "power_saver"],
+               "display_timeout": {"min": 0, "max": 240}, "fan_config": [], "rgb_profile": [],
+               "ups_status": None}
+
+
+class ModesAgent(FakeAgent):
+    """The agent with settings like morpheus.example.json, and a step that can be refused."""
+
+    def __init__(self):
+        super().__init__()
+        self.choices, self.refuse, self.busy = dict(ALL_CHOICES), None, None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("refused", request=request)
+        if request.url.path == "/health":
+            self.calls.append(("GET", "/health", request.headers.get("X-Morpheus-Key"), None))
+            return httpx.Response(200, json={"ok": True, "version": "1.0.0",
+                                             "choices": self.choices})
+        response = super().__call__(request)
+        action = self.calls[-1][3]["action"]
+        if action == self.refuse:
+            return httpx.Response(403, json={"refused": f"{action}: not allowed"})
+        if action == self.busy:
+            return httpx.Response(503, json={"failed": "another action is still running"})
+        return response
+
+    def posted(self):
+        return [(c[3]["action"], c[3]["value"]) for c in self.calls if c[1] == "/actions"]
+
+
+@pytest.fixture
+def agent(monkeypatch):
+    fake = ModesAgent()
+    real = morpheus.call
+
+    async def call(method, path, body=None, transport=None):
+        return await real(method, path, body, transport=fake.transport())
+    monkeypatch.setattr(morpheus, "call", call)
+    return fake
+
+
+async def carry_out():
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        return await morpheus.carry_out_approved(session)
+
+
+# ── The modes themselves ──────────────────────────────────────────
+
+def test_the_four_modes_use_only_the_agent_s_own_actions():
+    from windows.morpheus_agent.actions import ALLOWED
+    assert [m.label for m in modes.MODES.values()] == [
+        "Normal", "Quiet Build", "Covert Sleep", "High Performance"]
+    for mode in modes.MODES.values():
+        steps = mode.steps()
+        assert [s["action"] for s in steps[:2]] == ["power_plan", "display_timeout"]
+        assert {s["action"] for s in steps} <= set(ALLOWED) - {"ups_status"}
+        # The example settings' plans, and a timeout the agent's default maximum allows
+        assert mode.power_plan in ALL_CHOICES["power_plan"] and 0 <= mode.display_timeout <= 240
+
+
+def test_the_api_takes_exactly_the_modes_names():
+    assert set(MachineModeIn.model_fields["mode"].annotation.__args__) == set(modes.MODES)
+
+
+def test_fans_and_lights_join_a_mode_once_set():
+    mode = modes.Mode("x", "X", "x", power_plan="balanced", display_timeout=5,
+                      fan_config="Quiet", rgb_profile="Off")
+    assert [s["action"] for s in mode.steps()] == [
+        "power_plan", "display_timeout", "fan_config", "rgb_profile"]
+
+
+@pytest.mark.parametrize("word,name", [
+    ("normal", "normal"), ("Quiet", "quiet_build"), ("quiet build", "quiet_build"),
+    ("covert", "covert_sleep"), ("Covert-Sleep", "covert_sleep"), ("high", "high_performance"),
+    ("HIGH_PERFORMANCE", "high_performance"), ("turbo", None), ("", None)])
+def test_find(word, name):
+    found = modes.find(word)
+    assert (found.name if found else None) == name
+
+
+def test_missing_choices():
+    covert = modes.MODES["covert_sleep"]
+    assert modes.missing_choices(covert, ALL_CHOICES) == []
+    assert modes.missing_choices(covert, None) == []
+    assert modes.missing_choices(covert, {**ALL_CHOICES, "power_plan": ["balanced"]}) == [
+        "power_plan power_saver"]
+    assert modes.missing_choices(modes.MODES["normal"], {
+        **ALL_CHOICES, "display_timeout": {"min": 0, "max": 5}}) == [
+        "display_timeout 15 (the agent allows up to 5)"]
+
+
+# ── Asking for a mode ─────────────────────────────────────────────
+
+async def test_the_modes_are_listed(client, agent):
+    state = (await client.get("/api/machine/modes")).json()
+    assert [m["name"] for m in state["modes"]] == list(modes.MODES)
+    assert state["modes"][2]["steps"] == [{"action": "power_plan", "value": "power_saver"},
+                                          {"action": "display_timeout", "value": 1}]
+    assert (state["current"], state["waiting"]) == (None, None)
+
+
+async def test_a_mode_waits_for_hunter_then_runs_its_steps_in_order(client, agent, db):
+    res = await client.post("/api/machine/mode", json={"mode": "quiet_build", "reason": "build"})
+    assert res.status_code == 201, res.text
+    filed = res.json()
+    assert (filed["level"], filed["status"], filed["outcome"]) == ("L2", "pending", None)
+    assert agent.posted() == []  # nothing before the OK
+    state = (await client.get("/api/machine/modes")).json()
+    assert state["waiting"]["mode"] == "quiet_build" and state["waiting"]["status"] == "pending"
+    await approve(client, filed["key"])
+    assert (await carry_out())["ok"] == 1
+    assert (await carry_out())["ok"] == 0  # once
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 10)]
+    assert all(c[2] == MORPHEUS_KEY for c in agent.calls)
+    row = await db.fetchrow("select type, title, description, outcome from approval_requests")
+    assert (row["type"], row["outcome"]) == ("machine.mode", "ok")
+    assert row["title"] == "Morpheus: switch to Quiet Build mode"
+    assert "Switch the Windows power plan: balanced, then Set when the display turns off: 10" \
+        in row["description"] and "build" in row["description"]
+    state = (await client.get("/api/machine/modes")).json()
+    assert (state["current"]["mode"], state["current"]["key"]) == ("quiet_build", filed["key"])
+    assert state["waiting"] is None
+
+
+async def test_a_mode_the_agent_s_settings_lack_is_turned_down_before_filing(client, agent, db):
+    agent.choices["power_plan"] = ["balanced"]
+    res = await client.post("/api/machine/mode", json={"mode": "covert_sleep"})
+    assert res.status_code == 409 and "power_plan power_saver" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from approval_requests") == 0
+
+
+async def test_an_agent_that_is_down_does_not_stop_the_filing(client, agent):
+    agent.down = True
+    res = await client.post("/api/machine/mode", json={"mode": "normal"})
+    assert res.status_code == 201 and res.json()["status"] == "pending"
+
+
+async def test_without_the_key_no_mode_is_filed(client, agent, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "apex_morpheus_key", "")
+    assert (await client.post("/api/machine/mode", json={"mode": "normal"})).status_code == 409
+    assert agent.calls == []
+
+
+@pytest.mark.parametrize("body", [{"mode": "turbo"}, {}, {"mode": "normal", "steps": []},
+                                  {"mode": "normal", "reason": "x" * 301}])
+async def test_a_bad_mode_request_is_refused(client, agent, body):
+    assert (await client.post("/api/machine/mode", json=body)).status_code == 422
+
+
+async def test_a_refused_step_fails_the_mode_and_stops_the_rest(client, agent, db, told):
+    agent.refuse = "power_plan"
+    key = (await client.post("/api/machine/mode", json={"mode": "high_performance"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    assert agent.posted() == [("power_plan", "high_performance")]
+    assert await db.fetchval("select level from action_levels where type = 'machine.mode'") == "L1"
+    assert (await client.get("/api/machine/modes")).json()["current"] is None
+
+
+async def test_a_busy_agent_halfway_gets_every_step_again(client, agent, db):
+    agent.busy = "display_timeout"
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["waiting"] == 1
+    assert await db.fetchval("select outcome from approval_requests") is None
+    agent.busy = None
+    assert (await carry_out())["ok"] == 1
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 15),
+                              ("power_plan", "balanced"), ("display_timeout", 15)]
+
+
+@pytest.mark.parametrize("proposed", [
+    {"mode": "normal", "steps": [{"action": "power_plan", "value": "high_performance"}]},
+    {"mode": "turbo", "steps": []},
+    {"mode": ["normal"]},
+])
+async def test_a_mode_with_other_steps_from_the_generic_route_does_not_run(client, agent, db,
+                                                                         proposed):
+    res = await client.post("/api/approvals", json={
+        "type": "machine.mode", "title": "odd", "description": "odd", "requested_by": "test",
+        "proposed_action": proposed})
+    assert res.status_code == 201, res.text
+    await approve(client, res.json()["key"])
+    assert (await carry_out())["failed"] == 1
+    assert agent.posted() == []
+
+
+async def test_a_scheduled_mode_runs_at_once(agent, db):
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        req = await morpheus.request_mode(session, modes.MODES["covert_sleep"],
+                                          requested_by="test", scheduled=True)
+    assert (req.type, req.level, req.status, req.outcome) == (
+        "machine.scheduled_mode", "L4", "approved", "ok")
+    assert agent.posted() == [("power_plan", "power_saver"), ("display_timeout", 1)]
+
+
+# ── Austin ────────────────────────────────────────────────────────
+
+async def test_mode_lists_the_modes(bot, agent):
+    reply = await send(bot, "/mode")
+    assert reply.startswith("No mode switched to yet.\nModes:\n/mode normal — Everyday use")
+    assert "/mode quiet — " in reply and "/mode covert — " in reply and "/mode high — " in reply
+
+
+async def test_mode_files_a_request_for_hunter_s_ok(bot, agent, client, db):
+    reply = await send(bot, "/mode quiet long build tonight")
+    row = await db.fetchrow("select number, type, requested_by, description from approval_requests")
+    key = f"A-{row['number']}"
+    assert reply == (f"Asked for Quiet Build mode: {key} (L2). /approve {key} to switch; it runs "
+                     "within a minute of your OK.")
+    assert (row["type"], row["requested_by"]) == ("machine.mode", "hunter")
+    assert "long build tonight" in row["description"]
+    assert f"Waiting: Quiet Build ({key}" in await send(bot, "/mode")
+    await approve(client, key)
+    await carry_out()
+    assert (await send(bot, "/mode")).startswith(f"Last mode: Quiet Build ({key}, ")
+
+
+@pytest.mark.parametrize("text", ["/mode turbo", "/mode on"])
+async def test_mode_usage(bot, agent, text):
+    assert (await send(bot, text)).startswith("Usage:\n/mode")
+
+
+async def test_a_mode_is_not_asked_for_by_an_edited_message(bot, agent, db):
+    assert (await send(bot, "/mode high", edited=True)).startswith("Edited messages are not acted on")
+    assert await db.fetchval("select count(*) from approval_requests") == 0
+
+
+async def test_mode_says_why_the_agent_cannot_do_it(bot, agent):
+    agent.choices["power_plan"] = ["balanced"]
+    reply = await send(bot, "/mode high")
+    assert reply.startswith("Could not ask for the mode (409)") and "high_performance" in reply
+
+
+def test_the_filed_reply():
+    from src.telegram_bot.bot import mode_filed_reply
+    filed = {"key": "A-3", "level": "L4", "status": "approved"}
+    assert mode_filed_reply("Normal", {**filed, "outcome": "ok"}) == "Switched to Normal mode (A-3)."
+    assert "failed" in mode_filed_reply("Normal", {**filed, "outcome": "failed"})
+    assert "runs within a minute" in mode_filed_reply("Normal", {**filed, "outcome": None})
+
+
+def test_every_mode_has_a_word_in_austin():
+    from src.telegram_bot.bot import MODE_WORDS
+    assert set(MODE_WORDS) == set(modes.MODES)
+    assert all(modes.find(word).name == name for name, word in MODE_WORDS.items())

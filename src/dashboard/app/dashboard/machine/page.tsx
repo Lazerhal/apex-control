@@ -1,14 +1,17 @@
 'use client';
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
-import { apiFetch } from '@/lib/api';
+import { ApiError, apiFetch } from '@/lib/api';
 import {
   type Chart,
   type GpuStatus,
   type MachineAlert,
   type MachineHistory,
+  type MachineMode,
+  type MachineModes,
   type MachineNow,
   type MachineRule,
   type MachineSeries,
+  type ModeFiled,
   GROUP_LABELS,
   LEVEL_STYLE,
   LINE_COLORS,
@@ -30,10 +33,12 @@ import {
   isStale,
   lasted,
   levelOf,
+  modeFiledNote,
   ruleFor,
   ruleTitle,
   runsOf,
   sortAlerts,
+  stepLabel,
   summarize,
   timeLabel,
   timeTicks,
@@ -104,6 +109,70 @@ const smallButton = {
   background: 'transparent', color: 'var(--text-secondary)', fontSize: '12px', cursor: 'pointer',
   flexShrink: 0,
 } as const;
+
+// The four machine modes. Asking files one approval request; Hunter approves it, then the
+// Windows agent switches within a minute. Loaded on its own, so a failure here leaves the rest
+function ModeSection({ loadedAt }: { loadedAt: number }) {
+  const [state, setState] = useState<MachineModes | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [asking, setAsking] = useState<string | null>(null);
+
+  const load = useCallback(() => apiFetch('/api/machine/modes')
+    .then((modes: MachineModes) => { setState(modes); setError(null); })
+    .catch(e => { console.error(e); setError('The machine modes could not be loaded.'); }), []);
+
+  useEffect(() => { load(); }, [load, loadedAt]);
+
+  async function ask(mode: MachineMode) {
+    setAsking(mode.name);
+    setNote(null);
+    try {
+      const filed: ModeFiled = await apiFetch('/api/machine/mode', { method: 'POST', body: JSON.stringify({ mode: mode.name }) });
+      setNote(modeFiledNote(mode.label, filed));
+    } catch (e) {
+      setNote(e instanceof ApiError && e.detail ? e.detail : `Could not ask for ${mode.label}.`);
+    } finally {
+      setAsking(null);
+      load();
+    }
+  }
+
+  return (
+    <Section title="Mode" note={<>The PC&apos;s power plan and display, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. Fans and lights join the modes later.</>}>
+      {!state ? <Empty>{error ?? 'Loading...'}</Empty> : (
+        <>
+          <div style={{ fontSize: '13px', marginBottom: '10px', color: 'var(--text-secondary)' }}>
+            {state.current
+              ? <>Last switched to <b>{state.current.label}</b> ({state.current.key}{state.current.at ? `, ${ago(state.current.at, loadedAt)}` : ''})</>
+              : 'No mode switched to yet.'}
+            {state.waiting && <> · <b>{state.waiting.label}</b> {state.waiting.status === 'pending' ? 'waits for your OK' : 'is being switched to'} ({state.waiting.key})</>}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '12px' }}>
+            {state.modes.map(mode => {
+              const current = state.current?.mode === mode.name;
+              return (
+                <div key={mode.name} style={{ ...card, borderColor: current ? 'var(--accent)' : 'var(--border)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                    <span style={{ flex: 1, fontSize: '13px', fontWeight: 600 }}>{mode.label}</span>
+                    <button onClick={() => ask(mode)} disabled={asking !== null} style={{ ...smallButton, cursor: asking ? 'wait' : 'pointer' }}>
+                      {asking === mode.name ? 'Asking...' : 'Switch'}
+                    </button>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.5 }}>{mode.about}</div>
+                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '6px', fontFamily: 'var(--mono)' }}>
+                    {mode.steps.map(stepLabel).join(' · ')}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
+        </>
+      )}
+    </Section>
+  );
+}
 
 function SourceCard({ source, lastSeen, connected, now }: { source: string; lastSeen: string | null; connected: boolean; now: number }) {
   const info = SOURCE_LABELS[source] ?? { name: source, what: '' };
@@ -540,6 +609,8 @@ export default function MachinePage() {
         )}
       </Section>
 
+      <ModeSection loadedAt={loadedAt} />
+
       <Section title="Recent alerts" note={`The last ${ALERT_LIMIT}, open ones first. Alerts only tell: nothing on the machine is changed.`}>
         {!alerts ? <Empty>The recent alerts could not be loaded.</Empty> : alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
@@ -600,7 +671,7 @@ export default function MachinePage() {
       </Section>
 
       <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-        Machine modes, fans, lights, the UPS and shutdown controls arrive with the Windows agent later in Stage 3.
+        Fans, lights, the UPS and shutdown controls arrive later in Stage 3.
       </p>
     </div>
   );

@@ -815,3 +815,33 @@ class MorpheusActionFiled(BaseModel):
     level: str
     status: str
     outcome: Optional[str] = None
+
+class MachineModeIn(RequestModel):
+    """A machine mode (src/machine/modes.py), filed as one approval request (machine.mode, L2)."""
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["normal", "quiet_build", "covert_sleep", "high_performance"]
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+class MachineModeStep(BaseModel):
+    action: str
+    value: Optional[Union[StrictStr, StrictInt]] = None
+
+class MachineModeItem(BaseModel):
+    name: str
+    label: str
+    about: str
+    steps: list[MachineModeStep]
+
+class MachineModeRequest(BaseModel):
+    mode: str
+    label: str
+    key: str
+    status: str
+    at: Optional[datetime] = None
+
+class MachineModes(BaseModel):
+    """The modes, the one last switched to with success, and a mode request still waiting."""
+    modes: list[MachineModeItem]
+    current: Optional[MachineModeRequest] = None
+    waiting: Optional[MachineModeRequest] = None

@@ -74,6 +74,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/gpu gaming [hours] [reason] — pause all GPU work (4 hours unless you say)\n"
         "/gpu using [hours] [reason] — pause batch work, your own questions still run\n"
         "/gpu clear — let GPU work go on\n"
+        "/mode — the machine modes and the last one switched to\n"
+        "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -734,6 +736,74 @@ async def cmd_gpu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(str(e))
         return
     await send_parts(message, f"{gpu_reply(state)}\n/gpu clear to let it go on.")
+
+
+# The word Austin shows for each mode; the API's names and the aliases in src/machine/modes.py
+# are taken too
+MODE_WORDS = {"normal": "normal", "quiet_build": "quiet", "covert_sleep": "covert",
+              "high_performance": "high"}
+MODE_USAGE = ("Usage:\n/mode — the machine modes and the last one switched to\n"
+              "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)")
+
+
+def mode_line(state: dict, what: str) -> str:
+    at = datetime.fromisoformat(state["at"]).astimezone(local_zone()) if state.get("at") else None
+    return (f"{what}: {one_line(state['label'], 40)} ({state['key']}"
+            + (f", {clock(at)} {at:%b} {at.day}" if at else "") + ")")
+
+
+def modes_reply(state: dict) -> str:
+    lines = [mode_line(state["current"], "Last mode") if state.get("current")
+             else "No mode switched to yet."]
+    waiting = state.get("waiting")
+    if waiting:
+        lines.append(mode_line(waiting, "Waiting")
+                     + (f": /approve {waiting['key']}" if waiting["status"] == "pending" else ""))
+    lines.append("Modes:")
+    for mode in state["modes"]:
+        word = MODE_WORDS.get(mode["name"], mode["name"])
+        lines.append(f"/mode {word} — {one_line(mode['about'], 200)}")
+    return "\n".join(lines)
+
+
+def mode_filed_reply(label: str, filed: dict) -> str:
+    key = filed["key"]
+    if filed["status"] == "approved":
+        if filed.get("outcome") == "ok":
+            return f"Switched to {label} mode ({key})."
+        if filed.get("outcome") == "failed":
+            return f"The switch to {label} mode failed ({key}). /approvals has the details."
+        return f"{key} approved: the switch to {label} mode runs within a minute."
+    return (f"Asked for {label} mode: {key} ({filed['level']}). /approve {key} to switch; it runs "
+            f"within a minute of your OK.")
+
+
+@owner_only
+async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from src.machine import modes
+    message = update.effective_message
+    words = (message.text or "").split(maxsplit=2)
+    if len(words) > 1 and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if len(words) == 1:
+            state = await api_json("GET", "/api/machine/modes", "read the machine modes")
+            await send_parts(message, modes_reply(state))
+            return
+        mode = modes.find(words[1])
+        if mode is None:
+            await message.reply_text(MODE_USAGE)
+            return
+        body = {"mode": mode.name}
+        if len(words) == 3:
+            body["reason"] = one_line(words[2], 300)
+        filed = await api_json("POST", "/api/machine/mode", "ask for the mode", owner=True,
+                               json=body)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(mode_filed_reply(mode.label, filed))
 
 
 async def send_parts(message, text: str) -> None:
@@ -1611,6 +1681,7 @@ COMMANDS = {
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),
     "gpu": (cmd_gpu, True),
+    "mode": (cmd_mode, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")

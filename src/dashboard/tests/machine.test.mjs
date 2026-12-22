@@ -287,3 +287,27 @@ describe('charts', () => {
     assert.deepEqual(m.timeTicks(0, 100, 4), [0, 25, 50, 75, 100]);
   });
 });
+
+describe('machine modes', () => {
+  test('names each step', () => {
+    assert.equal(m.stepLabel({ action: 'power_plan', value: 'high_performance' }), 'high performance power plan');
+    assert.equal(m.stepLabel({ action: 'display_timeout', value: 10 }), 'display off after 10 min');
+    assert.equal(m.stepLabel({ action: 'display_timeout', value: 0 }), 'display never off');
+    assert.equal(m.stepLabel({ action: 'fan_config', value: 'Quiet' }), 'fans: Quiet');
+    assert.equal(m.stepLabel({ action: 'rgb_profile', value: 'Off' }), 'lights: Off');
+  });
+  test('says what happened to a request', () => {
+    const filed = { key: 'A-7', level: 'L2', status: 'pending', outcome: null };
+    assert.match(m.modeFiledNote('Quiet Build', filed), /^Asked for Quiet Build: A-7 waits for your OK.*\/approve A-7/);
+    assert.equal(m.modeFiledNote('Normal', { ...filed, status: 'approved', outcome: 'ok' }), 'Switched to Normal (A-7).');
+    assert.equal(m.modeFiledNote('Normal', { ...filed, status: 'approved', outcome: 'failed' }), 'The switch to Normal failed (A-7).');
+    assert.equal(m.modeFiledNote('Normal', { ...filed, status: 'approved' }), 'A-7 approved: Normal runs within a minute.');
+  });
+  test('has a label for every action a mode may use', () => {
+    // The steps modes.py may build: never the raw action name on the page
+    for (const action of ['power_plan', 'display_timeout', 'fan_config', 'rgb_profile']) {
+      assert.ok(py('machine/modes.py').includes(`"${action}"`));
+      assert.notEqual(m.stepLabel({ action, value: 1 }), action);
+    }
+  });
+});

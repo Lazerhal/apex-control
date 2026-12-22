@@ -14,10 +14,11 @@ from src.auth import get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.api.schemas import (
     MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
     MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
-    MachineSourceState, MorpheusActionFiled, MorpheusActionIn, MorpheusStatus)
+    MachineModeIn, MachineModes, MachineSourceState, MorpheusActionFiled, MorpheusActionIn,
+    MorpheusStatus)
 from src.db.models import MachineAlert
 from src.db.session import get_db
-from src.machine import alerts, morpheus, store, windows
+from src.machine import alerts, modes, morpheus, store, windows
 from src.machine.sensors import SOURCES, unit_of
 
 router = APIRouter(prefix="/api/machine", tags=["machine"])
@@ -106,14 +107,54 @@ async def ask_agent(data: MorpheusActionIn, request: Request,
     if (data.action == "display_timeout") != isinstance(data.value, int):
         raise HTTPException(status_code=422, detail="display_timeout takes minutes; the others "
                                                     "take a name")
+    automatic, who = _requester(request, user)
+    try:
+        req = await morpheus.request(db, data.action, data.value, requested_by=who,
+                                     why=(data.reason or "").strip(), automatic=automatic)
+    except approvals.Refused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
+                               status=req.status, outcome=req.outcome)
+
+
+def _requester(request: Request, user: dict) -> tuple[bool, str]:
+    """(whether an L4 request may be approved at once, who asked). Hunter and APEX itself may;
+    anyone else's request waits for his OK whatever its level."""
     try:
         owner(request, user)
-        automatic, who = True, "hunter"
+        return True, "hunter"
     except HTTPException:
-        automatic, who = user.get("type") == "bot", str(user.get("sub") or "unknown")
+        return user.get("type") == "bot", str(user.get("sub") or "unknown")[:100]
+
+
+@router.get("/modes", response_model=MachineModes)
+async def machine_modes(db: AsyncSession = Depends(get_db)):
+    """The four machine modes and what each asks the Windows agent for, the mode last switched
+    to, and a mode request still waiting."""
+    return MachineModes(modes=[m.as_dict() for m in modes.MODES.values()],
+                        **await morpheus.last_mode(db))
+
+
+@router.post("/mode", response_model=MorpheusActionFiled, status_code=201)
+async def ask_mode(data: MachineModeIn, request: Request,
+                   user: dict = Depends(get_current_user_or_bot),
+                   db: AsyncSession = Depends(get_db)):
+    """Asks for a machine mode: one approval request (machine.mode, L2: Hunter approves it),
+    carried out within a minute of the approval. When the agent answers, a mode whose power plan
+    or other value its settings file doesn't list is turned down here, before anything is filed."""
+    if not morpheus.configured():
+        raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "
+                                                    "agent isn't set up")
+    mode = modes.MODES[data.mode]
+    state = await morpheus.status()
+    if missing := modes.missing_choices(mode, state["choices"] if state["reachable"] else None):
+        raise HTTPException(status_code=409, detail=(
+            f"The Windows agent's settings don't allow {'; '.join(missing)}. Add them to its "
+            f"morpheus.json, or change the {mode.label} mode in src/machine/modes.py."))
+    automatic, who = _requester(request, user)
     try:
-        req = await morpheus.request(db, data.action, data.value, requested_by=who[:100],
-                                     why=(data.reason or "").strip(), automatic=automatic)
+        req = await morpheus.request_mode(db, mode, requested_by=who,
+                                          why=(data.reason or "").strip(), automatic=automatic)
     except approvals.Refused as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
