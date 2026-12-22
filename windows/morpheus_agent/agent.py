@@ -5,6 +5,7 @@ for a test, in a console (python -m morpheus_agent run).
 import logging
 import logging.handlers
 import threading
+import time
 from pathlib import Path
 
 from . import lhm, power, presence
@@ -123,12 +124,16 @@ class Agent:
         self.presence_round()
 
     def _repeat(self, work, every: float, name: str) -> None:
+        """work() every `every` seconds, counted from each round's start: a slow round (a
+        tasklist or a call at its time limit) doesn't push the next one later, so the gaming
+        hold is renewed on time however the rounds before it went."""
         while not self.stopping.is_set():
+            started = time.monotonic()
             try:
                 work()
             except Exception:  # a bad round never ends the agent
                 logger.exception("A %s round went wrong", name)
-            self.stopping.wait(every)
+            self.stopping.wait(max(0.0, every - (time.monotonic() - started)))
 
     def loop(self) -> None:
         """The readings every readings_every_seconds, and the gaming hold on its own, every

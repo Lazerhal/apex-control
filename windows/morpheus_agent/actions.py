@@ -231,6 +231,11 @@ def load_openrgb_profile(host: str, port: int, name: str, timeout: float = 5) ->
             if name not in profile_names(_reply(sock, REQUEST_PROFILE_LIST)):
                 raise Failed(f"OpenRGB has no profile named {name!r}")
             sock.sendall(_packet(REQUEST_LOAD_PROFILE, name.encode() + b"\x00"))
+            # OpenRGB sends no answer to a load, but handles one client's requests in order:
+            # its answer to the next request means the load has been carried out, not just
+            # sent, before this says done and closes the connection
+            sock.sendall(_packet(REQUEST_PROTOCOL_VERSION, struct.pack("<I", CLIENT_PROTOCOL)))
+            _reply(sock, REQUEST_PROTOCOL_VERSION)
     except OSError as e:
         raise Failed(f"OpenRGB's SDK server did not answer on port {port} "
                      f"({type(e).__name__}): is OpenRGB running with its SDK server on?") from None

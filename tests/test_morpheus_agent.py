@@ -362,8 +362,9 @@ def test_a_command_that_is_not_there_fails_cleanly():
 class FakeOpenRgb:
     """OpenRGB's SDK server, as far as the agent uses it."""
 
-    def __init__(self, profiles=("Normal", "Off"), version=4):
+    def __init__(self, profiles=("Normal", "Off"), version=4, stop_after_load=False):
         self.profiles, self.version, self.loaded, self.names = profiles, version, [], []
+        self.stop_after_load = stop_after_load
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen()
@@ -395,17 +396,43 @@ class FakeOpenRgb:
                     self.reply(conn, kind, struct.pack("<I", 4 + len(body)) + body)
                 elif kind == actions.REQUEST_LOAD_PROFILE:
                     self.loaded.append(data.rstrip(b"\x00").decode())
-                    return
+                    if self.stop_after_load:  # an OpenRGB that went away mid-load
+                        return
+
+
+def test_a_slow_round_does_not_push_the_next_one_later(monkeypatch):
+    import windows.morpheus_agent.agent as agent_module
+    clock, waits = [0.0], []
+
+    class Stopping:
+        def is_set(self):
+            return len(waits) >= 3
+
+        def wait(self, seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+
+    def slow_round():  # a tasklist and a call at their time limits
+        clock[0] += presence.TASKLIST_SECONDS + apex.DEADLINE
+
+    monkeypatch.setattr(agent_module.time, "monotonic", lambda: clock[0])
+    holder = type("Holder", (), {"stopping": Stopping()})()
+    Agent._repeat(holder, slow_round, presence.EVERY_SECONDS, "presence")
+    # Each round starts EVERY_SECONDS after the one before, however long it took
+    assert waits == [max(0.0, presence.EVERY_SECONDS - presence.TASKLIST_SECONDS - apex.DEADLINE)] * 3
 
 
 def test_an_openrgb_profile_is_loaded_over_its_sdk_server():
     fake = FakeOpenRgb()
     actions.load_openrgb_profile("127.0.0.1", fake.port, "Off")
-    for _ in range(100):
-        if fake.loaded:
-            break
-        threading.Event().wait(0.02)
+    # Done only once OpenRGB answered the request after the load: it has been carried out
     assert fake.loaded == ["Off"] and fake.names == [b"APEX Morpheus\x00"]
+
+
+def test_an_openrgb_that_never_finishes_the_load_is_not_done():
+    with pytest.raises(actions.Failed):
+        actions.load_openrgb_profile("127.0.0.1", FakeOpenRgb(stop_after_load=True).port, "Off",
+                                     timeout=1)
 
 
 def test_a_profile_openrgb_lacks_or_an_old_openrgb_fails():
@@ -794,7 +821,7 @@ def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):
     assert len(fake.readings) == 1 and len(fake.holds) >= 5
 
 
-def test_one_failed_renewal_never_lets_the_hold_run_out(cfg):
+def test_one_failed_renewal_never_lets_the_hold_run_out(cfg, monkeypatch):
     """The real presence loop on a fake clock, every step at its slowest: tasklist takes its
     full TASKLIST_SECONDS, every call to APEX its full CALL_SECONDS, and one renewal fails."""
     clock = {"now": 0.0}
@@ -824,6 +851,8 @@ def test_one_failed_renewal_never_lets_the_hold_run_out(cfg):
             clock["now"] += seconds
             self.rounds += 1
 
+    import windows.morpheus_agent.agent as agent_module
+    monkeypatch.setattr(agent_module.time, "monotonic", lambda: clock["now"])
     agent = Agent(cfg, apex=SlowApex(), read_tree=lambda: OLD_TREE, read_ups=lambda: None,
                   running=slow_tasklist)
     agent.stopping = FakeWait()
@@ -832,6 +861,8 @@ def test_one_failed_renewal_never_lets_the_hold_run_out(cfg):
     gaps = [b - a for a, b in zip(renewed, renewed[1:])]
     # Each hold lasts HOLD_MINUTES from its renewal: the next one comes with half a minute spare
     assert max(gaps) <= presence.HOLD_MINUTES * 60 - 30
+    # Rounds start EVERY_SECONDS apart however slow each is: one failure costs one round
+    assert max(gaps) <= 2 * presence.EVERY_SECONDS
 
 
 @pytest.mark.parametrize("closing", [b"", b"Connection: close\r\n"])

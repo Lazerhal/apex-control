@@ -101,6 +101,12 @@ async def test_the_agent_holds_only_its_own_row_and_may_change_it(anon, client):
     res = await anon.put("/api/gpu/holds/morpheus", headers=AGENT,
                          json={"level": "in_use", "minutes": 1})
     assert res.status_code == 200 and res.json()["hold"]["level"] == "in_use"
+    # Never for longer than its few minutes ahead, whatever it asks for
+    from datetime import datetime, timezone
+    res = await anon.put("/api/gpu/holds/morpheus", headers=AGENT,
+                         json={"level": "in_use", "minutes": 1440})
+    until = datetime.fromisoformat(res.json()["hold"]["until"])
+    assert res.status_code == 200 and until - datetime.now(timezone.utc) <= timedelta(minutes=3)
     # Never Hunter's
     res = await anon.put("/api/gpu/holds/manual", headers=AGENT, json={"level": "gaming"})
     assert res.status_code == 403
