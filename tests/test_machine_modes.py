@@ -170,8 +170,21 @@ async def test_a_refused_step_fails_the_mode_and_stops_the_rest(client, agent, d
     await approve(client, key)
     assert (await carry_out())["failed"] == 1
     assert agent.posted() == [("power_plan", "high_performance")]
+    # Refused on its first step: nothing was set, so no halfway note
+    assert not any("stopped halfway" in m for m in told)
     assert await db.fetchval("select level from action_levels where type = 'machine.mode'") == "L1"
     assert (await client.get("/api/machine/modes")).json()["current"] is None
+
+
+async def test_a_mode_refused_halfway_says_what_was_set(client, agent, told):
+    agent.refuse = "display_timeout"
+    key = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    halfway = [m for m in told if "stopped halfway" in m]
+    assert len(halfway) == 1 and key in halfway[0]
+    assert "Switch the Windows power plan: balanced" in halfway[0]
+    assert "Asking for the mode again does every step again." in halfway[0]
 
 
 async def test_a_busy_agent_halfway_gets_every_step_again(client, agent, db):

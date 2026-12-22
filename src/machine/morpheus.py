@@ -377,10 +377,12 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                              note=f"{name} ({req.title}) was not carried out: "
                                   f"{'; '.join(problems)}.")
     note = None
+    done = []  # the steps the agent did in this round
     try:
         # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
         # next round does them all again (the agent answers a step it already did from its own
-        # record); a refusal stops the rest, and the steps before it stay
+        # record); a refusal stops the rest, and the steps before it stay: Hunter is told which
+        # (the agent can't say what was set before, so nothing is undone)
         for step in steps:
             answer = await call("POST", "/actions", {"action": step["action"],
                                                      "value": step["value"], "request": name},
@@ -391,6 +393,7 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                                   "was done")
             if step["action"] == "ups_status":
                 note = f"{name}: {ups_summary(answer.get('ups'))}"
+            done.append(step)
         outcome = "ok"
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
@@ -405,6 +408,12 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentRefused as e:
         logger.warning("%s failed: %s", name, e)
         outcome = "failed"
+        if done:
+            # Part of a mode is set: say what, so the PC's state is no surprise
+            note = (f"{name} ({req.title}) stopped halfway. Done: "
+                    + ", ".join(describe(s["action"], s["value"]) for s in done)
+                    + f". Not done: the rest, after {e}. Asking for the mode again does every "
+                    "step again.")
     return await _record(db, request_id, outcome, note=note)
 
 
