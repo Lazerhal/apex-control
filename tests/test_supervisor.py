@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 
-from src import supervisor
+from src import sentinel, supervisor
 from src.forge_worker.runner import CommandResult
 from tests.conftest import TELEGRAM_TOKEN
 
@@ -16,7 +16,18 @@ import json, pathlib, sys
 state = json.loads(pathlib.Path({state!r}).read_text())
 args = sys.argv[1:]
 if {name!r} == "systemctl":
-    if "apex-backup" in args:
+    if "restart" in args:
+        unit = args[-1]
+        with open(pathlib.Path({state!r}).with_name("restarts.log"), "a") as log:
+            log.write(unit + "\\n")
+        if state.get("restart_refused"):
+            sys.exit(f"Failed to restart {{unit}}.service: Access denied")
+        if unit not in state.get("stays_broken", []):
+            state["units"].pop(unit, None)
+            pathlib.Path({state!r}).write_text(json.dumps(state))
+        if state.get("restart_slow"):
+            sys.exit("Job for " + unit + ".service canceled")
+    elif "apex-backup" in args:
         for key, value in state["backup"].items():
             print(f"{{key}}={{value}}")
     else:
@@ -48,10 +59,31 @@ class World:
         self.telegram_status = 200
         self.sent = []
         self.state_file = folder / "state" / "supervisor.json"
+        # What a systemctl restart does: refused (no polkit rule), or the service stays broken
+        # or it ends with an error although the service came back (systemd took long to stop it)
+        self.restart_refused, self.stays_broken, self.restart_slow = False, [], False
+        self.past_restarts = []
 
     def save(self):
         (self.folder / "world.json").write_text(json.dumps(
-            {"units": self.units, "screens": self.screens, "backup": self.backup}))
+            {"units": self.units, "screens": self.screens, "backup": self.backup,
+             "restart_refused": self.restart_refused, "stays_broken": self.stays_broken,
+             "restart_slow": self.restart_slow}))
+
+    def this_round(self) -> list[str]:
+        log = self.folder / "restarts.log"
+        return log.read_text().split() if log.exists() else []
+
+    def restarted(self) -> list[str]:
+        """Every restart so far, in order."""
+        return self.past_restarts + self.this_round()
+
+    def fixed(self, url: str) -> bool:
+        """A stuck page answers again once its service was restarted in this round. A page
+        made to fail in a later round fails again."""
+        unit = next((unit for unit, page in sentinel.PAGES.items() if page == url), None)
+        return (unit in self.this_round() and unit not in self.stays_broken
+                and not self.restart_refused)
 
     def answer(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "api.telegram.org":
@@ -61,7 +93,7 @@ class World:
             if self.telegram_status == 200:
                 self.sent.append(body["text"])
             return httpx.Response(self.telegram_status)
-        status = self.pages.get(str(request.url), 200)
+        status = 200 if self.fixed(str(request.url)) else self.pages.get(str(request.url), 200)
         if status is None:
             raise httpx.ConnectError("refused", request=request)
         return httpx.Response(status)
@@ -71,6 +103,13 @@ class World:
         self.save()
         self.sent = []
         self.code = await supervisor.run_round(self.state_file, **options)
+        # What a restart changed
+        self.units = json.loads((self.folder / "world.json").read_text())["units"]
+        for url in list(self.pages):
+            if self.fixed(url):
+                del self.pages[url]
+        self.past_restarts += self.this_round()
+        (self.folder / "restarts.log").unlink(missing_ok=True)
         return self.sent
 
 
@@ -96,6 +135,7 @@ async def world(tmp_path, monkeypatch, add_job):
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(supervisor, "RECHECK_SECONDS", 0)
+    monkeypatch.setattr(sentinel, "DRILL_FILE", tmp_path / "sentinel-drill.json")
     monkeypatch.setattr(supervisor, "BACKUP_FOLDER", tmp_path)
     real = httpx.AsyncClient
     monkeypatch.setattr(supervisor.httpx, "AsyncClient",

@@ -1,7 +1,7 @@
 """machine readings: raw readings, hourly history and alerts for the Machine page
 
 Revision ID: 5d1c8e3f7a92
-Revises: b7e2d94a1c38
+Revises: a3c8e5f0b291
 Create Date: 2026-12-21 21:30:00.000000
 
 """
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '5d1c8e3f7a92'
-down_revision: Union[str, Sequence[str], None] = 'b7e2d94a1c38'
+down_revision: Union[str, Sequence[str], None] = 'a3c8e5f0b291'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -70,6 +70,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/promote <type> — move an action type up a level after a clean record\n"
         "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
         "/resume — go on after /pause\n"
+        "/gpu — what runs on the GPU and what waits\n"
+        "/gpu gaming [hours] [reason] — pause all GPU work (4 hours unless you say)\n"
+        "/gpu using [hours] [reason] — pause batch work, your own questions still run\n"
+        "/gpu clear — let GPU work go on\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -624,7 +628,9 @@ async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = (message.text or "").split(maxsplit=1)
     reason = parts[1].strip()[:500] if len(parts) == 2 else ""
     try:
-        state = await api_json("POST", "/api/control/pause", "pause APEX", owner=True,
+        # Anyone signed in may pause, so without Austin's own key it still pauses, as the bot
+        state = await api_json("POST", "/api/control/pause", "pause APEX",
+                               owner=bool(settings.apex_owner_bot_key),
                                json={"reason": reason} if reason else None)
     except ApiProblem as e:
         await message.reply_text(str(e))
@@ -646,6 +652,94 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await message.reply_text("APEX resumed: queued builds start again." if state.get("changed")
                              else "APEX was not paused.")
+
+
+GPU_USAGE = ("Usage:\n/gpu — what runs on the GPU and what waits\n"
+             "/gpu gaming [hours] [reason] — pause all GPU work, e.g. /gpu gaming 3 raid night\n"
+             "/gpu using [hours] [reason] — pause batch work; your own questions still run\n"
+             "/gpu clear — let GPU work go on")
+GPU_LEVELS = {"gaming": "gaming", "using": "in_use"}
+GPU_DEFAULT_HOURS = 4
+GPU_MAX_HOURS = 24
+
+
+def gpu_job_line(job: dict) -> str:
+    line = f"- {one_line(job['name'], 60)} ({job['kind']}, {one_line(job['model'], 30)}, {job['seconds']}s)"
+    return line + (f": waiting for {one_line(job['waiting_for'], 120)}" if job.get("waiting_for") else "")
+
+
+def gpu_reply(state: dict) -> str:
+    lines = []
+    if not state["enabled"]:
+        lines.append("The GPU broker is off (GPU_BROKER=false): local model calls run at once.")
+    hold = state.get("hold")
+    if hold:
+        what = "all GPU work (gaming)" if hold["level"] == "gaming" else "batch work (PC in use)"
+        until = datetime.fromisoformat(hold["until"]).astimezone(local_zone())
+        reason = f": {one_line(hold['reason'], 100)}" if hold.get("reason") else ""
+        lines.append(f"GPU held{reason}. Pausing {what} until {clock(until)}, "
+                     f"set by {hold['source']}.")
+    else:
+        lines.append("GPU free: no hold.")
+    running, waiting = state["running"], state["waiting"]
+    lines.append("Running:" if running else "Nothing running.")
+    lines.extend(gpu_job_line(job) for job in running)
+    if waiting:
+        lines.append("Waiting:")
+        lines.extend(gpu_job_line(job) for job in waiting)
+    memory = state.get("memory")
+    if memory and memory.get("free_gb") is not None:
+        loaded = ", ".join(f"{one_line(name, 30)} {size} GB"
+                           for name, size in (memory.get("loaded") or {}).items())
+        lines.append(f"Memory: {memory['free_gb']} of {memory['total_gb']} GB free"
+                     + (f", loaded: {loaded}" if loaded else ""))
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_gpu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    words = (message.text or "").split(maxsplit=1)
+    args = words[1].split() if len(words) == 2 else []
+    if args and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if not args:
+            state = await api_json("GET", "/api/gpu", "read the GPU's state")
+            await send_parts(message, gpu_reply(state))
+            return
+        word = args[0].lower()
+        if word == "clear" and len(args) == 1:
+            state = await api_json("DELETE", "/api/gpu/holds", "clear the GPU holds", owner=True)
+            first = "GPU holds cleared." if state.get("changed") else "There was no GPU hold."
+            await send_parts(message, f"{first}\n{gpu_reply(state)}")
+            return
+        if word not in GPU_LEVELS:
+            await message.reply_text(GPU_USAGE)
+            return
+        rest, hours = args[1:], GPU_DEFAULT_HOURS
+        # Any number first is the hours, also one out of range: never part of the reason
+        if rest and re.fullmatch(r"[-+]?(\d+(\.\d*)?|\.\d+)", rest[0]):
+            hours = float(rest.pop(0))
+            if not 1 / 60 <= hours <= GPU_MAX_HOURS:
+                await message.reply_text(f"Hours must be at least a minute and at most "
+                                         f"{GPU_MAX_HOURS}, e.g. /gpu gaming 0.5 for half an hour.")
+                return
+        body = {"level": GPU_LEVELS[word], "minutes": max(1, round(hours * 60))}
+        if rest:
+            body["reason"] = " ".join(rest)[:200]
+        state = await api_json("PUT", "/api/gpu/holds/manual", "hold the GPU", owner=True, json=body)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await send_parts(message, f"{gpu_reply(state)}\n/gpu clear to let it go on.")
+
+
+async def send_parts(message, text: str) -> None:
+    """A reply that may be longer than one Telegram message: a long queue, say."""
+    for piece in split_message(text):
+        await message.reply_text(piece)
 
 
 PROMOTE_USAGE = ("Usage:\n/promote <type> — move an action type up one level once Austin has "
@@ -792,7 +886,12 @@ async def api_json(method: str, path: str, what: str, owner: bool = False, **kwa
     owner: the call passes on a message from the owner (an approval decision), so it says who
     sent it; only owner_only handlers may set it."""
     import httpx
-    headers = {**_api_headers(), **({"X-Telegram-User": str(OWNER_ID)} if owner else {})}
+    if owner and not settings.apex_owner_bot_key:
+        # The API takes owner decisions only with Austin's own key, never the shared one
+        raise ApiProblem("Owner decisions from Telegram are off: APEX_OWNER_BOT_KEY is not set. "
+                         "Use the dashboard, or add the key and restart the API and the bot.")
+    headers = ({"X-Bot-Auth": settings.apex_owner_bot_key, "X-Telegram-User": str(OWNER_ID)}
+               if owner else _api_headers())
     # It may have been stored all the same
     check_first = ("" if method != "POST" else " Check /approvals before sending it again." if owner
                    else " Check whether it was added before sending it again.")
@@ -1055,8 +1154,8 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── Hermes: ordinary messages, and /new ───────────────────────────
 # Hermes only talks: its answer is shown, and nothing in it is ever run as a command.
 
-# Longer than the API's own worst case: waiting for earlier messages, then the answer
-HERMES_TIMEOUT_SECONDS = 620
+# Longer than the API's own worst case: waiting for earlier messages, for the GPU, then the answer
+HERMES_TIMEOUT_SECONDS = 1100
 TYPING_SECONDS = 4  # Telegram shows "typing" for 5 seconds
 # Messages and /new are handled one by one, in the order they came in
 hermes_turn = asyncio.Lock()
@@ -1511,6 +1610,7 @@ COMMANDS = {
     "promote": (cmd_promote, True),
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),
+    "gpu": (cmd_gpu, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")
@@ -1625,6 +1725,8 @@ def build_app() -> Application:
 def run():
     if not settings.apex_internal_key:
         raise SystemExit("APEX_INTERNAL_KEY is not set: the bot cannot call the API")
+    if not settings.apex_owner_bot_key:
+        logger.warning("APEX_OWNER_BOT_KEY is not set: approvals and /resume from Telegram are off")
     logger.info(f"Starting APEX Telegram bot (owner: {OWNER_ID})")
     app = build_app()
     app.run_polling(drop_pending_updates=True)

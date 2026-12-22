@@ -464,6 +464,24 @@ class ControlState(Base):
     changed_at = Column(DateTime(timezone=True))
 
 
+class GpuPresence(Base):
+    """A hold on the GPU work (src/gpu_broker.py), one row per source: "manual" (/gpu in Telegram,
+    or the API) and "morpheus" (the Windows-side agent, later). in_use: batch jobs wait. gaming:
+    every GPU job waits. A row past its until no longer counts; clearing a hold deletes its row."""
+    __tablename__ = "gpu_presence"
+    __table_args__ = (
+        CheckConstraint("source IN ('manual', 'morpheus')", name="ck_gpu_presence_source"),
+        CheckConstraint("level IN ('in_use', 'gaming')", name="ck_gpu_presence_level"),
+    )
+
+    source = Column(String(20), primary_key=True)
+    level = Column(String(10), nullable=False)
+    reason = Column(Text)
+    until = Column(DateTime(timezone=True), nullable=False)
+    set_by = Column(String(100))
+    set_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class MachineState(Base):
     __tablename__ = "machine_state"
 

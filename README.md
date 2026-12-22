@@ -122,6 +122,7 @@ confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
 promote - Move an action type up a level after a clean record: /promote type
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
+gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
@@ -181,6 +182,25 @@ message from `TELEGRAM_OWNER_CHAT_ID` in its private chat. Austin drops everyone
 API also refuses a bot call that does not name the owner. Edited Telegram messages decide
 nothing. Anyone signed in may file, list, cancel or pause; only the owner resumes.
 
+### Austin's own key (`APEX_OWNER_BOT_KEY`)
+
+The owner-only routes (approve, confirm, reject, an outcome of corrected, promote a type, resume,
+and a pause in the owner's name) take a call from Austin only with Austin's own key,
+`APEX_OWNER_BOT_KEY`, in `X-Bot-Auth`, together with the owner's id in `X-Telegram-User`. The
+shared `APEX_INTERNAL_KEY` is never enough for them, whatever header comes with it, so another
+part of APEX that holds the shared key cannot decide in Hunter's name. Austin's own key also
+works wherever the shared key does. It is at least 32 ASCII characters and must not be the same
+as any other key. Set it in `.env`, which the API and the bot both read:
+
+```
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+# APEX_OWNER_BOT_KEY=<that value> in .env, then restart apex-api and the bot
+```
+
+Without it, the API and Austin still start, but owner decisions come only from the dashboard:
+Austin says so instead of sending them. Never put it in the Forge worker's, Hermes's or any
+other part's settings.
+
 `/pause` (or Pause on the Approvals page) stops new Forge builds, skips the overnight batch and
 makes every new request wait for you. Builds already running finish. `/resume` goes on.
 
@@ -206,6 +226,39 @@ reports to it. It gets no questions or answers either. Models keep answering whi
 
 `infra/ollama` holds the settings for the local models (two questions at once, loaded for 30 minutes
 after the last one), with the measurements behind them.
+
+### GPU broker
+
+`src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch) and Hermes.
+
+- **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
+  local model) go ahead of the overnight batch and the local reviews. Batch work never takes the
+  last of Ollama's two slots, so a question from Hunter never waits behind it.
+- **One model at a time.** Jobs for the loaded model share its two slots. A job for the other model
+  (qwen3:14b for `local`, gpt-oss:20b for Hermes) waits until the GPU is clear.
+- **Memory first.** Before a model is loaded, the broker reads the card's free memory with
+  `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
+  and waits until the model fits. Without `nvidia-smi` that check is left out.
+- **Holds.** `/gpu gaming [hours] [reason]` pauses all GPU work: Austin then answers a message with
+  "the GPU is paused" at once rather than leaving it waiting. `/gpu using [hours] [reason]` pauses
+  only batch work. A hold lasts 4 hours unless given another length (at most 24), and `/gpu clear`
+  ends every hold early. `/gpu` alone shows what runs, what waits and why. The overnight batch and the local
+  reviews do not wait for a hold to end: the batch does not start under one, and stops at once when
+  one starts, leaving the rest for the next night.
+
+A job waits for its turn at most 4 minutes (Hermes), what is left of Scout's 400 seconds once the
+local model's own time is kept back (at least a minute; about 3 for `/scout private`), or 15 minutes
+for a batch job (for another job, not a hold), then fails with the reason. A job that has started is
+never stopped for another: Ollama can't pause an answer. The same is at `GET /api/gpu`; holds are set with
+`PUT /api/gpu/holds/{source}` (`{"level": "in_use" | "gaming", "reason", "minutes"}`, anyone signed
+in; only the owner may make one weaker or shorter) and cleared with `DELETE`, or all at once with `DELETE /api/gpu/holds` (the owner only). The source `morpheus` is for the Windows-side agent,
+which is not built yet: it will set its hold every minute or so with a 3-minute end, so a hold it
+stops renewing ends by itself. Until then the holds come from `/gpu`.
+
+The queue lives in the API process, which runs the scheduler too. A local review started by hand
+from a shell has a queue of its own, but sees the same holds and checks memory the same way.
+`GPU_BROKER=false` in `.env` turns the broker off: local calls then run at once, as before.
 
 `infra/hermes` runs Hermes Agent on `127.0.0.1:8642`, a local assistant in a sandbox: it can reach the
 model router and nothing else. Austin passes every message that is not a command on to it, over
@@ -297,7 +350,7 @@ Austin when something is wrong: a service that stopped or keeps restarting, the 
 model router, Langfuse, Hermes or database not answering, Claude Code gone from Forge's or Remote Control's tmux session (systemd
 does not notice), a question in Forge left open, a change request stuck in the queue or in a build,
 scheduled jobs that fail or don't run, or a failed or missing backup. It sends one message when a problem starts, one a day while it
-lasts, and one when it is over. It only looks: it never restarts or changes anything.
+lasts, and one when it is over. It changes nothing, except for Sentinel's restarts (below).
 
 It sends to Telegram itself, so it also works when the bot, the API or the database is down. It
 can't report that the whole PC is off or offline: that is Uptime Kuma's heartbeat.
@@ -310,6 +363,39 @@ Install, once, from the live checkout:
     sudo cp infra/apex-supervisor.service infra/apex-supervisor.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-supervisor.timer
 
 To pause it: `sudo systemctl stop apex-supervisor.timer`.
+
+### Sentinel restarts
+
+systemd restarts a service that crashes (`Restart=always`). With `SENTINEL_RESTART=true`, the
+supervisor also restarts what systemd can't see or gave up on (`src/sentinel.py`): the API, bot,
+dashboard or Forge worker when systemd gave up on it ("failed"), and the API or dashboard when it
+runs but its page did not answer at two looks a minute apart. Each restart is an approval request
+of type `sentinel.restart` (L4: automatic and logged), and Austin says what it did. If the service
+is not back within about a minute, the request's outcome is failed: the type drops to L3, and from
+then on Sentinel only tells Hunter what to run. Not while APEX is paused, during a deploy, while the
+database does not answer, nor more than once in 6 hours per service. Forge and Remote Control are
+never restarted: that would end their work.
+
+The restart needs root. The supervisor unit has `NoNewPrivileges=yes`, so not sudo: a polkit rule
+(`infra/polkit/50-apex-sentinel.rules`) lets `systemctl restart` on those four services through only
+from inside the apex-supervisor service, never from a shell, Forge, the worker or Remote Control.
+It allows nothing else. Once, after a deploy:
+
+    sudo install -m 644 -o root -g root infra/polkit/50-apex-sentinel.rules /etc/polkit-1/rules.d/
+    sudo cp infra/apex-supervisor.service /etc/systemd/system/ && sudo systemctl daemon-reload
+
+Check that a shell is still refused (it must say "Access denied" or "Interactive authentication
+required"): `systemctl --no-ask-password restart apex-dashboard`.
+
+Then the failure test, on the live machine: it freezes the dashboard (it keeps running but answers
+nothing), waits for the timer's next supervisor round, with Sentinel on for the dashboard only,
+and checks that Sentinel restarted it and that it answers again. Austin sends what Sentinel did.
+The dashboard stays frozen until that round: up to 20 minutes, then about 3 more:
+
+    .venv/bin/python -m src.sentinel drill
+
+Once it has passed, add `SENTINEL_RESTART=true` to `.env`; the next round uses it. To take the root
+step back: `sudo rm /etc/polkit-1/rules.d/50-apex-sentinel.rules`.
 
 ## Machine readings
 

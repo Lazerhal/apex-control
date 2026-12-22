@@ -584,6 +584,55 @@ class ControlResponse(BaseModel):
     changed: Optional[bool] = None
 
 
+# ── GPU broker (/api/gpu) ────────────────────────────────────────
+
+class GpuHoldRequest(RequestModel):
+    """A hold on the GPU work. in_use: batch jobs wait. gaming: every GPU job waits. minutes: how
+    long it lasts (by default 4 hours for "manual", 3 minutes for "morpheus", which renews it)."""
+    model_config = ConfigDict(extra="forbid")
+
+    level: Literal["in_use", "gaming"]
+    reason: Optional[str] = Field(default=None, max_length=200)
+    minutes: Optional[int] = Field(default=None, ge=1, le=24 * 60)
+
+
+class GpuHold(BaseModel):
+    source: str
+    level: str
+    reason: Optional[str]
+    until: datetime
+    set_by: Optional[str]
+
+
+class GpuJob(BaseModel):
+    name: str
+    model: str
+    kind: str
+    seconds: int
+    waiting_for: Optional[str] = None
+
+
+class GpuMemory(BaseModel):
+    free_gb: Optional[float]
+    total_gb: Optional[float]
+    loaded: dict[str, float]
+    read_at: datetime
+
+
+class GpuStatusResponse(BaseModel):
+    """enabled: false when GPU_BROKER is off. hold: the one that counts; holds: every one that has
+    not ended. memory: the card as last read, when a model was about to load (none yet: null)."""
+    enabled: bool
+    slots: int
+    hold: Optional[GpuHold]
+    holds: list[GpuHold]
+    running: list[GpuJob]
+    waiting: list[GpuJob]
+    memory: Optional[GpuMemory]
+    # False when the source was already at that level (its end time still moves)
+    changed: Optional[bool] = None
+
+
 # ── Costs page (GET /api/costs) ──────────────────────────────────
 
 class CostProjectRef(BaseModel):

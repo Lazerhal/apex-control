@@ -71,3 +71,52 @@ def test_non_ascii_internal_key_stops_startup(tmp_path, module, key):
     assert run.returncode != 0
     assert "APEX_INTERNAL_KEY must contain only ASCII characters" in run.stderr
     assert key not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("key", [None, "", "o" * 32])
+def test_owner_bot_key_may_be_absent_or_long(tmp_path, key):
+    run = start(tmp_path, APEX_OWNER_BOT_KEY=key)
+    assert run.returncode == 0, run.stderr
+
+
+@pytest.mark.parametrize("module", ["src.main", "src.telegram_bot.bot"])
+def test_short_or_non_ascii_owner_bot_key_stops_startup(tmp_path, module):
+    run = start(tmp_path, module, APEX_OWNER_BOT_KEY="o" * 31)
+    assert run.returncode != 0 and "APEX_OWNER_BOT_KEY must be at least 32" in run.stderr
+    key = "\u00e9" * 32
+    run = start(tmp_path, module, APEX_OWNER_BOT_KEY=key)
+    assert run.returncode != 0 and "APEX_OWNER_BOT_KEY must contain only ASCII" in run.stderr
+    assert key not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("other", ["APEX_INTERNAL_KEY", "TELEGRAM_BOT_TOKEN", "JWT_SECRET_KEY",
+                                   "APEX_SESSION_SECRET", "HERMES_API_KEY", "LITELLM_APEX_KEY",
+                                   "GITHUB_TOKEN", "ANTHROPIC_API_KEY"])
+def test_owner_bot_key_must_not_reuse_another_key(tmp_path, other):
+    """The shared key, or any other secret, as the owner key would let its holders decide."""
+    shared = "s" * 40
+    env = {"APEX_OWNER_BOT_KEY": shared, other: shared}
+    if other == "JWT_SECRET_KEY":
+        env = {"APEX_OWNER_BOT_KEY": os.environ[other]}
+    run = start(tmp_path, **env)
+    assert run.returncode != 0 and "APEX_OWNER_BOT_KEY must be a new key of its own" in run.stderr
+    assert env["APEX_OWNER_BOT_KEY"] not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("variable", ["APEX_INTERNAL_KEY", "APEX_OWNER_BOT_KEY"])
+def test_a_key_with_a_control_character_stops_startup(tmp_path, variable):
+    key = "k" * 20 + "\x01" + "k" * 20
+    run = start(tmp_path, **{variable: key})
+    assert run.returncode != 0 and f"{variable} must not contain control characters" in run.stderr
+    assert key not in run.stdout + run.stderr
+
+
+def test_outer_spaces_are_dropped_from_the_owner_key():
+    from src.config import Settings
+    assert Settings(apex_owner_bot_key="  " + "o" * 40 + " ").apex_owner_bot_key == "o" * 40
+
+
+@pytest.mark.parametrize("variable", ["APEX_INTERNAL_KEY", "APEX_OWNER_BOT_KEY"])
+def test_a_key_of_only_spaces_stops_startup_instead_of_turning_it_off(tmp_path, variable):
+    run = start(tmp_path, **{variable: " " * 40})
+    assert run.returncode != 0 and f"{variable} must be at least 32" in run.stderr

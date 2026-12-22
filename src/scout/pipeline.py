@@ -4,9 +4,11 @@ A sensitive question is answered offline instead: no search, no pages, only the 
 answering from what it knows.
 """
 import re
+import time
 import uuid
 from dataclasses import dataclass
 
+from src.gpu_broker import INTERACTIVE
 from src.llm import ProviderError, RoutedModel
 from src.scout.web import SearchError, clean, fetch_pages, search
 
@@ -14,6 +16,12 @@ from src.scout.web import SearchError, clean, fetch_pages, search
 # They still search the web.
 LOCAL_ONLY_KEYS = frozenset({"VLF", "BAT"})
 MAX_ANSWER_CHARS = 20_000
+# How long the local model's call waits for the GPU at least. It may wait for what is left of the
+# research's time once the local model's own 185 seconds are kept back: Austin gives the whole
+# research 400 seconds. A private question, which neither searches nor asks NVIDIA, can so wait
+# out most of a Hermes answer on the other model
+LOCAL_GPU_WAIT_SECONDS = 60
+RESEARCH_SECONDS = 380
 
 SYSTEM_PROMPT = """You are Scout, a research assistant. Answer the user's question using the \
 web pages provided.
@@ -62,6 +70,11 @@ def prompt(question: str, pages) -> str:
             + f"\n\nQuestion: {question}\n\nAnswer the question, citing pages as [n].")
 
 
+def provider_deadline(provider) -> float:
+    spec = getattr(provider, "spec", None)
+    return getattr(spec, "deadline", 0)
+
+
 class Scout:
     def __init__(self, searxng_url: str, providers: dict, transport=None, resolver=None):
         """providers maps "nvidia" and "local" to a RoutedModel. transport and resolver are for
@@ -72,17 +85,21 @@ class Scout:
 
     @classmethod
     def from_settings(cls, settings) -> "Scout":
+        # Someone waits on the answer: the local model's call goes ahead of batch work on the GPU
         return cls(settings.scout_searxng_url, {
-            provider: RoutedModel(name, settings.litellm_apex_key)
-            for provider, name in (("nvidia", "nemotron"), ("local", "local"))})
+            "nvidia": RoutedModel("nemotron", settings.litellm_apex_key),
+            "local": RoutedModel("local", settings.litellm_apex_key, gpu_kind=INTERACTIVE,
+                                 gpu_wait=LOCAL_GPU_WAIT_SECONDS)})
 
     async def research(self, question: str, project_key: str | None = None,
                        sensitive: bool = False, project_id: uuid.UUID | None = None) -> Report:
         """project_id is only for the log of model calls."""
+        started = time.monotonic()
         if sensitive:
             # Offline: the question goes nowhere but the local model
             return await self._answer(OFFLINE_SYSTEM_PROMPT, f"Question: {question}", pages=[],
-                                      private=True, offline=True, project_id=project_id)
+                                      private=True, offline=True, project_id=project_id,
+                                      started=started)
         try:
             results = await search(self.searxng_url, question, self.transport)
         except SearchError as e:
@@ -94,18 +111,22 @@ class Scout:
             raise ScoutError("none of the search results could be read")
         return await self._answer(SYSTEM_PROMPT, prompt(question, pages), pages,
                                   private=(project_key or "").upper() in LOCAL_ONLY_KEYS,
-                                  offline=False, project_id=project_id)
+                                  offline=False, project_id=project_id, started=started)
 
     async def _answer(self, system: str, user: str, pages, private: bool, offline: bool,
-                      project_id: uuid.UUID | None) -> Report:
+                      project_id: uuid.UUID | None, started: float) -> Report:
         """Private questions go only to the local model, never to NVIDIA."""
         errors = []
         for name in ["local"] if private else ["nvidia", "local"]:
             provider = self.providers[name]
+            # The local model's wait for the GPU: what the research's time still allows
+            wait = {} if name != "local" else {"gpu_wait": max(
+                LOCAL_GPU_WAIT_SECONDS,
+                RESEARCH_SECONDS - (time.monotonic() - started) - provider_deadline(provider))}
             try:
                 answer = await provider.complete(
                     system, user, task_type="scout.research", sensitive=private,
-                    project_id=project_id, fallback_reason="; ".join(errors) or None)
+                    project_id=project_id, fallback_reason="; ".join(errors) or None, **wait)
             except ProviderError as e:
                 errors.append(f"{name}: {e}")
                 continue

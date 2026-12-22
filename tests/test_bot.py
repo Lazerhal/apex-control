@@ -70,6 +70,54 @@ def test_bot_refuses_to_run_without_the_internal_key(monkeypatch):
         bot.run()
 
 
+async def test_owner_calls_send_austin_s_own_key_and_others_the_shared_one(monkeypatch):
+    from src.telegram_bot import bot
+    from tests.conftest import INTERNAL_KEY, OWNER_BOT_KEY
+    sent = []
+
+    def handler(request):
+        sent.append(dict(request.headers))
+        return httpx.Response(200, json={})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
+    await bot.api_json("POST", "/api/approvals/A-1/approve", "approve A-1", owner=True)
+    await bot.api_json("GET", "/api/approvals", "list approvals")
+    assert sent[0]["x-bot-auth"] == OWNER_BOT_KEY and sent[0]["x-telegram-user"] == "1"
+    assert sent[1]["x-bot-auth"] == INTERNAL_KEY and "x-telegram-user" not in sent[1]
+
+
+async def test_without_its_own_key_austin_does_not_send_owner_decisions(monkeypatch):
+    from src.telegram_bot import bot
+    monkeypatch.setattr(bot.settings, "apex_owner_bot_key", "")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: pytest.fail("the API was called"))
+    with pytest.raises(bot.ApiProblem, match="APEX_OWNER_BOT_KEY is not set"):
+        await bot.api_json("POST", "/api/control/resume", "resume APEX", owner=True)
+
+
+async def test_without_its_own_key_austin_still_pauses_as_the_bot(monkeypatch):
+    """Stopping work is always allowed, so /pause does not need Austin's own key."""
+    from src.telegram_bot import bot
+    from tests.conftest import INTERNAL_KEY
+    monkeypatch.setattr(bot.settings, "apex_owner_bot_key", "")
+    sent, replies = [], []
+
+    def handler(request):
+        sent.append(dict(request.headers))
+        return httpx.Response(200, json={"changed": True})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
+
+    async def reply(text):
+        replies.append(text)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                             effective_chat=SimpleNamespace(id=1, type="private"),
+                             effective_message=SimpleNamespace(text="/pause", reply_text=reply),
+                             edited_message=None)
+    await bot.cmd_pause(update, SimpleNamespace(args=[]))
+    assert sent[0]["x-bot-auth"] == INTERNAL_KEY and "x-telegram-user" not in sent[0]
+    assert replies[0].startswith("APEX paused."), replies
+
+
 async def test_every_command_in_the_bot_help_exists():
     from src.telegram_bot import bot
     replies = []
