@@ -47,7 +47,7 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    ```powershell
    winget install -e --id Python.Python.3.12 --scope machine
    py -3.12 -m pip install pywin32==311
-   py -3.12 -m pywin32_postinstall -install
+   py -3.12 -m win32.scripts.pywin32_postinstall -install
    ```
 
 3. **LibreHardwareMonitor.** Download the latest release from
@@ -101,8 +101,9 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    ```
 
    Its logs: `C:\ProgramData\APEX\Morpheus\logs\agent.log` and `actions.log` (beside them,
-   `done.json` remembers the last hour's approvals, so none runs twice). If it can't start,
-   Event Viewer (Windows Logs > Application, source ApexMorpheus) says why.
+   `done.json` remembers the last hour's approvals, so none runs twice; if `agent.log` says it
+   can't be read, delete it and restart the service, since it is read only at start). If the
+   service can't start, Event Viewer (Windows Logs > Application, source ApexMorpheus) says why.
 
 8. **Can APEX reach it?** In WSL:
 

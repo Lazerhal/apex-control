@@ -74,6 +74,8 @@ def test_the_example_settings_file_is_valid():
     ({"apex_url": "ftp://apex"}, "apex_url"),
     # Every call to APEX carries the key: it never goes to another machine
     ({"apex_url": "http://192.168.1.20:8001"}, "apex_url must be on this PC"),
+    ({"apex_url": "http://127.0.0.1:bad"}, "apex_url must be .* with a valid port"),
+    ({"lhm_url": "http://127.0.0.1:99999/data.json"}, "lhm_url must be .* with a valid port"),
     ({"apex_url": "https://apex.example.com"}, "apex_url must be on this PC"),
 ])
 def test_bad_settings_are_refused(tmp_path, change, message):
@@ -777,9 +779,11 @@ def test_one_failed_renewal_never_lets_the_hold_run_out(cfg):
     assert max(gaps) <= presence.HOLD_MINUTES * 60 - 30
 
 
-def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
+@pytest.mark.parametrize("closing", [b"", b"Connection: close\r\n"])
+def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch, closing):
     """A socket timeout resets on every read: a server that sends a byte a little at a time
-    would hold a call forever. The deadline ends the whole call."""
+    would hold a call forever. The deadline ends the whole call, also when the answer says
+    Connection: close (http.client then hands the socket to the answer)."""
     import time
     assert presence.CALL_SECONDS == apex.DEADLINE
     monkeypatch.setattr(apex, "DEADLINE", 0.5)
@@ -791,7 +795,7 @@ def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
     def trickle():
         conn, _ = sock.accept()
         conn.recv(65536)
-        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n" + closing + b"\r\n")
         while not stop.is_set():
             try:
                 conn.sendall(b" ")

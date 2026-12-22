@@ -50,10 +50,17 @@ class Config:
 
 
 def _url(value, name: str, local_only: bool = False) -> str:
-    if not isinstance(value, str) or urlparse(value).scheme not in ("http", "https") \
-            or not urlparse(value).hostname:
-        raise ConfigError(f"{name} must be an http:// or https:// address")
-    if local_only and not _is_local(urlparse(value).hostname):
+    problem = f"{name} must be an http:// or https:// address"
+    if not isinstance(value, str):
+        raise ConfigError(problem)
+    try:
+        parts = urlparse(value)
+        parts.port  # a port that isn't a number (or is out of range) raises here, not later
+    except ValueError:
+        raise ConfigError(f"{problem} with a valid port") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(problem)
+    if local_only and not _is_local(parts.hostname):
         raise ConfigError(f"{name} must be on this PC (127.0.0.1 or localhost)")
     return value.rstrip("/")
 

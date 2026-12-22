@@ -79,7 +79,10 @@ async def call(method: str, path: str, body: dict | None = None,
         raise AgentError("APEX_MORPHEUS_KEY is not set, so APEX does not call Morpheus")
     try:
         async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=timeout,
-                                     transport=transport, follow_redirects=False) as client:
+                                     transport=transport, follow_redirects=False,
+                                     # Straight to the agent: an HTTP(S)_PROXY in APEX's
+                                     # environment would otherwise get the key
+                                     trust_env=False) as client:
             res = await client.request(method, path, json=body,
                                        headers={"X-Morpheus-Key": settings.apex_morpheus_key})
     except httpx.HTTPError as e:
@@ -228,12 +231,20 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     # Only a try the agent answered counts for or against machine.control's level: a request
     # never tried, or one whose result nobody knows, records "failed" without dropping it, so
     # one of them can't stop every later action
-    if not isinstance(action, str) or action not in ACTIONS or late:
-        why = (f"Morpheus didn't answer within {int(CARRY_OUT_WITHIN.total_seconds() // 60)} "
-               "minutes of the OK" if late else "it isn't a Morpheus action")
-        logger.warning("%s not carried out: %s", name, why)
+    if not isinstance(action, str) or action not in ACTIONS:
+        logger.warning("%s not carried out: not a Morpheus action", name)
         return await _record(db, request_id, "failed", counts=False,
-                             note=f"{name} ({req.title}) was not carried out: {why}.")
+                             note=f"{name} ({req.title}) was not carried out: it isn't a "
+                                  "Morpheus action.")
+    if late:
+        # An earlier try may have reached the agent and only its answer been lost, so this
+        # can't say the action didn't happen
+        minutes = int(CARRY_OUT_WITHIN.total_seconds() // 60)
+        logger.warning("%s given up: no answer from Morpheus within %s minutes", name, minutes)
+        return await _record(db, request_id, "failed", counts=False, note=(
+            f"{name} ({req.title}): APEX couldn't confirm it within {minutes} minutes of the OK "
+            "(Morpheus didn't answer), so it won't be tried again. It may or may not have "
+            "happened: check the PC before filing it again."))
     note = None
     try:
         answer = await call("POST", "/actions", {"action": action, "value": proposed.get("value"),

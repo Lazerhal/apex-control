@@ -80,8 +80,9 @@ class Done:
                               and v.get("state") in ("started", "done", "failed")
                               and isinstance(v.get("at"), (int, float))}
             except (OSError, ValueError, UnicodeDecodeError) as e:
+                # Read once, at start: a fixed file takes effect when the service restarts
                 self.broken = (f"{path} can't be read ({type(e).__name__}); no action runs until "
-                               "it is fixed or deleted")
+                               "it is fixed or deleted and the ApexMorpheus service restarted")
                 logger.error(self.broken)
         self._drop_old()
 

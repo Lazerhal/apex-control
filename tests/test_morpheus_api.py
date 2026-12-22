@@ -110,9 +110,13 @@ async def test_the_agent_holds_only_its_own_row_and_may_change_it(anon, client):
     assert res.status_code == 403
 
 
-def test_the_agent_s_key_must_be_its_own():
+def test_the_agent_s_key_must_be_its_own(monkeypatch):
     from pydantic import ValidationError
+
+    import src.config as config
     from src.config import Settings
+    # Whatever this machine's own gateway is, it isn't one of the addresses refused below
+    monkeypatch.setattr(config, "default_gateway", lambda: None)
     for other in ("apex_internal_key", "jwt_secret_key", "telegram_bot_token"):
         with pytest.raises(ValidationError, match="APEX_MORPHEUS_KEY must be a new key"):
             Settings(apex_morpheus_key="m" * 40, apex_owner_bot_key="o" * 40, **{other: "m" * 40})
@@ -333,7 +337,9 @@ async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, a
     # Never tried: not counted against machine.control, so later requests still run
     assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
         in (None, "L2")
-    assert any("not carried out" in m and "keeps its level" in m for m in told)
+    # An earlier try's answer may only have been lost, so it isn't called not done
+    assert any("couldn't confirm it" in m and "check the PC" in m and "keeps its level" in m
+               for m in told)
 
 
 async def test_an_action_cut_short_by_a_restart_is_not_counted_and_not_run_again(client, agent,

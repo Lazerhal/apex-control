@@ -24,8 +24,10 @@ class ApexError(Exception):
     pass
 
 
-def _cut(conn: http.client.HTTPConnection) -> None:
-    sock = conn.sock
+def _cut(conn: http.client.HTTPConnection, kept: list) -> None:
+    # The socket kept when it connected: with "Connection: close", getresponse() hands the
+    # socket to the answer and clears conn.sock, so conn.sock alone may be gone mid-read
+    sock = conn.sock or (kept[0] if kept else None)
     if sock is not None:
         try:
             sock.shutdown(socket.SHUT_RDWR)  # wakes a read blocked in another thread
@@ -39,10 +41,13 @@ def bounded_open(request: urllib.request.Request, timeout: float):
     parts = urlsplit(request.full_url)
     kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     conn = kind(parts.hostname, parts.port, timeout=timeout)
-    timer = threading.Timer(DEADLINE, _cut, args=(conn,))
+    kept: list = []
+    timer = threading.Timer(DEADLINE, _cut, args=(conn, kept))
     timer.daemon = True
     timer.start()
     try:
+        conn.connect()
+        kept.append(conn.sock)
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         conn.request(request.get_method(), path, body=request.data,
                      headers=dict(request.header_items()))
