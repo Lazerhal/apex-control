@@ -187,12 +187,13 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
         for alert in open_alerts.values():
             last = await store.sensor_last_seen(db, alert.sensor)
             if last is None or last < silent_since:
-                # Its readings since the last run, too old for the window above, still count
-                highest = await store.peak_since(db, alert.sensor, alert.started_at)
+                # Its readings since the last run, too old for the window above, still count,
+                # up to the reading the silence was judged by (not one saved since)
+                highest = (await store.peak_since(db, alert.sensor, alert.started_at, last)
+                           if last is not None else None)
                 if highest is not None:
                     alert.peak = max(v for v in (alert.peak, highest) if v is not None)
-                    # And its last figure is the last reading it sent, as the end message says
-                    # (the one the silence was judged by, not one saved since)
+                    # And its last figure is that same last reading, as the end message says
                     final = await store.last_value(db, alert.sensor, alert.started_at, last)
                     if final is not None:
                         alert.value = final

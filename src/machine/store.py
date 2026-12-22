@@ -148,9 +148,13 @@ async def last_value(db: AsyncSession, sensor: str, since: datetime,
                            .limit(1))
 
 
-async def peak_since(db: AsyncSession, sensor: str, since: datetime) -> float | None:
-    return await db.scalar(select(func.max(MachineReading.value))
-                           .where(MachineReading.sensor == sensor, MachineReading.taken_at >= since))
+async def peak_since(db: AsyncSession, sensor: str, since: datetime,
+                     until: datetime | None = None) -> float | None:
+    query = select(func.max(MachineReading.value)).where(MachineReading.sensor == sensor,
+                                                         MachineReading.taken_at >= since)
+    if until is not None:
+        query = query.where(MachineReading.taken_at <= until)
+    return await db.scalar(query)
 
 
 def bucket_seconds(hours: int, smallest: int) -> int:
