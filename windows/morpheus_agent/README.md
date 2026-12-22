@@ -162,8 +162,18 @@ Then take `APEX_MORPHEUS_KEY` out of APEX's `.env` and restart the API: APEX sto
 readings from the agent and never calls it. The Machine page shows the Windows source as not
 connected. LibreHardwareMonitor, Fan Control and OpenRGB stay as they were.
 
+## Machine modes
+
+APEX's four modes (`src/machine/modes.py`) use only the actions above: Normal and Quiet Build
+switch to the `balanced` plan, Covert Sleep to `power_saver` and High Performance to
+`high_performance`, each with its own display timeout. So `power_plans` in `morpheus.json` needs
+those three names (as in the example). A mode is asked for with `/mode` in Austin or on the
+Machine page, waits for Hunter's OK, and then runs its steps in order. The agent needs nothing
+new for them. Fan Control configs and OpenRGB profiles join a mode once they are listed here and
+named in `modes.py`.
+
 ## Not here yet (later Stage 3 items)
 
-The four machine modes and their schedule, `/mode`, `/shutdown` and `/reboot`, the UPS-safe
+The machine modes' schedule, fans and lights in the modes, `/shutdown` and `/reboot`, the UPS-safe
 shutdown flow, the OpenRGB device test, and "in use" (a Windows service can't see the signed-in
 user's keyboard and mouse, so only gaming holds the GPU for now).

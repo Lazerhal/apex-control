@@ -123,6 +123,7 @@ promote - Move an action type up a level after a clean record: /promote type
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
+mode - Machine mode: /mode, or /mode normal, quiet, covert or high
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events

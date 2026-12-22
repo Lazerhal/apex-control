@@ -69,6 +69,40 @@ export type GpuStatus = {
   memory: { free_gb: number | null; total_gb: number | null; loaded: Record<string, number>; read_at: string } | null;
 };
 
+// GET /api/machine/modes (src/machine/modes.py) and POST /api/machine/mode
+export type MachineMode = { name: string; label: string; about: string; steps: { action: string; value: string | number | null }[] };
+export type ModeRequest = { mode: string; label: string; key: string; status: string; at: string | null };
+export type MachineModes = { modes: MachineMode[]; current: ModeRequest | null; waiting: ModeRequest | null };
+export type ModeFiled = { key: string; level: string; status: string; outcome: string | null };
+
+// What a mode's step does, in a few words
+export function stepLabel(step: MachineMode['steps'][number]): string {
+  if (step.action === 'power_plan') return `${String(step.value).replace(/_/g, ' ')} power plan`;
+  if (step.action === 'display_timeout') return step.value === 0 ? 'display never off' : `display off after ${step.value} min`;
+  if (step.action === 'fan_config') return `fans: ${step.value}`;
+  if (step.action === 'rgb_profile') return `lights: ${step.value}`;
+  return step.action;
+}
+
+// What a waiting mode request waits for, by its status
+export function waitingWords(status: string): string {
+  if (status === 'pending') return 'waits for your OK';
+  if (status === 'awaiting_confirm') return 'waits for your confirm code';
+  return 'is being switched to';
+}
+
+// The line shown after asking for a mode, from the API's answer
+export function modeFiledNote(label: string, filed: ModeFiled): string {
+  if (filed.status === 'approved') {
+    if (filed.outcome === 'ok') return `Switched to ${label} (${filed.key}).`;
+    if (filed.outcome === 'failed') return `The switch to ${label} failed (${filed.key}).`;
+    return `${filed.key} approved: ${label} runs within a minute.`;
+  }
+  // After a failure the type drops to L1, where APEX only suggests and never switches
+  if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): mode switches dropped to L1 after a failure, so APEX won't switch to ${label}. /promote machine.mode in Austin lets it switch again.`;
+  return `Asked for ${label}: ${filed.key} waits for your OK on the Approvals page or with /approve ${filed.key} in Austin. It runs within a minute of the OK.`;
+}
+
 // The time spans the history charts offer. The API takes 1 hour to 180 days (store.HOURLY_DAYS)
 export const RANGES: { hours: number; label: string }[] = [
   { hours: 1, label: '1 hour' },

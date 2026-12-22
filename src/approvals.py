@@ -190,6 +190,13 @@ async def promote(db: AsyncSession, kind: str, actor: str) -> ActionLevel:
     if rules.is_fixed(kind):
         raise Refused(409, f"{kind} stays at its level: the master plan does not let it move up")
     if not rules.in_table(kind):
+        # Dropped to L1 by a failure, it may go back to the default, and no further
+        row = await type_level(db, kind, lock=True)
+        if row.level == "L1":
+            return await set_level(db, row.type, rules.DEFAULT_LEVEL, actor,
+                                   f"moved back up from L1 to the default, {rules.DEFAULT_LEVEL}, "
+                                   "by Hunter")
+        await db.rollback()
         raise Refused(409, f"{kind} is not in the master plan's table, so it stays at "
                            f"{rules.DEFAULT_LEVEL}")
     row = await type_level(db, kind, lock=True)

@@ -4,11 +4,14 @@ APEX that calls it, and only through the approval levels.
 The agent does a fixed list of things (ACTIONS) with the values its own settings file allows;
 anything else it refuses and logs. Here every action is an approval request first:
 
-    machine.control          an action asked for by hand (the API, later /mode)     L2
-    machine.scheduled_mode   a scheduled mode change Hunter set up (later in Stage 3) L4
+    machine.control          one action asked for by hand (the API)                  L2
+    machine.mode             a machine mode asked for by hand (/mode, the Machine page) L2
+    machine.scheduled_mode   a scheduled change Hunter set up (scheduling: later)    L4
 
-machine.control is not in the master plan's table, so it has the table's default, L2: it waits
-for /approve or Approve on the dashboard. An L4 request is carried out at once; an approved L2
+A mode (src/machine/modes.py) is one request for a few of the agent's actions, done in order.
+machine.control and machine.mode are not in the master plan's table, so they have the table's
+default, L2: they wait for /approve or Approve on the dashboard. An L4 request is carried out at
+once; an approved L2
 one by the next round of the morpheus-actions job, within a minute. A request is carried out
 once, within CARRY_OUT_WITHIN of its approval, and its outcome counts like any other: a failure
 drops the type back a level. When the agent can't be reached the request waits for the next
@@ -21,18 +24,20 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
 from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
+from src.machine.modes import MODES, Mode
 
 logger = logging.getLogger(__name__)
 
 KIND = "machine.control"
+MODE_KIND = "machine.mode"
 SCHEDULED_KIND = "machine.scheduled_mode"
-KINDS = (KIND, SCHEDULED_KIND)
+KINDS = (KIND, MODE_KIND, SCHEDULED_KIND)
 # The agent's own list (windows/morpheus_agent/actions.py ALLOWED). What values each takes is in
 # the agent's settings file: GET /health on the agent lists them
 ACTIONS = {
@@ -192,9 +197,92 @@ async def request(db: AsyncSession, action: str, value: Any, *, requested_by: st
         requested_by=requested_by, proposed_action={"action": action, "value": value},
         expires_in_minutes=EXPIRES_MINUTES, automatic=automatic)
     if req.status == "approved":
-        await carry_out(db, req.id, transport=transport)
+        # Behind any approved request still waiting, never ahead of it (a mode halfway)
+        await carry_out_approved(db, transport=transport)
         await db.refresh(req)
     return req
+
+
+async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: str = "",
+                       scheduled: bool = False, automatic: bool = True,
+                       transport: httpx.AsyncBaseTransport | None = None) -> ApprovalRequest:
+    """Files one request for a machine mode, at its type's level, and carries it out at once
+    if that makes it approved (L4). Its steps are listed in the request, so Hunter sees what he
+    approves; they run in order when it is carried out. Checked against the agent's choices
+    first, like one action (request), so a settings gap never fails the request and drops
+    machine.mode to L1."""
+    from src import approvals
+    steps = mode.steps()
+    state = await status(transport=transport)
+    if state["reachable"]:
+        problems = [f"{s['value']} ({p})" for s in steps
+                    if (p := value_problem(state["choices"], s["action"], s["value"]))]
+        if problems:
+            raise approvals.Refused(422, f"The Windows agent's settings don't allow the "
+                                         f"{mode.label} mode: {'; '.join(problems)}. Add them to "
+                                         f"its morpheus.json, or change the mode in "
+                                         f"src/machine/modes.py.")
+    elif not scheduled:
+        raise approvals.Refused(503, "Morpheus isn't answering, so APEX can't check the mode "
+                                     f"against its settings: {state['error']}")
+    text = f"{mode.label} mode: " + ", then ".join(describe(s["action"], s["value"]) for s in steps)
+    req = await approvals.create(
+        db, kind=SCHEDULED_KIND if scheduled else MODE_KIND,
+        title=f"Morpheus: switch to {mode.label} mode"[:200],
+        description=(f"{text}. {why.strip()} " if why.strip() else f"{text}. ")
+        + "APEX asks the Windows agent, which only does what its own settings allow.",
+        requested_by=requested_by, proposed_action={"mode": mode.name, "steps": steps},
+        expires_in_minutes=EXPIRES_MINUTES, automatic=automatic)
+    if req.status == "approved":
+        # Behind any approved request still waiting, never ahead of it
+        await carry_out_approved(db, transport=transport)
+        await db.refresh(req)
+    return req
+
+
+def _steps(proposed: dict) -> list[dict] | None:
+    """What a request asks the agent for, in order, or None when it is not one of ours. A
+    mode's steps must be exactly the mode's own: one filed through the generic route with other
+    steps does not run."""
+    if "mode" in proposed:
+        mode = MODES.get(proposed["mode"]) if isinstance(proposed["mode"], str) else None
+        if mode is None or proposed.get("steps") != mode.steps():
+            return None
+        return mode.steps()
+    action = proposed.get("action")
+    if not isinstance(action, str) or action not in ACTIONS:
+        return None
+    return [{"action": action, "value": proposed.get("value")}]
+
+
+async def last_mode(db: AsyncSession) -> dict[str, Any]:
+    """The mode last switched to with success, and a mode request still waiting, if any. A
+    single action asked for since (machine.control) can have changed part of it."""
+    # Only one of the four modes by name: a request filed through the generic route can hold
+    # anything under "mode" (a list, a number), and is never one of these
+    mode_requests = select(ApprovalRequest).where(
+        ApprovalRequest.type.in_(KINDS),
+        func.jsonb_typeof(ApprovalRequest.proposed_action["mode"]) == "string",
+        ApprovalRequest.proposed_action["mode"].astext.in_(tuple(MODES)))
+    done = (await db.scalars(mode_requests.where(ApprovalRequest.outcome == "ok")
+                             .order_by(ApprovalRequest.outcome_at.desc()).limit(1))).first()
+    # An L1 request is only a suggestion: APEX never carries it out, so it waits for nothing
+    waiting = (await db.scalars(mode_requests.where(
+        ApprovalRequest.level != "L1",
+        (ApprovalRequest.status.in_(rules.OPEN))
+        | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
+        # The one the actions job runs next (oldest approval first), else the newest pending
+        .order_by(ApprovalRequest.responded_at.asc().nulls_last(),
+                  ApprovalRequest.created_at.desc()).limit(1))).first()
+
+    def brief(req, at):
+        if req is None:
+            return None
+        name = req.proposed_action.get("mode")
+        return {"mode": name, "label": MODES[name].label if name in MODES else str(name),
+                "key": rules.key(req.number), "status": req.status, "at": at(req)}
+    return {"current": brief(done, lambda r: r.outcome_at),
+            "waiting": brief(waiting, lambda r: r.created_at)}
 
 
 @asynccontextmanager
@@ -253,17 +341,17 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         return None
     # Filed through /api/approvals, a request's action can be anything: only one of ours runs
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
-    action = proposed.get("action")
+    steps = _steps(proposed)
     late = req.responded_at is not None and approvals.now() - req.responded_at > CARRY_OUT_WITHIN
     name = rules.key(req.number)
-    # Only a try the agent answered counts for or against machine.control's level: a request
-    # never tried, or one whose result nobody knows, records "failed" without dropping it, so
-    # one of them can't stop every later action
-    if not isinstance(action, str) or action not in ACTIONS:
-        logger.warning("%s not carried out: not a Morpheus action", name)
+    # Only a try the agent answered counts for or against the type's level: a request never
+    # tried, or one whose result nobody knows, records "failed" without dropping it, so one of
+    # them can't stop every later action or mode
+    if steps is None:
+        logger.warning("%s not carried out: not a Morpheus action or mode", name)
         return await _record(db, request_id, "failed", counts=False,
                              note=f"{name} ({req.title}) was not carried out: it isn't a "
-                                  "Morpheus action.")
+                                  "Morpheus action or one of the machine modes as they stand.")
     if late:
         # An earlier try may have reached the agent and only its answer been lost, so this
         # can't say the action didn't happen
@@ -282,20 +370,31 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # whatever does. It waits, and is given up uncounted after CARRY_OUT_WITHIN
         logger.warning("%s waits: %s", name, state["error"])
         return None
-    if problem := value_problem(state["choices"], action, proposed.get("value")):
-        logger.warning("%s not carried out: %s", name, problem)
+    problems = [p for s in steps if (p := value_problem(state["choices"], s["action"], s["value"]))]
+    if problems:
+        logger.warning("%s not carried out: %s", name, "; ".join(problems))
         return await _record(db, request_id, "failed", counts=False,
-                             note=f"{name} ({req.title}) was not carried out: {problem}.")
+                             note=f"{name} ({req.title}) was not carried out: "
+                                  f"{'; '.join(problems)}.")
     note = None
+    done = []  # the steps the agent did in this round
     try:
-        answer = await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
-                                                 "request": name}, transport=transport)
-        if answer.get("done") is not True:
-            # A 2xx that doesn't say done isn't the agent's answer: nobody knows what happened
-            raise AgentUnsure(f"the answer at {get_settings().morpheus_url} didn't say it was done")
+        # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
+        # next round does them all again (the agent answers a step it already did from its own
+        # record); a refusal stops the rest, and the steps before it stay: Hunter is told which
+        # (the agent can't say what was set before, so nothing is undone)
+        for step in steps:
+            answer = await call("POST", "/actions", {"action": step["action"],
+                                                     "value": step["value"], "request": name},
+                                transport=transport)
+            if answer.get("done") is not True:
+                # A 2xx that doesn't say done isn't the agent's answer: nobody knows what happened
+                raise AgentUnsure(f"the answer at {get_settings().morpheus_url} didn't say it "
+                                  "was done")
+            if step["action"] == "ups_status":
+                note = f"{name}: {ups_summary(answer.get('ups'))}"
+            done.append(step)
         outcome = "ok"
-        if action == "ups_status":
-            note = f"{name}: {ups_summary(answer.get('ups'))}"
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)
@@ -309,6 +408,12 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentRefused as e:
         logger.warning("%s failed: %s", name, e)
         outcome = "failed"
+        if done:
+            # Part of a mode is set: say what, so the PC's state is no surprise
+            note = (f"{name} ({req.title}) stopped halfway. Done: "
+                    + ", ".join(describe(s["action"], s["value"]) for s in done)
+                    + f". Not done: the rest, after {e}. Asking for the mode again does every "
+                    "step again.")
     return await _record(db, request_id, outcome, note=note)
 
 
@@ -373,7 +478,10 @@ def main() -> None:
 
 
 async def carry_out_approved(db: AsyncSession, transport=None) -> dict[str, int]:
-    """Every approved Morpheus request without an outcome: what the morpheus-actions job runs."""
+    """Every approved Morpheus request without an outcome, oldest approval first: what the
+    morpheus-actions job runs. One that has to wait (the agent busy or down, or another round
+    on it) stops the round, so no later request overtakes it: a mode switched halfway is never
+    mixed with one approved after it."""
     ids = (await db.scalars(
         select(ApprovalRequest.id).where(ApprovalRequest.type.in_(KINDS),
                                          ApprovalRequest.status == "approved",
@@ -382,9 +490,12 @@ async def carry_out_approved(db: AsyncSession, transport=None) -> dict[str, int]
         .order_by(ApprovalRequest.responded_at))).all()
     await db.commit()
     counts = {"ok": 0, "failed": 0, "waiting": 0}
-    for request_id in ids:
+    for done, request_id in enumerate(ids):
         outcome = await carry_out(db, request_id, transport=transport)
-        counts[outcome or "waiting"] += 1
+        if outcome is None:
+            counts["waiting"] += len(ids) - done
+            break
+        counts[outcome] += 1
     return counts
 
 
