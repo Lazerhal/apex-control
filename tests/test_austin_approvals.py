@@ -272,6 +272,10 @@ async def test_a_request_being_confirmed_is_looked_at_again_later(bot, client, d
     await bot.approval_notify_once(fake, watch)
     # Not sent, and not given up: once it is pending again it is told
     assert fake.sent == [] and req["id"] not in watch.sent
+    monkeypatch.setattr(bot, "api_json", real)
+    await db.execute("update approval_requests set status = 'pending'")
+    await bot.approval_notify_once(fake, watch)
+    assert len(fake.sent) == 1 and req["key"] in fake.sent[0][1]
 
 
 async def test_a_suggestion_notice_says_hunter_acts(bot, client):
