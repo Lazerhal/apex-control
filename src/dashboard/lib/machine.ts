@@ -145,10 +145,13 @@ const NAMED: Record<string, { group: SensorGroup; label: string }> = {
 };
 
 // Which group a sensor belongs to on the page, and what it is called there
+// Own keys only: a sensor may be named anything that fits the pattern, "constructor" included
+const own = (table: object, key: string) => Object.prototype.hasOwnProperty.call(table, key);
+
 export function describeSensor(sensor: string): { group: SensorGroup; label: string } {
-  if (NAMED[sensor]) return NAMED[sensor];
+  if (own(NAMED, sensor)) return NAMED[sensor];
   let m = sensor.match(/^gpu(\d+)\.(.+)$/);
-  if (m) return { group: 'gpu', label: `GPU ${m[1]} ${GPU_PARTS[m[2]] ?? words(m[2])}` };
+  if (m) return { group: 'gpu', label: `GPU ${m[1]} ${own(GPU_PARTS, m[2]) ? GPU_PARTS[m[2]] : words(m[2])}` };
   m = sensor.match(/^disk\.(.+)\.(used_pct|free_gb)$/);
   if (m) return { group: 'disks', label: `${diskLabel(m[1])} ${m[2] === 'used_pct' ? 'used' : 'free'}` };
   m = sensor.match(/^fan\.(.+)\.rpm$/);
@@ -300,6 +303,14 @@ export function lasted(startIso: string, endIso: string | null, now: number = Da
   if (minutes < 90) return minutes === 1 ? '1 minute' : `${minutes} minutes`;
   if (minutes < 48 * 60) return `${(minutes / 60).toFixed(1)} hours`;
   return `${(minutes / 1440).toFixed(1)} days`;
+}
+
+// A reading older than this is marked with its age: readings come once a minute, and a source
+// counts as connected with one in the last 5 minutes (CONNECTED_WITHIN in machine.py)
+export const STALE_MINUTES = 5;
+
+export function isStale(takenAt: string, now: number = Date.now()): boolean {
+  return now - Date.parse(takenAt) > STALE_MINUTES * 60_000;
 }
 
 export function ago(iso: string | null, now: number = Date.now()): string {

@@ -1,5 +1,5 @@
 'use client';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
 import {
   type Chart,
@@ -25,6 +25,7 @@ import {
   groupReadings,
   historyQuery,
   hoverPoints,
+  isStale,
   lasted,
   levelOf,
   ruleFor,
@@ -46,7 +47,7 @@ const ALERT_LIMIT = 50;
 type Data = {
   now: MachineNow;
   rules: MachineRule[];
-  alerts: MachineAlert[];
+  alerts: MachineAlert[] | null; // null: the recent alerts could not be loaded
   gpu: GpuStatus | null; // null: the broker could not be read; the rest of the page still shows
   charts: Chart[];
   history: Record<string, MachineHistory | null>; // by chart id; null: that chart failed to load
@@ -120,15 +121,22 @@ function SourceCard({ source, lastSeen, connected, now }: { source: string; last
   );
 }
 
-function ReadingRow({ sensor, value, unit, rules, detail }: { sensor: string; value: number; unit: string; rules: MachineRule[]; detail: string | null }) {
+function ReadingRow({ sensor, value, unit, rules, detail, takenAt, now }: {
+  sensor: string; value: number; unit: string; rules: MachineRule[]; detail: string | null; takenAt: string; now: number;
+}) {
   const rule = ruleFor(sensor, rules);
   const level = levelOf(value, rule);
   const style = LEVEL_STYLE[level];
   const pct = unit === '%' ? Math.max(0, Math.min(100, value)) : null;
+  // A sensor that has stopped while the rest of its card keeps sending says how old its reading is
+  const stale = isStale(takenAt, now);
   return (
-    <div style={{ padding: '6px 0' }} title={sensor}>
+    <div style={{ padding: '6px 0', opacity: stale ? 0.6 : 1 }} title={sensor}>
       <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', fontSize: '13px' }}>
-        <span style={{ flex: 1, color: 'var(--text-secondary)' }}>{describeSensor(sensor).label}</span>
+        <span style={{ flex: 1, color: 'var(--text-secondary)' }}>
+          {describeSensor(sensor).label}
+          {stale && <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}> · {ago(takenAt, now)}</span>}
+        </span>
         {level !== 'ok' && (
           <span style={{ fontSize: '11px', color: style.color }}>{style.icon} {style.label}</span>
         )}
@@ -151,7 +159,11 @@ const H = 220;
 const M = { left: 48, right: 14, top: 12, bottom: 26 };
 
 function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history: MachineHistory; rules: MachineRule[]; loadedAt: number }) {
-  const [hoverT, setHoverT] = useState<number | null>(null);
+  // The moment under the pointer, kept with the load it was measured on: a refresh or a new range
+  // moves the time scale, so an old moment is dropped until the pointer moves again
+  const [hoverAt, setHoverAt] = useState<{ t: number; of: MachineHistory } | null>(null);
+  const hoverT = hoverAt && hoverAt.of === history ? hoverAt.t : null;
+  const setHoverT = (t: number | null) => setHoverAt(t === null ? null : { t, of: history });
   const svgRef = useRef<SVGSVGElement>(null);
   const series: MachineSeries[] = chart.sensors.map(s =>
     history.series.find(x => x.sensor === s) ?? { sensor: s, unit: chart.unit, points: [] });
@@ -165,7 +177,7 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
   const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => y0 + (y1 - y0) * f);
   const ticks = timeTicks(start, end, 4);
 
-  const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
+  const onMove = (e: MouseEvent<SVGSVGElement>) => {
     const rect = svgRef.current?.getBoundingClientRect();
     if (!rect || !rect.width) return;
     const vx = ((e.clientX - rect.left) / rect.width) * W;
@@ -293,9 +305,22 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
 
 // ── The page ─────────────────────────────────────────────────────
 
+// Each request gives up after this, so a stalled one ends the load (and the timer's next tick
+// can start another) instead of holding it open
+const REQUEST_TIMEOUT_MS = 45_000;
+const timed = (): RequestInit => ({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+
+// A part of the page that may fail on its own: null, and logged, instead of failing the load
+function optional<T>(request: Promise<T>): Promise<T | null> {
+  return request.catch(e => {
+    console.error(e);
+    return null;
+  });
+}
+
 async function loadHistory(chart: Chart, hours: number): Promise<MachineHistory | null> {
   try {
-    return await apiFetch(`/api/machine/history${historyQuery(chart.sensors, hours)}`);
+    return await apiFetch(`/api/machine/history${historyQuery(chart.sensors, hours)}`, timed());
   } catch (e) {
     console.error(e);
     return null;
@@ -315,25 +340,39 @@ export default function MachinePage() {
   // The range the charts show now. A new range that fails to load sets the chips back to it, so
   // the pressed chip never names a span the charts are not showing
   const shownHours = useRef<number | null>(null);
+  // The load still running, if any. The minute timer skips a tick while one runs, so a slow load
+  // is never cut short by the next tick; Refresh and a new range still replace it
+  const inFlight = useRef<number | null>(null);
 
   const load = useCallback((span: number): Promise<void> => {
     const id = ++latestLoad.current;
+    inFlight.current = id;
     return Promise.all([
-      apiFetch('/api/machine/now') as Promise<MachineNow>,
-      apiFetch('/api/machine/rules') as Promise<MachineRule[]>,
-      apiFetch(`/api/machine/alerts?limit=${ALERT_LIMIT}`) as Promise<MachineAlert[]>,
-      (apiFetch('/api/gpu') as Promise<GpuStatus>).catch(e => { console.error(e); return null; }),
+      apiFetch('/api/machine/now', timed()) as Promise<MachineNow>,
+      // Only the readings are needed for the page: the rest failing leaves its own part empty
+      optional(apiFetch('/api/machine/rules', timed()) as Promise<MachineRule[]>),
+      optional(apiFetch(`/api/machine/alerts?limit=${ALERT_LIMIT}`, timed()) as Promise<MachineAlert[]>),
+      optional(apiFetch('/api/gpu', timed()) as Promise<GpuStatus>),
     ])
       .then(async ([now, rules, alerts, gpu]) => {
         const charts = chartsFor(now.sensors.map(r => r.sensor));
         const loaded = await Promise.all(charts.map(c => loadHistory(c, span)));
         if (id !== latestLoad.current) return;
+        // A new range none of whose charts loaded is a failed range change: keep the charts shown
+        if (shownHours.current !== null && span !== shownHours.current && charts.length && loaded.every(h => h === null)) {
+          throw new Error(`no chart loaded for ${span} hours`);
+        }
         shownHours.current = span;
         setData({
-          now, rules, alerts, gpu, charts, hours: span, loadedAt: Date.now(),
+          now, rules: rules ?? [], alerts, gpu, charts, hours: span, loadedAt: Date.now(),
           history: Object.fromEntries(charts.map((c, i) => [c.id, loaded[i]])),
         });
-        setLoadError(loaded.some(h => h === null) ? 'Some charts could not be loaded.' : null);
+        const missing = [
+          loaded.some(h => h === null) && 'some charts',
+          rules === null && 'the alert rules',
+          alerts === null && 'the recent alerts',
+        ].filter(Boolean);
+        setLoadError(missing.length ? `Could not load ${missing.join(', ')}.` : null);
       })
       .catch(e => {
         if (id !== latestLoad.current) return;
@@ -348,6 +387,7 @@ export default function MachinePage() {
         }
       })
       .finally(() => {
+        if (inFlight.current === id) inFlight.current = null;
         if (id === latestLoad.current) setLoading(false);
       });
   }, []);
@@ -355,7 +395,7 @@ export default function MachinePage() {
   useEffect(() => {
     load(hours);
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') load(hours);
+      if (document.visibilityState === 'visible' && inFlight.current === null) load(hours);
     }, REFRESH_MS);
     return () => clearInterval(timer);
   }, [hours, load]);
@@ -386,7 +426,7 @@ export default function MachinePage() {
   const groups = groupReadings(now.sensors);
   const windows = now.sources.find(s => s.source === 'windows');
   const openAlerts = sortAlerts(now.alerts);
-  const alerts = sortAlerts(data.alerts);
+  const alerts = data.alerts && sortAlerts(data.alerts);
 
   return (
     <div>
@@ -404,8 +444,10 @@ export default function MachinePage() {
           </div>
           {openAlerts.map(a => (
             <div key={a.id} style={{ fontSize: '13px', color: 'var(--text-primary)', marginTop: '2px' }}>
-              {alertTitle(a, rules)} at <b style={{ fontFamily: 'var(--mono)' }}>{fmtValue(a.value, describeUnit(a.sensor, rules, now))}</b>,
-              over {fmtValue(a.threshold, describeUnit(a.sensor, rules, now))} for {lasted(a.started_at, null, loadedAt)}
+              {/* An open alert can be back under its limit and still waiting to clear, so it says
+                  how long it has been open, not how long it has been over */}
+              {alertTitle(a, rules)}: now <b style={{ fontFamily: 'var(--mono)' }}>{fmtValue(a.value, describeUnit(a.sensor, rules, now))}</b>,
+              limit {fmtValue(a.threshold, describeUnit(a.sensor, rules, now))}, open for {lasted(a.started_at, null, loadedAt)}
             </div>
           ))}
         </div>
@@ -417,7 +459,7 @@ export default function MachinePage() {
             {groups.map(g => (
               <div key={g.group} style={card}>
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '4px' }}>{GROUP_LABELS[g.group]}</div>
-                {g.readings.map(r => <ReadingRow key={r.sensor} sensor={r.sensor} value={r.value} unit={r.unit} rules={rules} detail={detailOf(r.sensor, now.sensors)} />)}
+                {g.readings.map(r => <ReadingRow key={r.sensor} sensor={r.sensor} value={r.value} unit={r.unit} rules={rules} detail={detailOf(r.sensor, now.sensors)} takenAt={r.taken_at} now={loadedAt} />)}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
                   {ago(g.readings.reduce((a, r) => (r.taken_at > a ? r.taken_at : a), g.readings[0].taken_at), loadedAt)}
                 </div>
@@ -484,7 +526,7 @@ export default function MachinePage() {
       </Section>
 
       <Section title="Recent alerts" note={`The last ${ALERT_LIMIT}, open ones first. Alerts only tell: nothing on the machine is changed.`}>
-        {alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
+        {!alerts ? <Empty>The recent alerts could not be loaded.</Empty> : alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
             <table style={table}>
               <thead>

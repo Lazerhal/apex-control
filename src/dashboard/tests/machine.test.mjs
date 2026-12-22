@@ -91,6 +91,11 @@ describe('sensor names', () => {
   });
   test('keeps anything else as it came', () => {
     assert.deepEqual(m.describeSensor('psu.out_w'), { group: 'other', label: 'psu.out_w' });
+    // Names that are also built-in object keys are just names
+    assert.deepEqual(m.describeSensor('constructor'), { group: 'other', label: 'constructor' });
+    assert.deepEqual(m.describeSensor('gpu0.constructor'), { group: 'gpu', label: 'GPU 0 constructor' });
+    const r = { sensor: 'constructor', value: 1, unit: '', source: 'windows', taken_at: at(0) };
+    assert.deepEqual(m.groupReadings([r]).map(g => g.group), ['other']);
   });
   test('shows amounts under their percentage, not on their own', () => {
     const r = (sensor, value) => ({ sensor, value, unit: '', source: 'linux', taken_at: at(0) });
@@ -141,6 +146,8 @@ describe('values', () => {
     assert.equal(m.ago(at(-5), now), '5m ago');
     assert.equal(m.ago(at(-180), now), '3h ago');
     assert.equal(m.ago(at(-60 * 72), now), '3d ago');
+    assert.equal(m.isStale(at(-5), now), false);
+    assert.equal(m.isStale(at(-6), now), true);
     assert.equal(m.lasted(at(0), at(1)), '1 minute');
     assert.equal(m.lasted(at(0), at(12)), '12 minutes');
     assert.equal(m.lasted(at(0), at(210)), '3.5 hours');
@@ -188,7 +195,9 @@ describe('charts', () => {
     const charts = m.chartsFor(['gpu0.util_pct', 'gpu0.vram_used_pct', 'gpu0.vram_used_mb', 'gpu0.temp_c', 'cpu.util_pct', 'cpu.load_1m', 'mem.used_pct', 'disk.root.used_pct', 'disk.root.free_gb']);
     assert.deepEqual(charts.map(c => c.id), ['gpu', 'temps', 'cpu', 'memory', 'disks']);
     assert.deepEqual(charts[0].sensors, ['gpu0.util_pct', 'gpu0.vram_used_pct']);
-    for (const c of charts) assert.ok(c.sensors.every(s => m.describeSensor(s)), c.id);
+    const charted = charts.flatMap(c => c.sensors);
+    for (const s of ['gpu0.vram_used_mb', 'cpu.load_1m', 'disk.root.free_gb']) assert.ok(!charted.includes(s), `${s} is charted`);
+    assert.equal(new Set(charted).size, charted.length, 'a sensor is in two charts');
   });
   test('splits a chart with more lines than it has colours', () => {
     const fans = Array.from({ length: 6 }, (_, i) => `fan.f${i}.rpm`);
