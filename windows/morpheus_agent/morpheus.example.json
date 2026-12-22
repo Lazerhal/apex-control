@@ -7,7 +7,7 @@
   "allowed_clients": ["127.0.0.1", "::1"],
   "readings_every_seconds": 60,
   "lhm_url": "http://127.0.0.1:8085/data.json",
-  "_drive_letters": "Optional: a drive's name as LibreHardwareMonitor shows it, to its letter. Without one, the name is used.",
+  "_drive_letters": "Optional: a drive's name as LibreHardwareMonitor shows it, or its id (e.g. /nvme/1, for two of the same model), to its letter. Without one, the name is used.",
   "drive_letters": {},
   "ignore_fans": [],
   "ups": true,
