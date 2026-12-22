@@ -726,13 +726,44 @@ def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):
     assert len(fake.readings) == 1 and len(fake.holds) >= 5
 
 
-def test_one_failed_renewal_never_lets_the_hold_run_out():
-    # The worst gap between two renewals with one failed call between them: each round's wait,
-    # tasklist's longest run and APEX's longest call, twice, after the renewal that worked
-    # A renewal never waits longer than CALL_SECONDS in all, however slowly APEX answers
-    call = presence.CALL_SECONDS
-    worst = 2 * (presence.EVERY_SECONDS + presence.TASKLIST_SECONDS + call) + call
-    assert worst <= presence.HOLD_MINUTES * 60 - 30  # with half a minute to spare
+def test_one_failed_renewal_never_lets_the_hold_run_out(cfg):
+    """The real presence loop on a fake clock, every step at its slowest: tasklist takes its
+    full TASKLIST_SECONDS, every call to APEX its full CALL_SECONDS, and one renewal fails."""
+    clock = {"now": 0.0}
+    renewed = []
+
+    class SlowApex(FakeApex):
+        def hold_gpu(self, game, minutes):
+            clock["now"] += presence.CALL_SECONDS
+            if len(self.holds) == 2 and not getattr(self, "failed", False):
+                self.failed = True
+                raise apex.ApexError("APEX did not answer in time")
+            self.holds.append((game, minutes))
+            renewed.append(clock["now"])
+
+    def slow_tasklist():
+        clock["now"] += presence.TASKLIST_SECONDS
+        return {"game.exe"}
+
+    class FakeWait:
+        def __init__(self):
+            self.rounds = 0
+
+        def is_set(self):
+            return self.rounds >= 8
+
+        def wait(self, seconds):
+            clock["now"] += seconds
+            self.rounds += 1
+
+    agent = Agent(cfg, apex=SlowApex(), read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=slow_tasklist)
+    agent.stopping = FakeWait()
+    agent._repeat(agent.presence_round, presence.EVERY_SECONDS, "presence")
+    assert agent.apex.failed and len(renewed) == 7
+    gaps = [b - a for a, b in zip(renewed, renewed[1:])]
+    # Each hold lasts HOLD_MINUTES from its renewal: the next one comes with half a minute spare
+    assert max(gaps) <= presence.HOLD_MINUTES * 60 - 30
 
 
 def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
