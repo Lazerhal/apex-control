@@ -23,6 +23,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scout/` — Scout: web research with sources
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
+- `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 
 ## Scout
 
@@ -395,6 +396,58 @@ The dashboard stays frozen until that round: up to 20 minutes, then about 3 more
 
 Once it has passed, add `SENTINEL_RESTART=true` to `.env`; the next round uses it. To take the root
 step back: `sudo rm /etc/polkit-1/rules.d/50-apex-sentinel.rules`.
+
+## Machine readings
+
+`src/machine/` reads the PC every minute for the Machine page, keeps the history, and tells the
+owner through Austin when something runs hot or full. It only looks: it never changes anything on
+the machine.
+
+- **From WSL, by APEX itself** (the `machine-readings` job): each GPU through `nvidia-smi` (use,
+  VRAM used and total, temperature, power, and the fan where the driver shows it), WSL's CPU use
+  and load, WSL's memory and swap, and the free space of each disk in `MACHINE_DISKS`. In WSL the
+  CPU and memory figures are WSL's own, not the whole PC's. `nvidia-smi` is looked for on the PATH
+  and then in `/usr/lib/wsl/lib`.
+- **From Windows**: CPU, board and drive temperatures, the fans, the GPU hot spot and Windows' own
+  CPU and memory use come from LibreHardwareMonitor through the Windows agent (Morpheus), which is
+  not built yet. It will send them to `POST /api/machine/readings`; the names it should use are in
+  `src/machine/windows.py`. Until then the Machine page shows the Windows source as not connected.
+
+Every reading is kept for 7 days; each hour is also kept as one row per sensor (lowest, highest,
+average) for 180 days, written by the `machine-history` job at 5 past each hour, which also
+deletes what is past its time. Ended alerts are kept for 180 days.
+
+The page reads `GET /api/machine/now` (the newest reading of each sensor, whether each source is
+sending, the open alerts), `GET /api/machine/history?sensor=gpu0.temp_c&sensor=cpu.util_pct&hours=24`
+(at most about 360 points per sensor), `GET /api/machine/alerts` and `GET /api/machine/rules`.
+
+    .venv/bin/python -m src.machine.collect     # print one round of readings; saves nothing
+
+### Alerts
+
+The rules are `RULES` in `src/machine/alerts.py`. An alert starts when a sensor's last few
+readings (one a minute) are all over the rule's limit, and is over once its last few are all at or
+under the clear level, which is a little lower:
+
+| Rule | Sensor | Starts over | Over at or under | Readings |
+| --- | --- | --- | --- | --- |
+| GPU temperature | `gpu*.temp_c` | 85°C | 78°C | 3 |
+| GPU hot spot (Windows) | `gpu*.hotspot_c` | 100°C | 90°C | 3 |
+| GPU memory | `gpu*.vram_used_pct` | 97% | 90% | 10 |
+| CPU temperature (Windows) | `cpu.temp_c` | 90°C | 80°C | 3 |
+| WSL memory | `mem.used_pct` | 95% | 85% | 5 |
+| PC memory (Windows) | `host.mem.used_pct` | 95% | 85% | 5 |
+| Disk space | `disk.*.used_pct` | 90% | 85% | 3 |
+
+Austin sends one message when an alert starts and one when it is over. Telling the owner is the
+master plan's `sentinel.monitor` action (L4), so each message is filed as an approval request of
+type `sentinel.monitor.alert`: at L4 it is approved at once, sent, and listed in the morning brief.
+While APEX is paused, or if the type has dropped to a lower level, it waits instead, and Austin's
+approval notice is the message. A message that could not be sent is tried again the next minute.
+
+`MACHINE_MONITOR=false` turns the readings off, `MACHINE_ALERTS=false` only the alerts. When
+`nvidia-smi` is there but fails, or a message can't be sent, the job counts as failed and the
+supervisor says so; the other readings are still saved.
 
 ## Grok review
 

@@ -5,6 +5,9 @@ from src.db.models import ProjectStage, ProjectType
 from src.approval_rules import (LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES,
                                 STATUSES as APPROVAL_STATUSES, TYPE_PATTERN as APPROVAL_TYPE_PATTERN)
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN
+from src.machine.sensors import (MAX_SENSOR_CHARS as MACHINE_MAX_SENSOR_CHARS,
+                                 SENSOR_PATTERN as MACHINE_SENSOR_PATTERN)
+from src.machine.windows import MAX_READINGS as MACHINE_MAX_READINGS
 import math
 import uuid
 
@@ -701,3 +704,86 @@ class CostsResponse(BaseModel):
     items: list[CostItemRow]
     services: list[CostServiceRow]
     models: list[ModelSpendRow]
+
+
+# ── Machine page (src/machine) ────────────────────────────────────
+
+MachineSensor = Annotated[str, Field(pattern=MACHINE_SENSOR_PATTERN, max_length=MACHINE_MAX_SENSOR_CHARS)]
+
+class MachineReadingNow(BaseModel):
+    sensor: str
+    value: float
+    unit: str
+    source: str
+    taken_at: datetime
+
+class MachineSourceState(BaseModel):
+    """nvidia (nvidia-smi), linux (WSL's CPU, memory and disks) or windows (the Windows agent)."""
+    source: str
+    last_seen: Optional[datetime]  # None: never, within the readings kept
+    connected: bool                # a reading within the last few minutes
+
+class MachineAlertItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: uuid.UUID
+    rule: str
+    sensor: str
+    severity: str
+    threshold: float
+    value: float  # the latest reading while it lasted
+    peak: float
+    started_at: datetime
+    ended_at: Optional[datetime]
+    ended_why: Optional[Literal["clear", "stale"]]  # back under the limit, or no readings any more
+
+class MachineNowResponse(BaseModel):
+    sensors: list[MachineReadingNow]
+    sources: list[MachineSourceState]
+    alerts: list[MachineAlertItem]  # the open ones
+
+class MachinePoint(BaseModel):
+    start: datetime
+    avg: float
+    min: float
+    max: float
+
+class MachineSeries(BaseModel):
+    sensor: str
+    unit: str
+    points: list[MachinePoint]
+
+class MachineHistoryResponse(BaseModel):
+    hours: int
+    step_seconds: int  # how long each point is
+    resolution: Literal["readings", "hourly"]  # from every reading, or from the hourly rows
+    series: list[MachineSeries]
+
+class MachineRuleItem(BaseModel):
+    id: str
+    sensors: str  # * stands for one part of the name
+    label: str
+    over: float
+    clear: float
+    minutes: int
+    severity: str
+    unit: str
+
+class MachineReadingIn(BaseModel):
+    sensor: MachineSensor
+    value: float
+
+class MachineReadingsIn(BaseModel):
+    """Readings from the Windows side (src/machine/windows.py)."""
+    source: Literal["windows"]
+    taken_at: Optional[datetime] = None
+    readings: list[MachineReadingIn] = Field(min_length=1, max_length=MACHINE_MAX_READINGS)
+
+    @field_validator("taken_at")
+    @classmethod
+    def taken_at_has_a_zone(cls, value):
+        if value is not None and value.tzinfo is None:
+            raise ValueError("taken_at needs a time zone, e.g. 2026-12-21T21:30:00Z")
+        return value
+
+class MachineReadingsStored(BaseModel):
+    stored: int

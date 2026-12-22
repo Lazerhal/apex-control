@@ -54,6 +54,16 @@ async def night_batch() -> None:
     await run_night_batch()
 
 
+async def machine_readings() -> None:
+    from src.machine.jobs import take_readings
+    await take_readings()
+
+
+async def machine_history() -> None:
+    from src.machine.jobs import keep_history
+    await keep_history()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -86,4 +96,17 @@ JOBS = (
         # After the handoffs, before the 3:00 backup. At most 6 files a project, 2 tries each
         trigger=lambda tz: CronTrigger(hour=1, minute=30, timezone=tz),
         run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
+    JobSpec(
+        id="machine-readings", name="Machine readings",
+        description="Reads the GPU, CPU, memory and disks, saves them, and starts and ends "
+                    "alerts. Off when MACHINE_MONITOR is false; no alerts when MACHINE_ALERTS is.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # A minute late is no longer this minute's reading
+        run=machine_readings, timeout_seconds=50, grace_seconds=60, module="sentinel", quiet=True),
+    JobSpec(
+        id="machine-history", name="Machine history",
+        description="Keeps each hour of machine readings as one row per sensor, and deletes "
+                    "readings, hours and ended alerts past their time.",
+        trigger=lambda tz: CronTrigger(minute=5, timezone=tz),
+        run=machine_history, timeout_seconds=300, module="sentinel", quiet=True),
 )

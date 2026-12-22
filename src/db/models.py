@@ -12,6 +12,7 @@ import enum
 from src.db.base import Base
 from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES, STATUSES as APPROVAL_STATUSES
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
+from src.machine.sensors import SOURCES as MACHINE_SOURCES
 
 
 # ── Enums ─────────────────────────────────────────────────────────
@@ -522,6 +523,70 @@ class PowerEvent(Base):
     shutdown_initiated = Column(Boolean, default=False)
     resolved_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class MachineReading(Base):
+    """One reading of one machine sensor (src/machine): gpu0.temp_c, cpu.util_pct and so on.
+    Kept for RAW_DAYS (src/machine/store.py); older ones live on as hourly figures."""
+    __tablename__ = "machine_readings"
+    __table_args__ = (
+        CheckConstraint(f"source IN {sql_list(MACHINE_SOURCES)}", name="ck_machine_readings_source"),
+        Index("idx_machine_readings_sensor_taken", "sensor", "taken_at"),
+        Index("idx_machine_readings_taken", "taken_at"),
+    )
+
+    id = Column(BigInteger, Identity(), primary_key=True)
+    taken_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    source = Column(String(20), nullable=False)
+    sensor = Column(String(100), nullable=False)
+    value = Column(Float, nullable=False)
+
+
+class MachineReadingHourly(Base):
+    """A sensor's readings in one hour: lowest, highest, average and how many. Kept for
+    HOURLY_DAYS."""
+    __tablename__ = "machine_readings_hourly"
+
+    sensor = Column(String(100), primary_key=True)
+    hour = Column(DateTime(timezone=True), primary_key=True)
+    source = Column(String(20), nullable=False)
+    min_value = Column(Float, nullable=False)
+    max_value = Column(Float, nullable=False)
+    avg_value = Column(Float, nullable=False)
+    samples = Column(Integer, nullable=False)
+
+
+class MachineAlert(Base):
+    """A sensor past an alert rule's limit (src/machine/alerts.py), from when it started until it
+    was back under the rule's clear level. At most one open alert per rule and sensor."""
+    __tablename__ = "machine_alerts"
+    __table_args__ = (
+        CheckConstraint("severity IN ('warning', 'critical')", name="ck_machine_alerts_severity"),
+        CheckConstraint("ended_why IS NULL OR ended_why IN ('clear', 'stale')",
+                        name="ck_machine_alerts_ended_why"),
+        Index("uq_machine_alerts_open", "rule", "sensor", unique=True,
+              postgresql_where=text("ended_at IS NULL")),
+        Index("idx_machine_alerts_started", "started_at"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    rule = Column(String(50), nullable=False)
+    sensor = Column(String(100), nullable=False)
+    severity = Column(String(10), nullable=False)
+    threshold = Column(Float, nullable=False)
+    # The latest reading while it lasted, and the furthest past the limit
+    value = Column(Float, nullable=False)
+    peak = Column(Float, nullable=False)
+    started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    ended_at = Column(DateTime(timezone=True))
+    # clear: back under the clear level; stale: the sensor stopped sending
+    ended_why = Column(String(10))
+    # The approval requests (sentinel.monitor.alert) that told Hunter it started and ended, and
+    # when the message went out; not yet told: tried again on the next run
+    start_request_id = Column(UUID(as_uuid=True), ForeignKey("approval_requests.id", ondelete="SET NULL"))
+    start_told_at = Column(DateTime(timezone=True))
+    end_request_id = Column(UUID(as_uuid=True), ForeignKey("approval_requests.id", ondelete="SET NULL"))
+    end_told_at = Column(DateTime(timezone=True))
 
 
 class ModelRun(Base):
