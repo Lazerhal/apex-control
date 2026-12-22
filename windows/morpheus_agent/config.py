@@ -132,6 +132,10 @@ def parse(raw: dict, key: str) -> Config:
         raise ConfigError(f"unknown settings: {', '.join(unknown)}")
     if "apex_url" not in raw:
         raise ConfigError("apex_url is missing (APEX's API, e.g. http://127.0.0.1:8001)")
+    if not isinstance(raw.get("log_dir"), str) or not raw["log_dir"].strip():
+        # Its done.json is how no approval runs twice: there is no agent without it
+        raise ConfigError("log_dir is missing: the folder for the agent's logs and done.json, "
+                          r"e.g. C:\ProgramData\APEX\Morpheus\logs")
     listen_host = raw.get("listen_host", "127.0.0.1")
     try:
         ipaddress.ip_address(listen_host)
@@ -189,7 +193,7 @@ def parse(raw: dict, key: str) -> Config:
         openrgb_port=_int(rgb, "port", 6742, 1, 65535),
         openrgb_profiles=_strings(rgb.get("profiles", []), "openrgb.profiles", CHOICE),
         games=tuple(g.lower() for g in games),
-        log_dir=raw.get("log_dir", "") if isinstance(raw.get("log_dir", ""), str) else "",
+        log_dir=raw["log_dir"],
     )
 
 

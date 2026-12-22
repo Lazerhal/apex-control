@@ -99,10 +99,16 @@ def _kind_of(node: dict) -> str | None:
 
 
 def sensors(tree: dict) -> list[dict]:
+    return scan(tree)[0]
+
+
+def scan(tree: dict) -> tuple[list[dict], list[dict]]:
     """Every sensor in the tree, each with its hardware (kind, name, a key that tells two
-    pieces of hardware with the same name apart, and its maker's part of the id, e.g.
-    gpu-nvidia), its type, its own name and its value."""
+    pieces of hardware with the same name apart, its maker's part of the id, e.g. gpu-nvidia,
+    and the hardware node it sits under), its type, its own name and its value. And every
+    piece of hardware, with or without a readable sensor."""
     found = []
+    hardware = []
     seen = [0]
 
     def walk(node, hw, group):
@@ -121,7 +127,8 @@ def sensors(tree: dict) -> list[dict]:
             sort = str(node.get("Type") or "").lower() or GROUP_TYPES.get(group) \
                 or UNIT_TYPES.get(parsed[1])
             found.append({"hardware": hw["name"], "key": key, "maker": maker, "kind": kind,
-                          "type": sort, "name": text, "value": parsed[0], "unit": parsed[1]})
+                          "node": hw["key"], "type": sort, "name": text, "value": parsed[0],
+                          "unit": parsed[1]})
             return
         node_kind = _kind_of(node)
         # A fan chip under the motherboard is still the board
@@ -135,12 +142,13 @@ def sensors(tree: dict) -> list[dict]:
                 icon = str(node.get("ImageURL") or "").rsplit("/", 1)[-1].split(".")[0].lower()
                 key, maker = f"#{seen[0]}", icon
             hw = {"name": text, "kind": node_kind, "key": key, "maker": maker}
+            hardware.append(hw)
         next_group = text.lower() if text.lower() in GROUP_TYPES else group
         for child in children:
             walk(child, hw, next_group)
 
     walk(tree, {"name": None, "kind": None, "key": None, "maker": None}, None)
-    return found
+    return found, hardware
 
 
 def _pick(items: list[dict], names: tuple[str, ...]) -> dict | None:
@@ -156,7 +164,7 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
     """The readings to send, as (sensor, value), in a steady order."""
     drive_letters = {k.lower(): slug(v) for k, v in (drive_letters or {}).items()}
     ignore = {f.lower() for f in ignore_fans}
-    all_sensors = sensors(tree)
+    all_sensors, all_hardware = scan(tree)
     out: dict[str, float] = {}
 
     def of(kind, sort, key=None):
@@ -185,12 +193,14 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
         out["board.temp_c"] = board["value"]
     # gpu0 is the NVIDIA GPU that nvidia-smi in WSL calls 0: never an integrated one. With more
     # than one NVIDIA GPU, which of them is 0 can't be told from here, so none is sent as gpu0
-    nvidia = {s["key"] for s in all_sensors if s["kind"] == "gpu" and s["maker"] in NVIDIA}
-    gpu = next(iter(nvidia)) if len(nvidia) == 1 else None
-    if gpu is not None:
-        if hotspot := _pick(of("gpu", "temperature", gpu), HOTSPOT):
+    # Counted by hardware node, read or not: a card with no readable sensor still counts
+    nvidia = [h["key"] for h in all_hardware if h["kind"] == "gpu" and h["maker"] in NVIDIA]
+    if len(nvidia) == 1:
+        gpu_sensors = [s for s in all_sensors if s["node"] == nvidia[0] and s["kind"] == "gpu"]
+        temps = [s for s in gpu_sensors if s["type"] == "temperature"]
+        if hotspot := _pick(temps, HOTSPOT):
             out["gpu0.hotspot_c"] = hotspot["value"]
-        fans = [f for f in of("gpu", "fan", gpu) if f["unit"] == "rpm"]
+        fans = [f for f in gpu_sensors if f["type"] == "fan" and f["unit"] == "rpm"]
         if fans:
             out["gpu0.fan.rpm"] = fans[0]["value"]
     # Every other fan, by its label: two with the same label get _2, _3
