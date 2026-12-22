@@ -99,7 +99,15 @@ def test_missing_choices():
         "power_plan power_saver"]
     assert modes.missing_choices(modes.MODES["normal"], {
         **ALL_CHOICES, "display_timeout": {"min": 0, "max": 5}}) == [
-        "display_timeout 15 (the agent allows up to 5)"]
+        "display_timeout 15 (the agent allows 0 to 5)"]
+    # No range, or half of one, is no permission
+    for timeout in (None, {"max": 240}, {"min": 0, "max": "240"}):
+        assert modes.missing_choices(modes.MODES["normal"], {
+            **ALL_CHOICES, "display_timeout": timeout}) == [
+            "display_timeout 15 (the agent lists no range)"]
+    assert modes.missing_choices(modes.MODES["normal"], {
+        k: v for k, v in ALL_CHOICES.items() if k != "display_timeout"}) == [
+        "display_timeout 15 (the agent lists no range)"]
 
 
 # ── Asking for a mode ─────────────────────────────────────────────

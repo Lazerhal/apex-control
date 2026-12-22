@@ -76,10 +76,14 @@ def missing_choices(mode: Mode, choices: dict | None) -> list[str]:
     for step in mode.steps():
         allowed = choices.get(step["action"])
         if step["action"] == "display_timeout":
-            if isinstance(allowed, dict) and isinstance(allowed.get("max"), int) \
-                    and step["value"] > allowed["max"]:
-                missing.append(f"display_timeout {step['value']} (the agent allows up to "
-                               f"{allowed['max']})")
+            # Allowed only inside a range the agent states; no range means it takes none
+            low = allowed.get("min") if isinstance(allowed, dict) else None
+            high = allowed.get("max") if isinstance(allowed, dict) else None
+            if not (isinstance(low, int) and isinstance(high, int)):
+                missing.append(f"display_timeout {step['value']} (the agent lists no range)")
+            elif not low <= step["value"] <= high:
+                missing.append(f"display_timeout {step['value']} (the agent allows {low} to "
+                               f"{high})")
         elif not isinstance(allowed, list) or step["value"] not in allowed:
             missing.append(f"{step['action']} {step['value']}")
     return missing
