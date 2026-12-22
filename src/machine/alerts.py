@@ -192,7 +192,8 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
                 if highest is not None:
                     alert.peak = max(alert.peak, highest)
                     # And its last figure is the last reading it sent, as the end message says
-                    alert.value = await store.last_value(db, alert.sensor)
+                    # (the one the silence was judged by, not one saved since)
+                    alert.value = await store.last_value(db, alert.sensor, alert.started_at, last)
                 alert.ended_at, alert.ended_why = moment, "stale"
                 ended.append(alert)
     await db.commit()
@@ -315,9 +316,9 @@ async def tell_all(db: AsyncSession) -> int:
                 # not come after the recovery
                 # Read again under the lock: Hunter may have decided on it since the look above
                 start = await _request(db, alert.start_request_id, lock=True)
-                # One whose notice already went out stays as it is: Hunter has it, and it
-                # expires on its own
-                if (start is not None and start.status in approval_rules.OPEN
+                # Only one still waiting for its notice. One whose notice went out, or that
+                # Hunter began confirming, stays as it is: he has seen it, and it expires
+                if (start is not None and start.status == "pending"
                         and start.telegram_message_id is None):
                     await approvals.cancel(db, start, REQUESTED_BY)
             alert.start_told_at = moment  # told by its notice, or never: the end message follows

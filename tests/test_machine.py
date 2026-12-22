@@ -556,6 +556,22 @@ async def test_an_end_leaves_a_start_whose_notice_went_out(session, db, sent):
     assert rows == [("start", "pending"), ("end", "pending")]
 
 
+async def test_an_end_leaves_a_start_being_confirmed(session, db, sent):
+    from src import approvals
+    await approvals.set_paused(session, True, "test")
+    await series(db, "mem.used_pct", [96] * 5, source="linux")
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)
+    await db.execute("update approval_requests set status = 'awaiting_confirm'")  # on the dashboard
+    await db.execute("delete from machine_readings")
+    await series(db, "mem.used_pct", [50] * 5, source="linux")
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)
+    rows = [tuple(r) for r in await db.fetch(
+        "select proposed_action->>'message', status from approval_requests order by number")]
+    assert rows == [("start", "awaiting_confirm"), ("end", "pending")]
+
+
 async def test_an_end_never_told_is_given_up_after_a_day(session, db, sent):
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
                      "started_at, ended_at) values (gen_random_uuid(), 'gpu_temp', 'gpu0.temp_c', "

@@ -12,7 +12,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
 )
-from src import log_safety
+from src import approval_rules, log_safety
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 
@@ -819,10 +819,14 @@ async def notify_one(bot, watch: ApprovalWatch, req: dict) -> None:
         fresh = await api_json("GET", f"/api/approvals/{req['id']}", "check the request")
     except ApiProblem:
         return  # tried again on the next poll
-    if fresh.get("status") != "pending" or fresh.get("telegram_message_id") is not None:
+    status = fresh.get("status")
+    if fresh.get("telegram_message_id") is not None or status not in approval_rules.OPEN:
+        # Told already, or decided or withdrawn: never needs a notice from this process
         watch.sent.add(req["id"])
         watch.attempts.pop(req["id"], None)
         return
+    if status != "pending":
+        return  # being confirmed now: looked at again if it comes back to the list
     try:
         sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
                                       disable_web_page_preview=True)
