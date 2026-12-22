@@ -179,6 +179,37 @@ async def test_every_pr_given_up_on_is_named(fakes, monkeypatch):
         await auto.review_new_commits(clock)
 
 
+async def test_a_review_cut_off_by_the_job_limit_uses_no_try(fakes, monkeypatch):
+    import asyncio
+    fakes.github(open=[listed()])
+    clock = Clock()
+
+    async def cut_off(number, settled):
+        raise asyncio.CancelledError
+    monkeypatch.setattr(auto, "review", cut_off)
+    assert await auto.review_new_commits(clock) == []
+    clock.now += SETTLE
+    with pytest.raises(asyncio.CancelledError):
+        await auto.review_new_commits(clock)
+    assert auto._tries[(39, SHA)] == 0
+
+
+async def test_a_pr_given_up_on_is_named_when_a_later_step_fails(fakes, monkeypatch):
+    fakes.github(open=[listed(number=n) for n in (39, 40, 41)])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(clock, failing={39, 40}))
+    assert len(await run_twice(clock)) == 1  # 39's and 40's first tries fail, 41 is reviewed
+
+    async def has_review(number, commit):
+        if number == 40:
+            raise ReviewError("gh: 502")
+        return False
+    monkeypatch.setattr(auto, "has_review", has_review)
+    clock.now += SETTLE  # 39's last try fails, then reading #40's comments does
+    with pytest.raises(ReviewError, match=r"PR #39 .*then ReviewError: gh: 502"):
+        await auto.review_new_commits(clock)
+
+
 def test_the_job_outlasts_the_longest_last_review():
     from src.scheduler.jobs import JOBS
     job = next(job for job in JOBS if job.id == "grok-review")
