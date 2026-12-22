@@ -159,7 +159,8 @@ async def request(db: AsyncSession, action: str, value: Any, *, requested_by: st
         requested_by=requested_by, proposed_action={"action": action, "value": value},
         expires_in_minutes=EXPIRES_MINUTES, automatic=automatic)
     if req.status == "approved":
-        await carry_out(db, req.id, transport=transport)
+        # Behind any approved request still waiting, never ahead of it (a mode halfway)
+        await carry_out_approved(db, transport=transport)
         await db.refresh(req)
     return req
 

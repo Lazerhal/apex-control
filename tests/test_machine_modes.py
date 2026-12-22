@@ -202,6 +202,22 @@ async def test_a_later_request_never_overtakes_a_mode_switched_halfway(client, a
     assert (state["current"]["key"], state["waiting"]) == (second, None)
 
 
+async def test_an_automatic_single_action_waits_behind_a_mode_switched_halfway(client, agent, db):
+    agent.busy = "display_timeout"
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["waiting"] == 1
+    agent.busy = None
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        # An L4 change filed now runs only after the mode before it, never between its steps
+        req = await morpheus.request(session, "power_plan", "high_performance",
+                                     requested_by="test", scheduled=True)
+    assert (req.status, req.outcome) == ("approved", "ok")
+    assert agent.posted()[2:] == [("power_plan", "balanced"), ("display_timeout", 15),
+                                  ("power_plan", "high_performance")]
+
+
 async def test_after_a_failure_modes_are_suggestions_until_promoted(client, agent, bot):
     agent.refuse = "display_timeout"
     key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
