@@ -245,10 +245,11 @@ async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str,
         await db.commit()
         request_id = req.id
     req = await _request(db, request_id)
-    if req is not None and req.status in ("expired", "cancelled") and req.telegram_message_id:
-        pass  # Austin's notice went out before it ended: told, nothing to file again
-    elif req is None or req.status in ("expired", "cancelled"):
-        # Gone, or ended before it reached Hunter: filed again, once
+    if req is not None and (req.status == "cancelled"
+                            or (req.status == "expired" and req.telegram_message_id)):
+        pass  # someone cancelled it, or Austin's notice went out before it expired: final
+    elif req is None or req.status == "expired":
+        # Gone, or expired before it reached Hunter: filed again, once
         setattr(alert, f"{which}_request_id", None)
         await db.commit()
         return await tell(db, alert, which, text, refile=False) if refile else FAILED
@@ -307,6 +308,13 @@ async def tell_all(db: AsyncSession) -> int:
                 unsent += result == FAILED
                 continue
         if alert.start_told_at is None:
+            if alert.start_request_id is not None:
+                # Its start still waits for Austin's notice: withdrawn, so "over the limit" does
+                # not come after the recovery
+                start = (await db.execute(select(ApprovalRequest).where(
+                    ApprovalRequest.id == alert.start_request_id).with_for_update())).scalar_one_or_none()
+                if start is not None and start.status in approval_rules.OPEN:
+                    await approvals.cancel(db, start, REQUESTED_BY)
             alert.start_told_at = moment  # never told: the end message says it all
         if await tell(db, alert, "end", end_text(rule, alert)) == FAILED:
             unsent += 1

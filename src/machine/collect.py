@@ -197,6 +197,8 @@ def disk_name(path: str) -> str:
     """The disk's part of its sensor names: "/" is root, "/mnt/f" is mnt_f. Kept short, so a long
     path still fits the sensor column."""
     name = slug(path)
+    if name == "root" and path != "/":
+        name = "root_dir"  # /root, not the root of the disk
     if len(name) > DISK_NAME_CHARS:
         digest = hashlib.sha256(path.encode()).hexdigest()[:8]
         name = f"{name[:DISK_NAME_CHARS - 9].rstrip('_')}_{digest}"
