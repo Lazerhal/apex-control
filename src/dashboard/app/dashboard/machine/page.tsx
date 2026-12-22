@@ -142,6 +142,8 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
     <Section title="Mode" note={<>The PC&apos;s power plan and display, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. Fans and lights join the modes later.</>}>
       {!state ? <Empty>{error ?? 'Loading...'}</Empty> : (
         <>
+          {/* A later load that failed: the last state stays, marked as possibly old */}
+          {error && <p role="alert" style={{ fontSize: '12px', color: 'var(--danger)', margin: '0 0 8px' }}>{error} This is what it showed last.</p>}
           <div style={{ fontSize: '13px', marginBottom: '10px', color: 'var(--text-secondary)' }}>
             {state.current
               ? <>Last switched to <b>{state.current.label}</b> ({state.current.key}{state.current.at ? `, ${ago(state.current.at, loadedAt)}` : ''})</>

@@ -195,7 +195,8 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
         requested_by=requested_by, proposed_action={"mode": mode.name, "steps": steps},
         expires_in_minutes=EXPIRES_MINUTES, automatic=automatic)
     if req.status == "approved":
-        await carry_out(db, req.id, transport=transport)
+        # Behind any approved request still waiting, never ahead of it
+        await carry_out_approved(db, transport=transport)
         await db.refresh(req)
     return req
 
@@ -222,7 +223,9 @@ async def last_mode(db: AsyncSession) -> dict[str, Any]:
                                                   ApprovalRequest.proposed_action.has_key("mode"))
     done = (await db.scalars(mode_requests.where(ApprovalRequest.outcome == "ok")
                              .order_by(ApprovalRequest.outcome_at.desc()).limit(1))).first()
+    # An L1 request is only a suggestion: APEX never carries it out, so it waits for nothing
     waiting = (await db.scalars(mode_requests.where(
+        ApprovalRequest.level != "L1",
         (ApprovalRequest.status.in_(rules.OPEN))
         | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
         .order_by(ApprovalRequest.created_at.desc()).limit(1))).first()
@@ -358,7 +361,10 @@ def main() -> None:
 
 
 async def carry_out_approved(db: AsyncSession, transport=None) -> dict[str, int]:
-    """Every approved Morpheus request without an outcome: what the morpheus-actions job runs."""
+    """Every approved Morpheus request without an outcome, oldest approval first: what the
+    morpheus-actions job runs. One that has to wait (the agent busy or down, or another round
+    on it) stops the round, so no later request overtakes it: a mode switched halfway is never
+    mixed with one approved after it."""
     ids = (await db.scalars(
         select(ApprovalRequest.id).where(ApprovalRequest.type.in_(KINDS),
                                          ApprovalRequest.status == "approved",
@@ -367,9 +373,12 @@ async def carry_out_approved(db: AsyncSession, transport=None) -> dict[str, int]
         .order_by(ApprovalRequest.responded_at))).all()
     await db.commit()
     counts = {"ok": 0, "failed": 0, "waiting": 0}
-    for request_id in ids:
+    for done, request_id in enumerate(ids):
         outcome = await carry_out(db, request_id, transport=transport)
-        counts[outcome or "waiting"] += 1
+        if outcome is None:
+            counts["waiting"] += len(ids) - done
+            break
+        counts[outcome] += 1
     return counts
 
 

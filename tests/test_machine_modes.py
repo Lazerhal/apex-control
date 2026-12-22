@@ -185,6 +185,39 @@ async def test_a_busy_agent_halfway_gets_every_step_again(client, agent, db):
                               ("power_plan", "balanced"), ("display_timeout", 15)]
 
 
+async def test_a_later_request_never_overtakes_a_mode_switched_halfway(client, agent, db):
+    agent.busy = "display_timeout"
+    first = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    second = (await client.post("/api/machine/mode", json={"mode": "high_performance"})).json()["key"]
+    await approve(client, first)
+    await approve(client, second)
+    assert await carry_out() == {"ok": 0, "failed": 0, "waiting": 2}
+    # The display step was answered "busy", and the second mode waits behind the first
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 15)]
+    agent.busy = None
+    assert (await carry_out())["ok"] == 2
+    assert agent.posted()[2:] == [("power_plan", "balanced"), ("display_timeout", 15),
+                                  ("power_plan", "high_performance"), ("display_timeout", 30)]
+    state = (await client.get("/api/machine/modes")).json()
+    assert (state["current"]["key"], state["waiting"]) == (second, None)
+
+
+async def test_after_a_failure_modes_are_suggestions_until_promoted(client, agent, bot):
+    agent.refuse = "display_timeout"
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    agent.refuse = None
+    reply = await send(bot, "/mode quiet")
+    assert "is only a suggestion (L1)" in reply and "/promote machine.mode" in reply
+    # An L1 request waits for nothing, approved or not
+    assert (await client.get("/api/machine/modes")).json()["waiting"] is None
+    res = await client.post("/api/approvals/levels/machine.mode/promote")
+    assert res.status_code == 200, res.text
+    filed = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()
+    assert (filed["level"], filed["status"]) == ("L2", "pending")
+
+
 @pytest.mark.parametrize("proposed", [
     {"mode": "normal", "steps": [{"action": "power_plan", "value": "high_performance"}]},
     {"mode": "turbo", "steps": []},

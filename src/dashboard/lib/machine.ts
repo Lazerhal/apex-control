@@ -91,6 +91,8 @@ export function modeFiledNote(label: string, filed: ModeFiled): string {
     if (filed.outcome === 'failed') return `The switch to ${label} failed (${filed.key}).`;
     return `${filed.key} approved: ${label} runs within a minute.`;
   }
+  // After a failure the type drops to L1, where APEX only suggests and never switches
+  if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): mode switches dropped to L1 after a failure, so APEX won't switch to ${label}. /promote machine.mode in Austin lets it switch again.`;
   return `Asked for ${label}: ${filed.key} waits for your OK on the Approvals page or with /approve ${filed.key} in Austin. It runs within a minute of the OK.`;
 }
 

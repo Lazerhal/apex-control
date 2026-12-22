@@ -774,6 +774,11 @@ def mode_filed_reply(label: str, filed: dict) -> str:
         if filed.get("outcome") == "failed":
             return f"The switch to {label} mode failed ({key}). /approvals has the details."
         return f"{key} approved: the switch to {label} mode runs within a minute."
+    if filed["level"] == "L1":
+        # After a failure the type drops to L1, where APEX only suggests and never acts
+        return (f"{key} is only a suggestion (L1): mode switches dropped to L1 after a failure, "
+                f"so APEX won't switch to {label} mode. /promote machine.mode lets it switch "
+                f"again.")
     return (f"Asked for {label} mode: {key} ({filed['level']}). /approve {key} to switch; it runs "
             f"within a minute of your OK.")
 

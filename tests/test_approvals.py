@@ -583,6 +583,15 @@ async def test_a_type_outside_the_table_cannot_be_promoted(client, db):
     assert res.status_code == 409 and "not in the master plan's table" in res.json()["detail"]
 
 
+async def test_a_type_outside_the_table_dropped_to_l1_goes_back_to_the_default_only(client, db):
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('custom.thing', 'L1', 0)")
+    res = await client.post(f"{URL}/levels/custom.thing/promote")
+    assert res.status_code == 200, res.text
+    assert await db.fetchval("select level from action_levels where type = 'custom.thing'") == "L2"
+    res = await client.post(f"{URL}/levels/custom.thing/promote")
+    assert res.status_code == 409 and "not in the master plan's table" in res.json()["detail"]
+
+
 async def test_only_approved_requests_have_an_outcome(client):
     req = await file(client)
     res = await client.post(f"{URL}/{req['key']}/outcome", json={"outcome": "ok"})

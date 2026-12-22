@@ -302,6 +302,10 @@ describe('machine modes', () => {
     assert.equal(m.modeFiledNote('Normal', { ...filed, status: 'approved', outcome: 'ok' }), 'Switched to Normal (A-7).');
     assert.equal(m.modeFiledNote('Normal', { ...filed, status: 'approved', outcome: 'failed' }), 'The switch to Normal failed (A-7).');
     assert.equal(m.modeFiledNote('Normal', { ...filed, status: 'approved' }), 'A-7 approved: Normal runs within a minute.');
+    // At L1 nothing runs: no promise that it will
+    const l1 = m.modeFiledNote('Normal', { ...filed, level: 'L1' });
+    assert.match(l1, /only a suggestion \(L1\)/);
+    assert.doesNotMatch(l1, /runs within/);
   });
   test('has a label for every action a mode may use', () => {
     // The steps modes.py may build: never the raw action name on the page
