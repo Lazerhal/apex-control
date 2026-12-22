@@ -21,13 +21,14 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src.config import get_settings
+from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
 from src.machine.modes import MODES, Mode
 
@@ -56,6 +57,11 @@ TIMEOUT = httpx.Timeout(60, connect=5)
 HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
+# The agent ran it, or refused this action or value: the only answers that count for or
+# against machine.control's level (422 its settings refused it, 502 it failed)
+REFUSED_STATUSES = frozenset({422, 502})
+# The agent may have started it and can't say how it went: not run again, not counted
+UNSURE_STATUSES = frozenset({409, 500})
 
 
 class AgentError(Exception):
@@ -64,6 +70,11 @@ class AgentError(Exception):
 
 class AgentRefused(Exception):
     """The agent answered with a refusal or a failure: the request failed."""
+
+
+class AgentUnsure(AgentRefused):
+    """The agent had started this approval and restarted before it could tell how it went
+    (its 409): it won't run it again, and nobody knows whether it happened."""
 
 
 def configured() -> bool:
@@ -77,9 +88,17 @@ async def call(method: str, path: str, body: dict | None = None,
     settings = get_settings()
     if not settings.apex_morpheus_key:
         raise AgentError("APEX_MORPHEUS_KEY is not set, so APEX does not call Morpheus")
+    if not agent_host_is_local(urlsplit(settings.morpheus_url).hostname):
+        # The settings only check that the host can be this PC; WSL's gateway can move, so
+        # whether it is this PC now is checked here: the key never goes elsewhere
+        raise AgentError(f"MORPHEUS_URL ({settings.morpheus_url}) is no longer this PC's "
+                         "loopback or the Windows host on WSL's network, so APEX didn't call it")
     try:
         async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=timeout,
-                                     transport=transport, follow_redirects=False) as client:
+                                     transport=transport, follow_redirects=False,
+                                     # Straight to the agent: an HTTP(S)_PROXY in APEX's
+                                     # environment would otherwise get the key
+                                     trust_env=False) as client:
             res = await client.request(method, path, json=body,
                                        headers={"X-Morpheus-Key": settings.apex_morpheus_key})
     except httpx.HTTPError as e:
@@ -92,12 +111,22 @@ async def call(method: str, path: str, body: dict | None = None,
     if not isinstance(data, dict):
         data = {}
     why = str(data.get("refused") or data.get("failed") or f"status {res.status_code}")[:300]
-    if res.status_code in RETRY_STATUSES:
+    status_code = res.status_code
+    if 200 <= status_code < 300:
+        return data
+    if status_code < 400:
+        # Redirects aren't followed (the key would go along): not the agent's answer
+        raise AgentError(f"Morpheus didn't take the call (status {status_code})")
+    if status_code in RETRY_STATUSES:
         # Busy with another action, or not ready: not this action's failure, so try again
         raise AgentError(f"Morpheus is busy: {why}")
-    if res.status_code >= 400:
+    if status_code in UNSURE_STATUSES:
+        raise AgentUnsure(f"Morpheus: {why}")
+    if status_code in REFUSED_STATUSES:
         raise AgentRefused(f"Morpheus: {why}")
-    return data
+    # 401 (key), 403 (address), 404, 400…: the call itself wasn't taken, which says nothing
+    # about the action, so it isn't counted: it waits, and is given up after CARRY_OUT_WITHIN
+    raise AgentError(f"Morpheus didn't take the call (status {status_code}): {why}")
 
 
 async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
@@ -107,6 +136,9 @@ async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str,
                 "error": "APEX_MORPHEUS_KEY is not set"}
     try:
         data = await call("GET", "/health", transport=transport, timeout=HEALTH_TIMEOUT)
+        if data.get("ok") is not True:
+            # Something answers there, but not as Morpheus does
+            raise AgentError(f"what answers at {get_settings().morpheus_url} isn't Morpheus")
     except (AgentError, AgentRefused) as e:
         return {"configured": True, "reachable": False, "version": None, "choices": None,
                 "error": str(e)}
@@ -118,12 +150,18 @@ def value_problem(choices: Any, action: str, value: Any) -> str | None:
     """Why the agent would refuse this value, by the choices its /health lists; None when it
     would take it, or when it lists nothing for the action (an older agent: it still checks)."""
     allowed = choices.get(action) if isinstance(choices, dict) else None
-    if isinstance(allowed, list):
+    if isinstance(choices, dict) and action in choices and allowed is None:
+        # Listed with no choices (ups_status): it takes no value at all
+        if value is not None:
+            return f"{action} takes no value"
+    elif isinstance(allowed, list):
         if value not in allowed:
             return f"{action} must be one of: {', '.join(map(str, allowed)) or 'none set'}"
     elif isinstance(allowed, dict) and action == "display_timeout":
         low, high = allowed.get("min", 0), allowed.get("max")
-        if not isinstance(value, int) or value < low or (isinstance(high, int) and value > high):
+        # bool is an int to Python, but true/false are no minutes (the agent refuses them too)
+        if not isinstance(value, int) or isinstance(value, bool) or value < low \
+                or (isinstance(high, int) and value > high):
             return f"display_timeout must be {low} to {high} minutes"
     return None
 
@@ -264,15 +302,19 @@ def _open(request_id):
                    ApprovalRequest.status == "approved", ApprovalRequest.outcome.is_(None)))
 
 
-async def _record(db: AsyncSession, request_id, outcome: str) -> str | None:
+async def _record(db: AsyncSession, request_id, outcome: str, counts: bool = True,
+                  note: str | None = None) -> str | None:
     """Stores the outcome, the row held only for that: unless Hunter or anyone else gave it one
-    meanwhile."""
+    meanwhile. An outcome that doesn't count comes with a note for Hunter, and so does a UPS
+    read (what it found)."""
     from src import approvals
     req = (await db.execute(_open(request_id).with_for_update())).scalar_one_or_none()
     if req is None:
         await db.rollback()
         return None
-    await approvals.record_outcome(db, req, outcome, "morpheus")
+    await approvals.record_outcome(db, req, outcome, "morpheus", counts=counts)
+    if note:
+        await approvals.tell_owner(note if counts else f"{note} {req.type} keeps its level.")
     return outcome
 
 
@@ -295,25 +337,83 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
     steps = _steps(proposed)
     late = req.responded_at is not None and approvals.now() - req.responded_at > CARRY_OUT_WITHIN
-    if steps is None or late:
-        logger.warning("%s not carried out: %s", rules.key(req.number),
-                       "too late" if late else "not a Morpheus action")
-        return await _record(db, request_id, "failed")
+    name = rules.key(req.number)
+    # Only a try the agent answered counts for or against the type's level: a request never
+    # tried, or one whose result nobody knows, records "failed" without dropping it, so one of
+    # them can't stop every later action or mode
+    if steps is None:
+        logger.warning("%s not carried out: not a Morpheus action or mode", name)
+        return await _record(db, request_id, "failed", counts=False,
+                             note=f"{name} ({req.title}) was not carried out: it isn't a "
+                                  "Morpheus action or one of the machine modes as they stand.")
+    if late:
+        # An earlier try may have reached the agent and only its answer been lost, so this
+        # can't say the action didn't happen
+        minutes = int(CARRY_OUT_WITHIN.total_seconds() // 60)
+        logger.warning("%s given up: no answer from Morpheus within %s minutes", name, minutes)
+        return await _record(db, request_id, "failed", counts=False, note=(
+            f"{name} ({req.title}): APEX couldn't confirm it within {minutes} minutes of the OK "
+            "(Morpheus didn't answer, or didn't take the call: APEX's log says which), so it "
+            "won't be tried again. It may or may not have happened: check the PC before filing "
+            "it again."))
+    # Filed through /api/approvals, it skipped request()'s check of the value: a value the agent
+    # would refuse is never sent, and isn't counted (nothing was tried)
+    state = await status(transport=transport)
+    if not state["reachable"]:
+        # Nothing confirmed as Morpheus answers there: the action isn't sent (with the key) to
+        # whatever does. It waits, and is given up uncounted after CARRY_OUT_WITHIN
+        logger.warning("%s waits: %s", name, state["error"])
+        return None
+    problems = [p for s in steps if (p := value_problem(state["choices"], s["action"], s["value"]))]
+    if problems:
+        logger.warning("%s not carried out: %s", name, "; ".join(problems))
+        return await _record(db, request_id, "failed", counts=False,
+                             note=f"{name} ({req.title}) was not carried out: "
+                                  f"{'; '.join(problems)}.")
+    note = None
     try:
         # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
-        # next round does them all again; a refusal stops the rest, and the steps before it stay
+        # next round does them all again (the agent answers a step it already did from its own
+        # record); a refusal stops the rest, and the steps before it stay
         for step in steps:
-            await call("POST", "/actions", {"action": step["action"], "value": step["value"],
-                                            "request": rules.key(req.number)}, transport=transport)
+            answer = await call("POST", "/actions", {"action": step["action"],
+                                                     "value": step["value"], "request": name},
+                                transport=transport)
+            if answer.get("done") is not True:
+                # A 2xx that doesn't say done isn't the agent's answer: nobody knows what happened
+                raise AgentUnsure(f"the answer at {get_settings().morpheus_url} didn't say it "
+                                  "was done")
+            if step["action"] == "ups_status":
+                note = f"{name}: {ups_summary(answer.get('ups'))}"
         outcome = "ok"
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
-        logger.warning("%s waits: %s", rules.key(req.number), e)
+        logger.warning("%s waits: %s", name, e)
         return None
+    except AgentUnsure as e:
+        logger.warning("%s: %s", name, e)
+        return await _record(db, request_id, "failed", counts=False, note=(
+            f"{name} ({req.title}): Morpheus was cut short while carrying it out (it restarted, "
+            "or hit an error: see its log), so it may or may not have happened, and it won't be "
+            "tried again. Check the PC, and file it again if it didn't happen."))
     except AgentRefused as e:
-        logger.warning("%s failed: %s", rules.key(req.number), e)
+        logger.warning("%s failed: %s", name, e)
         outcome = "failed"
-    return await _record(db, request_id, outcome)
+    return await _record(db, request_id, outcome, note=note)
+
+
+def ups_summary(ups: Any) -> str:
+    """The UPS's state from the agent's answer to ups_status, in a line for Hunter."""
+    if not isinstance(ups, dict):
+        return "the agent sees no UPS (Windows reports no battery)"
+    on_battery = ups.get("on_battery")
+    parts = ["on battery" if on_battery else "on mains power" if on_battery is False
+             else "power source unknown"]
+    if isinstance(ups.get("charge_pct"), (int, float)):
+        parts.append(f"{ups['charge_pct']:.0f}% charged")
+    if isinstance(ups.get("runtime_min"), (int, float)):
+        parts.append(f"about {ups['runtime_min']:.0f} minutes of runtime")
+    return "UPS " + ", ".join(parts) + "."
 
 
 async def _cli(args) -> int:

@@ -24,6 +24,8 @@ from .actions import ALLOWED, Failed, Refused, Runner, check, choices
 from .config import Config
 
 MAX_BODY = 4096
+# The longest the agent waits on one read from a caller (a stalled client is cut off)
+READ_SECONDS = 10
 # How long a request waits for the action before it. Then it gets 503, and APEX tries again
 LOCK_WAIT = 5
 # How long the agent remembers an approval it started or did, so a repeat is never run twice
@@ -78,8 +80,9 @@ class Done:
                               and v.get("state") in ("started", "done", "failed")
                               and isinstance(v.get("at"), (int, float))}
             except (OSError, ValueError, UnicodeDecodeError) as e:
+                # Read once, at start: a fixed file takes effect when the service restarts
                 self.broken = (f"{path} can't be read ({type(e).__name__}); no action runs until "
-                               "it is fixed or deleted")
+                               "it is fixed or deleted and the ApexMorpheus service restarted")
                 logger.error(self.broken)
         self._drop_old()
 
@@ -125,6 +128,9 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
     class Handler(BaseHTTPRequestHandler):
         server_version = "apex-morpheus"
         sys_version = ""
+        # A client that connects and then stalls gives its thread up after this many seconds
+        # (the request line, headers and body), not never
+        timeout = READ_SECONDS
 
         def log_message(self, fmt, *args):  # the actions log says what matters
             pass
@@ -188,8 +194,15 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
             try:
                 plan = check(cfg, action, value)
             except Refused as e:
+                # 422: this action or value was refused. 403 stays for "not from an allowed
+                # address", which says nothing about the action (APEX counts only this one)
                 self._record("refused", action, value, request, str(e))
-                return self._answer(403, {"refused": str(e)})
+                return self._answer(422, {"refused": str(e)})
+            if action != "ups_status" and done.broken:
+                # A request without its approval key would skip the record: nothing that
+                # changes the PC runs while the record can't be read (a UPS read changes nothing)
+                self._record("failed", action, value, request, f"not run: {done.broken}")
+                return self._answer(503, {"failed": f"not run: {done.broken}"})
             if not lock.acquire(timeout=LOCK_WAIT):
                 self._record("failed", action, value, request, "another action is still running")
                 return self._answer(503, {"failed": "another action is still running"})
@@ -239,6 +252,8 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 self._record("failed", action, value, request, str(e))
                 return self._answer(502, {"failed": str(e)})
             except Exception as e:  # never the whole server
+                # It may have changed something before it broke, so it stays "started": a repeat
+                # is not run, and APEX counts a 500 as unknown, not as the action's failure
                 logger.exception("Action %s went wrong", action)
                 self._record("failed", action, value, request, type(e).__name__)
                 return self._answer(500, {"failed": "the agent hit an error (see its log)"})

@@ -10,7 +10,7 @@ What it does:
   LibreHardwareMonitor, plus the UPS's battery state, sent to `POST /api/machine/readings`. They
   show on the Machine page and feed the alert rules (`src/machine/alerts.py`).
 - **Gaming hold:** while a program from its `games` list runs, it holds the GPU (`gaming`, 3
-  minutes, renewed every minute), so the GPU broker keeps local model work off the GPU.
+  minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
   switch the power plan, set the display timeout, switch the Fan Control config, load an OpenRGB
   profile, report the UPS's state. Anything else is refused and written to `actions.log`.
@@ -47,7 +47,7 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    ```powershell
    winget install -e --id Python.Python.3.12 --scope machine
    py -3.12 -m pip install pywin32==311
-   py -3.12 -m pywin32_postinstall -install
+   py -3.12 -m win32.scripts.pywin32_postinstall -install
    ```
 
 3. **LibreHardwareMonitor.** Download the latest release from
@@ -101,8 +101,9 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    ```
 
    Its logs: `C:\ProgramData\APEX\Morpheus\logs\agent.log` and `actions.log` (beside them,
-   `done.json` remembers the last hour's approvals, so none runs twice). If it can't start,
-   Event Viewer (Windows Logs > Application, source ApexMorpheus) says why.
+   `done.json` remembers the last hour's approvals, so none runs twice; if `agent.log` says it
+   can't be read, delete it and restart the service, since it is read only at start). If the
+   service can't start, Event Viewer (Windows Logs > Application, source ApexMorpheus) says why.
 
 8. **Can APEX reach it?** In WSL:
 
@@ -116,21 +117,23 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    - **Mirrored networking (simplest, Windows 11 22H2 or later):** add `networkingMode=mirrored`
      under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` (this restarts every
      APEX service). Nothing else changes.
-   - **Stay on NAT:** in WSL, `ip route show default` gives the Windows host's address (the
+   - **Stay on NAT:** in WSL, `ip route show default dev eth0` gives the Windows host's address (the
      `via` one, e.g. 172.24.16.1) and `ip -4 addr show eth0` gives WSL's own network (e.g.
      172.24.18.5/20, so 172.24.16.0/20). In `morpheus.json` set `"listen_host"` to the Windows
      host's address and add WSL's network to `"allowed_clients"` (the agent refuses any other
      caller). In APEX's `.env` set `MORPHEUS_URL=http://<that address>:8766`; APEX takes only
-     loopback or WSL's current gateway, so the key never goes elsewhere. Let the port through
-     Windows' firewall for WSL only, in an admin PowerShell:
+     loopback or WSL's current gateway, so the key never goes elsewhere. `"apex_url"` stays
+     `http://127.0.0.1:8001` (Windows reaches WSL on localhost either way, and the agent takes
+     no other address for APEX). Let the port through Windows' firewall for WSL's network only
+     (the one from `ip -4 addr show eth0`, here 172.24.16.0/20), in an admin PowerShell:
 
      ```powershell
-     New-NetFirewallRule -DisplayName "APEX Morpheus (WSL)" -Direction Inbound -Protocol TCP -LocalPort 8766 -RemoteAddress 172.16.0.0/12 -Action Allow
+     New-NetFirewallRule -DisplayName "APEX Morpheus (WSL)" -Direction Inbound -Protocol TCP -LocalPort 8766 -RemoteAddress 172.24.16.0/20 -Action Allow
      ```
 
      Restart the service and `sudo systemctl restart apex-api`, then run the curl above with
      the new address. NAT's addresses can change when Windows restarts; if APEX stops reaching
-     the agent after a restart, redo these three settings (or switch to mirrored).
+     the agent after a restart, redo these settings and the firewall rule (or switch to mirrored).
 
 9. **Try one action** from WSL:
 

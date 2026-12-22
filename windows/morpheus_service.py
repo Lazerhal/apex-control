@@ -45,6 +45,9 @@ class MorpheusService(win32serviceutil.ServiceFramework):
             self.agent.stop()
 
     def SvcDoRun(self):
+        # pywin32's SvcRun already reports RUNNING before it calls this; said again here so the
+        # service never depends on that (a repeated report is harmless)
+        self.ReportServiceStatus(win32service.SERVICE_RUNNING)
         try:
             cfg = load(config_path(None))
         except ConfigError as e:

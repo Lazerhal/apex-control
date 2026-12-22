@@ -69,9 +69,16 @@ def test_the_example_settings_file_is_valid():
     ({"games": ["notepad"]}, "games"),
     ({"listen_port": 80}, "listen_port"),
     ({"listen_host": "localhost"}, "listen_host"),
+    ({"listen_host": "0.0.0.0"}, "not 0.0.0.0"),
+    ({"listen_host": "::"}, "not 0.0.0.0"),
     ({"allowed_clients": ["nowhere"]}, "allowed_clients"),
     ({"fan_control": {"exe": "x.exe", "configs": {"quiet": "C:/fan.txt"}}}, ".json"),
     ({"apex_url": "ftp://apex"}, "apex_url"),
+    # Every call to APEX carries the key: it never goes to another machine
+    ({"apex_url": "http://192.168.1.20:8001"}, "apex_url must be on this PC"),
+    ({"apex_url": "http://127.0.0.1:bad"}, "apex_url must be .* with a valid port"),
+    ({"lhm_url": "http://127.0.0.1:99999/data.json"}, "lhm_url must be .* with a valid port"),
+    ({"apex_url": "https://apex.example.com"}, "apex_url must be on this PC"),
 ])
 def test_bad_settings_are_refused(tmp_path, change, message):
     with pytest.raises(config.ConfigError, match=message):
@@ -245,6 +252,14 @@ def test_ups_state():
     assert power.readings(on_battery) == [("ups.on_battery", 1.0), ("ups.charge_pct", 64.0),
                                           ("ups.runtime_min", 12.5)]
     assert power.readings(None) == [] and power.read() is None  # not Windows
+    # Windows doesn't know the power source: never reported as mains
+    unknown = power.from_status(255, 8, 64, 750)
+    assert unknown.on_battery is None
+    assert power.readings(unknown) == [("ups.charge_pct", 64.0), ("ups.runtime_min", 12.5)]
+    # BatteryFlag unknown (255) isn't "no battery": an outage is still reported
+    outage = power.from_status(0, 255, 255, 0xFFFFFFFF)
+    assert power.readings(outage) == [("ups.on_battery", 1.0)]
+    assert power.from_status(1, 128 | 8, 255, 0xFFFFFFFF) is None  # the no-battery bit
 
 
 def test_games():
@@ -253,6 +268,15 @@ def test_games():
     assert "game.exe" in running
     assert presence.game_running(("other.exe", "game.exe"), running) == "game.exe"
     assert presence.game_running(("other.exe",), running) is None
+
+
+def test_a_tasklist_that_writes_utf16_still_shows_the_game(monkeypatch):
+    import subprocess
+    listing = '"Game.exe","4242","Console","1","2,000,000 K"\r\n'.encode("utf-16")
+    monkeypatch.setattr(presence.sys, "platform", "win32")
+    monkeypatch.setattr(presence.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout=listing, stderr=b""))
+    assert presence.running_programs() == {"game.exe"}
 
 
 # ── The allowlist ─────────────────────────────────────────────────
@@ -434,6 +458,23 @@ def served(cfg):
     server.server_close()
 
 
+def test_a_client_that_connects_and_stalls_is_cut_off(cfg, monkeypatch):
+    import time
+    from windows.morpheus_agent import server as server_module
+    monkeypatch.setattr(server_module, "READ_SECONDS", 0.3)
+    server = make_server(replace(cfg, listen_port=0), actions.Runner(cfg, command=Commands()))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as sock:
+            sock.sendall(b"GET /health HTTP/1.1\r\n")  # and never the rest
+            started = time.monotonic()
+            assert sock.recv(1024) == b""  # the agent hung up
+            assert time.monotonic() - started < 3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_health_lists_what_apex_may_ask_for(served):
     send, _, _ = served
     status, body = send("GET", "/health")
@@ -463,8 +504,8 @@ def test_an_allowed_action_is_done_and_logged(served):
 
 
 @pytest.mark.parametrize("body,status", [
-    ({"action": "shutdown"}, 403),
-    ({"action": "power_plan", "value": "turbo"}, 403),
+    ({"action": "shutdown"}, 422),
+    ({"action": "power_plan", "value": "turbo"}, 422),
     ({"action": "power_plan", "value": "balanced", "command": "format c:"}, 400),
     (["power_plan"], 400),
 ])
@@ -533,7 +574,7 @@ def test_without_a_usable_done_json_no_action_runs(cfg, tmp_path):
     from windows.morpheus_agent.server import Done
     body = {"action": "power_plan", "value": "balanced", "request": "A-11"}
 
-    def post(done):
+    def post(done, body=body):
         commands = Commands(active=BALANCED)
         server = make_server(replace(cfg, listen_port=0), actions.Runner(cfg, command=commands),
                              done=done)
@@ -554,6 +595,10 @@ def test_without_a_usable_done_json_no_action_runs(cfg, tmp_path):
     broken.parent.mkdir()
     broken.write_text("{broken")
     assert post(Done(broken)) == (503, [])
+    # Not even without an approval key, which would skip the record itself
+    assert post(Done(broken), {"action": "power_plan", "value": "balanced"}) == (503, [])
+    # A UPS read changes nothing, so it still answers
+    assert post(Done(broken), {"action": "ups_status", "request": "A-12"})[0] == 200
     # A file that can't be written: the "started" record can't be saved, so nothing runs
     stuck = tmp_path / "stuck"
     stuck.mkdir()
@@ -567,6 +612,14 @@ def test_settings_need_a_log_folder(tmp_path):
     del raw["log_dir"]
     with pytest.raises(config.ConfigError, match="log_dir is missing"):
         config.parse(raw, KEY)
+
+
+def test_windows_tool_output_is_read_whatever_its_encoding():
+    line = f"Power Scheme GUID: {HIGH}  (High performance)"
+    for raw in (line.encode("utf-16"), line.encode("utf-16-le"), line.encode("utf-8"),
+                line.encode("cp437")):
+        assert HIGH in actions.decode_output(raw)
+    assert actions.decode_output(b"") == ""
 
 
 def test_a_failed_action_says_so(served):
@@ -686,27 +739,42 @@ def test_a_round_sends_readings_and_holds_the_gpu_while_a_game_runs(cfg):
     assert len(fake.holds) == 1
 
 
-def test_when_tasklist_fails_the_hold_is_kept_going(cfg):
+def test_a_hold_apex_refused_is_not_said_to_run_on(cfg, caplog):
     fake = FakeApex()
-    answers = iter([{"game.exe"}, None, None, set()])
+
+    def refused(game, minutes):
+        raise apex.ApexError("APEX did not answer")
+    fake.hold_gpu = refused
+    answers = iter([{"game.exe"}, None])
     agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
                   running=lambda: next(answers))
-    for _ in range(4):
-        agent.round()
-    # Renewed while tasklist didn't answer, then let run out once it said the game was gone
-    assert fake.holds == [("game.exe", 3)] * 3
-
-
-def test_a_tasklist_that_never_answers_again_lets_the_hold_run_out(cfg):
-    fake = FakeApex()
-    answers = iter([{"game.exe"}] + [None] * (presence.UNKNOWN_ROUNDS + 5) + [{"game.exe"}])
-    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
-                  running=lambda: next(answers))
-    for _ in range(presence.UNKNOWN_ROUNDS + 7):
+    with caplog.at_level(logging.WARNING):
         agent.presence_round()
-    # The first renewal, UNKNOWN_ROUNDS more while not knowing, none after; then the game again
-    assert len(fake.holds) == 1 + presence.UNKNOWN_ROUNDS + 1
-    assert presence.UNKNOWN_ROUNDS * presence.EVERY_SECONDS <= presence.HOLD_MINUTES * 60
+        agent.presence_round()
+    assert "tasklist did not answer, so games can't be seen" in caplog.text
+    assert "last renewal" not in caplog.text
+
+
+def test_while_tasklist_fails_the_hold_runs_on_from_its_last_renewal_only(cfg, caplog):
+    """Not renewed while nobody knows (so it never outlasts that renewal's HOLD_MINUTES), not
+    dropped either (a short outage changes nothing); renewed again once tasklist answers."""
+    fake = FakeApex()
+    answers = iter([{"game.exe"}, None, None, None, {"game.exe"}, set()])
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: next(answers))
+    with caplog.at_level(logging.WARNING):
+        for _ in range(6):
+            agent.presence_round()
+    assert fake.holds == [("game.exe", 3)] * 2
+    assert "runs on from its last renewal" in caplog.text
+    # With no game seen before, the failure is still logged
+    caplog.clear()
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: None)
+    with caplog.at_level(logging.WARNING):
+        agent.presence_round()
+    assert "tasklist did not answer, so games can't be seen" in caplog.text
+    assert "last renewal" not in caplog.text
 
 
 def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):
@@ -766,9 +834,11 @@ def test_one_failed_renewal_never_lets_the_hold_run_out(cfg):
     assert max(gaps) <= presence.HOLD_MINUTES * 60 - 30
 
 
-def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
+@pytest.mark.parametrize("closing", [b"", b"Connection: close\r\n"])
+def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch, closing):
     """A socket timeout resets on every read: a server that sends a byte a little at a time
-    would hold a call forever. The deadline ends the whole call."""
+    would hold a call forever. The deadline ends the whole call, also when the answer says
+    Connection: close (http.client then hands the socket to the answer)."""
     import time
     assert presence.CALL_SECONDS == apex.DEADLINE
     monkeypatch.setattr(apex, "DEADLINE", 0.5)
@@ -780,7 +850,7 @@ def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
     def trickle():
         conn, _ = sock.accept()
         conn.recv(65536)
-        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n" + closing + b"\r\n")
         while not stop.is_set():
             try:
                 conn.sendall(b" ")

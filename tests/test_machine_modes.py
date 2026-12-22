@@ -27,7 +27,8 @@ class ModesAgent(FakeAgent):
             return response
         action = self.calls[-1][3]["action"]
         if action == self.refuse:
-            return httpx.Response(403, json={"refused": f"{action}: not allowed"})
+            # 422: the agent's settings refused it (server.py), the answer that counts
+            return httpx.Response(422, json={"refused": f"{action}: not allowed"})
         if action == self.busy:
             return httpx.Response(503, json={"failed": "another action is still running"})
         return response

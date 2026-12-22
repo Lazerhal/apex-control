@@ -50,10 +50,17 @@ class Config:
 
 
 def _url(value, name: str, local_only: bool = False) -> str:
-    if not isinstance(value, str) or urlparse(value).scheme not in ("http", "https") \
-            or not urlparse(value).hostname:
-        raise ConfigError(f"{name} must be an http:// or https:// address")
-    if local_only and not _is_local(urlparse(value).hostname):
+    problem = f"{name} must be an http:// or https:// address"
+    if not isinstance(value, str):
+        raise ConfigError(problem)
+    try:
+        parts = urlparse(value)
+        parts.port  # a port that isn't a number (or is out of range) raises here, not later
+    except ValueError:
+        raise ConfigError(f"{problem} with a valid port") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(problem)
+    if local_only and not _is_local(parts.hostname):
         raise ConfigError(f"{name} must be on this PC (127.0.0.1 or localhost)")
     return value.rstrip("/")
 
@@ -138,9 +145,13 @@ def parse(raw: dict, key: str) -> Config:
                           r"e.g. C:\ProgramData\APEX\Morpheus\logs")
     listen_host = raw.get("listen_host", "127.0.0.1")
     try:
-        ipaddress.ip_address(listen_host)
+        listen_ip = ipaddress.ip_address(listen_host)
     except (ValueError, TypeError):
         raise ConfigError("listen_host must be an IP address, e.g. 127.0.0.1") from None
+    if listen_ip.is_unspecified:
+        # 0.0.0.0 or :: would put the action server on every network card
+        raise ConfigError("listen_host must be one address (127.0.0.1, or the Windows host's "
+                          "WSL address), not 0.0.0.0 or ::")
     clients = _strings(raw.get("allowed_clients", ["127.0.0.1", "::1"]), "allowed_clients")
     for client in clients:
         try:
@@ -174,7 +185,9 @@ def parse(raw: dict, key: str) -> Config:
     if not isinstance(rgb_host, str) or not _is_local(rgb_host):
         raise ConfigError("openrgb.host must be this PC (127.0.0.1)")
     return Config(
-        apex_url=_url(raw["apex_url"], "apex_url"),
+        # APEX runs in WSL on this PC, which Windows reaches on localhost (WSL forwards it, NAT
+        # or mirrored): every call carries the agent's key, so it never goes to another machine
+        apex_url=_url(raw["apex_url"], "apex_url", local_only=True),
         key=key,
         listen_host=listen_host,
         listen_port=_int(raw, "listen_port", 8766, 1024, 65535),

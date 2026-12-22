@@ -10,6 +10,8 @@ import io
 import subprocess
 import sys
 
+from .actions import decode_output
+
 HOLD_MINUTES = 3
 # How often the hold is renewed, on its own timer apart from the readings. With tasklist's 20
 # seconds and APEX's 10, a renewal after one failed call still comes well before 3 minutes
@@ -17,10 +19,6 @@ EVERY_SECONDS = 30
 TASKLIST_SECONDS = 20
 # The longest a renewal waits for APEX in all (apex.DEADLINE: the call is cut off then)
 CALL_SECONDS = 10
-# While tasklist fails, the last game's hold is renewed for at most this many rounds in a row
-# (HOLD_MINUTES' worth), then let run out: a tasklist that never answers again can't keep the
-# GPU from local models for good
-UNKNOWN_ROUNDS = HOLD_MINUTES * 60 // EVERY_SECONDS
 
 
 def running_programs() -> set[str] | None:
@@ -36,7 +34,8 @@ def running_programs() -> set[str] | None:
         return None
     if done.returncode != 0:
         return None
-    return parse_tasklist(done.stdout.decode(errors="replace"))
+    # Read like every other Windows tool's output: redirected, tasklist may write UTF-16
+    return parse_tasklist(decode_output(done.stdout or b""))
 
 
 def parse_tasklist(text: str) -> set[str]:

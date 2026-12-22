@@ -15,7 +15,7 @@ UNKNOWN_TIME = 0xFFFFFFFF
 
 @dataclass(frozen=True)
 class UpsState:
-    on_battery: bool
+    on_battery: bool | None  # None: Windows doesn't know the power source (ACLineStatus 255)
     charge_pct: float | None
     runtime_min: float | None
 
@@ -31,10 +31,14 @@ class _SystemPowerStatus(ctypes.Structure):
 
 
 def from_status(ac_line: int, battery_flag: int, percent: int, seconds: int) -> UpsState | None:
-    """The state from GetSystemPowerStatus's fields. None: Windows sees no battery (no UPS)."""
-    if battery_flag == NO_BATTERY or battery_flag == UNKNOWN:
+    """The state from GetSystemPowerStatus's fields. None: Windows sees no battery (no UPS).
+
+    BatteryFlag is a set of bits, 128 meaning no battery; 255 is not a set of bits but
+    "unknown", so it doesn't say there is no battery and the power source is still read."""
+    if battery_flag != UNKNOWN and battery_flag & NO_BATTERY:
         return None
-    return UpsState(on_battery=ac_line == 0,
+    # 0 offline (on battery), 1 online, 255 unknown: unknown is never reported as mains
+    return UpsState(on_battery=None if ac_line == UNKNOWN else ac_line == 0,
                     charge_pct=None if percent == UNKNOWN else float(percent),
                     runtime_min=None if seconds in (UNKNOWN_TIME, -1) else round(seconds / 60, 1))
 
@@ -53,7 +57,8 @@ def read() -> UpsState | None:
 def readings(state: UpsState | None) -> list[tuple[str, float]]:
     if state is None:
         return []
-    out = [("ups.on_battery", 1.0 if state.on_battery else 0.0)]
+    out = [] if state.on_battery is None else [("ups.on_battery",
+                                                1.0 if state.on_battery else 0.0)]
     if state.charge_pct is not None:
         out.append(("ups.charge_pct", state.charge_pct))
     if state.runtime_min is not None:
