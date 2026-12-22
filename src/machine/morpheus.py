@@ -18,11 +18,12 @@ drops the type back a level. When the agent can't be reached the request waits f
 round, and fails once CARRY_OUT_WITHIN has passed.
 """
 import logging
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
@@ -51,6 +52,8 @@ CARRY_OUT_WITHIN = timedelta(minutes=30)
 # up to 5 seconds for another action to end). A call that still times out waits for the next
 # round: every action sets a state, so doing it twice does no harm
 TIMEOUT = httpx.Timeout(60, connect=5)
+# /health answers at once: a status check never ties up the API waiting on a stalled host
+HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
 
@@ -68,13 +71,14 @@ def configured() -> bool:
 
 
 async def call(method: str, path: str, body: dict | None = None,
-               transport: httpx.AsyncBaseTransport | None = None) -> dict:
+               transport: httpx.AsyncBaseTransport | None = None,
+               timeout: httpx.Timeout = TIMEOUT) -> dict:
     """One call to the agent, with the key. Raises AgentError or AgentRefused."""
     settings = get_settings()
     if not settings.apex_morpheus_key:
         raise AgentError("APEX_MORPHEUS_KEY is not set, so APEX does not call Morpheus")
     try:
-        async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=TIMEOUT,
+        async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=timeout,
                                      transport=transport, follow_redirects=False) as client:
             res = await client.request(method, path, json=body,
                                        headers={"X-Morpheus-Key": settings.apex_morpheus_key})
@@ -102,12 +106,26 @@ async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str,
         return {"configured": False, "reachable": False, "version": None, "choices": None,
                 "error": "APEX_MORPHEUS_KEY is not set"}
     try:
-        data = await call("GET", "/health", transport=transport)
+        data = await call("GET", "/health", transport=transport, timeout=HEALTH_TIMEOUT)
     except (AgentError, AgentRefused) as e:
         return {"configured": True, "reachable": False, "version": None, "choices": None,
                 "error": str(e)}
     return {"configured": True, "reachable": True, "version": data.get("version"),
             "choices": data.get("choices"), "error": None}
+
+
+def value_problem(choices: Any, action: str, value: Any) -> str | None:
+    """Why the agent would refuse this value, by the choices its /health lists; None when it
+    would take it, or when it lists nothing for the action (an older agent: it still checks)."""
+    allowed = choices.get(action) if isinstance(choices, dict) else None
+    if isinstance(allowed, list):
+        if value not in allowed:
+            return f"{action} must be one of: {', '.join(map(str, allowed)) or 'none set'}"
+    elif isinstance(allowed, dict) and action == "display_timeout":
+        low, high = allowed.get("min", 0), allowed.get("max")
+        if not isinstance(value, int) or value < low or (isinstance(high, int) and value > high):
+            return f"display_timeout must be {low} to {high} minutes"
+    return None
 
 
 def describe(action: str, value: Any) -> str:
@@ -122,6 +140,16 @@ async def request(db: AsyncSession, action: str, value: Any, *, requested_by: st
     from src import approvals
     if action not in ACTIONS:
         raise ValueError(f"not a Morpheus action: {action}")
+    # A value the agent's settings don't allow would be refused, fail the request and drop
+    # machine.control to L1, which stops every later one: refused here instead, before filing.
+    # A scheduled change is filed even while the agent is down, and waits for it
+    state = await status(transport=transport)
+    if state["reachable"]:
+        if problem := value_problem(state["choices"], action, value):
+            raise approvals.Refused(422, problem)
+    elif not scheduled:
+        raise approvals.Refused(503, "Morpheus isn't answering, so APEX can't check that value "
+                                     f"against its settings: {state['error']}")
     kind = SCHEDULED_KIND if scheduled else KIND
     text = describe(action, value)
     req = await approvals.create(
@@ -141,9 +169,23 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
                        transport: httpx.AsyncBaseTransport | None = None) -> ApprovalRequest:
     """Files one request for a machine mode, at its type's level, and carries it out at once
     if that makes it approved (L4). Its steps are listed in the request, so Hunter sees what he
-    approves; they run in order when it is carried out."""
+    approves; they run in order when it is carried out. Checked against the agent's choices
+    first, like one action (request), so a settings gap never fails the request and drops
+    machine.mode to L1."""
     from src import approvals
     steps = mode.steps()
+    state = await status(transport=transport)
+    if state["reachable"]:
+        problems = [f"{s['value']} ({p})" for s in steps
+                    if (p := value_problem(state["choices"], s["action"], s["value"]))]
+        if problems:
+            raise approvals.Refused(422, f"The Windows agent's settings don't allow the "
+                                         f"{mode.label} mode: {'; '.join(problems)}. Add them to "
+                                         f"its morpheus.json, or change the mode in "
+                                         f"src/machine/modes.py.")
+    elif not scheduled:
+        raise approvals.Refused(503, "Morpheus isn't answering, so APEX can't check the mode "
+                                     f"against its settings: {state['error']}")
     text = f"{mode.label} mode: " + ", then ".join(describe(s["action"], s["value"]) for s in steps)
     req = await approvals.create(
         db, kind=SCHEDULED_KIND if scheduled else MODE_KIND,
@@ -195,18 +237,54 @@ async def last_mode(db: AsyncSession) -> dict[str, Any]:
             "waiting": brief(waiting, lambda r: r.created_at)}
 
 
-async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
-    """Carries out one approved request that has no outcome yet, holding its row so no other
-    round does it too. Returns its outcome, or None when it was not carried out now."""
+@asynccontextmanager
+async def _claimed(db: AsyncSession, request_id):
+    """Whether this round may carry the request out: an advisory lock on a connection of its own,
+    outside any transaction, so no row stays locked and no connection sits in a transaction
+    while the agent works. A lost connection gives the lock up by itself."""
+    key = {"key": f"morpheus:{request_id}"}
+    async with db.bind.connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        got = bool(await conn.scalar(text("SELECT pg_try_advisory_lock(hashtext(:key))"), key))
+        try:
+            yield got
+        finally:
+            if got:
+                await conn.execute(text("SELECT pg_advisory_unlock(hashtext(:key))"), key)
+
+
+def _open(request_id):
+    return (select(ApprovalRequest)
+            .where(ApprovalRequest.id == request_id, ApprovalRequest.type.in_(KINDS),
+                   ApprovalRequest.status == "approved", ApprovalRequest.outcome.is_(None)))
+
+
+async def _record(db: AsyncSession, request_id, outcome: str) -> str | None:
+    """Stores the outcome, the row held only for that: unless Hunter or anyone else gave it one
+    meanwhile."""
     from src import approvals
-    req = (await db.execute(
-        select(ApprovalRequest).where(ApprovalRequest.id == request_id,
-                                      ApprovalRequest.type.in_(KINDS),
-                                      ApprovalRequest.status == "approved",
-                                      ApprovalRequest.outcome.is_(None))
-        .with_for_update(skip_locked=True))).scalar_one_or_none()
-    if req is None or req.level == "L1":
+    req = (await db.execute(_open(request_id).with_for_update())).scalar_one_or_none()
+    if req is None:
         await db.rollback()
+        return None
+    await approvals.record_outcome(db, req, outcome, "morpheus")
+    return outcome
+
+
+async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
+    """Carries out one approved request that has no outcome yet, claimed so no other round does
+    it too. Returns its outcome, or None when it was not carried out now."""
+    async with _claimed(db, request_id) as got:
+        if not got:
+            return None
+        return await _carry_out(db, request_id, transport)
+
+
+async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
+    from src import approvals
+    req = (await db.execute(_open(request_id))).scalar_one_or_none()
+    await db.commit()  # nothing held while the agent works
+    if req is None or req.level == "L1":
         return None
     # Filed through /api/approvals, a request's action can be anything: only one of ours runs
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
@@ -215,8 +293,7 @@ async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
     if steps is None or late:
         logger.warning("%s not carried out: %s", rules.key(req.number),
                        "too late" if late else "not a Morpheus action")
-        await approvals.record_outcome(db, req, "failed", "morpheus")
-        return "failed"
+        return await _record(db, request_id, "failed")
     try:
         # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
         # next round does them all again; a refusal stops the rest, and the steps before it stay
@@ -227,13 +304,11 @@ async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", rules.key(req.number), e)
-        await db.rollback()
         return None
     except AgentRefused as e:
         logger.warning("%s failed: %s", rules.key(req.number), e)
         outcome = "failed"
-    await approvals.record_outcome(db, req, outcome, "morpheus")
-    return outcome
+    return await _record(db, request_id, outcome)
 
 
 async def _cli(args) -> int:

@@ -65,25 +65,3 @@ def find(word: str) -> Mode | None:
     """The mode a word names: its name, its label in any case, or one of ALIASES."""
     key = word.strip().lower().replace(" ", "_").replace("-", "_")
     return MODES.get(ALIASES.get(key, key))
-
-
-def missing_choices(mode: Mode, choices: dict | None) -> list[str]:
-    """The steps of a mode that the agent's settings, as its /health lists them, don't allow:
-    empty when they all fit, or when the agent's choices are not known."""
-    if not isinstance(choices, dict):
-        return []
-    missing = []
-    for step in mode.steps():
-        allowed = choices.get(step["action"])
-        if step["action"] == "display_timeout":
-            # Allowed only inside a range the agent states; no range means it takes none
-            low = allowed.get("min") if isinstance(allowed, dict) else None
-            high = allowed.get("max") if isinstance(allowed, dict) else None
-            if not (isinstance(low, int) and isinstance(high, int)):
-                missing.append(f"display_timeout {step['value']} (the agent lists no range)")
-            elif not low <= step["value"] <= high:
-                missing.append(f"display_timeout {step['value']} (the agent allows {low} to "
-                               f"{high})")
-        elif not isinstance(allowed, list) or step["value"] not in allowed:
-            missing.append(f"{step['action']} {step['value']}")
-    return missing

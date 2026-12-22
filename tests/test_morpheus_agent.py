@@ -366,7 +366,9 @@ class FakeOpenRgb:
                 elif kind == actions.REQUEST_PROFILE_LIST:
                     body = struct.pack("<H", len(self.profiles)) + b"".join(
                         struct.pack("<H", len(p) + 1) + p.encode() + b"\x00" for p in self.profiles)
-                    self.reply(conn, kind, struct.pack("<I", len(body)) + body)
+                    # As OpenRGB's ProfileManager::GetProfileListDescription lays it out: a
+                    # uint32 data_size (counting itself), then the uint16 count and the names
+                    self.reply(conn, kind, struct.pack("<I", 4 + len(body)) + body)
                 elif kind == actions.REQUEST_LOAD_PROFILE:
                     self.loaded.append(data.rstrip(b"\x00").decode())
                     return
@@ -695,6 +697,18 @@ def test_when_tasklist_fails_the_hold_is_kept_going(cfg):
     assert fake.holds == [("game.exe", 3)] * 3
 
 
+def test_a_tasklist_that_never_answers_again_lets_the_hold_run_out(cfg):
+    fake = FakeApex()
+    answers = iter([{"game.exe"}] + [None] * (presence.UNKNOWN_ROUNDS + 5) + [{"game.exe"}])
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: next(answers))
+    for _ in range(presence.UNKNOWN_ROUNDS + 7):
+        agent.presence_round()
+    # The first renewal, UNKNOWN_ROUNDS more while not knowing, none after; then the game again
+    assert len(fake.holds) == 1 + presence.UNKNOWN_ROUNDS + 1
+    assert presence.UNKNOWN_ROUNDS * presence.EVERY_SECONDS <= presence.HOLD_MINUTES * 60
+
+
 def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):
     """However long the readings take, or however far apart they are, the hold goes on."""
     fake = FakeApex()
@@ -721,28 +735,63 @@ def test_one_failed_renewal_never_lets_the_hold_run_out():
     assert worst <= presence.HOLD_MINUTES * 60 - 30  # with half a minute to spare
 
 
-def test_a_stalled_hold_call_does_not_stop_the_renewals(cfg, monkeypatch, caplog):
-    monkeypatch.setattr(presence, "CALL_SECONDS", 0.1)
-    release = threading.Event()
-    calls = []
+def test_an_answer_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
+    """A socket timeout resets on every read: a server that sends a byte a little at a time
+    would hold a call forever. The deadline ends the whole call."""
+    import time
+    assert presence.CALL_SECONDS == apex.DEADLINE
+    monkeypatch.setattr(apex, "DEADLINE", 0.5)
+    stop = threading.Event()
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
 
-    class Stalls(FakeApex):
-        def hold_gpu(self, game, minutes):
-            calls.append(game)
-            if len(calls) == 1:
-                release.wait(5)  # a response that trickles in for far too long
+    def trickle():
+        conn, _ = sock.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+        while not stop.is_set():
+            try:
+                conn.sendall(b" ")
+            except OSError:
+                return
+            time.sleep(0.05)
+        conn.close()
 
-    agent = Agent(cfg, apex=Stalls(), read_tree=lambda: OLD_TREE, read_ups=lambda: None,
-                  running=lambda: {"game.exe"})
-    started = __import__("time").monotonic()
-    with caplog.at_level(logging.INFO, logger="morpheus"):
-        agent.presence_round()  # stalls: given up on after CALL_SECONDS
-        agent.presence_round()  # the next renewal goes ahead and works
-    assert __import__("time").monotonic() - started < 2 and calls == ["game.exe"] * 2
-    messages = [r.getMessage() for r in caplog.records if r.name == "morpheus"]
-    assert messages[0].startswith("APEX did not answer the GPU hold within")
-    assert messages[1].startswith("Working again")
-    release.set()
+    threading.Thread(target=trickle, daemon=True).start()
+    client = apex.Apex(f"http://127.0.0.1:{sock.getsockname()[1]}", KEY)
+    started = time.monotonic()
+    with pytest.raises(apex.ApexError, match="did not answer"):
+        client.hold_gpu("game.exe", 3)
+    assert time.monotonic() - started < 3
+    stop.set()
+    sock.close()
+
+
+def test_the_bounded_call_still_works_and_reports_refusals():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            ok = self.headers["X-Bot-Auth"] == KEY and body["source"] == "windows"
+            data = json.dumps({"stored": 1} if ok else {"detail": "no"}).encode()
+            self.send_response(201 if ok else 403)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    assert apex.Apex(url, KEY).send_readings([("cpu.temp_c", 50.0)]) == 1
+    with pytest.raises(apex.ApexError, match="403 to POST /api/machine/readings: no"):
+        apex.Apex(url, "x" * 40).send_readings([("cpu.temp_c", 50.0)])
+    server.shutdown()
+    server.server_close()
 
 
 def test_a_problem_is_logged_once_and_its_end_too(cfg, caplog):

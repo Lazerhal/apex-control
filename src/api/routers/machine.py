@@ -96,7 +96,8 @@ async def ask_agent(data: MorpheusActionIn, request: Request,
                     db: AsyncSession = Depends(get_db)):
     """Asks the Windows agent for one action. It is filed as an approval request
     (machine.control, L2: Hunter approves it) and carried out within a minute of the approval.
-    The agent itself refuses a value its settings don't list, and the request then fails."""
+    A value the agent's settings don't list (its /health choices) is refused here, 422, before
+    anything is filed; while the agent doesn't answer, nothing is filed (503)."""
     if not morpheus.configured():
         raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "
                                                     "agent isn't set up")
@@ -140,17 +141,13 @@ async def ask_mode(data: MachineModeIn, request: Request,
                    user: dict = Depends(get_current_user_or_bot),
                    db: AsyncSession = Depends(get_db)):
     """Asks for a machine mode: one approval request (machine.mode, L2: Hunter approves it),
-    carried out within a minute of the approval. When the agent answers, a mode whose power plan
-    or other value its settings file doesn't list is turned down here, before anything is filed."""
+    carried out within a minute of the approval. A mode whose power plan or other value the
+    agent's settings don't list is refused here, 422, before anything is filed; while the agent
+    doesn't answer, nothing is filed (503)."""
     if not morpheus.configured():
         raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "
                                                     "agent isn't set up")
     mode = modes.MODES[data.mode]
-    state = await morpheus.status()
-    if missing := modes.missing_choices(mode, state["choices"] if state["reachable"] else None):
-        raise HTTPException(status_code=409, detail=(
-            f"The Windows agent's settings don't allow {'; '.join(missing)}. Add them to its "
-            f"morpheus.json, or change the {mode.label} mode in src/machine/modes.py."))
     automatic, who = _requester(request, user)
     try:
         req = await morpheus.request_mode(db, mode, requested_by=who,

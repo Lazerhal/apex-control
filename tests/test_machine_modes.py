@@ -22,13 +22,9 @@ class ModesAgent(FakeAgent):
         self.choices, self.refuse, self.busy = dict(ALL_CHOICES), None, None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
-        if self.down:
-            raise httpx.ConnectError("refused", request=request)
-        if request.url.path == "/health":
-            self.calls.append(("GET", "/health", request.headers.get("X-Morpheus-Key"), None))
-            return httpx.Response(200, json={"ok": True, "version": "1.0.0",
-                                             "choices": self.choices})
         response = super().__call__(request)
+        if request.url.path == "/health":
+            return response
         action = self.calls[-1][3]["action"]
         if action == self.refuse:
             return httpx.Response(403, json={"refused": f"{action}: not allowed"})
@@ -45,8 +41,8 @@ def agent(monkeypatch):
     fake = ModesAgent()
     real = morpheus.call
 
-    async def call(method, path, body=None, transport=None):
-        return await real(method, path, body, transport=fake.transport())
+    async def call(method, path, body=None, transport=None, **kw):
+        return await real(method, path, body, transport=fake.transport(), **kw)
     monkeypatch.setattr(morpheus, "call", call)
     return fake
 
@@ -91,25 +87,6 @@ def test_find(word, name):
     assert (found.name if found else None) == name
 
 
-def test_missing_choices():
-    covert = modes.MODES["covert_sleep"]
-    assert modes.missing_choices(covert, ALL_CHOICES) == []
-    assert modes.missing_choices(covert, None) == []
-    assert modes.missing_choices(covert, {**ALL_CHOICES, "power_plan": ["balanced"]}) == [
-        "power_plan power_saver"]
-    assert modes.missing_choices(modes.MODES["normal"], {
-        **ALL_CHOICES, "display_timeout": {"min": 0, "max": 5}}) == [
-        "display_timeout 15 (the agent allows 0 to 5)"]
-    # No range, or half of one, is no permission
-    for timeout in (None, {"max": 240}, {"min": 0, "max": "240"}):
-        assert modes.missing_choices(modes.MODES["normal"], {
-            **ALL_CHOICES, "display_timeout": timeout}) == [
-            "display_timeout 15 (the agent lists no range)"]
-    assert modes.missing_choices(modes.MODES["normal"], {
-        k: v for k, v in ALL_CHOICES.items() if k != "display_timeout"}) == [
-        "display_timeout 15 (the agent lists no range)"]
-
-
 # ── Asking for a mode ─────────────────────────────────────────────
 
 async def test_the_modes_are_listed(client, agent):
@@ -143,17 +120,34 @@ async def test_a_mode_waits_for_hunter_then_runs_its_steps_in_order(client, agen
     assert state["waiting"] is None
 
 
-async def test_a_mode_the_agent_s_settings_lack_is_turned_down_before_filing(client, agent, db):
-    agent.choices["power_plan"] = ["balanced"]
-    res = await client.post("/api/machine/mode", json={"mode": "covert_sleep"})
-    assert res.status_code == 409 and "power_plan power_saver" in res.json()["detail"]
+@pytest.mark.parametrize("mode,choices,why", [
+    ("covert_sleep", {"power_plan": ["balanced"]}, "power_plan must be one of: balanced"),
+    ("normal", {"display_timeout": {"min": 0, "max": 5}}, "display_timeout must be 0 to 5"),
+])
+async def test_a_mode_the_agent_s_settings_lack_is_turned_down_before_filing(client, agent, db,
+                                                                             mode, choices, why):
+    agent.choices.update(choices)
+    res = await client.post("/api/machine/mode", json={"mode": mode})
+    assert res.status_code == 422 and why in res.json()["detail"]
+    assert "morpheus.json" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from approval_requests") == 0
+    assert agent.posted() == []
+
+
+async def test_while_the_agent_is_down_no_mode_is_filed(client, agent, db):
+    agent.down = True
+    res = await client.post("/api/machine/mode", json={"mode": "normal"})
+    assert res.status_code == 503 and "isn't answering" in res.json()["detail"]
     assert await db.fetchval("select count(*) from approval_requests") == 0
 
 
-async def test_an_agent_that_is_down_does_not_stop_the_filing(client, agent):
+async def test_a_scheduled_mode_is_filed_while_the_agent_is_down(agent):
     agent.down = True
-    res = await client.post("/api/machine/mode", json={"mode": "normal"})
-    assert res.status_code == 201 and res.json()["status"] == "pending"
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        req = await morpheus.request_mode(session, modes.MODES["normal"], requested_by="test",
+                                          scheduled=True)
+    assert (req.status, req.outcome) == ("approved", None)  # it waits for the agent
 
 
 async def test_without_the_key_no_mode_is_filed(client, agent, monkeypatch):
@@ -252,7 +246,7 @@ async def test_a_mode_is_not_asked_for_by_an_edited_message(bot, agent, db):
 async def test_mode_says_why_the_agent_cannot_do_it(bot, agent):
     agent.choices["power_plan"] = ["balanced"]
     reply = await send(bot, "/mode high")
-    assert reply.startswith("Could not ask for the mode (409)") and "high_performance" in reply
+    assert reply.startswith("Could not ask for the mode (422)") and "high_performance" in reply
 
 
 def test_the_filed_reply():

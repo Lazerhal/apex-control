@@ -48,8 +48,7 @@ class Agent:
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
-        self._calls_running = 0
-        self._calls_lock = threading.Lock()
+        self._unknown = 0  # presence rounds in a row that tasklist did not answer
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
         """The readings to send, and what could not be read."""
@@ -92,10 +91,18 @@ class Agent:
         running = self.running()
         if running is None:
             # tasklist failed: a game that ran last round may still run, so keep its hold
-            # going until tasklist answers again
-            problems.append("tasklist did not answer: the GPU hold stays as it was")
-            game = self._last_game
+            # going, but only for a while: after UNKNOWN_ROUNDS in a row it runs out
+            self._unknown += 1
+            if self._unknown > presence.UNKNOWN_ROUNDS:
+                game = None
+                if self._last_game:
+                    problems.append("tasklist has not answered for "
+                                    f"{presence.HOLD_MINUTES} minutes: the GPU hold runs out")
+            else:
+                game = self._last_game
+                problems.append("tasklist did not answer: the GPU hold stays as it was")
         else:
+            self._unknown = 0
             game = presence.game_running(self.cfg.games, running)
         self._last_game = game
         if game:
@@ -104,33 +111,14 @@ class Agent:
         self._say("presence", problems)
 
     def _hold(self, game: str) -> str | None:
-        """Renews the hold, waiting at most presence.CALL_SECONDS in all. A socket timeout bounds
-        each read, not the whole answer, so the call runs in its own thread: one that stalls is
-        left to end on its own while the next renewals go on. Returns the problem, if any."""
-        if self._calls_running >= presence.MAX_STALLED_CALLS:
-            return "earlier GPU hold calls to APEX are still hanging"
-        outcome: list = []
-
-        def call():
-            try:
-                self.apex.hold_gpu(game, presence.HOLD_MINUTES)
-                outcome.append(None)
-            except ApexError as e:
-                outcome.append(str(e))
-            except Exception as e:  # never lost in a thread
-                outcome.append(f"the GPU hold call went wrong ({type(e).__name__})")
-            finally:
-                with self._calls_lock:
-                    self._calls_running -= 1
-
-        with self._calls_lock:
-            self._calls_running += 1
-        thread = threading.Thread(target=call, name="morpheus-hold", daemon=True)
-        thread.start()
-        thread.join(presence.CALL_SECONDS)
-        if thread.is_alive():
-            return f"APEX did not answer the GPU hold within {presence.CALL_SECONDS} seconds"
-        return outcome[0] if outcome else None
+        """Renews the hold. The call is over within apex.DEADLINE however APEX answers, so it
+        never outlasts its round and never lands after the game has ended. Returns the problem,
+        if any."""
+        try:
+            self.apex.hold_gpu(game, presence.HOLD_MINUTES)
+        except ApexError as e:
+            return str(e)
+        return None
 
     def round(self) -> None:
         """Both, once (python -m morpheus_agent check, and the tests)."""
