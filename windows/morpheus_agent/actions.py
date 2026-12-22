@@ -15,6 +15,7 @@ L3 in APEX and come with /shutdown and /reboot, later in Stage 3.
 import socket
 import struct
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -98,8 +99,22 @@ def run_command(argv: tuple[str, ...], timeout: float = COMMAND_SECONDS) -> tupl
         raise Failed(f"{Path(argv[0]).name} was not found") from None
     except subprocess.TimeoutExpired:
         raise Failed(f"{Path(argv[0]).name} did not finish in {timeout:.0f} seconds") from None
-    out = (done.stdout or b"") + (done.stderr or b"")
-    return done.returncode, out.decode(errors="replace").strip()[-300:]
+    out = decode_output(done.stdout or b"") + decode_output(done.stderr or b"")
+    return done.returncode, out.strip()[-300:]
+
+
+def decode_output(raw: bytes) -> str:
+    """A Windows tool's captured output as text. powercfg and others may write UTF-16 (with or
+    without a BOM) when their output isn't a console, or the OEM code page: read as UTF-8 a GUID
+    in UTF-16 would never match."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if len(raw) > 1 and raw.count(b"\x00") * 3 >= len(raw):  # UTF-16 without a BOM
+        return raw.decode("utf-16-le", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("oem" if sys.platform == "win32" else "latin-1", errors="replace")
 
 
 def start_command(argv: tuple[str, ...], wait: float = 15) -> tuple[int | None, str]:

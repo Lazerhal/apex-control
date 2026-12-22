@@ -51,6 +51,11 @@ TIMEOUT = httpx.Timeout(60, connect=5)
 HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
+# The agent ran it, or refused this action or value: the only answers that count for or
+# against machine.control's level (422 its settings refused it, 502 it failed)
+REFUSED_STATUSES = frozenset({422, 502})
+# The agent may have started it and can't say how it went: not run again, not counted
+UNSURE_STATUSES = frozenset({409, 500})
 
 
 class AgentError(Exception):
@@ -95,14 +100,19 @@ async def call(method: str, path: str, body: dict | None = None,
     if not isinstance(data, dict):
         data = {}
     why = str(data.get("refused") or data.get("failed") or f"status {res.status_code}")[:300]
-    if res.status_code in RETRY_STATUSES:
+    status_code = res.status_code
+    if status_code < 400:
+        return data
+    if status_code in RETRY_STATUSES:
         # Busy with another action, or not ready: not this action's failure, so try again
         raise AgentError(f"Morpheus is busy: {why}")
-    if res.status_code == 409:
+    if status_code in UNSURE_STATUSES:
         raise AgentUnsure(f"Morpheus: {why}")
-    if res.status_code >= 400:
+    if status_code in REFUSED_STATUSES:
         raise AgentRefused(f"Morpheus: {why}")
-    return data
+    # 401 (key), 403 (address), 404, 400…: the call itself wasn't taken, which says nothing
+    # about the action, so it isn't counted: it waits, and is given up after CARRY_OUT_WITHIN
+    raise AgentError(f"Morpheus didn't take the call (status {status_code}): {why}")
 
 
 async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
@@ -243,8 +253,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         logger.warning("%s given up: no answer from Morpheus within %s minutes", name, minutes)
         return await _record(db, request_id, "failed", counts=False, note=(
             f"{name} ({req.title}): APEX couldn't confirm it within {minutes} minutes of the OK "
-            "(Morpheus didn't answer), so it won't be tried again. It may or may not have "
-            "happened: check the PC before filing it again."))
+            "(Morpheus didn't answer, or didn't take the call: APEX's log says which), so it "
+            "won't be tried again. It may or may not have happened: check the PC before filing "
+            "it again."))
     note = None
     try:
         answer = await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
@@ -259,9 +270,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentUnsure as e:
         logger.warning("%s: %s", name, e)
         return await _record(db, request_id, "failed", counts=False, note=(
-            f"{name} ({req.title}): Morpheus restarted while carrying it out, so it may or may "
-            "not have happened, and it won't be tried again. Check the PC, and file it again "
-            "if it didn't happen."))
+            f"{name} ({req.title}): Morpheus was cut short while carrying it out (it restarted, "
+            "or hit an error: see its log), so it may or may not have happened, and it won't be "
+            "tried again. Check the PC, and file it again if it didn't happen."))
     except AgentRefused as e:
         logger.warning("%s failed: %s", name, e)
         outcome = "failed"

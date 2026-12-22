@@ -267,7 +267,7 @@ async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db
     agent.choices["power_plan"] = ["balanced", "turbo"]
     key = (await client.post("/api/machine/actions",
                              json={"action": "power_plan", "value": "turbo"})).json()["key"]
-    agent.status, agent.answer = 403, {"refused": "power_plan must be one of: balanced"}
+    agent.status, agent.answer = 422, {"refused": "power_plan must be one of: balanced"}
     await approve(client, key)
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
@@ -340,6 +340,38 @@ async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, a
     # An earlier try's answer may only have been lost, so it isn't called not done
     assert any("couldn't confirm it" in m and "check the PC" in m and "keeps its level" in m
                for m in told)
+
+
+@pytest.mark.parametrize("status,answer", [
+    (401, {"refused": "no key or a wrong key"}),
+    (403, {"refused": "not from an allowed address"}),
+    (404, {"refused": "unknown path"}),
+])
+async def test_a_call_the_agent_did_not_take_waits_and_is_not_counted(client, agent, db, status,
+                                                                      answer):
+    """A wrong key or an address the agent doesn't allow says nothing about the action."""
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    agent.status, agent.answer = status, answer
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["waiting"] == 1
+    assert await db.fetchval("select outcome from approval_requests") is None
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
+        in (None, "L2")
+
+
+async def test_an_error_inside_the_agent_is_unsure_not_counted(client, agent, db, told):
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    agent.status, agent.answer = 500, {"failed": "the agent hit an error (see its log)"}
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["failed"] == 1
+    assert await db.fetchval("select outcome_by from approval_requests") == "morpheus (not counted)"
+    assert any("cut short" in m for m in told)
 
 
 async def test_an_action_cut_short_by_a_restart_is_not_counted_and_not_run_again(client, agent,

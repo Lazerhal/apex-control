@@ -485,8 +485,8 @@ def test_an_allowed_action_is_done_and_logged(served):
 
 
 @pytest.mark.parametrize("body,status", [
-    ({"action": "shutdown"}, 403),
-    ({"action": "power_plan", "value": "turbo"}, 403),
+    ({"action": "shutdown"}, 422),
+    ({"action": "power_plan", "value": "turbo"}, 422),
     ({"action": "power_plan", "value": "balanced", "command": "format c:"}, 400),
     (["power_plan"], 400),
 ])
@@ -555,7 +555,7 @@ def test_without_a_usable_done_json_no_action_runs(cfg, tmp_path):
     from windows.morpheus_agent.server import Done
     body = {"action": "power_plan", "value": "balanced", "request": "A-11"}
 
-    def post(done):
+    def post(done, body=body):
         commands = Commands(active=BALANCED)
         server = make_server(replace(cfg, listen_port=0), actions.Runner(cfg, command=commands),
                              done=done)
@@ -576,6 +576,10 @@ def test_without_a_usable_done_json_no_action_runs(cfg, tmp_path):
     broken.parent.mkdir()
     broken.write_text("{broken")
     assert post(Done(broken)) == (503, [])
+    # Not even without an approval key, which would skip the record itself
+    assert post(Done(broken), {"action": "power_plan", "value": "balanced"}) == (503, [])
+    # A UPS read changes nothing, so it still answers
+    assert post(Done(broken), {"action": "ups_status", "request": "A-12"})[0] == 200
     # A file that can't be written: the "started" record can't be saved, so nothing runs
     stuck = tmp_path / "stuck"
     stuck.mkdir()
@@ -589,6 +593,14 @@ def test_settings_need_a_log_folder(tmp_path):
     del raw["log_dir"]
     with pytest.raises(config.ConfigError, match="log_dir is missing"):
         config.parse(raw, KEY)
+
+
+def test_windows_tool_output_is_read_whatever_its_encoding():
+    line = f"Power Scheme GUID: {HIGH}  (High performance)"
+    for raw in (line.encode("utf-16"), line.encode("utf-16-le"), line.encode("utf-8"),
+                line.encode("cp437")):
+        assert HIGH in actions.decode_output(raw)
+    assert actions.decode_output(b"") == ""
 
 
 def test_a_failed_action_says_so(served):
