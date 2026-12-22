@@ -389,4 +389,5 @@ def test_a_hanging_model_is_given_up_on_before_apex_stops_waiting():
 
 def test_austin_waits_longer_than_the_api():
     from src.telegram_bot import bot
-    assert bot.HERMES_TIMEOUT_SECONDS > module.QUEUE_SECONDS + module.ANSWER_SECONDS
+    assert bot.HERMES_TIMEOUT_SECONDS > (module.QUEUE_SECONDS + module.GPU_WAIT_SECONDS
+                                         + module.ANSWER_SECONDS)

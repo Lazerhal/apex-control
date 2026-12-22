@@ -122,12 +122,16 @@ async def review(number: int, dry_run: bool = False, model: llm.RoutedModel | No
         named = f" ({_names(parts.too_large)})" if parts.too_large else ""
         raise ReviewError(f"There is nothing to review: the diff is empty, generated or too large{named}.")
     if model is None:
-        model = llm.RoutedModel(MODEL, get_settings().litellm_apex_key, session_factory=one_session)
+        # Batch work on the GPU: a hold (/gpu) stops it at once, rather than after a long wait
+        model = llm.RoutedModel(MODEL, get_settings().litellm_apex_key, session_factory=one_session,
+                                gpu_stop_on_hold=True)
     found = []
     for part in parts.parts:
         try:
             answer = await model.complete(SYSTEM, build_prompt(part),
                                           task_type="local.review", sensitive=True)
+        except llm.GpuHeldError:
+            raise  # the overnight batch leaves the rest for the next night
         except llm.ProviderError as e:
             raise ReviewError(f"The local model gave no review: {e}") from None
         found += findings(answer)
@@ -153,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         print(asyncio.run(review(args.pr, args.dry_run)))
-    except ReviewError as e:
+    except (ReviewError, llm.GpuHeldError) as e:
         print(f"No review: {e}", file=sys.stderr)
         return 1
     return 0

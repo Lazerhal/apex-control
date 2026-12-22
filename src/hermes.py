@@ -1,6 +1,7 @@
 """Hermes, the local assistant (infra/hermes): one conversation with the owner, held through Austin.
 
-Hermes keeps the conversation itself. APEX only remembers which one is current, in a small file so
+Hermes keeps the conversation itself. Each question waits for its turn on the GPU (src/gpu_broker.py)
+as an interactive job, ahead of batch work. APEX only remembers which one is current, in a small file so
 that a restart doesn't lose it. Each question is logged in model_runs, without what was said.
 """
 import asyncio
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import httpx
 
+from src import gpu_broker
 from src.db.models import ModelRun
 from src.model_log import count, log_run
 
@@ -25,8 +27,11 @@ CONNECT_TIMEOUT = 5
 # For one answer. A model that hangs is given up on earlier: LiteLLM cuts it off after 2 minutes and
 # Hermes asks at most twice. That matters as Hermes works on when its caller has left
 ANSWER_SECONDS = 300
-# How long a question waits for the ones before it
-QUEUE_SECONDS = 300
+# How long a question waits for the GPU: longer than one call to "local" (185 seconds), the longest
+# a batch job holds the GPU while another model waits to load
+GPU_WAIT_SECONDS = 240
+# How long a question waits for the one before it: that one's wait for the GPU and its answer
+QUEUE_SECONDS = GPU_WAIT_SECONDS + ANSWER_SECONDS
 SESSION_FILE = Path.home() / ".local/state/apex/hermes-session"
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 
@@ -48,9 +53,11 @@ def _session_id(value) -> str:
 
 class Hermes:
     def __init__(self, api_key: str, session_file: Path | None = None, transport=None,
-                 session_factory=None):
-        """transport is for tests. session_factory defaults to the app's database sessions."""
+                 session_factory=None, broker: gpu_broker.GpuBroker | None = None):
+        """transport is for tests. session_factory defaults to the app's database sessions. broker
+        defaults to this process's GPU broker."""
         self.api_key = api_key.strip()
+        self.broker = broker
         self.session_file = session_file or SESSION_FILE
         self.transport, self.session_factory = transport, session_factory
         self.turn = asyncio.Lock()  # one question at a time: each builds on the answer before it
@@ -98,7 +105,14 @@ class Hermes:
                        status="failed", error="cut off")  # until it turns out otherwise
         started = time.monotonic()
         try:
-            answer = await self._connected(message, run)
+            broker = self.broker or gpu_broker.get_broker()
+            try:
+                async with broker.job(MODEL, gpu_broker.INTERACTIVE, "hermes.chat",
+                                      GPU_WAIT_SECONDS):
+                    started = time.monotonic()  # the time on the model, not in the queue
+                    answer = await self._connected(message, run)
+            except gpu_broker.GpuUnavailable as e:
+                raise HermesError(f"Hermes can't answer now: {e}") from None
             run.status, run.error = "ok", None
             return answer
         except HermesError as e:

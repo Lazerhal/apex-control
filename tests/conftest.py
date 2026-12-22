@@ -166,6 +166,23 @@ async def dispose_engine(database):
 # ── API clients ───────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
+def fresh_gpu_broker():
+    """Each test gets a new GPU broker: no queue, and no holds remembered from another test."""
+    from src import gpu_broker
+    real = gpu_broker.make_probe
+
+    class NoCard:
+        """No nvidia-smi and no Ollama here: the memory check is left out, never waited on."""
+        async def read(self):
+            return gpu_broker.VramReading(free_bytes=None, total_bytes=None, loaded=None)
+    gpu_broker.make_probe = NoCard
+    gpu_broker.reset_broker()
+    yield
+    gpu_broker.make_probe = real
+    gpu_broker.reset_broker()
+
+
+@pytest.fixture(autouse=True)
 def forget_failed_logins():
     from src.rate_limit import login_limiter
     login_limiter.reset()

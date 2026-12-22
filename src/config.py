@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # a day, hand runs included; 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
     grok_reviews_per_day: int = Field(20, ge=0)
+    # The GPU broker (src/gpu_broker.py): one queue for every job on this PC's GPU, paused by /gpu
+    # holds. False: local model calls run at once, as before
+    gpu_broker: bool = True
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False
