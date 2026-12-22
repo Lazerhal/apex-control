@@ -163,9 +163,10 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
             verdict = judge(rule, readings, moment)
             alert = open_alerts.pop((rule.id, sensor), None)
             if alert:
-                # Every reading since it started counts, in case a run came late
-                since_start = [value for taken_at, value in readings if taken_at >= alert.started_at]
-                alert.value, alert.peak = newest, max([alert.peak, newest, *since_start])
+                # Every reading since it started counts, however late a run came
+                highest = await store.peak_since(db, sensor, alert.started_at)
+                alert.value = newest
+                alert.peak = max(v for v in (alert.peak, newest, highest) if v is not None)
                 if verdict == "clear":
                     alert.ended_at, alert.ended_why = moment, "clear"
                     ended.append(alert)
@@ -240,7 +241,9 @@ async def tell(db: AsyncSession, alert: MachineAlert, which: str, text: str,
         await db.commit()
         request_id = req.id
     req = await _request(db, request_id)
-    if req is None or req.status in ("expired", "cancelled"):
+    if req is not None and req.status in ("expired", "cancelled") and req.telegram_message_id:
+        pass  # Austin's notice went out before it ended: told, nothing to file again
+    elif req is None or req.status in ("expired", "cancelled"):
         # Gone, or ended before it reached Hunter: filed again, once
         setattr(alert, f"{which}_request_id", None)
         await db.commit()

@@ -123,15 +123,24 @@ async def collected_throughout(db: AsyncSession, since: datetime,
                                max_gap: timedelta = timedelta(minutes=3)) -> bool:
     """Whether APEX's own collectors (nvidia, linux) saved readings all the way from since until
     now, with no gap longer than max_gap: the PC was awake and APEX running the whole time."""
+    # The newest reading of each minute, by its own time
     minute = func.date_trunc("minute", MachineReading.taken_at)
     times = list(await db.scalars(
-        select(minute).where(MachineReading.source.in_(("nvidia", "linux")),
-                             MachineReading.taken_at >= since - max_gap)
-        .group_by(minute).order_by(minute)))
-    points = [since] + [t for t in times if t > since] + [now()]
-    if not times or times[0] > since:
+        select(func.max(MachineReading.taken_at))
+        .where(MachineReading.source.in_(("nvidia", "linux")),
+               MachineReading.taken_at >= since - max_gap)
+        .group_by(minute).order_by(func.max(MachineReading.taken_at))))
+    before = [t for t in times if t <= since]
+    if not before:
         return False
+    # From the last reading at or before since, not since itself: a gap across it counts too
+    points = [before[-1]] + [t for t in times if t > since] + [now()]
     return all(later - earlier <= max_gap for earlier, later in zip(points, points[1:]))
+
+
+async def peak_since(db: AsyncSession, sensor: str, since: datetime) -> float | None:
+    return await db.scalar(select(func.max(MachineReading.value))
+                           .where(MachineReading.sensor == sensor, MachineReading.taken_at >= since))
 
 
 def bucket_seconds(hours: int, smallest: int) -> int:

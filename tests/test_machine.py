@@ -376,6 +376,29 @@ async def test_a_notice_that_never_went_out_is_filed_again_once_expired(session,
     assert await db.fetchval("select start_told_at from machine_alerts") is None
 
 
+async def test_a_late_run_still_finds_the_highest_reading(session, db, sent):
+    await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
+                     "started_at, start_told_at) values (gen_random_uuid(), 'gpu_temp', 'gpu0.temp_c', "
+                     "'warning', 85, 90, 90, now() - interval '10 minutes', now())")
+    await add(db, "gpu0.temp_c", 99, minutes_ago=9)  # outside the rule's few minutes
+    await series(db, "gpu0.temp_c", [90, 90, 90])
+    await alerts.evaluate(session)
+    assert await db.fetchval("select peak from machine_alerts") == 99
+
+
+async def test_a_notice_that_went_out_is_not_filed_again(session, db, sent):
+    from src import approvals
+    await approvals.set_paused(session, True, "test")
+    await series(db, "mem.used_pct", [96] * 5, source="linux")
+    await alerts.evaluate(session)
+    await alerts.tell_all(session)
+    # Austin told Hunter, then the request expired before the next run
+    await db.execute("update approval_requests set telegram_message_id = '7', status = 'expired'")
+    await alerts.tell_all(session)
+    assert await db.fetchval("select count(*) from approval_requests") == 1
+    assert await db.fetchval("select start_told_at is not null from machine_alerts")
+
+
 async def test_an_open_alert_keeps_its_highest_reading(session, db, sent):
     await series(db, "gpu0.temp_c", [90, 90, 90])
     (alert,), _ = await alerts.evaluate(session)
@@ -429,6 +452,17 @@ async def test_a_silent_sensor_closes_its_alert_as_stale(session, db, sent):
     await alerts.tell_all(session)
     assert sent == ["❔ CPU temperature has sent no readings for 30 minutes, so its alert is closed "
                     "(last 93°C, highest 95°C)"]
+
+
+async def test_a_gap_across_the_start_of_the_silence_is_a_gap(session, db, sent):
+    await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
+                     "started_at, start_told_at) values (gen_random_uuid(), 'cpu_temp', 'cpu.temp_c', "
+                     "'warning', 90, 93, 95, now() - interval '2 hours', now() - interval '2 hours')")
+    await add(db, "cpu.temp_c", 93, minutes_ago=40, source="windows")
+    await add(db, "cpu.util_pct", 5, minutes_ago=32.5, source="linux")  # then nothing for 5 minutes
+    for minute in range(0, 28):
+        await add(db, "cpu.util_pct", 5, minutes_ago=minute, source="linux")
+    assert await alerts.evaluate(session) == ([], [])
 
 
 async def test_a_start_never_sent_goes_out_with_the_end(session, db, sent):
