@@ -2,7 +2,8 @@
 lists. check() turns a request into a plan, or refuses it; run() carries a plan out.
 
     power_plan       a plan named in power_plans          powercfg /setactive <GUID>
-    display_timeout  0 (never) to the longest allowed     powercfg /change monitor-timeout-ac <n>
+    display_timeout  0 (never) to the longest allowed     powercfg /change monitor-timeout-ac
+                                                          and -dc <n>
     fan_config       a config named in fan_control         FanControl.exe -c <file>
     rgb_profile      a profile listed in openrgb           OpenRGB's SDK server: load profile
     ups_status       nothing                               reads the UPS's state (power.py)
@@ -44,7 +45,7 @@ class Plan:
     action: str
     value: object
     argv: tuple[str, ...] = ()
-    detail: str = ""
+    then: tuple[tuple[str, ...], ...] = ()  # commands run after argv, in order
 
 
 def choices(cfg: Config) -> dict[str, object]:
@@ -71,7 +72,10 @@ def check(cfg: Config, action, value) -> Plan:
                 or not 0 <= value <= cfg.display_timeout_max_minutes:
             raise Refused(f"display_timeout must be whole minutes from 0 to "
                           f"{cfg.display_timeout_max_minutes}")
-        return Plan(action, value, ("powercfg", "/change", "monitor-timeout-ac", str(value)))
+        # On mains and on battery alike: the UPS shows up as a battery, so on a power cut
+        # Windows goes by the battery's timeout
+        return Plan(action, value, ("powercfg", "/change", "monitor-timeout-ac", str(value)),
+                    then=(("powercfg", "/change", "monitor-timeout-dc", str(value)),))
     if action == "fan_config":
         if not isinstance(value, str) or value not in cfg.fan_configs:
             raise Refused(f"fan_config must be one of: {', '.join(sorted(cfg.fan_configs)) or 'none set'}")
@@ -127,9 +131,10 @@ class Runner:
     def run(self, plan: Plan) -> dict:
         """Returns what happened. Raises Failed."""
         if plan.action in ("power_plan", "display_timeout"):
-            code, out = self.command(plan.argv)
-            if code != 0:
-                raise Failed(f"powercfg ended with {code}: {out[:200]}")
+            for argv in (plan.argv, *plan.then):
+                code, out = self.command(argv)
+                if code != 0:
+                    raise Failed(f"powercfg ended with {code}: {out[:200]}")
             if plan.action == "power_plan":
                 code, out = self.command(("powercfg", "/getactivescheme"))
                 if code != 0 or plan.argv[-1] not in out.lower():

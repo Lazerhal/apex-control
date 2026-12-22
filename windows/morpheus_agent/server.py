@@ -21,6 +21,8 @@ from .actions import ALLOWED, Failed, Refused, Runner, check, choices
 from .config import Config
 
 MAX_BODY = 4096
+# How long a request waits for the action before it. Then it gets 503, and APEX tries again
+LOCK_WAIT = 5
 audit = logging.getLogger("morpheus.actions")
 logger = logging.getLogger("morpheus")
 
@@ -112,7 +114,7 @@ def make_server(cfg: Config, runner: Runner) -> ThreadingHTTPServer:
             except Refused as e:
                 self._record("refused", action, value, request, str(e))
                 return self._answer(403, {"refused": str(e)})
-            if not lock.acquire(timeout=30):
+            if not lock.acquire(timeout=LOCK_WAIT):
                 self._record("failed", action, value, request, "another action is still running")
                 return self._answer(503, {"failed": "another action is still running"})
             try:

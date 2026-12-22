@@ -47,6 +47,7 @@ class Agent:
         self.running = running
         self.stopping = threading.Event()
         self._last_problem: str | None = None
+        self._last_game: str | None = None
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
         """The readings to send, and what could not be read."""
@@ -74,7 +75,18 @@ class Agent:
                 self.apex.send_readings(readings)
             except ApexError as e:
                 problems.append(str(e))
-        if self.cfg.games and (game := presence.game_running(self.cfg.games, self.running())):
+        game = None
+        if self.cfg.games:
+            running = self.running()
+            if running is None:
+                # tasklist failed: a game that ran last round may still run, so keep its hold
+                # going until tasklist answers again
+                problems.append("tasklist did not answer: the GPU hold stays as it was")
+                game = self._last_game
+            else:
+                game = presence.game_running(self.cfg.games, running)
+            self._last_game = game
+        if game:
             try:
                 self.apex.hold_gpu(game, presence.HOLD_MINUTES)
             except ApexError as e:

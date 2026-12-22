@@ -119,6 +119,7 @@ JOBS = (
         description="Carries out approved requests to the Windows agent (power plan, display, "
                     "fans, RGB). Does nothing until APEX_MORPHEUS_KEY is set.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
-        # Each call waits at most 30 seconds; a late one is carried out by the next round
-        run=morpheus_actions, timeout_seconds=55, grace_seconds=60, module="core", quiet=True),
+        # Each call waits at most 60 seconds. A round that runs long makes the next one wait
+        # (one at a time); what it didn't reach is carried out by the next round
+        run=morpheus_actions, timeout_seconds=150, grace_seconds=60, module="core", quiet=True),
 )

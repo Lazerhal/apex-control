@@ -42,7 +42,12 @@ ACTIONS = {
 }
 EXPIRES_MINUTES = 30
 CARRY_OUT_WITHIN = timedelta(minutes=30)
-TIMEOUT = httpx.Timeout(30, connect=5)
+# Longer than the agent's slowest action (two powercfg runs of up to 20 seconds, after waiting
+# up to 5 seconds for another action to end). A call that still times out waits for the next
+# round: every action sets a state, so doing it twice does no harm
+TIMEOUT = httpx.Timeout(60, connect=5)
+# The agent's answers that mean "try again later", not "refused"
+RETRY_STATUSES = frozenset({429, 503})
 
 
 class AgentError(Exception):
@@ -77,9 +82,12 @@ async def call(method: str, path: str, body: dict | None = None,
         data = {}
     if not isinstance(data, dict):
         data = {}
+    why = str(data.get("refused") or data.get("failed") or f"status {res.status_code}")[:300]
+    if res.status_code in RETRY_STATUSES:
+        # Busy with another action, or not ready: not this action's failure, so try again
+        raise AgentError(f"Morpheus is busy: {why}")
     if res.status_code >= 400:
-        why = data.get("refused") or data.get("failed") or f"status {res.status_code}"
-        raise AgentRefused(f"Morpheus: {str(why)[:300]}")
+        raise AgentRefused(f"Morpheus: {why}")
     return data
 
 

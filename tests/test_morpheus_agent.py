@@ -234,8 +234,10 @@ def test_anything_off_the_list_is_refused(cfg, action, value, reason):
 def test_plans_come_from_the_settings_not_from_apex(cfg):
     assert actions.check(cfg, "power_plan", "high_performance").argv == (
         "powercfg", "/setactive", HIGH)
-    assert actions.check(cfg, "display_timeout", 0).argv == (
-        "powercfg", "/change", "monitor-timeout-ac", "0")
+    display = actions.check(cfg, "display_timeout", 0)
+    assert display.argv == ("powercfg", "/change", "monitor-timeout-ac", "0")
+    # On the UPS's battery too
+    assert display.then == (("powercfg", "/change", "monitor-timeout-dc", "0"),)
     assert actions.check(cfg, "fan_config", "quiet").argv[:2] == (
         r"C:\FanControl\FanControl.exe", "-c")
     assert actions.choices(cfg)["power_plan"] == ["balanced", "high_performance"]
@@ -262,6 +264,10 @@ def test_a_power_plan_is_switched_and_checked(cfg):
             actions.check(cfg, "power_plan", "high_performance"))
     with pytest.raises(actions.Failed, match="ended with 1"):
         actions.Runner(cfg, command=Commands(code=1)).run(actions.check(cfg, "display_timeout", 5))
+    commands = Commands()
+    actions.Runner(cfg, command=commands).run(actions.check(cfg, "display_timeout", 15))
+    assert commands.ran == [("powercfg", "/change", "monitor-timeout-ac", "15"),
+                            ("powercfg", "/change", "monitor-timeout-dc", "15")]
 
 
 def test_fan_control_and_openrgb(cfg, tmp_path):
@@ -521,6 +527,17 @@ def test_a_round_sends_readings_and_holds_the_gpu_while_a_game_runs(cfg):
     agent.running = lambda: {"explorer.exe"}
     agent.round()
     assert len(fake.holds) == 1
+
+
+def test_when_tasklist_fails_the_hold_is_kept_going(cfg):
+    fake = FakeApex()
+    answers = iter([{"game.exe"}, None, None, set()])
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: next(answers))
+    for _ in range(4):
+        agent.round()
+    # Renewed while tasklist didn't answer, then let run out once it said the game was gone
+    assert fake.holds == [("game.exe", 3)] * 3
 
 
 def test_a_problem_is_logged_once_and_its_end_too(cfg, caplog):

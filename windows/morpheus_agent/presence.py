@@ -13,15 +13,18 @@ import sys
 HOLD_MINUTES = 3
 
 
-def running_programs() -> set[str]:
-    """The names of the programs running now, lower case (tasklist; nothing off Windows)."""
+def running_programs() -> set[str] | None:
+    """The names of the programs running now, lower case (tasklist; nothing off Windows). None
+    when tasklist failed: not knowing is not "no game"."""
     if sys.platform != "win32":
         return set()
     try:
         done = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=20,
                               shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired):
-        return set()
+        return None
+    if done.returncode != 0:
+        return None
     return parse_tasklist(done.stdout.decode(errors="replace"))
 
 

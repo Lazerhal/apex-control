@@ -194,6 +194,32 @@ async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db
     assert any("machine.control" in m and "L1" in m for m in told)
 
 
+async def test_a_busy_agent_is_tried_again_not_failed(client, agent, db):
+    agent.status, agent.answer = 503, {"failed": "another action is still running"}
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["waiting"] == 1
+    assert await db.fetchval("select outcome from approval_requests") is None
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
+        in (None, "L2")
+    agent.status, agent.answer = 200, None
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["ok"] == 1
+
+
+async def test_an_l4_request_survives_an_agent_that_is_down(agent, db):
+    agent.down = True
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        req = await morpheus.request(session, "rgb_profile", "Off", requested_by="test",
+                                     scheduled=True)
+    assert (req.status, req.outcome, req.responded_at is not None) == ("approved", None, True)
+    assert await db.fetchval("select status from approval_requests") == "approved"
+
+
 async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, agent, db):
     agent.down = True
     key = (await client.post("/api/machine/actions",
@@ -239,7 +265,8 @@ async def test_austin_s_owner_key_files_a_request_too(anon, agent):
 def test_the_actions_job_is_scheduled():
     from src.scheduler.jobs import JOBS
     spec = next(s for s in JOBS if s.id == "morpheus-actions")
-    assert spec.quiet and spec.timeout_seconds < 60
+    # Long enough for at least two of the slowest calls to the agent
+    assert spec.quiet and spec.timeout_seconds >= 2 * morpheus.TIMEOUT.read
 
 
 def test_apex_s_list_is_the_agent_s_list():
