@@ -75,7 +75,7 @@ class Done:
                 if not isinstance(loaded, dict):
                     raise ValueError("not an object")
                 self.items = {k: v for k, v in loaded.items() if isinstance(v, dict)
-                              and v.get("state") in ("started", "done")
+                              and v.get("state") in ("started", "done", "failed")
                               and isinstance(v.get("at"), (int, float))}
             except (OSError, ValueError, UnicodeDecodeError) as e:
                 self.broken = (f"{path} can't be read ({type(e).__name__}); no action runs until "
@@ -115,12 +115,6 @@ class Done:
                 self.items[key] = before
             raise
 
-    def forget(self, key: str) -> None:
-        if self.items.pop(key, None) is not None:
-            try:
-                self._save()
-            except NotRecorded as e:
-                logger.warning("%s: a failed approval stays recorded", e)
 
 
 def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> ThreadingHTTPServer:
@@ -218,6 +212,9 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                     self._record("done", action, value, request, "already done: not run again")
                     return self._answer(200, {"action": action, "value": value,
                                               **before["result"], "repeated": True})
+                if before["state"] == "failed":
+                    self._record("failed", action, value, request, "already failed: not run again")
+                    return self._answer(502, {**before["result"], "repeated": True})
                 # Started, and the agent stopped before it could say how it went
                 why = "it may already have been done before the agent restarted: not run again"
                 self._record("refused", action, value, request, why)
@@ -232,7 +229,13 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                         logger.error("%s: %s was done but is recorded as only started", e, request)
             except Failed as e:
                 if seen is not None:
-                    done.forget(seen)  # it failed: APEX records that and does not ask again
+                    # Kept, not forgotten: it may have changed something before it failed (the
+                    # display's AC timeout before the DC one), so a repeat gets this answer again
+                    try:
+                        done.put(seen, "failed", {"failed": str(e)})
+                    except NotRecorded as not_saved:
+                        logger.error("%s: %s failed but is recorded as only started",
+                                     not_saved, request)
                 self._record("failed", action, value, request, str(e))
                 return self._answer(502, {"failed": str(e)})
             except Exception as e:  # never the whole server

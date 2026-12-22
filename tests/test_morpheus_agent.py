@@ -289,10 +289,12 @@ def test_plans_come_from_the_settings_not_from_apex(cfg):
 
 class Commands:
     def __init__(self, active=HIGH, code=0):
-        self.ran, self.active, self.code = [], active, code
+        self.ran, self.active, self.code, self.fail_on = [], active, code, None
 
     def __call__(self, argv, timeout=20):
         self.ran.append(argv)
+        if self.fail_on and self.fail_on in argv:
+            return 1, "denied"
         if argv[1] == "/getactivescheme":
             return 0, f"Power Scheme GUID: {self.active}  (High performance)"
         return self.code, "done"
@@ -571,6 +573,21 @@ def test_a_failed_action_says_so(served):
     status, body = send("POST", "/actions", {"action": "display_timeout", "value": 10})
     assert status == 502 and "ended with 2" in body["failed"]
     assert log[-1]["outcome"] == "failed"
+
+
+def test_a_failed_approval_is_not_run_again(served):
+    """It may have changed something before failing (the AC timeout, then not the DC one): a
+    repeat after a lost answer gets the failure again, and nothing runs."""
+    send, log, commands = served
+    commands.fail_on = "monitor-timeout-dc"  # the AC timeout is set, then the DC one fails
+    body = {"action": "display_timeout", "value": 10, "request": "A-21"}
+    status, _ = send("POST", "/actions", body)
+    status2, again = send("POST", "/actions", body)
+    assert (status, status2) == (502, 502) and again["repeated"] is True
+    assert "denied" in again["failed"]
+    assert commands.ran == [("powercfg", "/change", "monitor-timeout-ac", "10"),
+                            ("powercfg", "/change", "monitor-timeout-dc", "10")]
+    assert log[-1]["reason"] == "already failed: not run again"
 
 
 def test_oversized_bodies_other_paths_and_methods_are_refused(served):
