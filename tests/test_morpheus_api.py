@@ -367,6 +367,19 @@ async def test_an_action_cut_short_by_a_restart_is_not_counted_and_not_run_again
         == "L1"
 
 
+async def test_a_ups_read_tells_hunter_what_it_found(client, agent, told):
+    agent.answer = {"action": "ups_status", "done": True,
+                    "ups": {"on_battery": True, "charge_pct": 83.0, "runtime_min": 21.0}}
+    res = await client.post("/api/machine/actions", json={"action": "ups_status"})
+    await approve(client, res.json()["key"])
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["ok"] == 1
+    assert any("UPS on battery, 83% charged, about 21 minutes of runtime." in m for m in told)
+    assert morpheus.ups_summary(None).startswith("the agent sees no UPS")
+    assert morpheus.ups_summary({"on_battery": False}) == "UPS on mains power."
+
+
 async def test_a_scheduled_mode_change_runs_at_once(agent, db):
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:

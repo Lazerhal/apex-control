@@ -192,7 +192,8 @@ def _open(request_id):
 async def _record(db: AsyncSession, request_id, outcome: str, counts: bool = True,
                   note: str | None = None) -> str | None:
     """Stores the outcome, the row held only for that: unless Hunter or anyone else gave it one
-    meanwhile. An outcome that doesn't count comes with a note for Hunter."""
+    meanwhile. An outcome that doesn't count comes with a note for Hunter, and so does a UPS
+    read (what it found)."""
     from src import approvals
     req = (await db.execute(_open(request_id).with_for_update())).scalar_one_or_none()
     if req is None:
@@ -200,7 +201,7 @@ async def _record(db: AsyncSession, request_id, outcome: str, counts: bool = Tru
         return None
     await approvals.record_outcome(db, req, outcome, "morpheus", counts=counts)
     if note:
-        await approvals.tell_owner(f"{note} {req.type} keeps its level.")
+        await approvals.tell_owner(note if counts else f"{note} {req.type} keeps its level.")
     return outcome
 
 
@@ -233,10 +234,13 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         logger.warning("%s not carried out: %s", name, why)
         return await _record(db, request_id, "failed", counts=False,
                              note=f"{name} ({req.title}) was not carried out: {why}.")
+    note = None
     try:
-        await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
-                                        "request": name}, transport=transport)
+        answer = await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
+                                                 "request": name}, transport=transport)
         outcome = "ok"
+        if action == "ups_status":
+            note = f"{name}: {ups_summary(answer.get('ups'))}"
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)
@@ -250,7 +254,21 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentRefused as e:
         logger.warning("%s failed: %s", name, e)
         outcome = "failed"
-    return await _record(db, request_id, outcome)
+    return await _record(db, request_id, outcome, note=note)
+
+
+def ups_summary(ups: Any) -> str:
+    """The UPS's state from the agent's answer to ups_status, in a line for Hunter."""
+    if not isinstance(ups, dict):
+        return "the agent sees no UPS (Windows reports no battery)"
+    on_battery = ups.get("on_battery")
+    parts = ["on battery" if on_battery else "on mains power" if on_battery is False
+             else "power source unknown"]
+    if isinstance(ups.get("charge_pct"), (int, float)):
+        parts.append(f"{ups['charge_pct']:.0f}% charged")
+    if isinstance(ups.get("runtime_min"), (int, float)):
+        parts.append(f"about {ups['runtime_min']:.0f} minutes of runtime")
+    return "UPS " + ", ".join(parts) + "."
 
 
 async def _cli(args) -> int:
