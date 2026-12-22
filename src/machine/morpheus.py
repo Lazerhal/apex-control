@@ -106,8 +106,11 @@ async def call(method: str, path: str, body: dict | None = None,
         data = {}
     why = str(data.get("refused") or data.get("failed") or f"status {res.status_code}")[:300]
     status_code = res.status_code
-    if status_code < 400:
+    if 200 <= status_code < 300:
         return data
+    if status_code < 400:
+        # Redirects aren't followed (the key would go along): not the agent's answer
+        raise AgentError(f"Morpheus didn't take the call (status {status_code})")
     if status_code in RETRY_STATUSES:
         # Busy with another action, or not ready: not this action's failure, so try again
         raise AgentError(f"Morpheus is busy: {why}")
@@ -127,6 +130,9 @@ async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str,
                 "error": "APEX_MORPHEUS_KEY is not set"}
     try:
         data = await call("GET", "/health", transport=transport, timeout=HEALTH_TIMEOUT)
+        if data.get("ok") is not True:
+            # Something answers there, but not as Morpheus does
+            raise AgentError(f"what answers at {get_settings().morpheus_url} isn't Morpheus")
     except (AgentError, AgentRefused) as e:
         return {"configured": True, "reachable": False, "version": None, "choices": None,
                 "error": str(e)}
@@ -138,7 +144,11 @@ def value_problem(choices: Any, action: str, value: Any) -> str | None:
     """Why the agent would refuse this value, by the choices its /health lists; None when it
     would take it, or when it lists nothing for the action (an older agent: it still checks)."""
     allowed = choices.get(action) if isinstance(choices, dict) else None
-    if isinstance(allowed, list):
+    if isinstance(choices, dict) and action in choices and allowed is None:
+        # Listed with no choices (ups_status): it takes no value at all
+        if value is not None:
+            return f"{action} takes no value"
+    elif isinstance(allowed, list):
         if value not in allowed:
             return f"{action} must be one of: {', '.join(map(str, allowed)) or 'none set'}"
     elif isinstance(allowed, dict) and action == "display_timeout":
@@ -275,6 +285,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     try:
         answer = await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
                                                  "request": name}, transport=transport)
+        if answer.get("done") is not True:
+            # A 2xx that doesn't say done isn't the agent's answer: nobody knows what happened
+            raise AgentUnsure(f"the answer at {get_settings().morpheus_url} didn't say it was done")
         outcome = "ok"
         if action == "ups_status":
             note = f"{name}: {ups_summary(answer.get('ups'))}"

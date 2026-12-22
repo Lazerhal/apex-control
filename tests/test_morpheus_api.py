@@ -287,6 +287,44 @@ async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db
     assert any("machine.control" in m and "L1" in m for m in told)
 
 
+def test_a_ups_read_takes_no_value_even_through_the_generic_route():
+    choices = {"ups_status": None, "power_plan": ["balanced"]}
+    assert morpheus.value_problem(choices, "ups_status", "now") == "ups_status takes no value"
+    assert morpheus.value_problem(choices, "ups_status", None) is None
+    # An older agent that lists nothing for an action: it still checks for itself
+    assert morpheus.value_problem({}, "ups_status", "now") is None
+
+
+async def test_an_answer_that_is_not_the_agents_is_never_taken_as_done(client, agent, db, told):
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    agent.answer = {"something": "else"}  # a 200 from whatever listens there
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["failed"] == 1
+    assert await db.fetchval("select outcome_by from approval_requests") == "morpheus (not counted)"
+    # A redirect is no answer either: it waits
+    key2 = (await client.post("/api/machine/actions",
+                              json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key2)
+    agent.status, agent.answer = 302, {"done": True}
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["waiting"] == 1
+
+
+async def test_a_health_answer_that_is_not_morpheus_is_not_reachable(agent, monkeypatch):
+    real = agent.__call__
+
+    def other(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"hello": "world"})
+        return real(request)
+    monkeypatch.setattr(agent, "transport", lambda: httpx.MockTransport(other))
+    state = await morpheus.status()
+    assert state["reachable"] is False and "isn't Morpheus" in state["error"]
+
+
 def test_true_and_false_are_no_minutes():
     choices = {"display_timeout": {"min": 0, "max": 240}}
     assert morpheus.value_problem(choices, "display_timeout", False)
