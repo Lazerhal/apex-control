@@ -6,7 +6,9 @@ import json
 import logging
 import socket
 import struct
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -342,16 +344,45 @@ def test_a_power_plan_is_switched_and_checked(cfg):
 
 def test_fan_control_and_openrgb(cfg, tmp_path):
     started, loaded = [], []
-    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (None, "still running"),
-                            openrgb=loaded.append, ups=lambda: power.UpsState(False, 100.0, 30.0))
-    assert runner.run(actions.check(cfg, "fan_config", "quiet")) == {"done": True,
-                                                                    "note": "still running"}
+    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (0, ""),
+                            openrgb=loaded.append, ups=lambda: power.UpsState(False, 100.0, 30.0),
+                            running=lambda: {"fancontrol.exe", "explorer.exe"})
+    assert runner.run(actions.check(cfg, "fan_config", "quiet")) == {"done": True}
     assert runner.run(actions.check(cfg, "rgb_profile", "Off")) == {"done": True}
     assert loaded == ["Off"] and started[0][-1].endswith("Quiet.json")
     assert runner.run(actions.check(cfg, "ups_status", None))["ups"]["on_battery"] is False
     (tmp_path / "Quiet.json").unlink()
     with pytest.raises(actions.Failed, match="is not there"):
         runner.run(actions.check(cfg, "fan_config", "quiet"))
+
+
+def test_a_fan_config_switches_only_the_fan_control_already_running(cfg):
+    started = []
+    # Not running at the desktop: nothing is started (it would run unseen, in the service's session)
+    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (0, ""),
+                            running=lambda: {"explorer.exe"})
+    with pytest.raises(actions.Failed, match="isn't running"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+    assert started == []
+    # A launch that stays up became a copy of its own: stopped, and the switch failed
+    runner = actions.Runner(cfg, start=lambda argv: (None, "kept running, so it was stopped"),
+                            running=lambda: {"fancontrol.exe"})
+    with pytest.raises(actions.Failed, match="copy of its own"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+    with pytest.raises(actions.Failed, match="ended with 3"):
+        actions.Runner(cfg, start=lambda argv: (3, ""), running=lambda: {"fancontrol.exe"}).run(
+            actions.check(cfg, "fan_config", "quiet"))
+    # tasklist failed: not knowing isn't "not running", so the switch is tried
+    assert actions.Runner(cfg, start=lambda argv: (0, ""), running=lambda: None).run(
+        actions.check(cfg, "fan_config", "quiet")) == {"done": True}
+
+
+def test_a_launch_that_keeps_running_is_stopped():
+    started = time.monotonic()
+    code, note = actions.start_command((sys.executable, "-c", "import time; time.sleep(30)"),
+                                       wait=0.5)
+    assert code is None and "stopped" in note and time.monotonic() - started < 10
+    assert actions.start_command((sys.executable, "-c", "pass"), wait=10) == (0, "")
 
 
 def test_a_command_that_is_not_there_fails_cleanly():

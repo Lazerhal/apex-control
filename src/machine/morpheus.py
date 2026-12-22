@@ -47,6 +47,8 @@ ACTIONS = {
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Read the UPS's state",
 }
+# How a mode's request names a fan or light step it left out
+EXTRA_WORDS = {"fan_config": "the Fan Control config", "rgb_profile": "the OpenRGB profile"}
 EXPIRES_MINUTES = 30
 CARRY_OUT_WITHIN = timedelta(minutes=30)
 # Longer than the agent's slowest action (two powercfg runs of up to 20 seconds, after waiting
@@ -210,10 +212,13 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
     if that makes it approved (L4). Its steps are listed in the request, so Hunter sees what he
     approves; they run in order when it is carried out. Checked against the agent's choices
     first, like one action (request), so a settings gap never fails the request and drops
-    machine.mode to L1."""
+    machine.mode to L1. The fan config and RGB profile join only when the agent's settings list
+    them (modes.py); the request says which were left out."""
     from src import approvals
-    steps = mode.steps()
     state = await status(transport=transport)
+    choices = state["choices"] if state["reachable"] else None
+    steps = mode.steps(choices)
+    left_out = mode.left_out(choices)
     if state["reachable"]:
         problems = [f"{s['value']} ({p})" for s in steps
                     if (p := value_problem(state["choices"], s["action"], s["value"]))]
@@ -226,6 +231,11 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
         raise approvals.Refused(503, "Morpheus isn't answering, so APEX can't check the mode "
                                      f"against its settings: {state['error']}")
     text = f"{mode.label} mode: " + ", then ".join(describe(s["action"], s["value"]) for s in steps)
+    if left_out:
+        why_out = ("isn't in the Windows agent's settings yet" if state["reachable"]
+                   else "can't be checked while the agent isn't answering")
+        text += (". Left out, since it " + why_out + ": "
+                 + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in left_out))
     req = await approvals.create(
         db, kind=SCHEDULED_KIND if scheduled else MODE_KIND,
         title=f"Morpheus: switch to {mode.label} mode"[:200],
@@ -242,13 +252,14 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
 
 def _steps(proposed: dict) -> list[dict] | None:
     """What a request asks the agent for, in order, or None when it is not one of ours. A
-    mode's steps must be exactly the mode's own: one filed through the generic route with other
-    steps does not run."""
+    mode's steps must be the mode's own (its base steps, then any of its fan and light steps, as
+    modes.Mode.allows says): one filed through the generic route with other steps does not run."""
     if "mode" in proposed:
         mode = MODES.get(proposed["mode"]) if isinstance(proposed["mode"], str) else None
-        if mode is None or proposed.get("steps") != mode.steps():
+        steps = proposed.get("steps")
+        if mode is None or not mode.allows(steps):
             return None
-        return mode.steps()
+        return [dict(s) for s in steps]
     action = proposed.get("action")
     if not isinstance(action, str) or action not in ACTIONS:
         return None

@@ -130,10 +130,14 @@ def _requester(request: Request, user: dict) -> tuple[bool, str]:
 
 @router.get("/modes", response_model=MachineModes)
 async def machine_modes(db: AsyncSession = Depends(get_db)):
-    """The four machine modes and what each asks the Windows agent for, the mode last switched
-    to, and a mode request still waiting."""
-    return MachineModes(modes=[m.as_dict() for m in modes.MODES.values()],
-                        **await morpheus.last_mode(db))
+    """The four machine modes and what each asks the Windows agent for now (steps), its fan and
+    light steps and whether the agent's settings list them (extras; set_up is null while the
+    agent isn't answering), the mode last switched to, and a mode request still waiting."""
+    state = await morpheus.status()
+    choices = state["choices"] if state["reachable"] else None
+    return MachineModes(modes=[m.as_dict(choices, known=state["reachable"])
+                               for m in modes.MODES.values()],
+                        agent_reachable=state["reachable"], **await morpheus.last_mode(db))
 
 
 @router.post("/mode", response_model=MorpheusActionFiled, status_code=201)
