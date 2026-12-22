@@ -92,6 +92,7 @@ describe('sensor names', () => {
     assert.deepEqual(m.describeSensor('fan.cpu_fan_1.rpm'), { group: 'fans', label: 'cpu fan 1' });
     assert.deepEqual(m.describeSensor('drive.c.temp_c'), { group: 'temps', label: 'Drive C' });
     assert.equal(m.describeSensor('gpu0.fan.rpm').label, 'GPU 0 fan speed');
+    assert.deepEqual(m.describeSensor('ups.charge_pct'), { group: 'ups', label: 'Battery charge' });
   });
   test('keeps anything else as it came', () => {
     assert.deepEqual(m.describeSensor('psu.out_w'), { group: 'other', label: 'psu.out_w' });

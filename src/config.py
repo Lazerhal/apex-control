@@ -1,10 +1,60 @@
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from urllib.parse import urlsplit
+import ipaddress
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
 MIN_SECRET_LENGTH = 32
+
+
+WSL_NIC = "eth0"  # WSL's own virtual network card: its gateway is the Windows host
+
+
+def agent_host_is_local(hostname: str | None) -> bool:
+    """Whether MORPHEUS_URL's host is this PC: localhost, a loopback address, or the Windows
+    host as WSL's own card sees it now. Checked at startup and again before every call, since
+    the gateway can change (NAT addresses move when Windows restarts)."""
+    if hostname == "localhost":
+        return True
+    try:
+        host = ipaddress.ip_address(hostname or "")
+    except ValueError:
+        return False
+    return host.is_loopback or host == default_gateway()
+
+
+def agent_host_could_be_local(hostname: str | None) -> bool:
+    """Whether MORPHEUS_URL's host can ever be this PC: localhost, a loopback address, or a
+    private IPv4 address (where WSL's NAT gateway, the Windows host, always is). Checked when
+    the settings load. Whether it is this PC now is agent_host_is_local, checked before every
+    call: a gateway that moved after a restart must not stop APEX from starting."""
+    if hostname == "localhost":
+        return True
+    try:
+        host = ipaddress.ip_address(hostname or "")
+    except ValueError:
+        return False
+    return host.is_loopback or (host.version == 4 and host.is_private and not (
+        host.is_unspecified or host.is_link_local or host.is_multicast))
+
+
+def default_gateway(route_file: str = "/proc/net/route", iface: str = WSL_NIC):
+    """The IPv4 default gateway on WSL's own network card, or None. Under WSL's NAT networking
+    it is the Windows host (MORPHEUS_URL may point there). A default route on any other card,
+    such as a VPN's, is never taken."""
+    try:
+        with open(route_file) as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                if len(fields) > 3 and fields[0] == iface and fields[1] == "00000000" \
+                        and int(fields[3], 16) & 2:
+                    return ipaddress.IPv4Address(int(fields[2], 16).to_bytes(4, "little"))
+    except (OSError, ValueError, StopIteration):
+        pass
+    return None
 
 class Settings(BaseSettings):
     database_url: str
@@ -54,6 +104,13 @@ class Settings(BaseSettings):
     machine_alerts: bool = True
     # The disks to read, as paths, comma separated (e.g. "/,/mnt/f")
     machine_disks: str = "/"
+    # The Windows-side agent, Morpheus (windows/morpheus_agent, src/machine/morpheus.py). Its own
+    # key: it opens only the readings and the morpheus GPU hold here, and only APEX may call the
+    # agent with it. Held by the API and the agent's key file on Windows, nothing else. Empty:
+    # APEX takes nothing from the agent and never calls it
+    apex_morpheus_key: str = ""
+    # Where the agent listens, as APEX in WSL reaches it
+    morpheus_url: str = "http://127.0.0.1:8766"
     # The GPU broker (src/gpu_broker.py): one queue for every job on this PC's GPU, paused by /gpu
     # holds. False: local model calls run at once, as before
     gpu_broker: bool = True
@@ -72,7 +129,7 @@ class Settings(BaseSettings):
             raise ValueError(f"JWT_SECRET_KEY must be set to at least {MIN_SECRET_LENGTH} characters")
         return value
 
-    @field_validator("apex_internal_key", "apex_owner_bot_key")
+    @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key")
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
@@ -97,6 +154,40 @@ class Settings(BaseSettings):
         if key and key in others:
             raise ValueError("APEX_OWNER_BOT_KEY must be a new key of its own, not another setting's")
         return self
+
+    @model_validator(mode="after")
+    def morpheus_key_is_its_own(self):
+        """The agent's key opens only its own two routes: not if it is another key too."""
+        key = self.apex_morpheus_key.strip()
+        others = {str(getattr(self, name)).strip() for name in type(self).model_fields
+                  if name != "apex_morpheus_key"}
+        if key and key in others:
+            raise ValueError("APEX_MORPHEUS_KEY must be a new key of its own, not another setting's")
+        return self
+
+    @field_validator("morpheus_url")
+    @classmethod
+    def morpheus_url_is_an_address(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        problem = "MORPHEUS_URL must be an http:// address, e.g. http://127.0.0.1:8766"
+        try:
+            parts = urlsplit(value)
+            parts.port  # a port that is not a number raises here, not on the first call
+        except ValueError:
+            raise ValueError(problem) from None
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc \
+                or parts.path or parts.query or parts.fragment or parts.port is None:
+            raise ValueError(problem)
+        # The agent only ever runs on this PC: Windows' own loopback (WSL mirrored networking)
+        # or, with WSL's NAT networking, the Windows host, which is WSL's default gateway. A
+        # public address or a name can never be that. A private address is taken here, since
+        # the gateway can move when Windows restarts and APEX must still start; call() sends
+        # the key only while the address is the gateway (another device on a home network or
+        # a Docker bridge is never sent it)
+        if not agent_host_could_be_local(parts.hostname):
+            raise ValueError(f"{problem}: the host must be 127.0.0.1, or the Windows host's "
+                             "address on WSL's network (`ip route show default dev eth0`)")
+        return value
 
     @field_validator("apex_timezone")
     @classmethod

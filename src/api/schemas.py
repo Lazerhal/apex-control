@@ -1,5 +1,6 @@
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
-from typing import Annotated, Literal, Optional
+from pydantic import (AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StrictInt,
+                      StrictStr, field_validator)
+from typing import Annotated, Literal, Optional, Union
 from datetime import datetime
 from src.db.models import ProjectStage, ProjectType
 from src.approval_rules import (LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES,
@@ -787,3 +788,30 @@ class MachineReadingsIn(BaseModel):
 
 class MachineReadingsStored(BaseModel):
     stored: int
+
+class MorpheusStatus(BaseModel):
+    """Whether APEX can reach the Windows agent, and what it may ask it for (its choices come
+    from the agent's own settings file)."""
+    configured: bool
+    reachable: bool
+    version: Optional[str] = None
+    actions: dict[str, str]
+    choices: Optional[dict] = None
+    error: Optional[str] = None
+
+class MorpheusActionIn(RequestModel):
+    """One action for the Windows agent. It is filed as an approval request (machine.control,
+    L2) and carried out once approved. value: the plan, config or profile's name, or the
+    display timeout in minutes; none for ups_status."""
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["power_plan", "display_timeout", "fan_config", "rgb_profile", "ups_status"]
+    value: Optional[Union[Annotated[StrictStr, Field(min_length=1, max_length=40)],
+                          Annotated[StrictInt, Field(ge=0, le=600)]]] = None
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+class MorpheusActionFiled(BaseModel):
+    key: str
+    level: str
+    status: str
+    outcome: Optional[str] = None

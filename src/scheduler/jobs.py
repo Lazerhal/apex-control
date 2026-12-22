@@ -64,6 +64,11 @@ async def machine_history() -> None:
     await keep_history()
 
 
+async def morpheus_actions() -> None:
+    from src.machine.jobs import morpheus_actions
+    await morpheus_actions()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -110,4 +115,12 @@ JOBS = (
                     "readings, hours and ended alerts past their time.",
         trigger=lambda tz: CronTrigger(minute=5, timezone=tz),
         run=machine_history, timeout_seconds=300, module="sentinel", quiet=True),
+    JobSpec(
+        id="morpheus-actions", name="Morpheus actions",
+        description="Carries out approved requests to the Windows agent (power plan, display, "
+                    "fans, RGB). Does nothing until APEX_MORPHEUS_KEY is set.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # Each call waits at most 60 seconds. A round that runs long makes the next one wait
+        # (one at a time); what it didn't reach is carried out by the next round
+        run=morpheus_actions, timeout_seconds=150, grace_seconds=60, module="core", quiet=True),
 )

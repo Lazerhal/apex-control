@@ -91,3 +91,19 @@ async def get_current_user_or_bot(
             return {"sub": "apex-telegram-bot", "type": "bot"}
     # Fall through to normal JWT auth
     return await get_current_user(request, credentials)
+
+
+MORPHEUS = {"sub": "morpheus", "type": "morpheus"}
+
+
+async def get_current_user_bot_or_morpheus(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)
+) -> dict:
+    """get_current_user_or_bot, and also the Windows agent's own key (APEX_MORPHEUS_KEY, sent as
+    X-Bot-Auth). Only the routes that name this dependency take that key: the readings and the
+    agent's GPU hold. Everywhere else it is no key at all."""
+    bot_auth = request.headers.get("X-Bot-Auth")
+    if bot_auth and _same_key(bot_auth, get_settings().apex_morpheus_key):
+        return dict(MORPHEUS)
+    return await get_current_user_or_bot(request, credentials)

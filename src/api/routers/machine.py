@@ -1,23 +1,28 @@
 """The Machine page's data: the latest readings, their history, alerts, and readings sent in by
-the Windows side. How they are taken and kept: src/machine.
+the Windows side. How they are taken and kept: src/machine. Also the Windows agent (Morpheus):
+whether APEX reaches it, and asking it for an action (src/machine/morpheus.py).
 """
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth import get_current_user_or_bot
+from src import approval_rules, approvals
+from src.api.routers.approvals import owner
+from src.auth import get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.api.schemas import (
     MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
     MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
-    MachineSourceState)
+    MachineSourceState, MorpheusActionFiled, MorpheusActionIn, MorpheusStatus)
 from src.db.models import MachineAlert
 from src.db.session import get_db
-from src.machine import alerts, store, windows
+from src.machine import alerts, morpheus, store, windows
 from src.machine.sensors import SOURCES, unit_of
 
 router = APIRouter(prefix="/api/machine", tags=["machine"])
+# The one route the Windows agent's own key opens (src/main.py includes it with that key)
+agent_router = APIRouter(prefix="/api/machine", tags=["machine"])
 
 # A source counts as connected with a reading this recent (they come once a minute)
 CONNECTED_WITHIN = timedelta(minutes=5)
@@ -78,16 +83,55 @@ async def machine_rules():
     return alerts.rules_summary()
 
 
-@router.post("/readings", response_model=MachineReadingsStored, status_code=201)
-async def add_readings(data: MachineReadingsIn, user: dict = Depends(get_current_user_or_bot),
+@router.get("/agent", response_model=MorpheusStatus)
+async def agent_status():
+    """Whether APEX reaches the Windows agent (Morpheus), and what it may ask it for."""
+    return MorpheusStatus(**await morpheus.status(), actions=morpheus.ACTIONS)
+
+
+@router.post("/actions", response_model=MorpheusActionFiled, status_code=201)
+async def ask_agent(data: MorpheusActionIn, request: Request,
+                    user: dict = Depends(get_current_user_or_bot),
+                    db: AsyncSession = Depends(get_db)):
+    """Asks the Windows agent for one action. It is filed as an approval request
+    (machine.control, L2: Hunter approves it) and carried out within a minute of the approval.
+    A value the agent's settings don't list (its /health choices) is refused here, 422, before
+    anything is filed; while the agent doesn't answer, nothing is filed (503)."""
+    if not morpheus.configured():
+        raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "
+                                                    "agent isn't set up")
+    if data.action == "ups_status" and data.value is not None:
+        raise HTTPException(status_code=422, detail="ups_status takes no value")
+    if data.action != "ups_status" and data.value is None:
+        raise HTTPException(status_code=422, detail=f"{data.action} needs a value")
+    if (data.action == "display_timeout") != isinstance(data.value, int):
+        raise HTTPException(status_code=422, detail="display_timeout takes minutes; the others "
+                                                    "take a name")
+    try:
+        owner(request, user)
+        automatic, who = True, "hunter"
+    except HTTPException:
+        automatic, who = user.get("type") == "bot", str(user.get("sub") or "unknown")
+    try:
+        req = await morpheus.request(db, data.action, data.value, requested_by=who[:100],
+                                     why=(data.reason or "").strip(), automatic=automatic)
+    except approvals.Refused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
+                               status=req.status, outcome=req.outcome)
+
+
+@agent_router.post("/readings", response_model=MachineReadingsStored, status_code=201)
+async def add_readings(data: MachineReadingsIn,
+                       user: dict = Depends(get_current_user_bot_or_morpheus),
                        db: AsyncSession = Depends(get_db)):
     """Readings from the Windows side (Morpheus, with LibreHardwareMonitor): CPU and board
     temperatures, fans, and Windows' own CPU and memory figures. See src/machine/windows.py.
-    Only with the bot key (X-Bot-Auth): readings can start alerts, so no dashboard login sends
-    them."""
-    if user.get("type") != "bot":
+    Only with the agent's key (APEX_MORPHEUS_KEY) or the bot key, as X-Bot-Auth: readings can
+    start alerts, so no dashboard login sends them."""
+    if user.get("type") not in ("morpheus", "bot"):
         raise HTTPException(status_code=403, detail="Only the Windows agent sends readings, "
-                                                    "with the bot key")
+                                                    "with its key")
     try:
         readings = windows.readings_from([(r.sensor, r.value) for r in data.readings],
                                          data.taken_at, store.now())
