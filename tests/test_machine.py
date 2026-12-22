@@ -454,6 +454,17 @@ async def test_a_silent_sensor_closes_its_alert_as_stale(session, db, sent):
                     "(last 93°C, highest 95°C)"]
 
 
+async def test_a_stale_close_keeps_the_highest_reading(session, db, sent):
+    await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
+                     "started_at, start_told_at) values (gen_random_uuid(), 'cpu_temp', 'cpu.temp_c', "
+                     "'warning', 90, 93, 93, now() - interval '40 minutes', now() - interval '40 minutes')")
+    await add(db, "cpu.temp_c", 99, minutes_ago=39, source="windows")  # then the sensor stopped
+    for minute in range(0, 33):
+        await add(db, "cpu.util_pct", 5, minutes_ago=minute, source="linux")
+    _, ended = await alerts.evaluate(session)
+    assert [(a.ended_why, a.peak) for a in ended] == [("stale", 99)]
+
+
 async def test_a_gap_across_the_start_of_the_silence_is_a_gap(session, db, sent):
     await db.execute("insert into machine_alerts (id, rule, sensor, severity, threshold, value, peak, "
                      "started_at, start_told_at) values (gen_random_uuid(), 'cpu_temp', 'cpu.temp_c', "

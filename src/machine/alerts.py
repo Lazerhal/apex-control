@@ -187,6 +187,10 @@ async def evaluate(db: AsyncSession) -> tuple[list[MachineAlert], list[MachineAl
         for alert in open_alerts.values():
             last = await store.sensor_last_seen(db, alert.sensor)
             if last is None or last < silent_since:
+                # Its readings since the last run, too old for the window above, still count
+                highest = await store.peak_since(db, alert.sensor, alert.started_at)
+                if highest is not None:
+                    alert.peak = max(alert.peak, highest)
                 alert.ended_at, alert.ended_why = moment, "stale"
                 ended.append(alert)
     await db.commit()
