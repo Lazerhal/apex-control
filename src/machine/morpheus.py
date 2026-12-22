@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import approval_rules as rules
 from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
-from src.machine.modes import MODES, Mode
+from src.machine.modes import EXTRA_ACTIONS, MODES, Mode, is_set_up
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +382,12 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         logger.warning("%s waits: %s", name, state["error"])
         return None
     problems = [p for s in steps if (p := value_problem(state["choices"], s["action"], s["value"]))]
+    if "mode" in proposed:
+        # A mode's fans and lights run only when the agent lists them by name, as when it was
+        # filed: an agent that lists no such choices at all doesn't get them either
+        problems += [f"{s['action']} {s['value']} isn't in the agent's settings" for s in steps
+                     if s["action"] in EXTRA_ACTIONS and not is_set_up(state["choices"], s)
+                     and not value_problem(state["choices"], s["action"], s["value"])]
     if problems:
         logger.warning("%s not carried out: %s", name, "; ".join(problems))
         return await _record(db, request_id, "failed", counts=False,
@@ -425,6 +431,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                     + ", ".join(describe(s["action"], s["value"]) for s in done)
                     + f". Not done: the rest, after {e}. Asking for the mode again does every "
                     "step again.")
+        else:
+            # Nothing was set: the agent's reason is all Hunter needs (the page has no other)
+            note = f"{name} ({req.title}) failed. {str(e).rstrip('.')}."
     return await _record(db, request_id, outcome, note=note)
 
 

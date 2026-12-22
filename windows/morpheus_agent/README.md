@@ -231,7 +231,8 @@ device, the Corsair iCUE Link ones included. The test is his to run, at the PC:
    it lit up, asks for any device it missed, and asks whether Fan Control can drive the iCUE Link
    fans and pump with iCUE closed (that needs Fan Control's Corsair Link plugin) and whether the
    cooler's LCD is in use (OpenRGB doesn't drive the LCD). It ends with PASS or FAIL and writes
-   `openrgb-device-test-<date>.json` in that folder. `--restore <profile>` loads an OpenRGB
+   `openrgb-device-test-<date>.json` in your user folder (`C:\Users\<you>`; `--out` picks
+   another place). `--restore <profile>` loads an OpenRGB
    profile at the end; otherwise load your usual one (or start SignalRGB again).
 
 It talks only to OpenRGB on this PC and changes only the lights while it runs. Whether SignalRGB

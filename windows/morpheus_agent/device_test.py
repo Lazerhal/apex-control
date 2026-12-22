@@ -274,17 +274,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--restore", metavar="PROFILE",
                         help="an OpenRGB profile to load at the end, to put the lights back")
     parser.add_argument("--out", type=Path, help="where the result goes (default: "
-                        "openrgb-device-test-<date>.json in this folder)")
+                        "openrgb-device-test-<date>.json in your user folder)")
     args = parser.parse_args(argv)
-    out = args.out or Path(f"openrgb-device-test-{datetime.now():%Y-%m-%d-%H%M}.json")
+    # Not the current folder: the documented one is under Program Files, which a normal
+    # PowerShell can't write to
+    out = args.out or Path.home() / f"openrgb-device-test-{datetime.now():%Y-%m-%d-%H%M}.json"
     print("Close SignalRGB and iCUE first (from the tray icons): they hold the devices too.\n"
           "OpenRGB must be open, with Settings > SDK Server started.\n")
     client = None
     try:
         client = OpenRgb(port=args.port)
         result = run(client, input, print, args.colour)
-    except Failed as e:
-        print(f"\nThe test couldn't run: {e}")
+    except (Failed, OSError, struct.error) as e:
+        # A dropped connection or an answer cut short is the test not running, not a FAIL
+        why = str(e) if isinstance(e, Failed) else f"OpenRGB stopped answering ({type(e).__name__})"
+        print(f"\nThe test couldn't run: {why}")
         return 2
     except (KeyboardInterrupt, EOFError):
         print("\nStopped. Nothing was written.")
@@ -301,12 +305,18 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("Load your usual profile in OpenRGB to put the lights back.")
     result["tested_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-    out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    # The summary first: a file that can't be written never costs the answers
     print("\n" + ("PASS: OpenRGB drove every device." if result["passed"] else "FAIL:"))
     for reason in result["reasons"]:
         print(f"  - {reason}")
     for note in result["notes"]:
         print(f"  Note: {note}")
+    try:
+        out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    except OSError as e:
+        print(f"\nThe result couldn't be written to {out} ({type(e).__name__}): run it again with "
+              "--out and a folder you can write to, or copy the lines above.")
+        return 2
     print(f"\nThe whole result is in {out.resolve()}")
     return 0 if result["passed"] else 1
 

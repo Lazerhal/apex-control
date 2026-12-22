@@ -108,7 +108,7 @@ export function extrasNote(mode: MachineMode, reachable: boolean): string {
 export function actionFiledNote(what: string, filed: ModeFiled): string {
   if (filed.status === 'approved') {
     if (filed.outcome === 'ok') return `Done: ${what} (${filed.key}).`;
-    if (filed.outcome === 'failed') return `It failed: ${what} (${filed.key}). The Approvals page has why.`;
+    if (filed.outcome === 'failed') return `It failed: ${what} (${filed.key}). Austin sent you Morpheus's reason.`;
     return `${filed.key} approved: ${what} runs within a minute.`;
   }
   if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): single Morpheus actions dropped to L1 after a failure, so APEX won't do it. /promote machine.control in Austin lets it act again.`;

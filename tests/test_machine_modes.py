@@ -450,6 +450,26 @@ async def test_the_modes_page_says_which_fans_and_lights_are_set_up(client, agen
     assert [s["action"] for s in state["modes"][3]["steps"]] == ["power_plan", "display_timeout"]
 
 
+async def test_an_agent_that_lists_no_fan_configs_at_all_is_sent_none(client, agent, db):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    del agent.choices["fan_config"]  # an agent whose /health has no such key
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    assert agent.posted() == []
+    assert await db.fetchval(
+        "select count(*) from action_levels where type = 'machine.mode' and level = 'L1'") == 0
+
+
+async def test_a_mode_refused_on_its_first_step_tells_hunter_why(client, agent, told):
+    agent.refuse = "power_plan"
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    assert any(m.startswith(f"{key} (Morpheus: switch to Normal mode) failed. Morpheus: "
+                            "power_plan: not allowed") for m in told)
+
+
 @pytest.mark.parametrize("extra", [
     [{"action": "rgb_profile", "value": "normal"}, {"action": "fan_config", "value": "normal"}],
     [{"action": "fan_config", "value": "covert_sleep"}],

@@ -252,6 +252,8 @@ function FansLightsSection({ loadedAt }: { loadedAt: number }) {
         : !agent.reachable ? <Empty>Morpheus isn&apos;t answering, so its fan configs and light profiles can&apos;t be read{agent.error ? `: ${agent.error}` : '.'}</Empty>
         : (
           <>
+            {/* A later load that failed: the last state stays, marked as possibly old */}
+            {error && <p role="alert" style={{ fontSize: '12px', color: 'var(--danger)', margin: '0 0 8px' }}>{error} This is what it showed last.</p>}
             {row('Fans', 'fan_config', fans, 'No Fan Control configs in its settings yet (fan_control.configs).')}
             {row('Lights', 'rgb_profile', lights, 'No OpenRGB profiles in its settings yet (openrgb.profiles, after the device test).')}
             {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '4px 0 0' }}>{note}</p>}

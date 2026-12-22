@@ -177,6 +177,43 @@ def test_the_command_writes_the_result_and_puts_the_lights_back(tmp_path, monkey
     assert "PASS" in capsys.readouterr().out
 
 
+def test_a_result_that_cannot_be_written_still_shows_the_summary(tmp_path, monkeypatch, capsys):
+    fake = FakeOpenRgb(devices=DEVICES[2:])
+    answers = iter(["y", "", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda q: next(answers))
+    out = tmp_path / "no-such-folder" / "r.json"
+    assert dt.main(["--port", str(fake.port), "--out", str(out)]) == 2
+    printed = capsys.readouterr().out
+    assert "PASS" in printed and "couldn't be written" in printed
+
+
+def test_the_result_goes_to_the_user_folder_by_default(tmp_path, monkeypatch):
+    fake = FakeOpenRgb(devices=DEVICES[2:])
+    answers = iter(["y", "", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda q: next(answers))
+    monkeypatch.setattr(dt.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.chdir(tmp_path / "..")
+    assert dt.main(["--port", str(fake.port)]) == 0
+    assert len(list(tmp_path.glob("openrgb-device-test-*.json"))) == 1
+
+
+def test_an_openrgb_that_drops_the_connection_is_a_test_error(capsys):
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    def answer_short():  # a protocol answer cut to two bytes, then gone
+        conn, _ = listener.accept()
+        with conn:
+            actions._read(conn, 16 + len(b"APEX device test\x00"))
+            actions._read(conn, 20)
+            conn.sendall(actions.MAGIC + struct.pack("<III", 0, actions.REQUEST_PROTOCOL_VERSION, 2)
+                         + b"\x03\x00")
+    threading.Thread(target=answer_short, daemon=True).start()
+    assert dt.main(["--port", str(port), "--out", "unused.json"]) == 2
+    assert "couldn't run" in capsys.readouterr().out
+    listener.close()
+
+
 def test_without_openrgb_the_command_says_so(tmp_path, capsys):
     closed = socket.create_server(("127.0.0.1", 0))
     port = closed.getsockname()[1]

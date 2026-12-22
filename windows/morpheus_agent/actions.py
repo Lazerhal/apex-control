@@ -175,8 +175,13 @@ class Runner:
                              "it at your desktop (its \"Start with Windows\" option keeps it on)")
             code, note = self.start(plan.argv)
             if code is None:
+                # If that copy had taken over from the desktop one, stopping it left none: say so
+                after = self.running()
+                gone = after is not None and PureWindowsPath(plan.argv[0]).name.lower() not in after
                 raise Failed("Fan Control started a copy of its own instead of switching the one "
-                             f"at your desktop ({note}): the config wasn't switched")
+                             f"at your desktop ({note}): the config wasn't switched"
+                             + ("; Fan Control isn't running now, so start it again at your "
+                                "desktop" if gone else ""))
             if code != 0:
                 raise Failed(f"Fan Control ended with {code}")
             return {"done": True}

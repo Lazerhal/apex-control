@@ -367,7 +367,14 @@ def test_a_fan_config_switches_only_the_fan_control_already_running(cfg):
     # A launch that stays up became a copy of its own: stopped, and the switch failed
     runner = actions.Runner(cfg, start=lambda argv: (None, "kept running, so it was stopped"),
                             running=lambda: {"fancontrol.exe"})
-    with pytest.raises(actions.Failed, match="copy of its own"):
+    with pytest.raises(actions.Failed, match="copy of its own") as failed:
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+    assert "start it again" not in str(failed.value)
+    # Had that copy taken over from the desktop one, stopping it left none: Hunter is told
+    seen = iter([{"fancontrol.exe"}, {"explorer.exe"}])
+    runner = actions.Runner(cfg, start=lambda argv: (None, "kept running, so it was stopped"),
+                            running=lambda: next(seen))
+    with pytest.raises(actions.Failed, match="isn't running now, so start it again"):
         runner.run(actions.check(cfg, "fan_config", "quiet"))
     with pytest.raises(actions.Failed, match="ended with 3"):
         actions.Runner(cfg, start=lambda argv: (3, ""), running=lambda: {"fancontrol.exe"}).run(
