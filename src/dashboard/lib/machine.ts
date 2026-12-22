@@ -103,7 +103,7 @@ function words(part: string): string {
   return part.replace(/_/g, ' ');
 }
 
-export type SensorGroup = 'gpu' | 'cpu' | 'memory' | 'disks' | 'temps' | 'fans' | 'other';
+export type SensorGroup = 'gpu' | 'cpu' | 'memory' | 'disks' | 'temps' | 'fans' | 'ups' | 'other';
 
 export const GROUP_LABELS: Record<SensorGroup, string> = {
   gpu: 'GPU',
@@ -112,10 +112,11 @@ export const GROUP_LABELS: Record<SensorGroup, string> = {
   disks: 'Disks',
   temps: 'Temperatures',
   fans: 'Fans',
+  ups: 'UPS',
   other: 'Other readings',
 };
 
-export const GROUP_ORDER: SensorGroup[] = ['gpu', 'cpu', 'memory', 'disks', 'temps', 'fans', 'other'];
+export const GROUP_ORDER: SensorGroup[] = ['gpu', 'cpu', 'memory', 'disks', 'temps', 'fans', 'ups', 'other'];
 
 // What a GPU's own readings are called (gpu0.<this>)
 const GPU_PARTS: Record<string, string> = {
@@ -142,6 +143,10 @@ const NAMED: Record<string, { group: SensorGroup; label: string }> = {
   'mem.total_mb': { group: 'memory', label: 'WSL memory total' },
   'swap.used_pct': { group: 'memory', label: 'WSL swap used' },
   'host.mem.used_pct': { group: 'memory', label: 'PC memory used' },
+  // From the Windows agent: the UPS shows up in Windows as a battery
+  'ups.on_battery': { group: 'ups', label: 'On battery (1 = yes)' },
+  'ups.charge_pct': { group: 'ups', label: 'Battery charge' },
+  'ups.runtime_min': { group: 'ups', label: 'Battery runtime (minutes)' },
 };
 
 // Which group a sensor belongs to on the page, and what it is called there
