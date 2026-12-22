@@ -287,6 +287,13 @@ async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db
     assert any("machine.control" in m and "L1" in m for m in told)
 
 
+def test_true_and_false_are_no_minutes():
+    choices = {"display_timeout": {"min": 0, "max": 240}}
+    assert morpheus.value_problem(choices, "display_timeout", False)
+    assert morpheus.value_problem(choices, "display_timeout", True)
+    assert morpheus.value_problem(choices, "display_timeout", 0) is None
+
+
 async def test_a_bad_value_filed_through_the_generic_route_is_never_sent_or_counted(client, agent,
                                                                                     db, told):
     res = await client.post("/api/approvals", json={

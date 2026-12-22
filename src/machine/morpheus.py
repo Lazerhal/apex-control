@@ -143,7 +143,9 @@ def value_problem(choices: Any, action: str, value: Any) -> str | None:
             return f"{action} must be one of: {', '.join(map(str, allowed)) or 'none set'}"
     elif isinstance(allowed, dict) and action == "display_timeout":
         low, high = allowed.get("min", 0), allowed.get("max")
-        if not isinstance(value, int) or value < low or (isinstance(high, int) and value > high):
+        # bool is an int to Python, but true/false are no minutes (the agent refuses them too)
+        if not isinstance(value, int) or isinstance(value, bool) or value < low \
+                or (isinstance(high, int) and value > high):
             return f"display_timeout must be {low} to {high} minutes"
     return None
 

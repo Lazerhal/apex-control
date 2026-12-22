@@ -250,6 +250,10 @@ def test_ups_state():
     assert power.readings(on_battery) == [("ups.on_battery", 1.0), ("ups.charge_pct", 64.0),
                                           ("ups.runtime_min", 12.5)]
     assert power.readings(None) == [] and power.read() is None  # not Windows
+    # Windows doesn't know the power source: never reported as mains
+    unknown = power.from_status(255, 8, 64, 750)
+    assert unknown.on_battery is None
+    assert power.readings(unknown) == [("ups.charge_pct", 64.0), ("ups.runtime_min", 12.5)]
 
 
 def test_games():
