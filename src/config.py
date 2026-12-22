@@ -7,8 +7,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
 MIN_SECRET_LENGTH = 32
-# Where WSL 2's NAT network puts the Windows host (MORPHEUS_URL)
-WSL_NAT = ipaddress.ip_network("172.16.0.0/12")
+
+
+def default_gateway(route_file: str = "/proc/net/route"):
+    """This machine's IPv4 default gateway, or None. Under WSL's NAT networking it is the
+    Windows host (MORPHEUS_URL may point there)."""
+    try:
+        with open(route_file) as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                if len(fields) > 3 and fields[1] == "00000000" and int(fields[3], 16) & 2:
+                    return ipaddress.IPv4Address(int(fields[2], 16).to_bytes(4, "little"))
+    except (OSError, ValueError, StopIteration):
+        pass
+    return None
 
 class Settings(BaseSettings):
     database_url: str
@@ -133,17 +146,17 @@ class Settings(BaseSettings):
                 or parts.path or parts.query or parts.fragment or parts.port is None:
             raise ValueError(problem)
         # The agent only ever runs on this PC: Windows' own loopback (WSL mirrored networking)
-        # or the Windows host's address on WSL's own NAT network, which WSL takes from
-        # 172.16.0.0/12. A home-network address (192.168.x, 10.x) could be another device, and
-        # would send it the Morpheus key
+        # or, with WSL's NAT networking, the Windows host, which is WSL's default gateway. Any
+        # other address could be another device (a home network, a Docker bridge) and would be
+        # sent the Morpheus key
         if parts.hostname != "localhost":
             try:
                 host = ipaddress.ip_address(parts.hostname)
             except ValueError:
                 raise ValueError(f"{problem}: the host must be localhost or an IP address") from None
-            if not (host.is_loopback or host in WSL_NAT):
+            if not host.is_loopback and host != default_gateway():
                 raise ValueError(f"{problem}: the host must be 127.0.0.1, or the Windows host's "
-                                 "address on WSL's network (172.16.0.0/12)")
+                                 "address on WSL's network (`ip route show default`)")
         return value
 
     @field_validator("apex_timezone")

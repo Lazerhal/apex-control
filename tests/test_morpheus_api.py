@@ -128,9 +128,28 @@ def test_the_agent_s_key_must_be_its_own():
         with pytest.raises(ValidationError, match="MORPHEUS_URL"):
             Settings(morpheus_url=bad)
     assert Settings(morpheus_url="http://127.0.0.1:8766/").morpheus_url == "http://127.0.0.1:8766"
-    # WSL's NAT network reaches the Windows host on a private address
-    for good in ("http://172.24.16.1:8766", "http://localhost:8766", "http://[::1]:8766"):
+    for good in ("http://localhost:8766", "http://[::1]:8766", "http://127.0.0.2:8766"):
         assert Settings(morpheus_url=good).morpheus_url == good
+
+
+def test_with_wsl_nat_only_the_windows_host_is_taken(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+
+    import src.config as config
+    route = tmp_path / "route"
+    # /proc/net/route as WSL shows it: default via 172.24.16.1 (hex, little-endian), flags UG
+    route.write_text("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                     "eth0\t00000000\t011018AC\t0003\t0\t0\t0\t00000000\n"
+                     "eth0\t001018AC\t00000000\t0001\t0\t0\t0\t00F0FFFF\n")
+    assert str(config.default_gateway(str(route))) == "172.24.16.1"
+    assert config.default_gateway(str(tmp_path / "none")) is None
+    monkeypatch.setattr(config, "default_gateway", lambda: config.ipaddress.ip_address("172.24.16.1"))
+    assert config.Settings(morpheus_url="http://172.24.16.1:8766").morpheus_url \
+        == "http://172.24.16.1:8766"
+    # Another address on the same kind of network (a Docker bridge, say) is never sent the key
+    for bad in ("http://172.17.0.1:8766", "http://172.24.16.2:8766"):
+        with pytest.raises(ValidationError, match="MORPHEUS_URL"):
+            config.Settings(morpheus_url=bad)
 
 
 # ── Status and actions ────────────────────────────────────────────

@@ -246,8 +246,9 @@ async def _claimed(db: AsyncSession, request_id):
     outside any transaction, so no row stays locked and no connection sits in a transaction
     while the agent works. A lost connection gives the lock up by itself."""
     key = {"key": f"morpheus:{request_id}"}
-    async with db.bind.connect() as conn:
-        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+    # AsyncEngine.execution_options is a plain method that returns an engine copy (unlike
+    # AsyncConnection's, a coroutine): every connection from it autocommits
+    async with db.bind.execution_options(isolation_level="AUTOCOMMIT").connect() as conn:
         got = bool(await conn.scalar(text("SELECT pg_try_advisory_lock(hashtext(:key))"), key))
         try:
             yield got
