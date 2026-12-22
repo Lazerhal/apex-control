@@ -24,13 +24,20 @@ from sqlalchemy import func, select
 
 from src.config import get_settings
 from src.db.models import ModelRun
+from src import grok_review as gr
 from src.grok_review import AUTHORS, REPO, NothingToReview, ReviewError, gh, one_session, review
 
 logger = logging.getLogger(__name__)
 
 SETTLE_SECONDS = 10 * 60
-# A review takes at most two Grok calls of 20 minutes; the job's limit is 50 minutes
+# New reviews start only this early in a run
 START_WITHIN_SECONDS = 8 * 60
+# The longest one review can take, every step at its time limit: six gh calls, two git calls (the
+# code), and two Grok calls (the review and its check). Normally a few minutes
+REVIEW_MOST_SECONDS = (6 * gr.GH_TIMEOUT + 2 * gr.GIT_TIMEOUT
+                       + 2 * (gr.START_TIMEOUT + gr.GROK_TIMEOUT + gr.EXIT_TIMEOUT))
+# The grok-review job's limit (src/scheduler/jobs.py) is at least this, so the last review started
+# is never cut off before its comment: that would count as a failed try
 TRIES = 2
 PAGE = 100
 
@@ -98,32 +105,41 @@ async def review_new_commits(now=time.monotonic) -> list[str]:
             due.append(pr)
     urls: list[str] = []
     final: ReviewError | None = None
+    # Today's logged reviews at the first look, and the reviews this run has asked for since
+    counted: int | None = None
+    asked = 0
     for pr in due:
         number, commit = pr["number"], pr["headRefOid"]
         seen = (number, commit)
         if await has_review(number, commit):
             _reviewed.add(seen)
             continue
-        if now() - started >= START_WITHIN_SECONDS:
-            logger.info("Grok reviews: PR #%s and later wait for the next run", number)
-            break
-        if (done := await reviews_today()) >= settings.grok_reviews_per_day:
+        logged = await reviews_today()
+        if counted is None or logged < counted:  # the first look, or a new day began
+            counted, asked = logged, 0
+        # A review whose run could not be logged still counts
+        if (done := max(logged, counted + asked)) >= settings.grok_reviews_per_day:
             logger.info("Grok reviews: %s today, the most for a day; the rest wait for tomorrow", done)
+            break
+        if now() - started >= START_WITHIN_SECONDS:  # after the count, which takes a moment too
+            logger.info("Grok reviews: PR #%s and later wait for the next run", number)
             break
         _tries[seen] = _tries.get(seen, 0) + 1
         try:
             url = await review(number, settled=commit)
         except NothingToReview as e:
-            # Final for this commit
+            # Final for this commit, and Grok was not asked
             logger.info("Grok review of PR #%s at %s skipped: %s", number, commit[:7], e)
             _reviewed.add(seen)
             continue
         except ReviewError as e:
+            asked += 1  # it may have reached Grok
             logger.warning("Grok review of PR #%s at %s failed (try %s of %s): %s",
                            number, commit[:7], _tries[seen], TRIES, e)
             if _tries[seen] >= TRIES:
                 final = final or e
             continue  # the PRs after it still get theirs
+        asked += 1
         _reviewed.add(seen)
         logger.info("Grok reviewed PR #%s at %s: %s", number, commit[:7], url)
         urls.append(url)

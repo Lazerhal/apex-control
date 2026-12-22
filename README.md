@@ -490,8 +490,9 @@ Setup, once: install Grok Build and sign in (`grok login`), turn off training on
 The `grok-review` job (`src/grok_auto_review.py`) runs every 15 minutes in the API and reviews
 every PR that needs it, lowest number first: an open PR by the owner or the worker, not a draft,
 not from a fork, whose latest commit has no "Grok review of …" comment from the owner or the worker
-yet. New reviews start only in the first 8 minutes of a run, so it stays inside the job's 50-minute
-limit; the rest wait for the next run. A commit is reviewed once it has been the latest for 10
+yet. New reviews start only in the first 8 minutes of a run, so it stays inside the job's 75-minute
+limit even if every step of the last review takes as long as it may; the rest wait for the next
+run. A commit is reviewed once it has been the latest for 10
 minutes, so a quick run of pushes gets one review. A failed review is tried once more on a later
 run, and the PRs after it still get theirs; if it fails again, the job fails and the supervisor
 reports it.

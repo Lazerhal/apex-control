@@ -119,6 +119,40 @@ async def test_no_new_review_starts_late_in_a_run(fakes, monkeypatch):
     assert fake.numbers == [39, 40, 41, 42]
 
 
+async def test_the_count_itself_can_take_a_run_past_its_start_window(fakes, monkeypatch):
+    fakes.github(open=[listed(number=39), listed(number=40)])
+    clock = Clock()
+    fake = FakeReview(clock)
+    monkeypatch.setattr(auto, "review", fake)
+    counts = 0
+
+    async def slow_count():
+        nonlocal counts
+        counts += 1
+        if counts == 2:  # the second PR's look (the first run has nothing due, so no look)
+            clock.now += auto.START_WITHIN_SECONDS
+        return 0
+    monkeypatch.setattr(auto, "reviews_today", slow_count)
+    assert len(await run_twice(clock)) == 1
+    assert fake.numbers == [39] and (40, SHA) not in auto._tries  # no try used up
+
+
+async def test_a_review_that_was_not_logged_still_counts(fakes, monkeypatch, fresh, db):
+    use(monkeypatch, fresh, grok_reviews_per_day=2)
+    fakes.github(open=[listed(number=n) for n in (39, 40, 41)])
+    clock = Clock()
+    fake = FakeReview(clock, failing={40})  # logs no runs, like a review whose log failed
+    monkeypatch.setattr(auto, "review", fake)
+    assert await run_twice(clock) == ["https://github.com/x/pull/39#c"]
+    assert fake.numbers == [39, 40]  # the failure may have reached Grok: 2 of 2
+
+
+def test_the_job_outlasts_the_longest_last_review():
+    from src.scheduler.jobs import JOBS
+    job = next(job for job in JOBS if job.id == "grok-review")
+    assert job.timeout_seconds >= auto.START_WITHIN_SECONDS + auto.REVIEW_MOST_SECONDS + 5 * 60
+
+
 async def test_a_failing_pr_does_not_hold_up_the_others(fakes, monkeypatch):
     fakes.github(open=[listed(number=39), listed(number=41)])
     clock = Clock()
