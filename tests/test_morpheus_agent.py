@@ -282,7 +282,8 @@ def test_a_tasklist_that_writes_utf16_still_shows_the_game(monkeypatch):
 # ── The allowlist ─────────────────────────────────────────────────
 
 @pytest.mark.parametrize("action,value,reason", [
-    ("shutdown", None, "not an allowed action"),
+    ("shutdown", None, r"turned off in this agent's settings \(allow_shutdown\)"),
+    ("reboot", None, r"turned off in this agent's settings \(allow_reboot\)"),
     ("powercfg /h off", None, "not an allowed action"),
     ("power_plan", "ultimate", "power_plan must be one of"),
     ("power_plan", BALANCED, "power_plan must be one of"),  # a GUID is not a name in the list
@@ -352,6 +353,53 @@ def test_fan_control_and_openrgb(cfg, tmp_path):
     (tmp_path / "Quiet.json").unlink()
     with pytest.raises(actions.Failed, match="is not there"):
         runner.run(actions.check(cfg, "fan_config", "quiet"))
+
+
+def test_shutdown_and_reboot_are_off_unless_the_settings_turn_them_on(tmp_path):
+    off = config.parse(settings(tmp_path), KEY)
+    assert (off.allow_shutdown, off.allow_reboot, off.shutdown_delay_seconds) == (False, False, 60)
+    assert "shutdown" not in actions.choices(off) and "reboot" not in actions.choices(off)
+    on = config.parse(settings(tmp_path, allow_shutdown=True, shutdown_delay_seconds=120), KEY)
+    assert actions.choices(on)["shutdown"] is None and "reboot" not in actions.choices(on)
+    plan = actions.check(on, "shutdown", None)
+    assert plan.argv[0].lower().endswith(r"system32\shutdown.exe") or plan.argv[0].endswith(
+        "System32/shutdown.exe")
+    assert plan.argv[1:] == ("/s", "/t", "120", "/d", "p:0:0", "/c", actions.SHUTDOWN_COMMENT)
+    with pytest.raises(actions.Refused, match="allow_reboot"):
+        actions.check(on, "reboot", None)
+    with pytest.raises(actions.Refused, match="takes no value"):
+        actions.check(on, "shutdown", 0)
+    both = config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY)
+    assert actions.check(both, "reboot", None).argv[1:4] == ("/r", "/t", "60")
+
+
+def test_shutdown_exe_is_windows_own_never_whatever_path_finds(monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"D:\Win")
+    assert actions.shutdown_exe().startswith(r"D:\Win") and "System32" in actions.shutdown_exe()
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"allow_shutdown": "yes"}, "allow_shutdown must be true or false"),
+    ({"allow_reboot": 1}, "allow_reboot must be true or false"),
+    ({"shutdown_delay_seconds": 5}, "shutdown_delay_seconds must be a whole number from 30"),
+    ({"shutdown_delay_seconds": 601}, "shutdown_delay_seconds"),
+])
+def test_bad_shutdown_settings_are_refused(tmp_path, change, message):
+    with pytest.raises(config.ConfigError, match=message):
+        config.parse({**settings(tmp_path), **change}, KEY)
+
+
+def test_a_shutdown_is_scheduled_and_answered_before_the_pc_goes_down(tmp_path):
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY)
+    commands = Commands()
+    runner = actions.Runner(cfg, command=commands)
+    assert runner.run(actions.check(cfg, "reboot", None)) == {"done": True, "in_seconds": 60}
+    assert commands.ran[0][1:3] == ("/r", "/t")
+    with pytest.raises(actions.Failed, match="already on its way"):
+        actions.Runner(cfg, command=Commands(code=actions.ALREADY_SCHEDULED)).run(
+            actions.check(cfg, "shutdown", None))
+    with pytest.raises(actions.Failed, match="shutdown.exe ended with 5"):
+        actions.Runner(cfg, command=Commands(code=5)).run(actions.check(cfg, "shutdown", None))
 
 
 def test_a_command_that_is_not_there_fails_cleanly():
@@ -457,6 +505,16 @@ class Recorder(logging.Handler):
 
 @pytest.fixture
 def served(cfg):
+    yield from serve(cfg)
+
+
+@pytest.fixture
+def power_served(tmp_path):
+    """The same, with shutdown and reboot turned on in the settings."""
+    yield from serve(config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY))
+
+
+def serve(cfg):
     """The agent's server on a free port, with stand-ins for the commands. Yields a function
     that sends a request and returns (status, body), and the actions log."""
     commands = Commands()
@@ -541,6 +599,42 @@ def test_anything_else_is_refused_and_logged(served, body, status):
     got, answer = send("POST", "/actions", body)
     assert got == status and "refused" in answer and commands.ran == []
     assert log[-1]["outcome"] == "refused"
+
+
+def test_health_lists_shutdown_only_once_turned_on(served, power_served):
+    assert "shutdown" not in served[0]("GET", "/health")[1]["choices"]
+    choices = power_served[0]("GET", "/health")[1]["choices"]
+    assert choices["shutdown"] is None and choices["reboot"] is None
+
+
+@pytest.mark.parametrize("request_key", [None, "", "B-3", "A-0", "A-1; x", 7])
+def test_a_shutdown_without_its_approval_is_refused(power_served, request_key):
+    send, log, commands = power_served
+    body = {"action": "shutdown"} if request_key is None else {"action": "shutdown",
+                                                               "request": request_key}
+    status, answer = send("POST", "/actions", body)
+    assert status == 422 and "APEX approval" in answer["refused"] and commands.ran == []
+    assert log[-1]["outcome"] == "refused"
+
+
+def test_a_shutdown_runs_once_for_its_approval(power_served):
+    send, log, commands = power_served
+    body = {"action": "reboot", "request": "A-41"}
+    status, answer = send("POST", "/actions", body)
+    assert status == 200 and answer == {"action": "reboot", "value": None, "done": True,
+                                        "in_seconds": 60}
+    assert len(commands.ran) == 1 and commands.ran[0][1] == "/r"
+    # Asked again for the same approval (APEX missed the answer, or the PC came back up): the
+    # answer again, never a second restart
+    status, again = send("POST", "/actions", body)
+    assert status == 200 and again["repeated"] is True and len(commands.ran) == 1
+    assert log[-1]["reason"] == "already done: not run again"
+
+
+def test_a_shutdown_the_settings_turn_off_is_refused_with_its_approval(served):
+    send, _, commands = served
+    status, answer = send("POST", "/actions", {"action": "shutdown", "request": "A-3"})
+    assert status == 422 and "allow_shutdown" in answer["refused"] and commands.ran == []
 
 
 def test_one_approval_is_done_once(served):

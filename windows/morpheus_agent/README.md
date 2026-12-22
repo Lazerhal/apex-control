@@ -13,13 +13,15 @@ What it does:
   minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
   switch the power plan, set the display timeout, switch the Fan Control config, load an OpenRGB
-  profile, report the UPS's state. Anything else is refused and written to `actions.log`.
+  profile, report the UPS's state, and, only once turned on in its settings, shut the PC down or
+  restart it. Anything else is refused and written to `actions.log`.
 
 Who may ask it: only APEX Core, with the key (`X-Morpheus-Key`), from an allowed address
 (localhost by default). In APEX every action is an approval request first
 (`src/machine/morpheus.py`): `machine.control` is L2 (Hunter approves it), and scheduled mode
-changes, later in Stage 3, are `machine.scheduled_mode` (L4). Shutdown and reboot are not in the
-agent at all; they come later with `/shutdown` and `/reboot` (L3).
+changes, later in Stage 3, are `machine.scheduled_mode` (L4). Shutdown and restart are
+`machine.shutdown` and `machine.reboot` (L3: Hunter approves, then confirms with a code), and
+are never promoted to a more automatic level.
 
 One key does both directions: the agent sends it to APEX as `X-Bot-Auth`, and APEX sends it to the
 agent as `X-Morpheus-Key`. In APEX it is `APEX_MORPHEUS_KEY` and opens only the readings and the
@@ -81,6 +83,9 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
      saved in OpenRGB, and turn on OpenRGB's SDK server (Settings > SDK Server, and start
      OpenRGB with `--server` at sign-in).
    - `games`: the .exe names of your games, e.g. `"eldenring.exe"`.
+   - `allow_shutdown` and `allow_reboot`: `false` in the example, so `/shutdown` and `/reboot`
+     are refused. Set either to `true` to let APEX shut the PC down or restart it (see
+     "Shutdown and restart" below), then restart the service.
 
 6. **Check, then send one round:**
 
@@ -172,8 +177,23 @@ Machine page, waits for Hunter's OK, and then runs its steps in order. The agent
 new for them. Fan Control configs and OpenRGB profiles join a mode once they are listed here and
 named in `modes.py`.
 
+## Shutdown and restart
+
+`/shutdown` and `/reboot` in Austin, or Shut down and Restart on the Machine page, file a
+`machine.shutdown` or `machine.reboot` request (L3). Nothing happens until Hunter approves it and
+confirms the code within 60 seconds. APEX then asks the agent within a minute, and not at all if
+more than 5 minutes have passed since the confirm. The agent runs Windows' own
+`C:\Windows\System32\shutdown.exe /s` (or `/r`) with `shutdown_delay_seconds` of notice (60 by
+default, 30 to 600), answers, and Austin says when the PC goes down. During the notice,
+`shutdown /a` at the PC cancels it. When the notice ends, Windows closes every program, unsaved
+work included; APEX, WSL and Austin go down with it.
+
+Both are off until `allow_shutdown` or `allow_reboot` is `true` in `morpheus.json` (then restart
+the service): until then APEX refuses the request before filing it. The agent also refuses either
+one without the APEX approval it was confirmed for, and never runs the same approval twice, so a
+PC that comes back up is not shut down again for the same request.
+
 ## Not here yet (later Stage 3 items)
 
-The machine modes' schedule, fans and lights in the modes, `/shutdown` and `/reboot`, the UPS-safe
-shutdown flow, the OpenRGB device test, and "in use" (a Windows service can't see the signed-in
+The machine modes' schedule, fans and lights in the modes, the UPS-safe shutdown flow, the OpenRGB device test, and "in use" (a Windows service can't see the signed-in
 user's keyboard and mouse, so only gaming holds the GPU for now).

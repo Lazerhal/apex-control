@@ -7,6 +7,13 @@ anything else it refuses and logs. Here every action is an approval request firs
     machine.control          one action asked for by hand (the API)                  L2
     machine.mode             a machine mode asked for by hand (/mode, the Machine page) L2
     machine.scheduled_mode   a scheduled change Hunter set up (scheduling: later)    L4
+    machine.shutdown         shut the PC down (/shutdown, the Machine page)          L3
+    machine.reboot           restart the PC (/reboot, the Machine page)              L3
+
+Shutdown and restart are each their own type, never a machine.control action, and are never
+promoted to a more automatic level (approval_rules.FIXED): Hunter approves, then confirms a code. They run only
+within POWER_WITHIN of the confirm, not the 30 minutes other requests get, so the PC never goes
+down long after he asked. The agent does them only once its own settings turn them on.
 
 A mode (src/machine/modes.py) is one request for a few of the agent's actions, done in order.
 machine.control and machine.mode are not in the master plan's table, so they have the table's
@@ -37,7 +44,12 @@ logger = logging.getLogger(__name__)
 KIND = "machine.control"
 MODE_KIND = "machine.mode"
 SCHEDULED_KIND = "machine.scheduled_mode"
-KINDS = (KIND, MODE_KIND, SCHEDULED_KIND)
+SHUTDOWN_KIND = "machine.shutdown"
+REBOOT_KIND = "machine.reboot"
+# Each type's one action on the agent
+POWER = {SHUTDOWN_KIND: "shutdown", REBOOT_KIND: "reboot"}
+POWER_ACTIONS = {"shutdown": "Shut the PC down", "reboot": "Restart the PC"}
+KINDS = (KIND, MODE_KIND, SCHEDULED_KIND, SHUTDOWN_KIND, REBOOT_KIND)
 # The agent's own list (windows/morpheus_agent/actions.py ALLOWED). What values each takes is in
 # the agent's settings file: GET /health on the agent lists them
 ACTIONS = {
@@ -49,6 +61,9 @@ ACTIONS = {
 }
 EXPIRES_MINUTES = 30
 CARRY_OUT_WITHIN = timedelta(minutes=30)
+# A shutdown or restart waits less for Hunter, and runs only soon after his confirm
+POWER_EXPIRES_MINUTES = 10
+POWER_WITHIN = timedelta(minutes=5)
 # Longer than the agent's slowest action (two powercfg runs of up to 20 seconds, after waiting
 # up to 5 seconds for another action to end). A call that still times out waits for the next
 # round: every action sets a state, so doing it twice does no harm
@@ -167,7 +182,17 @@ def value_problem(choices: Any, action: str, value: Any) -> str | None:
 
 
 def describe(action: str, value: Any) -> str:
-    return f"{ACTIONS[action]}: {value}" if value is not None else ACTIONS[action]
+    what = ACTIONS.get(action) or POWER_ACTIONS[action]
+    return f"{what}: {value}" if value is not None else what
+
+
+def power_problem(choices: Any, action: str) -> str | None:
+    """Why the agent would refuse a shutdown or restart: it lists the action in its /health
+    choices only once its settings turn it on. None when it would take it."""
+    if isinstance(choices, dict) and action in choices:
+        return None
+    return (f"the Windows agent doesn't allow {action} yet: set allow_{action} to true in its "
+            "morpheus.json and restart the ApexMorpheus service")
 
 
 async def request(db: AsyncSession, action: str, value: Any, *, requested_by: str,
@@ -240,10 +265,41 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
     return req
 
 
-def _steps(proposed: dict) -> list[dict] | None:
+async def request_power(db: AsyncSession, kind: str, *, requested_by: str, why: str = "",
+                        transport: httpx.AsyncBaseTransport | None = None) -> ApprovalRequest:
+    """Files a shutdown or restart (machine.shutdown or machine.reboot, L3): Hunter approves it,
+    then confirms the code, and the next round of the morpheus-actions job carries it out. Only
+    while the agent answers and its settings turn the action on, so it is never filed only to
+    fail (a failure drops the type to L1, and it never moves up again)."""
+    from src import approvals
+    action = POWER[kind]
+    state = await status(transport=transport)
+    if not state["reachable"]:
+        raise approvals.Refused(503, f"Morpheus isn't answering, so APEX can't check that it may "
+                                     f"{action} the PC: {state['error']}")
+    if problem := power_problem(state["choices"], action):
+        raise approvals.Refused(422, problem[0].upper() + problem[1:] + ".")
+    text = POWER_ACTIONS[action]
+    req = await approvals.create(
+        db, kind=kind, title=f"Morpheus: {text[0].lower()}{text[1:]}",
+        description=(f"{text}. {why.strip()} " if why.strip() else f"{text}. ")
+        + f"It runs within a minute of the confirm, and not at all after "
+          f"{int(POWER_WITHIN.total_seconds() // 60)} minutes. Windows gives the notice set in "
+          "the agent's settings, then closes every program, unsaved work included. APEX and "
+          "Austin go down with the PC.",
+        requested_by=requested_by, proposed_action={"action": action},
+        expires_in_minutes=POWER_EXPIRES_MINUTES)
+    return req
+
+
+def _steps(kind: str, proposed: dict) -> list[dict] | None:
     """What a request asks the agent for, in order, or None when it is not one of ours. A
     mode's steps must be exactly the mode's own: one filed through the generic route with other
-    steps does not run."""
+    steps does not run. A shutdown or restart runs only as its own type, asking for exactly its
+    own action: never as a machine.control action, and never the other one."""
+    if kind in POWER:
+        return [{"action": POWER[kind], "value": None}] if proposed == {"action": POWER[kind]} \
+            else None
     if "mode" in proposed:
         mode = MODES.get(proposed["mode"]) if isinstance(proposed["mode"], str) else None
         if mode is None or proposed.get("steps") != mode.steps():
@@ -341,8 +397,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         return None
     # Filed through /api/approvals, a request's action can be anything: only one of ours runs
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
-    steps = _steps(proposed)
-    late = req.responded_at is not None and approvals.now() - req.responded_at > CARRY_OUT_WITHIN
+    steps = _steps(req.type, proposed)
+    within = POWER_WITHIN if req.type in POWER else CARRY_OUT_WITHIN
+    late = req.responded_at is not None and approvals.now() - req.responded_at > within
     name = rules.key(req.number)
     # Only a try the agent answered counts for or against the type's level: a request never
     # tried, or one whose result nobody knows, records "failed" without dropping it, so one of
@@ -355,7 +412,7 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     if late:
         # An earlier try may have reached the agent and only its answer been lost, so this
         # can't say the action didn't happen
-        minutes = int(CARRY_OUT_WITHIN.total_seconds() // 60)
+        minutes = int(within.total_seconds() // 60)
         logger.warning("%s given up: no answer from Morpheus within %s minutes", name, minutes)
         return await _record(db, request_id, "failed", counts=False, note=(
             f"{name} ({req.title}): APEX couldn't confirm it within {minutes} minutes of the OK "
@@ -370,7 +427,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # whatever does. It waits, and is given up uncounted after CARRY_OUT_WITHIN
         logger.warning("%s waits: %s", name, state["error"])
         return None
-    problems = [p for s in steps if (p := value_problem(state["choices"], s["action"], s["value"]))]
+    problems = [p for s in steps if (p := power_problem(state["choices"], s["action"])
+                                     if s["action"] in POWER_ACTIONS
+                                     else value_problem(state["choices"], s["action"], s["value"]))]
     if problems:
         logger.warning("%s not carried out: %s", name, "; ".join(problems))
         return await _record(db, request_id, "failed", counts=False,
@@ -393,6 +452,8 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                                   "was done")
             if step["action"] == "ups_status":
                 note = f"{name}: {ups_summary(answer.get('ups'))}"
+            if step["action"] in POWER_ACTIONS:
+                note = f"{name}: {power_summary(step['action'], answer.get('in_seconds'))}"
             done.append(step)
         outcome = "ok"
     except AgentError as e:
@@ -415,6 +476,17 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                     + f". Not done: the rest, after {e}. Asking for the mode again does every "
                     "step again.")
     return await _record(db, request_id, outcome, note=note)
+
+
+def power_summary(action: str, seconds: Any) -> str:
+    """What Hunter is told once the agent has scheduled a shutdown or restart."""
+    counted = isinstance(seconds, int) and not isinstance(seconds, bool)
+    when = f"in about {seconds} seconds" if counted else "after the notice in the agent's settings"
+    if action == "reboot":
+        return (f"the PC restarts {when}. APEX and Austin are back once WSL and their services "
+                "start again. shutdown /a at the PC cancels it during the notice.")
+    return (f"the PC shuts down {when}. APEX and Austin go down with it. shutdown /a at the PC "
+            "cancels it during the notice.")
 
 
 def ups_summary(ups: Any) -> str:

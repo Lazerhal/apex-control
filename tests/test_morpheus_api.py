@@ -573,4 +573,7 @@ def test_the_actions_job_is_scheduled():
 
 def test_apex_s_list_is_the_agent_s_list():
     from windows.morpheus_agent.actions import ALLOWED
-    assert set(morpheus.ACTIONS) == set(ALLOWED)
+    # Shutdown and restart are their own types (machine.shutdown, machine.reboot), never
+    # machine.control actions
+    assert set(morpheus.ACTIONS) | set(morpheus.POWER_ACTIONS) == set(ALLOWED)
+    assert not set(morpheus.ACTIONS) & set(morpheus.POWER_ACTIONS)

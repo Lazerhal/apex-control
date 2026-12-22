@@ -320,3 +320,25 @@ describe('machine modes', () => {
     }
   });
 });
+
+describe('shutdown and restart', () => {
+  test('asks the API for exactly its actions and types', () => {
+    // MachinePowerIn's Literal and morpheus.POWER, so the buttons cannot drift from the API
+    assert.match(py('api/schemas.py'), /action: Literal\["shutdown", "reboot"\]/);
+    const morpheusPy = py('machine/morpheus.py');
+    for (const power of m.POWER_ACTIONS) {
+      assert.ok(morpheusPy.includes(`"${power.kind}"`), power.kind);
+      assert.match(morpheusPy, new RegExp(`POWER = \\{[^}]*: "${power.action}"`));
+    }
+  });
+  test('says what the request waits for', () => {
+    const [shutdown, reboot] = m.POWER_ACTIONS;
+    const filed = { key: 'A-9', level: 'L3', status: 'pending', outcome: null };
+    assert.match(m.powerFiledNote(shutdown, filed), /^Asked to shut the PC down: A-9 waits for your OK and then your confirm code.*\/approve A-9/);
+    assert.match(m.powerFiledNote(reboot, filed), /^Asked to restart the PC: A-9/);
+    // At L1 nothing runs: no promise that it will
+    const l1 = m.powerFiledNote(shutdown, { ...filed, level: 'L1' });
+    assert.match(l1, /only a suggestion \(L1\): machine\.shutdown dropped to L1/);
+    assert.doesNotMatch(l1, /runs within/);
+  });
+});

@@ -44,6 +44,10 @@ class Config:
     openrgb_profiles: tuple[str, ...] = ()
     games: tuple[str, ...] = ()
     log_dir: str = ""
+    # Shutdown and restart: off unless turned on here, and with this much notice from Windows
+    allow_shutdown: bool = False
+    allow_reboot: bool = False
+    shutdown_delay_seconds: int = 60
 
     def __repr__(self) -> str:  # never shows the key
         return f"Config(apex_url={self.apex_url!r}, listen={self.listen_host}:{self.listen_port})"
@@ -134,7 +138,7 @@ def parse(raw: dict, key: str) -> Config:
     known = {"apex_url", "key_file", "listen_host", "listen_port", "allowed_clients",
              "readings_every_seconds", "lhm_url", "drive_letters", "ignore_fans", "ups",
              "power_plans", "display_timeout_max_minutes", "fan_control", "openrgb", "games",
-             "log_dir"}
+             "log_dir", "allow_shutdown", "allow_reboot", "shutdown_delay_seconds"}
     if unknown := sorted(set(raw) - known - {k for k in raw if k.startswith("_")}):
         raise ConfigError(f"unknown settings: {', '.join(unknown)}")
     if "apex_url" not in raw:
@@ -167,6 +171,9 @@ def parse(raw: dict, key: str) -> Config:
     ups = raw.get("ups", True)
     if not isinstance(ups, bool):
         raise ConfigError("ups must be true or false")
+    for name in ("allow_shutdown", "allow_reboot"):
+        if not isinstance(raw.get(name, False), bool):
+            raise ConfigError(f"{name} must be true or false")
     fan = raw.get("fan_control", {})
     rgb = raw.get("openrgb", {})
     if not isinstance(fan, dict) or not isinstance(rgb, dict):
@@ -207,6 +214,10 @@ def parse(raw: dict, key: str) -> Config:
         openrgb_profiles=_strings(rgb.get("profiles", []), "openrgb.profiles", CHOICE),
         games=tuple(g.lower() for g in games),
         log_dir=raw["log_dir"],
+        allow_shutdown=raw.get("allow_shutdown", False),
+        allow_reboot=raw.get("allow_reboot", False),
+        # At least 30 seconds: the agent answers and APEX records it before the PC goes down
+        shutdown_delay_seconds=_int(raw, "shutdown_delay_seconds", 60, 30, 600),
     )
 
 

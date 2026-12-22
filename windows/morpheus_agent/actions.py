@@ -7,11 +7,18 @@ lists. check() turns a request into a plan, or refuses it; run() carries a plan 
     fan_config       a config named in fan_control         FanControl.exe -c <file>
     rgb_profile      a profile listed in openrgb           OpenRGB's SDK server: load profile
     ups_status       nothing                               reads the UPS's state (power.py)
+    shutdown         nothing; only with allow_shutdown     shutdown.exe /s /t <delay>
+    reboot           nothing; only with allow_reboot       shutdown.exe /r /t <delay>
+                     (delay: shutdown_delay_seconds)
 
 Nothing goes through a shell, and nothing APEX sends ends up in a command line: APEX names a
-choice, and the command comes from the settings file. Shutdown and reboot are not here: they are
-L3 in APEX and come with /shutdown and /reboot, later in Stage 3.
+choice, and the command comes from the settings file. Shutdown and reboot are L3 in APEX (/approve,
+then /confirm with a code) and come only with an APEX approval (server.py); here they are also off
+until Hunter turns them on in the settings file. Windows gives shutdown_delay_seconds of notice,
+so the agent answers and APEX records it before the PC goes down; then Windows closes every
+program, unsaved work included. shutdown /a at the PC cancels it during the notice.
 """
+import os
 import socket
 import struct
 import subprocess
@@ -29,7 +36,16 @@ ALLOWED = {
     "fan_config": "Switch the Fan Control config",
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Report the UPS's state",
+    "shutdown": "Shut the PC down (after the notice in shutdown_delay_seconds)",
+    "reboot": "Restart the PC (after the notice in shutdown_delay_seconds)",
 }
+# Turned on one by one in the settings file: off, the agent refuses them
+POWER = {"shutdown": ("/s", "allow_shutdown"), "reboot": ("/r", "allow_reboot")}
+# Shown by Windows during the notice. Fixed: nothing APEX sends goes into the command line
+SHUTDOWN_COMMENT = ("APEX: Hunter approved this in Austin or on the dashboard. "
+                    "shutdown /a cancels it.")
+# shutdown.exe's answer when a shutdown or restart is already on its way
+ALREADY_SCHEDULED = 1190
 COMMAND_SECONDS = 20
 
 
@@ -57,7 +73,14 @@ def choices(cfg: Config) -> dict[str, object]:
         "fan_config": sorted(cfg.fan_configs),
         "rgb_profile": list(cfg.openrgb_profiles),
         "ups_status": None,
+        # Listed only when turned on: APEX files no request the agent would refuse
+        **{action: None for action, (_, setting) in POWER.items() if getattr(cfg, setting)},
     }
+
+
+def shutdown_exe() -> str:
+    """Windows' own shutdown.exe by its full path, never whatever PATH finds first."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
 
 
 def check(cfg: Config, action, value) -> Plan:
@@ -85,6 +108,14 @@ def check(cfg: Config, action, value) -> Plan:
         if not isinstance(value, str) or value not in cfg.openrgb_profiles:
             raise Refused(f"rgb_profile must be one of: {', '.join(cfg.openrgb_profiles) or 'none set'}")
         return Plan(action, value)
+    if action in POWER:
+        switch, setting = POWER[action]
+        if not getattr(cfg, setting):
+            raise Refused(f"{action} is turned off in this agent's settings ({setting})")
+        if value is not None:
+            raise Refused(f"{action} takes no value")
+        return Plan(action, None, (shutdown_exe(), switch, "/t", str(cfg.shutdown_delay_seconds),
+                                   "/d", "p:0:0", "/c", SHUTDOWN_COMMENT))
     if value is not None:
         raise Refused("ups_status takes no value")
     return Plan(action, None)
@@ -165,6 +196,15 @@ class Runner:
         if plan.action == "rgb_profile":
             self.openrgb(plan.value)
             return {"done": True}
+        if plan.action in POWER:
+            code, out = self.command(plan.argv)
+            if code == ALREADY_SCHEDULED:
+                raise Failed("a shutdown or restart is already on its way on this PC (shutdown /a "
+                             "at the PC cancels it)")
+            if code != 0:
+                raise Failed(f"shutdown.exe ended with {code}: {out[:200]}")
+            # Windows only scheduled it: the agent answers now, well before the PC goes down
+            return {"done": True, "in_seconds": self.cfg.shutdown_delay_seconds}
         state = self.ups()
         return {"done": True, "ups": state.as_dict() if state else None}
 

@@ -14,8 +14,8 @@ from src.auth import get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.api.schemas import (
     MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
     MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
-    MachineModeIn, MachineModes, MachineSourceState, MorpheusActionFiled, MorpheusActionIn,
-    MorpheusStatus)
+    MachineModeIn, MachineModes, MachinePowerIn, MachineSourceState, MorpheusActionFiled,
+    MorpheusActionIn, MorpheusStatus)
 from src.db.models import MachineAlert
 from src.db.session import get_db
 from src.machine import alerts, modes, morpheus, store, windows
@@ -152,6 +152,28 @@ async def ask_mode(data: MachineModeIn, request: Request,
     try:
         req = await morpheus.request_mode(db, mode, requested_by=who,
                                           why=(data.reason or "").strip(), automatic=automatic)
+    except approvals.Refused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
+                               status=req.status, outcome=req.outcome)
+
+
+@router.post("/power", response_model=MorpheusActionFiled, status_code=201)
+async def ask_power(data: MachinePowerIn, request: Request,
+                    user: dict = Depends(get_current_user_or_bot),
+                    db: AsyncSession = Depends(get_db)):
+    """Asks to shut the PC down or restart it: one approval request (machine.shutdown or
+    machine.reboot, L3: Hunter approves it, then confirms the code within 60 seconds), carried
+    out by the Windows agent within a minute of the confirm. Refused here, before anything is
+    filed, while the agent doesn't answer (503) or its settings don't turn the action on (422)."""
+    if not morpheus.configured():
+        raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "
+                                                    "agent isn't set up")
+    kind = {"shutdown": morpheus.SHUTDOWN_KIND, "reboot": morpheus.REBOOT_KIND}[data.action]
+    _, who = _requester(request, user)
+    try:
+        req = await morpheus.request_power(db, kind, requested_by=who,
+                                           why=(data.reason or "").strip())
     except approvals.Refused as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
