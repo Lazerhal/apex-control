@@ -363,10 +363,13 @@ export default function MachinePage() {
           throw new Error(`no chart loaded for ${span} hours`);
         }
         shownHours.current = span;
-        setData({
+        // A chart that fails to refresh keeps what it showed, when that was the same range (also
+        // the reload that follows a failed range change): a failed request never blanks a chart
+        setData(prev => ({
           now, rules: rules ?? [], alerts, gpu, charts, hours: span, loadedAt: Date.now(),
-          history: Object.fromEntries(charts.map((c, i) => [c.id, loaded[i]])),
-        });
+          history: Object.fromEntries(charts.map((c, i) => [
+            c.id, loaded[i] ?? (prev && prev.hours === span ? prev.history[c.id] ?? null : null)])),
+        }));
         const missing = [
           loaded.some(h => h === null) && 'some charts',
           rules === null && 'the alert rules',
