@@ -325,6 +325,24 @@ async def test_a_health_answer_that_is_not_morpheus_is_not_reachable(agent, monk
     assert state["reachable"] is False and "isn't Morpheus" in state["error"]
 
 
+async def test_no_action_is_sent_where_morpheus_is_not_confirmed(client, agent, db, monkeypatch):
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    real = agent.__call__
+
+    def other(request):  # a listener that isn't Morpheus, but would say done
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"hello": "world"})
+        return real(request)
+    monkeypatch.setattr(agent, "transport", lambda: httpx.MockTransport(other))
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["waiting"] == 1
+    assert agent.calls == []
+    assert await db.fetchval("select outcome from approval_requests") is None
+
+
 def test_true_and_false_are_no_minutes():
     choices = {"display_timeout": {"min": 0, "max": 240}}
     assert morpheus.value_problem(choices, "display_timeout", False)

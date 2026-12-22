@@ -276,8 +276,12 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     # Filed through /api/approvals, it skipped request()'s check of the value: a value the agent
     # would refuse is never sent, and isn't counted (nothing was tried)
     state = await status(transport=transport)
-    if state["reachable"] and (problem := value_problem(state["choices"], action,
-                                                        proposed.get("value"))):
+    if not state["reachable"]:
+        # Nothing confirmed as Morpheus answers there: the action isn't sent (with the key) to
+        # whatever does. It waits, and is given up uncounted after CARRY_OUT_WITHIN
+        logger.warning("%s waits: %s", name, state["error"])
+        return None
+    if problem := value_problem(state["choices"], action, proposed.get("value")):
         logger.warning("%s not carried out: %s", name, problem)
         return await _record(db, request_id, "failed", counts=False,
                              note=f"{name} ({req.title}) was not carried out: {problem}.")

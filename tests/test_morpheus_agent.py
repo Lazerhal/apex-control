@@ -69,6 +69,8 @@ def test_the_example_settings_file_is_valid():
     ({"games": ["notepad"]}, "games"),
     ({"listen_port": 80}, "listen_port"),
     ({"listen_host": "localhost"}, "listen_host"),
+    ({"listen_host": "0.0.0.0"}, "not 0.0.0.0"),
+    ({"listen_host": "::"}, "not 0.0.0.0"),
     ({"allowed_clients": ["nowhere"]}, "allowed_clients"),
     ({"fan_control": {"exe": "x.exe", "configs": {"quiet": "C:/fan.txt"}}}, ".json"),
     ({"apex_url": "ftp://apex"}, "apex_url"),
@@ -731,6 +733,22 @@ def test_a_round_sends_readings_and_holds_the_gpu_while_a_game_runs(cfg):
     agent.running = lambda: {"explorer.exe"}
     agent.round()
     assert len(fake.holds) == 1
+
+
+def test_a_hold_apex_refused_is_not_said_to_run_on(cfg, caplog):
+    fake = FakeApex()
+
+    def refused(game, minutes):
+        raise apex.ApexError("APEX did not answer")
+    fake.hold_gpu = refused
+    answers = iter([{"game.exe"}, None])
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: next(answers))
+    with caplog.at_level(logging.WARNING):
+        agent.presence_round()
+        agent.presence_round()
+    assert "tasklist did not answer, so games can't be seen" in caplog.text
+    assert "last renewal" not in caplog.text
 
 
 def test_while_tasklist_fails_the_hold_runs_on_from_its_last_renewal_only(cfg, caplog):

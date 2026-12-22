@@ -98,10 +98,13 @@ class Agent:
             self._say("presence", problems)
             return
         game = presence.game_running(self.cfg.games, running)
-        self._last_game = game
+        # Remembered only once APEX took the hold: a refused renewal leaves nothing running on
+        self._last_game = None
         if game:
             if problem := self._hold(game):
                 problems.append(problem)
+            else:
+                self._last_game = game
         self._say("presence", problems)
 
     def _hold(self, game: str) -> str | None:

@@ -145,9 +145,13 @@ def parse(raw: dict, key: str) -> Config:
                           r"e.g. C:\ProgramData\APEX\Morpheus\logs")
     listen_host = raw.get("listen_host", "127.0.0.1")
     try:
-        ipaddress.ip_address(listen_host)
+        listen_ip = ipaddress.ip_address(listen_host)
     except (ValueError, TypeError):
         raise ConfigError("listen_host must be an IP address, e.g. 127.0.0.1") from None
+    if listen_ip.is_unspecified:
+        # 0.0.0.0 or :: would put the action server on every network card
+        raise ConfigError("listen_host must be one address (127.0.0.1, or the Windows host's "
+                          "WSL address), not 0.0.0.0 or ::")
     clients = _strings(raw.get("allowed_clients", ["127.0.0.1", "::1"]), "allowed_clients")
     for client in clients:
         try:
