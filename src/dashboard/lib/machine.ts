@@ -448,6 +448,26 @@ export function untilLabel(iso: string, now: number = Date.now(), timeZone?: str
   return new Date(end).toLocaleString('en-US', options);
 }
 
+// The values marked on a chart's y axis: round steps (about four) from the bottom to the top of
+// the range, so every label is the exact value of its grid line
+export function axisTicks(low: number, high: number): { values: number[]; step: number } {
+  if (!(high > low)) return { values: [low], step: 1 };
+  const step = niceCeil((high - low) / 4);
+  const values: number[] = [];
+  for (let v = Math.ceil(low / step - 1e-9) * step; v <= high + step * 1e-9; v += step) {
+    values.push(Number(v.toPrecision(12)));
+  }
+  return { values, step };
+}
+
+// An axis label: as many decimals as the step has (2.5 → 1, 0.25 → 2, 20 → 0)
+export function fmtTick(value: number, step: number, unit: string): string {
+  const decimals = Math.min(6, (String(Number(step.toPrecision(6))).split('.')[1] ?? '').length);
+  let number = value.toFixed(decimals);
+  if (Number(number) === 0) number = number.replace('-', '');
+  return unit === '%' || unit === '°C' || unit === '' ? `${number}${unit}` : `${number} ${unit}`;
+}
+
 // The point nearest a moment, in points sorted by start (null when there are none)
 export function nearestPoint(points: MachinePoint[], t: number): MachinePoint | null {
   if (!points.length) return null;

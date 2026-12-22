@@ -36,6 +36,10 @@ const RULES = [...alertsPy.matchAll(/Rule\("([^"]+)", "([^"]+)", "([^"]+)", over
     id, sensors, label, over: Number(over), clear: Number(clear), minutes: Number(minutes), severity: 'warning', unit: unitOf(sensors),
   }));
 
+// Dates and times as Intl writes them, with the parts that differ between ICU versions evened
+// out: the narrow or no-break space before AM/PM, and a comma after the weekday
+const plain = s => s.replace(/[\u202f\u00a0]/g, ' ').replace(/^(\w{3}),/, '$1');
+
 const point = (iso, avg, extra = {}) => ({ start: iso, avg, min: avg, max: avg, ...extra });
 const at = minutes => new Date(Date.UTC(2026, 11, 21, 12, 0) + minutes * 60_000).toISOString();
 
@@ -228,6 +232,15 @@ describe('charts', () => {
     assert.equal(m.niceCeil(0.3), 0.3);
     assert.equal(m.niceCeil(0.7), 0.8);
   });
+  test('marks the y axis at round steps, each label its line\'s exact value', () => {
+    const t = (lo, hi, unit) => { const { values, step } = m.axisTicks(lo, hi); return values.map(v => m.fmtTick(v, step, unit)); };
+    assert.deepEqual(t(0, 100, '%'), ['0%', '25%', '50%', '75%', '100%']);
+    assert.deepEqual(t(-3, 6, '°C'), ['-2.5°C', '0.0°C', '2.5°C', '5.0°C']);
+    assert.deepEqual(t(0, 80, '°C'), ['0°C', '20°C', '40°C', '60°C', '80°C']);
+    assert.deepEqual(t(0, 1200, 'rpm'), ['0 rpm', '300 rpm', '600 rpm', '900 rpm', '1200 rpm']);
+    assert.deepEqual(t(0, 1, 'W'), ['0.00 W', '0.25 W', '0.50 W', '0.75 W', '1.00 W']);
+    assert.deepEqual(m.axisTicks(5, 5).values, [5]);
+  });
   test('finds the nearest point to a moment', () => {
     const pts = [point(at(0), 1), point(at(10), 2), point(at(20), 3)];
     assert.equal(m.nearestPoint(pts, Date.parse(at(4))).avg, 1);
@@ -253,8 +266,8 @@ describe('charts', () => {
   });
   test('says the day a GPU hold ends when it is not today', () => {
     const now = Date.parse('2026-12-21T22:00:00Z'); // 4 PM in Chicago
-    assert.equal(m.untilLabel('2026-12-22T01:30:00Z', now, 'America/Chicago'), '7:30 PM');
-    assert.equal(m.untilLabel('2026-12-22T07:30:00Z', now, 'America/Chicago'), 'Tue 1:30 AM');
+    assert.equal(plain(m.untilLabel('2026-12-22T01:30:00Z', now, 'America/Chicago')), '7:30 PM');
+    assert.equal(plain(m.untilLabel('2026-12-22T07:30:00Z', now, 'America/Chicago')), 'Tue 1:30 AM');
   });
   test('draws each alert limit once', () => {
     const limits = m.chartLimits(['gpu0.temp_c', 'gpu1.temp_c', 'cpu.temp_c', 'board.temp_c'], RULES);
@@ -267,9 +280,9 @@ describe('charts', () => {
   });
   test('labels time by the range', () => {
     const t = Date.parse('2026-12-21T18:30:00Z');
-    assert.equal(m.timeLabel(t, 24, 'America/Chicago'), '12:30 PM');
-    assert.equal(m.timeLabel(t, 168, 'America/Chicago'), 'Mon 12 PM');
-    assert.equal(m.timeLabel(t, 720, 'America/Chicago'), 'Dec 21');
+    assert.equal(plain(m.timeLabel(t, 24, 'America/Chicago')), '12:30 PM');
+    assert.equal(plain(m.timeLabel(t, 168, 'America/Chicago')), 'Mon 12 PM');
+    assert.equal(plain(m.timeLabel(t, 720, 'America/Chicago')), 'Dec 21');
     assert.deepEqual(m.timeTicks(0, 100, 4), [0, 25, 50, 75, 100]);
   });
 });

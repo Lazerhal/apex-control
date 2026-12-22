@@ -16,11 +16,13 @@ import {
   SOURCE_LABELS,
   ago,
   alertState,
+  axisTicks,
   alertTitle,
   chartLimits,
   chartsFor,
   describeSensor,
   detailOf,
+  fmtTick,
   fmtValue,
   groupReadings,
   historyQuery,
@@ -174,7 +176,7 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
   const x = (t: number) => M.left + ((t - start) / (end - start)) * (W - M.left - M.right);
   const y = (v: number) => H - M.bottom - ((v - y0) / (y1 - y0 || 1)) * (H - M.top - M.bottom);
   const hasPoints = series.some(s => s.points.length > 0);
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => y0 + (y1 - y0) * f);
+  const { values: yTicks, step: yStep } = axisTicks(y0, y1);
   const ticks = timeTicks(start, end, 4);
 
   const onMove = (e: MouseEvent<SVGSVGElement>) => {
@@ -214,7 +216,7 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
             <g key={v}>
               <line x1={M.left} x2={W - M.right} y1={y(v)} y2={y(v)} stroke="var(--border)" strokeWidth={1} />
               <text x={M.left - 6} y={y(v) + 4} textAnchor="end" fontSize={10} fill="var(--text-muted)" fontFamily="var(--mono)">
-                {fmtValue(v, chart.unit)}
+                {fmtTick(v, yStep, chart.unit)}
               </text>
             </g>
           ))}
@@ -363,10 +365,14 @@ export default function MachinePage() {
           throw new Error(`no chart loaded for ${span} hours`);
         }
         shownHours.current = span;
-        // A chart that fails to refresh keeps what it showed, when that was the same range (also
-        // the reload that follows a failed range change): a failed request never blanks a chart
+        // A part that fails to refresh keeps what it showed: the rules (so limits and marks stay),
+        // the alerts, the GPU broker, and a chart when it was the same range (also the reload that
+        // follows a failed range change). A failed request never blanks what was on screen
         setData(prev => ({
-          now, rules: rules ?? [], alerts, gpu, charts, hours: span, loadedAt: Date.now(),
+          now, charts, hours: span, loadedAt: Date.now(),
+          rules: rules ?? prev?.rules ?? [],
+          alerts: alerts ?? prev?.alerts ?? null,
+          gpu: gpu ?? prev?.gpu ?? null,
           history: Object.fromEntries(charts.map((c, i) => [
             c.id, loaded[i] ?? (prev && prev.hours === span ? prev.history[c.id] ?? null : null)])),
         }));
@@ -485,7 +491,7 @@ export default function MachinePage() {
         : 'Each point is an average of the readings in it. A gap means no readings then.'}>
         <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
           {RANGES.map(r => <Chip key={r.hours} label={r.label} active={hours === r.hours} onClick={() => { setRangeError(null); setHours(r.hours); }} />)}
-          {hours !== data.hours && !loadError && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading...</span>}
+          {hours !== data.hours && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading...</span>}
           {rangeError && <span role="alert" style={{ fontSize: '12px', color: 'var(--danger)' }}>{rangeError}</span>}
         </div>
         {charts.length === 0 ? <Empty>Charts show once there are readings.</Empty> : (
@@ -509,6 +515,12 @@ export default function MachinePage() {
                   ? <>Held for <b>{gpu.hold.level === 'gaming' ? 'gaming' : 'PC in use'}</b> ({gpu.hold.source}) until {untilLabel(gpu.hold.until, loadedAt)}{gpu.hold.reason ? `: ${gpu.hold.reason}` : ''}</>
                   : 'No hold: GPU work runs as it comes.'}
               </div>
+              {/* The hold above is the one that counts; any other source's hold is listed too */}
+              {gpu.holds.filter(h => h.source !== gpu.hold?.source).map(h => (
+                <div key={h.source} style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                  Also held for {h.level === 'gaming' ? 'gaming' : 'PC in use'} ({h.source}) until {untilLabel(h.until, loadedAt)}{h.reason ? `: ${h.reason}` : ''}
+                </div>
+              ))}
               {gpu.memory && (
                 <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '6px' }}>
                   VRAM free {fmtValue(gpu.memory.free_gb, 'GB')} of {fmtValue(gpu.memory.total_gb, 'GB')}, read {ago(gpu.memory.read_at, loadedAt)}
