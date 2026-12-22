@@ -117,7 +117,7 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    - **Mirrored networking (simplest, Windows 11 22H2 or later):** add `networkingMode=mirrored`
      under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` (this restarts every
      APEX service). Nothing else changes.
-   - **Stay on NAT:** in WSL, `ip route show default` gives the Windows host's address (the
+   - **Stay on NAT:** in WSL, `ip route show default dev eth0` gives the Windows host's address (the
      `via` one, e.g. 172.24.16.1) and `ip -4 addr show eth0` gives WSL's own network (e.g.
      172.24.18.5/20, so 172.24.16.0/20). In `morpheus.json` set `"listen_host"` to the Windows
      host's address and add WSL's network to `"allowed_clients"` (the agent refuses any other

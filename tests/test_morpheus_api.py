@@ -147,6 +147,16 @@ def test_with_wsl_nat_only_the_windows_host_is_taken(monkeypatch, tmp_path):
                      "eth0\t001018AC\t00000000\t0001\t0\t0\t0\t00F0FFFF\n")
     assert str(config.default_gateway(str(route))) == "172.24.16.1"
     assert config.default_gateway(str(tmp_path / "none")) is None
+    # A VPN's default route comes first: only WSL's own card counts
+    vpn = tmp_path / "vpn"
+    vpn.write_text("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                   "tun0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\n"
+                   "eth0\t00000000\t011018AC\t0003\t0\t0\t0\t00000000\n")
+    assert str(config.default_gateway(str(vpn))) == "172.24.16.1"
+    vpn_only = tmp_path / "vpn_only"
+    vpn_only.write_text("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                        "tun0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\n")
+    assert config.default_gateway(str(vpn_only)) is None
     monkeypatch.setattr(config, "default_gateway", lambda: config.ipaddress.ip_address("172.24.16.1"))
     assert config.Settings(morpheus_url="http://172.24.16.1:8766").morpheus_url \
         == "http://172.24.16.1:8766"
@@ -275,6 +285,33 @@ async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db
     assert await db.fetchval("select outcome from approval_requests") == "failed"
     assert await db.fetchval("select level from action_levels where type = 'machine.control'") == "L1"
     assert any("machine.control" in m and "L1" in m for m in told)
+
+
+async def test_a_bad_value_filed_through_the_generic_route_is_never_sent_or_counted(client, agent,
+                                                                                    db, told):
+    res = await client.post("/api/approvals", json={
+        "type": "machine.control", "title": "odd", "description": "odd", "requested_by": "test",
+        "proposed_action": {"action": "power_plan", "value": "turbo"}})
+    await approve(client, res.json()["key"])
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["failed"] == 1
+    assert agent.calls == []
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") \
+        in (None, "L2")
+    assert any("power_plan must be one of: balanced" in m for m in told)
+
+
+async def test_the_key_never_goes_to_an_address_that_stopped_being_this_pc(agent, monkeypatch):
+    import src.config as config
+    monkeypatch.setattr(config, "default_gateway", lambda: config.ipaddress.ip_address("172.24.16.1"))
+    monkeypatch.setattr(get_settings(), "morpheus_url", "http://172.24.16.1:8766")
+    assert (await morpheus.status())["reachable"] is True
+    # Windows restarted, the gateway moved (or a VPN took the route): nothing is sent
+    monkeypatch.setattr(config, "default_gateway", lambda: None)
+    state = await morpheus.status()
+    assert state["reachable"] is False and "no longer this PC" in state["error"]
+    assert len(agent.health) == 1
 
 
 async def test_a_malformed_request_from_the_generic_route_fails_and_blocks_nothing(client, agent,

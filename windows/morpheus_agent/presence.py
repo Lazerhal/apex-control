@@ -10,6 +10,8 @@ import io
 import subprocess
 import sys
 
+from .actions import decode_output
+
 HOLD_MINUTES = 3
 # How often the hold is renewed, on its own timer apart from the readings. With tasklist's 20
 # seconds and APEX's 10, a renewal after one failed call still comes well before 3 minutes
@@ -32,7 +34,8 @@ def running_programs() -> set[str] | None:
         return None
     if done.returncode != 0:
         return None
-    return parse_tasklist(done.stdout.decode(errors="replace"))
+    # Read like every other Windows tool's output: redirected, tasklist may write UTF-16
+    return parse_tasklist(decode_output(done.stdout or b""))
 
 
 def parse_tasklist(text: str) -> set[str]:

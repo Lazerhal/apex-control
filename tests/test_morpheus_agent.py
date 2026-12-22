@@ -260,6 +260,15 @@ def test_games():
     assert presence.game_running(("other.exe",), running) is None
 
 
+def test_a_tasklist_that_writes_utf16_still_shows_the_game(monkeypatch):
+    import subprocess
+    listing = '"Game.exe","4242","Console","1","2,000,000 K"\r\n'.encode("utf-16")
+    monkeypatch.setattr(presence.sys, "platform", "win32")
+    monkeypatch.setattr(presence.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout=listing, stderr=b""))
+    assert presence.running_programs() == {"game.exe"}
+
+
 # ── The allowlist ─────────────────────────────────────────────────
 
 @pytest.mark.parametrize("action,value,reason", [

@@ -18,13 +18,14 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src.config import get_settings
+from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,10 @@ async def call(method: str, path: str, body: dict | None = None,
     settings = get_settings()
     if not settings.apex_morpheus_key:
         raise AgentError("APEX_MORPHEUS_KEY is not set, so APEX does not call Morpheus")
+    if not agent_host_is_local(urlsplit(settings.morpheus_url).hostname):
+        # Checked at startup too, but WSL's gateway can move: the key never goes elsewhere
+        raise AgentError(f"MORPHEUS_URL ({settings.morpheus_url}) is no longer this PC's "
+                         "loopback or the Windows host on WSL's network, so APEX didn't call it")
     try:
         async with httpx.AsyncClient(base_url=settings.morpheus_url, timeout=timeout,
                                      transport=transport, follow_redirects=False,
@@ -256,6 +261,14 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             "(Morpheus didn't answer, or didn't take the call: APEX's log says which), so it "
             "won't be tried again. It may or may not have happened: check the PC before filing "
             "it again."))
+    # Filed through /api/approvals, it skipped request()'s check of the value: a value the agent
+    # would refuse is never sent, and isn't counted (nothing was tried)
+    state = await status(transport=transport)
+    if state["reachable"] and (problem := value_problem(state["choices"], action,
+                                                        proposed.get("value"))):
+        logger.warning("%s not carried out: %s", name, problem)
+        return await _record(db, request_id, "failed", counts=False,
+                             note=f"{name} ({req.title}) was not carried out: {problem}.")
     note = None
     try:
         answer = await call("POST", "/actions", {"action": action, "value": proposed.get("value"),

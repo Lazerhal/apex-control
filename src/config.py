@@ -9,15 +9,33 @@ import os
 MIN_SECRET_LENGTH = 32
 
 
-def default_gateway(route_file: str = "/proc/net/route"):
-    """This machine's IPv4 default gateway, or None. Under WSL's NAT networking it is the
-    Windows host (MORPHEUS_URL may point there)."""
+WSL_NIC = "eth0"  # WSL's own virtual network card: its gateway is the Windows host
+
+
+def agent_host_is_local(hostname: str | None) -> bool:
+    """Whether MORPHEUS_URL's host is this PC: localhost, a loopback address, or the Windows
+    host as WSL's own card sees it now. Checked at startup and again before every call, since
+    the gateway can change (NAT addresses move when Windows restarts)."""
+    if hostname == "localhost":
+        return True
+    try:
+        host = ipaddress.ip_address(hostname or "")
+    except ValueError:
+        return False
+    return host.is_loopback or host == default_gateway()
+
+
+def default_gateway(route_file: str = "/proc/net/route", iface: str = WSL_NIC):
+    """The IPv4 default gateway on WSL's own network card, or None. Under WSL's NAT networking
+    it is the Windows host (MORPHEUS_URL may point there). A default route on any other card,
+    such as a VPN's, is never taken."""
     try:
         with open(route_file) as f:
             next(f)
             for line in f:
                 fields = line.split()
-                if len(fields) > 3 and fields[1] == "00000000" and int(fields[3], 16) & 2:
+                if len(fields) > 3 and fields[0] == iface and fields[1] == "00000000" \
+                        and int(fields[3], 16) & 2:
                     return ipaddress.IPv4Address(int(fields[2], 16).to_bytes(4, "little"))
     except (OSError, ValueError, StopIteration):
         pass
@@ -149,14 +167,9 @@ class Settings(BaseSettings):
         # or, with WSL's NAT networking, the Windows host, which is WSL's default gateway. Any
         # other address could be another device (a home network, a Docker bridge) and would be
         # sent the Morpheus key
-        if parts.hostname != "localhost":
-            try:
-                host = ipaddress.ip_address(parts.hostname)
-            except ValueError:
-                raise ValueError(f"{problem}: the host must be localhost or an IP address") from None
-            if not host.is_loopback and host != default_gateway():
-                raise ValueError(f"{problem}: the host must be 127.0.0.1, or the Windows host's "
-                                 "address on WSL's network (`ip route show default`)")
+        if not agent_host_is_local(parts.hostname):
+            raise ValueError(f"{problem}: the host must be 127.0.0.1, or the Windows host's "
+                             "address on WSL's network (`ip route show default dev eth0`)")
         return value
 
     @field_validator("apex_timezone")
