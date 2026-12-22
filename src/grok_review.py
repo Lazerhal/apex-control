@@ -38,7 +38,9 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -55,6 +57,25 @@ REPO = "Lazerhal/apex-control"
 # Read anonymously: the repo is public, and the review only ever sends public code
 REPO_URL = f"https://github.com/{REPO}.git"
 AUTHORS = ("Lazerhal", "LazerhalDev")
+
+# Reviews that reached Grok but could not be logged, by day in APEX_TIMEZONE, in this process
+# only: the daily limit of the automatic reviews counts them too (src/grok_auto_review.py)
+_unlogged: dict[date, int] = {}
+
+
+def _today() -> date:
+    return datetime.now(ZoneInfo(get_settings().apex_timezone)).date()
+
+
+def note_unlogged() -> None:
+    today = _today()
+    for day in [day for day in _unlogged if day != today]:
+        del _unlogged[day]
+    _unlogged[today] = _unlogged.get(today, 0) + 1
+
+
+def unlogged_today() -> int:
+    return _unlogged.get(_today(), 0)
 GH_TIMEOUT = 60
 GIT_TIMEOUT = 300  # the first copy of the repo is about 20 MB
 GROK_TIMEOUT = 1200
@@ -767,8 +788,8 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None)
     try:
         answer = await ask_grok(build_review_prompt(diff, files, diff_only, whole=whole), run=run)
     finally:
-        if run.duration_ms is not None:
-            await log_run(run, one_session, project_key="APX")
+        if run.duration_ms is not None and not await log_run(run, one_session, project_key="APX"):
+            note_unlogged()
     points, _ = parse_points(answer)
     checked = None
     if code is not None and points:

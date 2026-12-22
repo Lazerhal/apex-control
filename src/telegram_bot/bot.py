@@ -12,7 +12,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
 )
-from src import log_safety
+from src import approval_rules, log_safety
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 
@@ -887,6 +887,21 @@ async def record_notice(request_id: str, message_id: str) -> bool:
 async def notify_one(bot, watch: ApprovalWatch, req: dict) -> None:
     if req["id"] in watch.sent:
         return
+    # Looked at again just before sending: one withdrawn or decided since the page was fetched
+    # (an alert that ended before its start was told) is not sent. Best effort: one withdrawn
+    # between this look and Telegram still goes out, and /approve then refuses it
+    try:
+        fresh = await api_json("GET", f"/api/approvals/{req['id']}", "check the request")
+    except ApiProblem:
+        return  # tried again on the next poll
+    status = fresh.get("status")
+    if fresh.get("telegram_message_id") is not None or status not in approval_rules.OPEN:
+        # Told already, or decided or withdrawn: never needs a notice from this process
+        watch.sent.add(req["id"])
+        watch.attempts.pop(req["id"], None)
+        return
+    if status != "pending":
+        return  # being confirmed now: looked at again if it comes back to the list
     try:
         sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
                                       disable_web_page_preview=True)
