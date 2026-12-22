@@ -138,9 +138,23 @@ async def collected_throughout(db: AsyncSession, since: datetime,
     return all(later - earlier <= max_gap for earlier, later in zip(points, points[1:]))
 
 
-async def peak_since(db: AsyncSession, sensor: str, since: datetime) -> float | None:
-    return await db.scalar(select(func.max(MachineReading.value))
-                           .where(MachineReading.sensor == sensor, MachineReading.taken_at >= since))
+async def last_value(db: AsyncSession, sensor: str, since: datetime,
+                     until: datetime) -> float | None:
+    """The sensor's newest reading taken from since to until."""
+    return await db.scalar(select(MachineReading.value)
+                           .where(MachineReading.sensor == sensor,
+                                  MachineReading.taken_at >= since, MachineReading.taken_at <= until)
+                           .order_by(MachineReading.taken_at.desc(), MachineReading.id.desc())
+                           .limit(1))
+
+
+async def peak_since(db: AsyncSession, sensor: str, since: datetime,
+                     until: datetime | None = None) -> float | None:
+    query = select(func.max(MachineReading.value)).where(MachineReading.sensor == sensor,
+                                                         MachineReading.taken_at >= since)
+    if until is not None:
+        query = query.where(MachineReading.taken_at <= until)
+    return await db.scalar(query)
 
 
 def bucket_seconds(hours: int, smallest: int) -> int:
