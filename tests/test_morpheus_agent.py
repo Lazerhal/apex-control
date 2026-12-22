@@ -720,6 +720,14 @@ def test_while_tasklist_fails_the_hold_runs_on_from_its_last_renewal_only(cfg, c
             agent.presence_round()
     assert fake.holds == [("game.exe", 3)] * 2
     assert "runs on from its last renewal" in caplog.text
+    # With no game seen before, the failure is still logged
+    caplog.clear()
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: None)
+    with caplog.at_level(logging.WARNING):
+        agent.presence_round()
+    assert "tasklist did not answer, so games can't be seen" in caplog.text
+    assert "last renewal" not in caplog.text
 
 
 def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):

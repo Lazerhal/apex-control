@@ -92,9 +92,9 @@ class Agent:
             # tasklist failed: not renewed, and not dropped either. The last renewal still holds
             # the GPU for its HOLD_MINUTES, so a short outage changes nothing and a long one
             # lets the hold run out by that renewal's own deadline, never later
-            if self._last_game:
-                problems.append("tasklist did not answer: the GPU hold runs on from its last "
-                                f"renewal, at most {presence.HOLD_MINUTES} minutes")
+            problems.append("tasklist did not answer, so games can't be seen" + (
+                f": the GPU hold runs on from its last renewal, at most "
+                f"{presence.HOLD_MINUTES} minutes" if self._last_game else ""))
             self._say("presence", problems)
             return
         game = presence.game_running(self.cfg.games, running)
