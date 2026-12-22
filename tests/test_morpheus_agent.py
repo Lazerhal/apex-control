@@ -30,7 +30,8 @@ def settings(tmp_path, **extra) -> dict:
             "power_plans": {"balanced": BALANCED, "high_performance": HIGH},
             "fan_control": {"exe": r"C:\FanControl\FanControl.exe",
                             "configs": {"quiet": str(fan_file)}},
-            "openrgb": {"profiles": ["Normal", "Off"]}, "games": ["Game.exe"], **extra}
+            "openrgb": {"profiles": ["Normal", "Off"]}, "games": ["Game.exe"],
+            "log_dir": str(tmp_path / "logs"), **extra}
 
 
 @pytest.fixture
@@ -196,6 +197,12 @@ def test_gpu0_is_the_nvidia_card_not_an_integrated_one():
         gpu("/gpu-nvidia/0", "NVIDIA GeForce RTX 4090", "nvidia", "66.0 °C"),
         gpu("/gpu-nvidia/1", "NVIDIA GeForce RTX 3060", "nvidia", "55.0 °C")])])
     assert lhm.readings(two) == []
+    # The same when the first card has nothing readable: it still counts
+    quiet_first = node("Sensor", children=[node("PC", children=[
+        node("NVIDIA GeForce RTX 4090", ImageURL="images_icon/nvidia.png",
+             HardwareId="/gpu-nvidia/0", children=[]),
+        gpu("/gpu-nvidia/1", "NVIDIA GeForce RTX 3060", "nvidia", "55.0 °C")])])
+    assert lhm.readings(quiet_first) == []
 
 
 OLD_TREE = node("Sensor", children=[node("PC", ImageURL="images_icon/computer.png", children=[
@@ -514,8 +521,48 @@ def test_a_restart_remembers_what_was_done_and_what_was_cut_off(cfg, tmp_path):
     # An hour on, it is forgotten
     later = Done(path, clock=lambda: __import__("time").time() + KEEP_SECONDS + 1)
     assert later.get(key) is None
-    path.write_text("{broken")
-    assert Done(path).items == {}
+
+
+
+def test_without_a_usable_done_json_no_action_runs(cfg, tmp_path):
+    """If the agent can't remember what it ran, it runs nothing: APEX tries again later (503)."""
+    from windows.morpheus_agent.server import Done
+    body = {"action": "power_plan", "value": "balanced", "request": "A-11"}
+
+    def post(done):
+        commands = Commands(active=BALANCED)
+        server = make_server(replace(cfg, listen_port=0), actions.Runner(cfg, command=commands),
+                             done=done)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/actions",
+                                     data=json.dumps(body).encode(), method="POST",
+                                     headers={"X-Morpheus-Key": KEY})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as res:
+                status = res.status
+        except urllib.error.HTTPError as e:
+            status = e.code
+        server.shutdown()
+        server.server_close()
+        return status, commands.ran
+
+    broken = tmp_path / "broken" / "done.json"
+    broken.parent.mkdir()
+    broken.write_text("{broken")
+    assert post(Done(broken)) == (503, [])
+    # A file that can't be written: the "started" record can't be saved, so nothing runs
+    stuck = tmp_path / "stuck"
+    stuck.mkdir()
+    (stuck / "done.tmp").mkdir()  # the temporary file's name is taken by a folder
+    assert post(Done(stuck / "done.json")) == (503, [])
+    assert post(Done(tmp_path / "fine" / "done.json"))[0] == 200
+
+
+def test_settings_need_a_log_folder(tmp_path):
+    raw = settings(tmp_path)
+    del raw["log_dir"]
+    with pytest.raises(config.ConfigError, match="log_dir is missing"):
+        config.parse(raw, KEY)
 
 
 def test_a_failed_action_says_so(served):
@@ -651,8 +698,34 @@ def test_the_hold_is_renewed_on_its_own_timer(cfg, monkeypatch):
 def test_one_failed_renewal_never_lets_the_hold_run_out():
     # The worst gap between two renewals with one failed call between them: each round's wait,
     # tasklist's longest run and APEX's longest call, twice, after the renewal that worked
-    worst = 2 * (presence.EVERY_SECONDS + presence.TASKLIST_SECONDS + apex.TIMEOUT) + apex.TIMEOUT
-    assert worst < presence.HOLD_MINUTES * 60 - 30  # with half a minute to spare
+    # A renewal never waits longer than CALL_SECONDS in all, however slowly APEX answers
+    call = presence.CALL_SECONDS
+    worst = 2 * (presence.EVERY_SECONDS + presence.TASKLIST_SECONDS + call) + call
+    assert worst <= presence.HOLD_MINUTES * 60 - 30  # with half a minute to spare
+
+
+def test_a_stalled_hold_call_does_not_stop_the_renewals(cfg, monkeypatch, caplog):
+    monkeypatch.setattr(presence, "CALL_SECONDS", 0.1)
+    release = threading.Event()
+    calls = []
+
+    class Stalls(FakeApex):
+        def hold_gpu(self, game, minutes):
+            calls.append(game)
+            if len(calls) == 1:
+                release.wait(5)  # a response that trickles in for far too long
+
+    agent = Agent(cfg, apex=Stalls(), read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=lambda: {"game.exe"})
+    started = __import__("time").monotonic()
+    with caplog.at_level(logging.INFO, logger="morpheus"):
+        agent.presence_round()  # stalls: given up on after CALL_SECONDS
+        agent.presence_round()  # the next renewal goes ahead and works
+    assert __import__("time").monotonic() - started < 2 and calls == ["game.exe"] * 2
+    messages = [r.getMessage() for r in caplog.records if r.name == "morpheus"]
+    assert messages[0].startswith("APEX did not answer the GPU hold within")
+    assert messages[1].startswith("Working again")
+    release.set()
 
 
 def test_a_problem_is_logged_once_and_its_end_too(cfg, caplog):

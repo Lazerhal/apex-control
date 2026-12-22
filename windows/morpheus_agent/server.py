@@ -28,7 +28,6 @@ MAX_BODY = 4096
 LOCK_WAIT = 5
 # How long the agent remembers an approval it started or did, so a repeat is never run twice
 KEEP_SECONDS = 3600
-MAX_REMEMBERED = 5000
 audit = logging.getLogger("morpheus.actions")
 logger = logging.getLogger("morpheus")
 
@@ -49,59 +48,85 @@ def allowed_client(address: str, allowed: tuple[str, ...]) -> bool:
     return any(ip in ipaddress.ip_network(net, strict=False) for net in allowed)
 
 
+class NotRecorded(Exception):
+    """done.json can't be read or written: no action runs, since one could then run twice."""
+
+
 class Done:
     """The approvals the agent started or finished in the last KEEP_SECONDS, kept in a file
     (done.json in log_dir) so a restart remembers them too. APEX asks again only within 30
-    minutes of an approval, so an hour covers every repeat. Without log_dir: in memory only."""
+    minutes of an approval, so an hour covers every repeat, and nothing is dropped sooner.
 
-    def __init__(self, path: Path | None, clock=time.time):
+    An action runs only once its "started" record is saved. If the file can't be read at
+    start, or can't be written, every action is refused (503, so APEX tries again later) until
+    it can: the agent never runs an approval it might have run already."""
+
+    def __init__(self, path: Path, clock=time.time):
         self.path, self.clock = path, clock
         self.items: dict[str, dict] = {}
-        if path is not None and path.is_file():
+        self.broken: str | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # the first write says so
+        if path.exists():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    self.items = {k: v for k, v in loaded.items() if isinstance(v, dict)
-                                  and v.get("state") in ("started", "done")
-                                  and isinstance(v.get("at"), (int, float))}
-            except (OSError, ValueError):
-                logger.warning("done.json could not be read: starting with an empty one")
+                if not isinstance(loaded, dict):
+                    raise ValueError("not an object")
+                self.items = {k: v for k, v in loaded.items() if isinstance(v, dict)
+                              and v.get("state") in ("started", "done")
+                              and isinstance(v.get("at"), (int, float))}
+            except (OSError, ValueError, UnicodeDecodeError) as e:
+                self.broken = (f"{path} can't be read ({type(e).__name__}); no action runs until "
+                               "it is fixed or deleted")
+                logger.error(self.broken)
         self._drop_old()
 
     def _drop_old(self) -> None:
         oldest = self.clock() - KEEP_SECONDS
         self.items = {k: v for k, v in self.items.items() if v["at"] >= oldest}
-        while len(self.items) > MAX_REMEMBERED:
-            self.items.pop(min(self.items, key=lambda k: self.items[k]["at"]))
 
     def _save(self) -> None:
-        if self.path is None:
-            return
         part = self.path.with_suffix(".tmp")
         try:
             part.write_text(json.dumps(self.items), encoding="utf-8")
             os.replace(part, self.path)
         except OSError as e:
-            logger.warning("done.json could not be written (%s)", type(e).__name__)
+            raise NotRecorded(f"{self.path} can't be written ({type(e).__name__})") from None
 
     def get(self, key: str) -> dict | None:
+        if self.broken:
+            raise NotRecorded(self.broken)
         self._drop_old()
         return self.items.get(key)
 
     def put(self, key: str, state: str, result: dict | None = None) -> None:
+        """Raises NotRecorded, and then remembers nothing new."""
+        before = self.items.get(key)
         self.items[key] = {"state": state, "at": self.clock(), "result": result or {}}
         self._drop_old()
-        self._save()
+        try:
+            self._save()
+        except NotRecorded:
+            if before is None:
+                self.items.pop(key, None)
+            else:
+                self.items[key] = before
+            raise
 
     def forget(self, key: str) -> None:
         if self.items.pop(key, None) is not None:
-            self._save()
+            try:
+                self._save()
+            except NotRecorded as e:
+                logger.warning("%s: a failed approval stays recorded", e)
 
 
 def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> ThreadingHTTPServer:
     lock = threading.Lock()
     if done is None:
-        done = Done(Path(cfg.log_dir) / "done.json" if cfg.log_dir else None)
+        done = Done(Path(cfg.log_dir) / "done.json")
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "apex-morpheus"
@@ -179,7 +204,14 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
             # always read anew
             seen = json.dumps([str(request), action, value]) \
                 if request and action != "ups_status" else None
-            before = done.get(seen) if seen is not None else None
+            try:
+                before = done.get(seen) if seen is not None else None
+                if seen is not None and before is None:
+                    done.put(seen, "started")  # saved before anything runs
+            except NotRecorded as e:
+                lock.release()
+                self._record("failed", action, value, request, f"not run: {e}")
+                return self._answer(503, {"failed": f"not run: {e}"})
             if before is not None:
                 lock.release()
                 if before["state"] == "done":
@@ -191,11 +223,13 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 self._record("refused", action, value, request, why)
                 return self._answer(409, {"refused": why})
             try:
-                if seen is not None:
-                    done.put(seen, "started")
                 result = runner.run(plan)
                 if seen is not None:
-                    done.put(seen, "done", result)
+                    try:
+                        done.put(seen, "done", result)
+                    except NotRecorded as e:
+                        # It stays "started" on disk: a repeat is refused, never run again
+                        logger.error("%s: %s was done but is recorded as only started", e, request)
             except Failed as e:
                 if seen is not None:
                     done.forget(seen)  # it failed: APEX records that and does not ask again
