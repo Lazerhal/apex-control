@@ -303,7 +303,9 @@ async def tell_all(db: AsyncSession) -> int:
             await db.commit()
             continue
         if alert.start_told_at is None and alert.start_request_id is not None:
-            start = await _request(db, alert.start_request_id)
+            # One read, under the lock, decides what the start needs, so a decision made in
+            # between (APEX resumed and it was approved, or Hunter acted on it) can't slip past
+            start = await _request(db, alert.start_request_id, lock=True)
             if start and start.status == "approved" and start.level == "L4" and start.outcome is None:
                 # Its start was filed but never sent (Telegram was down all along): the end
                 # message goes out on the start's request, which then has its outcome
@@ -313,17 +315,12 @@ async def tell_all(db: AsyncSession) -> int:
                     await db.commit()
                 unsent += result == FAILED
                 continue
+            # Still waiting for Austin's notice: withdrawn, so "over the limit" does not come
+            # after the recovery. One whose notice went out, or that Hunter began confirming,
+            # stays as it is: he has seen it, and it expires
+            if start is not None and start.status == "pending" and start.telegram_message_id is None:
+                await approvals.cancel(db, start, REQUESTED_BY)
         if alert.start_told_at is None:
-            if alert.start_request_id is not None:
-                # Its start still waits for Austin's notice: withdrawn, so "over the limit" does
-                # not come after the recovery
-                # Read again under the lock: Hunter may have decided on it since the look above
-                start = await _request(db, alert.start_request_id, lock=True)
-                # Only one still waiting for its notice. One whose notice went out, or that
-                # Hunter began confirming, stays as it is: he has seen it, and it expires
-                if (start is not None and start.status == "pending"
-                        and start.telegram_message_id is None):
-                    await approvals.cancel(db, start, REQUESTED_BY)
             alert.start_told_at = moment  # told by its notice, or never: the end message follows
         if await tell(db, alert, "end", end_text(rule, alert)) == FAILED:
             unsent += 1
