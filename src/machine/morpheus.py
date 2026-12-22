@@ -84,7 +84,8 @@ async def call(method: str, path: str, body: dict | None = None,
     if not settings.apex_morpheus_key:
         raise AgentError("APEX_MORPHEUS_KEY is not set, so APEX does not call Morpheus")
     if not agent_host_is_local(urlsplit(settings.morpheus_url).hostname):
-        # Checked at startup too, but WSL's gateway can move: the key never goes elsewhere
+        # The settings only check that the host can be this PC; WSL's gateway can move, so
+        # whether it is this PC now is checked here: the key never goes elsewhere
         raise AgentError(f"MORPHEUS_URL ({settings.morpheus_url}) is no longer this PC's "
                          "loopback or the Windows host on WSL's network, so APEX didn't call it")
     try:

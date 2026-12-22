@@ -256,6 +256,10 @@ def test_ups_state():
     unknown = power.from_status(255, 8, 64, 750)
     assert unknown.on_battery is None
     assert power.readings(unknown) == [("ups.charge_pct", 64.0), ("ups.runtime_min", 12.5)]
+    # BatteryFlag unknown (255) isn't "no battery": an outage is still reported
+    outage = power.from_status(0, 255, 255, 0xFFFFFFFF)
+    assert power.readings(outage) == [("ups.on_battery", 1.0)]
+    assert power.from_status(1, 128 | 8, 255, 0xFFFFFFFF) is None  # the no-battery bit
 
 
 def test_games():

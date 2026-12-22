@@ -31,8 +31,11 @@ class _SystemPowerStatus(ctypes.Structure):
 
 
 def from_status(ac_line: int, battery_flag: int, percent: int, seconds: int) -> UpsState | None:
-    """The state from GetSystemPowerStatus's fields. None: Windows sees no battery (no UPS)."""
-    if battery_flag == NO_BATTERY or battery_flag == UNKNOWN:
+    """The state from GetSystemPowerStatus's fields. None: Windows sees no battery (no UPS).
+
+    BatteryFlag is a set of bits, 128 meaning no battery; 255 is not a set of bits but
+    "unknown", so it doesn't say there is no battery and the power source is still read."""
+    if battery_flag != UNKNOWN and battery_flag & NO_BATTERY:
         return None
     # 0 offline (on battery), 1 online, 255 unknown: unknown is never reported as mains
     return UpsState(on_battery=None if ac_line == UNKNOWN else ac_line == 0,

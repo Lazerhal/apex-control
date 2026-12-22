@@ -2,6 +2,7 @@
 hold, and every action going through the approval levels (src/machine/morpheus.py)."""
 import json
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -128,7 +129,7 @@ def test_the_agent_s_key_must_be_its_own(monkeypatch):
     for bad in ("127.0.0.1:8766", "http://127.0.0.1:bad", "http://:8766", "http://h/path",
                 "http://user@127.0.0.1:8766", "ftp://127.0.0.1", "http://127.0.0.1",
                 "http://8.8.8.8:8766", "http://example.com:8766", "http://0.0.0.0:8766",
-                "http://192.168.1.20:8766", "http://10.0.0.5:8766"):
+                "http://169.254.1.1:8766", "http://224.0.0.1:8766", "http://[fd00::1]:8766"):
         with pytest.raises(ValidationError, match="MORPHEUS_URL"):
             Settings(morpheus_url=bad)
     assert Settings(morpheus_url="http://127.0.0.1:8766/").morpheus_url == "http://127.0.0.1:8766"
@@ -160,10 +161,23 @@ def test_with_wsl_nat_only_the_windows_host_is_taken(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "default_gateway", lambda: config.ipaddress.ip_address("172.24.16.1"))
     assert config.Settings(morpheus_url="http://172.24.16.1:8766").morpheus_url \
         == "http://172.24.16.1:8766"
-    # Another address on the same kind of network (a Docker bridge, say) is never sent the key
-    for bad in ("http://172.17.0.1:8766", "http://172.24.16.2:8766"):
-        with pytest.raises(ValidationError, match="MORPHEUS_URL"):
-            config.Settings(morpheus_url=bad)
+    # A private address that isn't the gateway now (a Docker bridge, a home network device, or
+    # last boot's gateway) still loads, so APEX starts after the gateway moves; it is never
+    # sent the key (call() checks the gateway each time)
+    for other in ("http://172.17.0.1:8766", "http://172.24.16.2:8766",
+                  "http://192.168.1.20:8766", "http://10.0.0.5:8766"):
+        assert config.Settings(morpheus_url=other).morpheus_url == other
+        assert config.agent_host_is_local(urlsplit(other).hostname) is False
+
+
+async def test_the_key_never_goes_to_a_private_address_that_is_not_the_gateway(agent,
+                                                                               monkeypatch):
+    import src.config as config
+    monkeypatch.setattr(config, "default_gateway", lambda: config.ipaddress.ip_address("172.24.16.1"))
+    monkeypatch.setattr(get_settings(), "morpheus_url", "http://192.168.1.20:8766")
+    state = await morpheus.status()
+    assert state["reachable"] is False and "no longer this PC" in state["error"]
+    assert agent.health == []
 
 
 # ── Status and actions ────────────────────────────────────────────

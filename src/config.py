@@ -25,6 +25,21 @@ def agent_host_is_local(hostname: str | None) -> bool:
     return host.is_loopback or host == default_gateway()
 
 
+def agent_host_could_be_local(hostname: str | None) -> bool:
+    """Whether MORPHEUS_URL's host can ever be this PC: localhost, a loopback address, or a
+    private IPv4 address (where WSL's NAT gateway, the Windows host, always is). Checked when
+    the settings load. Whether it is this PC now is agent_host_is_local, checked before every
+    call: a gateway that moved after a restart must not stop APEX from starting."""
+    if hostname == "localhost":
+        return True
+    try:
+        host = ipaddress.ip_address(hostname or "")
+    except ValueError:
+        return False
+    return host.is_loopback or (host.version == 4 and host.is_private and not (
+        host.is_unspecified or host.is_link_local or host.is_multicast))
+
+
 def default_gateway(route_file: str = "/proc/net/route", iface: str = WSL_NIC):
     """The IPv4 default gateway on WSL's own network card, or None. Under WSL's NAT networking
     it is the Windows host (MORPHEUS_URL may point there). A default route on any other card,
@@ -164,10 +179,12 @@ class Settings(BaseSettings):
                 or parts.path or parts.query or parts.fragment or parts.port is None:
             raise ValueError(problem)
         # The agent only ever runs on this PC: Windows' own loopback (WSL mirrored networking)
-        # or, with WSL's NAT networking, the Windows host, which is WSL's default gateway. Any
-        # other address could be another device (a home network, a Docker bridge) and would be
-        # sent the Morpheus key
-        if not agent_host_is_local(parts.hostname):
+        # or, with WSL's NAT networking, the Windows host, which is WSL's default gateway. A
+        # public address or a name can never be that. A private address is taken here, since
+        # the gateway can move when Windows restarts and APEX must still start; call() sends
+        # the key only while the address is the gateway (another device on a home network or
+        # a Docker bridge is never sent it)
+        if not agent_host_could_be_local(parts.hostname):
             raise ValueError(f"{problem}: the host must be 127.0.0.1, or the Windows host's "
                              "address on WSL's network (`ip route show default dev eth0`)")
         return value
