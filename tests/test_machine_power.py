@@ -22,19 +22,30 @@ class PowerAgent(ModesAgent):
     def __init__(self):
         super().__init__()
         self.choices = dict(POWER_CHOICES)
-        self.failed = None
+        self.failed = self.unsure = None
+        self.repeated = False
+        self.on_health = None  # called on each /health: a slow answer, say
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         response = super().__call__(request)
-        if request.url.path == "/health" or response.status_code != 200:
+        if request.url.path == "/health":
+            if self.on_health:
+                self.on_health()
+            return response
+        if response.status_code != 200:
             return response
         action = self.calls[-1][3]["action"]
         if action == self.failed:
             # 502: allowed, but shutdown.exe did not take it (Failed in actions.py)
             return httpx.Response(502, json={"failed": "shutdown.exe ended with 5: denied"})
+        if action == self.unsure:
+            # 500: shutdown.exe never answered, so nobody knows (Unsure in actions.py)
+            return httpx.Response(500, json={"failed": "shutdown.exe did not finish in 20 "
+                                                       "seconds, so it may or may not be scheduled"})
         if action in ("shutdown", "reboot"):
             return httpx.Response(200, json={"action": action, "value": None, "done": True,
-                                             "in_seconds": 60})
+                                             "in_seconds": 60,
+                                             **({"repeated": True} if self.repeated else {})})
         return response
 
 
@@ -180,6 +191,40 @@ async def test_it_is_given_up_untried_long_after_the_confirm(client, agent, db, 
         in (None, "L3")
 
 
+async def test_the_window_is_checked_again_after_a_slow_health_check(client, agent, db, told,
+                                                                  monkeypatch):
+    from src import approvals
+    filed = await file(client)
+    await approve_and_confirm(client, filed["key"])
+    real, shift = approvals.now, []
+    monkeypatch.setattr(approvals, "now", lambda: real() + sum(shift, timedelta()))
+    # Within the window when the round starts; past it once /health has answered
+    agent.on_health = lambda: shift.append(morpheus.POWER_WITHIN + timedelta(seconds=1))
+    assert (await carry_out())["failed"] == 1
+    assert agent.posted() == []
+    assert any("may or may not have happened" in m for m in told)
+
+
+async def test_an_answer_that_may_not_be_true_is_not_counted(client, agent, db, told):
+    agent.unsure = "reboot"
+    filed = await file(client, "reboot")
+    await approve_and_confirm(client, filed["key"])
+    assert (await carry_out())["failed"] == 1
+    assert await db.fetchval("select level from action_levels where type = 'machine.reboot'") \
+        in (None, "L3")
+    assert any("may or may not have happened" in m for m in told)
+
+
+async def test_a_repeated_answer_gives_no_new_countdown(client, agent, told):
+    agent.repeated = True
+    filed = await file(client)
+    await approve_and_confirm(client, filed["key"])
+    assert (await carry_out())["ok"] == 1
+    said = [m for m in told if filed["key"] in m]
+    assert len(said) == 1 and "seconds" not in said[0]
+    assert "once the notice that began when the agent scheduled it ends" in said[0]
+
+
 async def test_within_the_window_it_still_runs(client, agent, db):
     filed = await file(client)
     await approve_and_confirm(client, filed["key"])
@@ -296,8 +341,9 @@ async def test_austin_files_it_and_says_what_comes_next(bot, agent, db, text, ki
     key = f"A-{row['number']}"
     assert (row["type"], row["level"], row["requested_by"]) == (kind, "L3", "hunter")
     assert reply == (f"Asked to {what}: {key} (L3). To go ahead, /approve {key}, then send the "
-                     f"/confirm line it gives you within 60 seconds. It runs within a minute of "
-                     f"the confirm, and Windows gives notice first. /reject {key} drops it.")
+                     f"/confirm line it gives you within 60 seconds. APEX asks the Windows agent "
+                     f"within about a minute of the confirm (never after 5), and Windows then "
+                     f"gives its notice before it goes. /reject {key} drops it.")
     if "driver" in text:
         assert "new driver" in row["description"]
     assert agent.posted() == []

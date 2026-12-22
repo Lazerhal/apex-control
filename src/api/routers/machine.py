@@ -163,8 +163,9 @@ async def ask_power(data: MachinePowerIn, request: Request,
                     user: dict = Depends(get_current_user_or_bot),
                     db: AsyncSession = Depends(get_db)):
     """Asks to shut the PC down or restart it: one approval request (machine.shutdown or
-    machine.reboot, L3: Hunter approves it, then confirms the code within 60 seconds), carried
-    out by the Windows agent within a minute of the confirm. Refused here, before anything is
+    machine.reboot, L3: Hunter approves it, then confirms the code within 60 seconds), sent to
+    the Windows agent at the morpheus-actions job's next round, never more than 5 minutes after
+    the confirm; Windows then gives its notice. Refused here, before anything is
     filed, while the agent doesn't answer (503) or its settings don't turn the action on (422)."""
     if not morpheus.configured():
         raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "

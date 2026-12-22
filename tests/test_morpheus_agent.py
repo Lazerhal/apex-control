@@ -315,9 +315,12 @@ def test_plans_come_from_the_settings_not_from_apex(cfg):
 class Commands:
     def __init__(self, active=HIGH, code=0):
         self.ran, self.active, self.code, self.fail_on = [], active, code, None
+        self.stall_on = None  # a command with this argument never finishes
 
     def __call__(self, argv, timeout=20):
         self.ran.append(argv)
+        if self.stall_on and self.stall_on in argv:
+            raise actions.TimedOut(f"{argv[0]} did not finish in {timeout} seconds")
         if self.fail_on and self.fail_on in argv:
             return 1, "denied"
         if argv[1] == "/getactivescheme":
@@ -400,6 +403,30 @@ def test_a_shutdown_is_scheduled_and_answered_before_the_pc_goes_down(tmp_path):
             actions.check(cfg, "shutdown", None))
     with pytest.raises(actions.Failed, match="shutdown.exe ended with 5"):
         actions.Runner(cfg, command=Commands(code=5)).run(actions.check(cfg, "shutdown", None))
+
+
+def test_a_shutdown_exe_that_never_answers_is_unsure_not_failed(tmp_path):
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True), KEY)
+
+    def stalls(argv, timeout=20):
+        raise actions.TimedOut("shutdown.exe did not finish in 20 seconds")
+    with pytest.raises(actions.Unsure, match="may or may not be scheduled"):
+        actions.Runner(cfg, command=stalls).run(actions.check(cfg, "shutdown", None))
+    # Anything else that times out stays a plain failure
+    with pytest.raises(actions.Failed):
+        actions.Runner(cfg, command=stalls).run(actions.check(cfg, "display_timeout", 5))
+
+
+def test_an_unsure_shutdown_answers_500_and_is_never_run_again(power_served):
+    send, log, commands = power_served
+    commands.stall_on = "/s"
+    body = {"action": "shutdown", "request": "A-5"}
+    status, answer = send("POST", "/actions", body)
+    assert status == 500 and "may or may not be scheduled" in answer["failed"]
+    assert log[-1]["outcome"] == "failed"
+    # Kept as started: a repeat is refused (409, unknown to APEX), never a second shutdown.exe
+    status, _ = send("POST", "/actions", body)
+    assert status == 409 and len(commands.ran) == 1
 
 
 def test_a_command_that_is_not_there_fails_cleanly():

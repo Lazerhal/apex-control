@@ -114,7 +114,7 @@ export type PowerAction = (typeof POWER_ACTIONS)[number];
 export function powerFiledNote(power: PowerAction, filed: ModeFiled): string {
   // After a failure the type drops to L1, where APEX only suggests, and it never moves up again
   if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): ${power.kind} dropped to L1 after a failure, so APEX won't ${power.what}. Do it at the PC yourself.`;
-  return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. It runs within a minute of the confirm, after Windows' notice.`;
+  return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. APEX asks the Windows agent within about a minute of the confirm (never after 5), and Windows then gives its notice before it goes.`;
 }
 
 // The time spans the history charts offer. The API takes 1 hour to 180 days (store.HOURLY_DAYS)

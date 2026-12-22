@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import VERSION
-from .actions import ALLOWED, POWER, Failed, Refused, Runner, check, choices
+from .actions import ALLOWED, POWER, Failed, Refused, Runner, Unsure, check, choices
 from .config import Config
 
 MAX_BODY = 4096
@@ -260,6 +260,11 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                                      not_saved, request)
                 self._record("failed", action, value, request, str(e))
                 return self._answer(502, {"failed": str(e)})
+            except Unsure as e:
+                # It stays "started": a repeat is refused (409), never run again, and APEX counts
+                # a 500 as unknown, not as the action's failure
+                self._record("failed", action, value, request, str(e))
+                return self._answer(500, {"failed": str(e)})
             except Exception as e:  # never the whole server
                 # It may have changed something before it broke, so it stays "started": a repeat
                 # is not run, and APEX counts a 500 as unknown, not as the action's failure

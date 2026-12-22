@@ -57,6 +57,16 @@ class Failed(Exception):
     """Allowed, but it did not work."""
 
 
+class TimedOut(Failed):
+    """A command did not finish in time: nobody knows whether it did its part."""
+
+
+class Unsure(Exception):
+    """Allowed and started, but nobody knows whether it happened (a shutdown.exe that never
+    answered may still have scheduled the shutdown). Kept as started: never run again, and
+    APEX counts it neither way."""
+
+
 @dataclass(frozen=True)
 class Plan:
     action: str
@@ -129,7 +139,7 @@ def run_command(argv: tuple[str, ...], timeout: float = COMMAND_SECONDS) -> tupl
     except FileNotFoundError:
         raise Failed(f"{Path(argv[0]).name} was not found") from None
     except subprocess.TimeoutExpired:
-        raise Failed(f"{Path(argv[0]).name} did not finish in {timeout:.0f} seconds") from None
+        raise TimedOut(f"{Path(argv[0]).name} did not finish in {timeout:.0f} seconds") from None
     out = decode_output(done.stdout or b"") + decode_output(done.stderr or b"")
     return done.returncode, out.strip()[-300:]
 
@@ -197,7 +207,11 @@ class Runner:
             self.openrgb(plan.value)
             return {"done": True}
         if plan.action in POWER:
-            code, out = self.command(plan.argv)
+            try:
+                code, out = self.command(plan.argv)
+            except TimedOut as e:
+                # Windows may have scheduled it all the same: not a failure that counts
+                raise Unsure(f"{e}, so the {plan.action} may or may not be scheduled") from None
             if code == ALREADY_SCHEDULED:
                 raise Failed("a shutdown or restart is already on its way on this PC (shutdown /a "
                              "at the PC cancels it)")

@@ -181,7 +181,8 @@ named in `modes.py`.
 
 `/shutdown` and `/reboot` in Austin, or Shut down and Restart on the Machine page, file a
 `machine.shutdown` or `machine.reboot` request (L3). Nothing happens until Hunter approves it and
-confirms the code within 60 seconds. APEX then asks the agent within a minute, and not at all if
+confirms the code within 60 seconds. APEX then asks the agent at the next round of its
+once-a-minute job (later if an older request is still waiting ahead of it), and not at all if
 more than 5 minutes have passed since the confirm. The agent runs Windows' own
 `C:\Windows\System32\shutdown.exe /s` (or `/r`) with `shutdown_delay_seconds` of notice (60 by
 default, 30 to 600), answers, and Austin says when the PC goes down. During the notice,

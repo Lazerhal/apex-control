@@ -283,10 +283,11 @@ async def request_power(db: AsyncSession, kind: str, *, requested_by: str, why: 
     req = await approvals.create(
         db, kind=kind, title=f"Morpheus: {text[0].lower()}{text[1:]}",
         description=(f"{text}. {why.strip()} " if why.strip() else f"{text}. ")
-        + f"It runs within a minute of the confirm, and not at all after "
-          f"{int(POWER_WITHIN.total_seconds() // 60)} minutes. Windows gives the notice set in "
-          "the agent's settings, then closes every program, unsaved work included. APEX and "
-          "Austin go down with the PC.",
+        + "After the confirm, APEX asks the Windows agent at its next round, normally within a "
+          "minute (an older Morpheus request still waiting holds it back), and not at all after "
+          f"{int(POWER_WITHIN.total_seconds() // 60)} minutes. Windows then gives the notice set "
+          "in the agent's settings (up to 10 minutes) before it closes every program, unsaved "
+          "work included. APEX and Austin go down with the PC.",
         requested_by=requested_by, proposed_action={"action": action},
         expires_in_minutes=POWER_EXPIRES_MINUTES)
     return req
@@ -399,17 +400,13 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
     steps = _steps(req.type, proposed)
     within = POWER_WITHIN if req.type in POWER else CARRY_OUT_WITHIN
-    late = req.responded_at is not None and approvals.now() - req.responded_at > within
+
+    def late() -> bool:
+        return req.responded_at is not None and approvals.now() - req.responded_at > within
+
     name = rules.key(req.number)
-    # Only a try the agent answered counts for or against the type's level: a request never
-    # tried, or one whose result nobody knows, records "failed" without dropping it, so one of
-    # them can't stop every later action or mode
-    if steps is None:
-        logger.warning("%s not carried out: not a Morpheus action or mode", name)
-        return await _record(db, request_id, "failed", counts=False,
-                             note=f"{name} ({req.title}) was not carried out: it isn't a "
-                                  "Morpheus action or one of the machine modes as they stand.")
-    if late:
+
+    async def give_up() -> str | None:
         # An earlier try may have reached the agent and only its answer been lost, so this
         # can't say the action didn't happen
         minutes = int(within.total_seconds() // 60)
@@ -419,6 +416,16 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             "(Morpheus didn't answer, or didn't take the call: APEX's log says which), so it "
             "won't be tried again. It may or may not have happened: check the PC before filing "
             "it again."))
+    # Only a try the agent answered counts for or against the type's level: a request never
+    # tried, or one whose result nobody knows, records "failed" without dropping it, so one of
+    # them can't stop every later action or mode
+    if steps is None:
+        logger.warning("%s not carried out: not a Morpheus action or mode", name)
+        return await _record(db, request_id, "failed", counts=False,
+                             note=f"{name} ({req.title}) was not carried out: it isn't a "
+                                  "Morpheus action or one of the machine modes as they stand.")
+    if late():
+        return await give_up()
     # Filed through /api/approvals, it skipped request()'s check of the value: a value the agent
     # would refuse is never sent, and isn't counted (nothing was tried)
     state = await status(transport=transport)
@@ -443,6 +450,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # record); a refusal stops the rest, and the steps before it stay: Hunter is told which
         # (the agent can't say what was set before, so nothing is undone)
         for step in steps:
+            if step["action"] in POWER_ACTIONS and late():
+                # The check above was before /health: a shutdown is never sent past its window
+                return await give_up()
             answer = await call("POST", "/actions", {"action": step["action"],
                                                      "value": step["value"], "request": name},
                                 transport=transport)
@@ -453,7 +463,8 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             if step["action"] == "ups_status":
                 note = f"{name}: {ups_summary(answer.get('ups'))}"
             if step["action"] in POWER_ACTIONS:
-                note = f"{name}: {power_summary(step['action'], answer.get('in_seconds'))}"
+                note = f"{name}: " + power_summary(step["action"], answer.get("in_seconds"),
+                                                   repeated=answer.get("repeated") is True)
             done.append(step)
         outcome = "ok"
     except AgentError as e:
@@ -478,10 +489,14 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     return await _record(db, request_id, outcome, note=note)
 
 
-def power_summary(action: str, seconds: Any) -> str:
-    """What Hunter is told once the agent has scheduled a shutdown or restart."""
-    counted = isinstance(seconds, int) and not isinstance(seconds, bool)
-    when = f"in about {seconds} seconds" if counted else "after the notice in the agent's settings"
+def power_summary(action: str, seconds: Any, repeated: bool = False) -> str:
+    """What Hunter is told once the agent has scheduled a shutdown or restart. repeated: the
+    agent's answer from its record (APEX missed the first one), so part of the notice may have
+    passed already, and no countdown is given."""
+    counted = isinstance(seconds, int) and not isinstance(seconds, bool) and not repeated
+    when = (f"in about {seconds} seconds" if counted
+            else "once the notice that began when the agent scheduled it ends" if repeated
+            else "after the notice in the agent's settings")
     if action == "reboot":
         return (f"the PC restarts {when}. APEX and Austin are back once WSL and their services "
                 "start again. shutdown /a at the PC cancels it during the notice.")

@@ -467,10 +467,12 @@ supervisor says so; the other readings are still saved.
 (`POST /api/machine/power` with `{"action": "shutdown"}` or `"reboot"`), file one approval request:
 `machine.shutdown` or `machine.reboot`, both L3 in the master plan's table and never promoted to a
 more automatic level. Nothing happens until you `/approve A-n` and send the `/confirm A-n <code>` line within
-60 seconds (or Approve and Confirm on the dashboard). The `morpheus-actions` job then asks the
-Windows agent within a minute, and gives up, without trying, if more than 5 minutes have passed
-since the confirm. The agent runs Windows' own `shutdown.exe` with the notice set in its settings
-(`shutdown_delay_seconds`, 60 by default), and Austin says when the PC goes down. `shutdown /a` at
+60 seconds (or Approve and Confirm on the dashboard). The `morpheus-actions` job runs every minute
+and asks the Windows agent at its next round, unless an older Morpheus request is still waiting
+ahead of it (requests run oldest approval first). If more than 5 minutes have passed since the
+confirm, it is given up without being sent. The agent runs Windows' own `shutdown.exe` with the
+notice set in its settings (`shutdown_delay_seconds`, 60 by default, at most 600), and Austin says
+when the PC goes down. `shutdown /a` at
 the PC cancels it during the notice. Then Windows closes every program, unsaved work included, and
 APEX, WSL and Austin go down with it.
 

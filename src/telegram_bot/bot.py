@@ -827,8 +827,9 @@ def power_filed_reply(command: str, filed: dict) -> str:
         return (f"{key} is only a suggestion (L1): {kind} dropped to L1 after a failure, so APEX "
                 f"won't {what}. Do it at the PC yourself.")
     return (f"Asked to {what}: {key} (L3). To go ahead, /approve {key}, then send the /confirm "
-            f"line it gives you within 60 seconds. It runs within a minute of the confirm, and "
-            f"Windows gives notice first. /reject {key} drops it.")
+            f"line it gives you within 60 seconds. APEX asks the Windows agent within about a "
+            f"minute of the confirm (never after 5), and Windows then gives its notice before it "
+            f"goes. /reject {key} drops it.")
 
 
 async def ask_power(update: Update, command: str):

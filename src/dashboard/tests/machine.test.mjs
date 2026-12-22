@@ -325,11 +325,13 @@ describe('shutdown and restart', () => {
   test('asks the API for exactly its actions and types', () => {
     // MachinePowerIn's Literal and morpheus.POWER, so the buttons cannot drift from the API
     assert.match(py('api/schemas.py'), /action: Literal\["shutdown", "reboot"\]/);
+    // Each button's action with its own type, as a pair: swapped actions would fail here
+    assert.deepEqual(m.POWER_ACTIONS.map(p => [p.action, p.kind, p.label]),
+      [['shutdown', 'machine.shutdown', 'Shut down'], ['reboot', 'machine.reboot', 'Restart']]);
     const morpheusPy = py('machine/morpheus.py');
-    for (const power of m.POWER_ACTIONS) {
-      assert.ok(morpheusPy.includes(`"${power.kind}"`), power.kind);
-      assert.match(morpheusPy, new RegExp(`POWER = \\{[^}]*: "${power.action}"`));
-    }
+    assert.match(morpheusPy, /SHUTDOWN_KIND = "machine\.shutdown"/);
+    assert.match(morpheusPy, /REBOOT_KIND = "machine\.reboot"/);
+    assert.match(morpheusPy, /POWER = \{SHUTDOWN_KIND: "shutdown", REBOOT_KIND: "reboot"\}/);
   });
   test('says what the request waits for', () => {
     const [shutdown, reboot] = m.POWER_ACTIONS;
