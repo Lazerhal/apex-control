@@ -11,6 +11,7 @@ const NAV = [
   { href: '/dashboard/findings', label: 'Findings', icon: '◉' },
   { href: '/dashboard/forge', label: 'Forge', icon: '⚒' },
   { href: '/dashboard/approvals', label: 'Approvals', icon: '✓' },
+  { href: '/dashboard/machine', label: 'Machine', icon: '▣' },
 ];
 
 export default function Sidebar() {

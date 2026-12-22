@@ -421,6 +421,15 @@ The page reads `GET /api/machine/now` (the newest reading of each sensor, whethe
 sending, the open alerts), `GET /api/machine/history?sensor=gpu0.temp_c&sensor=cpu.util_pct&hours=24`
 (at most about 360 points per sensor), `GET /api/machine/alerts` and `GET /api/machine/rules`.
 
+The dashboard's Machine page (`/dashboard/machine`) shows whether each source is sending, any open
+alert, the newest readings in groups (GPU, CPU, memory, disks, and the temperatures and fans once
+Windows sends them), history charts over 1 hour to 180 days with each alert limit drawn in, the
+GPU broker's queue and holds (`GET /api/gpu`), and the recent alerts and rules. It refreshes every
+minute. The sensors the Windows agent is expected to send (`EXPECTED` in `src/machine/windows.py`)
+already have a group and a chart, matched by name in `src/dashboard/lib/machine.ts`. Any other
+sensor shows in the Now cards (in its GPU, disk or fan group by name, else under "Other readings")
+but gets a chart only once a pattern in `CHART_SPECS` there matches it.
+
     .venv/bin/python -m src.machine.collect     # print one round of readings; saves nothing
 
 ### Alerts
