@@ -242,6 +242,22 @@ async def test_a_notice_not_recorded_is_recorded_later_not_sent_again(bot, clien
     assert (await client.get(f"/api/approvals/{req['key']}")).json()["telegram_message_id"] == "1"
 
 
+async def test_a_request_withdrawn_after_the_page_is_not_told(bot, client, monkeypatch):
+    """The page is fetched, then the request is cancelled (an alert that ended first): no notice."""
+    req = await file(client)
+    real = bot.api_json
+
+    async def api(method, path, *args, **kwargs):
+        answer = await real(method, path, *args, **kwargs)
+        if method == "GET" and path == "/api/approvals":
+            await client.post(f"/api/approvals/{req['key']}/cancel")
+        return answer
+    monkeypatch.setattr(bot, "api_json", api)
+    fake, watch = FakeBot(), bot.ApprovalWatch()
+    await bot.approval_notify_once(fake, watch)
+    assert fake.sent == [] and req["id"] in watch.sent
+
+
 async def test_a_suggestion_notice_says_hunter_acts(bot, client):
     req = await file(client, L1)
     fake = FakeBot()

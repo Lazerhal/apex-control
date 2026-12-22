@@ -812,6 +812,17 @@ async def record_notice(request_id: str, message_id: str) -> bool:
 async def notify_one(bot, watch: ApprovalWatch, req: dict) -> None:
     if req["id"] in watch.sent:
         return
+    # Looked at again just before sending: one withdrawn or decided since the page was fetched
+    # (an alert that ended before its start was told) is not sent. Best effort: one withdrawn
+    # between this look and Telegram still goes out, and /approve then refuses it
+    try:
+        fresh = await api_json("GET", f"/api/approvals/{req['id']}", "check the request")
+    except ApiProblem:
+        return  # tried again on the next poll
+    if fresh.get("status") != "pending" or fresh.get("telegram_message_id") is not None:
+        watch.sent.add(req["id"])
+        watch.attempts.pop(req["id"], None)
+        return
     try:
         sent = await bot.send_message(chat_id=OWNER_ID, text=approval_notice(req),
                                       disable_web_page_preview=True)

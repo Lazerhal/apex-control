@@ -311,8 +311,8 @@ async def tell_all(db: AsyncSession) -> int:
             if alert.start_request_id is not None:
                 # Its start still waits for Austin's notice: withdrawn, so "over the limit" does
                 # not come after the recovery
-                start = (await db.execute(select(ApprovalRequest).where(
-                    ApprovalRequest.id == alert.start_request_id).with_for_update())).scalar_one_or_none()
+                # Read again under the lock: Hunter may have decided on it since the look above
+                start = await _request(db, alert.start_request_id, lock=True)
                 if start is not None and start.status in approval_rules.OPEN:
                     await approvals.cancel(db, start, REQUESTED_BY)
             alert.start_told_at = moment  # never told: the end message says it all

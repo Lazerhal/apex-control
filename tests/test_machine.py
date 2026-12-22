@@ -148,7 +148,11 @@ async def test_disks():
     named = {r.sensor: r.value for r in found}
     assert set(named) == {"disk.root.used_pct", "disk.root.free_gb"} and problems == []
     assert 0 <= named["disk.root.used_pct"] <= 100
-    assert collect.disk_name("/") == "root" and collect.disk_name("/root") == "root_dir"
+    assert collect.disk_name("/") == "root"
+    # /root is kept apart from both / and a real /root_dir
+    assert collect.disk_name("/root").startswith("root_")
+    assert len({collect.disk_name(p) for p in ("/", "/root", "/root_dir")}) == 3
+    assert collect.disk_name("/root_dir") == "root_dir"
     # A long path is cut to fit the sensor column, and kept unique
     long_path = "/mnt/" + "x" * 120
     name = collect.disk_name(long_path)
