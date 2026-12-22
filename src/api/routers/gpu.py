@@ -3,8 +3,8 @@
 Anyone signed in (the dashboard, or Austin with the internal key) may look and set a hold: holding
 GPU work back is always safe. Only the owner clears one, as with /resume, or makes one weaker
 (gaming to in_use) or shorter. The "morpheus" source is
-for the Windows-side agent, which isn't built yet: it will renew its hold every minute or so, with
-a short end time, and get its own key then.
+the Windows-side agent's (windows/morpheus_agent): with its own key (APEX_MORPHEUS_KEY) it sets
+that hold, and nothing else, while a game runs, renewing it every minute with a 3-minute end.
 """
 from datetime import datetime, timezone
 from typing import Literal
@@ -17,12 +17,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import gpu_broker
 from src.api.routers.approvals import owner
 from src.api.schemas import GpuHold, GpuHoldRequest, GpuStatusResponse
-from src.auth import get_current_user_or_bot
+from src.auth import get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.db.models import GpuPresence
 from src.db.session import get_db
 from src.events import emit
 
 router = APIRouter(prefix="/api/gpu", tags=["gpu"])
+# Setting a hold: the one route here the Windows agent's own key opens, and only for its own
+# source (src/main.py includes it with that key)
+agent_router = APIRouter(prefix="/api/gpu", tags=["gpu"])
 
 Source = Literal["manual", "morpheus"]
 DEFAULT_MINUTES = {"manual": 4 * 60, "morpheus": 3}
@@ -69,10 +72,15 @@ async def get_status(db: AsyncSession = Depends(get_db)):
     return await _status(db)
 
 
-@router.put("/holds/{source}", response_model=GpuStatusResponse)
+@agent_router.put("/holds/{source}", response_model=GpuStatusResponse)
 async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
                    db: AsyncSession = Depends(get_db),
-                   user: dict = Depends(get_current_user_or_bot)):
+                   user: dict = Depends(get_current_user_bot_or_morpheus)):
+    """Sets or moves a source's hold. The Windows agent sets only the morpheus one, and may
+    change it as it likes: the row is its own, and the owner's holds are in other rows."""
+    agent = user.get("type") == "morpheus"
+    if agent and source != "morpheus":
+        raise HTTPException(status_code=403, detail="The Windows agent sets only its own hold")
     actor = _actor(request, user)
     minutes = data.minutes or DEFAULT_MINUTES[source]
     reason = (data.reason or "").strip() or None
@@ -83,7 +91,7 @@ async def set_hold(source: Source, data: GpuHoldRequest, request: Request,
     row = (await db.execute(select(GpuPresence.level, GpuPresence.until).where(
         GpuPresence.source == source, GpuPresence.until > now).with_for_update())).first()
     before = row.level if row else None
-    if row and not _is_owner(request, user) and (
+    if row and not agent and not _is_owner(request, user) and (
             gpu_broker.HOLD_LEVELS.index(data.level) < gpu_broker.HOLD_LEVELS.index(row.level)
             or values["until"] < row.until):
         await db.rollback()

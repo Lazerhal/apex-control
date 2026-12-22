@@ -2,11 +2,11 @@
 
 WSL sees the GPU (nvidia-smi) but not the CPU's temperature, the fans, the motherboard or
 Windows' own CPU and memory figures. Those come from LibreHardwareMonitor on Windows, through the
-Windows agent (Morpheus), which is not built yet. Until it is, nothing sends them: the Machine page
-shows the Windows source as not connected, and the alert rules for its sensors stay quiet.
+Windows agent (Morpheus, windows/morpheus_agent). Until it runs, nothing sends them: the Machine
+page shows the Windows source as not connected, and the alert rules for its sensors stay quiet.
 
-The agent sends them with POST /api/machine/readings (X-Bot-Auth, like Austin), about once a
-minute:
+The agent sends them with POST /api/machine/readings (X-Bot-Auth with its own key,
+APEX_MORPHEUS_KEY), about once a minute:
 
     {"source": "windows", "taken_at": "2026-12-21T21:30:00Z",
      "readings": [{"sensor": "cpu.temp_c", "value": 61.5}, {"sensor": "fan.cpu_fan.rpm", "value": 980}]}
@@ -34,7 +34,11 @@ EXPECTED = {
     "gpu0.fan.rpm": "GPU fan speed, where WSL's nvidia-smi has none",
     "board.temp_c": "Motherboard temperature",
     "fan.<name>.rpm": "Each fan LibreHardwareMonitor shows, named with fan_name()",
-    "drive.<letter>.temp_c": "Each drive's temperature, e.g. drive.c.temp_c",
+    "drive.<letter>.temp_c": "Each drive's temperature, e.g. drive.c.temp_c (the agent's "
+                             "drive_letters; without one, the drive's name)",
+    "ups.on_battery": "1 while the PC runs on the UPS's battery, else 0",
+    "ups.charge_pct": "The UPS battery's charge",
+    "ups.runtime_min": "How long the UPS battery lasts at this load, in minutes",
 }
 
 # How far a reading's own time may be from APEX's clock. No more than the alert rules' slack

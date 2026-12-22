@@ -1,0 +1,548 @@
+"""The Windows agent (windows/morpheus_agent), tested on Linux: its settings, what it reads from
+LibreHardwareMonitor and the UPS, its allowlist, its server and its rounds. Nothing here needs
+Windows: the commands, OpenRGB and APEX are stand-ins."""
+import io
+import json
+import logging
+import socket
+import struct
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import replace
+
+import pytest
+
+from windows.morpheus_agent import actions, apex, config, lhm, power, presence
+from windows.morpheus_agent.__main__ import main
+from windows.morpheus_agent.agent import Agent
+from windows.morpheus_agent.server import allowed_client, make_server
+
+KEY = "agent-test-key-0123456789-abcdefghijkl"
+BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
+HIGH = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+
+
+def settings(tmp_path, **extra) -> dict:
+    fan_file = tmp_path / "Quiet.json"
+    fan_file.write_text("{}")
+    return {"apex_url": "http://127.0.0.1:8001", "key_file": str(tmp_path / "key.txt"),
+            "power_plans": {"balanced": BALANCED, "high_performance": HIGH},
+            "fan_control": {"exe": r"C:\FanControl\FanControl.exe",
+                            "configs": {"quiet": str(fan_file)}},
+            "openrgb": {"profiles": ["Normal", "Off"]}, "games": ["Game.exe"], **extra}
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return config.parse(settings(tmp_path), KEY)
+
+
+# ── Settings ──────────────────────────────────────────────────────
+
+def test_the_settings_and_key_file_are_read(tmp_path):
+    (tmp_path / "key.txt").write_text(KEY + "\n")
+    path = tmp_path / "morpheus.json"
+    path.write_text(json.dumps(settings(tmp_path)))
+    cfg = config.load(path)
+    assert cfg.key == KEY and cfg.listen_host == "127.0.0.1" and cfg.listen_port == 8766
+    assert cfg.power_plans == {"balanced": BALANCED, "high_performance": HIGH}
+    assert cfg.games == ("game.exe",)
+    assert KEY not in repr(cfg)
+
+
+def test_the_example_settings_file_is_valid():
+    from pathlib import Path
+    raw = json.loads((Path(actions.__file__).parent / "morpheus.example.json").read_text())
+    cfg = config.parse(raw, KEY)
+    assert cfg.power_plans["balanced"] == BALANCED and cfg.fan_configs == {}
+    assert cfg.log_dir.endswith("logs")
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"surprise": 1}, "unknown settings"),
+    ({"power_plans": {"fast": "not-a-guid"}}, "GUID"),
+    ({"power_plans": {"bad;name": BALANCED}}, "not a usable name"),
+    ({"lhm_url": "http://192.168.1.5:8085/data.json"}, "on this PC"),
+    ({"openrgb": {"host": "10.0.0.2"}}, "openrgb.host"),
+    ({"games": ["notepad"]}, "games"),
+    ({"listen_port": 80}, "listen_port"),
+    ({"listen_host": "localhost"}, "listen_host"),
+    ({"allowed_clients": ["nowhere"]}, "allowed_clients"),
+    ({"fan_control": {"exe": "x.exe", "configs": {"quiet": "C:/fan.txt"}}}, ".json"),
+    ({"apex_url": "ftp://apex"}, "apex_url"),
+])
+def test_bad_settings_are_refused(tmp_path, change, message):
+    with pytest.raises(config.ConfigError, match=message):
+        config.parse({**settings(tmp_path), **change}, KEY)
+
+
+@pytest.mark.parametrize("key", ["short", "x" * 40 + " y", "é" * 40])
+def test_a_bad_key_file_is_refused(tmp_path, key):
+    (tmp_path / "key.txt").write_text(key)
+    with pytest.raises(config.ConfigError, match="key_file"):
+        config.read_key(tmp_path / "key.txt")
+
+
+def test_a_missing_key_file_is_named_not_shown(tmp_path):
+    with pytest.raises(config.ConfigError, match="can't be read"):
+        config.read_key(tmp_path / "nothing.txt")
+
+
+# ── LibreHardwareMonitor ──────────────────────────────────────────
+
+def node(text, value="", children=(), **extra):
+    return {"id": 0, "Text": text, "Min": "", "Value": value, "Max": "",
+            "Children": list(children), **extra}
+
+
+def sensor(text, value, sensor_id, kind):
+    return node(text, value, SensorId=sensor_id, Type=kind)
+
+
+NEW_TREE = node("Sensor", children=[node("LAZERHAL", ImageURL="images_icon/computer.png", children=[
+    node("ASUS ROG STRIX X670E", ImageURL="images_icon/mainboard.png", children=[
+        node("Nuvoton NCT6799D", ImageURL="images_icon/chip.png", children=[
+            node("Temperatures", ImageURL="images_icon/temperature.png", children=[
+                sensor("Motherboard", "38.0 °C", "/lpc/nct6799d/0/temperature/2", "Temperature"),
+                sensor("CPU", "55.0 °C", "/lpc/nct6799d/0/temperature/1", "Temperature")]),
+            node("Fans", ImageURL="images_icon/fan.png", children=[
+                sensor("CPU Fan", "1020 RPM", "/lpc/nct6799d/0/fan/1", "Fan"),
+                sensor("Chassis Fan #1", "880 RPM", "/lpc/nct6799d/0/fan/2", "Fan"),
+                sensor("Chassis Fan #1", "870 RPM", "/lpc/nct6799d/0/fan/3", "Fan"),
+                sensor("AIO Pump", "2400 RPM", "/lpc/nct6799d/0/fan/4", "Fan"),
+                sensor("Fan #7", "0 RPM", "/lpc/nct6799d/0/fan/7", "Fan")]),
+            node("Controls", children=[
+                sensor("CPU Fan", "45.0 %", "/lpc/nct6799d/0/control/1", "Control")])])]),
+    node("AMD Ryzen 9 7950X", ImageURL="images_icon/cpu.png", HardwareId="/amdcpu/0", children=[
+        node("Temperatures", children=[
+            sensor("Core (Tctl/Tdie)", "61,5 °C", "/amdcpu/0/temperature/2", "Temperature"),
+            sensor("CCD1 (Tdie)", "58.0 °C", "/amdcpu/0/temperature/3", "Temperature")]),
+        node("Load", children=[sensor("CPU Total", "12.5 %", "/amdcpu/0/load/0", "Load"),
+                               sensor("CPU Core #1", "40.0 %", "/amdcpu/0/load/1", "Load")]),
+        node("Powers", children=[sensor("Package", "88.2 W", "/amdcpu/0/power/0", "Power")])]),
+    node("Generic Memory", ImageURL="images_icon/ram.png", HardwareId="/ram", children=[
+        node("Load", children=[sensor("Memory", "47.3 %", "/ram/load/0", "Load")])]),
+    node("Virtual Memory", ImageURL="images_icon/ram.png", HardwareId="/vram", children=[
+        node("Load", children=[sensor("Virtual Memory", "60.0 %", "/vram/load/0", "Load")])]),
+    node("NVIDIA GeForce RTX 4090", ImageURL="images_icon/nvidia.png", HardwareId="/gpu-nvidia/0",
+         children=[
+             node("Temperatures", children=[
+                 sensor("GPU Core", "52.0 °C", "/gpu-nvidia/0/temperature/0", "Temperature"),
+                 sensor("GPU Hot Spot", "64.0 °C", "/gpu-nvidia/0/temperature/2", "Temperature")]),
+             node("Fans", children=[sensor("GPU Fan 1", "1400 RPM", "/gpu-nvidia/0/fan/1", "Fan")])]),
+    node("Samsung SSD 990 PRO 2TB", ImageURL="images_icon/nvme.png", HardwareId="/nvme/0", children=[
+        node("Temperatures", children=[
+            sensor("Composite Temperature", "41.0 °C", "/nvme/0/temperature/0", "Temperature"),
+            sensor("Temperature #2", "50.0 °C", "/nvme/0/temperature/1", "Temperature")])]),
+    node("WD Blue 4TB", ImageURL="images_icon/hdd.png", HardwareId="/hdd/1", children=[
+        node("Temperatures", children=[
+            sensor("Temperature", "95.0 °F", "/hdd/1/temperature/0", "Temperature")])]),
+])])
+
+
+def test_readings_from_a_new_libre_hardware_monitor():
+    got = dict(lhm.readings(NEW_TREE, {"Samsung SSD 990 PRO 2TB": "C"}, ("Fan #7",)))
+    assert got == {
+        "cpu.temp_c": 61.5, "cpu.power_w": 88.2, "host.cpu.util_pct": 12.5,
+        "host.mem.used_pct": 47.3, "board.temp_c": 38.0, "gpu0.hotspot_c": 64.0,
+        "gpu0.fan.rpm": 1400.0, "fan.cpu_fan.rpm": 1020.0, "fan.chassis_fan_1.rpm": 880.0,
+        "fan.chassis_fan_1_2.rpm": 870.0, "fan.aio_pump.rpm": 2400.0,
+        "drive.c.temp_c": 41.0, "drive.wd_blue_4tb.temp_c": 35.0}
+
+
+def test_every_reading_is_a_name_apex_takes():
+    from src.machine.collect import OWN_SENSORS
+    from src.machine.sensors import valid_name
+    from src.machine.windows import readings_from
+    from datetime import datetime, timezone
+    items = lhm.readings(NEW_TREE) + power.readings(power.UpsState(True, 80.0, 12.5))
+    assert all(valid_name(name) and not OWN_SENSORS.match(name) for name, _ in items)
+    assert len(readings_from(items, None, datetime.now(timezone.utc))) == len(items)
+
+
+OLD_TREE = node("Sensor", children=[node("PC", ImageURL="images_icon/computer.png", children=[
+    node("Intel Core i9-13900K", ImageURL="images_icon/cpu.png", children=[
+        node("Temperatures", children=[node("CPU Package", "71.0 °C"),
+                                       node("CPU Core #1", "66.0 °C")]),
+        node("Load", children=[node("CPU Total", "33.0 %")])]),
+    node("MSI Z790", ImageURL="images_icon/mainboard.png", children=[
+        node("Nuvoton NCT6687D", ImageURL="images_icon/chip.png", children=[
+            node("Temperatures", children=[node("System", "36.0 °C")]),
+            node("Fans", children=[node("System Fan #1", "750 RPM")])])]),
+])])
+
+
+def test_readings_from_an_older_one_without_sensor_ids():
+    assert dict(lhm.readings(OLD_TREE)) == {
+        "cpu.temp_c": 71.0, "host.cpu.util_pct": 33.0, "board.temp_c": 36.0,
+        "fan.system_fan_1.rpm": 750.0}
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("61.5 °C", (61.5, "°c")), ("61,5 °C", (61.5, "°c")), ("980 RPM", (980.0, "rpm")),
+    ("212 °F", (100.0, "°c")), ("", None), ("n/a", None), (None, None)])
+def test_values(text, expected):
+    assert lhm.value_of(text) == expected
+
+
+def test_a_missing_libre_hardware_monitor_is_named():
+    with pytest.raises(lhm.LhmError, match="LibreHardwareMonitor did not answer"):
+        lhm.fetch("http://127.0.0.1:9/data.json", timeout=1)
+
+
+# ── UPS and games ─────────────────────────────────────────────────
+
+def test_ups_state():
+    assert power.from_status(1, 128, 255, 0xFFFFFFFF) is None  # no battery: no UPS
+    on_mains = power.from_status(1, 1, 100, 0xFFFFFFFF)
+    assert on_mains == power.UpsState(False, 100.0, None)
+    on_battery = power.from_status(0, 8, 64, 750)
+    assert power.readings(on_battery) == [("ups.on_battery", 1.0), ("ups.charge_pct", 64.0),
+                                          ("ups.runtime_min", 12.5)]
+    assert power.readings(None) == [] and power.read() is None  # not Windows
+
+
+def test_games():
+    running = presence.parse_tasklist('"System Idle Process","0","Services","0","8 K"\r\n'
+                                      '"Game.exe","4242","Console","1","2,000,000 K"\r\n')
+    assert "game.exe" in running
+    assert presence.game_running(("other.exe", "game.exe"), running) == "game.exe"
+    assert presence.game_running(("other.exe",), running) is None
+
+
+# ── The allowlist ─────────────────────────────────────────────────
+
+@pytest.mark.parametrize("action,value,reason", [
+    ("shutdown", None, "not an allowed action"),
+    ("powercfg /h off", None, "not an allowed action"),
+    ("power_plan", "ultimate", "power_plan must be one of"),
+    ("power_plan", BALANCED, "power_plan must be one of"),  # a GUID is not a name in the list
+    ("display_timeout", 9999, "display_timeout"),
+    ("display_timeout", True, "display_timeout"),
+    ("display_timeout", "10", "display_timeout"),
+    ("fan_config", "C:/evil.json", "fan_config must be one of"),
+    ("rgb_profile", "Rainbow", "rgb_profile must be one of"),
+    ("ups_status", "now", "takes no value"),
+    (None, None, "not an allowed action"),
+])
+def test_anything_off_the_list_is_refused(cfg, action, value, reason):
+    with pytest.raises(actions.Refused, match=reason):
+        actions.check(cfg, action, value)
+
+
+def test_plans_come_from_the_settings_not_from_apex(cfg):
+    assert actions.check(cfg, "power_plan", "high_performance").argv == (
+        "powercfg", "/setactive", HIGH)
+    assert actions.check(cfg, "display_timeout", 0).argv == (
+        "powercfg", "/change", "monitor-timeout-ac", "0")
+    assert actions.check(cfg, "fan_config", "quiet").argv[:2] == (
+        r"C:\FanControl\FanControl.exe", "-c")
+    assert actions.choices(cfg)["power_plan"] == ["balanced", "high_performance"]
+
+
+class Commands:
+    def __init__(self, active=HIGH, code=0):
+        self.ran, self.active, self.code = [], active, code
+
+    def __call__(self, argv, timeout=20):
+        self.ran.append(argv)
+        if argv[1] == "/getactivescheme":
+            return 0, f"Power Scheme GUID: {self.active}  (High performance)"
+        return self.code, "done"
+
+
+def test_a_power_plan_is_switched_and_checked(cfg):
+    commands = Commands()
+    runner = actions.Runner(cfg, command=commands)
+    assert runner.run(actions.check(cfg, "power_plan", "high_performance")) == {"done": True}
+    assert commands.ran == [("powercfg", "/setactive", HIGH), ("powercfg", "/getactivescheme")]
+    with pytest.raises(actions.Failed, match="did not switch"):
+        actions.Runner(cfg, command=Commands(active=BALANCED)).run(
+            actions.check(cfg, "power_plan", "high_performance"))
+    with pytest.raises(actions.Failed, match="ended with 1"):
+        actions.Runner(cfg, command=Commands(code=1)).run(actions.check(cfg, "display_timeout", 5))
+
+
+def test_fan_control_and_openrgb(cfg, tmp_path):
+    started, loaded = [], []
+    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (None, "still running"),
+                            openrgb=loaded.append, ups=lambda: power.UpsState(False, 100.0, 30.0))
+    assert runner.run(actions.check(cfg, "fan_config", "quiet")) == {"done": True,
+                                                                    "note": "still running"}
+    assert runner.run(actions.check(cfg, "rgb_profile", "Off")) == {"done": True}
+    assert loaded == ["Off"] and started[0][-1].endswith("Quiet.json")
+    assert runner.run(actions.check(cfg, "ups_status", None))["ups"]["on_battery"] is False
+    (tmp_path / "Quiet.json").unlink()
+    with pytest.raises(actions.Failed, match="is not there"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+
+
+def test_a_command_that_is_not_there_fails_cleanly():
+    with pytest.raises(actions.Failed, match="was not found"):
+        actions.run_command(("no-such-program-morpheus",))
+
+
+class FakeOpenRgb:
+    """OpenRGB's SDK server, as far as the agent uses it."""
+
+    def __init__(self, profiles=("Normal", "Off"), version=4):
+        self.profiles, self.version, self.loaded, self.names = profiles, version, [], []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen()
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def reply(self, conn, kind, data):
+        conn.sendall(b"ORGB" + struct.pack("<III", 0, kind, len(data)) + data)
+
+    def serve(self):
+        conn, _ = self.sock.accept()
+        with conn:
+            while True:
+                try:
+                    head = actions._read(conn, 16)
+                except actions.Failed:
+                    return
+                _, kind, size = struct.unpack("<III", head[4:])
+                data = actions._read(conn, size) if size else b""
+                if kind == actions.SET_CLIENT_NAME:
+                    self.names.append(data)
+                elif kind == actions.REQUEST_PROTOCOL_VERSION:
+                    self.reply(conn, kind, struct.pack("<I", self.version))
+                elif kind == actions.REQUEST_PROFILE_LIST:
+                    body = struct.pack("<H", len(self.profiles)) + b"".join(
+                        struct.pack("<H", len(p) + 1) + p.encode() + b"\x00" for p in self.profiles)
+                    self.reply(conn, kind, struct.pack("<I", len(body)) + body)
+                elif kind == actions.REQUEST_LOAD_PROFILE:
+                    self.loaded.append(data.rstrip(b"\x00").decode())
+                    return
+
+
+def test_an_openrgb_profile_is_loaded_over_its_sdk_server():
+    fake = FakeOpenRgb()
+    actions.load_openrgb_profile("127.0.0.1", fake.port, "Off")
+    for _ in range(100):
+        if fake.loaded:
+            break
+        threading.Event().wait(0.02)
+    assert fake.loaded == ["Off"] and fake.names == [b"APEX Morpheus\x00"]
+
+
+def test_a_profile_openrgb_lacks_or_an_old_openrgb_fails():
+    with pytest.raises(actions.Failed, match="no profile named"):
+        actions.load_openrgb_profile("127.0.0.1", FakeOpenRgb(profiles=("Normal",)).port, "Off")
+    with pytest.raises(actions.Failed, match="too old"):
+        actions.load_openrgb_profile("127.0.0.1", FakeOpenRgb(version=1).port, "Off")
+    with pytest.raises(actions.Failed, match="did not answer"):
+        actions.load_openrgb_profile("127.0.0.1", 9, "Off", timeout=1)
+
+
+# ── The server ────────────────────────────────────────────────────
+
+class Recorder(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(json.loads(record.getMessage()))
+
+
+@pytest.fixture
+def served(cfg):
+    """The agent's server on a free port, with stand-ins for the commands. Yields a function
+    that sends a request and returns (status, body), and the actions log."""
+    commands = Commands()
+    runner = actions.Runner(cfg, command=commands, openrgb=lambda name: None)
+    server = make_server(replace(cfg, listen_port=0), runner)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log = Recorder()
+    audit = logging.getLogger("morpheus.actions")
+    audit.addHandler(log)
+    audit.setLevel(logging.INFO)
+
+    def send(method, path, body=None, key=KEY, raw=None):
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                     headers={"X-Morpheus-Key": key} if key else {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as res:
+                return res.status, json.loads(res.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    yield send, log.lines, commands
+    audit.removeHandler(log)
+    server.shutdown()
+    server.server_close()
+
+
+def test_health_lists_what_apex_may_ask_for(served):
+    send, _, _ = served
+    status, body = send("GET", "/health")
+    assert status == 200 and body["ok"] is True
+    assert set(body["actions"]) == set(actions.ALLOWED)
+    assert body["choices"]["rgb_profile"] == ["Normal", "Off"]
+
+
+@pytest.mark.parametrize("key", [None, "wrong", KEY[:-1]])
+def test_no_key_no_entry_and_it_is_logged(served, key):
+    send, log, commands = served
+    status, _ = send("POST", "/actions", {"action": "power_plan", "value": "balanced"}, key=key)
+    assert status == 401 and commands.ran == []
+    assert log[-1]["outcome"] == "refused" and log[-1]["reason"] == "no key or a wrong key"
+    assert KEY not in json.dumps(log)
+
+
+def test_an_allowed_action_is_done_and_logged(served):
+    send, log, commands = served
+    status, body = send("POST", "/actions", {"action": "power_plan", "value": "high_performance",
+                                             "request": "A-12"})
+    assert status == 200 and body == {"action": "power_plan", "value": "high_performance",
+                                      "done": True}
+    assert commands.ran[0] == ("powercfg", "/setactive", HIGH)
+    assert log[-1] == {"client": "127.0.0.1", "outcome": "done", "action": "power_plan",
+                       "value": "high_performance", "request": "A-12", "reason": ""}
+
+
+@pytest.mark.parametrize("body,status", [
+    ({"action": "shutdown"}, 403),
+    ({"action": "power_plan", "value": "turbo"}, 403),
+    ({"action": "power_plan", "value": "balanced", "command": "format c:"}, 400),
+    (["power_plan"], 400),
+])
+def test_anything_else_is_refused_and_logged(served, body, status):
+    send, log, commands = served
+    got, answer = send("POST", "/actions", body)
+    assert got == status and "refused" in answer and commands.ran == []
+    assert log[-1]["outcome"] == "refused"
+
+
+def test_a_failed_action_says_so(served):
+    send, log, commands = served
+    commands.code = 2
+    status, body = send("POST", "/actions", {"action": "display_timeout", "value": 10})
+    assert status == 502 and "ended with 2" in body["failed"]
+    assert log[-1]["outcome"] == "failed"
+
+
+def test_oversized_bodies_other_paths_and_methods_are_refused(served):
+    send, log, _ = served
+    assert send("POST", "/actions", raw=b"x" * 5000)[0] == 413
+    assert send("POST", "/actions", raw=b"{not json")[0] == 400
+    assert send("GET", "/actions")[0] == 404
+    assert send("DELETE", "/health")[0] == 405
+    assert all(line["outcome"] == "refused" for line in log)
+
+
+def test_only_allowed_addresses_get_in():
+    assert allowed_client("127.0.0.1", ("127.0.0.1", "::1"))
+    assert allowed_client("::ffff:127.0.0.1", ("127.0.0.1",))
+    assert allowed_client("172.24.10.3", ("172.16.0.0/12",))
+    assert not allowed_client("192.168.1.20", ("127.0.0.1", "::1"))
+    assert not allowed_client("not an ip", ("127.0.0.1",))
+
+
+def test_a_caller_from_another_address_is_refused(cfg):
+    server = make_server(replace(cfg, listen_port=0, allowed_clients=("10.0.0.0/8",)),
+                         actions.Runner(cfg, command=Commands()))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/health",
+                                 headers={"X-Morpheus-Key": KEY})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=5)
+    assert e.value.code == 403
+    server.shutdown()
+    server.server_close()
+
+
+# ── Talking to APEX, and the rounds ───────────────────────────────
+
+class Opener:
+    def __init__(self, fail=None):
+        self.sent, self.fail = [], fail
+
+    def __call__(self, request, timeout):
+        self.sent.append((request.get_method(), request.full_url, dict(request.header_items()),
+                          json.loads(request.data)))
+        if self.fail:
+            raise self.fail
+        return io.BytesIO(b'{"stored": 3}')
+
+
+def test_readings_and_the_gpu_hold_go_to_apex_with_the_agent_s_key():
+    opener = Opener()
+    client = apex.Apex("http://127.0.0.1:8001/", KEY, opener=opener)
+    assert client.send_readings([("cpu.temp_c", 60.0)]) == 3
+    client.hold_gpu("game.exe", 3)
+    (m1, url1, headers, body1), (m2, url2, _, body2) = opener.sent
+    assert (m1, url1) == ("POST", "http://127.0.0.1:8001/api/machine/readings")
+    assert headers["X-bot-auth"] == KEY and "taken_at" not in body1
+    assert body1 == {"source": "windows", "readings": [{"sensor": "cpu.temp_c", "value": 60.0}]}
+    assert (m2, url2) == ("PUT", "http://127.0.0.1:8001/api/gpu/holds/morpheus")
+    assert body2 == {"level": "gaming", "minutes": 3, "reason": "game.exe is running"}
+    assert KEY not in repr(client)
+
+
+def test_apex_s_refusal_is_reported_with_its_reason():
+    error = urllib.error.HTTPError("http://x", 403, "Forbidden", {},
+                                   io.BytesIO(b'{"detail": "Only the Windows agent sends readings"}'))
+    with pytest.raises(apex.ApexError, match="403.*Only the Windows agent"):
+        apex.Apex("http://x", KEY, opener=Opener(fail=error)).send_readings([("cpu.temp_c", 1.0)])
+    with pytest.raises(apex.ApexError, match="did not answer"):
+        apex.Apex("http://x", KEY, opener=Opener(fail=OSError())).send_readings([("a", 1.0)])
+
+
+class FakeApex:
+    def __init__(self, fail=False):
+        self.readings, self.holds, self.fail = [], [], fail
+
+    def send_readings(self, readings):
+        if self.fail:
+            raise apex.ApexError("APEX did not answer")
+        self.readings.append(readings)
+        return len(readings)
+
+    def hold_gpu(self, game, minutes):
+        self.holds.append((game, minutes))
+
+
+def test_a_round_sends_readings_and_holds_the_gpu_while_a_game_runs(cfg):
+    fake = FakeApex()
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE,
+                  read_ups=lambda: power.UpsState(False, 100.0, 40.0),
+                  running=lambda: {"game.exe", "explorer.exe"})
+    agent.round()
+    assert ("ups.charge_pct", 100.0) in fake.readings[0] and ("cpu.temp_c", 71.0) in fake.readings[0]
+    assert fake.holds == [("game.exe", 3)]
+    agent.running = lambda: {"explorer.exe"}
+    agent.round()
+    assert len(fake.holds) == 1
+
+
+def test_a_problem_is_logged_once_and_its_end_too(cfg, caplog):
+    fake = FakeApex(fail=True)
+    agent = Agent(cfg, apex=fake, read_tree=lambda: OLD_TREE, read_ups=lambda: None,
+                  running=set)
+    with caplog.at_level(logging.INFO, logger="morpheus"):
+        agent.round()
+        agent.round()
+        fake.fail = False
+        agent.round()
+    messages = [r.getMessage() for r in caplog.records if r.name == "morpheus"]
+    assert messages == ["APEX did not answer", "Working again (was: APEX did not answer)"]
+
+
+def test_check_prints_what_it_would_send(tmp_path, capsys):
+    (tmp_path / "key.txt").write_text(KEY)
+    path = tmp_path / "morpheus.json"
+    path.write_text(json.dumps(settings(tmp_path, lhm_url="http://127.0.0.1:9/data.json")))
+    assert main(["check", "--config", str(path)]) == 1  # LibreHardwareMonitor isn't running here
+    out = capsys.readouterr().out
+    assert "Settings OK" in out and "LibreHardwareMonitor did not answer" in out
+    assert KEY not in out
+    path.write_text("{")
+    assert main(["check", "--config", str(path)]) == 2

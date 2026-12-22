@@ -54,6 +54,13 @@ class Settings(BaseSettings):
     machine_alerts: bool = True
     # The disks to read, as paths, comma separated (e.g. "/,/mnt/f")
     machine_disks: str = "/"
+    # The Windows-side agent, Morpheus (windows/morpheus_agent, src/machine/morpheus.py). Its own
+    # key: it opens only the readings and the morpheus GPU hold here, and only APEX may call the
+    # agent with it. Held by the API and the agent's key file on Windows, nothing else. Empty:
+    # APEX takes nothing from the agent and never calls it
+    apex_morpheus_key: str = ""
+    # Where the agent listens, as APEX in WSL reaches it
+    morpheus_url: str = "http://127.0.0.1:8766"
     # The GPU broker (src/gpu_broker.py): one queue for every job on this PC's GPU, paused by /gpu
     # holds. False: local model calls run at once, as before
     gpu_broker: bool = True
@@ -72,7 +79,7 @@ class Settings(BaseSettings):
             raise ValueError(f"JWT_SECRET_KEY must be set to at least {MIN_SECRET_LENGTH} characters")
         return value
 
-    @field_validator("apex_internal_key", "apex_owner_bot_key")
+    @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key")
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
@@ -97,6 +104,24 @@ class Settings(BaseSettings):
         if key and key in others:
             raise ValueError("APEX_OWNER_BOT_KEY must be a new key of its own, not another setting's")
         return self
+
+    @model_validator(mode="after")
+    def morpheus_key_is_its_own(self):
+        """The agent's key opens only its own two routes: not if it is another key too."""
+        key = self.apex_morpheus_key.strip()
+        others = {str(getattr(self, name)).strip() for name in type(self).model_fields
+                  if name != "apex_morpheus_key"}
+        if key and key in others:
+            raise ValueError("APEX_MORPHEUS_KEY must be a new key of its own, not another setting's")
+        return self
+
+    @field_validator("morpheus_url")
+    @classmethod
+    def morpheus_url_is_an_address(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith(("http://", "https://")) or "@" in value:
+            raise ValueError("MORPHEUS_URL must be an http:// address, e.g. http://127.0.0.1:8766")
+        return value
 
     @field_validator("apex_timezone")
     @classmethod

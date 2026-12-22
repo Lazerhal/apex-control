@@ -1,4 +1,4 @@
-"""The two scheduled jobs of the machine readings (listed in src/scheduler/jobs.py)."""
+"""The scheduled jobs of the machine readings and of Morpheus (listed in src/scheduler/jobs.py)."""
 import logging
 
 from src.config import get_settings
@@ -27,6 +27,18 @@ async def take_readings() -> None:
         for problem in problems:
             logger.warning("Machine readings: %s", problem)
         raise CollectorError("; ".join(problems))
+
+
+async def morpheus_actions() -> None:
+    """Every minute: carries out the approved Morpheus requests (src/machine/morpheus.py).
+    Nothing to do while APEX_MORPHEUS_KEY is not set."""
+    from src.machine import morpheus
+    if not morpheus.configured():
+        return
+    async with AsyncSessionLocal() as db:
+        counts = await morpheus.carry_out_approved(db)
+    if counts["ok"] or counts["failed"]:
+        logger.info("Morpheus requests: %s", counts)
 
 
 async def keep_history() -> None:

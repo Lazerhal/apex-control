@@ -1,0 +1,33 @@
+{
+  "_about": "Copy to C:\\ProgramData\\APEX\\Morpheus\\morpheus.json and fill in. Lines starting with _ are notes.",
+  "apex_url": "http://127.0.0.1:8001",
+  "key_file": "C:\\ProgramData\\APEX\\Morpheus\\key.txt",
+  "listen_host": "127.0.0.1",
+  "listen_port": 8766,
+  "allowed_clients": ["127.0.0.1", "::1"],
+  "readings_every_seconds": 60,
+  "lhm_url": "http://127.0.0.1:8085/data.json",
+  "_drive_letters": "Optional: a drive's name as LibreHardwareMonitor shows it, to its letter. Without one, the name is used.",
+  "drive_letters": {},
+  "ignore_fans": [],
+  "ups": true,
+  "_power_plans": "Names APEX may ask for, to GUIDs from: powercfg /list",
+  "power_plans": {
+    "balanced": "381b4222-f694-41f0-9685-ff5bb260df2e",
+    "high_performance": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+    "power_saver": "a1841308-3541-4fab-bc81-f71556f20b4a"
+  },
+  "display_timeout_max_minutes": 240,
+  "fan_control": {
+    "exe": "C:\\Program Files (x86)\\FanControl\\FanControl.exe",
+    "configs": {}
+  },
+  "openrgb": {
+    "host": "127.0.0.1",
+    "port": 6742,
+    "profiles": []
+  },
+  "_games": "Programs that mean Hunter is gaming: the GPU is held while one runs.",
+  "games": [],
+  "log_dir": "C:\\ProgramData\\APEX\\Morpheus\\logs"
+}

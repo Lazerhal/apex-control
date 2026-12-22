@@ -1,0 +1,214 @@
+"""The only things the agent does on the PC for APEX: ALLOWED, with the values the settings file
+lists. check() turns a request into a plan, or refuses it; run() carries a plan out.
+
+    power_plan       a plan named in power_plans          powercfg /setactive <GUID>
+    display_timeout  0 (never) to the longest allowed     powercfg /change monitor-timeout-ac <n>
+    fan_config       a config named in fan_control         FanControl.exe -c <file>
+    rgb_profile      a profile listed in openrgb           OpenRGB's SDK server: load profile
+    ups_status       nothing                               reads the UPS's state (power.py)
+
+Nothing goes through a shell, and nothing APEX sends ends up in a command line: APEX names a
+choice, and the command comes from the settings file. Shutdown and reboot are not here: they are
+L3 in APEX and come with /shutdown and /reboot, later in Stage 3.
+"""
+import socket
+import struct
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from . import power
+from .config import Config
+
+ALLOWED = {
+    "power_plan": "Switch the Windows power plan",
+    "display_timeout": "Set when the display turns off (minutes; 0 is never)",
+    "fan_config": "Switch the Fan Control config",
+    "rgb_profile": "Load an OpenRGB profile",
+    "ups_status": "Report the UPS's state",
+}
+COMMAND_SECONDS = 20
+
+
+class Refused(Exception):
+    """Not on the list, or not a value the settings file allows. Logged; nothing is done."""
+
+
+class Failed(Exception):
+    """Allowed, but it did not work."""
+
+
+@dataclass(frozen=True)
+class Plan:
+    action: str
+    value: object
+    argv: tuple[str, ...] = ()
+    detail: str = ""
+
+
+def choices(cfg: Config) -> dict[str, object]:
+    """What APEX may ask for, with the values allowed: shown by GET /health."""
+    return {
+        "power_plan": sorted(cfg.power_plans),
+        "display_timeout": {"min": 0, "max": cfg.display_timeout_max_minutes},
+        "fan_config": sorted(cfg.fan_configs),
+        "rgb_profile": list(cfg.openrgb_profiles),
+        "ups_status": None,
+    }
+
+
+def check(cfg: Config, action, value) -> Plan:
+    """The plan for one request. Raises Refused."""
+    if not isinstance(action, str) or action not in ALLOWED:
+        raise Refused(f"not an allowed action: {str(action)[:40]!r}")
+    if action == "power_plan":
+        if not isinstance(value, str) or value not in cfg.power_plans:
+            raise Refused(f"power_plan must be one of: {', '.join(sorted(cfg.power_plans)) or 'none set'}")
+        return Plan(action, value, ("powercfg", "/setactive", cfg.power_plans[value]))
+    if action == "display_timeout":
+        if not isinstance(value, int) or isinstance(value, bool) \
+                or not 0 <= value <= cfg.display_timeout_max_minutes:
+            raise Refused(f"display_timeout must be whole minutes from 0 to "
+                          f"{cfg.display_timeout_max_minutes}")
+        return Plan(action, value, ("powercfg", "/change", "monitor-timeout-ac", str(value)))
+    if action == "fan_config":
+        if not isinstance(value, str) or value not in cfg.fan_configs:
+            raise Refused(f"fan_config must be one of: {', '.join(sorted(cfg.fan_configs)) or 'none set'}")
+        return Plan(action, value, (cfg.fan_control_exe, "-c", cfg.fan_configs[value]))
+    if action == "rgb_profile":
+        if not isinstance(value, str) or value not in cfg.openrgb_profiles:
+            raise Refused(f"rgb_profile must be one of: {', '.join(cfg.openrgb_profiles) or 'none set'}")
+        return Plan(action, value)
+    if value is not None:
+        raise Refused("ups_status takes no value")
+    return Plan(action, None)
+
+
+def run_command(argv: tuple[str, ...], timeout: float = COMMAND_SECONDS) -> tuple[int, str]:
+    """Runs a command, never through a shell. Returns its exit code and the end of its output."""
+    try:
+        done = subprocess.run(list(argv), capture_output=True, timeout=timeout, shell=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError:
+        raise Failed(f"{Path(argv[0]).name} was not found") from None
+    except subprocess.TimeoutExpired:
+        raise Failed(f"{Path(argv[0]).name} did not finish in {timeout:.0f} seconds") from None
+    out = (done.stdout or b"") + (done.stderr or b"")
+    return done.returncode, out.decode(errors="replace").strip()[-300:]
+
+
+def start_command(argv: tuple[str, ...], wait: float = 15) -> tuple[int | None, str]:
+    """Starts a command that may keep running (Fan Control, when it was not running yet).
+    Returns its exit code, or None if it still runs after wait seconds."""
+    try:
+        proc = subprocess.Popen(list(argv), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError:
+        raise Failed(f"{Path(argv[0]).name} was not found") from None
+    try:
+        return proc.wait(timeout=wait), ""
+    except subprocess.TimeoutExpired:
+        return None, "still running"
+
+
+class Runner:
+    """Carries plans out. Its parts are replaced in the tests."""
+
+    def __init__(self, cfg: Config, command: Callable = run_command, start: Callable = start_command,
+                 openrgb: Callable | None = None, ups: Callable = power.read):
+        self.cfg = cfg
+        self.command = command
+        self.start = start
+        self.openrgb = openrgb or (lambda name: load_openrgb_profile(cfg.openrgb_host,
+                                                                     cfg.openrgb_port, name))
+        self.ups = ups
+
+    def run(self, plan: Plan) -> dict:
+        """Returns what happened. Raises Failed."""
+        if plan.action in ("power_plan", "display_timeout"):
+            code, out = self.command(plan.argv)
+            if code != 0:
+                raise Failed(f"powercfg ended with {code}: {out[:200]}")
+            if plan.action == "power_plan":
+                code, out = self.command(("powercfg", "/getactivescheme"))
+                if code != 0 or plan.argv[-1] not in out.lower():
+                    raise Failed("powercfg did not switch the plan")
+            return {"done": True}
+        if plan.action == "fan_config":
+            if not Path(plan.argv[-1]).is_file():
+                raise Failed(f"the Fan Control config {Path(plan.argv[-1]).name} is not there")
+            code, note = self.start(plan.argv)
+            if code not in (0, None):
+                raise Failed(f"Fan Control ended with {code}")
+            return {"done": True, "note": note} if note else {"done": True}
+        if plan.action == "rgb_profile":
+            self.openrgb(plan.value)
+            return {"done": True}
+        state = self.ups()
+        return {"done": True, "ups": state.as_dict() if state else None}
+
+
+# ── OpenRGB's SDK server (Settings > SDK Server in OpenRGB, port 6742) ──
+
+MAGIC = b"ORGB"
+SET_CLIENT_NAME = 50
+REQUEST_PROTOCOL_VERSION = 40
+REQUEST_PROFILE_LIST = 150
+REQUEST_LOAD_PROFILE = 152
+CLIENT_PROTOCOL = 3
+MAX_REPLY = 1024 * 1024
+
+
+def _packet(kind: int, data: bytes = b"") -> bytes:
+    return MAGIC + struct.pack("<III", 0, kind, len(data)) + data
+
+
+def _read(sock: socket.socket, size: int) -> bytes:
+    data = b""
+    while len(data) < size:
+        part = sock.recv(size - len(data))
+        if not part:
+            raise Failed("OpenRGB closed the connection")
+        data += part
+    return data
+
+
+def _reply(sock: socket.socket, kind: int) -> bytes:
+    head = _read(sock, 16)
+    magic, (_, got, size) = head[:4], struct.unpack("<III", head[4:])
+    if magic != MAGIC or got != kind or size > MAX_REPLY:
+        raise Failed("OpenRGB's answer was not understood")
+    return _read(sock, size)
+
+
+def profile_names(data: bytes) -> list[str]:
+    """The names in an answer to REQUEST_PROFILE_LIST."""
+    try:
+        (count,) = struct.unpack_from("<H", data, 4)
+        names, at = [], 6
+        for _ in range(count):
+            (length,) = struct.unpack_from("<H", data, at)
+            names.append(data[at + 2:at + 2 + length].rstrip(b"\x00").decode("utf-8", "replace"))
+            at += 2 + length
+        return names
+    except struct.error:
+        raise Failed("OpenRGB's profile list was not understood") from None
+
+
+def load_openrgb_profile(host: str, port: int, name: str, timeout: float = 5) -> None:
+    """Loads a profile OpenRGB already has (made and saved in OpenRGB itself)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.sendall(_packet(SET_CLIENT_NAME, b"APEX Morpheus\x00"))
+            sock.sendall(_packet(REQUEST_PROTOCOL_VERSION, struct.pack("<I", CLIENT_PROTOCOL)))
+            (server,) = struct.unpack("<I", _reply(sock, REQUEST_PROTOCOL_VERSION)[:4])
+            if min(server, CLIENT_PROTOCOL) < 2:
+                raise Failed("this OpenRGB is too old for profiles over its SDK server")
+            sock.sendall(_packet(REQUEST_PROFILE_LIST))
+            if name not in profile_names(_reply(sock, REQUEST_PROFILE_LIST)):
+                raise Failed(f"OpenRGB has no profile named {name!r}")
+            sock.sendall(_packet(REQUEST_LOAD_PROFILE, name.encode() + b"\x00"))
+    except OSError as e:
+        raise Failed(f"OpenRGB's SDK server did not answer on port {port} "
+                     f"({type(e).__name__}): is OpenRGB running with its SDK server on?") from None

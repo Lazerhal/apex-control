@@ -1,0 +1,247 @@
+"""APEX's side of the Windows agent: its own key, which opens only the readings and its own GPU
+hold, and every action going through the approval levels (src/machine/morpheus.py)."""
+import json
+from datetime import timedelta
+
+import httpx
+import pytest
+
+from src.config import get_settings
+from src.machine import morpheus
+from tests.conftest import INTERNAL_KEY, MORPHEUS_KEY, OWNER_BOT_KEY
+
+AGENT = {"X-Bot-Auth": MORPHEUS_KEY}
+READINGS = {"source": "windows", "readings": [{"sensor": "cpu.temp_c", "value": 61.5}]}
+
+
+@pytest.fixture(autouse=True)
+def told(monkeypatch):
+    from src import approvals
+    messages = []
+
+    async def tell(text):
+        messages.append(text)
+    monkeypatch.setattr(approvals, "tell_owner", tell)
+    return messages
+
+
+class FakeAgent:
+    """The agent, as an httpx transport: answers like windows/morpheus_agent/server.py."""
+
+    def __init__(self, status=200, answer=None, down=False):
+        self.calls, self.status, self.answer, self.down = [], status, answer, down
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("refused", request=request)
+        body = json.loads(request.content) if request.content else None
+        self.calls.append((request.method, request.url.path, request.headers.get("X-Morpheus-Key"),
+                           body))
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ok": True, "version": "1.0.0",
+                                             "choices": {"power_plan": ["balanced"]}})
+        return httpx.Response(self.status, json=self.answer or {"action": body["action"],
+                                                                "done": True})
+
+    def transport(self):
+        return httpx.MockTransport(self)
+
+
+@pytest.fixture
+def agent(monkeypatch):
+    """Every call to the agent goes to a FakeAgent."""
+    fake = FakeAgent()
+    real = morpheus.call
+
+    async def call(method, path, body=None, transport=None):
+        return await real(method, path, body, transport=fake.transport())
+    monkeypatch.setattr(morpheus, "call", call)
+    return fake
+
+
+# ── The agent's own key ───────────────────────────────────────────
+
+async def test_the_agent_s_key_sends_readings(anon, db):
+    res = await anon.post("/api/machine/readings", json=READINGS, headers=AGENT)
+    assert res.status_code == 201, res.text
+    assert await db.fetchval("select count(*) from machine_readings where source = 'windows'") == 1
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("GET", "/api/projects", None),
+    ("GET", "/api/machine/now", None),
+    ("GET", "/api/gpu", None),
+    ("POST", "/api/machine/actions", {"action": "power_plan", "value": "balanced"}),
+    ("POST", "/api/approvals/A-1/approve", None),
+    ("DELETE", "/api/gpu/holds", None),
+    ("DELETE", "/api/gpu/holds/morpheus", None),
+])
+async def test_the_agent_s_key_opens_nothing_else(anon, method, path, body):
+    res = await anon.request(method, path, headers=AGENT, json=body)
+    assert res.status_code == 401, f"{method} {path} -> {res.status_code}"
+
+
+async def test_without_the_setting_the_agent_s_key_is_no_key(anon, monkeypatch):
+    monkeypatch.setattr(get_settings(), "apex_morpheus_key", "")
+    assert (await anon.post("/api/machine/readings", json=READINGS, headers=AGENT)).status_code == 401
+
+
+async def test_the_agent_holds_only_its_own_row_and_may_change_it(anon, client):
+    res = await anon.put("/api/gpu/holds/morpheus", headers=AGENT,
+                         json={"level": "gaming", "minutes": 3, "reason": "game.exe is running"})
+    assert res.status_code == 200, res.text
+    assert res.json()["hold"]["set_by"] == "morpheus" and res.json()["hold"]["level"] == "gaming"
+    # Its own hold, weaker and shorter: the row is the agent's own
+    res = await anon.put("/api/gpu/holds/morpheus", headers=AGENT,
+                         json={"level": "in_use", "minutes": 1})
+    assert res.status_code == 200 and res.json()["hold"]["level"] == "in_use"
+    # Never Hunter's
+    res = await anon.put("/api/gpu/holds/manual", headers=AGENT, json={"level": "gaming"})
+    assert res.status_code == 403
+    # Others still may not weaken it
+    await anon.put("/api/gpu/holds/morpheus", headers=AGENT, json={"level": "gaming"})
+    res = await anon.put("/api/gpu/holds/morpheus", headers={"X-Bot-Auth": INTERNAL_KEY},
+                         json={"level": "in_use"})
+    assert res.status_code == 403
+
+
+def test_the_agent_s_key_must_be_its_own():
+    from pydantic import ValidationError
+    from src.config import Settings
+    for other in ("apex_internal_key", "jwt_secret_key", "telegram_bot_token"):
+        with pytest.raises(ValidationError, match="APEX_MORPHEUS_KEY must be a new key"):
+            Settings(apex_morpheus_key="m" * 40, apex_owner_bot_key="o" * 40, **{other: "m" * 40})
+    # The owner key's own check says it first
+    with pytest.raises(ValidationError, match="must be a new key of its own"):
+        Settings(apex_morpheus_key="m" * 40, apex_owner_bot_key="m" * 40)
+    with pytest.raises(ValidationError, match="APEX_MORPHEUS_KEY must be at least 32"):
+        Settings(apex_morpheus_key="short")
+    with pytest.raises(ValidationError, match="MORPHEUS_URL"):
+        Settings(morpheus_url="127.0.0.1:8766")
+    assert Settings(morpheus_url="http://127.0.0.1:8766/").morpheus_url == "http://127.0.0.1:8766"
+
+
+# ── Status and actions ────────────────────────────────────────────
+
+async def test_the_status_says_whether_the_agent_answers(client, agent):
+    res = await client.get("/api/machine/agent")
+    assert res.status_code == 200
+    assert res.json() == {"configured": True, "reachable": True, "version": "1.0.0",
+                          "actions": morpheus.ACTIONS, "choices": {"power_plan": ["balanced"]},
+                          "error": None}
+    assert agent.calls[0][:3] == ("GET", "/health", MORPHEUS_KEY)
+    agent.down = True
+    state = (await client.get("/api/machine/agent")).json()
+    assert state["reachable"] is False and "did not answer" in state["error"]
+
+
+async def test_without_the_key_apex_never_calls_the_agent(client, agent, monkeypatch):
+    monkeypatch.setattr(get_settings(), "apex_morpheus_key", "")
+    assert (await client.get("/api/machine/agent")).json()["configured"] is False
+    res = await client.post("/api/machine/actions", json={"action": "power_plan", "value": "balanced"})
+    assert res.status_code == 409 and agent.calls == []
+
+
+@pytest.mark.parametrize("body", [
+    {"action": "shutdown"},
+    {"action": "power_plan"},
+    {"action": "power_plan", "value": 5},
+    {"action": "display_timeout", "value": "ten"},
+    {"action": "display_timeout", "value": 601},
+    {"action": "ups_status", "value": "now"},
+    {"action": "power_plan", "value": "balanced", "command": "x"},
+])
+async def test_a_bad_action_is_refused(client, agent, body):
+    assert (await client.post("/api/machine/actions", json=body)).status_code == 422
+    assert agent.calls == []
+
+
+async def approve(client, key):
+    res = await client.post(f"/api/approvals/{key}/approve")
+    assert res.status_code == 200, res.text
+
+
+async def test_an_action_waits_for_hunter_then_runs_once(client, agent, db):
+    res = await client.post("/api/machine/actions",
+                            json={"action": "power_plan", "value": "balanced", "reason": "test"})
+    assert res.status_code == 201, res.text
+    filed = res.json()
+    assert (filed["level"], filed["status"], filed["outcome"]) == ("L2", "pending", None)
+    assert agent.calls == []  # nothing before the OK
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await morpheus.carry_out_approved(session) == {"ok": 0, "failed": 0, "waiting": 0}
+    await approve(client, filed["key"])
+    async with AsyncSessionLocal() as session:
+        assert await morpheus.carry_out_approved(session) == {"ok": 1, "failed": 0, "waiting": 0}
+        assert await morpheus.carry_out_approved(session) == {"ok": 0, "failed": 0, "waiting": 0}
+    assert agent.calls == [("POST", "/actions", MORPHEUS_KEY,
+                            {"action": "power_plan", "value": "balanced", "request": filed["key"]})]
+    row = await db.fetchrow("select type, outcome, outcome_by from approval_requests")
+    assert tuple(row) == ("machine.control", "ok", "morpheus")
+
+
+async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db, told):
+    agent.status, agent.answer = 403, {"refused": "power_plan must be one of: balanced"}
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "power_plan", "value": "turbo"})).json()["key"]
+    await approve(client, key)
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["failed"] == 1
+    assert await db.fetchval("select outcome from approval_requests") == "failed"
+    assert await db.fetchval("select level from action_levels where type = 'machine.control'") == "L1"
+    assert any("machine.control" in m and "L1" in m for m in told)
+
+
+async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, agent, db):
+    agent.down = True
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "display_timeout", "value": 10})).json()["key"]
+    await approve(client, key)
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["waiting"] == 1
+    assert await db.fetchval("select outcome from approval_requests") is None
+    await db.execute("update approval_requests set responded_at = now() - $1::interval",
+                     timedelta(minutes=31))
+    async with AsyncSessionLocal() as session:
+        assert (await morpheus.carry_out_approved(session))["failed"] == 1
+    assert await db.fetchval("select outcome from approval_requests") == "failed"
+
+
+async def test_a_scheduled_mode_change_runs_at_once(agent, db):
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        req = await morpheus.request(session, "rgb_profile", "Off", requested_by="test",
+                                     scheduled=True)
+    assert (req.type, req.level, req.status, req.outcome) == (
+        "machine.scheduled_mode", "L4", "approved", "ok")
+    assert agent.calls[0][3] == {"action": "rgb_profile", "value": "Off",
+                                 "request": f"A-{req.number}"}
+
+
+async def test_while_paused_a_scheduled_change_waits(client, agent):
+    from src.db.session import AsyncSessionLocal
+    assert (await client.post("/api/control/pause", json={})).status_code == 200
+    async with AsyncSessionLocal() as session:
+        req = await morpheus.request(session, "rgb_profile", "Off", requested_by="test",
+                                     scheduled=True)
+    assert req.status == "pending" and agent.calls == []
+
+
+async def test_austin_s_owner_key_files_a_request_too(anon, agent):
+    res = await anon.post("/api/machine/actions", json={"action": "ups_status"},
+                          headers={"X-Bot-Auth": OWNER_BOT_KEY, "X-Telegram-User": "1"})
+    assert res.status_code == 201 and res.json()["status"] == "pending"
+
+
+def test_the_actions_job_is_scheduled():
+    from src.scheduler.jobs import JOBS
+    spec = next(s for s in JOBS if s.id == "morpheus-actions")
+    assert spec.quiet and spec.timeout_seconds < 60
+
+
+def test_apex_s_list_is_the_agent_s_list():
+    from windows.morpheus_agent.actions import ALLOWED
+    assert set(morpheus.ACTIONS) == set(ALLOWED)

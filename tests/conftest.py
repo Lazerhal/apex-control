@@ -24,6 +24,7 @@ USERNAME, PASSWORD = "tester", "correct-test-password"
 JWT_SECRET = "test-jwt-secret-0123456789-abcdefghij"
 INTERNAL_KEY = "test-internal-key-0123456789-abcdefgh"
 OWNER_BOT_KEY = "test-owner-bot-key-0123456789-abcdefgh"
+MORPHEUS_KEY = "test-morpheus-key-0123456789-abcdefghi"
 TELEGRAM_TOKEN = "test-telegram-token-0123456789-abcdefgh"
 
 
@@ -66,6 +67,7 @@ os.environ.update(
     JWT_SECRET_KEY=JWT_SECRET,
     APEX_INTERNAL_KEY=INTERNAL_KEY,
     APEX_OWNER_BOT_KEY=OWNER_BOT_KEY,
+    APEX_MORPHEUS_KEY=MORPHEUS_KEY,
     APEX_DASHBOARD_USERNAME=USERNAME,
     APEX_DASHBOARD_PASSWORD_HASH=CryptContext(schemes=["bcrypt"]).hash(PASSWORD),
     TELEGRAM_BOT_TOKEN=TELEGRAM_TOKEN,

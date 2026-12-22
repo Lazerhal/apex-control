@@ -1,0 +1,34 @@
+"""Whether Hunter is gaming: a program from the games list is running.
+
+While one is, the agent holds the GPU ("gaming", 3 minutes, renewed every round), so the GPU
+broker in APEX keeps every local model job off the GPU. When the game ends the hold runs out on
+its own within 3 minutes. "In use" (someone at the keyboard) isn't read: a Windows service can't
+see the signed-in user's keyboard and mouse.
+"""
+import csv
+import io
+import subprocess
+import sys
+
+HOLD_MINUTES = 3
+
+
+def running_programs() -> set[str]:
+    """The names of the programs running now, lower case (tasklist; nothing off Windows)."""
+    if sys.platform != "win32":
+        return set()
+    try:
+        done = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=20,
+                              shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return parse_tasklist(done.stdout.decode(errors="replace"))
+
+
+def parse_tasklist(text: str) -> set[str]:
+    return {row[0].strip().lower() for row in csv.reader(io.StringIO(text)) if row and row[0].strip()}
+
+
+def game_running(games: tuple[str, ...], running: set[str]) -> str | None:
+    """The first game on the list that runs, or None."""
+    return next((game for game in games if game in running), None)
