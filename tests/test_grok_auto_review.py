@@ -41,7 +41,7 @@ def comment(body, login="Lazerhal") -> dict:
 
 async def run_twice(clock, settled=True):
     """The first run only sees the commits; the second, a settle time later, reviews."""
-    assert await auto.review_new_commits(clock) is None
+    assert await auto.review_new_commits(clock) == []
     clock.now += SETTLE if settled else SETTLE - 1
     return await auto.review_new_commits(clock)
 
@@ -49,15 +49,15 @@ async def run_twice(clock, settled=True):
 async def test_a_new_commit_is_reviewed_once_it_has_settled(fakes):
     fakes.github(open=[listed()])
     clock = Clock()
-    assert await run_twice(clock, settled=False) is None
+    assert await run_twice(clock, settled=False) == []
     assert fakes.seen is None
     clock.now += 1
-    assert await auto.review_new_commits(clock) == "https://github.com/x/pull/1#issuecomment-1"
+    assert await auto.review_new_commits(clock) == ["https://github.com/x/pull/1#issuecomment-1"]
     assert f"Grok review of {SHA[:7]}" in fakes.comment
     # Reviewed: not again, and its comments are not read again
     calls = len(fakes.gh_calls)
     clock.now += SETTLE
-    assert await auto.review_new_commits(clock) is None
+    assert await auto.review_new_commits(clock) == []
     assert [call[:2] for call in fakes.gh_calls[calls:]] == [["pr", "list"]]
 
 
@@ -67,14 +67,14 @@ async def test_a_new_commit_is_reviewed_once_it_has_settled(fakes):
 ])
 async def test_other_prs_are_left_alone(fakes, change):
     fakes.github(open=[listed(**change)])
-    assert await run_twice(Clock()) is None
+    assert await run_twice(Clock()) == []
     assert fakes.seen is None
 
 
 async def test_a_commit_with_a_review_is_skipped(fakes):
     other = [comment(f"### Grok review of {SHA[:7]}", login="stranger")] * 120
     fakes.github(open=[listed()], comments={"39": other + [comment(f"### Grok review of {SHA[:7]}\n\nx")]})
-    assert await run_twice(Clock()) is None
+    assert await run_twice(Clock()) == []
     assert fakes.seen is None
     pages = [call[1] for call in fakes.gh_calls if call[0] == "api"]
     assert pages[-1].endswith("page=2")
@@ -86,11 +86,58 @@ async def test_a_review_by_someone_else_does_not_count(fakes):
     assert fakes.comment
 
 
-async def test_one_review_a_run_lowest_number_first(fakes):
-    fakes.github(open=[listed(number=41, commit="c" * 40), listed()])
+async def test_every_due_pr_in_one_run_lowest_number_first(fakes):
+    fakes.github(open=[listed(number=41), listed()])
     clock = Clock()
-    await run_twice(clock)
-    assert len(fakes.calls) == 2  # the review and its check, of #39 only
+    assert len(await run_twice(clock)) == 2
+    assert len(fakes.calls) == 4  # the review and its check, of each
+    assert [call[2] for call in fakes.gh_calls if call[:2] == ["pr", "comment"]] == ["39", "41"]
+
+
+class FakeReview:
+    """Stands in for review(): each call takes `takes` seconds on the clock, and the PRs in
+    `failing` fail."""
+    def __init__(self, clock, takes=0, failing=()):
+        self.clock, self.takes, self.failing, self.numbers = clock, takes, set(failing), []
+
+    async def __call__(self, number, settled):
+        self.numbers.append(number)
+        self.clock.now += self.takes
+        if number in self.failing:
+            raise ReviewError("Grok stopped without a review.")
+        return f"https://github.com/x/pull/{number}#c"
+
+
+async def test_no_new_review_starts_late_in_a_run(fakes, monkeypatch):
+    fakes.github(open=[listed(number=n) for n in (39, 40, 41, 42)])
+    clock = Clock()
+    fake = FakeReview(clock, takes=auto.START_WITHIN_SECONDS // 2)
+    monkeypatch.setattr(auto, "review", fake)
+    assert len(await run_twice(clock)) == 2  # the third would start at the limit
+    assert fake.numbers == [39, 40]
+    assert len(await auto.review_new_commits(clock)) == 2  # the rest, next run
+    assert fake.numbers == [39, 40, 41, 42]
+
+
+async def test_a_failing_pr_does_not_hold_up_the_others(fakes, monkeypatch):
+    fakes.github(open=[listed(number=39), listed(number=41)])
+    clock = Clock()
+    fake = FakeReview(clock, failing={39})
+    monkeypatch.setattr(auto, "review", fake)
+    assert await run_twice(clock) == ["https://github.com/x/pull/41#c"]  # 39's first try: logged
+    clock.now += SETTLE
+    with pytest.raises(ReviewError):  # its second: reported
+        await auto.review_new_commits(clock)
+    assert fake.numbers == [39, 41, 39]
+
+
+async def test_the_daily_cap_stops_a_run_part_way(fakes, monkeypatch, fresh, db):
+    use(monkeypatch, fresh, grok_reviews_per_day=2)
+    await db.execute("insert into model_runs (id, task_type, model, provider, routing_class) "
+                     "values (gen_random_uuid(), 'grok.review', 'grok', 'xai', 'plan')")
+    fakes.github(open=[listed(number=n) for n in (39, 40, 41)])
+    clock = Clock()
+    assert len(await run_twice(clock)) == 1  # the real review logs its run: 2 of 2
     assert [call[2] for call in fakes.gh_calls if call[:2] == ["pr", "comment"]] == ["39"]
 
 
@@ -104,7 +151,7 @@ async def test_the_daily_cap_counts_every_review(fakes, monkeypatch, fresh, db):
     assert await run_twice(clock)  # 1 of 2 so far: the check step doesn't count
     fakes.github(pull(headRefOid="d" * 40), open=[listed(commit="d" * 40)])
     clock.now += 1
-    assert await run_twice(clock) is None  # 2 of 2
+    assert await run_twice(clock) == []  # 2 of 2
     assert len(fakes.calls) == 2
     # Yesterday's don't count
     await db.execute("update model_runs set created_at = now() - interval '2 days'")
@@ -116,7 +163,7 @@ async def test_the_daily_cap_counts_every_review(fakes, monkeypatch, fresh, db):
 async def test_turned_off(fakes, monkeypatch, fresh, changes):
     use(monkeypatch, fresh, **changes)
     fakes.github(open=[listed()])
-    assert await run_twice(Clock()) is None
+    assert await run_twice(Clock()) == []
     assert not (fakes.folder / "gh.log").exists()
 
 
@@ -124,23 +171,23 @@ async def test_a_failing_review_is_tried_twice_then_reported(fakes):
     fakes.github(open=[listed()])
     fakes.grok([INIT], exit=1)
     clock = Clock()
-    assert await run_twice(clock) is None  # the first failure is only logged
+    assert await run_twice(clock) == []  # the first failure is only logged
     clock.now += SETTLE
     with pytest.raises(ReviewError, match="without a review"):
         await auto.review_new_commits(clock)
     clock.now += SETTLE
-    assert await auto.review_new_commits(clock) is None
+    assert await auto.review_new_commits(clock) == []
     assert len(fakes.calls) == 2 and fakes.comment is None
 
 
 async def test_a_commit_with_nothing_to_review_is_skipped_for_good(fakes):
     fakes.github(open=[listed()], diff="diff --git a/package-lock.json b/package-lock.json\n+x\n")
     clock = Clock()
-    assert await run_twice(clock) is None  # not a failure: nothing is raised
+    assert await run_twice(clock) == []  # not a failure: nothing is raised
     assert (39, SHA) in auto._reviewed and fakes.seen is None
     calls = len(fakes.gh_calls)
     clock.now += SETTLE
-    assert await auto.review_new_commits(clock) is None
+    assert await auto.review_new_commits(clock) == []
     assert [call[:2] for call in fakes.gh_calls[calls:]] == [["pr", "list"]]
 
 
@@ -151,16 +198,15 @@ async def test_a_new_commit_starts_over(fakes):
     assert set(auto._first_seen) == {(39, "e" * 40)}
     fakes.github(open=[listed()])
     clock.now += SETTLE
-    assert await auto.review_new_commits(clock) is None  # the new commit has to settle first
+    assert await auto.review_new_commits(clock) == []  # the new commit has to settle first
     assert set(auto._first_seen) == {(39, SHA)}
 
 
 async def test_two_prs_with_one_commit_each_get_a_review(fakes):
     fakes.github(open=[listed(number=39), listed(number=41)])
     clock = Clock()
-    assert await run_twice(clock)
-    assert (39, SHA) in auto._reviewed and (41, SHA) not in auto._reviewed
-    assert await auto.review_new_commits(clock)  # #41 is not taken for done
+    assert len(await run_twice(clock)) == 2  # #41 is not taken for done
+    assert {(39, SHA), (41, SHA)} <= auto._reviewed
     assert [call[2] for call in fakes.gh_calls if call[:2] == ["pr", "comment"]] == ["39", "41"]
 
 
@@ -168,12 +214,12 @@ async def test_only_the_settled_commit_is_reviewed(fakes):
     # Listed at SHA, but the PR moved on by the time the review reads it
     fakes.github(pull(headRefOid="b" * 40), open=[listed()])
     clock = Clock()
-    assert await run_twice(clock) is None  # one failed try, only logged
+    assert await run_twice(clock) == []  # one failed try, only logged
     assert fakes.seen is None and fakes.comment is None
 
 
 async def test_a_pr_made_a_draft_during_the_review_gets_no_comment(fakes):
     fakes.github(pull(isDraft=False), pull(isDraft=False), pull(isDraft=True), open=[listed()])
     clock = Clock()
-    assert await run_twice(clock) is None
+    assert await run_twice(clock) == []
     assert fakes.seen is not None and fakes.comment is None

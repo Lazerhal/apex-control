@@ -1,12 +1,13 @@
 """Grok reviews of new PR commits, without anyone asking: the grok-review job runs this every 15
 minutes, in the API process.
 
-Each run reviews at most one PR, the lowest-numbered one that needs it: an open PR of this repo,
-not a draft, from its own branch, by the owner or the worker, whose latest commit has no "Grok
-review of …" comment yet. A commit is only reviewed once it has stayed the latest for
-SETTLE_SECONDS, so a quick run of pushes gets one review. A commit whose review fails is tried
-again on a later run, TRIES times in all; the last failure fails the job, so the supervisor reports
-it.
+Each run reviews every PR that needs it, lowest number first: an open PR of this repo, not a
+draft, from its own branch, by the owner or the worker, whose latest commit has no "Grok review
+of …" comment yet. A new review starts only within START_WITHIN_SECONDS of the run's start, so the
+run stays inside the job's time limit; the rest wait for the next run. A commit is only reviewed
+once it has stayed the latest for SETTLE_SECONDS, so a quick run of pushes gets one review. A
+commit whose review fails is tried again on a later run, TRIES times in all, and the PRs after it
+still get theirs; the last failure fails the job, so the supervisor reports it.
 
 At most GROK_REVIEWS_PER_DAY reviews a day (counted in model_runs since midnight in
 APEX_TIMEZONE, hand runs included) protect the Grok plan. GROK_AUTO_REVIEW=false turns it off.
@@ -28,6 +29,8 @@ from src.grok_review import AUTHORS, REPO, NothingToReview, ReviewError, gh, one
 logger = logging.getLogger(__name__)
 
 SETTLE_SECONDS = 10 * 60
+# A review takes at most two Grok calls of 20 minutes; the job's limit is 50 minutes
+START_WITHIN_SECONDS = 8 * 60
 TRIES = 2
 PAGE = 100
 
@@ -74,11 +77,12 @@ async def has_review(number: int, commit: str) -> bool:
         page += 1
 
 
-async def review_new_commits(now=time.monotonic) -> str | None:
-    """Reviews one PR if one needs it. Returns the comment's URL, or None."""
+async def review_new_commits(now=time.monotonic) -> list[str]:
+    """Reviews every PR that needs it, within the daily limit. Returns the comments' URLs."""
     settings = get_settings()
     if not settings.grok_auto_review or settings.grok_reviews_per_day <= 0:
-        return None
+        return []
+    started = now()
     prs = sorted((pr for pr in await open_prs() if wanted(pr)), key=lambda pr: pr["number"])
     latest = {(pr["number"], pr["headRefOid"]) for pr in prs}
     for memory in (_first_seen, _tries):
@@ -92,22 +96,25 @@ async def review_new_commits(now=time.monotonic) -> str | None:
         if (now() - first >= SETTLE_SECONDS and seen not in _reviewed
                 and _tries.get(seen, 0) < TRIES):
             due.append(pr)
-    if not due:
-        return None
-    if (done := await reviews_today()) >= settings.grok_reviews_per_day:
-        logger.info("Grok reviews: %s today, the most for a day; the rest wait for tomorrow", done)
-        return None
+    urls: list[str] = []
+    final: ReviewError | None = None
     for pr in due:
         number, commit = pr["number"], pr["headRefOid"]
         seen = (number, commit)
         if await has_review(number, commit):
             _reviewed.add(seen)
             continue
+        if now() - started >= START_WITHIN_SECONDS:
+            logger.info("Grok reviews: PR #%s and later wait for the next run", number)
+            break
+        if (done := await reviews_today()) >= settings.grok_reviews_per_day:
+            logger.info("Grok reviews: %s today, the most for a day; the rest wait for tomorrow", done)
+            break
         _tries[seen] = _tries.get(seen, 0) + 1
         try:
             url = await review(number, settled=commit)
         except NothingToReview as e:
-            # Final for this commit: the next due PR gets this run instead
+            # Final for this commit
             logger.info("Grok review of PR #%s at %s skipped: %s", number, commit[:7], e)
             _reviewed.add(seen)
             continue
@@ -115,9 +122,11 @@ async def review_new_commits(now=time.monotonic) -> str | None:
             logger.warning("Grok review of PR #%s at %s failed (try %s of %s): %s",
                            number, commit[:7], _tries[seen], TRIES, e)
             if _tries[seen] >= TRIES:
-                raise
-            return None
+                final = final or e
+            continue  # the PRs after it still get theirs
         _reviewed.add(seen)
         logger.info("Grok reviewed PR #%s at %s: %s", number, commit[:7], url)
-        return url  # one a run: a review takes minutes
-    return None
+        urls.append(url)
+    if final is not None:
+        raise final
+    return urls
