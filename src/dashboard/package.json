@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start -H 127.0.0.1",
     "lint": "eslint",
-    "test": "node --test tests/proxy-route.test.mjs tests/event-feed.test.mjs tests/login-error.test.mjs tests/tasks.test.mjs tests/forge.test.mjs tests/ideas.test.mjs tests/findings.test.mjs tests/costs.test.mjs tests/approvals.test.mjs"
+    "test": "node --test tests/proxy-route.test.mjs tests/event-feed.test.mjs tests/login-error.test.mjs tests/tasks.test.mjs tests/forge.test.mjs tests/ideas.test.mjs tests/findings.test.mjs tests/costs.test.mjs tests/approvals.test.mjs tests/machine.test.mjs"
   },
   "dependencies": {
     "next": "16.4.6",

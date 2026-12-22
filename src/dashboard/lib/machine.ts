@@ -1,0 +1,520 @@
+// The Machine page's data and the pure helpers it uses (tested in tests/machine.test.mjs).
+// The data is /api/machine (src/api/routers/machine.py: now, history, alerts, rules) and
+// GET /api/gpu (src/api/routers/gpu.py, the GPU broker). Sensor names: src/machine/sensors.py.
+
+export type MachineReading = {
+  sensor: string;
+  value: number;
+  unit: string;
+  source: string;
+  taken_at: string;
+};
+
+export type MachineSource = {
+  source: string; // nvidia, linux or windows
+  last_seen: string | null;
+  connected: boolean;
+};
+
+export type MachineAlert = {
+  id: string;
+  rule: string;
+  sensor: string;
+  severity: string;
+  threshold: number;
+  value: number;
+  peak: number;
+  started_at: string;
+  ended_at: string | null;
+  ended_why: 'clear' | 'stale' | null;
+};
+
+export type MachineNow = {
+  sensors: MachineReading[];
+  sources: MachineSource[];
+  alerts: MachineAlert[]; // the open ones
+};
+
+export type MachinePoint = { start: string; avg: number; min: number; max: number };
+
+export type MachineSeries = { sensor: string; unit: string; points: MachinePoint[] };
+
+export type MachineHistory = {
+  hours: number;
+  step_seconds: number;
+  resolution: 'readings' | 'hourly';
+  series: MachineSeries[];
+};
+
+export type MachineRule = {
+  id: string;
+  sensors: string; // * stands for one part of the name
+  label: string; // {} is what * stood for
+  over: number;
+  clear: number;
+  minutes: number;
+  severity: string;
+  unit: string;
+};
+
+export type GpuHold = { source: string; level: string; reason: string | null; until: string; set_by: string | null };
+export type GpuJob = { name: string; model: string; kind: string; seconds: number; waiting_for?: string | null };
+export type GpuStatus = {
+  enabled: boolean;
+  slots: number;
+  hold: GpuHold | null;
+  holds: GpuHold[];
+  running: GpuJob[];
+  waiting: GpuJob[];
+  memory: { free_gb: number | null; total_gb: number | null; loaded: Record<string, number>; read_at: string } | null;
+};
+
+// The time spans the history charts offer. The API takes 1 hour to 180 days (store.HOURLY_DAYS)
+export const RANGES: { hours: number; label: string }[] = [
+  { hours: 1, label: '1 hour' },
+  { hours: 6, label: '6 hours' },
+  { hours: 24, label: '24 hours' },
+  { hours: 24 * 7, label: '7 days' },
+  { hours: 24 * 30, label: '30 days' },
+  { hours: 24 * 180, label: '180 days' },
+];
+
+// The API takes at most this many sensors in one history request (MAX_SENSORS in machine.py)
+export const MAX_HISTORY_SENSORS = 20;
+// A chart draws at most this many lines, so each keeps a colour of its own
+export const MAX_LINES = 4;
+
+// The same sources as SOURCES in src/machine/sensors.py
+export const SOURCE_LABELS: Record<string, { name: string; what: string }> = {
+  nvidia: { name: 'GPU', what: 'nvidia-smi in WSL' },
+  linux: { name: 'WSL', what: "WSL's CPU, memory and disks" },
+  windows: { name: 'Windows agent', what: 'Morpheus with LibreHardwareMonitor: CPU, board, drive and fan sensors' },
+};
+
+// ── Sensor names ──────────────────────────────────────────────────
+
+// A disk's path from its part of the sensor name: slug() in src/machine/sensors.py makes "/" root
+// and "/mnt/f" mnt_f. Only a guess for a path that had other characters in it
+function diskLabel(part: string): string {
+  return part === 'root' ? '/' : `/${part.replace(/_/g, '/')}`;
+}
+
+function words(part: string): string {
+  return part.replace(/_/g, ' ');
+}
+
+export type SensorGroup = 'gpu' | 'cpu' | 'memory' | 'disks' | 'temps' | 'fans' | 'other';
+
+export const GROUP_LABELS: Record<SensorGroup, string> = {
+  gpu: 'GPU',
+  cpu: 'CPU',
+  memory: 'Memory',
+  disks: 'Disks',
+  temps: 'Temperatures',
+  fans: 'Fans',
+  other: 'Other readings',
+};
+
+export const GROUP_ORDER: SensorGroup[] = ['gpu', 'cpu', 'memory', 'disks', 'temps', 'fans', 'other'];
+
+// What a GPU's own readings are called (gpu0.<this>)
+const GPU_PARTS: Record<string, string> = {
+  util_pct: 'use',
+  vram_used_pct: 'VRAM used',
+  vram_used_mb: 'VRAM used',
+  vram_total_mb: 'VRAM total',
+  temp_c: 'temperature',
+  hotspot_c: 'hot spot',
+  fan_pct: 'fan',
+  'fan.rpm': 'fan speed',
+  power_w: 'power',
+};
+
+const NAMED: Record<string, { group: SensorGroup; label: string }> = {
+  'cpu.util_pct': { group: 'cpu', label: 'WSL CPU use' },
+  'host.cpu.util_pct': { group: 'cpu', label: 'PC CPU use' },
+  'cpu.load_1m': { group: 'cpu', label: 'WSL load (1 min)' },
+  'cpu.power_w': { group: 'cpu', label: 'CPU package power' },
+  'cpu.temp_c': { group: 'temps', label: 'CPU package' },
+  'board.temp_c': { group: 'temps', label: 'Motherboard' },
+  'mem.used_pct': { group: 'memory', label: 'WSL memory used' },
+  'mem.used_mb': { group: 'memory', label: 'WSL memory used' },
+  'mem.total_mb': { group: 'memory', label: 'WSL memory total' },
+  'swap.used_pct': { group: 'memory', label: 'WSL swap used' },
+  'host.mem.used_pct': { group: 'memory', label: 'PC memory used' },
+};
+
+// Which group a sensor belongs to on the page, and what it is called there
+// Own keys only: a sensor may be named anything that fits the pattern, "constructor" included
+const own = (table: object, key: string) => Object.prototype.hasOwnProperty.call(table, key);
+
+export function describeSensor(sensor: string): { group: SensorGroup; label: string } {
+  if (own(NAMED, sensor)) return NAMED[sensor];
+  let m = sensor.match(/^gpu(\d+)\.(.+)$/);
+  if (m) return { group: 'gpu', label: `GPU ${m[1]} ${own(GPU_PARTS, m[2]) ? GPU_PARTS[m[2]] : words(m[2])}` };
+  m = sensor.match(/^disk\.(.+)\.(used_pct|free_gb)$/);
+  if (m) return { group: 'disks', label: `${diskLabel(m[1])} ${m[2] === 'used_pct' ? 'used' : 'free'}` };
+  m = sensor.match(/^fan\.(.+)\.rpm$/);
+  if (m) return { group: 'fans', label: words(m[1]) };
+  m = sensor.match(/^drive\.(.+)\.temp_c$/);
+  if (m) return { group: 'temps', label: `Drive ${m[1].toUpperCase()}` };
+  return { group: 'other', label: sensor };
+}
+
+// Within a group: the figures a reader looks for first, then by name
+const SENSOR_ORDER = [
+  /^gpu\d+\.util_pct$/, /^gpu\d+\.vram_used_pct$/, /^gpu\d+\.vram_used_mb$/, /^gpu\d+\.vram_total_mb$/,
+  /^gpu\d+\.temp_c$/, /^gpu\d+\.hotspot_c$/, /^gpu\d+\.power_w$/, /^gpu\d+\.fan/,
+  /^host\.cpu\.util_pct$/, /^cpu\.util_pct$/, /^cpu\.load_1m$/, /^cpu\.power_w$/,
+  /^cpu\.temp_c$/, /^board\.temp_c$/, /^drive\./,
+  /^host\.mem\.used_pct$/, /^mem\.used_pct$/, /^mem\.used_mb$/, /^mem\.total_mb$/, /^swap\./,
+  /^disk\.root\./, /^disk\./,
+];
+
+function rank(sensor: string): number {
+  const i = SENSOR_ORDER.findIndex(re => re.test(sensor));
+  return i === -1 ? SENSOR_ORDER.length : i;
+}
+
+export function compareSensors(a: string, b: string): number {
+  return rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+// True when a reading shows inside its percentage's detail line (detailOf) rather than on its own:
+// an amount in use or free, with its percentage there; a total only with the amount in use too,
+// since the detail line shows the total only beside it
+function shownAsDetail(sensor: string, names: Set<string>): boolean {
+  let m = sensor.match(/^(gpu\d+\.vram_|mem\.)(used|total)_mb$/);
+  if (m) return names.has(`${m[1]}used_pct`) && names.has(`${m[1]}used_mb`);
+  m = sensor.match(/^(disk\..+)\.free_gb$/);
+  return Boolean(m && names.has(`${m[1]}.used_pct`));
+}
+
+// The line under a percentage on the Now cards: "13.0 GB of 16.0 GB", "580 GB free"
+export function detailOf(sensor: string, readings: MachineReading[]): string | null {
+  const value = (name: string) => readings.find(r => r.sensor === name);
+  // gpu0.vram_used_pct with gpu0.vram_used_mb, mem.used_pct with mem.used_mb
+  let m = sensor.match(/^(gpu\d+\.vram_|mem\.)used_pct$/);
+  if (m) {
+    const used = value(`${m[1]}used_mb`);
+    const total = value(`${m[1]}total_mb`);
+    if (used && total) return `${fmtValue(used.value, 'MB')} of ${fmtValue(total.value, 'MB')}`;
+    if (used) return `${fmtValue(used.value, 'MB')} in use`;
+    return null;
+  }
+  m = sensor.match(/^(disk\..+)\.used_pct$/);
+  if (m) {
+    const free = value(`${m[1]}.free_gb`);
+    return free ? `${fmtValue(free.value, 'GB')} free` : null;
+  }
+  return null;
+}
+
+// The readings of /api/machine/now in groups, in the page's order. Empty groups are left out, and
+// so is a detail reading whose percentage is there (it shows under the percentage instead)
+export function groupReadings(readings: MachineReading[]): { group: SensorGroup; readings: MachineReading[] }[] {
+  const by = new Map<SensorGroup, MachineReading[]>();
+  const names = new Set(readings.map(r => r.sensor));
+  for (const r of readings) {
+    if (shownAsDetail(r.sensor, names)) continue;
+    const { group } = describeSensor(r.sensor);
+    by.set(group, [...(by.get(group) ?? []), r]);
+  }
+  return GROUP_ORDER.filter(g => by.has(g)).map(g => ({
+    group: g,
+    readings: [...by.get(g)!].sort((a, b) => compareSensors(a.sensor, b.sensor)),
+  }));
+}
+
+// ── Values ────────────────────────────────────────────────────────
+
+// A value as Austin's alerts write it (fmt in src/machine/alerts.py): 61.5°C, 97%, 980 rpm
+export function fmtValue(value: number | null | undefined, unit: string): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  let number = Math.abs(value) >= 100 || value === Math.trunc(value) ? value.toFixed(0) : value.toFixed(1);
+  if (Number(number) === 0) number = number.replace('-', '');
+  if (unit === 'MB' && Math.abs(value) >= 1024) return `${(value / 1024).toFixed(1)} GB`;
+  return unit === '%' || unit === '°C' || unit === '' ? `${number}${unit}` : `${number} ${unit}`;
+}
+
+// ── Alert rules ───────────────────────────────────────────────────
+
+function rulePattern(rule: Pick<MachineRule, 'sensors'>): RegExp {
+  const escaped = rule.sensors.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped.replace(/\*/g, '([a-z0-9_-]+)')}$`);
+}
+
+// The rule that watches a sensor, if one does (the same match as Rule.pattern in alerts.py)
+export function ruleFor(sensor: string, rules: MachineRule[]): MachineRule | null {
+  return rules.find(rule => rulePattern(rule).test(sensor)) ?? null;
+}
+
+// A rule's name for one sensor: "GPU 0 temperature", "Disk mnt f" (Rule.name_of in alerts.py)
+export function ruleName(rule: Pick<MachineRule, 'sensors' | 'label'>, sensor: string): string {
+  const found = sensor.match(rulePattern(rule));
+  const part = found && found.length > 1 ? found[1] : '';
+  return rule.label.includes('{}') ? rule.label.replace('{}', part.replace(/_/g, ' ')) : rule.label;
+}
+
+// A rule's name for all it watches: "GPU temperature", "Disk"
+export function ruleTitle(rule: Pick<MachineRule, 'label'>): string {
+  return rule.label.replace(/\s*\{\}/g, '').trim();
+}
+
+export type Level = 'over' | 'near' | 'ok';
+
+// How a reading stands against its rule: over the limit, past the clear level, or fine
+export function levelOf(value: number, rule: MachineRule | null): Level {
+  if (!rule) return 'ok';
+  if (value > rule.over) return 'over';
+  if (value > rule.clear) return 'near';
+  return 'ok';
+}
+
+export const LEVEL_STYLE: Record<Level, { color: string; icon: string; label: string }> = {
+  over: { color: 'var(--danger)', icon: '▲', label: 'over its limit' },
+  near: { color: 'var(--warning)', icon: '●', label: 'near its limit' },
+  ok: { color: 'var(--success)', icon: '', label: '' },
+};
+
+// What an alert is called and how it stands: open, back under its limit, or gone quiet
+export function alertTitle(alert: MachineAlert, rules: MachineRule[]): string {
+  const rule = rules.find(r => r.id === alert.rule) ?? ruleFor(alert.sensor, rules);
+  return rule ? ruleName(rule, alert.sensor) : describeSensor(alert.sensor).label;
+}
+
+export function alertState(alert: MachineAlert): string {
+  if (!alert.ended_at) return 'open';
+  return alert.ended_why === 'stale' ? 'ended: no readings' : 'ended: back under';
+}
+
+// Open alerts first, then newest first
+export function sortAlerts(alerts: MachineAlert[]): MachineAlert[] {
+  return [...alerts].sort((a, b) =>
+    Number(a.ended_at !== null) - Number(b.ended_at !== null)
+    || Date.parse(b.started_at) - Date.parse(a.started_at)
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+// How long something lasted: "12 minutes", "3.5 hours", "2.0 days" (duration in alerts.py, plus days)
+export function lasted(startIso: string, endIso: string | null, now: number = Date.now()): string {
+  const end = endIso ? Date.parse(endIso) : now;
+  const minutes = Math.max(1, Math.round((end - Date.parse(startIso)) / 60_000));
+  if (minutes < 90) return minutes === 1 ? '1 minute' : `${minutes} minutes`;
+  if (minutes < 48 * 60) return `${(minutes / 60).toFixed(1)} hours`;
+  return `${(minutes / 1440).toFixed(1)} days`;
+}
+
+// A reading older than this is marked with its age: readings come once a minute, and a source
+// counts as connected with one in the last 5 minutes (CONNECTED_WITHIN in machine.py)
+export const STALE_MINUTES = 5;
+
+export function isStale(takenAt: string, now: number = Date.now()): boolean {
+  return now - Date.parse(takenAt) > STALE_MINUTES * 60_000;
+}
+
+export function ago(iso: string | null, now: number = Date.now()): string {
+  if (!iso) return 'never';
+  const seconds = Math.max(0, Math.floor((now - Date.parse(iso)) / 1000));
+  if (seconds < 60) return 'just now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+// ── History charts ────────────────────────────────────────────────
+
+export type ChartSpec = { id: string; title: string; unit: string; match: RegExp };
+
+// The charts, in the page's order. A chart shows only once one of its sensors has a reading, so
+// the fan and drive charts (and the CPU and board lines) appear when the Windows agent sends them
+export const CHART_SPECS: ChartSpec[] = [
+  { id: 'gpu', title: 'GPU use and VRAM', unit: '%', match: /^gpu\d+\.(util_pct|vram_used_pct)$/ },
+  { id: 'temps', title: 'Temperatures', unit: '°C', match: /^(gpu\d+\.(temp_c|hotspot_c)|cpu\.temp_c|board\.temp_c)$/ },
+  { id: 'cpu', title: 'CPU use', unit: '%', match: /^(host\.)?cpu\.util_pct$/ },
+  { id: 'memory', title: 'Memory', unit: '%', match: /^((host\.)?mem|swap)\.used_pct$/ },
+  { id: 'disks', title: 'Disks used', unit: '%', match: /^disk\..+\.used_pct$/ },
+  { id: 'power', title: 'Power', unit: 'W', match: /^(gpu\d+|cpu)\.power_w$/ },
+  { id: 'fans', title: 'Fans', unit: 'rpm', match: /^(fan\..+|gpu\d+\.fan)\.rpm$/ },
+  { id: 'drives', title: 'Drive temperatures', unit: '°C', match: /^drive\..+\.temp_c$/ },
+];
+
+export type Chart = { id: string; title: string; unit: string; sensors: string[] };
+
+// The charts to draw for the sensors there are now. A chart with more than MAX_LINES sensors is
+// split into "Fans", "Fans (2)" and so on, so each line keeps its own colour
+export function chartsFor(sensors: string[]): Chart[] {
+  const charts: Chart[] = [];
+  const names = Array.from(new Set(sensors)).sort(compareSensors);
+  for (const spec of CHART_SPECS) {
+    const mine = names.filter(s => spec.match.test(s));
+    for (let i = 0; i < mine.length; i += MAX_LINES) {
+      const part = i / MAX_LINES;
+      charts.push({
+        id: part ? `${spec.id}-${part + 1}` : spec.id,
+        title: part ? `${spec.title} (${part + 1})` : spec.title,
+        unit: spec.unit,
+        sensors: mine.slice(i, i + MAX_LINES),
+      });
+    }
+  }
+  return charts;
+}
+
+// The query for GET /api/machine/history
+export function historyQuery(sensors: string[], hours: number): string {
+  const q = new URLSearchParams();
+  for (const s of sensors.slice(0, MAX_HISTORY_SENSORS)) q.append('sensor', s);
+  q.set('hours', String(hours));
+  return `?${q.toString()}`;
+}
+
+// The line colours, in a fixed order: dark-mode slots of the dataviz palette, checked for
+// colour blindness on the page's surface. A sensor keeps its slot by its place in the chart
+export const LINE_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05'];
+
+// Points with no gap longer than about two steps between them; a gap (the PC asleep, APEX down)
+// breaks the line rather than drawing across it
+export function runsOf(points: MachinePoint[], stepSeconds: number): MachinePoint[][] {
+  const runs: MachinePoint[][] = [];
+  let run: MachinePoint[] = [];
+  let last = -Infinity;
+  for (const p of points) {
+    const t = Date.parse(p.start);
+    if (run.length && t - last > 2.5 * stepSeconds * 1000) {
+      runs.push(run);
+      run = [];
+    }
+    run.push(p);
+    last = t;
+  }
+  if (run.length) runs.push(run);
+  return runs;
+}
+
+// A round number at or above n, so an axis ends on one without much empty space above
+const NICE_STEPS = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+export function niceCeil(n: number): number {
+  if (!(n > 0)) return 1;
+  const power = 10 ** Math.floor(Math.log10(n));
+  for (const step of NICE_STEPS) if (step * power >= n - 1e-9) return Number((step * power).toPrecision(6));
+  return 10 * power;
+}
+
+// The y range of a chart: 0 to 100 for percentages, else from 0 (or the lowest value, when it is
+// below 0) up to a round number above the highest value and any limit drawn on the chart
+export function yDomain(series: MachineSeries[], unit: string, limits: number[] = []): [number, number] {
+  if (unit === '%') return [0, 100];
+  let low = 0;
+  let high = 0;
+  for (const s of series) for (const p of s.points) {
+    low = Math.min(low, p.min);
+    high = Math.max(high, p.max);
+  }
+  for (const l of limits) high = Math.max(high, l);
+  if (low < 0) low = -niceCeil(-low);
+  return [low, niceCeil(high * 1.05)];
+}
+
+// What a hover over a chart shows: the bucket nearest the moment among all lines, and each line's
+// point in that very bucket (a line with none there, in a gap, is left out), so the marks and the
+// tooltip's time always agree. within: how far from the moment a bucket may be, in ms
+export function hoverPoints<T extends { points: MachinePoint[] }>(series: T[], t: number, within: number):
+  { start: number; hits: { index: number; point: MachinePoint }[] } | null {
+  let best: number | null = null;
+  for (const s of series) {
+    const p = nearestPoint(s.points, t);
+    if (!p) continue;
+    const start = Date.parse(p.start);
+    if (Math.abs(start - t) <= within && (best === null || Math.abs(start - t) < Math.abs(best - t))) best = start;
+  }
+  if (best === null) return null;
+  const hits: { index: number; point: MachinePoint }[] = [];
+  series.forEach((s, index) => {
+    const point = s.points.find(p => Date.parse(p.start) === best);
+    if (point) hits.push({ index, point });
+  });
+  return { start: best, hits };
+}
+
+// When a GPU hold ends: a time today, else with its day ("Tue 1:30 AM")
+export function untilLabel(iso: string, now: number = Date.now(), timeZone?: string): string {
+  const day = (ms: number) => new Date(ms).toLocaleDateString('en-US', { timeZone });
+  const end = Date.parse(iso);
+  const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit', timeZone };
+  if (day(end) !== day(now)) options.weekday = 'short';
+  return new Date(end).toLocaleString('en-US', options);
+}
+
+// The values marked on a chart's y axis: round steps (about four) from the bottom to the top of
+// the range, so every label is the exact value of its grid line
+export function axisTicks(low: number, high: number): { values: number[]; step: number } {
+  if (!(high > low)) return { values: [low], step: 1 };
+  const step = niceCeil((high - low) / 4);
+  const values: number[] = [];
+  for (let v = Math.ceil(low / step - 1e-9) * step; v <= high + step * 1e-9; v += step) {
+    values.push(Number(v.toPrecision(12)));
+  }
+  return { values, step };
+}
+
+// An axis label: as many decimals as the step has (2.5 → 1, 0.25 → 2, 20 → 0)
+export function fmtTick(value: number, step: number, unit: string): string {
+  const decimals = Math.min(6, (String(Number(step.toPrecision(6))).split('.')[1] ?? '').length);
+  let number = value.toFixed(decimals);
+  if (Number(number) === 0) number = number.replace('-', '');
+  return unit === '%' || unit === '°C' || unit === '' ? `${number}${unit}` : `${number} ${unit}`;
+}
+
+// The point nearest a moment, in points sorted by start (null when there are none)
+export function nearestPoint(points: MachinePoint[], t: number): MachinePoint | null {
+  if (!points.length) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (Date.parse(points[mid].start) <= t) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(Date.parse(points[lo].start) - t) <= Math.abs(Date.parse(points[hi].start) - t) ? points[lo] : points[hi];
+}
+
+// The limits worth a dashed line on a chart: each rule that watches one of its sensors, once
+export function chartLimits(sensors: string[], rules: MachineRule[]): { over: number; label: string }[] {
+  const seen = new Set<number>();
+  const out: { over: number; label: string }[] = [];
+  for (const s of sensors) {
+    const rule = ruleFor(s, rules);
+    if (rule && !seen.has(rule.over)) {
+      seen.add(rule.over);
+      out.push({ over: rule.over, label: `alert over ${fmtValue(rule.over, rule.unit)}` });
+    }
+  }
+  return out;
+}
+
+// The lowest, average and highest of a series over the whole range, for its summary row
+export function summarize(points: MachinePoint[]): { min: number; avg: number; max: number } | null {
+  if (!points.length) return null;
+  return {
+    min: Math.min(...points.map(p => p.min)),
+    avg: points.reduce((sum, p) => sum + p.avg, 0) / points.length,
+    max: Math.max(...points.map(p => p.max)),
+  };
+}
+
+// Times along a chart's x axis: count + 1 evenly spaced moments from start to end
+export function timeTicks(startMs: number, endMs: number, count = 4): number[] {
+  if (!(endMs > startMs) || count < 1) return [startMs];
+  return Array.from({ length: count + 1 }, (_, i) => startMs + ((endMs - startMs) * i) / count);
+}
+
+// How a moment reads on a chart of this many hours: a time of day within a day, else a date
+export function timeLabel(ms: number, hours: number, timeZone?: string): string {
+  const d = new Date(ms);
+  if (hours <= 24) return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone });
+  if (hours <= 24 * 7) return d.toLocaleString('en-US', { weekday: 'short', hour: 'numeric', timeZone });
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone });
+}
