@@ -144,15 +144,17 @@ async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
     if req is None or req.level == "L1":
         await db.rollback()
         return None
-    action = (req.proposed_action or {}).get("action")
+    # Filed through /api/approvals, a request's action can be anything: only one of ours runs
+    proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
+    action = proposed.get("action")
     late = req.responded_at is not None and approvals.now() - req.responded_at > CARRY_OUT_WITHIN
-    if action not in ACTIONS or late:
+    if not isinstance(action, str) or action not in ACTIONS or late:
         logger.warning("%s not carried out: %s", rules.key(req.number),
                        "too late" if late else "not a Morpheus action")
         await approvals.record_outcome(db, req, "failed", "morpheus")
         return "failed"
     try:
-        await call("POST", "/actions", {"action": action, "value": req.proposed_action.get("value"),
+        await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
                                         "request": rules.key(req.number)}, transport=transport)
         outcome = "ok"
     except AgentError as e:

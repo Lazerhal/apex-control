@@ -41,6 +41,8 @@ BOARD_TEMPS = ("motherboard", "system", "mainboard")
 HOTSPOT = ("gpu hot spot", "hot spot", "gpu hotspot", "hotspot")
 DRIVE_TEMPS = ("temperature", "composite temperature", "temperature 1", "composite")
 MEMORY_LOAD = ("memory", "physical memory")
+# The maker part of an NVIDIA GPU's id, or its icon's name in older versions
+NVIDIA = ("gpu-nvidia", "nvidiagpu", "nvidia")
 
 _NUMBER = re.compile(r"^\s*(-?\d+(?:[.,]\d+)?)\s*(.*?)\s*$")
 MAX_BYTES = 4 * 1024 * 1024
@@ -97,11 +99,13 @@ def _kind_of(node: dict) -> str | None:
 
 
 def sensors(tree: dict) -> list[dict]:
-    """Every sensor in the tree, each with its hardware's kind and name, its type, its own name
-    and its value."""
+    """Every sensor in the tree, each with its hardware (kind, name, a key that tells two
+    pieces of hardware with the same name apart, and its maker's part of the id, e.g.
+    gpu-nvidia), its type, its own name and its value."""
     found = []
+    seen = [0]
 
-    def walk(node, hardware, kind, group):
+    def walk(node, hw, group):
         if not isinstance(node, dict):
             return
         children = node.get("Children") or []
@@ -109,24 +113,33 @@ def sensors(tree: dict) -> list[dict]:
         text = str(node.get("Text") or "")
         parsed = value_of(node.get("Value"))
         if not children and parsed is not None and (sensor_id or group):
-            sensor_kind = kind
-            if isinstance(sensor_id, str) and sensor_id.startswith("/"):
-                sensor_kind = ID_KINDS.get(sensor_id.split("/")[1].lower(), "other")
+            kind, key, maker = hw["kind"], hw["key"], hw["maker"]
+            if isinstance(sensor_id, str) and sensor_id.startswith("/") and sensor_id.count("/") >= 3:
+                # /nvme/0/temperature/0 belongs to the hardware /nvme/0
+                maker = sensor_id.split("/")[1].lower()
+                kind, key = ID_KINDS.get(maker, "other"), sensor_id.rsplit("/", 2)[0]
             sort = str(node.get("Type") or "").lower() or GROUP_TYPES.get(group) \
                 or UNIT_TYPES.get(parsed[1])
-            found.append({"hardware": hardware, "kind": sensor_kind, "type": sort,
-                          "name": text, "value": parsed[0], "unit": parsed[1]})
+            found.append({"hardware": hw["name"], "key": key, "maker": maker, "kind": kind,
+                          "type": sort, "name": text, "value": parsed[0], "unit": parsed[1]})
             return
         node_kind = _kind_of(node)
         # A fan chip under the motherboard is still the board
         if node_kind is not None and text.lower() not in GROUP_TYPES \
-                and not (kind == "board" and node_kind in ("board", "other")):
-            hardware, kind = text, node_kind
+                and not (hw["kind"] == "board" and node_kind in ("board", "other")):
+            seen[0] += 1
+            hardware_id = node.get("HardwareId")
+            if isinstance(hardware_id, str) and hardware_id.startswith("/"):
+                key, maker = hardware_id, hardware_id.split("/")[1].lower()
+            else:
+                icon = str(node.get("ImageURL") or "").rsplit("/", 1)[-1].split(".")[0].lower()
+                key, maker = f"#{seen[0]}", icon
+            hw = {"name": text, "kind": node_kind, "key": key, "maker": maker}
         next_group = text.lower() if text.lower() in GROUP_TYPES else group
         for child in children:
-            walk(child, hardware, kind, next_group)
+            walk(child, hw, next_group)
 
-    walk(tree, None, None, None)
+    walk(tree, {"name": None, "kind": None, "key": None, "maker": None}, None)
     return found
 
 
@@ -146,12 +159,13 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
     all_sensors = sensors(tree)
     out: dict[str, float] = {}
 
-    def of(kind, sort, hardware=None):
+    def of(kind, sort, key=None):
         return [s for s in all_sensors if s["kind"] == kind and s["type"] == sort
-                and (hardware is None or s["hardware"] == hardware)]
+                and (key is None or s["key"] == key)]
 
-    def first_hardware(kind):
-        return next((s["hardware"] for s in all_sensors if s["kind"] == kind), None)
+    def first_hardware(kind, makers=None):
+        return next((s["key"] for s in all_sensors if s["kind"] == kind
+                     and (makers is None or s["maker"] in makers)), None)
 
     cpu = first_hardware("cpu")
     if cpu is not None:
@@ -170,7 +184,8 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
         out["host.mem.used_pct"] = memory["value"]
     if board := _pick(of("board", "temperature"), BOARD_TEMPS):
         out["board.temp_c"] = board["value"]
-    gpu = first_hardware("gpu")
+    # gpu0 is NVIDIA's first GPU, as nvidia-smi in WSL counts them: never an integrated one
+    gpu = first_hardware("gpu", NVIDIA)
     if gpu is not None:
         if hotspot := _pick(of("gpu", "temperature", gpu), HOTSPOT):
             out["gpu0.hotspot_c"] = hotspot["value"]
@@ -188,14 +203,22 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
             n += 1
             name = f"fan.{base}_{n}.rpm"
         out[name] = fan["value"]
-    drives: list[str] = []
+    # Each drive by its own id, so two of the same model stay two (the second gets _2). Its
+    # letter comes from drive_letters, by its id (e.g. /nvme/1) or its name
+    drives: dict[str, str] = {}
     for drive in all_sensors:
-        if drive["kind"] == "drive" and drive["hardware"] not in drives:
-            drives.append(drive["hardware"])
-    for hardware in drives:
-        temp = _pick(of("drive", "temperature", hardware), DRIVE_TEMPS) \
-            or next(iter(of("drive", "temperature", hardware)), None)
-        part = drive_letters.get(str(hardware).lower()) or slug(str(hardware))
-        if temp is not None and part and f"drive.{part}.temp_c" not in out:
-            out[f"drive.{part}.temp_c"] = temp["value"]
+        if drive["kind"] == "drive" and drive["key"] not in drives:
+            drives[drive["key"]] = str(drive["hardware"])
+    for key, hardware in drives.items():
+        temps = of("drive", "temperature", key)
+        temp = _pick(temps, DRIVE_TEMPS) or next(iter(temps), None)
+        part = drive_letters.get(key.lower()) or drive_letters.get(hardware.lower()) \
+            or slug(hardware)
+        if temp is None or not part:
+            continue
+        name, n = f"drive.{part}.temp_c", 1
+        while name in out:
+            n += 1
+            name = f"drive.{part}_{n}.temp_c"
+        out[name] = temp["value"]
     return list(out.items())

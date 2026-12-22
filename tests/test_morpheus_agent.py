@@ -67,6 +67,7 @@ def test_the_example_settings_file_is_valid():
     ({"openrgb": {"host": "10.0.0.2"}}, "openrgb.host"),
     ({"games": ["notepad"]}, "games"),
     ({"listen_port": 80}, "listen_port"),
+    ({"readings_every_seconds": 600}, "GPU hold never runs out"),
     ({"listen_host": "localhost"}, "listen_host"),
     ({"allowed_clients": ["nowhere"]}, "allowed_clients"),
     ({"fan_control": {"exe": "x.exe", "configs": {"quiet": "C:/fan.txt"}}}, ".json"),
@@ -159,6 +160,38 @@ def test_every_reading_is_a_name_apex_takes():
     items = lhm.readings(NEW_TREE) + power.readings(power.UpsState(True, 80.0, 12.5))
     assert all(valid_name(name) and not OWN_SENSORS.match(name) for name, _ in items)
     assert len(readings_from(items, None, datetime.now(timezone.utc))) == len(items)
+
+
+def drive(n, name, temp):
+    return node(name, ImageURL="images_icon/nvme.png", HardwareId=f"/nvme/{n}", children=[
+        node("Temperatures", children=[
+            sensor("Composite Temperature", temp, f"/nvme/{n}/temperature/0", "Temperature")])])
+
+
+def gpu(hardware_id, name, icon, hotspot):
+    return node(name, ImageURL=f"images_icon/{icon}.png", HardwareId=hardware_id, children=[
+        node("Temperatures", children=[
+            sensor("GPU Hot Spot", hotspot, f"{hardware_id}/temperature/2", "Temperature")])])
+
+
+def test_two_drives_of_one_model_stay_two():
+    tree = node("Sensor", children=[node("PC", children=[
+        drive(0, "Samsung SSD 990 PRO 2TB", "41.0 °C"), drive(1, "Samsung SSD 990 PRO 2TB", "44.0 °C")])])
+    assert dict(lhm.readings(tree)) == {"drive.samsung_ssd_990_pro_2tb.temp_c": 41.0,
+                                        "drive.samsung_ssd_990_pro_2tb_2.temp_c": 44.0}
+    # A letter for each, by its id
+    assert dict(lhm.readings(tree, {"/nvme/0": "C", "/nvme/1": "D"})) == {
+        "drive.c.temp_c": 41.0, "drive.d.temp_c": 44.0}
+
+
+def test_gpu0_is_the_nvidia_card_not_an_integrated_one():
+    amd_first = node("Sensor", children=[node("PC", children=[
+        gpu("/gpu-amd/0", "AMD Radeon(TM) Graphics", "amd", "50.0 °C"),
+        gpu("/gpu-nvidia/0", "NVIDIA GeForce RTX 4090", "nvidia", "66.0 °C")])])
+    assert dict(lhm.readings(amd_first)) == {"gpu0.hotspot_c": 66.0}
+    only_amd = node("Sensor", children=[node("PC", children=[
+        gpu("/gpu-amd/0", "AMD Radeon(TM) Graphics", "amd", "50.0 °C")])])
+    assert lhm.readings(only_amd) == []
 
 
 OLD_TREE = node("Sensor", children=[node("PC", ImageURL="images_icon/computer.png", children=[
@@ -425,6 +458,19 @@ def test_anything_else_is_refused_and_logged(served, body, status):
     got, answer = send("POST", "/actions", body)
     assert got == status and "refused" in answer and commands.ran == []
     assert log[-1]["outcome"] == "refused"
+
+
+def test_one_approval_is_done_once(served):
+    send, log, commands = served
+    body = {"action": "power_plan", "value": "high_performance", "request": "A-7"}
+    assert send("POST", "/actions", body)[0] == 200
+    status, again = send("POST", "/actions", body)
+    assert status == 200 and again["repeated"] is True and again["done"] is True
+    assert commands.ran.count(("powercfg", "/setactive", HIGH)) == 1
+    assert log[-1]["reason"] == "already done: not run again"
+    # Another approval for the same change runs
+    assert send("POST", "/actions", {**body, "request": "A-8"})[0] == 200
+    assert commands.ran.count(("powercfg", "/setactive", HIGH)) == 2
 
 
 def test_a_failed_action_says_so(served):

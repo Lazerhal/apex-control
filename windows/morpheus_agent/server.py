@@ -14,6 +14,7 @@ import json
 import logging
 import socket
 import threading
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import VERSION
@@ -23,6 +24,8 @@ from .config import Config
 MAX_BODY = 4096
 # How long a request waits for the action before it. Then it gets 503, and APEX tries again
 LOCK_WAIT = 5
+# How many done approvals the agent remembers, so a repeated one is not run twice
+REMEMBERED = 200
 audit = logging.getLogger("morpheus.actions")
 logger = logging.getLogger("morpheus")
 
@@ -45,6 +48,8 @@ def allowed_client(address: str, allowed: tuple[str, ...]) -> bool:
 
 def make_server(cfg: Config, runner: Runner) -> ThreadingHTTPServer:
     lock = threading.Lock()
+    # The last actions done, by APEX's approval (request): one approval is done once
+    done: OrderedDict = OrderedDict()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "apex-morpheus"
@@ -117,8 +122,23 @@ def make_server(cfg: Config, runner: Runner) -> ThreadingHTTPServer:
             if not lock.acquire(timeout=LOCK_WAIT):
                 self._record("failed", action, value, request, "another action is still running")
                 return self._answer(503, {"failed": "another action is still running"})
+            # The same approval again (APEX missed the answer and asks once more): the answer it
+            # missed, not the action a second time, which could undo a later one
+            # (A UPS read is always read anew)
+            seen = (str(request), action, json.dumps(value)) \
+                if request and action != "ups_status" else None
+            if seen is not None and seen in done:
+                result = done[seen]
+                lock.release()
+                self._record("done", action, value, request, "already done: not run again")
+                return self._answer(200, {"action": action, "value": value, **result,
+                                          "repeated": True})
             try:
                 result = runner.run(plan)
+                if seen is not None:
+                    done[seen] = result
+                    while len(done) > REMEMBERED:
+                        done.popitem(last=False)
             except Failed as e:
                 self._record("failed", action, value, request, str(e))
                 return self._answer(502, {"failed": str(e)})

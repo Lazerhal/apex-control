@@ -1,6 +1,7 @@
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
@@ -119,8 +120,15 @@ class Settings(BaseSettings):
     @classmethod
     def morpheus_url_is_an_address(cls, value: str) -> str:
         value = value.strip().rstrip("/")
-        if not value.startswith(("http://", "https://")) or "@" in value:
-            raise ValueError("MORPHEUS_URL must be an http:// address, e.g. http://127.0.0.1:8766")
+        problem = "MORPHEUS_URL must be an http:// address, e.g. http://127.0.0.1:8766"
+        try:
+            parts = urlsplit(value)
+            parts.port  # a port that is not a number raises here, not on the first call
+        except ValueError:
+            raise ValueError(problem) from None
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc \
+                or parts.path or parts.query or parts.fragment:
+            raise ValueError(problem)
         return value
 
     @field_validator("apex_timezone")

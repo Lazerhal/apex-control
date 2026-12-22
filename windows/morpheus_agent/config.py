@@ -13,6 +13,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 MIN_KEY_LENGTH = 32
+# The gaming hold lasts 3 minutes (presence.HOLD_MINUTES) and is renewed every round: this
+# leaves room for a slow round and one missed call
+MAX_ROUND_WITH_GAMES = 75
 GUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # A name APEX may send for a power plan, a fan config or an RGB profile
 CHOICE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$")
@@ -163,6 +166,12 @@ def parse(raw: dict, key: str) -> Config:
     fan_exe = fan.get("exe", "")
     if fan_configs and (not isinstance(fan_exe, str) or not fan_exe.lower().endswith(".exe")):
         raise ConfigError("fan_control.exe must be the full path of FanControl.exe")
+    games = _strings(raw.get("games", []), "games", GAME)
+    every = _int(raw, "readings_every_seconds", 60, 15, 600)
+    if games and every > MAX_ROUND_WITH_GAMES:
+        # The gaming hold lasts 3 minutes and is renewed each round: a longer gap lets it run out
+        raise ConfigError(f"with games listed, readings_every_seconds may be at most "
+                          f"{MAX_ROUND_WITH_GAMES}, so the GPU hold never runs out mid-game")
     rgb_host = rgb.get("host", "127.0.0.1")
     if not isinstance(rgb_host, str) or not _is_local(rgb_host):
         raise ConfigError("openrgb.host must be this PC (127.0.0.1)")
@@ -172,7 +181,7 @@ def parse(raw: dict, key: str) -> Config:
         listen_host=listen_host,
         listen_port=_int(raw, "listen_port", 8766, 1024, 65535),
         allowed_clients=clients,
-        readings_every_seconds=_int(raw, "readings_every_seconds", 60, 15, 600),
+        readings_every_seconds=every,
         lhm_url=_url(raw.get("lhm_url", "http://127.0.0.1:8085/data.json"), "lhm_url",
                      local_only=True),
         drive_letters={k: v.lower() for k, v in letters.items()},
@@ -185,7 +194,7 @@ def parse(raw: dict, key: str) -> Config:
         openrgb_host=rgb_host,
         openrgb_port=_int(rgb, "port", 6742, 1, 65535),
         openrgb_profiles=_strings(rgb.get("profiles", []), "openrgb.profiles", CHOICE),
-        games=tuple(g.lower() for g in _strings(raw.get("games", []), "games", GAME)),
+        games=tuple(g.lower() for g in games),
         log_dir=raw.get("log_dir", "") if isinstance(raw.get("log_dir", ""), str) else "",
     )
 

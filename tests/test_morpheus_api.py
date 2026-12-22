@@ -116,8 +116,10 @@ def test_the_agent_s_key_must_be_its_own():
         Settings(apex_morpheus_key="m" * 40, apex_owner_bot_key="m" * 40)
     with pytest.raises(ValidationError, match="APEX_MORPHEUS_KEY must be at least 32"):
         Settings(apex_morpheus_key="short")
-    with pytest.raises(ValidationError, match="MORPHEUS_URL"):
-        Settings(morpheus_url="127.0.0.1:8766")
+    for bad in ("127.0.0.1:8766", "http://127.0.0.1:bad", "http://:8766", "http://h/path",
+                "http://user@127.0.0.1:8766", "ftp://127.0.0.1"):
+        with pytest.raises(ValidationError, match="MORPHEUS_URL"):
+            Settings(morpheus_url=bad)
     assert Settings(morpheus_url="http://127.0.0.1:8766/").morpheus_url == "http://127.0.0.1:8766"
 
 
@@ -192,6 +194,23 @@ async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db
     assert await db.fetchval("select outcome from approval_requests") == "failed"
     assert await db.fetchval("select level from action_levels where type = 'machine.control'") == "L1"
     assert any("machine.control" in m and "L1" in m for m in told)
+
+
+async def test_a_malformed_request_from_the_generic_route_fails_and_blocks_nothing(client, agent,
+                                                                                   db):
+    res = await client.post("/api/approvals", json={
+        "type": "machine.control", "title": "odd", "description": "odd", "requested_by": "test",
+        "proposed_action": {"action": ["power_plan"]}})
+    assert res.status_code == 201, res.text
+    await approve(client, res.json()["key"])
+    good = (await client.post("/api/machine/actions",
+                              json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, good)
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        counts = await morpheus.carry_out_approved(session)
+    assert (counts["failed"], counts["ok"]) == (1, 1)
+    assert [c[3]["action"] for c in agent.calls] == ["rgb_profile"]
 
 
 async def test_a_busy_agent_is_tried_again_not_failed(client, agent, db):
