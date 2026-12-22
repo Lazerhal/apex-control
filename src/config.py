@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
 MIN_SECRET_LENGTH = 32
+# Where WSL 2's NAT network puts the Windows host (MORPHEUS_URL)
+WSL_NAT = ipaddress.ip_network("172.16.0.0/12")
 
 class Settings(BaseSettings):
     database_url: str
@@ -131,15 +133,17 @@ class Settings(BaseSettings):
                 or parts.path or parts.query or parts.fragment or parts.port is None:
             raise ValueError(problem)
         # The agent only ever runs on this PC: Windows' own loopback (WSL mirrored networking)
-        # or the Windows host's private address on the WSL network (NAT). Anything else would
-        # send the Morpheus key off the machine
+        # or the Windows host's address on WSL's own NAT network, which WSL takes from
+        # 172.16.0.0/12. A home-network address (192.168.x, 10.x) could be another device, and
+        # would send it the Morpheus key
         if parts.hostname != "localhost":
             try:
                 host = ipaddress.ip_address(parts.hostname)
             except ValueError:
                 raise ValueError(f"{problem}: the host must be localhost or an IP address") from None
-            if not (host.is_loopback or host.is_private) or host.is_unspecified:
-                raise ValueError(f"{problem}: the host must be a loopback or private address")
+            if not (host.is_loopback or host in WSL_NAT):
+                raise ValueError(f"{problem}: the host must be 127.0.0.1, or the Windows host's "
+                                 "address on WSL's network (172.16.0.0/12)")
         return value
 
     @field_validator("apex_timezone")

@@ -95,7 +95,8 @@ async def ask_agent(data: MorpheusActionIn, request: Request,
                     db: AsyncSession = Depends(get_db)):
     """Asks the Windows agent for one action. It is filed as an approval request
     (machine.control, L2: Hunter approves it) and carried out within a minute of the approval.
-    The agent itself refuses a value its settings don't list, and the request then fails."""
+    A value the agent's settings don't list (its /health choices) is refused here, 422, before
+    anything is filed; while the agent doesn't answer, nothing is filed (503)."""
     if not morpheus.configured():
         raise HTTPException(status_code=409, detail="APEX_MORPHEUS_KEY is not set: the Windows "
                                                     "agent isn't set up")

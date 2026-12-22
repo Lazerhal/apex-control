@@ -109,6 +109,20 @@ async def status(transport: httpx.AsyncBaseTransport | None = None) -> dict[str,
             "choices": data.get("choices"), "error": None}
 
 
+def value_problem(choices: Any, action: str, value: Any) -> str | None:
+    """Why the agent would refuse this value, by the choices its /health lists; None when it
+    would take it, or when it lists nothing for the action (an older agent: it still checks)."""
+    allowed = choices.get(action) if isinstance(choices, dict) else None
+    if isinstance(allowed, list):
+        if value not in allowed:
+            return f"{action} must be one of: {', '.join(map(str, allowed)) or 'none set'}"
+    elif isinstance(allowed, dict) and action == "display_timeout":
+        low, high = allowed.get("min", 0), allowed.get("max")
+        if not isinstance(value, int) or value < low or (isinstance(high, int) and value > high):
+            return f"display_timeout must be {low} to {high} minutes"
+    return None
+
+
 def describe(action: str, value: Any) -> str:
     return f"{ACTIONS[action]}: {value}" if value is not None else ACTIONS[action]
 
@@ -121,6 +135,16 @@ async def request(db: AsyncSession, action: str, value: Any, *, requested_by: st
     from src import approvals
     if action not in ACTIONS:
         raise ValueError(f"not a Morpheus action: {action}")
+    # A value the agent's settings don't allow would be refused, fail the request and drop
+    # machine.control to L1, which stops every later one: refused here instead, before filing.
+    # A scheduled change is filed even while the agent is down, and waits for it
+    state = await status(transport=transport)
+    if state["reachable"]:
+        if problem := value_problem(state["choices"], action, value):
+            raise approvals.Refused(422, problem)
+    elif not scheduled:
+        raise approvals.Refused(503, "Morpheus isn't answering, so APEX can't check that value "
+                                     f"against its settings: {state['error']}")
     kind = SCHEDULED_KIND if scheduled else KIND
     text = describe(action, value)
     req = await approvals.create(

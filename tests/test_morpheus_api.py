@@ -30,17 +30,20 @@ class FakeAgent:
 
     def __init__(self, status=200, answer=None, down=False):
         self.calls, self.status, self.answer, self.down = [], status, answer, down
-        self.timeouts = []
+        self.timeouts, self.health = [], []  # health: the /health calls, kept apart from calls
+        self.choices = {"power_plan": ["balanced"], "display_timeout": {"min": 0, "max": 240},
+                        "fan_config": ["Quiet"], "rgb_profile": ["Off"], "ups_status": None}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("refused", request=request)
         body = json.loads(request.content) if request.content else None
-        self.calls.append((request.method, request.url.path, request.headers.get("X-Morpheus-Key"),
-                           body))
+        call = (request.method, request.url.path, request.headers.get("X-Morpheus-Key"), body)
         if request.url.path == "/health":
+            self.health.append(call)
             return httpx.Response(200, json={"ok": True, "version": "1.0.0",
-                                             "choices": {"power_plan": ["balanced"]}})
+                                             "choices": self.choices})
+        self.calls.append(call)
         return httpx.Response(self.status, json=self.answer or {"action": body["action"],
                                                                 "done": True})
 
@@ -120,7 +123,8 @@ def test_the_agent_s_key_must_be_its_own():
         Settings(apex_morpheus_key="short")
     for bad in ("127.0.0.1:8766", "http://127.0.0.1:bad", "http://:8766", "http://h/path",
                 "http://user@127.0.0.1:8766", "ftp://127.0.0.1", "http://127.0.0.1",
-                "http://8.8.8.8:8766", "http://example.com:8766", "http://0.0.0.0:8766"):
+                "http://8.8.8.8:8766", "http://example.com:8766", "http://0.0.0.0:8766",
+                "http://192.168.1.20:8766", "http://10.0.0.5:8766"):
         with pytest.raises(ValidationError, match="MORPHEUS_URL"):
             Settings(morpheus_url=bad)
     assert Settings(morpheus_url="http://127.0.0.1:8766/").morpheus_url == "http://127.0.0.1:8766"
@@ -135,9 +139,9 @@ async def test_the_status_says_whether_the_agent_answers(client, agent):
     res = await client.get("/api/machine/agent")
     assert res.status_code == 200
     assert res.json() == {"configured": True, "reachable": True, "version": "1.0.0",
-                          "actions": morpheus.ACTIONS, "choices": {"power_plan": ["balanced"]},
+                          "actions": morpheus.ACTIONS, "choices": agent.choices,
                           "error": None}
-    assert agent.calls[0][:3] == ("GET", "/health", MORPHEUS_KEY)
+    assert agent.health[0][:3] == ("GET", "/health", MORPHEUS_KEY)
     # A stalled host ties up a status check for seconds, not an action's minute
     assert agent.timeouts == [morpheus.HEALTH_TIMEOUT] and morpheus.HEALTH_TIMEOUT.read <= 5
     agent.down = True
@@ -164,6 +168,25 @@ async def test_without_the_key_apex_never_calls_the_agent(client, agent, monkeyp
 async def test_a_bad_action_is_refused(client, agent, body):
     assert (await client.post("/api/machine/actions", json=body)).status_code == 422
     assert agent.calls == []
+
+
+@pytest.mark.parametrize("body", [
+    {"action": "power_plan", "value": "turbo"},
+    {"action": "display_timeout", "value": 300},
+    {"action": "rgb_profile", "value": "Rainbow"},
+])
+async def test_a_value_the_agent_would_refuse_is_never_filed(client, agent, db, body):
+    """Filed, it would fail and drop machine.control to L1, and every later request with it."""
+    res = await client.post("/api/machine/actions", json=body)
+    assert res.status_code == 422 and "must be" in res.json()["detail"]
+    assert agent.calls == [] and await db.fetchval("select count(*) from approval_requests") == 0
+
+
+async def test_while_the_agent_is_down_nothing_is_filed_by_hand(client, agent, db):
+    agent.down = True
+    res = await client.post("/api/machine/actions", json={"action": "rgb_profile", "value": "Off"})
+    assert res.status_code == 503 and "isn't answering" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from approval_requests") == 0
 
 
 async def approve(client, key):
@@ -217,9 +240,11 @@ async def test_while_the_agent_works_no_row_is_locked_and_no_other_round_runs_it
 
 
 async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db, told):
-    agent.status, agent.answer = 403, {"refused": "power_plan must be one of: balanced"}
+    # The agent listed turbo when it was filed, then its settings changed and it refuses it
+    agent.choices["power_plan"] = ["balanced", "turbo"]
     key = (await client.post("/api/machine/actions",
                              json={"action": "power_plan", "value": "turbo"})).json()["key"]
+    agent.status, agent.answer = 403, {"refused": "power_plan must be one of: balanced"}
     await approve(client, key)
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
@@ -273,9 +298,9 @@ async def test_an_l4_request_survives_an_agent_that_is_down(agent, db):
 
 
 async def test_an_agent_that_is_down_is_waited_for_then_too_late_fails(client, agent, db):
-    agent.down = True
     key = (await client.post("/api/machine/actions",
                              json={"action": "display_timeout", "value": 10})).json()["key"]
+    agent.down = True
     await approve(client, key)
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
