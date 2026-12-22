@@ -2,6 +2,7 @@
 import pytest
 
 from src import grok_auto_review as auto
+from src import grok_review as gr
 from src.config import get_settings
 from src.grok_review import ReviewError
 from tests.test_grok_review import INIT, SHA, pull
@@ -139,12 +140,43 @@ async def test_the_count_itself_can_take_a_run_past_its_start_window(fakes, monk
 
 async def test_a_review_that_was_not_logged_still_counts(fakes, monkeypatch, fresh, db):
     use(monkeypatch, fresh, grok_reviews_per_day=2)
+    monkeypatch.setattr(gr, "_unlogged", {})
+
+    async def not_stored(*args, **kwargs):
+        return False
+    monkeypatch.setattr(gr, "log_run", not_stored)
+    fakes.github(open=[listed(number=39)])
+    clock = Clock()
+    assert await run_twice(clock)  # reached Grok, its run was not stored
+    assert await db.fetchval("select count(*) from model_runs where task_type = 'grok.review'") == 0
+    assert gr.unlogged_today() == 1
+    # Counted in later runs too: one more, then the day's limit
+    for commit in ("d" * 40, "e" * 40):
+        fakes.github(pull(headRefOid=commit), open=[listed(commit=commit)])
+        clock.now += 1
+        await run_twice(clock)
+    assert gr.unlogged_today() == 2
+    assert [call[2] for call in fakes.gh_calls if call[:2] == ["pr", "comment"]] == ["39", "39"]
+
+
+async def test_a_failure_before_grok_does_not_count(fakes, monkeypatch, fresh, db):
+    use(monkeypatch, fresh, grok_reviews_per_day=1)
+    monkeypatch.setattr(gr, "_unlogged", {})
     fakes.github(open=[listed(number=n) for n in (39, 40, 41)])
     clock = Clock()
-    fake = FakeReview(clock, failing={40})  # logs no runs, like a review whose log failed
+    fake = FakeReview(clock, failing={39, 40})  # e.g. the PR moved on: Grok never asked
     monkeypatch.setattr(auto, "review", fake)
-    assert await run_twice(clock) == ["https://github.com/x/pull/39#c"]
-    assert fake.numbers == [39, 40]  # the failure may have reached Grok: 2 of 2
+    assert await run_twice(clock) == ["https://github.com/x/pull/41#c"]
+
+
+async def test_every_pr_given_up_on_is_named(fakes, monkeypatch):
+    fakes.github(open=[listed(number=39), listed(number=41)])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(clock, failing={39, 41}))
+    assert await run_twice(clock) == []
+    clock.now += SETTLE
+    with pytest.raises(ReviewError, match=r"PR #39 .*; PR #41 "):
+        await auto.review_new_commits(clock)
 
 
 def test_the_job_outlasts_the_longest_last_review():

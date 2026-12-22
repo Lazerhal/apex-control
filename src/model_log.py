@@ -55,9 +55,10 @@ async def _store(run: ModelRun, session_factory, project_key: str | None) -> Non
         await session.commit()
 
 
-async def log_run(run: ModelRun, session_factory=None, project_key: str | None = None) -> None:
-    """Stores the run. Never raises: an answer is not lost because its log is.
-    session_factory defaults to the app's sessions; project_key is for who has no project_id."""
+async def log_run(run: ModelRun, session_factory=None, project_key: str | None = None) -> bool:
+    """Stores the run. Never raises: an answer is not lost because its log is. Returns whether it
+    was stored. session_factory defaults to the app's sessions; project_key is for who has no
+    project_id."""
     name = run.model
     try:
         if session_factory is None:
@@ -67,3 +68,5 @@ async def log_run(run: ModelRun, session_factory=None, project_key: str | None =
         # Without details if it is about the settings: they would show the settings themselves
         logger.error("Failed to log a call to %s (%s)", name, type(e).__name__,
                      exc_info=not isinstance(e, ValidationError))
+        return False
+    return True

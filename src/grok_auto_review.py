@@ -10,7 +10,8 @@ commit whose review fails is tried again on a later run, TRIES times in all, and
 still get theirs; the last failure fails the job, so the supervisor reports it.
 
 At most GROK_REVIEWS_PER_DAY reviews a day (counted in model_runs since midnight in
-APEX_TIMEZONE, hand runs included) protect the Grok plan. GROK_AUTO_REVIEW=false turns it off.
+APEX_TIMEZONE, hand runs included, plus this process's reviews that reached Grok but could not be
+logged) protect the Grok plan. GROK_AUTO_REVIEW=false turns it off.
 What has been seen and tried is kept in memory only: after a restart a commit waits once more,
 and may be tried twice more.
 """
@@ -104,21 +105,15 @@ async def review_new_commits(now=time.monotonic) -> list[str]:
                 and _tries.get(seen, 0) < TRIES):
             due.append(pr)
     urls: list[str] = []
-    final: ReviewError | None = None
-    # Today's logged reviews at the first look, and the reviews this run has asked for since
-    counted: int | None = None
-    asked = 0
+    final: list[str] = []  # the PRs whose last try failed
     for pr in due:
         number, commit = pr["number"], pr["headRefOid"]
         seen = (number, commit)
         if await has_review(number, commit):
             _reviewed.add(seen)
             continue
-        logged = await reviews_today()
-        if counted is None or logged < counted:  # the first look, or a new day began
-            counted, asked = logged, 0
-        # A review whose run could not be logged still counts
-        if (done := max(logged, counted + asked)) >= settings.grok_reviews_per_day:
+        # A review that reached Grok but could not be logged still counts
+        if (done := await reviews_today() + gr.unlogged_today()) >= settings.grok_reviews_per_day:
             logger.info("Grok reviews: %s today, the most for a day; the rest wait for tomorrow", done)
             break
         if now() - started >= START_WITHIN_SECONDS:  # after the count, which takes a moment too
@@ -133,16 +128,15 @@ async def review_new_commits(now=time.monotonic) -> list[str]:
             _reviewed.add(seen)
             continue
         except ReviewError as e:
-            asked += 1  # it may have reached Grok
             logger.warning("Grok review of PR #%s at %s failed (try %s of %s): %s",
                            number, commit[:7], _tries[seen], TRIES, e)
             if _tries[seen] >= TRIES:
-                final = final or e
+                final.append(f"PR #{number} at {commit[:7]}: {e}")
             continue  # the PRs after it still get theirs
-        asked += 1
         _reviewed.add(seen)
         logger.info("Grok reviewed PR #%s at %s: %s", number, commit[:7], url)
         urls.append(url)
-    if final is not None:
-        raise final
+    if final:
+        # Every PR that is given up on is named, so the supervisor reports them all
+        raise ReviewError("; ".join(final))
     return urls
