@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
@@ -258,8 +258,12 @@ def _steps(proposed: dict) -> list[dict] | None:
 async def last_mode(db: AsyncSession) -> dict[str, Any]:
     """The mode last switched to with success, and a mode request still waiting, if any. A
     single action asked for since (machine.control) can have changed part of it."""
-    mode_requests = select(ApprovalRequest).where(ApprovalRequest.type.in_(KINDS),
-                                                  ApprovalRequest.proposed_action.has_key("mode"))
+    # Only one of the four modes by name: a request filed through the generic route can hold
+    # anything under "mode" (a list, a number), and is never one of these
+    mode_requests = select(ApprovalRequest).where(
+        ApprovalRequest.type.in_(KINDS),
+        func.jsonb_typeof(ApprovalRequest.proposed_action["mode"]) == "string",
+        ApprovalRequest.proposed_action["mode"].astext.in_(tuple(MODES)))
     done = (await db.scalars(mode_requests.where(ApprovalRequest.outcome == "ok")
                              .order_by(ApprovalRequest.outcome_at.desc()).limit(1))).first()
     # An L1 request is only a suggestion: APEX never carries it out, so it waits for nothing

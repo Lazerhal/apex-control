@@ -43,6 +43,7 @@ import {
   timeLabel,
   timeTicks,
   untilLabel,
+  waitingWords,
   yDomain,
 } from '@/lib/machine';
 
@@ -120,9 +121,14 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
   // Set at once, before the next render: a double click files one request, not two
   const askingNow = useRef(false);
 
-  const load = useCallback(() => apiFetch('/api/machine/modes')
-    .then((modes: MachineModes) => { setState(modes); setError(null); })
-    .catch(e => { console.error(e); setError('The machine modes could not be loaded.'); }), []);
+  // Only the newest load may set the section: an older one that answers late is dropped
+  const latestLoad = useRef(0);
+  const load = useCallback(() => {
+    const id = ++latestLoad.current;
+    return apiFetch('/api/machine/modes')
+      .then((modes: MachineModes) => { if (id === latestLoad.current) { setState(modes); setError(null); } })
+      .catch(e => { console.error(e); if (id === latestLoad.current) setError('The machine modes could not be loaded.'); });
+  }, []);
 
   useEffect(() => { load(); }, [load, loadedAt]);
 
@@ -153,7 +159,7 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
             {state.current
               ? <>Last switched to <b>{state.current.label}</b> ({state.current.key}{state.current.at ? `, ${ago(state.current.at, loadedAt)}` : ''})</>
               : 'No mode switched to yet.'}
-            {state.waiting && <> · <b>{state.waiting.label}</b> {state.waiting.status === 'pending' ? 'waits for your OK' : 'is being switched to'} ({state.waiting.key})</>}
+            {state.waiting && <> · <b>{state.waiting.label}</b> {waitingWords(state.waiting.status)} ({state.waiting.key})</>}
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '12px' }}>
             {state.modes.map(mode => {

@@ -307,6 +307,11 @@ describe('machine modes', () => {
     assert.match(l1, /only a suggestion \(L1\)/);
     assert.doesNotMatch(l1, /runs within/);
   });
+  test('says what a waiting request waits for', () => {
+    assert.equal(m.waitingWords('pending'), 'waits for your OK');
+    assert.equal(m.waitingWords('awaiting_confirm'), 'waits for your confirm code');
+    assert.equal(m.waitingWords('approved'), 'is being switched to');
+  });
   test('has a label for every action a mode may use', () => {
     // The steps modes.py may build: never the raw action name on the page
     for (const action of ['power_plan', 'display_timeout', 'fan_config', 'rgb_profile']) {

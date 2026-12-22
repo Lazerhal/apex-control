@@ -262,6 +262,18 @@ async def test_a_mode_with_other_steps_from_the_generic_route_does_not_run(clien
     assert agent.posted() == []
 
 
+@pytest.mark.parametrize("mode", [["normal"], 5, "turbo", None])
+async def test_an_odd_mode_from_the_generic_route_never_breaks_the_modes_page(client, agent,
+                                                                             mode):
+    res = await client.post("/api/approvals", json={
+        "type": "machine.mode", "title": "odd", "description": "odd", "requested_by": "test",
+        "proposed_action": {"mode": mode}})
+    assert res.status_code == 201, res.text
+    state = await client.get("/api/machine/modes")
+    assert state.status_code == 200, state.text
+    assert (state.json()["current"], state.json()["waiting"]) == (None, None)
+
+
 async def test_a_scheduled_mode_runs_at_once(agent, db):
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:

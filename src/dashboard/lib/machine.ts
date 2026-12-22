@@ -84,6 +84,13 @@ export function stepLabel(step: MachineMode['steps'][number]): string {
   return step.action;
 }
 
+// What a waiting mode request waits for, by its status
+export function waitingWords(status: string): string {
+  if (status === 'pending') return 'waits for your OK';
+  if (status === 'awaiting_confirm') return 'waits for your confirm code';
+  return 'is being switched to';
+}
+
 // The line shown after asking for a mode, from the API's answer
 export function modeFiledNote(label: string, filed: ModeFiled): string {
   if (filed.status === 'approved') {
