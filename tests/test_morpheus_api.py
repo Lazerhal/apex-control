@@ -117,10 +117,14 @@ def test_the_agent_s_key_must_be_its_own():
     with pytest.raises(ValidationError, match="APEX_MORPHEUS_KEY must be at least 32"):
         Settings(apex_morpheus_key="short")
     for bad in ("127.0.0.1:8766", "http://127.0.0.1:bad", "http://:8766", "http://h/path",
-                "http://user@127.0.0.1:8766", "ftp://127.0.0.1"):
+                "http://user@127.0.0.1:8766", "ftp://127.0.0.1", "http://127.0.0.1",
+                "http://8.8.8.8:8766", "http://example.com:8766", "http://0.0.0.0:8766"):
         with pytest.raises(ValidationError, match="MORPHEUS_URL"):
             Settings(morpheus_url=bad)
     assert Settings(morpheus_url="http://127.0.0.1:8766/").morpheus_url == "http://127.0.0.1:8766"
+    # WSL's NAT network reaches the Windows host on a private address
+    for good in ("http://172.24.16.1:8766", "http://localhost:8766", "http://[::1]:8766"):
+        assert Settings(morpheus_url=good).morpheus_url == good
 
 
 # ── Status and actions ────────────────────────────────────────────
@@ -181,6 +185,31 @@ async def test_an_action_waits_for_hunter_then_runs_once(client, agent, db):
                             {"action": "power_plan", "value": "balanced", "request": filed["key"]})]
     row = await db.fetchrow("select type, outcome, outcome_by from approval_requests")
     assert tuple(row) == ("machine.control", "ok", "morpheus")
+
+
+async def test_while_the_agent_works_no_row_is_locked_and_no_other_round_runs_it(client, agent, db,
+                                                                                  monkeypatch):
+    key = (await client.post("/api/machine/actions",
+                             json={"action": "rgb_profile", "value": "Off"})).json()["key"]
+    await approve(client, key)
+    from src.db.session import AsyncSessionLocal
+    request_id = await db.fetchval("select id from approval_requests")
+    seen = {}
+    real = morpheus.call
+
+    async def slow_call(method, path, body=None, transport=None):
+        # Hunter's /approve or /deny on this row must not wait on the agent
+        seen["locked"] = await db.fetchval(
+            "select id from approval_requests where id = $1 for update skip locked",
+            request_id) is None
+        async with AsyncSessionLocal() as other:
+            seen["other round"] = await morpheus.carry_out(other, request_id)
+        return await real(method, path, body, transport)
+    monkeypatch.setattr(morpheus, "call", slow_call)
+    async with AsyncSessionLocal() as session:
+        assert await morpheus.carry_out(session, request_id) == "ok"
+    assert seen == {"locked": False, "other round": None}
+    assert len(agent.calls) == 1
 
 
 async def test_a_refusal_fails_the_request_and_drops_its_level(client, agent, db, told):

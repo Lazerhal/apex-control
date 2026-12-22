@@ -15,11 +15,12 @@ drops the type back a level. When the agent can't be reached the request waits f
 round, and fails once CARRY_OUT_WITHIN has passed.
 """
 import logging
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
@@ -131,18 +132,54 @@ async def request(db: AsyncSession, action: str, value: Any, *, requested_by: st
     return req
 
 
-async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
-    """Carries out one approved request that has no outcome yet, holding its row so no other
-    round does it too. Returns its outcome, or None when it was not carried out now."""
+@asynccontextmanager
+async def _claimed(db: AsyncSession, request_id):
+    """Whether this round may carry the request out: an advisory lock on a connection of its own,
+    outside any transaction, so no row stays locked and no connection sits in a transaction
+    while the agent works. A lost connection gives the lock up by itself."""
+    key = {"key": f"morpheus:{request_id}"}
+    async with db.bind.connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        got = bool(await conn.scalar(text("SELECT pg_try_advisory_lock(hashtext(:key))"), key))
+        try:
+            yield got
+        finally:
+            if got:
+                await conn.execute(text("SELECT pg_advisory_unlock(hashtext(:key))"), key)
+
+
+def _open(request_id):
+    return (select(ApprovalRequest)
+            .where(ApprovalRequest.id == request_id, ApprovalRequest.type.in_(KINDS),
+                   ApprovalRequest.status == "approved", ApprovalRequest.outcome.is_(None)))
+
+
+async def _record(db: AsyncSession, request_id, outcome: str) -> str | None:
+    """Stores the outcome, the row held only for that: unless Hunter or anyone else gave it one
+    meanwhile."""
     from src import approvals
-    req = (await db.execute(
-        select(ApprovalRequest).where(ApprovalRequest.id == request_id,
-                                      ApprovalRequest.type.in_(KINDS),
-                                      ApprovalRequest.status == "approved",
-                                      ApprovalRequest.outcome.is_(None))
-        .with_for_update(skip_locked=True))).scalar_one_or_none()
-    if req is None or req.level == "L1":
+    req = (await db.execute(_open(request_id).with_for_update())).scalar_one_or_none()
+    if req is None:
         await db.rollback()
+        return None
+    await approvals.record_outcome(db, req, outcome, "morpheus")
+    return outcome
+
+
+async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
+    """Carries out one approved request that has no outcome yet, claimed so no other round does
+    it too. Returns its outcome, or None when it was not carried out now."""
+    async with _claimed(db, request_id) as got:
+        if not got:
+            return None
+        return await _carry_out(db, request_id, transport)
+
+
+async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
+    from src import approvals
+    req = (await db.execute(_open(request_id))).scalar_one_or_none()
+    await db.commit()  # nothing held while the agent works
+    if req is None or req.level == "L1":
         return None
     # Filed through /api/approvals, a request's action can be anything: only one of ours runs
     proposed = req.proposed_action if isinstance(req.proposed_action, dict) else {}
@@ -151,8 +188,7 @@ async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
     if not isinstance(action, str) or action not in ACTIONS or late:
         logger.warning("%s not carried out: %s", rules.key(req.number),
                        "too late" if late else "not a Morpheus action")
-        await approvals.record_outcome(db, req, "failed", "morpheus")
-        return "failed"
+        return await _record(db, request_id, "failed")
     try:
         await call("POST", "/actions", {"action": action, "value": proposed.get("value"),
                                         "request": rules.key(req.number)}, transport=transport)
@@ -160,13 +196,11 @@ async def carry_out(db: AsyncSession, request_id, transport=None) -> str | None:
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", rules.key(req.number), e)
-        await db.rollback()
         return None
     except AgentRefused as e:
         logger.warning("%s failed: %s", rules.key(req.number), e)
         outcome = "failed"
-    await approvals.record_outcome(db, req, outcome, "morpheus")
-    return outcome
+    return await _record(db, request_id, outcome)
 
 
 async def _cli(args) -> int:

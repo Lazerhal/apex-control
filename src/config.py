@@ -2,6 +2,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 from urllib.parse import urlsplit
+import ipaddress
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
 
@@ -127,8 +128,18 @@ class Settings(BaseSettings):
         except ValueError:
             raise ValueError(problem) from None
         if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc \
-                or parts.path or parts.query or parts.fragment:
+                or parts.path or parts.query or parts.fragment or parts.port is None:
             raise ValueError(problem)
+        # The agent only ever runs on this PC: Windows' own loopback (WSL mirrored networking)
+        # or the Windows host's private address on the WSL network (NAT). Anything else would
+        # send the Morpheus key off the machine
+        if parts.hostname != "localhost":
+            try:
+                host = ipaddress.ip_address(parts.hostname)
+            except ValueError:
+                raise ValueError(f"{problem}: the host must be localhost or an IP address") from None
+            if not (host.is_loopback or host.is_private) or host.is_unspecified:
+                raise ValueError(f"{problem}: the host must be a loopback or private address")
         return value
 
     @field_validator("apex_timezone")

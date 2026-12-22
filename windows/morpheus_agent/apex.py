@@ -4,19 +4,63 @@ key opens only these two routes: APEX refuses it everywhere else.
     POST /api/machine/readings     the readings, about once a minute
     PUT  /api/gpu/holds/morpheus   the gaming hold, while a game runs
 """
+import http.client
+import io
 import json
+import socket
+import threading
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
+# Each read waits at most TIMEOUT; the whole call, connect to last byte, at most DEADLINE. A
+# socket timeout alone resets on every read, so an answer that trickles in could last forever
 TIMEOUT = 10
+DEADLINE = 10
+MAX_ANSWER = 1024 * 1024
 
 
 class ApexError(Exception):
     pass
 
 
+def _cut(conn: http.client.HTTPConnection) -> None:
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)  # wakes a read blocked in another thread
+        except OSError:
+            pass
+
+
+def bounded_open(request: urllib.request.Request, timeout: float):
+    """urlopen, but over in DEADLINE seconds whatever the server does. Returns the answer's
+    body; raises HTTPError for a status of 400 or more, OSError when cut off."""
+    parts = urlsplit(request.full_url)
+    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = kind(parts.hostname, parts.port, timeout=timeout)
+    timer = threading.Timer(DEADLINE, _cut, args=(conn,))
+    timer.daemon = True
+    timer.start()
+    try:
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        conn.request(request.get_method(), path, body=request.data,
+                     headers=dict(request.header_items()))
+        res = conn.getresponse()
+        data = res.read(MAX_ANSWER)
+        status, reason, headers = res.status, res.reason, res.headers
+    except http.client.HTTPException as e:
+        raise OSError(f"cut off ({type(e).__name__})") from None
+    finally:
+        timer.cancel()
+        conn.close()
+    if status >= 400:
+        raise urllib.error.HTTPError(request.full_url, status, reason, headers, io.BytesIO(data))
+    return io.BytesIO(data)
+
+
 class Apex:
-    def __init__(self, url: str, key: str, opener=urllib.request.urlopen):
+    def __init__(self, url: str, key: str, opener=bounded_open):
         self.url, self._key, self._open = url.rstrip("/"), key, opener
 
     def __repr__(self) -> str:

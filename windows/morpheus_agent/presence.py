@@ -15,10 +15,8 @@ HOLD_MINUTES = 3
 # seconds and APEX's 10, a renewal after one failed call still comes well before 3 minutes
 EVERY_SECONDS = 30
 TASKLIST_SECONDS = 20
-# The longest a renewal waits for APEX in all (the call runs in its own thread), and how many
-# stalled calls may hang at once before no new one is started
-CALL_SECONDS = 15
-MAX_STALLED_CALLS = 3
+# The longest a renewal waits for APEX in all (apex.DEADLINE: the call is cut off then)
+CALL_SECONDS = 10
 
 
 def running_programs() -> set[str] | None:
