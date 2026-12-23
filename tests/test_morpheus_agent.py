@@ -4,9 +4,12 @@ Windows: the commands, OpenRGB and APEX are stand-ins."""
 import io
 import json
 import logging
+import os
 import socket
 import struct
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -283,7 +286,8 @@ def test_a_tasklist_that_writes_utf16_still_shows_the_game(monkeypatch):
 # ── The allowlist ─────────────────────────────────────────────────
 
 @pytest.mark.parametrize("action,value,reason", [
-    ("shutdown", None, "not an allowed action"),
+    ("shutdown", None, r"turned off in this agent's settings \(allow_shutdown\)"),
+    ("reboot", None, r"turned off in this agent's settings \(allow_reboot\)"),
     ("powercfg /h off", None, "not an allowed action"),
     ("power_plan", "ultimate", "power_plan must be one of"),
     ("power_plan", BALANCED, "power_plan must be one of"),  # a GUID is not a name in the list
@@ -315,9 +319,12 @@ def test_plans_come_from_the_settings_not_from_apex(cfg):
 class Commands:
     def __init__(self, active=HIGH, code=0):
         self.ran, self.active, self.code, self.fail_on = [], active, code, None
+        self.stall_on = None  # a command with this argument never finishes
 
     def __call__(self, argv, timeout=20):
         self.ran.append(argv)
+        if self.stall_on and self.stall_on in argv:
+            raise actions.TimedOut(f"{argv[0]} did not finish in {timeout} seconds")
         if self.fail_on and self.fail_on in argv:
             return 1, "denied"
         if argv[1] == "/getactivescheme":
@@ -343,16 +350,204 @@ def test_a_power_plan_is_switched_and_checked(cfg):
 
 def test_fan_control_and_openrgb(cfg, tmp_path):
     started, loaded = [], []
-    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (None, "still running"),
-                            openrgb=loaded.append, ups=lambda: power.UpsState(False, 100.0, 30.0))
-    assert runner.run(actions.check(cfg, "fan_config", "quiet")) == {"done": True,
-                                                                    "note": "still running"}
+    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (0, ""),
+                            openrgb=loaded.append, ups=lambda: power.UpsState(False, 100.0, 30.0),
+                            running=lambda: {"fancontrol.exe", "explorer.exe"})
+    assert runner.run(actions.check(cfg, "fan_config", "quiet")) == {"done": True}
     assert runner.run(actions.check(cfg, "rgb_profile", "Off")) == {"done": True}
     assert loaded == ["Off"] and started[0][-1].endswith("Quiet.json")
     assert runner.run(actions.check(cfg, "ups_status", None))["ups"]["on_battery"] is False
     (tmp_path / "Quiet.json").unlink()
     with pytest.raises(actions.Failed, match="is not there"):
         runner.run(actions.check(cfg, "fan_config", "quiet"))
+
+
+def test_shutdown_and_reboot_are_off_unless_the_settings_turn_them_on(tmp_path):
+    off = config.parse(settings(tmp_path), KEY)
+    assert (off.allow_shutdown, off.allow_reboot, off.shutdown_delay_seconds) == (False, False, 60)
+    assert "shutdown" not in actions.choices(off) and "reboot" not in actions.choices(off)
+    on = config.parse(settings(tmp_path, allow_shutdown=True, shutdown_delay_seconds=120), KEY)
+    assert actions.choices(on)["shutdown"] is None and "reboot" not in actions.choices(on)
+    plan = actions.check(on, "shutdown", None)
+    assert plan.argv[0].lower().endswith(r"system32\shutdown.exe") or plan.argv[0].endswith(
+        "System32/shutdown.exe")
+    assert plan.argv[1:] == ("/s", "/t", "120", "/c", actions.REQUEST_COMMENT, "/f", "/d",
+                             "p:0:0")
+    # The comments hold nothing shutdown.exe could take for a switch (/a would abort), and the
+    # UPS's own shutdown keeps its own
+    for comment in (actions.REQUEST_COMMENT, actions.SHUTDOWN_COMMENT):
+        assert "/" not in comment and "-" not in comment
+    assert actions.REQUEST_COMMENT != actions.SHUTDOWN_COMMENT
+    with pytest.raises(actions.Refused, match="allow_reboot"):
+        actions.check(on, "reboot", None)
+    with pytest.raises(actions.Refused, match="takes no value"):
+        actions.check(on, "shutdown", 0)
+    both = config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY)
+    assert actions.check(both, "reboot", None).argv[1:4] == ("/r", "/t", "60")
+
+
+def test_shutdown_exe_is_windows_own_never_whatever_path_finds(monkeypatch, tmp_path):
+    # Another shutdown.exe first on PATH is never the one run
+    fake = tmp_path / "shutdown.exe"
+    fake.write_text("not Windows' own")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("SystemRoot", r"D:\Win")
+    expected = os.path.join(r"D:\Win", "System32", "shutdown.exe")
+    assert actions.shutdown_exe() == expected
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True), KEY)
+    plan = actions.check(cfg, "shutdown", None)
+    assert plan.argv[0] == expected and str(tmp_path) not in plan.argv[0]
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"allow_shutdown": "yes"}, "allow_shutdown must be true or false"),
+    ({"allow_reboot": 1}, "allow_reboot must be true or false"),
+    ({"shutdown_delay_seconds": 5}, "shutdown_delay_seconds must be a whole number from 60"),
+    ({"shutdown_delay_seconds": 30}, "shutdown_delay_seconds must be a whole number from 60"),
+    ({"shutdown_delay_seconds": 601}, "shutdown_delay_seconds"),
+])
+def test_bad_shutdown_settings_are_refused(tmp_path, change, message):
+    with pytest.raises(config.ConfigError, match=message):
+        config.parse({**settings(tmp_path), **change}, KEY)
+
+
+def test_a_shutdown_is_scheduled_and_answered_before_the_pc_goes_down(tmp_path):
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY)
+    commands = Commands()
+    runner = actions.Runner(cfg, command=commands)
+    assert runner.run(actions.check(cfg, "reboot", None)) == {"done": True, "in_seconds": 60}
+    assert commands.ran[0][1:3] == ("/r", "/t")
+    # Another one already scheduled is not this one's failure, and this one wasn't added
+    with pytest.raises(actions.NotAdded, match="wasn't added"):
+        actions.Runner(cfg, command=Commands(code=actions.ALREADY_SCHEDULED)).run(
+            actions.check(cfg, "shutdown", None))
+    with pytest.raises(actions.Failed, match="shutdown.exe ended with 5"):
+        actions.Runner(cfg, command=Commands(code=5)).run(actions.check(cfg, "shutdown", None))
+
+
+def test_a_shutdown_exe_that_never_answers_is_unsure_not_failed(tmp_path):
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True), KEY)
+
+    def stalls(argv, timeout=20):
+        raise actions.TimedOut("shutdown.exe did not finish in 20 seconds")
+    with pytest.raises(actions.Unsure, match="may or may not be scheduled"):
+        actions.Runner(cfg, command=stalls).run(actions.check(cfg, "shutdown", None))
+    # Anything else that times out stays a plain failure
+    with pytest.raises(actions.Failed):
+        actions.Runner(cfg, command=stalls).run(actions.check(cfg, "display_timeout", 5))
+
+
+def test_a_real_shutdown_exe_timeout_reaches_the_runner_as_unsure(tmp_path, monkeypatch):
+    import subprocess
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY)
+
+    def stalls(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+    monkeypatch.setattr(actions.subprocess, "run", stalls)
+    for action in ("shutdown", "reboot"):
+        with pytest.raises(actions.Unsure, match="did not finish in 20 seconds"):
+            actions.Runner(cfg).run(actions.check(cfg, action, None))
+    # Through run_command itself, a timeout is still a Failed for every other action
+    with pytest.raises(actions.TimedOut):
+        actions.run_command(("powercfg", "/list"))
+
+
+def test_a_shutdown_windows_already_had_answers_not_added_and_is_never_run_again(power_served):
+    send, log, commands = power_served
+    commands.code = actions.ALREADY_SCHEDULED
+    body = {"action": "reboot", "request": "A-6"}
+    status, answer = send("POST", "/actions", body)
+    assert status == 409 and answer["not_added"] is True and "wasn't added" in answer["refused"]
+    assert log[-1]["outcome"] == "not_added"
+    # A repeat gets the same answer, never a second shutdown.exe that could then add it
+    commands.code = 0
+    status, again = send("POST", "/actions", body)
+    assert status == 409 and again["not_added"] is True and again["repeated"] is True
+    assert len(commands.ran) == 1
+
+
+def test_an_unsure_shutdown_answers_500_and_is_never_run_again(power_served):
+    send, log, commands = power_served
+    commands.stall_on = "/s"
+    body = {"action": "shutdown", "request": "A-5"}
+    status, answer = send("POST", "/actions", body)
+    assert status == 500 and "may or may not be scheduled" in answer["failed"]
+    assert log[-1]["outcome"] == "unsure"
+    # Kept as started: a repeat is refused (409, unknown to APEX), never a second shutdown.exe
+    status, _ = send("POST", "/actions", body)
+    assert status == 409 and len(commands.ran) == 1
+
+
+def test_a_fan_config_switches_only_the_fan_control_already_running(cfg):
+    started = []
+    # Not running at the desktop: nothing is started (it would run unseen, in the service's session)
+    runner = actions.Runner(cfg, start=lambda argv: started.append(argv) or (0, ""),
+                            running=lambda: {"explorer.exe"})
+    with pytest.raises(actions.Failed, match="isn't running"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+    assert started == []
+    # A launch that stays up became a copy of its own: stopped, and the switch failed
+    runner = actions.Runner(cfg, start=lambda argv: (None, "kept running, so it was stopped"),
+                            running=lambda: {"fancontrol.exe"})
+    with pytest.raises(actions.Failed, match="copy of its own") as failed:
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+    assert "start it again" not in str(failed.value)
+    # Had that copy taken over from the desktop one, stopping it left none: Hunter is told
+    seen = iter([{"fancontrol.exe"}, {"explorer.exe"}])
+    runner = actions.Runner(cfg, start=lambda argv: (None, "kept running, so it was stopped"),
+                            running=lambda: next(seen))
+    with pytest.raises(actions.Failed, match="isn't running now, so start it again"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+    with pytest.raises(actions.Failed, match="ended with 3"):
+        actions.Runner(cfg, start=lambda argv: (3, ""), running=lambda: {"fancontrol.exe"}).run(
+            actions.check(cfg, "fan_config", "quiet"))
+    # tasklist failed: not knowing isn't "not running", so the switch is tried
+    assert actions.Runner(cfg, start=lambda argv: (0, ""), running=lambda: None).run(
+        actions.check(cfg, "fan_config", "quiet")) == {"done": True}
+
+
+def test_only_a_fan_control_at_a_desktop_counts():
+    listing = ('"System Idle Process","0","Services","0","8 K"\r\n'
+               '"FanControl.exe","4120","Services","0","90,112 K"\r\n'
+               '"explorer.exe","5016","Console","1","120,004 K"\r\n')
+    # The copy in session 0 (the service's own) is left out, and names are lower case
+    assert actions.desktop_programs(listing) == {"explorer.exe"}
+    assert actions.desktop_programs(listing.replace('","4120","Services","0"',
+                                                    '","4120","Console","1"')) == {
+        "fancontrol.exe", "explorer.exe"}
+
+
+def test_a_hand_over_with_no_fan_control_left_is_no_switch(cfg):
+    seen = iter([{"fancontrol.exe"}, {"explorer.exe"}])
+    runner = actions.Runner(cfg, start=lambda argv: (0, ""), running=lambda: next(seen))
+    with pytest.raises(actions.Failed, match="isn't running at your desktop any more"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+
+
+def test_a_launch_that_keeps_running_is_stopped():
+    started = time.monotonic()
+    code, note = actions.start_command((sys.executable, "-c", "import time; time.sleep(30)"),
+                                       wait=0.5)
+    assert code is None and "stopped" in note and time.monotonic() - started < 10
+    assert actions.start_command((sys.executable, "-c", "pass"), wait=10) == (0, "")
+
+
+def test_a_launch_that_cannot_be_stopped_says_so(monkeypatch):
+    import subprocess
+
+    class Stuck:
+        def __init__(self, *a, **kw):
+            self.killed = False
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("FanControl.exe", timeout)
+
+        def kill(self):
+            self.killed = True
+    monkeypatch.setattr(actions.subprocess, "Popen", Stuck)
+    code, note = actions.start_command(("FanControl.exe", "-c", "x.json"), wait=0)
+    assert code is None and "couldn't be stopped" in note and "Task Manager" in note
 
 
 def test_a_command_that_is_not_there_fails_cleanly():
@@ -458,6 +653,16 @@ class Recorder(logging.Handler):
 
 @pytest.fixture
 def served(cfg):
+    yield from serve(cfg)
+
+
+@pytest.fixture
+def power_served(tmp_path):
+    """The same, with shutdown and reboot turned on in the settings."""
+    yield from serve(config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY))
+
+
+def serve(cfg):
     """The agent's server on a free port, with stand-ins for the commands. Yields a function
     that sends a request and returns (status, body), and the actions log."""
     commands = Commands()
@@ -550,6 +755,42 @@ def test_anything_else_is_refused_and_logged(served, body, status):
     got, answer = send("POST", "/actions", body)
     assert got == status and "refused" in answer and commands.ran == []
     assert log[-1]["outcome"] == "refused"
+
+
+def test_health_lists_shutdown_only_once_turned_on(served, power_served):
+    assert "shutdown" not in served[0]("GET", "/health")[1]["choices"]
+    choices = power_served[0]("GET", "/health")[1]["choices"]
+    assert choices["shutdown"] is None and choices["reboot"] is None
+
+
+@pytest.mark.parametrize("request_key", [None, "", "B-3", "A-0", "A-1; x", 7])
+def test_a_shutdown_without_its_approval_is_refused(power_served, request_key):
+    send, log, commands = power_served
+    body = {"action": "shutdown"} if request_key is None else {"action": "shutdown",
+                                                               "request": request_key}
+    status, answer = send("POST", "/actions", body)
+    assert status == 422 and "APEX approval" in answer["refused"] and commands.ran == []
+    assert log[-1]["outcome"] == "refused"
+
+
+def test_a_shutdown_runs_once_for_its_approval(power_served):
+    send, log, commands = power_served
+    body = {"action": "reboot", "request": "A-41"}
+    status, answer = send("POST", "/actions", body)
+    assert status == 200 and answer == {"action": "reboot", "value": None, "done": True,
+                                        "in_seconds": 60}
+    assert len(commands.ran) == 1 and commands.ran[0][1] == "/r"
+    # Asked again for the same approval (APEX missed the answer, or the PC came back up): the
+    # answer again, never a second restart
+    status, again = send("POST", "/actions", body)
+    assert status == 200 and again["repeated"] is True and len(commands.ran) == 1
+    assert log[-1]["reason"] == "already done: not run again"
+
+
+def test_a_shutdown_the_settings_turn_off_is_refused_with_its_approval(served):
+    send, _, commands = served
+    status, answer = send("POST", "/actions", {"action": "shutdown", "request": "A-3"})
+    assert status == 422 and "allow_shutdown" in answer["refused"] and commands.ran == []
 
 
 def test_one_approval_is_done_once(served):

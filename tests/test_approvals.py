@@ -620,13 +620,26 @@ async def test_moving_up_needs_a_clean_record_and_hunter(client, anon, db, told)
     assert (await file(client, kind))["level"] == "L3"
 
 
-@pytest.mark.parametrize("kind", ["money", "secrets.rotate", "deploy.apx", "outreach.email",
-                                  "machine.shutdown", "machine.reboot"])
-async def test_fixed_types_never_move_up(client, db, kind):
+@pytest.mark.parametrize("kind,why", [
+    ("money", "does not let it move up"), ("secrets.rotate", "does not let it move up"),
+    ("deploy.apx", "does not let it move up"), ("outreach.email", "does not let it move up"),
+    # Shutdown and restart come back from L1 only, to L3: never past their table level
+    ("machine.shutdown", "never higher"), ("machine.reboot", "never higher")])
+async def test_fixed_types_never_move_up(client, db, kind, why):
     await db.execute("insert into action_levels (type, level, clean_runs) values ($1, $2, 50)",
                      kind, rules.table_level(kind))
     res = await client.post(f"{URL}/levels/{kind}/promote")
+    assert res.status_code == 409 and why in res.json()["detail"]
+    assert await db.fetchval("select level from action_levels where type = $1", kind) \
+        == rules.table_level(kind)
+
+
+@pytest.mark.parametrize("kind", ["money", "deploy.apx"])
+async def test_other_fixed_types_stay_at_l1_after_a_failure(client, db, kind):
+    await db.execute("insert into action_levels (type, level) values ($1, 'L1')", kind)
+    res = await client.post(f"{URL}/levels/{kind}/promote")
     assert res.status_code == 409 and "does not let it move up" in res.json()["detail"]
+    assert await db.fetchval("select level from action_levels where type = $1", kind) == "L1"
 
 
 async def test_never_types_cannot_be_promoted(client):

@@ -823,15 +823,29 @@ class MachineModeIn(RequestModel):
     mode: Literal["normal", "quiet_build", "covert_sleep", "high_performance"]
     reason: Optional[str] = Field(default=None, max_length=300)
 
+class MachinePowerIn(RequestModel):
+    """Shut the PC down or restart it: one approval request (machine.shutdown or machine.reboot,
+    L3: Hunter approves, then confirms the code)."""
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["shutdown", "reboot"]
+    reason: Optional[str] = Field(default=None, max_length=300)
+
 class MachineModeStep(BaseModel):
     action: str
     value: Optional[Union[StrictStr, StrictInt]] = None
+
+class MachineModeExtra(MachineModeStep):
+    """A mode's fan or light step. set_up: whether the agent's settings list it (it runs with
+    the mode only then); None while the agent isn't answering."""
+    set_up: Optional[bool] = None
 
 class MachineModeItem(BaseModel):
     name: str
     label: str
     about: str
     steps: list[MachineModeStep]
+    extras: list[MachineModeExtra] = []
 
 class MachineModeRequest(BaseModel):
     mode: str
@@ -843,6 +857,7 @@ class MachineModeRequest(BaseModel):
 class MachineModes(BaseModel):
     """The modes, the one last switched to with success, and a mode request still waiting."""
     modes: list[MachineModeItem]
+    agent_reachable: bool = False
     current: Optional[MachineModeRequest] = None
     waiting: Optional[MachineModeRequest] = None
 

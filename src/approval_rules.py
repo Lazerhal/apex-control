@@ -18,7 +18,8 @@ Some actions are never done at any level (NEVER): filing one is refused.
 A type's level moves: every outcome the requester reports counts. After PROMOTE_AFTER clean runs
 in a row Austin offers to move it up one level, which only Hunter can do (/promote). A failure,
 or Hunter correcting the result, drops it back one level at once, and Austin says so. Types in
-FIXED never move up.
+FIXED never move up, except that those in BACK_FROM_L1, dropped to L1, may be brought back to
+the master plan's level by Hunter (/promote), and never higher.
 
 Only the owner decides: a person signed in to the dashboard as APEX_DASHBOARD_USERNAME, or Austin
 passing on a message from TELEGRAM_OWNER_CHAT_ID. The database enforces the lists with CHECK
@@ -91,6 +92,10 @@ FIXED = ("money", "secrets", "deploy", "outreach",
          # The UPS power-loss shutdown is the one automatic shutdown
          "machine.shutdown", "machine.reboot")
 
+# Fixed types that, dropped to L1 by a failure, Hunter may bring back to the master plan's
+# level with /promote (L3, with its confirm code), and never higher (his word, Dec 23)
+BACK_FROM_L1 = ("machine.shutdown", "machine.reboot")
+
 # Clean runs in a row before Austin offers to move a type up a level
 PROMOTE_AFTER = 20
 
@@ -142,6 +147,11 @@ def table_level(kind: str) -> str:
 
 def is_fixed(kind: str) -> bool:
     return _entry(kind, {name: True for name in FIXED}) is not None
+
+
+def back_from_l1(kind: str) -> bool:
+    """A fixed type Hunter may bring back from L1 to its table level, and no higher."""
+    return _entry(kind, {name: True for name in BACK_FROM_L1}) is not None
 
 
 # How much each level asks of Hunter, least first: nothing, an OK, an OK and a confirm code,

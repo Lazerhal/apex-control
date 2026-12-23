@@ -491,7 +491,7 @@ async def test_an_error_inside_the_agent_is_unsure_not_counted(client, agent, db
     async with AsyncSessionLocal() as session:
         assert (await morpheus.carry_out_approved(session))["failed"] == 1
     assert await db.fetchval("select outcome_by from approval_requests") == "morpheus (not counted)"
-    assert any("cut short" in m for m in told)
+    assert any("couldn't say that it was done" in m and "the agent hit an error" in m for m in told)
 
 
 async def test_an_action_cut_short_by_a_restart_is_not_counted_and_not_run_again(client, agent,
@@ -573,6 +573,10 @@ def test_the_actions_job_is_scheduled():
 
 def test_apex_s_list_is_the_agent_s_list():
     from windows.morpheus_agent.actions import ALLOWED
-    assert set(morpheus.ACTIONS) | set(morpheus.FLOW_ACTIONS) == set(ALLOWED)
-    # The UPS flow's shutdown is never one that can be asked for by hand
+    # Shutdown and restart are their own types (machine.shutdown, machine.reboot), and the UPS
+    # flow's shutdown is never one that can be asked for by hand: neither is machine.control's
+    assert set(morpheus.ACTIONS) | set(morpheus.POWER_ACTIONS) | set(morpheus.FLOW_ACTIONS) \
+        == set(ALLOWED)
+    assert not set(morpheus.ACTIONS) & set(morpheus.POWER_ACTIONS)
     assert not set(morpheus.ACTIONS) & set(morpheus.FLOW_ACTIONS)
+    assert not set(morpheus.POWER_ACTIONS) & set(morpheus.FLOW_ACTIONS)

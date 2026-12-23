@@ -76,6 +76,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/gpu clear — let GPU work go on\n"
         "/mode — the machine modes and the last one switched to\n"
         "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)\n"
+        "/shutdown [reason] — shut the PC down (you approve, then confirm a code)\n"
+        "/reboot [reason] — restart the PC (you approve, then confirm a code)\n"
         "/ups — the UPS, a power outage and the last power events\n"
         "/ups cancel — stop the safe shutdown after a power loss\n"
         "/scout <question> — research a question on the web\n"
@@ -811,6 +813,55 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(str(e))
         return
     await message.reply_text(mode_filed_reply(mode.label, filed))
+
+
+# /shutdown and /reboot: (API action, what it does in a few words, its type)
+POWER_COMMANDS = {"shutdown": ("shutdown", "shut the PC down", "machine.shutdown"),
+                  "reboot": ("reboot", "restart the PC", "machine.reboot")}
+
+
+def power_filed_reply(command: str, filed: dict) -> str:
+    _, what, kind = POWER_COMMANDS[command]
+    key = filed["key"]
+    if filed["level"] == "L1":
+        # After a failure the type drops to L1, where APEX only suggests and never acts. Only
+        # Hunter brings it back, to L3 and never higher (approval_rules.BACK_FROM_L1)
+        return (f"{key} is only a suggestion (L1): {kind} dropped to L1 after a failure, so APEX "
+                f"won't {what}. Do it at the PC yourself, or bring it back to L3 with "
+                f"/promote {kind} and ask again.")
+    return (f"Asked to {what}: {key} (L3). To go ahead, /approve {key}, then send the /confirm "
+            f"line it gives you within 60 seconds. APEX then sends it to the Windows agent at a "
+            f"once-a-minute round, after any older approved request. If APEX hasn't sent it 5 "
+            f"minutes after the confirm, it drops it. Windows gives its notice before it goes. "
+            f"/reject {key} drops it.")
+
+
+async def ask_power(update: Update, command: str):
+    message = update.effective_message
+    if is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    body = {"action": POWER_COMMANDS[command][0]}
+    if len(parts) == 2 and parts[1].strip():
+        body["reason"] = one_line(parts[1], 300)
+    try:
+        filed = await api_json("POST", "/api/machine/power", f"ask to {POWER_COMMANDS[command][1]}",
+                               owner=True, json=body)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(power_filed_reply(command, filed))
+
+
+@owner_only
+async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ask_power(update, "shutdown")
+
+
+@owner_only
+async def cmd_reboot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ask_power(update, "reboot")
 
 
 UPS_USAGE = ("Usage:\n/ups — the UPS, the outage going on and the last power events\n"
@@ -1795,6 +1846,8 @@ COMMANDS = {
     "resume": (cmd_resume, True),
     "gpu": (cmd_gpu, True),
     "mode": (cmd_mode, True),
+    "shutdown": (cmd_shutdown, True),
+    "reboot": (cmd_reboot, True),
     "ups": (cmd_ups, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
