@@ -443,7 +443,12 @@ async def test_a_1_30_run_waiting_on_a_switch_run_that_did_nothing_does_the_nigh
         mode, started, slow_work, sent):
     await night_batch.start_in_covert()  # the switch is seen...
     mode.covert, mode.delay = False, 0.05  # ...and is gone by the time its run reads the mode
-    at_1_30 = asyncio.create_task(night_batch.run_night_batch())
+    for _ in range(200):
+        if night_batch.running():
+            break
+        await asyncio.sleep(0.005)
+    assert night_batch.running()
+    at_1_30 = asyncio.create_task(night_batch.run_night_batch())  # waits on it
     await asyncio.wait_for(at_1_30, 5)
     await asyncio.gather(*night_batch._background)
     assert started == ["night-batch"] and slow_work["runs"] == 1
