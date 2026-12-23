@@ -312,7 +312,10 @@ records, then goes on from the very page the last one stopped at (the source's p
 stored with the window it read; if going on from it fails, the next run starts on the day the
 last read got to), until the year is read whole. Later reads
 go back 7 days for Stripe, which dates refunds and disputes itself, and 95 days for Gumroad, past
-the Costs page's longest window, so a refund marked on an older sale still shows there. A Gumroad
+the Costs page's longest window, so a refund marked on an older sale still shows there. If the
+PC was off longer than that, or the last recent read was cut short, the read goes back further,
+to a day before the last read that got everything to the newest record, so no gap is left. A
+Stripe row with no reporting category is counted as not readable, never as a payout. A Gumroad
 refund marked on a sale more than 95 days old is not picked up, so `GET /api/costs?days=` past 95
 can count such a sale in full. After each read every stored record of that key gets
 its project again from `LEDGER_STRIPE_KEYS` and `LEDGER_GUMROAD_PRODUCTS` as they are now, so a

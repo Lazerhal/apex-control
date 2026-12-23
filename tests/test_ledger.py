@@ -86,7 +86,9 @@ async def test_stripe_skips_rows_it_cannot_read_and_keeps_the_rest():
     bad = [txn(9, net="10.00"), txn(8, net=True), txn(7, currency="US"), {"id": "nope"},
            txn(6, amount=10**13), "text", txn(5, created=None),
            # A time past the year 9999: no datetime holds it, so the row is skipped
-           txn(4, created=253402300800)]
+           txn(4, created=253402300800),
+           # No category: a sale cannot be told from a payout, so it is counted as not readable
+           txn(3, reporting_category=None), txn(2, reporting_category="")]
     source = Source({"has_more": False, "data": [*bad, txn(1)]})
     async with source.client() as client:
         found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
@@ -323,6 +325,31 @@ async def test_sync_saves_records_by_project_and_reads_again_without_doubling(ke
         "select amount_minor from income_records where external_id = 'txn_0002'") == 1200
     assert (await db.fetchrow("select backfilled_at from income_sources where account = 'DCL'")
             )["backfilled_at"] == NOW
+
+
+async def test_a_pc_off_for_weeks_reads_back_to_its_last_whole_read(keys, client, db,
+                                                                   monkeypatch):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await run_sync(Source({"has_more": False, "data": []}))
+    assert (await db.fetchrow("select read_through from income_sources"))["read_through"] == NOW
+    # Thirty days later, past Stripe's 7-day lookback: the read goes back to a day before
+    later = NOW + timedelta(days=30)
+    source = Source({"has_more": True, "data": [txn(1)]})
+    monkeypatch.setattr(stripe, "MAX_PAGES", 1)
+    [outcome] = await run_sync(source, later)
+    assert source.requests[0].url.params["created[gte]"] == str(
+        int((NOW - timedelta(days=1)).timestamp()))
+    # That read was cut short: the next one goes back as far again, so nothing is skipped
+    assert outcome.ok and "before the oldest of its recent records" in outcome.error
+    assert (await db.fetchrow("select read_through from income_sources"))["read_through"] == NOW
+    monkeypatch.setattr(stripe, "MAX_PAGES", 200)
+    even_later = later + timedelta(hours=1)
+    source = Source({"has_more": False, "data": [txn(1)]})
+    await run_sync(source, even_later)
+    assert source.requests[0].url.params["created[gte]"] == str(
+        int((NOW - timedelta(days=1)).timestamp()))
+    assert (await db.fetchrow("select read_through from income_sources"))["read_through"] \
+        == even_later
 
 
 async def test_gumroad_refund_row_goes_when_the_mark_goes(keys, client, db):

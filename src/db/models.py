@@ -723,6 +723,9 @@ class IncomeSource(Base):
     # the window it read (ISO times, until may be null) and the source's page cursor (a Stripe
     # transaction id or a Gumroad page key; no key). Null: go on from backfill_until's day
     backfill_resume = Column(JSONB(none_as_null=True))  # None is SQL null, not JSON null
+    # When a read last got everything from its window to the newest record: the next recent
+    # read goes back to there (a day before), however long the PC was off
+    read_through = Column(DateTime(timezone=True))
 
     __table_args__ = (
         CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_sources_source"),

@@ -27,10 +27,15 @@ def record(account: str, txn) -> Record | None:
     ValueError for one it cannot read."""
     if not isinstance(txn, dict):
         raise ValueError("not an object")
-    kind = STRIPE_CATEGORIES.get(txn.get("reporting_category"))
+    category = txn.get("reporting_category")
     txn_id = txn.get("id")
     if not isinstance(txn_id, str) or not TXN_ID.fullmatch(txn_id):
         raise ValueError("no id")
+    # With no category Ledger cannot tell a sale from a payout: the row is counted as not
+    # readable, so the page says so, rather than quietly left out
+    if not isinstance(category, str) or not category:
+        raise ValueError("no reporting category")
+    kind = STRIPE_CATEGORIES.get(category)
     if kind is None:
         return None
     amount, fee, net = (plain_int(txn.get(k)) for k in ("amount", "fee", "net"))

@@ -170,7 +170,8 @@ def failed(state: IncomeSource | None) -> str | None:
 async def _save_state(session, account: Account, now: datetime, *, ok: bool,
                       error: str | None, read: int | None = None,
                       long_read: Read | None = None,
-                      long_window: Window | None = None) -> IncomeSource:
+                      long_window: Window | None = None,
+                      newest_whole: bool = False) -> IncomeSource:
     """Notes how a read went; returns the state as it was before, detached from the session.
     long_read: the year-back read, if this run made one, and long_window what it read (also
     when it failed). Whole, it finishes the backfill; cut short, it notes how far back it got
@@ -181,6 +182,8 @@ async def _save_state(session, account: Account, now: datetime, *, ok: bool,
     state.last_run_at, state.last_error = now, error
     if ok:
         state.last_ok_at, state.last_read = now, read
+        if newest_whole:
+            state.read_through = now
         if long_read is not None and not long_read.truncated:
             state.backfilled_at, state.backfill_until = state.backfilled_at or now, None
             state.backfill_resume = None
@@ -260,8 +263,14 @@ async def _save_records(session, account: Account, read: Read) -> None:
 
 
 def _windows(account: Account, state: IncomeSource | None, now: datetime) -> list[Window]:
-    """What to read this time."""
-    recent = Window(now - timedelta(days=LOOKBACK_DAYS[account.source]))
+    """What to read this time. The recent read goes back its source's lookback, or further, to
+    a day before the last read that got everything to the newest record: a PC off for a week,
+    or a recent read cut short, leaves no gap."""
+    since = now - timedelta(days=LOOKBACK_DAYS[account.source])
+    if state is not None and state.read_through is not None:
+        since = max(now - timedelta(days=BACKFILL_DAYS),
+                    min(since, state.read_through - timedelta(days=1)))
+    recent = Window(since)
     if state is not None and state.backfilled_at:
         return [recent]
     if (resume := _resume(state)) is not None:
@@ -308,8 +317,13 @@ async def _read(account: Account, client, windows: list[Window],
         if window.year_back:
             long_read = part
             merged.truncated = part.truncated
+            # The first year-back read starts at the newest record: whatever it did not get is
+            # the backfill's to read, not the recent read's
+            merged.newest_whole = merged.newest_whole or (window.until is None
+                                                          and window.cursor is None)
         else:
             merged.recent_cut_short = part.truncated
+            merged.newest_whole = not part.truncated
     merged.sales_seen = frozenset(seen)
     return merged, long_read, long_window
 
@@ -338,7 +352,8 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
                 await _remap(session, account)
             before = failed(await _save_state(
                 session, account, now, ok=outcome.ok, error=outcome.error, read=outcome.read,
-                long_read=long_read, long_window=long_window))
+                long_read=long_read, long_window=long_window,
+                newest_whole=outcome.ok and read.newest_whole))
     # Told once a failure starts or changes, and once it ends
     if not outcome.ok and outcome.error != before:
         await events.emit("ledger.income.failed", source="ledger", module="ledger",
