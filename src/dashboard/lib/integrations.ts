@@ -8,7 +8,7 @@ export type IntegrationProjectRef = { id: string; apex_id: string; key: string |
 export type GithubCommit = { sha: string; message: string | null; author: string | null; at: string | null; url: string };
 
 // The same states as CI_STATES in src/github_ingest.py (checked in the tests). partial: more
-// check runs than were read, the read ones passed; unknown: GitHub has no checks for the commit
+// check runs than were read, none of the read ones failed; unknown: GitHub has no checks for the commit
 export type CiState = 'success' | 'failure' | 'pending' | 'none' | 'partial' | 'unknown';
 
 export type GithubPullRequest = {
@@ -158,11 +158,18 @@ export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
   return github.state === 'error' || github.state === 'stale' || github.ci === 'failure' || github.ci === 'partial';
 }
 
+// When a row's count was read, for comparing rows; no time or a bad one is the oldest
+function readAt(okAt: string | null | undefined): number {
+  const at = okAt ? Date.parse(okAt) : NaN;
+  return Number.isNaN(at) ? -Infinity : at;
+}
+
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {
   const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, openPrsCapped: false, services: 0 };
   // Two projects can share a repo: its PRs count once. Their rows can differ (one read later),
-  // so each repo keeps its largest count, whatever the order; one not read yet adds nothing.
-  const repoPrs = new Map<string, { count: number; capped: boolean }>();
+  // so each repo keeps the count of its newest good read (ok_at), with that read's capped flag,
+  // whatever the order; one read at the same time keeps the larger. One not read adds nothing.
+  const repoPrs = new Map<string, { count: number; capped: boolean; at: number }>();
   for (const p of projects) {
     const g = p.github;
     if (g.state === 'ok') counts.connected += 1;
@@ -172,12 +179,11 @@ export function countIntegrations(projects: IntegrationProject[]): IntegrationCo
     if (g.open_pr_count !== null && g.open_pr_count !== undefined) {
       const key = g.repo ? `repo:${g.repo.toLowerCase()}` : `project:${p.project.id}`;
       const prev = repoPrs.get(key);
-      const capped = Boolean(g.open_pr_count_capped);
-      // capped comes with the count it belongs to: an older 100+ beside a newer exact 150 is 150
-      if (!prev || g.open_pr_count > prev.count) {
-        repoPrs.set(key, { count: g.open_pr_count, capped });
-      } else if (g.open_pr_count === prev.count && capped) {
-        repoPrs.set(key, { count: prev.count, capped: true });
+      const row = { count: g.open_pr_count, capped: Boolean(g.open_pr_count_capped), at: readAt(g.ok_at) };
+      if (!prev || row.at > prev.at || (row.at === prev.at && row.count > prev.count)) {
+        repoPrs.set(key, row);
+      } else if (row.at === prev.at && row.count === prev.count && row.capped) {
+        repoPrs.set(key, { ...prev, capped: true });
       }
     }
     counts.services += p.services.length;

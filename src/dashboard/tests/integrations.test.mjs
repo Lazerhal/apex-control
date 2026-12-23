@@ -113,19 +113,22 @@ describe('counts and filters', () => {
     // One not read yet (no count) comes first: the other's count still counts
     const waiting = [project('APX', { state: 'waiting', open_pr_count: null, repo: 'Lazerhal/vlf' }), project('VLF', { open_pr_count: 3 })];
     assert.equal(m.countIntegrations(waiting).openPrs, 3);
-    // Rows of one repo that differ: the largest count, capped if either is, in either order
-    const a = project('APX', { open_pr_count: 5, repo: 'Lazerhal/apex-control' });
-    const b = project('VLF', { open_pr_count: 7, open_pr_count_capped: true, repo: 'Lazerhal/APEX-control' });
-    for (const rows of [[a, b], [b, a]]) {
-      const c = m.countIntegrations(rows);
-      assert.deepEqual([c.openPrs, c.openPrsCapped], [7, true]);
-    }
-    // An older capped 100 beside a newer exact 150: 150, not 150+
-    const old = project('APX', { open_pr_count: 100, open_pr_count_capped: true, repo: 'Lazerhal/apex-control' });
-    const exact = project('VLF', { open_pr_count: 150, repo: 'Lazerhal/apex-control' });
-    for (const rows of [[old, exact], [exact, old]]) {
-      const c = m.countIntegrations(rows);
-      assert.deepEqual([c.openPrs, c.openPrsCapped], [150, false]);
+    // Rows of one repo that differ: the newest good read's count and capped flag, in either order
+    const pairs = [
+      // read at the same time: the larger, capped if that one is
+      [{ open_pr_count: 5 }, { open_pr_count: 7, open_pr_count_capped: true }, [7, true]],
+      // an older 9 beside a newer 4: 4 (PRs were closed since)
+      [{ open_pr_count: 9, ok_at: '2026-12-23T10:00:00Z' }, { open_pr_count: 4, ok_at: '2026-12-23T11:00:00Z' }, [4, false]],
+      // an older capped 100 beside a newer exact 150: 150, not 150+
+      [{ open_pr_count: 100, open_pr_count_capped: true, ok_at: '2026-12-23T10:00:00Z' }, { open_pr_count: 150, ok_at: '2026-12-23T11:00:00Z' }, [150, false]],
+    ];
+    for (const [x, y, want] of pairs) {
+      const a = project('APX', { ...x, repo: 'Lazerhal/apex-control' });
+      const b = project('VLF', { ...y, repo: 'Lazerhal/APEX-control' });
+      for (const rows of [[a, b], [b, a]]) {
+        const c = m.countIntegrations(rows);
+        assert.deepEqual([c.openPrs, c.openPrsCapped], want);
+      }
     }
     const many = [project('APX', { open_pr_count: 1000, open_pr_count_capped: true }), project('GGD', { open_pr_count: 2, repo: 'Lazerhal/ggd' })];
     assert.deepEqual([m.countIntegrations(many).openPrs, m.countIntegrations(many).openPrsCapped], [1002, true]);

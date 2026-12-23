@@ -333,6 +333,18 @@ async def test_ci_not_success_when_runs_are_left_unread(monkeypatch):
     assert await gi.commit_ci("a/b", SHA) == "partial"
 
 
+async def test_ci_partial_when_runs_are_left_unread_and_some_still_run(monkeypatch):
+    ok = {"status": "completed", "conclusion": "success"}
+    running = {"status": "in_progress", "conclusion": None}
+
+    async def gh_api(path):
+        if "/check-runs" in path:
+            return {"total_count": 10_000, "check_runs": [ok] * 99 + [running]}
+        return {"state": "pending", "total_count": 0}
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.commit_ci("a/b", SHA) == "partial"
+
+
 def _pulls(n):
     return [{"number": i, "title": "t", "user": {"login": "x"}, "draft": False,
              "updated_at": None, "head": {"sha": None}} for i in range(n)]
@@ -387,6 +399,15 @@ async def test_pr_ci_stops_at_the_repo_time_limit(client, session, db, monkeypat
     assert [p["ci"] for p in prs] == ["pending", "pending", None, None, None]
     assert [p.get("ci_skipped", False) for p in prs] == [False, False, True, True, True]
     assert gi.ci_deferred(prs)
+    # Next run, with time for two again: the three skipped go first (newest first), and the
+    # list keeps GitHub's order
+    clock = iter([0.0, 0.0, 0.0, 1.0, 2.0, gi.REPO_SECONDS + 1, gi.REPO_SECONDS + 2,
+                  gi.REPO_SECONDS + 3])
+    await gi.ingest(session, NOW + timedelta(minutes=30))
+    prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
+    assert [p["number"] for p in prs] == [0, 1, 2, 3, 4]
+    assert [p["ci"] for p in prs] == [None, None, "pending", "pending", None]
+    assert [p.get("ci_skipped", False) for p in prs] == [True, True, False, False, True]
 
 
 async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
@@ -401,8 +422,8 @@ async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
     now = [0.0]
     monkeypatch.setattr(gi, "_clock", lambda: now[0])
 
-    async def slow_read(repo, when, run_deadline=None):
-        result = await real_read(repo, when, run_deadline)
+    async def slow_read(repo, *args):
+        result = await real_read(repo, *args)
         now[0] = gi.RUN_SECONDS + 1  # the first repo used up the run
         return result
     real_read = gi.read_repo
@@ -414,9 +435,9 @@ async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
     now[0] = 0.0
     order = []
 
-    async def noting(repo, when, run_deadline=None):
+    async def noting(repo, *args):
         order.append(repo)
-        return await real_read(repo, when, run_deadline)
+        return await real_read(repo, *args)
     monkeypatch.setattr(gi, "read_repo", noting)
     assert await gi.ingest(session, NOW + timedelta(minutes=30)) == {"ok": 2, "failed": 0}
     left_out = ({apx["id"], vlf["id"]} - {str(p) for p in first}).pop()
@@ -438,8 +459,8 @@ async def test_past_the_run_limit_a_repo_already_read_is_still_stored(
     monkeypatch.setattr(gi, "_clock", lambda: now[0])
     real_read = gi.read_repo
 
-    async def slow_read(repo, when, run_deadline=None):
-        result = await real_read(repo, when, run_deadline)
+    async def slow_read(repo, *args):
+        result = await real_read(repo, *args)
         now[0] = gi.RUN_SECONDS + 1
         return result
     monkeypatch.setattr(gi, "read_repo", slow_read)
@@ -515,9 +536,9 @@ async def test_a_repo_with_pr_ci_left_unread_goes_first_next_run(client, session
     order = []
     real_read = gi.read_repo
 
-    async def noting(repo, when, run_deadline=None):
+    async def noting(repo, *args):
         order.append(repo)
-        return await real_read(repo, when, run_deadline)
+        return await real_read(repo, *args)
     monkeypatch.setattr(gi, "read_repo", noting)
     assert await gi.ingest(session, NOW + timedelta(minutes=30)) == {"ok": 2, "failed": 0}
     assert order[0] == "Lazerhal/apex-control"

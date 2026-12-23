@@ -543,8 +543,8 @@ push, the commits on the default branch in the last 7 days (one page: 100 shows 
 newest commit and its CI, and the open PRs (the 100 last updated, counted in full with one search
 call when there are more) with the CI of the newest 20. CI is one state from the check runs (up to
 200) and the commit statuses together: failure if anything failed, else pending if anything still
-runs, else success, else none; partial when there were more runs than it read and the read ones
-passed, and unknown when GitHub has no checks for that commit (a fork PR's head). After 3 minutes
+runs, else success, else none; partial when there were more runs than it read and none of the
+read ones failed, and unknown when GitHub has no checks for that commit (a fork PR's head). After 3 minutes
 on one repo, the remaining PRs' CI is left unread, and after 14 minutes the run starts no further
 repo (they keep their last read and go first next time, and so does a repo whose PRs' CI was left
 unread), inside the job's 20-minute timeout. It goes into `repo_activity`, one row per
