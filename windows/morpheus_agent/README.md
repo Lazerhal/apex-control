@@ -57,7 +57,14 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    py -3.12 -m win32.scripts.pywin32_postinstall -install
    ```
 
-3. **LibreHardwareMonitor.** Download the latest release from
+3. **LibreHardwareMonitor.** First, **make sure SignalRGB isn't running, and never run it
+   alongside LibreHardwareMonitor.** The two together froze the PC twice, and SignalRGB is being
+   retired (master plan, Stage 3). Quit it from its tray icon (or end it in Task Manager), then
+   take it out of the startup apps (Settings > Apps > Startup) or uninstall it, so it doesn't
+   come back at the next sign-in. RGB goes through OpenRGB once its device test passes (below),
+   and is optional until then.
+
+   Then download the latest release from
    github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases, unzip it to
    `C:\Program Files\LibreHardwareMonitor`, and run `LibreHardwareMonitor.exe` as Administrator.
    In its Options menu tick **Run On Windows Startup** and **Start Minimized**, then **Remote Web
@@ -69,11 +76,6 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    has `<add key="ramMenuItem" value="false" />`, and start it again. Its memory reads collided
    with SignalRGB on the memory bus and froze the PC twice (Dec 23), so this stays off for good;
    Morpheus takes the memory figure from Windows instead.
-
-   **Never run SignalRGB alongside LibreHardwareMonitor.** The two together froze the PC twice,
-   and SignalRGB is being retired (master plan, Stage 3): take it out of the startup apps, or
-   uninstall it. RGB goes through OpenRGB once its device test passes (below), and is optional
-   until then.
 
 4. **The agent's files.** Copy the `windows` folder out of WSL (check the distro's name with
    `wsl -l` first):
