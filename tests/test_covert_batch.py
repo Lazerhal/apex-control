@@ -44,10 +44,12 @@ class Mode:
 
     def __init__(self, key="APR-0007", at=None, covert=True):
         self.key, self.at, self.covert = key, at or now(), covert
-        self.reads, self.error = 0, None
+        self.reads, self.error, self.delay = 0, None, 0
 
     async def __call__(self):
         self.reads += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)  # a slow database
         if self.error:
             raise self.error
         return {"mode": "covert_sleep", "label": "Covert Sleep", "key": self.key,
@@ -435,6 +437,17 @@ async def test_a_1_30_run_waiting_on_a_switch_run_that_left_covert_does_the_rest
     # The job's row says running again while the rest is done, after the first run's end
     # The first run's job writes its end first, then the row says running while the rest is done
     assert recorded == [("night-batch", "ok"), ("night-batch", "running")]
+
+
+async def test_a_1_30_run_waiting_on_a_switch_run_that_did_nothing_does_the_night_s_run(
+        mode, started, slow_work, sent):
+    await night_batch.start_in_covert()  # the switch is seen...
+    mode.covert, mode.delay = False, 0.05  # ...and is gone by the time its run reads the mode
+    at_1_30 = asyncio.create_task(night_batch.run_night_batch())
+    await asyncio.wait_for(at_1_30, 5)
+    await asyncio.gather(*night_batch._background)
+    assert started == ["night-batch"] and slow_work["runs"] == 1
+    assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
 
 
 async def test_a_switch_run_with_a_failed_part_leaves_a_retry_to_1_30(mode, started, slow_work,

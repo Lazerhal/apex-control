@@ -497,12 +497,12 @@ async def run_night_batch() -> None:
             # One run at a time. This one takes the result of the run that is going, and ends
             # with it: the night-batch job's result (jobs_registry) never says a run ended while
             # it goes. Before the checks below, which only keep a new run from starting (/pause
-            # stops none). The 1:30 run that waited on a run stopped by leaving Covert does the
-            # rest itself, then
+            # stops none). The 1:30 run that waited on a run stopped by leaving Covert, or on one
+            # that found its switch gone and did nothing, does the night's work itself, then
             logger.info("An overnight batch is already running: this one waits for it")
-            if await _join(_current) != LEFT or _for_switch.get():
+            if await _join(_current) not in (LEFT, SKIPPED) or _for_switch.get():
                 return
-            logger.info("The run it waited for stopped as the PC left Covert: this one goes on")
+            logger.info("The run it waited for left the rest undone: this one goes on")
             # That run's job has recorded its end: the row says running again while this goes,
             # so a crash now is marked interrupted, and this run's result is the last word
             # once that job has written its end (it runs in _background), never before it
@@ -552,7 +552,7 @@ async def _run(settings) -> str:
             # never a run outside Covert. Not noted, so a switch still current is tried again
             logger.info("The PC is no longer in the switch to Covert %s: no overnight batch now",
                         wanted)
-            return
+            return SKIPPED  # did nothing: a 1:30 run that waited on it does the night's run
         if stay and wanted is None and recent(stay) \
                 and stay["key"] in (_finished, _last_finished()):
             # The 1:30 run, and this night's switch to Covert has had a run that went to its
@@ -560,7 +560,7 @@ async def _run(settings) -> str:
             # A switch older than COVERT_START_WITHIN (Covert for days) gets the 1:30 run again
             logger.info("The overnight batch already ran in this switch to Covert (%s)",
                         stay["key"])
-            return
+            return SKIPPED
         global _last_began
         _last_began = datetime.now(timezone.utc)
         if stay or not known:
