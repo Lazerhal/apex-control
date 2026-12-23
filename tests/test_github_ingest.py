@@ -191,7 +191,7 @@ async def test_reads_commits_prs_and_ci(client, session, db, monkeypatch):
     assert json.loads(row["open_prs"]) == [{"number": 82, "title": "Integrations page",
                                             "author": "LazerhalDev", "draft": False,
                                             "updated_at": "2026-12-23T11:00:00+00:00",
-                                            "ci": "pending"}]
+                                            "ci": "pending", "sha": PR_SHA}]
     since = next(c for c in fake.calls if "since=" in c)
     assert "since=2026-12-16T12:00:00Z" in since and "sha=main" in since
 
@@ -403,14 +403,27 @@ async def test_pr_ci_stops_at_the_repo_time_limit(client, session, db, monkeypat
     assert [p.get("ci_skipped", False) for p in prs] == [False, False, True, True, True]
     assert gi.ci_deferred(prs)
     # Next run, with time for two again: the three skipped go first (newest first), and the
-    # list keeps GitHub's order
+    # list keeps GitHub's order. 0 and 1, skipped now, keep the CI read last time for the
+    # same commit; 4 was never read
     clock = iter([0.0, 0.0, 0.0, 1.0, 2.0, gi.REPO_SECONDS + 1, gi.REPO_SECONDS + 2,
                   gi.REPO_SECONDS + 3])
     await gi.ingest(session, NOW + timedelta(minutes=30))
     prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
     assert [p["number"] for p in prs] == [0, 1, 2, 3, 4]
-    assert [p["ci"] for p in prs] == [None, None, "pending", "pending", None]
+    assert [p["ci"] for p in prs] == ["pending", "pending", "pending", "pending", None]
     assert [p.get("ci_skipped", False) for p in prs] == [True, True, False, False, True]
+
+
+async def test_skipped_pr_ci_is_carried_only_for_the_same_commit(monkeypatch):
+    pulls = [dict(p, head={"sha": sha}) for p, sha in zip(_pulls(2), ["a" * 40, "c" * 40])]
+    monkeypatch.setattr(gi, "gh_api", fake_github(pulls=pulls))
+    times = iter([0.0] + [gi.REPO_SECONDS + 1] * 10)  # past the limit before any PR's CI
+    monkeypatch.setattr(gi, "_clock", lambda: next(times))
+    before = [{"number": 0, "sha": "a" * 40, "ci": "failure"},
+              {"number": 1, "sha": "b" * 40, "ci": "failure"}]
+    read = await gi.read_repo("Lazerhal/apex-control", NOW, None, before)
+    # 0: same commit, its failure still shows; 1: a new commit, nothing known for it yet
+    assert [(p["ci"], p["ci_skipped"]) for p in read.open_prs] == [("failure", True), (None, True)]
 
 
 async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(

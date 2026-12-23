@@ -242,10 +242,14 @@ def _author(commit: dict) -> str | None:
 
 
 async def read_repo(repo: str, now: datetime, run_deadline: float | None = None,
-                    skipped_before: set | None = None) -> RepoRead:
+                    before: list | None = None) -> RepoRead:
     """run_deadline: when the whole run stops reading PRs' CI (see RUN_SECONDS), if sooner
-    than this repo's own REPO_SECONDS. skipped_before: numbers of PRs whose CI the last read
-    skipped at a time limit; theirs is read first."""
+    than this repo's own REPO_SECONDS. before: the open PRs as stored by the last read. Those
+    whose CI it skipped at a time limit get theirs read first; a PR skipped now keeps the CI
+    last read for the same head commit."""
+    skipped_before = ci_skipped(before)
+    known = {(p.get("number"), p.get("sha")): p.get("ci") for p in (before or [])
+             if isinstance(p, dict) and isinstance(p.get("sha"), str) and p.get("ci") in CI_STATES}
     deadline = _clock() + REPO_SECONDS
     if run_deadline is not None:
         deadline = min(deadline, run_deadline)
@@ -285,17 +289,24 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None,
             "updated_at": updated.isoformat() if updated else None,
             "ci": None,  # not read: past PRS_WITH_CI, no head commit, or past the time limit
         })
-        heads.append((pull.get("head") or {}).get("sha"))
+        sha = (pull.get("head") or {}).get("sha")
+        sha = sha[:64] if isinstance(sha, str) and sha else None
+        read.open_prs[-1]["sha"] = sha  # what a skipped CI may be carried over for
+        heads.append(sha)
     # The newest PRS_WITH_CI get their CI read: first those a time limit skipped last time,
     # then newest first, so the same few don't use up the time every run. The list keeps
     # GitHub's order.
     want = [n for n in range(min(len(pulls), PRS_WITH_CI)) if heads[n]]
-    want.sort(key=lambda n: (read.open_prs[n]["number"] not in (skipped_before or ()), n))
+    want.sort(key=lambda n: (read.open_prs[n]["number"] not in skipped_before, n))
     for n in want:
+        pr = read.open_prs[n]
         if _clock() < deadline:
-            read.open_prs[n]["ci"] = await ci_or_unknown(repo, heads[n])
+            pr["ci"] = await ci_or_unknown(repo, heads[n])
         else:
-            read.open_prs[n]["ci_skipped"] = True  # the time limit, not the PR: see ci_deferred
+            # The time limit, not the PR (see ci_deferred). The last read's CI of this same
+            # commit still shows, so a known failure doesn't vanish; a new commit shows none
+            pr["ci"] = known.get((pr["number"], heads[n]))
+            pr["ci_skipped"] = True
     return read
 
 
@@ -369,7 +380,7 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
                                     RepoActivity.open_prs))).all()
     head_start = timedelta(minutes=INTERVAL_MINUTES)
     checked = {pid: at - head_start if ci_deferred(prs) else at for pid, at, prs in rows}
-    skipped = {pid: ci_skipped(prs) for pid, _, prs in rows}
+    before = {pid: prs for pid, _, prs in rows}
     order = sorted(repos, key=lambda pid: (checked.get(pid) is not None,
                                            checked.get(pid) or now, str(pid)))
     run_deadline = _clock() + RUN_SECONDS
@@ -387,7 +398,7 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
         if key not in read_cache:
             try:
                 read_cache[key] = await read_repo(repo, now, run_deadline,
-                                                  skipped.get(project_id))
+                                                  before.get(project_id))
             except GitHubError as e:
                 read_cache[key] = e
             except (AttributeError, TypeError, KeyError, IndexError):
