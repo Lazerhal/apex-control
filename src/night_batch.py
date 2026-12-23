@@ -505,6 +505,10 @@ async def run_night_batch() -> None:
             logger.info("The run it waited for stopped as the PC left Covert: this one goes on")
             # That run's job has recorded its end: the row says running again while this goes,
             # so a crash now is marked interrupted, and this run's result is the last word
+            # once that job has written its end (it runs in _background), never before it
+            others = [task for task in _background if task is not asyncio.current_task()]
+            if others:
+                await asyncio.wait(others)  # wait() cancels nothing if this one is stopped
             from src.scheduler.service import record
             await record(JOB, "running")
             continue

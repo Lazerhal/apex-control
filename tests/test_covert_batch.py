@@ -69,6 +69,8 @@ def started(monkeypatch, slow_work, sent):
     async def run_job(job_id):
         runs.append(job_id)
         await night_batch.run_night_batch()
+        await asyncio.sleep(0.05)  # a slow write of the job's end, as run_job's record can be
+        await service.record(job_id, "ok")
     monkeypatch.setattr(service, "run_job", run_job)
     slow_work["go_on"].set()
     return runs
@@ -431,7 +433,8 @@ async def test_a_1_30_run_waiting_on_a_switch_run_that_left_covert_does_the_rest
     assert sent == ["🌙 Overnight batch\nStopped early, the rest is for the next night: "
                     "the PC left Covert mode", "🌙 Overnight batch\nLocal reviews: #5"]
     # The job's row says running again while the rest is done, after the first run's end
-    assert recorded == [("night-batch", "running")]
+    # The first run's job writes its end first, then the row says running while the rest is done
+    assert recorded == [("night-batch", "ok"), ("night-batch", "running")]
 
 
 async def test_a_switch_run_with_a_failed_part_leaves_a_retry_to_1_30(mode, started, slow_work,
