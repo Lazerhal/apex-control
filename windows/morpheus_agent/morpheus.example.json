@@ -11,6 +11,8 @@
   "drive_letters": {},
   "ignore_fans": [],
   "ups": true,
+  "_ups_shutdown_seconds": "How long Windows waits after APEX's safe shutdown (UPS on battery) asks it to shut down.",
+  "ups_shutdown_seconds": 60,
   "_power_plans": "Names APEX may ask for, to GUIDs from: powercfg /list",
   "power_plans": {
     "balanced": "381b4222-f694-41f0-9685-ff5bb260df2e",

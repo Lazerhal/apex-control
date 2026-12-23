@@ -7,10 +7,16 @@ lists. check() turns a request into a plan, or refuses it; run() carries a plan 
     fan_config       a config named in fan_control         FanControl.exe -c <file>
     rgb_profile      a profile listed in openrgb           OpenRGB's SDK server: load profile
     ups_status       nothing                               reads the UPS's state (power.py)
+    ups_shutdown     nothing                               shutdown /s /t <ups_shutdown_seconds>,
+                                                           only while Windows itself sees the
+                                                           PC on the UPS's battery
 
 Nothing goes through a shell, and nothing APEX sends ends up in a command line: APEX names a
-choice, and the command comes from the settings file. Shutdown and reboot are not here: they are
-L3 in APEX and come with /shutdown and /reboot, later in Stage 3.
+choice, and the command comes from the settings file. ups_shutdown is the last step of APEX's
+UPS-safe shutdown flow (src/machine/power.py, machine.ups_shutdown): the agent checks the UPS
+itself first, so neither a wrong reading in APEX nor its key alone can shut the PC down on mains.
+Shutdown and reboot on request are not here: they are L3 in APEX and come with /shutdown and
+/reboot.
 """
 import socket
 import struct
@@ -29,8 +35,10 @@ ALLOWED = {
     "fan_config": "Switch the Fan Control config",
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Report the UPS's state",
+    "ups_shutdown": "Shut Windows down while the PC runs on the UPS's battery",
 }
 COMMAND_SECONDS = 20
+SHUTDOWN_COMMENT = "APEX: safe shutdown after a power loss (UPS on battery)"
 
 
 class Refused(Exception):
@@ -57,6 +65,7 @@ def choices(cfg: Config) -> dict[str, object]:
         "fan_config": sorted(cfg.fan_configs),
         "rgb_profile": list(cfg.openrgb_profiles),
         "ups_status": None,
+        "ups_shutdown": None,
     }
 
 
@@ -86,7 +95,13 @@ def check(cfg: Config, action, value) -> Plan:
             raise Refused(f"rgb_profile must be one of: {', '.join(cfg.openrgb_profiles) or 'none set'}")
         return Plan(action, value)
     if value is not None:
-        raise Refused("ups_status takes no value")
+        raise Refused(f"{action} takes no value")
+    if action == "ups_shutdown":
+        if not cfg.ups:
+            raise Refused("ups is off in the settings, so the agent doesn't watch the UPS and "
+                          "doesn't shut down for it")
+        return Plan(action, None, ("shutdown", "/s", "/t", str(cfg.ups_shutdown_seconds),
+                                   "/c", SHUTDOWN_COMMENT))
     return Plan(action, None)
 
 
@@ -165,6 +180,16 @@ class Runner:
         if plan.action == "rgb_profile":
             self.openrgb(plan.value)
             return {"done": True}
+        if plan.action == "ups_shutdown":
+            # The agent's own look at the UPS decides, not APEX's word
+            state = self.ups()
+            if state is None or state.on_battery is not True:
+                raise Failed("the PC is not on the UPS's battery as Windows sees it, so it is "
+                             "not shut down")
+            code, out = self.command(plan.argv)
+            if code != 0:
+                raise Failed(f"shutdown ended with {code}: {out[:200]}")
+            return {"done": True, "seconds": int(plan.argv[3]), "ups": state.as_dict()}
         state = self.ups()
         return {"done": True, "ups": state.as_dict() if state else None}
 

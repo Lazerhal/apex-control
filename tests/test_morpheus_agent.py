@@ -10,6 +10,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -508,6 +509,14 @@ def test_health_lists_what_apex_may_ask_for(served):
     assert status == 200 and body["ok"] is True
     assert set(body["actions"]) == set(actions.ALLOWED)
     assert body["choices"]["rgb_profile"] == ["Normal", "Off"]
+    # When Windows booted (None off Windows): APEX's sign that Windows itself came back after
+    # a UPS shutdown
+    assert "booted_at" in body and body["booted_at"] == power.booted_at()
+
+
+def test_windows_boot_time_is_now_less_the_uptime():
+    now = datetime(2026, 12, 23, 2, 0, 0, 500000, tzinfo=timezone.utc)
+    assert power.booted_at(uptime_ms=90 * 60 * 1000, now=now) == "2026-12-23T00:30:00+00:00"
 
 
 @pytest.mark.parametrize("key", [None, "wrong", KEY[:-1]])

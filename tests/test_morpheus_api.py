@@ -573,4 +573,6 @@ def test_the_actions_job_is_scheduled():
 
 def test_apex_s_list_is_the_agent_s_list():
     from windows.morpheus_agent.actions import ALLOWED
-    assert set(morpheus.ACTIONS) == set(ALLOWED)
+    assert set(morpheus.ACTIONS) | set(morpheus.FLOW_ACTIONS) == set(ALLOWED)
+    # The UPS flow's shutdown is never one that can be asked for by hand
+    assert not set(morpheus.ACTIONS) & set(morpheus.FLOW_ACTIONS)

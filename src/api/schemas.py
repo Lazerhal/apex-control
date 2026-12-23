@@ -845,3 +845,53 @@ class MachineModes(BaseModel):
     modes: list[MachineModeItem]
     current: Optional[MachineModeRequest] = None
     waiting: Optional[MachineModeRequest] = None
+
+class PowerEventItem(BaseModel):
+    """One entry in the power event log (src/machine/power.py)."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    at: datetime
+    kind: str
+    source: str
+    on_battery: Optional[bool]
+    charge_pct: Optional[float]
+    runtime_min: Optional[float]
+    detail: Optional[str]
+    drill: bool
+
+class PowerSettings(BaseModel):
+    """The UPS watch's settings (.env): where the UPS is read, and what a power loss does."""
+    source: str  # off, morpheus, nut or apcupsd
+    shutdown: bool  # false: a power loss is logged and told, nothing else
+    cancel_minutes: int
+    critical_charge_pct: int
+    critical_runtime_min: int
+    stop_projects: list[str]
+
+class PowerNow(BaseModel):
+    """The UPS's last reading and the outage going on, if any."""
+    model_config = ConfigDict(from_attributes=True)
+    source: Optional[str] = None
+    signal: bool = False
+    on_battery: Optional[bool] = None
+    charge_pct: Optional[float] = None
+    runtime_min: Optional[float] = None
+    low_battery: bool = False
+    read_at: Optional[datetime] = None
+    outage_started_at: Optional[datetime] = None
+    # When the cancel window ends and the safe shutdown starts (None: no countdown)
+    due_at: Optional[datetime] = None
+    cancelled_by: Optional[str] = None
+    cancelled_at: Optional[datetime] = None
+    # filed, running, done, failed or cancelled; None: no flow yet
+    stage: Optional[str] = None
+    stage_at: Optional[datetime] = None
+    request_key: Optional[str] = None
+    drill: bool = False
+
+class PowerStatus(BaseModel):
+    settings: PowerSettings
+    now: PowerNow
+    events: list[PowerEventItem]
+    # Containers the flow stopped that wait to be started again
+    stopped_containers: list[str]

@@ -12,6 +12,7 @@ import {
   type MachineRule,
   type MachineSeries,
   type ModeFiled,
+  type PowerStatus,
   GROUP_LABELS,
   LEVEL_STYLE,
   LINE_COLORS,
@@ -21,6 +22,7 @@ import {
   alertState,
   axisTicks,
   alertTitle,
+  canCancel,
   chartLimits,
   chartsFor,
   describeSensor,
@@ -34,6 +36,9 @@ import {
   lasted,
   levelOf,
   modeFiledNote,
+  outageLine,
+  powerEventTone,
+  powerEventWords,
   ruleFor,
   ruleTitle,
   runsOf,
@@ -43,6 +48,7 @@ import {
   timeLabel,
   timeTicks,
   untilLabel,
+  upsLine,
   waitingWords,
   yDomain,
 } from '@/lib/machine';
@@ -181,6 +187,108 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
             })}
           </div>
           {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
+        </>
+      )}
+    </Section>
+  );
+}
+
+const TONE_COLOR = { danger: 'var(--danger)', warning: 'var(--warning)', ok: 'var(--success)', muted: 'var(--text-muted)' } as const;
+
+// The UPS and the power event log. Cancel stops the safe shutdown for this outage, as /ups
+// cancel does. Loaded on its own, so a failure here leaves the rest of the page
+function PowerSection({ loadedAt }: { loadedAt: number }) {
+  const [state, setState] = useState<PowerStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // A note belongs to the outage it was about: a later outage never shows it
+  const [note, setNote] = useState<{ text: string; outage: string | null } | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const cancellingNow = useRef(false);
+  const latestLoad = useRef(0);
+  const load = useCallback(() => {
+    const id = ++latestLoad.current;
+    return apiFetch('/api/machine/power')
+      .then((power: PowerStatus) => { if (id === latestLoad.current) { setState(power); setError(null); } })
+      .catch(e => { console.error(e); if (id === latestLoad.current) setError('The UPS could not be loaded.'); });
+  }, []);
+
+  useEffect(() => { load(); }, [load, loadedAt]);
+
+  async function cancel() {
+    if (cancellingNow.current) return;
+    cancellingNow.current = true;
+    setCancelling(true);
+    setNote(null);
+    const outage = state?.now.outage_started_at ?? null;
+    try {
+      const power: PowerStatus = await apiFetch('/api/machine/power/cancel', { method: 'POST' });
+      // A load that started before the cancel must not put the countdown back
+      latestLoad.current++;
+      setState(power);
+      setError(null);
+      setNote({ text: "Cancelled: APEX won't shut down for this outage, unless the battery gets low.", outage: power.now.outage_started_at });
+    } catch (e) {
+      setNote({ text: e instanceof ApiError && e.detail ? e.detail : 'Could not cancel the safe shutdown.', outage });
+      load();
+    } finally {
+      cancellingNow.current = false;
+      setCancelling(false);
+    }
+  }
+
+  return (
+    <Section title="Power" note="The UPS, read every 15 seconds. After a power loss Austin tells you, and once the cancel window ends APEX pauses, saves the documents, stops its containers and shuts Windows down. /ups in Austin shows the same.">
+      {!state ? <Empty>{error ?? 'Loading...'}</Empty> : (
+        <>
+          {error && <p role="alert" style={{ fontSize: '12px', color: 'var(--danger)', margin: '0 0 8px' }}>{error} This is what it showed last.</p>}
+          <div style={{ ...card, marginBottom: '12px', borderColor: state.now.outage_started_at ? 'var(--danger)' : 'var(--border)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ flex: 1, fontSize: '13px', fontWeight: 600 }}>
+                {upsLine(state)}{state.now.drill ? ' Drill running.' : ''}
+              </span>
+              {canCancel(state.now) && (
+                <button onClick={cancel} disabled={cancelling} style={{ ...smallButton, cursor: cancelling ? 'wait' : 'pointer' }}>
+                  {cancelling ? 'Cancelling...' : 'Cancel shutdown'}
+                </button>
+              )}
+            </div>
+            {outageLine(state.now, loadedAt) && <div style={{ fontSize: '12px', color: 'var(--danger)', marginTop: '4px' }}>{outageLine(state.now, loadedAt)}</div>}
+            <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>
+              {state.settings.source === 'off' ? 'UPS_SOURCE in .env turns the watch on.'
+                : state.settings.shutdown
+                  ? `Automatic shutdown on: ${state.settings.cancel_minutes} minutes to cancel; at once below ${state.settings.critical_charge_pct}% or ${state.settings.critical_runtime_min} minutes of runtime.`
+                  : 'Automatic shutdown off (UPS_SHUTDOWN=false): a power loss is logged and told, nothing else.'}
+              {state.now.read_at && <> · read {ago(state.now.read_at, loadedAt)}</>}
+            </div>
+            {state.stopped_containers.length > 0 && (
+              <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                Waiting to be started again: {state.stopped_containers.join(', ')}
+              </div>
+            )}
+          </div>
+          {note && note.outage === state.now.outage_started_at && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 10px' }}>{note.text}</p>}
+          {state.events.length === 0 ? <Empty>No power events yet.</Empty> : (
+            <div style={{ overflowX: 'auto' }}>
+              <table style={table}>
+                <thead><tr><th style={th}>When</th><th style={th}>Event</th><th style={thNum}>Charge</th><th style={thNum}>Runtime</th><th style={th}>Detail</th></tr></thead>
+                <tbody>
+                  {state.events.map(e => (
+                    <tr key={e.id}>
+                      <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                        {new Date(e.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' })}
+                      </td>
+                      <td style={{ ...td, whiteSpace: 'nowrap', color: TONE_COLOR[powerEventTone(e.kind)] }}>
+                        {powerEventWords(e.kind)}{e.drill ? ' (drill)' : ''}
+                      </td>
+                      <td style={num}>{e.charge_pct === null ? '' : fmtValue(e.charge_pct, '%')}</td>
+                      <td style={num}>{e.runtime_min === null ? '' : `${Math.round(e.runtime_min)} min`}</td>
+                      <td style={{ ...td, color: 'var(--text-secondary)' }}>{e.detail ?? ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </>
       )}
     </Section>
@@ -624,6 +732,8 @@ export default function MachinePage() {
 
       <ModeSection loadedAt={loadedAt} />
 
+      <PowerSection loadedAt={loadedAt} />
+
       <Section title="Recent alerts" note={`The last ${ALERT_LIMIT}, open ones first. Alerts only tell: nothing on the machine is changed.`}>
         {!alerts ? <Empty>The recent alerts could not be loaded.</Empty> : alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
@@ -684,7 +794,7 @@ export default function MachinePage() {
       </Section>
 
       <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-        Fans, lights, the UPS and shutdown controls arrive later in Stage 3.
+        Fans, lights and the shutdown and reboot controls arrive later in Stage 3.
       </p>
     </div>
   );

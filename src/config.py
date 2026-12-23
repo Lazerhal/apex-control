@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
@@ -117,6 +119,29 @@ class Settings(BaseSettings):
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False
+    # The UPS watch and its safe-shutdown flow (src/machine/power.py). Where the UPS's state
+    # comes from: "off" (nothing is watched), "morpheus" (the Windows agent's ups.* readings:
+    # the UPS on USB to Windows, which sees it as a battery), "nut" (a NUT upsd) or "apcupsd"
+    # (apcupsd's network server). nut and apcupsd are read on UPS_HOST:UPS_PORT, this PC only
+    ups_source: Literal["off", "morpheus", "nut", "apcupsd"] = "off"
+    ups_host: str = "127.0.0.1"
+    # 0: the daemon's own port (NUT 3493, apcupsd 3551)
+    ups_port: int = Field(0, ge=0, le=65535)
+    # NUT's name for the UPS (upsc's <name>@host)
+    ups_name: str = "ups"
+    # Whether a power loss shuts the PC down. Off: APEX logs and tells Hunter, and nothing else.
+    # On after `python -m src.machine.power drill` has passed
+    ups_shutdown: bool = False
+    # How long Hunter has to cancel (/ups cancel) after mains goes, before the flow starts
+    ups_cancel_minutes: int = Field(5, ge=1, le=60)
+    # Battery this low starts the flow at once, cancelled or not (0 turns either off)
+    ups_critical_charge_pct: int = Field(30, ge=0, le=95)
+    ups_critical_runtime_min: int = Field(8, ge=0, le=120)
+    # The docker compose projects the flow stops before the PC goes down, comma separated, and
+    # starts again once APEX is back. Never APEX's own Postgres: APEX needs it until the end
+    ups_stop_projects: str = "hermes,langfuse,litellm,searxng"
+    # Where the flow notes which containers it stopped, to start them again after the restart
+    ups_state_dir: str = "~/.local/state/apex/ups"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -189,6 +214,25 @@ class Settings(BaseSettings):
                              "address on WSL's network (`ip route show default dev eth0`)")
         return value
 
+    @field_validator("ups_host")
+    @classmethod
+    def ups_host_is_this_pc(cls, value: str) -> str:
+        # A false "on battery" from elsewhere would shut the PC down: the daemon is read only on
+        # this PC (loopback) or the Windows host on WSL's network, as with MORPHEUS_URL
+        value = value.strip() or "127.0.0.1"
+        if not agent_host_could_be_local(value):
+            raise ValueError("UPS_HOST must be 127.0.0.1, localhost or the Windows host's address "
+                             "on WSL's network (`ip route show default dev eth0`)")
+        return value
+
+    @field_validator("ups_name")
+    @classmethod
+    def ups_name_is_a_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value or not value.isascii() or not all(c.isalnum() or c in "-_." for c in value):
+            raise ValueError("UPS_NAME must be NUT's name for the UPS: letters, digits, - _ or .")
+        return value
+
     @field_validator("apex_timezone")
     @classmethod
     def timezone_is_known(cls, value: str) -> str:
@@ -210,6 +254,11 @@ class Settings(BaseSettings):
                 raise ValueError("MORNING_BRIEF_TIME must be a time as HH:MM, e.g. 07:00, or empty")
             value = f"{int(hour):02d}:{minute}"
         return value
+
+    @property
+    def ups_stop_project_list(self) -> list[str]:
+        return list(dict.fromkeys(name.strip() for name in self.ups_stop_projects.split(",")
+                                  if name.strip()))
 
     @property
     def machine_disk_list(self) -> list[str]:

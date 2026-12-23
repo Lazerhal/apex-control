@@ -557,3 +557,84 @@ export function timeLabel(ms: number, hours: number, timeZone?: string): string 
   if (hours <= 24 * 7) return d.toLocaleString('en-US', { weekday: 'short', hour: 'numeric', timeZone });
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone });
 }
+
+// ── The UPS watch and its power event log (GET /api/machine/power) ──
+
+export type PowerEvent = {
+  id: number; at: string; kind: string; source: string; on_battery: boolean | null;
+  charge_pct: number | null; runtime_min: number | null; detail: string | null; drill: boolean;
+};
+export type PowerNow = {
+  source: string | null; signal: boolean; on_battery: boolean | null; charge_pct: number | null;
+  runtime_min: number | null; low_battery: boolean; read_at: string | null;
+  outage_started_at: string | null; due_at: string | null; cancelled_by: string | null;
+  cancelled_at: string | null; stage: string | null; stage_at: string | null;
+  request_key: string | null; drill: boolean;
+};
+export type PowerStatus = {
+  settings: { source: string; shutdown: boolean; cancel_minutes: number; critical_charge_pct: number; critical_runtime_min: number; stop_projects: string[] };
+  now: PowerNow;
+  events: PowerEvent[];
+  stopped_containers: string[];
+};
+
+// Each entry of the log in a few words, by its kind (EVENT_KINDS in src/machine/power_rules.py)
+export const POWER_EVENT_WORDS: Record<string, string> = {
+  signal_found: 'UPS read',
+  signal_lost: 'UPS signal lost',
+  on_battery: 'Power lost',
+  battery_low: 'Battery low',
+  on_mains: 'Power back',
+  shutdown_scheduled: 'Shutdown scheduled',
+  shutdown_cancelled: 'Shutdown cancelled',
+  shutdown_filed: 'Shutdown filed',
+  shutdown_started: 'Shutdown started',
+  step_ok: 'Step done',
+  step_failed: 'Step failed',
+  shutdown_done: 'Windows shutting down',
+  shutdown_failed: 'Shutdown failed',
+  containers_started: 'Containers started',
+};
+
+export function powerEventWords(kind: string): string {
+  return POWER_EVENT_WORDS[kind] ?? kind;
+}
+
+// The kinds worth a warning color in the log
+export function powerEventTone(kind: string): 'danger' | 'warning' | 'ok' | 'muted' {
+  if (['on_battery', 'battery_low', 'step_failed', 'shutdown_failed', 'signal_lost'].includes(kind)) return 'danger';
+  if (['shutdown_scheduled', 'shutdown_filed', 'shutdown_started', 'shutdown_done'].includes(kind)) return 'warning';
+  if (['on_mains', 'signal_found', 'containers_started', 'step_ok'].includes(kind)) return 'ok';
+  return 'muted';
+}
+
+// The UPS's state in one line
+export function upsLine(status: PowerStatus): string {
+  const { settings, now } = status;
+  if (settings.source === 'off') return "The UPS isn't watched (UPS_SOURCE=off).";
+  if (!now.signal) return `APEX can't read the UPS now (${settings.source}).`;
+  const parts = [now.on_battery ? 'On battery' : now.on_battery === false ? 'On mains power' : 'Power source unknown'];
+  if (now.charge_pct !== null) parts.push(`${Math.round(now.charge_pct)}% charged`);
+  if (now.runtime_min !== null) parts.push(`about ${Math.round(now.runtime_min)} minutes of runtime`);
+  if (now.low_battery) parts.push('battery low');
+  return `${parts.join(', ')} (${settings.source}).`;
+}
+
+// Where the outage and the safe shutdown stand, or null when there is no outage
+export function outageLine(now: PowerNow, at: number = Date.now(), timeZone?: string): string | null {
+  if (!now.outage_started_at) return null;
+  const since = `Power out since ${untilLabel(now.outage_started_at, at, timeZone)}.`;
+  if (now.stage === 'running') return `${since} The safe shutdown is running.`;
+  if (now.stage === 'done') return `${since} Windows was asked to shut down.`;
+  if (now.stage === 'failed') return `${since} The safe shutdown didn't finish: APEX is likely paused.`;
+  if (now.stage === 'filed') return `${since} The safe shutdown is filed${now.request_key ? ` (${now.request_key})` : ''}.`;
+  if (now.cancelled_at || now.stage === 'cancelled') return `${since} The safe shutdown is off for this outage, unless the battery gets low.`;
+  if (now.due_at) return `${since} APEX shuts down safely at ${untilLabel(now.due_at, at, timeZone)}.`;
+  return `${since} Automatic shutdown is off, so APEX only logs it.`;
+}
+
+// Whether Hunter can still cancel: a countdown, or a request waiting, not cancelled already
+export function canCancel(now: PowerNow): boolean {
+  return Boolean(now.outage_started_at && now.due_at && !now.cancelled_at
+    && (now.stage === null || now.stage === 'filed'));
+}

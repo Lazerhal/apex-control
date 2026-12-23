@@ -47,6 +47,11 @@ ACTIONS = {
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Read the UPS's state",
 }
+# The agent's actions only one part of APEX asks for, never through machine.control: the last
+# step of the UPS-safe shutdown (src/machine/power.py, machine.ups_shutdown)
+FLOW_ACTIONS = {
+    "ups_shutdown": "Shut Windows down while the PC runs on the UPS's battery",
+}
 EXPIRES_MINUTES = 30
 CARRY_OUT_WITHIN = timedelta(minutes=30)
 # Longer than the agent's slowest action (two powercfg runs of up to 20 seconds, after waiting
