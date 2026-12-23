@@ -470,7 +470,8 @@ async def test_a_lost_signal_is_told_once_and_the_countdown_goes_on(sim, db):
     assert await sim.round() == "ran"  # still on battery as far as APEX knows
     sim.ups.mains()
     await sim.round()
-    assert sim.told[-1].startswith("APEX reads the UPS again: on mains power")
+    assert sim.told[-2].startswith("APEX reads the UPS again: on mains power")
+    assert sim.told[-1].startswith("Power back after 5 minutes.")
 
 
 async def test_a_flow_cut_off_by_a_restart_is_failed_and_cleaned_up(sim, db):
@@ -522,6 +523,130 @@ async def test_only_hunter_cancels(anon, sim):
     res = await anon.post("/api/machine/power/cancel", headers=OWNER_BOT)
     assert res.status_code == 200, res.text
     assert res.json()["now"]["cancelled_by"] == "telegram"
+
+
+async def _ups_hold(db):
+    await db.execute("insert into gpu_presence (source, level, reason, until, set_by) values "
+                     "('ups', 'gaming', 'x', now() + interval '3 hours', 'ups')")
+
+
+async def test_a_cancel_just_before_filing_wins(sim, db):
+    await sim.round()
+    sim.ups.battery()
+    await sim.round()
+    sim.clock.move(minutes=5)
+    await db.execute("update power_state set cancelled_at = now(), cancelled_by = 'telegram'")
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await power._file(session, sim.run, None) is None
+    assert await db.fetchval("select count(*) from approval_requests") == 0
+    assert (await row(db))["stage"] is None
+
+
+async def test_a_cancel_while_the_request_is_filed_stops_the_flow(sim, db, monkeypatch, client):
+    from src import approvals
+    real = approvals.create
+
+    async def create(*a, **kw):
+        req = await real(*a, **kw)
+        res = await client.post("/api/machine/power/cancel")  # lands between the two
+        assert res.status_code == 200, res.text
+        return req
+    monkeypatch.setattr(approvals, "create", create)
+    await sim.round()
+    sim.ups.battery()
+    await sim.round()
+    sim.clock.move(minutes=5)
+    await sim.round()
+    assert sim.steps.done == []
+    req = await db.fetchrow("select status, outcome, outcome_by, response_note "
+                            "from approval_requests")
+    assert (req["status"], req["outcome"], req["outcome_by"], req["response_note"]) == (
+        "approved", "failed", "ups (not counted)", "cancelled before it ran")
+    assert (await row(db))["stage"] == "cancelled"
+
+
+async def test_a_request_never_noted_is_filed_again(sim, db):
+    await sim.round()
+    sim.ups.battery()
+    await sim.round()
+    # As if APEX stopped between filing the request and noting it
+    await db.execute("update power_state set stage = 'filed', stage_at = $1, request_id = null",
+                     START)
+    sim.clock.move(minutes=1)
+    assert await sim.round() == "waiting"
+    assert (await row(db))["stage"] == "filed"
+    sim.clock.move(minutes=2)
+    await sim.round()
+    assert (await row(db))["stage"] is None
+    sim.clock.move(minutes=3)
+    assert await sim.round() == "ran"
+
+
+async def test_a_failed_flow_ends_the_gpu_hold_and_a_low_battery_tries_again(sim, db, client):
+    sim.steps.answer = power.ShutdownAnswer(False, "Morpheus did not answer", counts=False)
+    await sim.round()
+    sim.ups.battery(charge=80, runtime=30)
+    await sim.round()
+    await _ups_hold(db)
+    sim.clock.move(minutes=5)
+    await sim.round()
+    assert (await row(db))["stage"] == "failed"
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+    # The flow paused APEX for real: the second try waits for Hunter's OK
+    await client.post("/api/control/pause")
+    sim.steps.answer = None
+    sim.ups.battery(charge=25, runtime=7)
+    assert await sim.round() == "waiting"
+    number = await db.fetchval("select max(number) from approval_requests")
+    assert f"A-{number} waits for your OK" in sim.told[-1]
+    await approve(client, f"A-{number}")
+    assert await sim.round() == "ran"
+    assert (await row(db))["stage"] == "done"
+
+
+async def test_power_back_after_a_failed_flow_ends_the_hold(sim, db):
+    sim.steps.answer = power.ShutdownAnswer(False, "Morpheus did not answer", counts=False)
+    await sim.round()
+    sim.ups.battery(runtime=5)
+    await sim.round()
+    await _ups_hold(db)
+    sim.ups.mains()
+    await sim.round()
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+    assert sim.told[-1] == ("Power back after under a minute. APEX stays paused: /resume once "
+                            "you've checked the PC.")
+
+
+async def test_windows_taking_the_shutdown_but_staying_up_is_a_failure(sim, db, monkeypatch):
+    monkeypatch.setattr(power, "PROCESS_STARTED", START - timedelta(hours=1))
+    await sim.round()
+    sim.ups.battery(runtime=20)
+    await sim.round()
+    sim.ups.battery(runtime=7)
+    await sim.round()
+    assert (await row(db))["stage"] == "done"
+    await _ups_hold(db)
+    sim.clock.move(minutes=11)
+    await sim.round()
+    assert (await row(db))["stage"] == "done"  # still inside the shutdown's delay
+    sim.clock.move(minutes=2)
+    await sim.round()
+    assert (await row(db))["stage"] == "failed"
+    assert sim.told[-1].startswith("Windows was asked to shut down at 3:00 PM, but the PC is "
+                                   "still running, so APEX started the containers again")
+    assert sim.steps.started == [True]
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+
+
+async def test_the_bot_key_cannot_send_ups_readings(anon):
+    from tests.conftest import INTERNAL_KEY
+    res = await anon.post("/api/machine/readings", headers={"X-Bot-Auth": INTERNAL_KEY}, json={
+        "source": "windows", "readings": [{"sensor": "ups.on_battery", "value": 1}]})
+    assert res.status_code == 403 and "own key" in res.json()["detail"]
+    res = await anon.post("/api/machine/readings", headers={"X-Bot-Auth": INTERNAL_KEY}, json={
+        "source": "windows", "readings": [{"sensor": "cpu.temp_c", "value": 50}]})
+    assert res.status_code == 201, res.text
 
 
 async def test_the_power_page_data_and_the_ups_command(sim, client, bot):

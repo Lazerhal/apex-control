@@ -213,6 +213,10 @@ async def add_readings(data: MachineReadingsIn,
     if user.get("type") not in ("morpheus", "bot"):
         raise HTTPException(status_code=403, detail="Only the Windows agent sends readings, "
                                                     "with its key")
+    if user.get("type") != "morpheus" and any(r.sensor.startswith("ups.") for r in data.readings):
+        # With UPS_SOURCE=morpheus these can shut the PC down: only the agent's own key sends them
+        raise HTTPException(status_code=403, detail="UPS readings come only from the Windows "
+                                                    "agent, with its own key")
     try:
         readings = windows.readings_from([(r.sensor, r.value) for r in data.readings],
                                          data.taken_at, store.now())

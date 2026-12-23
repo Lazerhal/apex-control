@@ -70,6 +70,11 @@ SAVE_SECONDS = 120
 DOCKER_SECONDS = 90
 STOP_GRACE_SECONDS = 30  # what docker stop gives each container before it kills it
 GPU_HOLD_MINUTES = 180
+# The agent's shutdown waits 60 seconds by default (up to 600): APEX still running this long after
+# Windows took it means the PC didn't go down
+STILL_UP_AFTER = timedelta(minutes=12)
+# A request filed but never noted (APEX stopped between the two): filed again after this
+UNNOTED_AFTER = timedelta(minutes=2)
 STOPPED_FILE = "stopped.json"
 EVENTS_SHOWN = 50
 DOCKER = "docker"
@@ -155,6 +160,17 @@ def _write_stopped(names: list[str]) -> None:
     part = path.with_suffix(".tmp")
     part.write_text(json.dumps({"containers": names, "at": now().isoformat()}), encoding="utf-8")
     os.replace(part, path)
+
+
+async def _release_gpu(db: AsyncSession) -> None:
+    """Ends the flow's GPU hold, once nothing else of the round is left unsaved. Commits."""
+    from sqlalchemy import delete
+
+    from src import gpu_broker
+    from src.db.models import GpuPresence
+    await db.execute(delete(GpuPresence).where(GpuPresence.source == "ups"))
+    await db.commit()
+    gpu_broker.get_broker().forget_hold()  # after the commit: the next job reads it afresh
 
 
 async def _docker(*args: str):
@@ -345,6 +361,7 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
     st = await state(db, lock=True)
     messages: list[str] = []
     withdraw = None  # the flow's request, to withdraw once the round is saved
+    release = False  # the flow's GPU hold, to end once the round is saved
     outcome = "watching"
 
     if st.stage == "running":
@@ -352,6 +369,14 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
         await db.commit()
         await _cut_off(db, run)
         return "cut off"
+
+    if (st.stage == "done" and st.stage_at is not None and st.stage_at >= PROCESS_STARTED
+            and moment - st.stage_at >= STILL_UP_AFTER):
+        # Windows took the shutdown but APEX still runs well past its delay (shutdown /a, or a
+        # shutdown that never finished): not done after all
+        await db.commit()
+        await _still_up(db, run)
+        st = await state(db, lock=True)
 
     if reading is None:
         if st.signal and (st.read_at is None or moment - st.read_at >= LOST_AFTER):
@@ -393,7 +418,9 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
         elif reading.on_battery is False and st.outage_started_at is not None:
             lasted = _minutes(st.outage_started_at, moment)
             log_event(db, "on_mains", source, f"after {lasted}", reading, drill=run.drill)
-            # After a flow that ended, its own message said what happened
+            # After a flow that ended, its own message said what happened. One that asked
+            # Windows and is still here is cleaned up below (back_after_shutdown, next round)
+            release = st.stage in ("done", "failed")
             if st.stage not in ("done", "failed"):
                 countdown = (st.due_at is not None and st.stage != "cancelled"
                              and not st.cancelled_at)
@@ -404,6 +431,11 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
                               drill=run.drill)
                 messages.append(f"Power back after {lasted}."
                                 + (" The shutdown is off." if countdown else ""))
+            else:
+                messages.append(f"Power back after {lasted}."
+                                + (" Windows was asked to shut down but APEX is still running."
+                                   if st.stage == "done" else "")
+                                + " APEX stays paused: /resume once you've checked the PC.")
             _end_outage(st)
             outcome = "power back"
 
@@ -411,7 +443,9 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
                 and is_critical(reading)):
             st.low_told = True
             log_event(db, "battery_low", source, None, reading, drill=run.drill)
-            if run.shutdown_on() and st.stage in (None, "cancelled"):
+            # A flow that was turned down, or failed without Windows shutting down, is tried
+            # again: the PC is about to lose power either way
+            if run.shutdown_on() and st.stage in (None, "cancelled", "failed"):
                 overridden = st.cancelled_at is not None or st.stage == "cancelled"
                 st.stage = st.request_id = st.stage_at = None
                 st.due_at = moment
@@ -433,6 +467,8 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
         await db.commit()
     if withdraw is not None:
         await _withdraw(db, withdraw, "power came back")
+    if release:
+        await _release_gpu(db)
     for message in messages:
         await run.say(message)
     if (await state(db)).stage == "filed":
@@ -447,16 +483,21 @@ async def _file(db: AsyncSession, run: Round, reading: UpsReading | None) -> str
     """Files the machine.ups_shutdown request (a dry drill files none). Returns a line for
     Hunter when the request waits for him."""
     from src import approvals
-    st = await state(db)
+    # Checked again under the lock, and the stage set before the request exists: a /ups cancel
+    # since the round's commit wins, and one after this sees "filed" and stops the flow
+    st = await state(db, lock=True)
+    if (st.stage is not None or st.outage_started_at is None
+            or (st.cancelled_at is not None and not st.low_told)):
+        await db.rollback()
+        return None
     started = st.outage_started_at
-    await db.commit()
+    st.stage, st.stage_at, st.request_id = "filed", run.clock(), None
     if run.drill and run.steps.dry:
-        st = await state(db, lock=True)
-        st.stage, st.stage_at = "filed", run.clock()
         log_event(db, "shutdown_filed", run.source, "drill: no approval request filed", reading,
                   drill=True)
         await db.commit()
         return None
+    await db.commit()
     projects = ", ".join(get_settings().ups_stop_project_list) or "none"
     req = await approvals.create(
         db, kind=KIND, title="Safe shutdown after a power loss",
@@ -468,9 +509,14 @@ async def _file(db: AsyncSession, run: Round, reading: UpsReading | None) -> str
         expires_in_minutes=EXPIRES_MINUTES,
         undo="Start the PC again: APEX starts the containers it stopped and stays paused until "
              "/resume.")
-    st = await state(db, lock=True)
-    st.stage, st.stage_at, st.request_id = "filed", run.clock(), req.id
     name = rules.key(req.number)
+    st = await state(db, lock=True)
+    if st.stage != "filed":
+        # Cancelled while it was being filed: it never runs
+        await db.commit()
+        await _drop(db, req, "cancelled before it ran")
+        return None
+    st.request_id = req.id
     log_event(db, "shutdown_filed", run.source, f"{name} at {req.level}: {req.status}", reading,
               drill=run.drill)
     await db.commit()
@@ -479,6 +525,25 @@ async def _file(db: AsyncSession, run: Round, reading: UpsReading | None) -> str
                 + (", since APEX is paused" if await approvals.is_paused(db) else "")
                 + f"): /approve {name} to shut down safely now.")
     return None
+
+
+async def _drop(db: AsyncSession, req: ApprovalRequest, why: str) -> None:
+    """A request the flow won't act on: withdrawn while it waits, or, approved already (L4),
+    given an outcome that doesn't count, so it never runs and nothing waits on it."""
+    from src import approvals
+    locked = (await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == req.id)
+                               .with_for_update())).scalar_one_or_none()
+    if locked is None or locked.outcome is not None:
+        await db.rollback()
+        return
+    if locked.status in rules.OPEN:
+        locked.response_note = why
+        await approvals.cancel(db, locked, "ups")
+    elif locked.status == "approved" and locked.level != "L1":
+        locked.response_note = why
+        await approvals.record_outcome(db, locked, "failed", "ups", counts=False)
+    else:
+        await db.rollback()
 
 
 async def _withdraw(db: AsyncSession, request_id, why: str) -> None:
@@ -501,6 +566,18 @@ async def _follow_request(db: AsyncSession, run: Round) -> str | None:
     if run.drill and run.steps.dry:
         await run_flow(db, run, None)
         return "ran"
+    if request_id is None:
+        # Filed, but APEX stopped before the request was noted (rounds take turns, so no other
+        # round is filing it now): filed again once a little time has passed
+        st = await state(db, lock=True)
+        if (st.stage == "filed" and st.request_id is None and st.stage_at is not None
+                and run.clock() - st.stage_at >= UNNOTED_AFTER):
+            st.stage = st.stage_at = None
+            log_event(db, "shutdown_cancelled", run.source,
+                      "the request wasn't noted before APEX stopped: filed again",
+                      drill=run.drill)
+        await db.commit()
+        return "waiting"
     req = (await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
            ).scalar_one_or_none()
     await db.commit()
@@ -597,6 +674,10 @@ async def _record(db: AsyncSession, req: ApprovalRequest, answer: ShutdownAnswer
 
 
 async def _restart_after_failure(db: AsyncSession, run: Round) -> str:
+    """Windows won't shut down: the GPU hold ends and the stopped containers start again. APEX
+    stays paused for Hunter to /resume."""
+    if not run.steps.dry:
+        await _release_gpu(db)
     try:
         names = await run.steps.start_stopped()
     except StepFailed as e:
@@ -642,12 +723,15 @@ async def back_after_shutdown(db: AsyncSession, run: Round) -> str | None:
     came_back = (st.stage == "done" and st.stage_at is not None
                  and st.stage_at < PROCESS_STARTED)
     when = st.stage_at
+    global _start_failure_told
     if came_back:
         # The next reading starts afresh: still on battery is a new outage, with a new window
         _end_outage(st)
         st.on_battery, st.drill = None, False
     outage = st.outage_started_at is not None
     await db.commit()
+    if came_back:
+        await _release_gpu(db)
     if outage or not (came_back or read_stopped()):
         return None
     paused = await approvals.is_paused(db)
@@ -655,21 +739,53 @@ async def back_after_shutdown(db: AsyncSession, run: Round) -> str | None:
     try:
         names = await run.steps.start_stopped()
     except StepFailed as e:
-        log_event(db, "step_failed", "apex", f"start containers: {e}")
-        await db.commit()
-        await run.say("APEX is back after the UPS shutdown, but couldn't start the containers it "
-                      f"stopped: {e}. Start them by hand (docker start), then /resume.")
+        # Tried again every round, told once
+        if _start_failure_told != str(e) or came_back:
+            _start_failure_told = str(e)
+            log_event(db, "step_failed", "apex", f"start containers: {e}")
+            await db.commit()
+            await run.say(("APEX is back after the UPS shutdown, but couldn't" if came_back
+                           else "APEX couldn't") + f" start the containers it stopped: {e}. "
+                          "Start them by hand (docker start), then /resume.")
         return "failed"
+    _start_failure_told = None
     if names:
         log_event(db, "containers_started", "apex", ", ".join(names))
         await db.commit()
-    if not (came_back or names):
+    if came_back:
+        await run.say(f"APEX is back after the UPS shutdown at {clock(when)}."
+                      + (f" Started again: {', '.join(names)}." if names else "")
+                      + (" APEX stays paused: /resume once you've checked the PC." if paused
+                         else ""))
+    elif names:
+        await run.say(f"The containers the UPS shutdown stopped are running again: "
+                      f"{', '.join(names)}.")
+    else:
         return None
-    await run.say(("APEX is back after the UPS shutdown"
-                   + (f" at {clock(when)}" if came_back else "") + ".")
-                  + (f" Started again: {', '.join(names)}." if names else "")
-                  + (" APEX stays paused: /resume once you've checked the PC." if paused else ""))
     return "back"
+
+
+_start_failure_told: str | None = None
+
+
+async def _still_up(db: AsyncSession, run: Round) -> None:
+    """Windows took the shutdown, but APEX is still running long after: the flow failed. The
+    containers start again, the GPU hold ends, and a low battery can try once more."""
+    st = await state(db, lock=True)
+    if st.stage != "done":
+        await db.rollback()
+        return
+    when = st.stage_at
+    st.stage, st.stage_at = "failed", run.clock()
+    log_event(db, "shutdown_failed", run.source,
+              f"Windows took the shutdown at {clock(when)} but APEX is still running",
+              drill=run.drill)
+    await db.commit()
+    restarted = await _restart_after_failure(db, run)
+    await run.say(f"Windows was asked to shut down at {clock(when)}, but the PC is still running"
+                  + (f", so APEX started the containers again ({restarted})" if restarted else "")
+                  + ". APEX is paused: /resume once the power is sorted, or shut the PC down "
+                    "yourself.")
 
 
 # ── Hunter's cancel ───────────────────────────────────────────────
@@ -693,14 +809,17 @@ async def cancel(db: AsyncSession, actor: str) -> PowerState:
         await db.rollback()
         raise CannotCancel(problem)
     st.cancelled_by, st.cancelled_at = actor[:100], now()
-    withdraw = st.request_id if st.stage == "filed" else None
-    if withdraw is not None:
+    # Filed (or being filed): the flow sees the stage and doesn't run; its request is dropped
+    request_id = st.request_id if st.stage == "filed" else None
+    if st.stage == "filed":
         st.stage, st.stage_at = "cancelled", now()
     log_event(db, "shutdown_cancelled", st.source if st.source in (*UPS_SOURCES, "drill")
               else "apex", f"by {actor[:50]}", drill=st.drill)
     await db.commit()
-    if withdraw is not None:
-        await _withdraw(db, withdraw, f"cancelled by {actor[:50]}")
+    if request_id is not None:
+        req = await db.get(ApprovalRequest, request_id)
+        if req is not None:
+            await _drop(db, req, f"cancelled by {actor[:50]}")
     return await state(db)
 
 
