@@ -13,15 +13,18 @@ What it does:
   minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
   switch the power plan, set the display timeout, switch the Fan Control config, load an OpenRGB
-  profile, report the UPS's state, and shut Windows down for APEX's UPS-safe shutdown
-  (`ups_shutdown`, below). Anything else is refused and written to `actions.log`.
+  profile, report the UPS's state, shut Windows down for APEX's UPS-safe shutdown
+  (`ups_shutdown`, below), and, only once turned on in its settings, shut the PC down or restart
+  it on Hunter's confirmed request. Anything else is refused and written to `actions.log`.
 
 Who may ask it: only APEX Core, with the key (`X-Morpheus-Key`), from an allowed address
 (localhost by default). In APEX every action is an approval request first
 (`src/machine/morpheus.py`): `machine.control` is L2 (Hunter approves it), and scheduled mode
-changes, later in Stage 3, are `machine.scheduled_mode` (L4). The one shutdown here is the UPS's
-(`machine.ups_shutdown`, below), and only on battery. Shutdown and reboot on request come later
-with `/shutdown` and `/reboot` (L3).
+changes, later in Stage 3, are `machine.scheduled_mode` (L4). The UPS's own shutdown is
+`machine.ups_shutdown` (below), and only on battery. Shutdown and restart on request are
+`machine.shutdown` and `machine.reboot` (L3: Hunter approves, then confirms with a code), and are
+never promoted to a more automatic level; after a failure drops one to L1, only Hunter's
+`/promote` brings it back, to L3.
 
 One key does both directions: the agent sends it to APEX as `X-Bot-Auth`, and APEX sends it to the
 agent as `X-Morpheus-Key`. In APEX it is `APEX_MORPHEUS_KEY` and opens only the readings and the
@@ -78,11 +81,16 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
      defaults).
    - `fan_control.configs`: a name for each Fan Control config you want APEX to switch to, and
      the full path of its .json file (Fan Control saves them in its Configurations folder).
-     Fan Control must already be running (its "Start with Windows" option).
+     Fan Control must already be running at your desktop (its "Start with Windows" option): the
+     agent only hands it the config, and refuses to start a copy of its own (see "Fans and
+     lights" below).
    - `openrgb.profiles`: leave empty until the OpenRGB device test passes. Then name the profiles
      saved in OpenRGB, and turn on OpenRGB's SDK server (Settings > SDK Server, and start
      OpenRGB with `--server` at sign-in).
    - `games`: the .exe names of your games, e.g. `"eldenring.exe"`.
+   - `allow_shutdown` and `allow_reboot`: `false` in the example, so `/shutdown` and `/reboot`
+     are refused. Set either to `true` to let APEX shut the PC down or restart it (see
+     "Shutdown and restart" below), then restart the service.
 
 6. **Check, then send one round:**
 
@@ -171,8 +179,92 @@ switch to the `balanced` plan, Covert Sleep to `power_saver` and High Performanc
 `high_performance`, each with its own display timeout. So `power_plans` in `morpheus.json` needs
 those three names (as in the example). A mode is asked for with `/mode` in Austin or on the
 Machine page, waits for Hunter's OK, and then runs its steps in order. The agent needs nothing
-new for them. Fan Control configs and OpenRGB profiles join a mode once they are listed here and
-named in `modes.py`.
+new for them.
+
+## Fans and lights
+
+Each mode also names a Fan Control config and an OpenRGB profile after itself: `normal`,
+`quiet_build`, `covert_sleep` and `high_performance`. A mode runs its fan step once
+`fan_control.configs` lists its name, and its light step once `openrgb.profiles` does; until then
+it runs without them, and its approval request says what it left out. So set them up one at a
+time, in any order.
+
+1. **Fan Control:** make the four configs in Fan Control (File > Save as, or the configs menu),
+   e.g. `normal.json`, `quiet_build.json`, `covert_sleep.json`, `high_performance.json` in its
+   Configurations folder. List them in `morpheus.json`:
+
+   ```json
+   "fan_control": {
+     "exe": "C:\\Program Files (x86)\\FanControl\\FanControl.exe",
+     "configs": {
+       "normal": "C:\\Program Files (x86)\\FanControl\\Configurations\\normal.json",
+       "quiet_build": "C:\\Program Files (x86)\\FanControl\\Configurations\\quiet_build.json",
+       "covert_sleep": "C:\\Program Files (x86)\\FanControl\\Configurations\\covert_sleep.json",
+       "high_performance": "C:\\Program Files (x86)\\FanControl\\Configurations\\high_performance.json"
+     }
+   }
+   ```
+
+   The agent switches with `FanControl.exe -c <file>`, which hands the config to the Fan Control
+   running at your desktop. If Fan Control isn't running, the switch fails and says so. If the
+   launch keeps running instead of handing over (a copy in the service's own session, where
+   nobody would see it), the agent stops that copy and the switch fails: two copies must never
+   drive the fans. Try one switch first and check that Fan Control's window shows the new config.
+
+2. **OpenRGB:** run the device test below first. If it passes, save the four profiles in OpenRGB
+   under those names (for Covert Sleep, everything off), list them under `openrgb.profiles`,
+   and keep the SDK server on.
+
+3. Restart the service (`py -3.12 morpheus_service.py restart`). The Machine page's Mode cards
+   show what each mode now runs, and **Fans and lights** lists every config and profile, each
+   switchable on its own (an L2 request, like a mode).
+
+## The OpenRGB device test
+
+Hunter approved moving from SignalRGB and iCUE to OpenRGB on Dec 18, once OpenRGB drives every
+device, the Corsair iCUE Link ones included. The test is his to run, at the PC:
+
+1. Install OpenRGB (openrgb.org, the latest Windows release), run it once as Administrator so it
+   can reach the motherboard and RAM, and let it scan. Turn on **Settings > SDK Server > Start
+   Server** (port 6742).
+2. Quit SignalRGB and iCUE from their tray icons: they hold the devices too.
+3. In a normal PowerShell:
+
+   ```powershell
+   cd "C:\Program Files\APEX\Morpheus"
+   py -3.12 -m morpheus_agent.device_test
+   ```
+
+   It lists what OpenRGB found, lights each device (each zone, one at a time) and asks whether
+   it lit up, asks for any device it missed, and asks whether Fan Control can drive the iCUE Link
+   fans and pump with iCUE closed (that needs Fan Control's Corsair Link plugin) and whether the
+   cooler's LCD is in use (OpenRGB doesn't drive the LCD). It ends with PASS or FAIL and writes
+   `openrgb-device-test-<date>.json` in your user folder (`C:\Users\<you>`; `--out` picks
+   another place). `--restore <profile>` loads an OpenRGB
+   profile at the end; otherwise load your usual one (or start SignalRGB again).
+
+It talks only to OpenRGB on this PC and changes only the lights while it runs. Whether SignalRGB
+and iCUE are retired is decided from the result, by Hunter.
+
+## Shutdown and restart
+
+`/shutdown` and `/reboot` in Austin, or Shut down and Restart on the Machine page, file a
+`machine.shutdown` or `machine.reboot` request (L3). Nothing happens until Hunter approves it and
+confirms the code within 60 seconds. APEX then asks the agent at the next round of its
+once-a-minute job (later if an older request is still waiting ahead of it), and not at all if
+more than 5 minutes have passed since the confirm. The agent runs Windows' own
+`C:\Windows\System32\shutdown.exe /s` (or `/r`) with `shutdown_delay_seconds` of notice (60 by
+default, 60 to 600, so Austin's message reaches Hunter well before it ends), answers, and Austin says when the PC goes down. During the notice,
+`shutdown /a` at the PC cancels it. When the notice ends, Windows closes every program, unsaved
+work included; APEX, WSL and Austin go down with it.
+
+Both are off until `allow_shutdown` or `allow_reboot` is `true` in `morpheus.json` (then restart
+the service): until then APEX refuses the request before filing it. The agent also refuses either
+one that doesn't name an APEX approval (`A-n`), and never runs the same approval twice, so a PC
+that comes back up is not shut down again for the same request. The agent can't check that APEX
+confirmed that approval: like every action, it trusts whoever holds the key from an allowed
+address, which is APEX Core alone. APEX sends a shutdown or restart only after Hunter's confirm,
+and never more than 5 minutes after it.
 
 ## The UPS-safe shutdown (`ups_shutdown`)
 
@@ -182,7 +274,10 @@ it has paused, saved the documents and stopped its containers. The agent then ch
 itself: only while Windows sees the PC on the UPS's battery does it run
 `shutdown /s /t <ups_shutdown_seconds>` (60 by default, 10 to 600 in `morpheus.json`). On mains,
 or with `"ups": false`, it refuses: neither a wrong reading in APEX nor the key alone can shut
-the PC down. It takes no value, and the same approval never runs twice (`done.json`).
+the PC down. It takes no value, and the same approval never runs twice (`done.json`). If a
+shutdown or restart Hunter asked for (`/shutdown`, `/reboot`) is still in its notice, the UPS's
+shutdown cancels it (`shutdown /a`) and takes its place, so a restart never brings the PC back up
+during the outage.
 
 With `UPS_SOURCE=morpheus` in APEX's `.env`, APEX reads the UPS from this agent's readings, so
 the UPS needs nothing more than its USB cable to Windows: no apcupsd or NUT.
@@ -192,6 +287,6 @@ restart the service (`py -3.12 morpheus_service.py restart`); `morpheus.json` ne
 
 ## Not here yet (later Stage 3 items)
 
-The machine modes' schedule, fans and lights in the modes, `/shutdown` and `/reboot`, the OpenRGB
-device test, and "in use" (a Windows service can't see the signed-in user's keyboard and mouse,
-so only gaming holds the GPU for now).
+The machine modes' schedule, the cooler's LCD (not on the allowlist: adding it needs Hunter's
+OK), and "in use" (a Windows service can't see the signed-in user's keyboard and mouse, so only
+gaming holds the GPU for now).

@@ -54,6 +54,11 @@ async def night_batch() -> None:
     await run_night_batch()
 
 
+async def covert_batch() -> None:
+    from src.night_batch import start_in_covert
+    await start_in_covert()
+
+
 async def machine_readings() -> None:
     from src.machine.jobs import take_readings
     await take_readings()
@@ -112,6 +117,14 @@ JOBS = (
         # After the handoffs, before the 3:00 backup. At most 6 files a project, 2 tries each
         trigger=lambda tz: CronTrigger(hour=1, minute=30, timezone=tz),
         run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
+    JobSpec(
+        id="covert-batch", name="Overnight batch in Covert mode",
+        description="Starts the overnight batch when the PC switches to Covert Sleep, once for "
+                    "each switch; a run going in Covert stops when the PC leaves it. Does nothing "
+                    "until NIGHT_BATCH_ENABLED is true; off when NIGHT_BATCH_COVERT is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # Only looks and starts: the batch itself runs as the night-batch job, in the background
+        run=covert_batch, timeout_seconds=30, grace_seconds=60, quiet=True),
     JobSpec(
         id="machine-readings", name="Machine readings",
         description="Reads the GPU, CPU, memory and disks, saves them, and starts and ends "
