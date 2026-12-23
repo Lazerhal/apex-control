@@ -387,7 +387,8 @@ def test_shutdown_exe_is_windows_own_never_whatever_path_finds(monkeypatch):
 @pytest.mark.parametrize("change,message", [
     ({"allow_shutdown": "yes"}, "allow_shutdown must be true or false"),
     ({"allow_reboot": 1}, "allow_reboot must be true or false"),
-    ({"shutdown_delay_seconds": 5}, "shutdown_delay_seconds must be a whole number from 30"),
+    ({"shutdown_delay_seconds": 5}, "shutdown_delay_seconds must be a whole number from 60"),
+    ({"shutdown_delay_seconds": 30}, "shutdown_delay_seconds must be a whole number from 60"),
     ({"shutdown_delay_seconds": 601}, "shutdown_delay_seconds"),
 ])
 def test_bad_shutdown_settings_are_refused(tmp_path, change, message):

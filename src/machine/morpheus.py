@@ -521,9 +521,10 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
 def power_summary(action: str, seconds: Any, repeated: bool = False) -> str:
     """What Hunter is told once the agent has scheduled a shutdown or restart. repeated: the
     agent's answer from its record (APEX missed the first one), so part of the notice may have
-    passed already, and no countdown is given."""
+    passed already, and no countdown is given. The notice starts when Windows schedules it, a
+    few seconds before Hunter reads this, so the time is given from then, not from now."""
     counted = isinstance(seconds, int) and not isinstance(seconds, bool) and not repeated
-    when = (f"in about {seconds} seconds" if counted
+    when = (f"{seconds} seconds after Windows scheduled it, just before this message" if counted
             else "once the notice that began when the agent scheduled it ends" if repeated
             else "after the notice in the agent's settings")
     if action == "reboot":

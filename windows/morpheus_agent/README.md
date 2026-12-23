@@ -185,7 +185,7 @@ confirms the code within 60 seconds. APEX then asks the agent at the next round 
 once-a-minute job (later if an older request is still waiting ahead of it), and not at all if
 more than 5 minutes have passed since the confirm. The agent runs Windows' own
 `C:\Windows\System32\shutdown.exe /s` (or `/r`) with `shutdown_delay_seconds` of notice (60 by
-default, 30 to 600), answers, and Austin says when the PC goes down. During the notice,
+default, 60 to 600, so Austin's message reaches Hunter well before it ends), answers, and Austin says when the PC goes down. During the notice,
 `shutdown /a` at the PC cancels it. When the notice ends, Windows closes every program, unsaved
 work included; APEX, WSL and Austin go down with it.
 

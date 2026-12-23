@@ -471,7 +471,7 @@ more automatic level. Nothing happens until you `/approve A-n` and send the `/co
 and asks the Windows agent at its next round, unless an older Morpheus request is still waiting
 ahead of it (requests run oldest approval first). If more than 5 minutes have passed since the
 confirm, it is given up without being sent. The agent runs Windows' own `shutdown.exe` with the
-notice set in its settings (`shutdown_delay_seconds`, 60 by default, at most 600), and Austin says
+notice set in its settings (`shutdown_delay_seconds`, 60 by default and at least, at most 600), and Austin says
 when the PC goes down. `shutdown /a` at
 the PC cancels it during the notice. Then Windows closes every program, unsaved work included, and
 APEX, WSL and Austin go down with it.

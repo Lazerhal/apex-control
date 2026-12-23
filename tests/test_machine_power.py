@@ -133,7 +133,7 @@ async def test_it_waits_for_the_ok_and_the_code_then_runs_once(client, agent, db
     assert "driver update" in row["description"] and "unsaved work" in row["description"]
     assert abs(row["waits"] - timedelta(minutes=morpheus.POWER_EXPIRES_MINUTES)) < timedelta(seconds=5)
     said = [m for m in told if filed["key"] in m]
-    assert len(said) == 1 and "in about 60 seconds" in said[0]
+    assert len(said) == 1 and "60 seconds after Windows scheduled it" in said[0]
     assert ("restarts" if action == "reboot" else "shuts down") in said[0]
 
 
@@ -366,7 +366,8 @@ async def test_it_waits_behind_a_mode_approved_before_it(client, agent):
 
 
 def test_what_hunter_is_told():
-    assert morpheus.power_summary("shutdown", 90).startswith("the PC shuts down in about 90 seconds")
+    assert morpheus.power_summary("shutdown", 90).startswith(
+        "the PC shuts down 90 seconds after Windows scheduled it")
     assert morpheus.power_summary("reboot", None).startswith(
         "the PC restarts after the notice in the agent's settings")
     assert "seconds" not in morpheus.power_summary("shutdown", True)

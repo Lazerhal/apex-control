@@ -217,7 +217,7 @@ def parse(raw: dict, key: str) -> Config:
         allow_shutdown=raw.get("allow_shutdown", False),
         allow_reboot=raw.get("allow_reboot", False),
         # At least 30 seconds: the agent answers and APEX records it before the PC goes down
-        shutdown_delay_seconds=_int(raw, "shutdown_delay_seconds", 60, 30, 600),
+        shutdown_delay_seconds=_int(raw, "shutdown_delay_seconds", 60, 60, 600),
     )
 
 
