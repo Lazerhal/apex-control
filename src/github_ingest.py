@@ -45,6 +45,9 @@ PRS_PAGE = 100
 # Open PRs whose CI is read, newest updated first; the others show without it
 PRS_WITH_CI = 20
 CHECK_RUNS_PAGE = 100
+CHECK_RUNS_PAGES = 5
+# Pages of open PRs counted; the first PRS_PAGE are stored
+PRS_PAGES = 10
 MAX_ERROR = 300
 
 # owner/name, from https://github.com/owner/name(.git)(/), git@github.com:owner/name(.git) or
@@ -62,6 +65,10 @@ CI_STATES = ("success", "failure", "pending", "none")
 
 class GitHubError(Exception):
     """Why a repo could not be read, in words safe to store and show."""
+
+
+class EmptyRepo(GitHubError):
+    """GitHub's 409 "Git Repository is empty.": a repo with no commits yet."""
 
 
 def repo_name(github_repo: str | None) -> str | None:
@@ -126,6 +133,8 @@ async def gh_api(path: str):
         raise GitHubError(f"gh could not be started ({e.strerror}).") from None
     if not result.ok:
         message = result.message()
+        if "HTTP 409" in message and "is empty" in message:
+            raise EmptyRepo("The repo has no commits yet.")
         if "HTTP 404" in message:
             raise GitHubError("GitHub has no such repo, or the gh login can't see it.")
         if "HTTP 401" in message or "gh auth login" in message:
@@ -138,9 +147,21 @@ async def gh_api(path: str):
 
 
 async def commit_ci(repo: str, sha: str) -> str:
-    runs = await gh_api(f"repos/{repo}/commits/{sha}/check-runs?per_page={CHECK_RUNS_PAGE}")
+    """The commit's CI from every page of its check runs (at most CHECK_RUNS_PAGES). When not
+    all of them could be read, a success is reported as pending: the unread ones may fail."""
+    runs: list[dict] = []
+    total = 0
+    for page in range(1, CHECK_RUNS_PAGES + 1):
+        answer = await gh_api(f"repos/{repo}/commits/{sha}/check-runs"
+                              f"?per_page={CHECK_RUNS_PAGE}&page={page}") or {}
+        batch = answer.get("check_runs") or []
+        runs.extend(batch)
+        total = max(total, answer.get("total_count") or 0)
+        if len(batch) < CHECK_RUNS_PAGE or len(runs) >= total:
+            break
     status = await gh_api(f"repos/{repo}/commits/{sha}/status")
-    return ci_state((runs or {}).get("check_runs") or [], status)
+    state = ci_state(runs, status)
+    return "pending" if state == "success" and len(runs) < total else state
 
 
 @dataclass
@@ -172,10 +193,13 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
                     pushed_at=when(info.get("pushed_at")))
     since = (now - timedelta(days=COMMIT_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     ref = quote(branch, safe="")
-    commits = await gh_api(f"repos/{repo}/commits?sha={ref}&since={since}&per_page={COMMITS_PAGE}")
-    read.commits_7d = len(commits or [])
-    if not commits:  # nothing in 7 days: the newest commit is older
-        commits = await gh_api(f"repos/{repo}/commits?sha={ref}&per_page=1")
+    try:
+        commits = await gh_api(f"repos/{repo}/commits?sha={ref}&since={since}&per_page={COMMITS_PAGE}")
+        read.commits_7d = len(commits or [])
+        if not commits:  # nothing in 7 days: the newest commit is older
+            commits = await gh_api(f"repos/{repo}/commits?sha={ref}&per_page=1")
+    except EmptyRepo:  # no commits at all yet: a good read with nothing in it
+        commits = []
     if commits:
         head = commits[0]
         read.last_commit_sha = head.get("sha")
@@ -184,10 +208,15 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
         read.last_commit_at = when(((head.get("commit") or {}).get("committer") or {}).get("date"))
         if read.last_commit_sha:
             read.ci_state = await commit_ci(repo, read.last_commit_sha)
-    pulls = await gh_api(f"repos/{repo}/pulls?state=open&sort=updated&direction=desc"
-                         f"&per_page={PRS_PAGE}") or []
+    pulls: list[dict] = []
+    for page in range(1, PRS_PAGES + 1):  # every page, for the count; only the first is kept
+        batch = await gh_api(f"repos/{repo}/pulls?state=open&sort=updated&direction=desc"
+                             f"&per_page={PRS_PAGE}&page={page}") or []
+        pulls.extend(batch)
+        if len(batch) < PRS_PAGE:
+            break
     read.open_pr_count = len(pulls)
-    for n, pull in enumerate(pulls):
+    for n, pull in enumerate(pulls[:PRS_PAGE]):
         sha = (pull.get("head") or {}).get("sha")
         read.open_prs.append({
             "number": pull.get("number"),
@@ -285,6 +314,8 @@ async def _main() -> None:
         counts = await ingest(db)
     print(f"GitHub ingestor: {counts['ok']} repo(s) read, {counts['failed']} failed. "
           "Details on the Integrations page.")
+    if counts["failed"] and not counts["ok"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

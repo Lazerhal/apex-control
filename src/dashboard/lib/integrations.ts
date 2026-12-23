@@ -131,17 +131,24 @@ export type IntegrationCounts = {
   connected: number; // GitHub read fine
   problems: number; // GitHub read failed or is stale
   failingCi: number; // projects whose default branch's CI fails
+  needLook: number; // projects with either: each counted once, as the "need a look" filter
   openPrs: number;
   services: number;
 };
 
+// A failed or stale read, or failing CI on the default branch
+export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
+  return github.state === 'error' || github.state === 'stale' || github.ci === 'failure';
+}
+
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {
-  const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, openPrs: 0, services: 0 };
+  const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, services: 0 };
   for (const p of projects) {
     const g = p.github;
     if (g.state === 'ok') counts.connected += 1;
     if (g.state === 'error' || g.state === 'stale') counts.problems += 1;
     if (g.ci === 'failure') counts.failingCi += 1;
+    if (needsLook(g)) counts.needLook += 1;
     counts.openPrs += g.open_pr_count ?? 0;
     counts.services += p.services.length;
   }
@@ -192,7 +199,7 @@ export type IntegrationFilter = 'all' | 'problems' | 'connected';
 export function filterProjects(projects: IntegrationProject[], filter: IntegrationFilter, search = ''): IntegrationProject[] {
   const words = search.toLowerCase().split(/\s+/).filter(Boolean);
   return projects.filter(p => {
-    if (filter === 'problems' && !(p.github.state === 'error' || p.github.state === 'stale' || p.github.ci === 'failure')) return false;
+    if (filter === 'problems' && !needsLook(p.github)) return false;
     if (filter === 'connected' && p.github.state !== 'ok') return false;
     if (words.length) {
       const text = [p.project.name, projectLabel(p.project), p.github.repo ?? '', ...p.services.map(s => s.name)]

@@ -206,6 +206,84 @@ async def test_ci_only_for_the_newest_prs(client, session, db, monkeypatch):
     assert {p["ci"] for p in prs[:gi.PRS_WITH_CI]} == {"pending"}
 
 
+async def test_an_empty_repo_is_a_good_read(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    fake = fake_github(pulls=[])
+
+    async def empty(path):
+        if "/commits?" in path:
+            raise gi.EmptyRepo("The repo has no commits yet.")
+        return await fake(path)
+    monkeypatch.setattr(gi, "gh_api", empty)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
+    row = await db.fetchrow("select * from repo_activity")
+    assert row["error"] is None and row["ok_at"] == NOW
+    assert row["commits_7d"] == 0 and row["last_commit_sha"] is None and row["ci_state"] == "none"
+
+
+async def test_gh_409_empty_repo(monkeypatch):
+    async def run(args, cwd, timeout, gh_config=None):
+        return CommandResult(1, "", "gh: Git Repository is empty. (HTTP 409)")
+    monkeypatch.setattr(gi, "run_command", run)
+    with pytest.raises(gi.EmptyRepo):
+        await gi.gh_api("repos/a/b/commits?sha=main")
+
+
+async def test_ci_reads_every_page_of_check_runs(monkeypatch):
+    ok = {"status": "completed", "conclusion": "success"}
+    pages = {1: [ok] * 100, 2: [ok] * 30 + [{"status": "completed", "conclusion": "failure"}]}
+    asked = []
+
+    async def gh_api(path):
+        if "/check-runs" in path:
+            page = int(path.rsplit("page=", 1)[1])
+            asked.append(page)
+            return {"total_count": 131, "check_runs": pages[page]}
+        return {"state": "pending", "total_count": 0}
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.commit_ci("a/b", SHA) == "failure" and asked == [1, 2]
+
+
+async def test_ci_not_success_when_runs_are_left_unread(monkeypatch):
+    ok = {"status": "completed", "conclusion": "success"}
+
+    async def gh_api(path):
+        if "/check-runs" in path:
+            return {"total_count": 10_000, "check_runs": [ok] * 100}
+        return {"state": "pending", "total_count": 0}
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.commit_ci("a/b", SHA) == "pending"
+
+
+async def test_counts_every_open_pr_but_keeps_one_page(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    pull = {"number": 1, "title": "t", "user": {"login": "x"}, "draft": False,
+            "updated_at": None, "head": {"sha": None}}
+    pages = {1: [dict(pull, number=n) for n in range(100)],
+             2: [dict(pull, number=n) for n in range(100, 101)]}
+    fake = fake_github()
+
+    async def paged(path):
+        if "/pulls?" in path:
+            return pages[int(path.rsplit("page=", 1)[1])]
+        return await fake(path)
+    monkeypatch.setattr(gi, "gh_api", paged)
+    await gi.ingest(session, NOW)
+    row = await db.fetchrow("select open_pr_count, open_prs from repo_activity")
+    assert row["open_pr_count"] == 101 and len(json.loads(row["open_prs"])) == 100
+
+
+async def test_manual_run_exits_1_when_nothing_was_read(client, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+
+    async def down(path):
+        raise gi.GitHubError("gh api failed: HTTP 502")
+    monkeypatch.setattr(gi, "gh_api", down)
+    with pytest.raises(SystemExit) as e:
+        await gi._main()
+    assert e.value.code == 1
+
+
 async def test_a_failed_read_keeps_the_last_good_data(client, session, db, monkeypatch):
     await new_project(client, "apex", "APX", "Lazerhal/apex-control")
     monkeypatch.setattr(gi, "gh_api", fake_github())

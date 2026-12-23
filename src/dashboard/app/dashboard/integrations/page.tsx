@@ -205,7 +205,7 @@ export default function IntegrationsPage() {
           <div style={{ display: 'flex', gap: '12px', marginBottom: '12px', flexWrap: 'wrap' }}>
             <Stat label="Projects" value={counts.projects} />
             <Stat label="GitHub connected" value={counts.connected} color={STATE_COLORS.ok} />
-            <Stat label="Need a look" value={counts.problems + counts.failingCi} color={counts.problems + counts.failingCi ? '#EF4444' : undefined} />
+            <Stat label="Need a look" value={counts.needLook} color={counts.needLook ? '#EF4444' : undefined} />
             <Stat label="Open PRs" value={counts.openPrs} />
             <Stat label="Services" value={counts.services} />
           </div>

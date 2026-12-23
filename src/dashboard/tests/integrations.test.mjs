@@ -97,7 +97,11 @@ describe('counts and filters', () => {
   ];
 
   test('countIntegrations', () => {
-    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, openPrs: 4, services: 3 });
+    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, needLook: 3, openPrs: 4, services: 3 });
+    // A failed read that kept failing CI is one project to look at, not two
+    const both = [project('GGD', { state: 'error', ci: 'failure' })];
+    assert.equal(m.countIntegrations(both).needLook, 1);
+    assert.equal(m.filterProjects(both, 'problems').length, 1);
   });
 
   test('need a look: a failed or stale read, or failing CI', () => {
