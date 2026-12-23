@@ -47,6 +47,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,13 +79,13 @@ UNNOTED_AFTER = timedelta(minutes=2)
 STOPPED_FILE = "stopped.json"
 EVENTS_SHOWN = 50
 DOCKER = "docker"
+COMPOSE_PROJECT = "com.docker.compose.project"
 
 
 def booted_at(stat_file: str = "/proc/stat") -> datetime | None:
-    """When this machine (WSL's VM, which Windows starts afresh at every boot) last booted, from
-    the kernel's btime. A flow that ended "done" before it means the PC went down and came back;
-    an APEX restart alone leaves it as it was, so a shutdown still pending is never taken for one
-    that happened."""
+    """When this machine (WSL's VM) last booted, from the kernel's btime. An APEX restart alone
+    leaves it as it was. WSL can restart without Windows (wsl --shutdown), so a boot after the
+    flow is only half the proof: see _rebooted_since."""
     try:
         with open(stat_file) as f:
             for line in f:
@@ -95,9 +96,34 @@ def booted_at(stat_file: str = "/proc/stat") -> datetime | None:
     return None
 
 
-def _rebooted_since(moment: datetime | None) -> bool:
+async def agent_started_at() -> datetime | None:
+    """When the Morpheus agent started, from its /health. It runs as a Windows service, so it
+    starts with Windows: a WSL-only restart leaves it as it was. None: no answer, or an agent
+    from before 1.1.0 that doesn't say."""
+    from src.machine import morpheus
+    try:
+        health = await morpheus.call("GET", "/health", timeout=httpx.Timeout(5.0))
+        started = datetime.fromisoformat(str(health["started_at"]))
+    except (morpheus.AgentError, morpheus.AgentRefused, KeyError, TypeError, ValueError):
+        return None
+    return started if started.tzinfo else None
+
+
+async def _rebooted_since(moment: datetime | None) -> bool | None:
+    """Whether the PC (Windows, not only WSL) booted after the moment. True only when both WSL's
+    kernel and the Windows agent started after it; False when either shows it didn't (WSL
+    restarting alone, or nothing restarted); None when WSL restarted but the agent doesn't
+    answer yet, so nothing is decided until it does. A shutdown still pending is never taken
+    for one that happened."""
+    if moment is None:
+        return False
     boot = booted_at()
-    return moment is not None and boot is not None and boot > moment
+    if boot is not None and boot <= moment:
+        return False  # WSL didn't restart, so Windows didn't either
+    agent = await agent_started_at()
+    if agent is None:
+        return None
+    return agent > moment
 
 
 class StepFailed(Exception):
@@ -232,14 +258,20 @@ class Steps:
         projects = get_settings().ups_stop_project_list
         if not projects:
             return []
-        # One listing however many projects (filters on the same key are OR'd), so the stop
-        # step takes at most two docker calls and stays inside the job's time
-        filters = [arg for project in projects
-                   for arg in ("--filter", f"label=com.docker.compose.project={project}")]
-        result = await _docker("ps", *filters, "--format", "{{.Names}}")
+        # One listing of every compose container with its project, picked here: Docker ANDs
+        # label filters, so one filter per project would match nothing. The stop step stays at
+        # two docker calls whatever the list, inside the job's time
+        wanted = set(projects)
+        result = await _docker("ps", "--filter", f"label={COMPOSE_PROJECT}",
+                               "--format", f'{{{{.Label "{COMPOSE_PROJECT}"}}}}\t{{{{.Names}}}}')
         if not result.ok:
             raise StepFailed(f"docker ps: {result.message()[:200]}")
-        return list(dict.fromkeys(n.strip() for n in result.out.splitlines() if n.strip()))
+        names = []
+        for line in result.out.splitlines():
+            project, _, name = line.partition("\t")
+            if project.strip() in wanted and name.strip():
+                names.append(name.strip())
+        return list(dict.fromkeys(names))
 
     async def stop(self, db: AsyncSession) -> str:
         projects = ", ".join(get_settings().ups_stop_project_list) or "none set"
@@ -390,12 +422,15 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
         await _cut_off(db, run)
         return "cut off"
 
-    if (st.stage == "done" and st.stage_at is not None and not _rebooted_since(st.stage_at)
+    if (st.stage == "done" and st.stage_at is not None
             and moment - st.stage_at >= STILL_UP_AFTER):
-        # Windows took the shutdown, but the machine hasn't booted since and is still up well
-        # past the delay (shutdown /a, or a shutdown that never finished): not done after all
-        await db.commit()
-        await _still_up(db, run)
+        done_at = st.stage_at
+        await db.commit()  # the agent may be asked: no row lock held meanwhile
+        if await _rebooted_since(done_at) is False:
+            # Windows took the shutdown, but the PC hasn't booted since (WSL restarting alone
+            # doesn't count) and is still up well past the delay (shutdown /a, or a shutdown
+            # that never finished): not done after all
+            await _still_up(db, run, done_at)
         st = await state(db, lock=True)
     was_on_battery = st.on_battery
 
@@ -761,8 +796,13 @@ async def back_after_shutdown(db: AsyncSession, run: Round) -> str | None:
     containers still noted as stopped between outages (a flow that failed to start them)."""
     global _start_failure_told
     from src import approvals
+    # Asked before the row is locked: the agent may take a few seconds to answer
+    seen = await state(db)
+    seen_at = seen.stage_at
+    rebooted = await _rebooted_since(seen_at) if seen.stage == "done" else False
+    await db.commit()
     st = await state(db, lock=True)
-    came_back = st.stage == "done" and _rebooted_since(st.stage_at)
+    came_back = st.stage == "done" and st.stage_at == seen_at and rebooted is True
     when = st.stage_at
     if came_back:
         # The next reading starts afresh: still on battery is a new outage, with a new window
@@ -810,11 +850,12 @@ async def back_after_shutdown(db: AsyncSession, run: Round) -> str | None:
 _start_failure_told: str | None = None
 
 
-async def _still_up(db: AsyncSession, run: Round) -> None:
+async def _still_up(db: AsyncSession, run: Round, done_at: datetime | None = None) -> None:
     """Windows took the shutdown, but APEX is still running long after: the flow failed. The
-    containers start again, the GPU hold ends, and a low battery can try once more."""
+    containers start again, the GPU hold ends, and a low battery can try once more. done_at: the
+    flow this was checked for (a newer one is left alone)."""
     st = await state(db, lock=True)
-    if st.stage != "done":
+    if st.stage != "done" or (done_at is not None and st.stage_at != done_at):
         await db.rollback()
         return
     from src import approvals

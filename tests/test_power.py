@@ -8,7 +8,6 @@ import struct
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from src.config import Settings, get_settings
@@ -98,7 +97,15 @@ def settings(monkeypatch):
     monkeypatch.setattr(s, "ups_critical_runtime_min", 8)
     # The machine booted before the test's clock: no flow counts as followed by a reboot
     monkeypatch.setattr(power, "booted_at", lambda: START - timedelta(hours=1))
+    monkeypatch.setattr(power, "agent_started_at", agent_started(START - timedelta(hours=1)))
     return s
+
+
+def agent_started(when):
+    """The Windows agent's start time as its /health would give it (None: no answer)."""
+    async def started():
+        return when
+    return started
 
 
 @pytest.fixture
@@ -497,8 +504,9 @@ async def test_back_after_the_shutdown(sim, db, monkeypatch, tmp_path, settings)
     async with AsyncSessionLocal() as session:
         # Seconds later, in the same process: Windows is still shutting down, nothing to do
         assert await power.back_after_shutdown(session, sim.run) is None
-    # The PC booted again after the shutdown
+    # The PC booted again after the shutdown: WSL and the Windows agent both started since
     monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(hours=1))
+    monkeypatch.setattr(power, "agent_started_at", agent_started(START + timedelta(hours=1)))
     async with AsyncSessionLocal() as session:
         assert await power.back_after_shutdown(session, sim.run) == "back"
     assert sim.told[-1].startswith("APEX is back after the UPS shutdown at ")
@@ -687,6 +695,69 @@ async def test_an_apex_restart_is_not_a_reboot(sim, db, monkeypatch):
     assert (await row(db))["stage"] == "done" and sim.steps.started == []
 
 
+async def test_wsl_restarting_alone_is_not_a_reboot(sim, db, monkeypatch):
+    await sim.round()
+    sim.ups.battery(runtime=7)
+    await sim.round()
+    await _ups_hold(db)
+    # wsl --shutdown during the delay: WSL's kernel is new, the Windows agent isn't
+    monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(minutes=1))
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await power.back_after_shutdown(session, sim.run) is None
+    state = await row(db)
+    assert (state["stage"], state["outage_started_at"] is not None) == ("done", True)
+    assert sim.steps.started == []
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 1
+    # Windows never went down: past the delay it is a failure, as with no restart at all
+    sim.clock.move(minutes=13)
+    await sim.round()
+    assert (await row(db))["stage"] == "failed"
+    assert sim.steps.started == [True]
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+
+
+async def test_a_reboot_waits_for_the_windows_agent_to_answer(sim, db, monkeypatch):
+    await sim.round()
+    sim.ups.battery(runtime=7)
+    await sim.round()
+    await _ups_hold(db)
+    # WSL booted again, but the agent doesn't answer yet: neither back nor still up
+    monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(minutes=5))
+    monkeypatch.setattr(power, "agent_started_at", agent_started(None))
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await power.back_after_shutdown(session, sim.run) is None
+    sim.clock.move(minutes=13)
+    await sim.round()
+    assert (await row(db))["stage"] == "done" and sim.steps.started == []
+    # The agent answers, started after the shutdown: Windows came back
+    monkeypatch.setattr(power, "agent_started_at", agent_started(START + timedelta(minutes=4)))
+    async with AsyncSessionLocal() as session:
+        assert await power.back_after_shutdown(session, sim.run) == "back"
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+
+
+async def test_the_agent_s_start_time_comes_from_its_health(monkeypatch):
+    from src.machine import morpheus
+
+    async def health(method, path, **kw):
+        assert (method, path) == ("GET", "/health")
+        return {"ok": True, "started_at": "2026-12-23T01:00:00+00:00"}
+    monkeypatch.setattr(morpheus, "call", health)
+    assert await power.agent_started_at() == datetime(2026, 12, 23, 1, tzinfo=timezone.utc)
+
+    async def old_agent(method, path, **kw):
+        return {"ok": True}
+    monkeypatch.setattr(morpheus, "call", old_agent)
+    assert await power.agent_started_at() is None
+
+    async def down(method, path, **kw):
+        raise morpheus.AgentError("Morpheus did not answer")
+    monkeypatch.setattr(morpheus, "call", down)
+    assert await power.agent_started_at() is None
+
+
 async def test_a_request_filed_before_shutdown_was_turned_off_never_runs(sim, db, client,
                                                                         settings, monkeypatch):
     await client.post("/api/control/pause")
@@ -825,10 +896,17 @@ class Docker:
         if self.fail and args[0] == self.fail:
             return CommandResult(1, "", "permission denied")
         if args[0] == "ps":
-            # --filter label=com.docker.compose.project=<name>, once per project (OR'd)
-            projects = [a.rsplit("=", 1)[1] for a in args if a.startswith("label=")]
-            return CommandResult(0, "".join(f"{n}\n" for p in projects
-                                            for n in self.running.get(p, [])), "")
+            # As Docker does: every label filter must match (AND), "label=key" matching any
+            # value; the format prints the project and the name
+            filters = [a[len("label="):] for a in args if a.startswith("label=")]
+            assert "--format" in args and "\t" in args[args.index("--format") + 1]
+            rows = []
+            for project, names in self.running.items():
+                labels = {power.COMPOSE_PROJECT: project}
+                if all((f in labels) if "=" not in f else
+                       labels.get(f.split("=", 1)[0]) == f.split("=", 1)[1] for f in filters):
+                    rows += [f"{project}\t{n}\n" for n in names]
+            return CommandResult(0, "".join(rows), "")
         return CommandResult(0, "", "")
 
 
@@ -836,7 +914,9 @@ class Docker:
 def docker(monkeypatch, tmp_path, settings):
     monkeypatch.setattr(settings, "ups_state_dir", str(tmp_path))
     monkeypatch.setattr(settings, "ups_stop_projects", "litellm,hermes,searxng")
-    fake = Docker({"litellm": ["litellm-db-1", "litellm-litellm-1"], "hermes": ["hermes"]})
+    # dashboard isn't in the list: its containers are left running
+    fake = Docker({"litellm": ["litellm-db-1", "litellm-litellm-1"], "hermes": ["hermes"],
+                   "dashboard": ["dashboard-web-1"]})
     monkeypatch.setattr(power, "_docker", fake)
     return fake
 

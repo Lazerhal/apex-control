@@ -10,6 +10,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from datetime import datetime
 
 import pytest
 
@@ -508,6 +509,8 @@ def test_health_lists_what_apex_may_ask_for(served):
     assert status == 200 and body["ok"] is True
     assert set(body["actions"]) == set(actions.ALLOWED)
     assert body["choices"]["rgb_profile"] == ["Normal", "Off"]
+    # When the agent started: APEX's sign that Windows itself came back after a UPS shutdown
+    assert datetime.fromisoformat(body["started_at"]).tzinfo is not None
 
 
 @pytest.mark.parametrize("key", [None, "wrong", KEY[:-1]])
