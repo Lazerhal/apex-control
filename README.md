@@ -586,7 +586,8 @@ call when there are more) with the CI of the newest 20. CI is one state from the
 200) and the commit statuses together: failure if anything failed, else pending if anything still
 runs, else success, else none; partial when there were more runs than it read and none of the
 read ones failed, and unknown when GitHub has no checks for that commit (a fork PR's head). After 3 minutes
-on one repo, the remaining PRs' CI is left unread, and after 14 minutes the run starts no further
+on one repo, the remaining PRs' CI is left unread (a PR left out this way shows the CI last read
+for the same commit, marked "last read", and goes first next time), and after 14 minutes the run starts no further
 repo (they keep their last read and go first next time, and so does a repo whose PRs' CI was left
 unread), inside the job's 20-minute timeout. It goes into `repo_activity`, one row per
 project. A repo that can't be read keeps its last good data, with the error; a project without a
