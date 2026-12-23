@@ -3,6 +3,7 @@
 A sale gives Ledger one sale row (price, Gumroad's fee, and what is left). Gumroad marks a
 refund or a chargeback on the sale itself, with no date of its own, so Ledger adds a refund or
 dispute row for the full price, dated like the sale, and takes it away again if the mark goes.
+A sale marked both gets the dispute row only, so its price is taken back once.
 A partial refund says no amount: the sale is flagged and its amount kept.
 
 Each product's project comes from LEDGER_GUMROAD_PRODUCTS; a product not listed is shared.
@@ -63,7 +64,8 @@ def records(sale, products: dict[str, str]) -> list[Record]:
     rows = [Record(external_id=sale_id, kind="sale", amount_minor=price, fee_minor=fee,
                    net_minor=price - fee, partly_refunded=sale.get("partially_refunded") is True,
                    **common)]
-    if sale.get("refunded") is True:
+    # A chargeback takes the price back once: a sale marked refunded too is not taken twice
+    if sale.get("refunded") is True and sale.get("chargedback") is not True:
         rows.append(Record(external_id=f"{sale_id}:refund", parent_id=sale_id, kind="refund",
                            amount_minor=-price, fee_minor=0, net_minor=-price, **common))
     if sale.get("chargedback") is True:

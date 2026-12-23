@@ -294,12 +294,17 @@ only reads: every call is a GET, and nothing here can create a charge, a refund 
   `view_sales` scope), sent as a header, never in the address. `LEDGER_GUMROAD_PRODUCTS`
   (`product_id=KEY,...`) says which project each product belongs to; a product not listed is
   shared income. Gumroad marks a refund or chargeback on the sale with no date of its own, so
-  Ledger dates its refund row like the sale, and removes it if the mark goes. A partial refund
-  has no amount: the sale is counted in full and flagged. Nothing about the buyer is kept.
+  Ledger dates its refund row like the sale, and removes it if the mark goes (a sale marked both
+  is taken back once). A partial refund has no amount: the sale is counted in full and flagged.
+  Nothing about the buyer is kept.
 
-The first read of each key goes back a year; later reads go back 35 days, so a refund marked on
-an older sale is caught within the Costs page's month. Only US dollars are added up; a record in
-another currency is kept and counted as such. A failed read keeps what was read before, shows on
+The first read of each key goes back a year, and stays that long until one such read is whole
+(not stopped at its page limit). Later reads go back 7 days for Stripe, which dates refunds and
+disputes itself, and 95 days for Gumroad, past the Costs page's longest window, so a refund
+marked on an older sale still shows there. After each read every stored record of that key gets
+its project again from `LEDGER_STRIPE_KEYS` and `LEDGER_GUMROAD_PRODUCTS` as they are now, so a
+project made later or a product added to the list takes its older income with it. Only US
+dollars are added up; a record in another currency is kept and counted as such. A failed read keeps what was read before, shows on
 the Costs page and in `/costs`, and records a `ledger.income.failed` event once (and
 `ledger.income.recovered` when it reads again). The source's answer is never stored or shown,
 only Ledger's own words, so a key never ends up in the database or a log.

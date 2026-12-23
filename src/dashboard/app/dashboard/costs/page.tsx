@@ -16,6 +16,7 @@ import {
   hasNoCosts,
   incomeNote,
   itemPrice,
+  netColor,
   monthlyKnown,
   projectLabel,
   projectOptions,
@@ -206,7 +207,7 @@ export default function CostsPage() {
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Known cost a month" value={usd(knownMonthly)} />
-        <Stat label={`Income, net, ${shownDays}d`} value={usd(data.totals.income.net_usd)} color="var(--success)" />
+        <Stat label={`Income, net, ${shownDays}d`} value={usd(data.totals.income.net_usd)} color={netColor(data.totals.income.net_usd)} />
         <Stat label={`Paid to models, ${shownDays}d`} value={usd(data.totals.model_paid_usd)} color="var(--accent)" />
         <Stat label={`Plan runs at list price, ${shownDays}d`} value={usd(data.totals.model_plan_usd)} color="var(--text-muted)" />
         <Stat label={`Shared model spend, ${shownDays}d`} value={usd(data.totals.shared_model_paid_usd)} color="var(--warning)" />
@@ -246,7 +247,7 @@ export default function CostsPage() {
                       {r.per_use_items > 0 && <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>+ {r.per_use_items} per use</div>}
                     </td>
                     <td style={{ ...num, color: 'var(--text-muted)' }}>{usd(r.monthly_revenue_usd)}</td>
-                    <td style={{ ...num, color: r.income.net_usd ? 'var(--success)' : undefined }}>
+                    <td style={{ ...num, color: netColor(r.income.net_usd) }}>
                       {usd(r.income.net_usd)}
                       {incomeNote(r.income) && <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{incomeNote(r.income)}</div>}
                     </td>
@@ -272,7 +273,7 @@ export default function CostsPage() {
               <Stat label="Sales" value={usd(data.totals.income.sales_usd)} color="var(--success)" />
               <Stat label="Refunds and disputes" value={usd(data.totals.income.refunds_usd)} color="var(--warning)" />
               <Stat label="Fees kept" value={usd(data.totals.income.fees_usd)} color="var(--text-muted)" />
-              <Stat label="Net" value={usd(data.totals.income.net_usd)} color="var(--success)" />
+              <Stat label="Net" value={usd(data.totals.income.net_usd)} color={netColor(data.totals.income.net_usd)} />
               {hasIncome(data.totals.shared_income) && (
                 <Stat label="Of it shared (no project)" value={usd(data.totals.shared_income.net_usd)} color="var(--warning)" />
               )}

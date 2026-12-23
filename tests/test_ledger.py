@@ -298,13 +298,13 @@ async def test_sync_saves_records_by_project_and_reads_again_without_doubling(ke
     assert states["DCL"]["last_ok_at"] == NOW and states["DCL"]["backfilled_at"] == NOW
     assert states["DCL"]["last_read"] == 2 and states["DCL"]["last_error"] is None
 
-    # Read again an hour later: only the last 35 days, and the same rows updated, not doubled
+    # Read again an hour later: only the last 7 days, and the same rows updated, not doubled
     later = NOW + timedelta(hours=1)
     source = Source({"has_more": False, "data": [txn(2, amount=1200)]},
                     {"has_more": False, "data": []})
     await run_sync(source, later)
     assert source.requests[0].url.params["created[gte]"] == str(
-        int((later - timedelta(days=35)).timestamp()))
+        int((later - timedelta(days=7)).timestamp()))
     assert await db.fetchval("select count(*) from income_records") == 3
     assert await db.fetchval(
         "select amount_minor from income_records where external_id = 'txn_0002'") == 1200
@@ -323,6 +323,68 @@ async def test_gumroad_refund_row_goes_when_the_mark_goes(keys, client, db):
     await run_sync(Source({"success": True, "sales": [sale("s1")]}), NOW + timedelta(hours=1))
     assert {r["external_id"] for r in await db.fetch("select external_id from income_records")} \
         == {"s1", "s2"}
+
+
+async def test_gumroad_reads_back_past_the_longest_window(keys, client, db):
+    keys(token=GUMROAD_TOKEN)
+    await run_sync(Source({"success": True, "sales": []}))
+    source = Source({"success": True, "sales": []})
+    later = NOW + timedelta(hours=1)
+    await run_sync(source, later)
+    assert source.requests[0].url.params["after"] == (
+        later - timedelta(days=95 + 1)).date().isoformat()
+
+
+async def test_a_long_read_cut_short_is_long_again_next_time(keys, client, db, monkeypatch):
+    monkeypatch.setattr(stripe, "MAX_PAGES", 1)
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    [outcome] = await run_sync(Source({"has_more": True, "data": [txn(2)]}))
+    assert outcome.ok and "page limit" in outcome.error
+    state = await db.fetchrow("select * from income_sources")
+    assert state["backfilled_at"] is None and state["last_ok_at"] == NOW
+    later = NOW + timedelta(hours=1)
+    source = Source({"has_more": False, "data": [txn(1)]})
+    await run_sync(source, later)
+    assert source.requests[0].url.params["created[gte]"] == str(
+        int((later - timedelta(days=365)).timestamp()))
+    assert (await db.fetchrow("select backfilled_at from income_sources"))["backfilled_at"] \
+        == later
+
+
+async def test_records_follow_the_keys_and_products_as_they_are_now(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}", token=GUMROAD_TOKEN, products="old===GGD")
+    sales = {"success": True, "sales": [sale("s1", product="old=="), sale("s2", product="new")]}
+    await run_sync(Source({"has_more": False, "data": [txn(1)]}, sales))
+    # No project has DCL or GGD yet: all of it is shared
+    assert await db.fetchval("select count(*) from income_records where project_id is null") == 3
+    dcl = await new_project(client, "DayCheck", "DCL")
+    ggd = await new_project(client, "Games", "GGD")
+    # The products move: "new" now belongs to GGD and "old" to no one. Nothing old is read again
+    keys(stripe_keys=f"DCL={STRIPE_KEY}", token=GUMROAD_TOKEN, products="new=GGD")
+    await run_sync(Source({"has_more": False, "data": []}, {"success": True, "sales": []}),
+                   NOW + timedelta(hours=1))
+    rows = {r["external_id"]: r["project_id"] for r in await db.fetch(
+        "select external_id, project_id from income_records")}
+    assert rows == {"txn_0001": uuid.UUID(dcl["id"]), "s1": None, "s2": uuid.UUID(ggd["id"])}
+
+
+async def test_a_sale_refunded_and_charged_back_is_taken_back_once():
+    rows = gumroad.records(sale("s1", refunded=True, chargedback=True), {})
+    assert [(r.external_id, r.net_minor) for r in rows] == [("s1", 450), ("s1:dispute", -500)]
+
+
+async def test_recovered_is_told_after_a_failure_not_after_a_note(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    unreadable = {"id": "txn_bad", "reporting_category": "charge"}
+    await run_sync(Source({"has_more": False, "data": [txn(1), unreadable]}))
+    await run_sync(Source({"has_more": False, "data": []}), NOW + timedelta(hours=1))
+    assert await db.fetchval("select count(*) from events where kind like 'ledger.%'") == 0
+    await run_sync(Source(httpx.Response(500)), NOW + timedelta(hours=2))
+    # A read that went well, but with a note, still ends the failure
+    await run_sync(Source({"has_more": False, "data": [unreadable]}), NOW + timedelta(hours=3))
+    kinds = [r["kind"] for r in await db.fetch(
+        "select kind from events where kind like 'ledger.%' order by seq")]
+    assert kinds == ["ledger.income.failed", "ledger.income.recovered"]
 
 
 async def test_failed_read_keeps_what_was_read_and_tells_once(keys, client, db):

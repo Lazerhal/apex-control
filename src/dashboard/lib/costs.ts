@@ -209,6 +209,12 @@ export function incomeNote(income: IncomeFigures): string {
   return parts.join(' · ');
 }
 
+// The colour of a net income figure: green only for money made, red for a loss
+export function netColor(net: number | null | undefined): string | undefined {
+  if (!net || !Number.isFinite(net)) return undefined;
+  return net > 0 ? 'var(--success)' : '#EF4444';
+}
+
 // How long ago, in the largest whole unit
 export function ago(iso: string | null, now: number = Date.now()): string {
   const t = iso ? Date.parse(iso) : NaN;

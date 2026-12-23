@@ -1,13 +1,16 @@
 """Saves what the readers find: income_records, and how each read went in income_sources.
 
 Runs every hour (the ledger-income job) and by hand (`python -m src.ledger sync`). With no key
-set it does nothing. The first read of an account goes back BACKFILL_DAYS; later reads go back
-LOOKBACK_DAYS, which is long enough for a Gumroad refund marked on a sale within the Costs
-page's month and for every Stripe refund (Stripe dates a refund itself).
+set it does nothing. The first read of an account goes back BACKFILL_DAYS, and goes on doing so
+until one such read is whole (not stopped at its page limit). Later reads go back LOOKBACK_DAYS
+for its source: Stripe dates a refund or dispute itself, so a few days catch everything, while
+Gumroad marks a refund on the sale, so its reads go back past the Costs page's longest window
+(90 days).
 
 A record is saved under its source's own id, so reading it again changes nothing but what
-changed at the source. Each record's project is looked up by key when it is saved: a key no
-live project has makes the record shared until one does and the record is read again.
+changed at the source. After each read every stored record of the account gets its project
+again, from the keys and the product list as they are now: a project made later, or a product
+added to LEDGER_GUMROAD_PRODUCTS, takes its records with it, however old.
 """
 import logging
 from collections.abc import Awaitable, Callable
@@ -15,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import and_, delete, select, true
+from sqlalchemy import and_, delete, select, true, update
 from sqlalchemy.dialects.postgresql import insert
 
 from src import events
@@ -27,7 +30,7 @@ from src.ledger.read import Read, ReadError
 logger = logging.getLogger(__name__)
 
 BACKFILL_DAYS = 365
-LOOKBACK_DAYS = 35
+LOOKBACK_DAYS = {"stripe": 7, "gumroad": 95}
 CHUNK = 500  # rows a statement
 MAX_NOTE = 300
 
@@ -38,6 +41,8 @@ class Account:
     account: str
     name: str  # how Hunter sees it: "Stripe (DCL)", "Gumroad"
     read: Callable[[httpx.AsyncClient, datetime], Awaitable[Read]]
+    # Gumroad: each product's project key. None: every record is the account's own project
+    products: dict[str, str] | None = None
 
 
 @dataclass
@@ -60,7 +65,8 @@ def accounts(settings=None) -> list[Account]:
     if settings.ledger_gumroad_token:
         token, products = settings.ledger_gumroad_token, settings.ledger_gumroad_product_map
         found.append(Account("gumroad", gumroad.ACCOUNT, "Gumroad",
-                             lambda client, since: gumroad.read(client, token, products, since)))
+                             lambda client, since: gumroad.read(client, token, products, since),
+                             products=products))
     return found
 
 
@@ -86,27 +92,66 @@ async def _state(session, account: Account) -> IncomeSource | None:
     return await session.get(IncomeSource, (account.source, account.account))
 
 
+def failed(state: IncomeSource | None) -> str | None:
+    """The error of a last read that failed, None if it went well (a note on a read that went
+    well is no failure)."""
+    if state is None or not state.last_error or state.last_run_at == state.last_ok_at:
+        return None
+    return state.last_error
+
+
 async def _save_state(session, account: Account, now: datetime, *, ok: bool,
-                      error: str | None, read: int | None = None) -> str | None:
-    """Notes how a read went; returns the error noted before it."""
+                      error: str | None, read: int | None = None,
+                      whole: bool = False) -> IncomeSource | None:
+    """Notes how a read went; returns the state as it was before, detached from the session."""
     state = await _state(session, account)
+    before = IncomeSource(last_run_at=state.last_run_at, last_ok_at=state.last_ok_at,
+                          last_error=state.last_error) if state else None
     if state is None:
         state = IncomeSource(source=account.source, account=account.account)
         session.add(state)
-    before = state.last_error
     state.last_run_at, state.last_error = now, error
     if ok:
         state.last_ok_at, state.last_read = now, read
-        state.backfilled_at = state.backfilled_at or now
+        # A long read that stopped at its page limit is not whole: the next one is long too
+        if whole:
+            state.backfilled_at = state.backfilled_at or now
     return before
 
 
+async def _live_projects(session, keys) -> dict[str, object]:
+    keys = {k for k in keys if k}
+    if not keys:
+        return {}
+    return dict((await session.execute(select(Project.key, Project.id).where(
+        Project.key.in_(keys), Project.deleted_at.is_(None)))).all())
+
+
+async def _remap(session, account: Account) -> None:
+    """Every stored record of the account gets its project from the keys as they are now."""
+    mine = and_(IncomeRecord.source == account.source, IncomeRecord.account == account.account)
+    if account.products is None:
+        projects = await _live_projects(session, [account.account])
+        await session.execute(update(IncomeRecord).where(mine).values(
+            project_id=projects.get(account.account)))
+        return
+    projects = await _live_projects(session, account.products.values())
+    by_project = {}
+    for product, key in account.products.items():
+        by_project.setdefault(projects.get(key), []).append(product)
+    for project_id, products in by_project.items():
+        await session.execute(update(IncomeRecord).where(
+            mine, IncomeRecord.product.in_(products)).values(project_id=project_id))
+    # A product not listed (or no product at all) is shared
+    listed = list(account.products)
+    await session.execute(update(IncomeRecord).where(
+        mine, IncomeRecord.project_id.is_not(None),
+        IncomeRecord.product.is_(None) | IncomeRecord.product.not_in(listed) if listed
+        else true()).values(project_id=None))
+
+
 async def _save_records(session, account: Account, read: Read) -> None:
-    keys = {r.project_key for r in read.records if r.project_key}
-    projects = dict((await session.execute(
-        select(Project.key, Project.id).where(Project.key.in_(keys),
-                                              Project.deleted_at.is_(None))
-    )).all()) if keys else {}
+    projects = await _live_projects(session, {r.project_key for r in read.records})
     rows = [dict(source=r.source, account=r.account, external_id=r.external_id,
                  parent_id=r.parent_id, kind=r.kind, project_id=projects.get(r.project_key),
                  product=r.product, occurred_at=r.occurred_at, currency=r.currency,
@@ -138,7 +183,8 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
     sessions = _sessions(session_factory)
     async with sessions() as session:
         state = await _state(session, account)
-        days = LOOKBACK_DAYS if state is not None and state.backfilled_at else BACKFILL_DAYS
+        days = (LOOKBACK_DAYS[account.source] if state is not None and state.backfilled_at
+                else BACKFILL_DAYS)
     outcome = Outcome(account)
     try:
         read = await account.read(client, now - timedelta(days=days))
@@ -154,14 +200,17 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
         async with session.begin():
             if outcome.ok:
                 await _save_records(session, account, read)
-            before = await _save_state(session, account, now, ok=outcome.ok,
-                                       error=outcome.error, read=outcome.read)
+                await _remap(session, account)
+            before = failed(await _save_state(
+                session, account, now, ok=outcome.ok, error=outcome.error, read=outcome.read,
+                whole=outcome.ok and not read.truncated))
+    # Told once a failure starts or changes, and once it ends
     if not outcome.ok and outcome.error != before:
         await events.emit("ledger.income.failed", source="ledger", module="ledger",
                           target=account.name, status="error", payload={
                               "source": account.source, "account": account.account,
                               "error": outcome.error}, session_factory=session_factory)
-    elif outcome.ok and before and not outcome.error:
+    elif outcome.ok and before:
         await events.emit("ledger.income.recovered", source="ledger", module="ledger",
                           target=account.name, payload={
                               "source": account.source, "account": account.account,
