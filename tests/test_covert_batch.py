@@ -26,6 +26,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "telegram_bot_token", "token")
     monkeypatch.setattr(settings, "telegram_owner_chat_id", "42")
     monkeypatch.setattr(night_batch, "_started", None)
+    monkeypatch.setattr(night_batch, "_current", None)
     monkeypatch.setattr(night_batch, "COVERT_STATE_FILE", tmp_path / "state/covert-batch")
     monkeypatch.setattr(night_batch, "COVERT_CHECK_SECONDS", 0.01)
 
@@ -57,13 +58,15 @@ def mode(monkeypatch):
 
 
 @pytest.fixture
-def started(monkeypatch):
-    """The runs of the night-batch job that start_in_covert starts."""
+def started(monkeypatch, slow_work, sent):
+    """The runs of the night-batch job that start_in_covert starts, each run to its end."""
     runs = []
 
     async def run_job(job_id):
         runs.append(job_id)
+        await night_batch.run_night_batch()
     monkeypatch.setattr(service, "run_job", run_job)
+    slow_work["go_on"].set()
     return runs
 
 
@@ -86,13 +89,16 @@ def sent(monkeypatch):
 @pytest.fixture
 def slow_work(monkeypatch):
     """Local reviews that go on until they are stopped; the drafts find nothing to do."""
-    state = {"started": asyncio.Event(), "stopped": False, "go_on": asyncio.Event()}
+    state = {"started": asyncio.Event(), "stopped": False, "go_on": asyncio.Event(),
+             "fail": False}
 
     async def review(report):
         state["started"].set()
         try:
             await state["go_on"].wait()
             report.reviewed.append(5)
+            if state["fail"]:
+                report.failed.append("review of #6: down")
         except asyncio.CancelledError:
             state["stopped"] = True
             raise
@@ -183,12 +189,33 @@ async def test_while_paused_nothing_starts_and_it_starts_after_resume(mode, star
 
 
 async def test_nothing_starts_while_a_run_is_going(mode, started, slow_work, sent):
+    slow_work["go_on"].clear()
     run = asyncio.create_task(night_batch.run_night_batch())
     await slow_work["started"].wait()
+    mode.key = "APR-0009"  # a new switch while it runs
     await start()
     assert started == []
     slow_work["go_on"].set()
     await run
+
+
+async def test_a_1_30_run_that_begins_in_covert_counts_for_the_switch(mode, started, sent):
+    await night_batch.run_night_batch()  # the scheduled one
+    await start()
+    assert started == [] and len(sent) == 1
+
+
+async def test_a_run_that_never_began_is_started_again(mode, started, sent, monkeypatch):
+    answers = iter([False, True, False, False])  # paused just as the first one would begin
+
+    async def apex_paused():
+        return next(answers)
+    monkeypatch.setattr(night_batch, "apex_paused", apex_paused)
+    await start()
+    assert sent == []
+    await start()
+    assert started == ["night-batch", "night-batch"]
+    assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
 
 
 async def test_the_run_it_starts_is_the_night_batch_job_itself(mode, monkeypatch, slow_work,
@@ -260,13 +287,37 @@ async def test_turned_off_a_run_in_covert_is_not_watched(mode, slow_work, sent, 
     assert mode.reads == 0
 
 
-async def test_one_run_at_a_time(mode, slow_work, sent):
+async def test_one_run_at_a_time_and_a_second_ends_with_the_first(mode, slow_work, sent):
     first = asyncio.create_task(night_batch.run_night_batch())
     await slow_work["started"].wait()
-    await night_batch.run_night_batch()  # skipped at once
+    second = asyncio.create_task(night_batch.run_night_batch())
+    await asyncio.sleep(0.05)
+    assert not second.done()  # waits: its job's result must not say it ended
+    slow_work["go_on"].set()
+    await asyncio.gather(first, second)
+    assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+
+
+async def test_a_second_run_gets_the_first_one_s_failure(mode, slow_work, sent):
+    slow_work["fail"] = True
+    first = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+    second = asyncio.create_task(night_batch.run_night_batch())
+    await asyncio.sleep(0.05)
+    slow_work["go_on"].set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert [type(r) for r in results] == [RuntimeError, RuntimeError] and len(sent) == 1
+
+
+async def test_a_second_run_s_time_limit_never_stops_the_first(mode, slow_work, sent):
+    first = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(night_batch.run_night_batch(), 0.05)
+    assert not first.done()
     slow_work["go_on"].set()
     await first
-    assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+    assert not slow_work["stopped"] and sent == ["🌙 Overnight batch\nLocal reviews: #5"]
 
 
 async def test_the_job_s_time_limit_stops_the_work_behind_the_watch(mode):
