@@ -4,8 +4,8 @@
     POST /actions   {"action": "power_plan", "value": "balanced", "request": "A-12"}
 
 Every request needs the key in X-Morpheus-Key and must come from an allowed address
-(allowed_clients). Every action asked for is written to the actions log, done, refused or
-failed, with who asked and the APEX approval it came with; the key never is. One action runs at
+(allowed_clients). Every action asked for is written to the actions log, done, refused, failed
+or unsure (it may or may not have happened), with who asked and the APEX approval it came with; the key never is. One action runs at
 a time. Shutdown and reboot run only with an APEX approval (A-n), so a repeat is always known.
 """
 import hmac
@@ -262,8 +262,8 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 return self._answer(502, {"failed": str(e)})
             except Unsure as e:
                 # It stays "started": a repeat is refused (409), never run again, and APEX counts
-                # a 500 as unknown, not as the action's failure
-                self._record("failed", action, value, request, str(e))
+                # a 500 as unknown, not as the action's failure: so the log says unsure too
+                self._record("unsure", action, value, request, str(e))
                 return self._answer(500, {"failed": str(e)})
             except Exception as e:  # never the whole server
                 # It may have changed something before it broke, so it stays "started": a repeat

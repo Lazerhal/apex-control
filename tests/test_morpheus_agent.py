@@ -424,7 +424,7 @@ def test_an_unsure_shutdown_answers_500_and_is_never_run_again(power_served):
     body = {"action": "shutdown", "request": "A-5"}
     status, answer = send("POST", "/actions", body)
     assert status == 500 and "may or may not be scheduled" in answer["failed"]
-    assert log[-1]["outcome"] == "failed"
+    assert log[-1]["outcome"] == "unsure"
     # Kept as started: a repeat is refused (409, unknown to APEX), never a second shutdown.exe
     status, _ = send("POST", "/actions", body)
     assert status == 409 and len(commands.ran) == 1
