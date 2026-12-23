@@ -229,6 +229,31 @@ async def test_gh_409_empty_repo(monkeypatch):
         await gi.gh_api("repos/a/b/commits?sha=main")
 
 
+async def test_another_409_is_not_an_empty_repo(monkeypatch):
+    async def run(args, cwd, timeout, gh_config=None):
+        return CommandResult(1, "", "gh: The queue is empty right now (HTTP 409)")
+    monkeypatch.setattr(gi, "run_command", run)
+    with pytest.raises(gi.GitHubError) as e:
+        await gi.gh_api("repos/a/b/commits?sha=main")
+    assert not isinstance(e.value, gi.EmptyRepo) and "HTTP 409" in str(e.value)
+
+
+async def test_a_commit_whose_ci_cant_be_read_keeps_the_rest(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    fake = fake_github()
+
+    async def no_ci(path):
+        if "/check-runs" in path or path.endswith("/status"):
+            raise gi.GitHubError("GitHub has no such repo, or the gh login can't see it.")
+        return await fake(path)
+    monkeypatch.setattr(gi, "gh_api", no_ci)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
+    row = await db.fetchrow("select * from repo_activity")
+    assert row["error"] is None and row["ci_state"] is None and row["last_commit_sha"] == SHA
+    prs = json.loads(row["open_prs"])
+    assert [p["number"] for p in prs] == [82] and prs[0]["ci"] is None
+
+
 async def test_ci_reads_every_page_of_check_runs(monkeypatch):
     ok = {"status": "completed", "conclusion": "success"}
     pages = {1: [ok] * 100, 2: [ok] * 30 + [{"status": "completed", "conclusion": "failure"}]}

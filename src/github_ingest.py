@@ -133,7 +133,7 @@ async def gh_api(path: str):
         raise GitHubError(f"gh could not be started ({e.strerror}).") from None
     if not result.ok:
         message = result.message()
-        if "HTTP 409" in message and "is empty" in message:
+        if "HTTP 409" in message and "Git Repository is empty" in message:
             raise EmptyRepo("The repo has no commits yet.")
         if "HTTP 404" in message:
             raise GitHubError("GitHub has no such repo, or the gh login can't see it.")
@@ -164,6 +164,16 @@ async def commit_ci(repo: str, sha: str) -> str:
     return "pending" if state == "success" and len(runs) < total else state
 
 
+async def ci_or_none(repo: str, sha: str) -> str | None:
+    """One commit's CI, or None when it can't be read (say a fork PR's head commit, which the
+    repo's own checks API may not know): one commit's CI never fails the repo's whole read."""
+    try:
+        return await commit_ci(repo, sha)
+    except GitHubError as e:
+        logger.info("GitHub ingestor: CI of %s@%s not read: %s", repo, sha[:12], e)
+        return None
+
+
 @dataclass
 class RepoRead:
     """One repo as it was read."""
@@ -175,7 +185,7 @@ class RepoRead:
     last_commit_author: str | None = None
     last_commit_at: datetime | None = None
     commits_7d: int = 0
-    ci_state: str = "none"
+    ci_state: str | None = "none"  # None: could not be read
     open_pr_count: int = 0
     open_prs_capped: bool = False  # every counted page was full: there may be more
     open_prs: list[dict] = field(default_factory=list)
@@ -208,7 +218,7 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
         read.last_commit_author = _author(head)
         read.last_commit_at = when(((head.get("commit") or {}).get("committer") or {}).get("date"))
         if read.last_commit_sha:
-            read.ci_state = await commit_ci(repo, read.last_commit_sha)
+            read.ci_state = await ci_or_none(repo, read.last_commit_sha)
     pulls: list[dict] = []
     read.open_prs_capped = True  # until a page that is not full shows the end
     for page in range(1, PRS_PAGES + 1):  # every page, for the count; only the first is kept
@@ -228,7 +238,7 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
             "draft": bool(pull.get("draft")),
             "updated_at": pull.get("updated_at"),
             # None: not read (past PRS_WITH_CI)
-            "ci": await commit_ci(repo, sha) if sha and n < PRS_WITH_CI else None,
+            "ci": await ci_or_none(repo, sha) if sha and n < PRS_WITH_CI else None,
         })
     return read
 
