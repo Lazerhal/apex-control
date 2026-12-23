@@ -344,9 +344,9 @@ async def test_austin_files_it_and_says_what_comes_next(bot, agent, db, text, ki
     assert (row["type"], row["level"], row["requested_by"]) == (kind, "L3", "hunter")
     assert reply == (f"Asked to {what}: {key} (L3). To go ahead, /approve {key}, then send the "
                      f"/confirm line it gives you within 60 seconds. APEX then sends it to the "
-                     f"Windows agent at a once-a-minute round, after any older approved request, "
-                     f"and never more than 5 minutes after the confirm. Windows gives its notice "
-                     f"before it goes. /reject {key} drops it.")
+                     f"Windows agent at a once-a-minute round, after any older approved request. "
+                     f"If it hasn't gone 5 minutes after the confirm, it's dropped and never sent. "
+                     f"Windows gives its notice before it goes. /reject {key} drops it.")
     if "driver" in text:
         assert "new driver" in row["description"]
     assert agent.posted() == []

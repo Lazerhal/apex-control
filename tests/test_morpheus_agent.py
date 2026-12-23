@@ -418,6 +418,21 @@ def test_a_shutdown_exe_that_never_answers_is_unsure_not_failed(tmp_path):
         actions.Runner(cfg, command=stalls).run(actions.check(cfg, "display_timeout", 5))
 
 
+def test_a_real_shutdown_exe_timeout_reaches_the_runner_as_unsure(tmp_path, monkeypatch):
+    import subprocess
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True, allow_reboot=True), KEY)
+
+    def stalls(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+    monkeypatch.setattr(actions.subprocess, "run", stalls)
+    for action in ("shutdown", "reboot"):
+        with pytest.raises(actions.Unsure, match="did not finish in 20 seconds"):
+            actions.Runner(cfg).run(actions.check(cfg, action, None))
+    # Through run_command itself, a timeout is still a Failed for every other action
+    with pytest.raises(actions.TimedOut):
+        actions.run_command(("powercfg", "/list"))
+
+
 def test_an_unsure_shutdown_answers_500_and_is_never_run_again(power_served):
     send, log, commands = power_served
     commands.stall_on = "/s"
