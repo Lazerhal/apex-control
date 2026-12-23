@@ -74,6 +74,13 @@ COVERT_CHECK_SECONDS = 30
 # hours later because APEX restarted or this was first deployed
 COVERT_START_WITHIN = timedelta(hours=12)
 LEFT_COVERT = "the PC left Covert mode"
+# How a run ended (_run)
+FINISHED, HELD, LEFT, SKIPPED = "finished", "held", "left", "skipped"
+# Reads of the mode as a run begins, before it goes on without knowing it
+READ_TRIES = 3
+READ_RETRY_SECONDS = 2
+# How long stopping the scheduler waits for the run Covert started to stop
+STOP_SECONDS = 10
 # Which switch to Covert a run was last started for (its request's key), so a restart doesn't
 # start it again for the same one
 COVERT_STATE_FILE = Path.home() / ".local/state/apex/covert-batch"
@@ -424,36 +431,52 @@ async def covert_stay() -> dict | None:
     return current if current and current["mode"] == COVERT else None
 
 
-async def covert_now() -> dict | None:
-    """covert_stay, or None when the mode can't be read (the run is then not watched)."""
-    try:
-        return await covert_stay()
-    except Exception as e:
-        logger.warning("Could not read the machine mode (%s): the overnight batch runs to its end",
-                       type(e).__name__)
-        return None
+async def covert_now() -> tuple[dict | None, bool]:
+    """(covert_stay, True), or (None, False) when the mode can't be read in READ_TRIES tries."""
+    for attempt in range(1, READ_TRIES + 1):
+        try:
+            return await covert_stay(), True
+        except Exception as e:
+            logger.warning("Could not read the machine mode (%s), try %s of %s",
+                           type(e).__name__, attempt, READ_TRIES)
+            if attempt < READ_TRIES:
+                await asyncio.sleep(READ_RETRY_SECONDS)
+    return None, False
 
 
-async def left_covert() -> None:
-    """Returns once the PC is no longer in Covert mode. A mode that can't be read is no reason to
-    stop: it looks again next time."""
+async def left_covert(known: bool = True) -> bool:
+    """True once the PC is no longer in Covert mode. A mode that can't be read is no reason to
+    stop: it looks again next time. Started with the mode unknown (no read worked as the run
+    began), the first read that works decides: in Covert, the switch is noted and watched from
+    then on; not in Covert, it returns False and the run goes on unwatched, as a 1:30 run
+    outside Covert does."""
     while True:
         await asyncio.sleep(COVERT_CHECK_SECONDS)
         try:
-            if await covert_stay() is None:
-                return
+            stay = await covert_stay()
         except Exception as e:
             logger.warning("Could not read the machine mode (%s): the overnight batch goes on",
                            type(e).__name__)
+            continue
+        if not known:
+            if stay is None:
+                return False
+            _note_started(stay["key"])
+            known = True
+        elif stay is None:
+            return True
 
 
-async def until_left_covert(job) -> bool:
+async def until_left_covert(job, known: bool = True) -> bool:
     """Runs job (a coroutine) to its end, unless the PC leaves Covert mode first: then the job is
-    stopped where it is. True when it was stopped that way."""
+    stopped where it is. True when it was stopped that way. known=False: whether the PC is in
+    Covert is not known yet (left_covert)."""
     task = asyncio.ensure_future(job)
-    watch = asyncio.ensure_future(left_covert())
+    watch = asyncio.ensure_future(left_covert(known))
     try:
         await asyncio.wait({task, watch}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done() and watch.result() is False:
+            await task  # not in Covert after all: it runs on, unwatched
         if task.done():
             task.result()  # its own exception, if it had one
             return False
@@ -469,22 +492,26 @@ async def until_left_covert(job) -> bool:
 async def run_night_batch() -> None:
     """The scheduled job, also the run that Covert mode starts (start_in_covert)."""
     global _current
-    if running():
-        # One run at a time. This one takes the result of the run that is going, and ends with
-        # it: the night-batch job's result (jobs_registry) never says a run ended while it goes.
-        # Before the checks below, which only keep a new run from starting (/pause stops none)
-        logger.info("An overnight batch is already running: this one waits for it")
-        await _join(_current)
-        return
-    settings = get_settings()
-    if not settings.night_batch_enabled:
-        return
-    if await apex_paused():
-        logger.info("APEX is paused (/pause): no overnight batch tonight")
-        return
-    if running():  # began while this one read the pause
-        await _join(_current)
-        return
+    while True:
+        if running():
+            # One run at a time. This one takes the result of the run that is going, and ends
+            # with it: the night-batch job's result (jobs_registry) never says a run ended while
+            # it goes. Before the checks below, which only keep a new run from starting (/pause
+            # stops none). The 1:30 run that waited on a run stopped by leaving Covert does the
+            # rest itself, then
+            logger.info("An overnight batch is already running: this one waits for it")
+            if await _join(_current) != LEFT or _for_switch.get():
+                return
+            logger.info("The run it waited for stopped as the PC left Covert: this one goes on")
+            continue
+        settings = get_settings()
+        if not settings.night_batch_enabled:
+            return
+        if await apex_paused():
+            logger.info("APEX is paused (/pause): no overnight batch tonight")
+            return
+        if not running():  # one may have begun while this one read the pause
+            break
     # Its owner's time limit stops it (awaiting a task passes the cancel on), a joiner's doesn't
     _current = asyncio.ensure_future(_run(settings))
     await _current
@@ -494,22 +521,23 @@ def running() -> bool:
     return _current is not None and not _current.done()
 
 
-async def _join(run: asyncio.Task) -> None:
-    """Waits for the run that is going and ends with its result. When that run was stopped (its
-    owner's time limit, or the API stopping) this one fails rather than looking cancelled
-    itself; a stop aimed at this one still stops only this one."""
+async def _join(run: asyncio.Task) -> str:
+    """Waits for the run that is going and ends with its result (how it ended: _run). When that
+    run was stopped (its owner's time limit, or the API stopping) this one fails rather than
+    looking cancelled itself; a stop aimed at this one still stops only this one."""
     try:
-        await asyncio.shield(run)
+        return await asyncio.shield(run)
     except asyncio.CancelledError:
         if run.cancelled() and not asyncio.current_task().cancelling():
             raise RuntimeError("The overnight batch this run waited for was stopped") from None
         raise
 
 
-async def _run(settings) -> None:
-    report, told = Report(), True
+async def _run(settings) -> str:
+    """One run. Returns how it ended: FINISHED, HELD (by the GPU), LEFT (Covert) or SKIPPED."""
+    report, told, outcome = Report(), True, SKIPPED
     try:
-        stay = await covert_now() if settings.night_batch_covert else None
+        stay, known = await covert_now() if settings.night_batch_covert else (None, True)
         wanted = _for_switch.get()
         if wanted and (stay is None or stay["key"] != wanted):
             # Started for a switch to Covert the PC has left (or whose mode can't be read now):
@@ -527,15 +555,18 @@ async def _run(settings) -> None:
             return
         global _last_began
         _last_began = datetime.now(timezone.utc)
-        if stay:
-            # This switch to Covert has had its run, whoever started it (1:30 or the switch)
-            _note_started(stay["key"])
-            if await until_left_covert(work(report, settings)):
+        if stay or not known:
+            if stay:
+                # This switch to Covert has had its run, whoever started it (1:30 or the switch)
+                _note_started(stay["key"])
+            # Mode unknown (no read worked): watched as soon as a read shows Covert
+            if await until_left_covert(work(report, settings), known):
                 report.held = LEFT_COVERT
-            elif not report.held:  # not held by the GPU either: it went to its end
+            elif stay and not report.held:  # not held by the GPU either: it went to its end
                 _note_started(stay["key"], finished=True)
         else:
             await work(report, settings)
+        outcome = LEFT if report.held == LEFT_COVERT else HELD if report.held else FINISHED
     finally:  # what was done is told even if the job is stopped (its time limit)
         if (report.reviewed or report.drafted or report.failed or report.held) \
                 and settings.telegram_bot_token:
@@ -546,6 +577,7 @@ async def _run(settings) -> None:
         raise RuntimeError(f"{len(report.failed)} parts of the overnight batch failed")
     if not told:  # the drafts would not be made again: the job's own failure is the notice
         raise RuntimeError("The overnight batch's report did not reach Telegram")
+    return outcome
 
 
 def _state() -> list[str]:
@@ -594,12 +626,19 @@ def recent(stay: dict) -> bool:
 async def stop_background() -> None:
     """When the scheduler stops: the run start_in_covert started is no scheduler job, so it is
     stopped here, before another process can take the scheduler over. Like a job cut off, it
-    stays recorded as running, and the next start marks it as interrupted."""
+    stays recorded as running, and the next start marks it as interrupted. It waits at most
+    STOP_SECONDS: a cancel ends the run's awaits at once, and work already handed to a thread or
+    another process (reading a repo, gh, the model's answer) can't be stopped from here anyway,
+    so the API's shutdown never waits on it."""
     tasks = list(_background)
+    if not tasks:
+        return
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    _background.difference_update(tasks)
+    _, pending = await asyncio.wait(tasks, timeout=STOP_SECONDS)
+    if pending:
+        logger.warning("The overnight batch didn't stop within %s s of the cancel", STOP_SECONDS)
+    _background.difference_update(set(tasks) - pending)
 
 
 async def start_in_covert() -> None:

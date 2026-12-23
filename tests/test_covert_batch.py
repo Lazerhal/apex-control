@@ -32,6 +32,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(night_batch, "_finished", None)
     monkeypatch.setattr(night_batch, "COVERT_STATE_FILE", tmp_path / "state/covert-batch")
     monkeypatch.setattr(night_batch, "COVERT_CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(night_batch, "READ_RETRY_SECONDS", 0)
 
     async def no_hold():
         return None
@@ -369,11 +370,79 @@ async def test_a_mode_that_cannot_be_read_never_stops_a_run(mode, slow_work, sen
     assert not slow_work["stopped"]
 
 
-async def test_a_mode_that_cannot_be_read_at_the_start_runs_it_unwatched(mode, slow_work, sent):
+async def test_a_mode_that_cannot_be_read_at_the_start_is_tried_again(mode, slow_work, sent):
     mode.error = RuntimeError("database down")
     slow_work["go_on"].set()
     await night_batch.run_night_batch()
-    assert mode.reads == 1 and sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+    assert mode.reads >= night_batch.READ_TRIES
+    assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+
+
+async def test_a_run_begun_with_the_mode_unknown_is_watched_once_it_reads_covert(mode, slow_work,
+                                                                                sent):
+    mode.error = RuntimeError("database down")
+    run = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+    mode.error = None  # reads again: in Covert
+    for _ in range(100):
+        if night_batch._started == mode.key:
+            break
+        await asyncio.sleep(0.01)
+    assert night_batch._started == mode.key  # noted: the switch doesn't start a second run
+    mode.covert = False
+    await asyncio.wait_for(run, 5)
+    assert slow_work["stopped"] and "the PC left Covert mode" in sent[0]
+
+
+async def test_a_run_begun_with_the_mode_unknown_outside_covert_runs_on(mode, slow_work, sent):
+    mode.error = RuntimeError("database down")
+    run = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+    mode.error, mode.covert = None, False  # reads again: not in Covert
+    await asyncio.sleep(0.1)
+    assert not run.done()
+    slow_work["go_on"].set()
+    await run
+    assert not slow_work["stopped"] and sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+
+
+async def test_a_1_30_run_waiting_on_a_switch_run_that_left_covert_does_the_rest(mode, started,
+                                                                                 slow_work, sent):
+    slow_work["go_on"].clear()
+    await night_batch.start_in_covert()
+    await slow_work["started"].wait()
+    at_1_30 = asyncio.create_task(night_batch.run_night_batch())
+    await asyncio.sleep(0.05)
+    mode.covert = False
+    for _ in range(200):
+        if slow_work["stopped"]:
+            break
+        await asyncio.sleep(0.01)
+    slow_work["go_on"].set()
+    await asyncio.wait_for(at_1_30, 5)
+    await asyncio.gather(*night_batch._background)
+    assert slow_work["stopped"] and slow_work["runs"] == 2
+    assert sent == ["🌙 Overnight batch\nStopped early, the rest is for the next night: "
+                    "the PC left Covert mode", "🌙 Overnight batch\nLocal reviews: #5"]
+
+
+async def test_stopping_the_scheduler_waits_only_so_long(monkeypatch):
+    monkeypatch.setattr(night_batch, "STOP_SECONDS", 0.05)
+    release = asyncio.Event()
+
+    async def stubborn():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await release.wait()  # work that doesn't end on a cancel
+    task = asyncio.create_task(stubborn())
+    night_batch._background.add(task)
+    try:
+        await asyncio.wait_for(night_batch.stop_background(), 1)
+    finally:
+        release.set()
+        await task
+        night_batch._background.discard(task)
 
 
 async def test_turned_off_a_run_in_covert_is_not_watched(mode, slow_work, sent, monkeypatch):
