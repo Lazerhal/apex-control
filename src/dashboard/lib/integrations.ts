@@ -153,14 +153,20 @@ export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
 
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {
   const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, openPrsCapped: false, services: 0 };
+  const seenRepos = new Set<string>();
   for (const p of projects) {
     const g = p.github;
     if (g.state === 'ok') counts.connected += 1;
     if (g.state === 'error' || g.state === 'stale') counts.problems += 1;
     if (g.ci === 'failure') counts.failingCi += 1;
     if (needsLook(g)) counts.needLook += 1;
-    counts.openPrs += g.open_pr_count ?? 0;
-    if (g.open_pr_count_capped) counts.openPrsCapped = true;
+    // Two projects can share a repo: its PRs count once
+    const repoKey = g.repo ? g.repo.toLowerCase() : null;
+    if (repoKey === null || !seenRepos.has(repoKey)) {
+      if (repoKey !== null) seenRepos.add(repoKey);
+      counts.openPrs += g.open_pr_count ?? 0;
+      if (g.open_pr_count_capped) counts.openPrsCapped = true;
+    }
     counts.services += p.services.length;
   }
   return counts;

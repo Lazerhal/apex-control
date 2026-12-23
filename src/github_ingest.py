@@ -67,6 +67,10 @@ class GitHubError(Exception):
     """Why a repo could not be read, in words safe to store and show."""
 
 
+class NotFound(GitHubError):
+    """GitHub's 404: no such repo or commit, or one the gh login can't see."""
+
+
 class EmptyRepo(GitHubError):
     """GitHub's 409 "Git Repository is empty.": a repo with no commits yet."""
 
@@ -136,7 +140,7 @@ async def gh_api(path: str):
         if "HTTP 409" in message and "Git Repository is empty" in message:
             raise EmptyRepo("The repo has no commits yet.")
         if "HTTP 404" in message:
-            raise GitHubError("GitHub has no such repo, or the gh login can't see it.")
+            raise NotFound("GitHub has no such repo, or the gh login can't see it.")
         if "HTTP 401" in message or "gh auth login" in message:
             raise GitHubError("gh is not logged in for the user APEX runs as (gh auth login).")
         raise GitHubError(f"gh api failed: {cut_text(scrub(message), MAX_ERROR - 20, keep_end=True)}")
@@ -151,25 +155,30 @@ async def commit_ci(repo: str, sha: str) -> str:
     all of them could be read, a success is reported as pending: the unread ones may fail."""
     runs: list[dict] = []
     total = 0
+    complete = False
     for page in range(1, CHECK_RUNS_PAGES + 1):
         answer = await gh_api(f"repos/{repo}/commits/{sha}/check-runs"
                               f"?per_page={CHECK_RUNS_PAGE}&page={page}") or {}
         batch = answer.get("check_runs") or []
         runs.extend(batch)
         total = max(total, answer.get("total_count") or 0)
-        if len(batch) < CHECK_RUNS_PAGE or len(runs) >= total:
+        # The end: a page that is not full, or as many as GitHub says there are. A missing or
+        # zero total says nothing, so then only a short page ends the list
+        if len(batch) < CHECK_RUNS_PAGE or (total and len(runs) >= total):
+            complete = True
             break
     status = await gh_api(f"repos/{repo}/commits/{sha}/status")
     state = ci_state(runs, status)
-    return "pending" if state == "success" and len(runs) < total else state
+    return "pending" if state == "success" and not complete else state
 
 
 async def ci_or_none(repo: str, sha: str) -> str | None:
-    """One commit's CI, or None when it can't be read (say a fork PR's head commit, which the
-    repo's own checks API may not know): one commit's CI never fails the repo's whole read."""
+    """One commit's CI, or None when GitHub has no such commit (say a fork PR's head commit,
+    which the repo's own checks API may not know). Any other error (login, rate limit, GitHub
+    down) fails the repo's read as usual, so the page and the supervisor see it."""
     try:
         return await commit_ci(repo, sha)
-    except GitHubError as e:
+    except NotFound as e:
         logger.info("GitHub ingestor: CI of %s@%s not read: %s", repo, sha[:12], e)
         return None
 

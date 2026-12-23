@@ -26,7 +26,7 @@ const github = (extra = {}) => ({
 
 const project = (key, gh = {}, services = []) => ({
   project: { id: `id-${key}`, apex_id: `APEX-${key}`, key, name: `${key} name` },
-  github: github(gh),
+  github: github({ repo: `Lazerhal/${key.toLowerCase()}`, ...gh }),
   services,
 });
 
@@ -107,7 +107,10 @@ describe('counts and filters', () => {
 
   test('countIntegrations', () => {
     assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, needLook: 3, openPrs: 4, openPrsCapped: false, services: 3 });
-    const many = [project('APX', { open_pr_count: 1000, open_pr_count_capped: true }), project('GGD', { open_pr_count: 2 })];
+    // Two projects on one repo: its PRs count once
+    const shared = [project('APX', { open_pr_count: 3, repo: 'Lazerhal/apex-control' }), project('VLF', { open_pr_count: 3, repo: 'lazerhal/APEX-control' })];
+    assert.equal(m.countIntegrations(shared).openPrs, 3);
+    const many = [project('APX', { open_pr_count: 1000, open_pr_count_capped: true }), project('GGD', { open_pr_count: 2, repo: 'Lazerhal/ggd' })];
     assert.deepEqual([m.countIntegrations(many).openPrs, m.countIntegrations(many).openPrsCapped], [1002, true]);
     // A failed read that kept failing CI is one project to look at, not two
     const both = [project('GGD', { state: 'error', ci: 'failure' })];
@@ -124,7 +127,7 @@ describe('counts and filters', () => {
   test('search finds names, keys, repos and services', () => {
     assert.deepEqual(m.filterProjects(all, 'all', 'stripe').map(p => p.project.key), ['DCL']);
     assert.deepEqual(m.filterProjects(all, 'all', 'vlf').map(p => p.project.key), ['VLF']);
-    assert.equal(m.filterProjects(all, 'all', 'apex-control').length, 4);
+    assert.deepEqual(m.filterProjects(all, 'all', 'lazerhal/dcl').map(p => p.project.key), ['DCL']);
     assert.deepEqual(m.filterProjects(all, 'problems', 'ggd name').map(p => p.project.key), ['GGD']);
   });
 });

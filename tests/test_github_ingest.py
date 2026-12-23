@@ -244,7 +244,7 @@ async def test_a_commit_whose_ci_cant_be_read_keeps_the_rest(client, session, db
 
     async def no_ci(path):
         if "/check-runs" in path or path.endswith("/status"):
-            raise gi.GitHubError("GitHub has no such repo, or the gh login can't see it.")
+            raise gi.NotFound("GitHub has no such repo, or the gh login can't see it.")
         return await fake(path)
     monkeypatch.setattr(gi, "gh_api", no_ci)
     assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
@@ -252,6 +252,41 @@ async def test_a_commit_whose_ci_cant_be_read_keeps_the_rest(client, session, db
     assert row["error"] is None and row["ci_state"] is None and row["last_commit_sha"] == SHA
     prs = json.loads(row["open_prs"])
     assert [p["number"] for p in prs] == [82] and prs[0]["ci"] is None
+
+
+async def test_other_ci_errors_still_fail_the_read(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    fake = fake_github()
+
+    async def ci_down(path):
+        if "/check-runs" in path:
+            raise gi.GitHubError("gh api failed: HTTP 502")
+        return await fake(path)
+    monkeypatch.setattr(gi, "gh_api", ci_down)
+    assert await gi.ingest(session, NOW) == {"ok": 0, "failed": 1}
+    assert await db.fetchval("select error from repo_activity") == "gh api failed: HTTP 502"
+
+
+async def test_gh_404_is_not_found(monkeypatch):
+    async def run(args, cwd, timeout, gh_config=None):
+        return CommandResult(1, "", "gh: Not Found (HTTP 404)")
+    monkeypatch.setattr(gi, "run_command", run)
+    with pytest.raises(gi.NotFound):
+        await gi.gh_api("repos/a/b/commits/x/status")
+
+
+async def test_ci_with_no_total_reads_on_and_is_not_success(monkeypatch):
+    ok = {"status": "completed", "conclusion": "success"}
+    asked = []
+
+    async def gh_api(path):
+        if "/check-runs" in path:
+            asked.append(int(path.rsplit("page=", 1)[1]))
+            return {"check_runs": [ok] * 100}  # no total_count, every page full
+        return {"state": "pending", "total_count": 0}
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.commit_ci("a/b", SHA) == "pending"
+    assert asked == list(range(1, gi.CHECK_RUNS_PAGES + 1))
 
 
 async def test_ci_reads_every_page_of_check_runs(monkeypatch):
