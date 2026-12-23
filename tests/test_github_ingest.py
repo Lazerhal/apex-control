@@ -411,6 +411,67 @@ async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
     assert order[0] == ("Lazerhal/apex-control" if left_out == apx["id"] else "Lazerhal/voltforge")
 
 
+async def test_past_the_run_limit_a_repo_already_read_is_still_stored(
+        client, session, db, monkeypatch):
+    # A and C share a repo; B (another repo) falls between them after the run's time is up
+    a = await new_project(client, "alpha", "AAA", "Lazerhal/apex-control")
+    b = await new_project(client, "beta", "BBB", "Lazerhal/voltforge")
+    c = await new_project(client, "gamma", "CCC", "lazerhal/APEX-control")
+    apx_fake, vlf_fake = fake_github(), fake_github(repo="Lazerhal/voltforge")
+
+    async def gh_api(path):
+        return await (vlf_fake if "voltforge" in path else apx_fake)(path)
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    now = [0.0]
+    monkeypatch.setattr(gi, "_clock", lambda: now[0])
+    real_read = gi.read_repo
+
+    async def slow_read(repo, when, run_deadline=None):
+        result = await real_read(repo, when, run_deadline)
+        now[0] = gi.RUN_SECONDS + 1
+        return result
+    monkeypatch.setattr(gi, "read_repo", slow_read)
+    order = [a["id"], b["id"], c["id"]]
+    monkeypatch.setattr(gi, "sorted", lambda ids, key: sorted(ids, key=lambda p: order.index(str(p))),
+                        raising=False)
+    assert await gi.ingest(session, NOW) == {"ok": 2, "failed": 0}
+    stored = {str(r["project_id"]) for r in await db.fetch("select project_id from repo_activity")}
+    assert stored == {a["id"], c["id"]}
+
+
+def test_ci_deferred():
+    assert gi.ci_deferred([{"ci": "success"}, {"ci": None}])
+    assert not gi.ci_deferred([{"ci": "success"}])
+    assert not gi.ci_deferred([{"ci": "success"}] * gi.PRS_WITH_CI + [{"ci": None}])  # past the 20
+    assert not gi.ci_deferred(None)
+    assert not gi.ci_deferred("odd")
+
+
+async def test_a_repo_with_pr_ci_left_unread_goes_first_next_run(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    await new_project(client, "volt", "VLF", "Lazerhal/voltforge")
+    apx_fake, vlf_fake = fake_github(), fake_github(repo="Lazerhal/voltforge")
+
+    async def gh_api(path):
+        return await (vlf_fake if "voltforge" in path else apx_fake)(path)
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.ingest(session, NOW) == {"ok": 2, "failed": 0}
+    # APX was read last, but its PR CI was left unread by a time limit
+    await db.execute("update repo_activity set checked_at = $1", NOW)
+    await db.execute("update repo_activity set checked_at = $1, open_prs = $2::jsonb"
+                     " where project_id::text = $3", NOW + timedelta(minutes=1),
+                     json.dumps([{"number": 1, "ci": None}]), apx["id"])
+    order = []
+    real_read = gi.read_repo
+
+    async def noting(repo, when, run_deadline=None):
+        order.append(repo)
+        return await real_read(repo, when, run_deadline)
+    monkeypatch.setattr(gi, "read_repo", noting)
+    assert await gi.ingest(session, NOW + timedelta(minutes=30)) == {"ok": 2, "failed": 0}
+    assert order[0] == "Lazerhal/apex-control"
+
+
 async def test_an_odd_search_answer_keeps_the_page_count(client, session, db, monkeypatch):
     await new_project(client, "apex", "APX", "Lazerhal/apex-control")
     fake = fake_github(pulls=_pulls(100))

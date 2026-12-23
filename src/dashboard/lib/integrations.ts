@@ -159,23 +159,28 @@ export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
 
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {
   const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, openPrsCapped: false, services: 0 };
-  const seenRepos = new Set<string>();
+  // Two projects can share a repo: its PRs count once. Their rows can differ (one read later),
+  // so each repo keeps its largest count, whatever the order; one not read yet adds nothing.
+  const repoPrs = new Map<string, { count: number; capped: boolean }>();
   for (const p of projects) {
     const g = p.github;
     if (g.state === 'ok') counts.connected += 1;
     if (g.state === 'error' || g.state === 'stale') counts.problems += 1;
     if (g.ci === 'failure') counts.failingCi += 1;
     if (needsLook(g)) counts.needLook += 1;
-    // Two projects can share a repo: its PRs count once, from a project that has a count (one
-    // not read yet must not keep the other's count out)
-    const repoKey = g.repo ? g.repo.toLowerCase() : null;
-    if (g.open_pr_count !== null && g.open_pr_count !== undefined
-        && (repoKey === null || !seenRepos.has(repoKey))) {
-      if (repoKey !== null) seenRepos.add(repoKey);
-      counts.openPrs += g.open_pr_count;
-      if (g.open_pr_count_capped) counts.openPrsCapped = true;
+    if (g.open_pr_count !== null && g.open_pr_count !== undefined) {
+      const key = g.repo ? `repo:${g.repo.toLowerCase()}` : `project:${p.project.id}`;
+      const prev = repoPrs.get(key);
+      repoPrs.set(key, {
+        count: Math.max(prev?.count ?? 0, g.open_pr_count),
+        capped: (prev?.capped ?? false) || Boolean(g.open_pr_count_capped),
+      });
     }
     counts.services += p.services.length;
+  }
+  for (const { count, capped } of repoPrs.values()) {
+    counts.openPrs += count;
+    if (capped) counts.openPrsCapped = true;
   }
   return counts;
 }

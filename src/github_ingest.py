@@ -280,6 +280,14 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None)
     return read
 
 
+def ci_deferred(open_prs) -> bool:
+    """True if a stored read left some of its first PRS_WITH_CI PRs' CI unread (a time limit
+    stopped it), so the next run reads that repo early."""
+    if not isinstance(open_prs, list):
+        return False
+    return any(isinstance(p, dict) and p.get("ci") is None for p in open_prs[:PRS_WITH_CI])
+
+
 async def tracked_repos(db: AsyncSession) -> dict:
     """{project id: owner/name} of every live project with a GitHub repo."""
     rows = await db.execute(select(Project.id, Project.github_repo)
@@ -325,21 +333,26 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
     await db.execute(gone.where(RepoActivity.project_id.not_in(list(repos))) if repos else gone)
     await db.commit()
     counts = {"ok": 0, "failed": 0}
-    # The longest unread first: if a run stops at RUN_SECONDS, the next one starts with those
-    checked = dict((await db.execute(select(RepoActivity.project_id, RepoActivity.checked_at))).all())
-    order = sorted(repos, key=lambda pid: (checked.get(pid) is not None,
+    # Never read first, then those whose PRs' CI was left unread at a time limit, then the
+    # longest unread: if a run stops at RUN_SECONDS, the next one starts with what it left
+    rows = (await db.execute(select(RepoActivity.project_id, RepoActivity.checked_at,
+                                    RepoActivity.open_prs))).all()
+    checked = {pid: at for pid, at, _ in rows}
+    deferred = {pid for pid, _, prs in rows if ci_deferred(prs)}
+    order = sorted(repos, key=lambda pid: (checked.get(pid) is not None, pid not in deferred,
                                            checked.get(pid) or now, str(pid)))
     run_deadline = _clock() + RUN_SECONDS
     # Two projects may share a repo, also written in other letter cases: it is read once
     read_cache: dict[str, RepoRead | GitHubError] = {}
-    for n, project_id in enumerate(order):
+    left = 0
+    for project_id in order:
         repo = repos[project_id]
         key = repo.lower()
         if key not in read_cache and _clock() >= run_deadline:
-            # Inside the job's timeout: what is left keeps its last read, and goes first next time
-            logger.warning("GitHub ingestor: stopped after %d s, %d project(s) left for the next run",
-                           RUN_SECONDS, len(order) - n)
-            break
+            # Inside the job's timeout: this one keeps its last read and goes first next time.
+            # A later project on a repo already read this run still gets that read.
+            left += 1
+            continue
         if key not in read_cache:
             try:
                 read_cache[key] = await read_repo(repo, now, run_deadline)
@@ -356,6 +369,9 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
         else:
             counts["ok"] += 1
             await store(db, project_id, repo, now, found, None)
+    if left:
+        logger.warning("GitHub ingestor: stopped after %d s, %d project(s) left for the next run",
+                       RUN_SECONDS, left)
     return counts
 
 
