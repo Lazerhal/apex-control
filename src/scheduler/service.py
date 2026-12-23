@@ -220,6 +220,13 @@ async def stop_scheduler(scheduler: Scheduler) -> None:
     if scheduler.running:
         scheduler.shutdown(wait=False)
         await asyncio.sleep(0)  # the shutdown happens in the event loop's next round
+    # The overnight batch that Covert mode started runs outside APScheduler: stopped here too,
+    # while this process still holds the lock
+    from src.night_batch import stop_background
+    try:
+        await stop_background()
+    except Exception as e:  # stopping must go on: the lock is given up either way
+        logger.error("The overnight batch could not be stopped: %s", type(e).__name__)
     if scheduler.lock:
         scheduler.lock.close()
 

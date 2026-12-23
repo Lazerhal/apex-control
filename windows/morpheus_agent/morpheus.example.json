@@ -31,5 +31,9 @@
   },
   "_games": "Programs that mean Hunter is gaming: the GPU is held while one runs.",
   "games": [],
+  "_shutdown": "Let APEX shut the PC down or restart it (/shutdown, /reboot: L3, you approve and confirm a code). Windows gives shutdown_delay_seconds of notice (60 to 600: at least a minute, so Austin's message reaches you while shutdown /a can still cancel it), then closes every program.",
+  "allow_shutdown": false,
+  "allow_reboot": false,
+  "shutdown_delay_seconds": 60,
   "log_dir": "C:\\ProgramData\\APEX\\Morpheus\\logs"
 }

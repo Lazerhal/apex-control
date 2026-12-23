@@ -72,11 +72,42 @@ def test_the_api_takes_exactly_the_modes_names():
     assert set(MachineModeIn.model_fields["mode"].annotation.__args__) == set(modes.MODES)
 
 
-def test_fans_and_lights_join_a_mode_once_set():
+def test_fans_and_lights_join_a_mode_once_the_agent_lists_them():
     mode = modes.Mode("x", "X", "x", power_plan="balanced", display_timeout=5,
                       fan_config="Quiet", rgb_profile="Off")
-    assert [s["action"] for s in mode.steps()] == [
-        "power_plan", "display_timeout", "fan_config", "rgb_profile"]
+    actions = lambda steps: [s["action"] for s in steps]  # noqa: E731
+    base = ["power_plan", "display_timeout"]
+    # The agent not reached, or nothing set up: the base steps only
+    assert actions(mode.steps()) == base
+    assert actions(mode.steps(ALL_CHOICES)) == base
+    assert actions(mode.left_out(ALL_CHOICES)) == ["fan_config", "rgb_profile"]
+    assert actions(mode.steps({**ALL_CHOICES, "rgb_profile": ["Off"]})) == base + ["rgb_profile"]
+    full = {**ALL_CHOICES, "fan_config": ["Quiet", "Loud"], "rgb_profile": ["Off"]}
+    assert actions(mode.steps(full)) == base + ["fan_config", "rgb_profile"]
+    assert mode.steps(full) == mode.all_steps() and mode.left_out(full) == []
+    # A name the agent lists under another action doesn't count
+    assert actions(mode.steps({**ALL_CHOICES, "fan_config": ["Off"]})) == base
+
+
+def test_each_mode_names_its_fan_config_and_rgb_profile_after_itself():
+    for mode in modes.MODES.values():
+        assert mode.extra_steps() == [{"action": "fan_config", "value": mode.name},
+                                      {"action": "rgb_profile", "value": mode.name}]
+        # Names the agent's settings take (config.CHOICE)
+        from windows.morpheus_agent.config import CHOICE
+        assert CHOICE.match(mode.name)
+
+
+def test_a_request_s_steps_must_be_the_mode_s_own():
+    mode = modes.MODES["covert_sleep"]
+    base, (fan, rgb) = mode.base_steps(), mode.extra_steps()
+    for steps in (base, base + [fan], base + [rgb], base + [fan, rgb]):
+        assert mode.allows(steps)
+    for steps in (None, [], base[:1], base[::-1], base + [rgb, fan], base + [fan, fan],
+                  base + [{"action": "fan_config", "value": "high_performance"}],
+                  base + [{"action": "ups_status", "value": None}],
+                  [{"action": "fan_config", "value": "covert_sleep"}] + base):
+        assert not mode.allows(steps), steps
 
 
 @pytest.mark.parametrize("word,name", [
@@ -347,3 +378,134 @@ def test_every_mode_has_a_word_in_austin():
     from src.telegram_bot.bot import MODE_WORDS
     assert set(MODE_WORDS) == set(modes.MODES)
     assert all(modes.find(word).name == name for name, word in MODE_WORDS.items())
+
+
+# ── Fans and lights in the modes ──────────────────────────────────
+
+SET_UP = {"fan_config": ["normal", "quiet_build", "covert_sleep", "high_performance"],
+          "rgb_profile": ["normal", "quiet_build", "covert_sleep", "high_performance"]}
+
+
+async def test_a_mode_with_fans_and_lights_set_up_runs_them_last(client, agent, db):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "covert_sleep"})).json()["key"]
+    row = await db.fetchrow("select description, proposed_action from approval_requests")
+    assert "Switch the Fan Control config: covert_sleep, then Load an OpenRGB profile: " \
+           "covert_sleep" in row["description"] and "Left out" not in row["description"]
+    await approve(client, key)
+    assert (await carry_out())["ok"] == 1
+    assert agent.posted() == [("power_plan", "power_saver"), ("display_timeout", 1),
+                              ("fan_config", "covert_sleep"), ("rgb_profile", "covert_sleep")]
+
+
+async def test_a_mode_runs_without_the_fans_and_lights_windows_lacks_and_says_so(client, agent, db):
+    agent.choices.update({"fan_config": ["quiet_build"], "rgb_profile": ["something_else"]})
+    key = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()["key"]
+    description = await db.fetchval("select description from approval_requests")
+    assert "Left out, since it isn't in the Windows agent's settings yet: the OpenRGB profile " \
+           "(quiet_build)" in description
+    await approve(client, key)
+    assert (await carry_out())["ok"] == 1
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 10),
+                              ("fan_config", "quiet_build")]
+
+
+async def test_a_scheduled_mode_filed_while_the_agent_is_down_sends_only_the_base_steps(agent, db):
+    agent.choices.update(SET_UP)
+    agent.down = True
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        req = await morpheus.request_mode(session, modes.MODES["normal"], requested_by="test",
+                                          scheduled=True)
+    assert "can't be checked while the agent isn't answering" in req.description
+    agent.down = False
+    assert (await carry_out())["ok"] == 1
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 15)]
+
+
+async def test_a_fan_config_taken_out_of_windows_after_filing_is_left_out(client, agent, db, told):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    agent.choices["fan_config"] = []
+    await approve(client, key)
+    # The rest of the mode runs, as filing it now would; Hunter is told what was left out
+    assert (await carry_out())["ok"] == 1
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 15),
+                              ("rgb_profile", "normal")]
+    assert any(m.startswith(f"{key} (Morpheus: switch to Normal mode) ran without the Fan "
+                            "Control config (normal)") for m in told)
+
+
+async def test_the_modes_page_says_which_fans_and_lights_are_set_up(client, agent):
+    agent.choices.update({"fan_config": ["high_performance"], "rgb_profile": []})
+    state = (await client.get("/api/machine/modes")).json()
+    assert state["agent_reachable"] is True
+    high = state["modes"][3]
+    assert high["steps"][-1] == {"action": "fan_config", "value": "high_performance"}
+    assert high["extras"] == [
+        {"action": "fan_config", "value": "high_performance", "set_up": True},
+        {"action": "rgb_profile", "value": "high_performance", "set_up": False}]
+    agent.down = True
+    state = (await client.get("/api/machine/modes")).json()
+    assert state["agent_reachable"] is False
+    assert [e["set_up"] for e in state["modes"][3]["extras"]] == [None, None]
+    assert [s["action"] for s in state["modes"][3]["steps"]] == ["power_plan", "display_timeout"]
+
+
+async def test_a_halfway_note_still_names_what_was_left_out(client, agent, told):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    agent.choices["fan_config"] = []
+    agent.refuse = "rgb_profile"
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    halfway = [m for m in told if "stopped halfway" in m]
+    assert halfway and "Left out before it started, no longer in the Windows agent's settings: " \
+                       "the Fan Control config (normal)." in halfway[0]
+
+
+async def test_an_agent_that_lists_no_fan_configs_at_all_is_sent_none(client, agent, db):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    del agent.choices["fan_config"]  # an agent whose /health has no such key
+    await approve(client, key)
+    assert (await carry_out())["ok"] == 1
+    assert ("fan_config", "normal") not in agent.posted()
+    assert agent.posted()[:2] == [("power_plan", "balanced"), ("display_timeout", 15)]
+
+
+async def test_a_base_step_windows_no_longer_allows_still_stops_the_mode(client, agent, db):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    agent.choices["power_plan"] = ["power_saver"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    assert agent.posted() == []  # nothing sent, and not counted against the mode's level
+    assert await db.fetchval(
+        "select count(*) from action_levels where type = 'machine.mode' and level = 'L1'") == 0
+
+
+async def test_a_mode_refused_on_its_first_step_tells_hunter_why(client, agent, told):
+    agent.refuse = "power_plan"
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    assert any(m.startswith(f"{key} (Morpheus: switch to Normal mode) failed. Morpheus: "
+                            "power_plan: not allowed") for m in told)
+
+
+@pytest.mark.parametrize("extra", [
+    [{"action": "rgb_profile", "value": "normal"}, {"action": "fan_config", "value": "normal"}],
+    [{"action": "fan_config", "value": "covert_sleep"}],
+    [{"action": "rgb_profile", "value": "Rainbow"}],
+])
+async def test_a_mode_with_fans_or_lights_not_its_own_does_not_run(client, agent, extra):
+    agent.choices.update({**SET_UP, "rgb_profile": SET_UP["rgb_profile"] + ["Rainbow"]})
+    steps = modes.MODES["normal"].base_steps() + extra
+    res = await client.post("/api/approvals", json={
+        "type": "machine.mode", "title": "odd", "description": "odd", "requested_by": "test",
+        "proposed_action": {"mode": "normal", "steps": steps}})
+    assert res.status_code == 201, res.text
+    await approve(client, res.json()["key"])
+    assert (await carry_out())["failed"] == 1
+    assert agent.posted() == []
