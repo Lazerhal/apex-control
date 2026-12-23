@@ -392,6 +392,23 @@ def test_a_launch_that_keeps_running_is_stopped():
     assert actions.start_command((sys.executable, "-c", "pass"), wait=10) == (0, "")
 
 
+def test_a_launch_that_cannot_be_stopped_says_so(monkeypatch):
+    import subprocess
+
+    class Stuck:
+        def __init__(self, *a, **kw):
+            self.killed = False
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("FanControl.exe", timeout)
+
+        def kill(self):
+            self.killed = True
+    monkeypatch.setattr(actions.subprocess, "Popen", Stuck)
+    code, note = actions.start_command(("FanControl.exe", "-c", "x.json"), wait=0)
+    assert code is None and "couldn't be stopped" in note and "Task Manager" in note
+
+
 def test_a_command_that_is_not_there_fails_cleanly():
     with pytest.raises(actions.Failed, match="was not found"):
         actions.run_command(("no-such-program-morpheus",))

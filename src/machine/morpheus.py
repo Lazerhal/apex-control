@@ -233,7 +233,8 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
     text = f"{mode.label} mode: " + ", then ".join(describe(s["action"], s["value"]) for s in steps)
     if left_out:
         why_out = ("isn't in the Windows agent's settings yet" if state["reachable"]
-                   else "can't be checked while the agent isn't answering")
+                   else "can't be checked while the agent isn't answering, and this request "
+                        "won't add it later")
         text += (". Left out, since it " + why_out + ": "
                  + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in left_out))
     req = await approvals.create(

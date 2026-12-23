@@ -12,7 +12,9 @@ It lists every device OpenRGB found, lights each one (each zone of it, one at a 
 colour and asks whether that part of the PC lit up, asks about devices OpenRGB didn't find, and
 asks the two iCUE questions OpenRGB can't answer: whether Fan Control drives the iCUE Link fans
 and pump, and whether the cooler's LCD needs iCUE. It ends with PASS or FAIL and the reasons,
-and writes everything to a JSON file. It talks only to OpenRGB on this PC (127.0.0.1); nothing is
+and writes everything to a JSON file. Exit status: 0 PASS, 1 FAIL, 2 the test couldn't run (or
+its result couldn't be written), 3 a result, but --restore couldn't put the lights back. It
+talks only to OpenRGB on this PC (127.0.0.1); nothing is
 sent anywhere else, and it changes nothing but the lights for the length of the test.
 """
 import argparse
@@ -291,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     print("Close SignalRGB and iCUE first (from the tray icons): they hold the devices too.\n"
           "OpenRGB must be open, with Settings > SDK Server started.\n")
     client = None
+    not_restored = False  # a --restore that failed: the lights stay on the test colour
     try:
         client = OpenRgb(port=args.port)
         result = run(client, input, print, args.colour)
@@ -312,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
                 load_openrgb_profile("127.0.0.1", args.port, args.restore)
                 print(f"Loaded the profile {args.restore!r} again.")
             except Failed as e:
+                not_restored = True
                 print(f"Couldn't load {args.restore!r} again ({e}): load it in OpenRGB.")
         else:
             print("Load your usual profile in OpenRGB to put the lights back.")
@@ -329,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
               "--out and a folder you can write to, or copy the lines above.")
         return 2
     print(f"\nThe whole result is in {out.resolve()}")
+    if not_restored:
+        return 3  # the result stands, but the lights weren't put back
     return 0 if result["passed"] else 1
 
 

@@ -134,7 +134,9 @@ def start_command(argv: tuple[str, ...], wait: float = 15) -> tuple[int | None, 
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            pass
+            # Still there: say so, so a hidden copy never runs on unnoticed
+            return None, f"kept running and couldn't be stopped: end {Path(argv[0]).name} " \
+                         "in Task Manager's Details tab (the one not in your session)"
         return None, "kept running, so it was stopped"
 
 

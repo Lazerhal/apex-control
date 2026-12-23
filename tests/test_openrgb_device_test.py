@@ -166,6 +166,20 @@ def test_a_link_device_openrgb_lists_always_brings_the_fan_control_question():
         "Fan Control can't drive the iCUE Link fans and pump, so iCUE is still needed for them"]
 
 
+def test_lights_not_put_back_is_its_own_exit_status(tmp_path, monkeypatch, capsys):
+    fake = FakeOpenRgb(devices=DEVICES[2:])
+    answers = iter(["y", "", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda q: next(answers))
+
+    def refuse(host, port, name):
+        raise actions.Failed("OpenRGB has no profile named 'normal'")
+    monkeypatch.setattr(dt, "load_openrgb_profile", refuse)
+    code = dt.main(["--port", str(fake.port), "--out", str(tmp_path / "r.json"), "--restore",
+                    "normal"])
+    assert code == 3 and json.loads((tmp_path / "r.json").read_text())["passed"] is True
+    assert "Couldn't load 'normal' again" in capsys.readouterr().out
+
+
 def test_nothing_to_put_back_when_openrgb_never_answered(tmp_path, capsys):
     closed = socket.create_server(("127.0.0.1", 0))
     port = closed.getsockname()[1]
