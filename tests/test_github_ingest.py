@@ -411,7 +411,48 @@ async def test_pr_ci_stops_at_the_repo_time_limit(client, session, db, monkeypat
     prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
     assert [p["number"] for p in prs] == [0, 1, 2, 3, 4]
     assert [p["ci"] for p in prs] == ["pending", "pending", "pending", "pending", None]
-    assert [p.get("ci_skipped", False) for p in prs] == [True, True, False, False, True]
+    assert [p.get("ci_skipped", 0) for p in prs] == [1, 1, 0, 0, 2]
+    # A third run: 4, skipped twice in a row, goes first, so no PR waits for ever
+    clock = iter([0.0, 0.0, 0.0, 1.0, 2.0, gi.REPO_SECONDS + 1, gi.REPO_SECONDS + 2,
+                  gi.REPO_SECONDS + 3])
+    await gi.ingest(session, NOW + timedelta(minutes=60))
+    prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
+    assert [p.get("ci_skipped", 0) for p in prs] == [0, 2, 1, 1, 0]
+    assert all(p["ci"] == "pending" for p in prs)
+
+
+def test_ci_skipped_counts():
+    assert gi.ci_skipped([{"number": 1, "ci_skipped": True}, {"number": 2, "ci_skipped": 3},
+                          {"number": 3}, {"number": 4, "ci_skipped": "x"}, "odd"]) == {1: 1, 2: 3}
+    assert gi.ci_skipped(None) == {}
+
+
+async def test_last_ci_is_taken_by_repo_not_by_project(client, session, db, monkeypatch):
+    # APX was read before; VLF is new on the same repo, and goes first (never read)
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    pulls = [dict(p, head={"sha": PR_SHA}) for p in _pulls(1)]
+    monkeypatch.setattr(gi, "gh_api", fake_github(pulls=pulls))
+    await gi.ingest(session, NOW)
+    await db.execute("update repo_activity set open_prs = $1::jsonb",
+                     json.dumps([{"number": 0, "sha": PR_SHA, "ci": "failure"}]))
+    vlf = await new_project(client, "volt", "VLF", "lazerhal/APEX-control")
+    times = iter([0.0, 0.0, 0.0] + [gi.REPO_SECONDS + 1] * 20)  # no time for PR CI
+    monkeypatch.setattr(gi, "_clock", lambda: next(times))
+    await gi.ingest(session, NOW + timedelta(minutes=30))
+    for pid in (apx["id"], vlf["id"]):
+        prs = json.loads(await db.fetchval(
+            "select open_prs from repo_activity where project_id::text = $1", pid))
+        assert prs[0]["ci"] == "failure" and prs[0]["ci_skipped"] == 1
+    # APX moves to another repo with a PR of the same number and commit: nothing carried
+    await client.patch(f"/api/projects/{apx['id']}", json={"github_repo": "Lazerhal/voltforge"})
+    await client.patch(f"/api/projects/{vlf['id']}", json={"github_repo": None})
+    vlf_fake = fake_github(repo="Lazerhal/voltforge", pulls=pulls)
+    monkeypatch.setattr(gi, "gh_api", vlf_fake)
+    times = iter([0.0, 0.0, 0.0] + [gi.REPO_SECONDS + 1] * 20)
+    await gi.ingest(session, NOW + timedelta(minutes=60))
+    prs = json.loads(await db.fetchval(
+        "select open_prs from repo_activity where project_id::text = $1", apx["id"]))
+    assert prs[0]["ci"] is None and prs[0]["ci_skipped"] == 1
 
 
 async def test_skipped_pr_ci_is_carried_only_for_the_same_commit(monkeypatch):

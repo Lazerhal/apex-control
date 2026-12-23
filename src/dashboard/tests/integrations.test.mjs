@@ -117,6 +117,8 @@ describe('counts and filters', () => {
     const pairs = [
       // read at the same time: the larger, capped if that one is
       [{ open_pr_count: 5 }, { open_pr_count: 7, open_pr_count_capped: true }, [7, true]],
+      // same time, same count: capped if either is
+      [{ open_pr_count: 3, ok_at: '2026-12-23T10:00:00Z' }, { open_pr_count: 3, open_pr_count_capped: true, ok_at: '2026-12-23T10:00:00Z' }, [3, true]],
       // an older 9 beside a newer 4: 4 (PRs were closed since)
       [{ open_pr_count: 9, ok_at: '2026-12-23T10:00:00Z' }, { open_pr_count: 4, ok_at: '2026-12-23T11:00:00Z' }, [4, false]],
       // an older capped 100 beside a newer exact 150: 150, not 150+

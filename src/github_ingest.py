@@ -244,9 +244,10 @@ def _author(commit: dict) -> str | None:
 async def read_repo(repo: str, now: datetime, run_deadline: float | None = None,
                     before: list | None = None) -> RepoRead:
     """run_deadline: when the whole run stops reading PRs' CI (see RUN_SECONDS), if sooner
-    than this repo's own REPO_SECONDS. before: the open PRs as stored by the last read. Those
-    whose CI it skipped at a time limit get theirs read first; a PR skipped now keeps the CI
-    last read for the same head commit."""
+    than this repo's own REPO_SECONDS. before: the open PRs as stored by the last read of this
+    same repo. Those whose CI it skipped at a time limit get theirs read first, the ones
+    skipped most often first; a PR skipped now keeps the CI last read for the same head
+    commit."""
     skipped_before = ci_skipped(before)
     known = {(p.get("number"), p.get("sha")): p.get("ci") for p in (before or [])
              if isinstance(p, dict) and isinstance(p.get("sha"), str) and p.get("ci") in CI_STATES}
@@ -293,11 +294,10 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None,
         sha = sha[:64] if isinstance(sha, str) and sha else None
         read.open_prs[-1]["sha"] = sha  # what a skipped CI may be carried over for
         heads.append(sha)
-    # The newest PRS_WITH_CI get their CI read: first those a time limit skipped last time,
-    # then newest first, so the same few don't use up the time every run. The list keeps
-    # GitHub's order.
+    # The newest PRS_WITH_CI get their CI read: first those a time limit skipped most runs in
+    # a row, then newest first, so every PR gets its turn. The list keeps GitHub's order.
     want = [n for n in range(min(len(pulls), PRS_WITH_CI)) if heads[n]]
-    want.sort(key=lambda n: (read.open_prs[n]["number"] not in skipped_before, n))
+    want.sort(key=lambda n: (-skipped_before.get(read.open_prs[n]["number"], 0), n))
     for n in want:
         pr = read.open_prs[n]
         if _clock() < deadline:
@@ -306,16 +306,23 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None,
             # The time limit, not the PR (see ci_deferred). The last read's CI of this same
             # commit still shows, so a known failure doesn't vanish; a new commit shows none
             pr["ci"] = known.get((pr["number"], heads[n]))
-            pr["ci_skipped"] = True
+            pr["ci_skipped"] = skipped_before.get(pr["number"], 0) + 1  # runs in a row
     return read
 
 
-def ci_skipped(open_prs) -> set:
-    """The numbers of the PRs whose CI a stored read skipped at a time limit."""
+def ci_skipped(open_prs) -> dict:
+    """{PR number: runs in a row} of the PRs whose CI a stored read skipped at a time limit.
+    An older read stored true for one skip."""
     if not isinstance(open_prs, list):
-        return set()
-    return {p.get("number") for p in open_prs
-            if isinstance(p, dict) and p.get("ci_skipped") is True}
+        return {}
+    skipped = {}
+    for p in open_prs:
+        times = p.get("ci_skipped") if isinstance(p, dict) else None
+        if times is True:
+            times = 1
+        if type(times) is int and times > 0:
+            skipped[p.get("number")] = times
+    return skipped
 
 
 def ci_deferred(open_prs) -> bool:
@@ -377,10 +384,15 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
     # run earlier: it moves up, but never ahead of a repo left out for longer (a slow repo
     # that always hits the limit doesn't keep the rest from being read)
     rows = (await db.execute(select(RepoActivity.project_id, RepoActivity.checked_at,
-                                    RepoActivity.open_prs))).all()
+                                    RepoActivity.open_prs, RepoActivity.repo))).all()
     head_start = timedelta(minutes=INTERVAL_MINUTES)
-    checked = {pid: at - head_start if ci_deferred(prs) else at for pid, at, prs in rows}
-    before = {pid: prs for pid, _, prs in rows}
+    checked = {pid: at - head_start if ci_deferred(prs) else at for pid, at, prs, _ in rows}
+    # The last stored PRs of each repo (owner/name ignore case), from its newest row: a new
+    # project on a repo already read gets them, and a project whose repo changed gets the new
+    # repo's, never its old one's
+    before: dict[str, list] = {}
+    for _, _, prs, name in sorted(rows, key=lambda r: r[1]):
+        before[name.lower()] = prs
     order = sorted(repos, key=lambda pid: (checked.get(pid) is not None,
                                            checked.get(pid) or now, str(pid)))
     run_deadline = _clock() + RUN_SECONDS
@@ -397,8 +409,7 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
             continue
         if key not in read_cache:
             try:
-                read_cache[key] = await read_repo(repo, now, run_deadline,
-                                                  before.get(project_id))
+                read_cache[key] = await read_repo(repo, now, run_deadline, before.get(key))
             except GitHubError as e:
                 read_cache[key] = e
             except (AttributeError, TypeError, KeyError, IndexError):
