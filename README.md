@@ -469,8 +469,10 @@ supervisor says so; the other readings are still saved.
 `/shutdown [reason]` and `/reboot [reason]` in Austin, or Shut down and Restart on the Machine page
 (`POST /api/machine/power` with `{"action": "shutdown"}` or `"reboot"`), file one approval request:
 `machine.shutdown` or `machine.reboot`, both L3 in the master plan's table and never promoted to a
-more automatic level. A failure drops it to L1 (only a suggestion), and `/promote machine.shutdown`
-(or `machine.reboot`) brings it back to L3. Nothing happens until you `/approve A-n` and send the `/confirm A-n <code>` line within
+more automatic level. A counted failure (the agent refused it or `shutdown.exe` failed) drops it
+to L1, only a suggestion; a missed 5-minute window, an unsure answer or a shutdown Windows already
+had leave the level as it is. From L1, `/promote machine.shutdown` (or `machine.reboot`) brings it
+back to L3, never higher. Nothing happens until you `/approve A-n` and send the `/confirm A-n <code>` line within
 60 seconds (or Approve and Confirm on the dashboard). The `morpheus-actions` job runs every minute
 and asks the Windows agent at its next round, unless an older Morpheus request is still waiting
 ahead of it (requests run oldest approval first). If more than 5 minutes have passed since the
