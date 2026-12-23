@@ -216,7 +216,8 @@ def parse(raw: dict, key: str) -> Config:
         log_dir=raw["log_dir"],
         allow_shutdown=raw.get("allow_shutdown", False),
         allow_reboot=raw.get("allow_reboot", False),
-        # At least 30 seconds: the agent answers and APEX records it before the PC goes down
+        # At least 60 seconds: the agent answers, APEX records it and Austin's message reaches
+        # Hunter while shutdown /a can still cancel it. Never lower this
         shutdown_delay_seconds=_int(raw, "shutdown_delay_seconds", 60, 60, 600),
     )
 

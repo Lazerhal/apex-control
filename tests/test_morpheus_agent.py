@@ -4,6 +4,7 @@ Windows: the commands, OpenRGB and APEX are stand-ins."""
 import io
 import json
 import logging
+import os
 import socket
 import struct
 import threading
@@ -379,9 +380,18 @@ def test_shutdown_and_reboot_are_off_unless_the_settings_turn_them_on(tmp_path):
     assert actions.check(both, "reboot", None).argv[1:4] == ("/r", "/t", "60")
 
 
-def test_shutdown_exe_is_windows_own_never_whatever_path_finds(monkeypatch):
+def test_shutdown_exe_is_windows_own_never_whatever_path_finds(monkeypatch, tmp_path):
+    # Another shutdown.exe first on PATH is never the one run
+    fake = tmp_path / "shutdown.exe"
+    fake.write_text("not Windows' own")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("SystemRoot", r"D:\Win")
-    assert actions.shutdown_exe().startswith(r"D:\Win") and "System32" in actions.shutdown_exe()
+    expected = os.path.join(r"D:\Win", "System32", "shutdown.exe")
+    assert actions.shutdown_exe() == expected
+    cfg = config.parse(settings(tmp_path, allow_shutdown=True), KEY)
+    plan = actions.check(cfg, "shutdown", None)
+    assert plan.argv[0] == expected and str(tmp_path) not in plan.argv[0]
 
 
 @pytest.mark.parametrize("change,message", [
