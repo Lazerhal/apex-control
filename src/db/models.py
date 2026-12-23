@@ -715,8 +715,10 @@ class IncomeSource(Base):
     # Ledger's own words, never the source's answer: None after a read that went well
     last_error = Column(String(300))
     last_read = Column(Integer)  # records read by the last read that went well
-    # When the first long read (LEDGER backfill) finished: later reads look back less far
+    # When the year-back read was first read whole: later reads look back less far
     backfilled_at = Column(DateTime(timezone=True))
+    # How far back a year-back read cut short got: the next one goes on from there
+    backfill_until = Column(DateTime(timezone=True))
 
     __table_args__ = (
         CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_sources_source"),

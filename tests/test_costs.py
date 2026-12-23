@@ -260,6 +260,14 @@ async def test_austin_costs_shows_costs_and_income(austin, client, db):
     assert "Stripe and Gumroad are not read yet: no LEDGER_ key is set" in text
 
 
+async def test_austin_costs_shows_a_project_whose_income_is_in_another_currency(austin, client, db):
+    eur = await new_project(client, "Euro shop", "EUR")
+    await add_income(db, eur, "txn_1", "sale", 1000, currency="eur")
+    text = await costs_reply(austin)
+    assert "  EUR Euro shop: costs $0.00/mo, 1 in another currency" in text
+    assert "  1 in another currency, not added in" in text
+
+
 async def test_austin_costs_says_how_each_source_read(austin, db, monkeypatch):
     from src.config import get_settings
     monkeypatch.setattr(get_settings(), "ledger_stripe_keys",

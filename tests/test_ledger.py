@@ -335,20 +335,51 @@ async def test_gumroad_reads_back_past_the_longest_window(keys, client, db):
         later - timedelta(days=95 + 1)).date().isoformat()
 
 
-async def test_a_long_read_cut_short_is_long_again_next_time(keys, client, db, monkeypatch):
+async def test_a_long_read_cut_short_goes_on_from_where_it_stopped(keys, client, db, monkeypatch):
     monkeypatch.setattr(stripe, "MAX_PAGES", 1)
     keys(stripe_keys=f"DCL={STRIPE_KEY}")
-    [outcome] = await run_sync(Source({"has_more": True, "data": [txn(2)]}))
-    assert outcome.ok and "page limit" in outcome.error
+    oldest = txn(1, created=int((NOW - timedelta(days=100)).timestamp()))
+    [outcome] = await run_sync(Source({"has_more": True, "data": [txn(2), oldest]}))
+    assert outcome.ok and "goes on from where this one stopped" in outcome.error
     state = await db.fetchrow("select * from income_sources")
     assert state["backfilled_at"] is None and state["last_ok_at"] == NOW
+    assert state["backfill_until"] == NOW - timedelta(days=100)
+
+    # Next time: the new records first, then the year back up to where the first read stopped
     later = NOW + timedelta(hours=1)
-    source = Source({"has_more": False, "data": [txn(1)]})
-    await run_sync(source, later)
-    assert source.requests[0].url.params["created[gte]"] == str(
-        int((later - timedelta(days=365)).timestamp()))
-    assert (await db.fetchrow("select backfilled_at from income_sources"))["backfilled_at"] \
-        == later
+    older = txn(0, created=int((NOW - timedelta(days=200)).timestamp()))
+    source = Source({"has_more": False, "data": [txn(3)]}, {"has_more": False, "data": [older]})
+    [outcome] = await run_sync(source, later)
+    recent, rest = (r.url.params for r in source.requests)
+    assert recent["created[gte]"] == str(int((later - timedelta(days=7)).timestamp()))
+    assert "created[lte]" not in recent
+    assert rest["created[gte]"] == str(int((later - timedelta(days=365)).timestamp()))
+    assert rest["created[lte]"] == str(int((NOW - timedelta(days=100)).timestamp()))
+    assert outcome.ok and outcome.error is None and outcome.read == 2
+    state = await db.fetchrow("select * from income_sources")
+    assert state["backfilled_at"] == later and state["backfill_until"] is None
+    assert await db.fetchval("select count(*) from income_records") == 4
+
+
+async def test_reads_stop_paging_at_the_deadline():
+    source = Source({"has_more": True, "data": [txn(2)]}, {"has_more": True, "data": [txn(1)]})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE, deadline=0)
+    # The first page is always read, then the deadline (long past) stops it
+    assert found.truncated and len(source.requests) == 1
+    gum = Source({"success": True, "sales": [sale("a")], "next_page_key": "k1"})
+    async with gum.client() as client:
+        found = await gumroad.read(client, GUMROAD_TOKEN, {}, SINCE, deadline=0)
+    assert found.truncated and len(gum.requests) == 1
+    assert found.reached == datetime(2026, 12, 20, 10, tzinfo=timezone.utc)
+
+
+async def test_gumroad_reads_up_to_a_day_when_asked():
+    source = Source({"success": True, "sales": []})
+    async with source.client() as client:
+        await gumroad.read(client, GUMROAD_TOKEN, {}, SINCE,
+                           until=datetime(2026, 9, 1, 15, tzinfo=timezone.utc))
+    assert source.requests[0].url.params["before"] == "2026-09-02"
 
 
 async def test_records_follow_the_keys_and_products_as_they_are_now(keys, client, db):

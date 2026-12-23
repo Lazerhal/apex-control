@@ -171,7 +171,8 @@ def costs_text(body: dict) -> str:
         month = max(row["monthly_cost_usd"] or 0, row["items_monthly_usd"] or 0)
         total_month += month
         income = row["income"]
-        if not (month or row["model_paid_usd"] or income["sales"] or income["net_usd"]):
+        has_income = income["sales"] or income["net_usd"] or income["other_currency"]
+        if not (month or row["model_paid_usd"] or has_income):
             continue
         label = row["project"]["key"] or row["project"]["apex_id"]
         parts = [f"costs {dollars(month)}/mo"]
@@ -179,6 +180,8 @@ def costs_text(body: dict) -> str:
             parts.append(f"models {dollars(row['model_paid_usd'])}")
         if income["sales"] or income["net_usd"]:
             parts.append(f"income {dollars(income['net_usd'])} net")
+        if income["other_currency"]:
+            parts.append(f"{income['other_currency']} in another currency")
         lines.append(f"  {label} {row['project']['name']}: " + ", ".join(parts))
     totals = body["totals"]
     income = totals["income"]

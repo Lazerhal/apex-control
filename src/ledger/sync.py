@@ -1,8 +1,10 @@
 """Saves what the readers find: income_records, and how each read went in income_sources.
 
 Runs every hour (the ledger-income job) and by hand (`python -m src.ledger sync`). With no key
-set it does nothing. The first read of an account goes back BACKFILL_DAYS, and goes on doing so
-until one such read is whole (not stopped at its page limit). Later reads go back LOOKBACK_DAYS
+set it does nothing. The first read of an account goes back BACKFILL_DAYS. A long read cut
+short (page limit or the run's time budget) notes how far back it got, and the next run reads
+the new records and then goes on from there, until the year is read whole. Later reads go back
+LOOKBACK_DAYS
 for its source: Stripe dates a refund or dispute itself, so a few days catch everything, while
 Gumroad marks a refund on the sale, so its reads go back past the Costs page's longest window
 (90 days).
@@ -13,6 +15,7 @@ again, from the keys and the product list as they are now: a project made later,
 added to LEDGER_GUMROAD_PRODUCTS, takes its records with it, however old.
 """
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,6 +35,9 @@ logger = logging.getLogger(__name__)
 BACKFILL_DAYS = 365
 LOOKBACK_DAYS = {"stripe": 7, "gumroad": 95}
 CHUNK = 500  # rows a statement
+# Well inside the ledger-income job's 900 seconds: one more page per account after it (20
+# seconds at most each) and the saves still fit
+RUN_BUDGET_SECONDS = 480
 MAX_NOTE = 300
 
 
@@ -40,7 +46,8 @@ class Account:
     source: str
     account: str
     name: str  # how Hunter sees it: "Stripe (DCL)", "Gumroad"
-    read: Callable[[httpx.AsyncClient, datetime], Awaitable[Read]]
+    # read(client, since, until=None, deadline=None)
+    read: Callable[..., Awaitable[Read]]
     # Gumroad: each product's project key. None: every record is the account's own project
     products: dict[str, str] | None = None
 
@@ -60,12 +67,13 @@ def accounts(settings=None) -> list[Account]:
     found = []
     for project, key in settings.ledger_stripe_accounts.items():
         found.append(Account("stripe", project, f"Stripe ({project})",
-                             lambda client, since, project=project, key=key:
-                             stripe.read(client, project, key, since)))
+                             lambda client, since, project=project, key=key, **kw:
+                             stripe.read(client, project, key, since, **kw)))
     if settings.ledger_gumroad_token:
         token, products = settings.ledger_gumroad_token, settings.ledger_gumroad_product_map
         found.append(Account("gumroad", gumroad.ACCOUNT, "Gumroad",
-                             lambda client, since: gumroad.read(client, token, products, since),
+                             lambda client, since, **kw:
+                             gumroad.read(client, token, products, since, **kw),
                              products=products))
     return found
 
@@ -74,7 +82,8 @@ def note(read: Read) -> str | None:
     """What a read that went well left out, in words for the page."""
     parts = []
     if read.truncated:
-        parts.append("stopped at its page limit, so the oldest records were not read")
+        parts.append("the year back is not all read yet: the next read goes on from where "
+                     "this one stopped")
     if read.skipped:
         parts.append(f"{read.skipped} {'row was' if read.skipped == 1 else 'rows were'} "
                      "not readable and not saved")
@@ -102,8 +111,10 @@ def failed(state: IncomeSource | None) -> str | None:
 
 async def _save_state(session, account: Account, now: datetime, *, ok: bool,
                       error: str | None, read: int | None = None,
-                      whole: bool = False) -> IncomeSource | None:
-    """Notes how a read went; returns the state as it was before, detached from the session."""
+                      long_read: Read | None = None) -> IncomeSource | None:
+    """Notes how a read went; returns the state as it was before, detached from the session.
+    long_read: the year-back read, if this run made one. Whole, it finishes the backfill; cut
+    short, it notes how far back it got, and the next run goes on from there."""
     state = await _state(session, account)
     before = IncomeSource(last_run_at=state.last_run_at, last_ok_at=state.last_ok_at,
                           last_error=state.last_error) if state else None
@@ -113,9 +124,10 @@ async def _save_state(session, account: Account, now: datetime, *, ok: bool,
     state.last_run_at, state.last_error = now, error
     if ok:
         state.last_ok_at, state.last_read = now, read
-        # A long read that stopped at its page limit is not whole: the next one is long too
-        if whole:
-            state.backfilled_at = state.backfilled_at or now
+        if long_read is not None and not long_read.truncated:
+            state.backfilled_at, state.backfill_until = state.backfilled_at or now, None
+        elif long_read is not None and long_read.reached is not None:
+            state.backfill_until = long_read.reached
     return before
 
 
@@ -177,17 +189,43 @@ async def _save_records(session, account: Account, read: Read) -> None:
             IncomeRecord.external_id.not_in(keep) if keep else true())))
 
 
+def _windows(account: Account, state: IncomeSource | None, now: datetime):
+    """What to read this time, as (since, until, the year-back read or not)."""
+    lookback = now - timedelta(days=LOOKBACK_DAYS[account.source])
+    if state is not None and state.backfilled_at:
+        return [(lookback, None, False)]
+    if state is not None and state.backfill_until:
+        # Still reading back: the new records, then on from where the last long read stopped
+        return [(lookback, None, False), (now - timedelta(days=BACKFILL_DAYS),
+                                          state.backfill_until, True)]
+    return [(now - timedelta(days=BACKFILL_DAYS), None, True)]
+
+
+async def _read(account: Account, client, windows, deadline) -> tuple[Read, Read | None]:
+    """Every window read, as one Read, and the year-back one on its own."""
+    merged, long_read = Read(records=[]), None
+    seen = set()
+    for since, until, is_long in windows:
+        part = await account.read(client, since, until=until, deadline=deadline)
+        merged.records.extend(part.records)
+        merged.skipped += part.skipped
+        merged.truncated = merged.truncated or part.truncated
+        seen |= part.sales_seen
+        if is_long:
+            long_read = part
+    merged.sales_seen = frozenset(seen)
+    return merged, long_read
+
+
 async def sync_account(account: Account, client: httpx.AsyncClient, session_factory=None,
-                       now: datetime | None = None) -> Outcome:
+                       now: datetime | None = None, deadline: float | None = None) -> Outcome:
     now = now or datetime.now(timezone.utc)
     sessions = _sessions(session_factory)
     async with sessions() as session:
-        state = await _state(session, account)
-        days = (LOOKBACK_DAYS[account.source] if state is not None and state.backfilled_at
-                else BACKFILL_DAYS)
-    outcome = Outcome(account)
+        windows = _windows(account, await _state(session, account), now)
+    outcome, long_read = Outcome(account), None
     try:
-        read = await account.read(client, now - timedelta(days=days))
+        read, long_read = await _read(account, client, windows, deadline)
     except ReadError as e:
         outcome.ok, outcome.error = False, str(e)[:MAX_NOTE]
     except Exception as e:  # a bug in a reader must not stop the other accounts
@@ -203,7 +241,7 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
                 await _remap(session, account)
             before = failed(await _save_state(
                 session, account, now, ok=outcome.ok, error=outcome.error, read=outcome.read,
-                whole=outcome.ok and not read.truncated))
+                long_read=long_read))
     # Told once a failure starts or changes, and once it ends
     if not outcome.ok and outcome.error != before:
         await events.emit("ledger.income.failed", source="ledger", module="ledger",
@@ -226,8 +264,11 @@ async def sync_all(session_factory=None, client: httpx.AsyncClient | None = None
         return []
     own = client is None
     client = client or httpx.AsyncClient()
+    # Every account's reads stop paging once the run has used RUN_BUDGET_SECONDS, so the job
+    # saves what it read before its own time limit; a long read goes on next time
+    deadline = time.monotonic() + RUN_BUDGET_SECONDS
     try:
-        return [await sync_account(a, client, session_factory, now) for a in found]
+        return [await sync_account(a, client, session_factory, now, deadline) for a in found]
     finally:
         if own:
             await client.aclose()

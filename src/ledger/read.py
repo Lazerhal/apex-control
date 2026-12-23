@@ -39,7 +39,8 @@ class Read:
     """What one read of one account found."""
     records: list[Record]
     skipped: int = 0     # rows that were not readable, so not saved
-    truncated: bool = False  # stopped at the page limit: older rows were not read
+    truncated: bool = False  # stopped at the page limit or the deadline: older rows not read
+    reached: datetime | None = None  # the oldest time the read got to, any row counted or not
     # Gumroad sales whose refund and dispute rows this read decided (made or not)
     sales_seen: frozenset[str] = frozenset()
 

@@ -9,6 +9,7 @@ A partial refund says no amount: the sale is flagged and its amount kept.
 Each product's project comes from LEDGER_GUMROAD_PRODUCTS; a product not listed is shared.
 """
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -18,7 +19,8 @@ from src.ledger.rules import GUMROAD_SYMBOLS
 
 URL = "https://api.gumroad.com/v2/sales"
 ACCOUNT = "gumroad"
-# A page holds a few sales; 1,000 pages a read at most, the rest wait for the next read
+# A page holds a few sales; 1,000 pages a read at most. A long read goes on from where it
+# stopped next time
 MAX_PAGES = 1000
 SALE_ID = re.compile(r"[A-Za-z0-9_\-=]{1,90}")
 PRODUCT_ID = re.compile(r"[A-Za-z0-9_\-=]{1,100}")
@@ -75,18 +77,32 @@ def records(sale, products: dict[str, str]) -> list[Record]:
 
 
 async def read(client: httpx.AsyncClient, token: str, products: dict[str, str],
-               since: datetime) -> Read:
-    """Every sale created since (from the day before, as Gumroad takes a date)."""
+               since: datetime, until: datetime | None = None,
+               deadline: float | None = None) -> Read:
+    """Every sale created since (from the day before, as Gumroad takes a date) and, with
+    until, up to that day. Stops at MAX_PAGES or the deadline (time.monotonic()), and then says
+    how far back it got."""
     after = (since.astimezone(timezone.utc) - timedelta(days=1)).date().isoformat()
-    params = {"after": after}
+    first = {"after": after}
+    if until is not None:
+        # Gumroad takes a day: the day after until, so that day is read whole (read twice
+        # changes nothing)
+        first["before"] = (until.astimezone(timezone.utc) + timedelta(days=1)).date().isoformat()
+    params = first
     found = Read(records=[])
     seen = set()
-    for _ in range(MAX_PAGES):
+    for page in range(MAX_PAGES):
+        if page and deadline is not None and time.monotonic() > deadline:
+            found.truncated = True
+            break
         body = await get_json(client, "Gumroad", URL, token, params)
         sales = body.get("sales")
         if body.get("success") is not True or not isinstance(sales, list):
             raise ReadError("Gumroad's answer was not readable")
         for sale in sales:
+            at = occurred(sale.get("created_at")) if isinstance(sale, dict) else None
+            if at is not None:
+                found.reached = at if found.reached is None else min(found.reached, at)
             try:
                 rows = records(sale, products)
             except ValueError:
@@ -101,7 +117,7 @@ async def read(client: httpx.AsyncClient, token: str, products: dict[str, str],
         if not isinstance(page_key, str) or not PAGE_KEY.fullmatch(page_key) \
                 or page_key == params.get("page_key"):
             raise ReadError("Gumroad's answer was not readable")
-        params = {"after": after, "page_key": page_key}
+        params = {**first, "page_key": page_key}
     else:
         found.truncated = True
     found.sales_seen = frozenset(seen)

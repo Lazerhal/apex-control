@@ -6,6 +6,7 @@ transfers and the like are skipped. Amounts are what reached the balance: fee an
 Stripe's own.
 """
 import re
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -15,7 +16,7 @@ from src.ledger.rules import STRIPE_CATEGORIES
 
 URL = "https://api.stripe.com/v1/balance_transactions"
 PAGE_SIZE = 100
-# 20,000 transactions a read at most; the rest wait for the next read
+# 20,000 transactions a read at most; a long read goes on from where it stopped next time
 MAX_PAGES = 200
 TXN_ID = re.compile(r"txn_[A-Za-z0-9]{1,100}")
 CURRENCY = re.compile(r"[a-z]{3}")
@@ -43,17 +44,28 @@ def record(account: str, txn) -> Record | None:
                   amount_minor=amount, fee_minor=fee, net_minor=net, project_key=account)
 
 
-async def read(client: httpx.AsyncClient, account: str, key: str, since: datetime) -> Read:
-    """Every counted transaction of the account created at or after since."""
+async def read(client: httpx.AsyncClient, account: str, key: str, since: datetime,
+               until: datetime | None = None, deadline: float | None = None) -> Read:
+    """Every counted transaction of the account created at or after since (and, with until,
+    at or before it), newest first. Stops at MAX_PAGES or the deadline (time.monotonic()), and
+    then says how far back it got."""
     name = f"Stripe ({account})"
     params = {"limit": PAGE_SIZE, "created[gte]": int(since.timestamp())}
+    if until is not None:
+        params["created[lte]"] = int(until.timestamp())
     found = Read(records=[])
-    for _ in range(MAX_PAGES):
+    for page in range(MAX_PAGES):
+        if page and deadline is not None and time.monotonic() > deadline:
+            break
         body = await get_json(client, name, URL, key, params)
         data = body.get("data")
         if not isinstance(data, list):
             raise ReadError(f"{name}'s answer was not readable")
         for txn in data:
+            created = plain_int(txn.get("created")) if isinstance(txn, dict) else None
+            if created and created > 0:
+                at = datetime.fromtimestamp(created, timezone.utc)
+                found.reached = at if found.reached is None else min(found.reached, at)
             try:
                 rec = record(account, txn)
             except ValueError:
