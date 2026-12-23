@@ -14,6 +14,7 @@ import {
   filterItems,
   hasIncome,
   hasNoCosts,
+  hasUsdIncome,
   incomeNote,
   itemPrice,
   netColor,
@@ -274,10 +275,15 @@ export default function CostsPage() {
               <Stat label="Refunds and disputes" value={usd(data.totals.income.refunds_usd)} color="var(--warning)" />
               <Stat label="Fees kept" value={usd(data.totals.income.fees_usd)} color="var(--text-muted)" />
               <Stat label="Net" value={usd(data.totals.income.net_usd)} color={netColor(data.totals.income.net_usd)} />
-              {hasIncome(data.totals.shared_income) && (
+              {hasUsdIncome(data.totals.shared_income) && (
                 <Stat label="Of it shared (no project)" value={usd(data.totals.shared_income.net_usd)} color="var(--warning)" />
               )}
             </div>
+            {data.totals.shared_income.other_currency > 0 && (
+              <p style={{ margin: 0, fontSize: '12px', color: 'var(--warning)' }}>
+                {data.totals.shared_income.other_currency} shared (no project) in another currency
+              </p>
+            )}
             {incomeNote(data.totals.income) && (
               <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>{incomeNote(data.totals.income)}</p>
             )}

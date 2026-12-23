@@ -143,6 +143,11 @@ describe('income', () => {
     assert.equal(costs.hasIncome({ ...noIncome(), refunds_usd: -3, net_usd: -3 }), true);
     assert.equal(costs.hasIncome({ ...noIncome(), other_currency: 2 }), true);
   });
+  test('a dollar figure shows only for income in dollars', () => {
+    assert.equal(costs.hasUsdIncome({ ...noIncome(), other_currency: 2 }), false);
+    assert.equal(costs.hasUsdIncome({ ...noIncome(), fees_usd: 0.3 }), true);
+    assert.equal(costs.hasUsdIncome(null), false);
+  });
   test('net is green only for money made, red for a loss', () => {
     assert.equal(costs.netColor(12.5), 'var(--success)');
     assert.equal(costs.netColor(-12.5), '#EF4444');

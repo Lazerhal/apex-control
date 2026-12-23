@@ -227,7 +227,8 @@ def test_settings_take_restricted_stripe_keys_by_project_and_gumroad_products():
     ("DCL=sk_live_" + "x" * 30, "DCL's key must be a Stripe restricted key"),
     ("DCL=pk_live_" + "x" * 30, "restricted key"),
     ("dcl=rk_live_" + "x" * 30, "must be KEY=key pairs"),
-    (f"DCL={STRIPE_KEY},DCL={STRIPE_KEY}", "has DCL twice"),
+    (f"DCL={STRIPE_KEY},DCL={STRIPE_KEY[:-1]}Z", "has DCL twice"),
+    (f"DCL={STRIPE_KEY},GGD={STRIPE_KEY}", "GGD has the same key as another project"),
     ("DCL=", "restricted key"),
 ])
 def test_settings_refuse_secret_keys_and_never_echo_one(value, words):

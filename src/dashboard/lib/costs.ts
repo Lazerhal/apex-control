@@ -199,6 +199,12 @@ export function hasIncome(income: IncomeFigures | null | undefined): boolean {
     || income.other_currency);
 }
 
+// True when anything in US dollars came in or went back: what a dollar figure can show
+export function hasUsdIncome(income: IncomeFigures | null | undefined): boolean {
+  return !!income && !!(income.sales || income.sales_usd || income.refunds_usd || income.fees_usd
+    || income.net_usd);
+}
+
 // What else a project's income figure needs said: "3 sales · 1 partly refunded"
 export function incomeNote(income: IncomeFigures): string {
   const parts: string[] = [];

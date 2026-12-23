@@ -276,9 +276,14 @@ class Settings(BaseSettings):
     def stripe_keys_are_restricted_and_named(cls, value: str) -> str:
         # The messages name the project key, never the Stripe key
         value = value.strip()
-        seen = set()
+        seen, keys = set(), set()
         for pair in filter(None, (p.strip() for p in value.split(","))):
             project, sep, key = (part.strip() for part in pair.partition("="))
+            # One Stripe account under two projects would move its records back and forth
+            if key and key in keys:
+                raise ValueError(f"LEDGER_STRIPE_KEYS: {project} has the same key as another "
+                                 "project; each Stripe account belongs to one project")
+            keys.add(key)
             if not sep or not re.fullmatch(PROJECT_KEY_PATTERN, project):
                 raise ValueError("LEDGER_STRIPE_KEYS must be KEY=key pairs, comma separated, with "
                                  "each KEY a project key such as DCL")
