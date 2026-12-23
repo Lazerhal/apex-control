@@ -191,8 +191,11 @@ work included; APEX, WSL and Austin go down with it.
 
 Both are off until `allow_shutdown` or `allow_reboot` is `true` in `morpheus.json` (then restart
 the service): until then APEX refuses the request before filing it. The agent also refuses either
-one without the APEX approval it was confirmed for, and never runs the same approval twice, so a
-PC that comes back up is not shut down again for the same request.
+one that doesn't name an APEX approval (`A-n`), and never runs the same approval twice, so a PC
+that comes back up is not shut down again for the same request. The agent can't check that APEX
+confirmed that approval: like every action, it trusts whoever holds the key from an allowed
+address, which is APEX Core alone. APEX sends a shutdown or restart only after Hunter's confirm,
+and never more than 5 minutes after it.
 
 ## Not here yet (later Stage 3 items)
 
