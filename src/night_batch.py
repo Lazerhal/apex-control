@@ -80,6 +80,7 @@ COVERT_STATE_FILE = Path.home() / ".local/state/apex/covert-batch"
 
 _current: asyncio.Task | None = None  # the run going now, in this process
 _started: str | None = None  # the switch to Covert a run last began in, in this process
+_finished: str | None = None  # the switch to Covert a run last went to its end in
 # When a run last began, in this process: a switch to Covert before it has had its night, also
 # when that run couldn't read the mode
 _last_began: datetime | None = None
@@ -517,9 +518,10 @@ async def _run(settings) -> None:
                         wanted)
             return
         if stay and wanted is None and recent(stay) \
-                and stay["key"] in (_started, _last_started()):
-            # The 1:30 run, and this night's switch to Covert has had its run: one a night. A
-            # switch older than COVERT_START_WITHIN (Covert for days) gets the 1:30 run again
+                and stay["key"] in (_finished, _last_finished()):
+            # The 1:30 run, and this night's switch to Covert has had a run that went to its
+            # end: one a night. One that was held, stopped or cut off leaves the rest to 1:30.
+            # A switch older than COVERT_START_WITHIN (Covert for days) gets the 1:30 run again
             logger.info("The overnight batch already ran in this switch to Covert (%s)",
                         stay["key"])
             return
@@ -530,6 +532,8 @@ async def _run(settings) -> None:
             _note_started(stay["key"])
             if await until_left_covert(work(report, settings)):
                 report.held = LEFT_COVERT
+            elif not report.held:  # not held by the GPU either: it went to its end
+                _note_started(stay["key"], finished=True)
         else:
             await work(report, settings)
     finally:  # what was done is told even if the job is stopped (its time limit)
@@ -544,22 +548,37 @@ async def _run(settings) -> None:
         raise RuntimeError("The overnight batch's report did not reach Telegram")
 
 
-def _last_started() -> str | None:
+def _state() -> list[str]:
+    """The state file's lines: the switch's key, then "finished" once a run in it went to its
+    end."""
     try:
-        return COVERT_STATE_FILE.read_text().strip() or None
+        return COVERT_STATE_FILE.read_text().split()
     except (OSError, UnicodeDecodeError):
-        return None
+        return []
 
 
-def _note_started(key: str) -> None:
-    """Notes that a run began in this switch to Covert. Never raises: the key is also kept in
-    this process, so a file that can't be written costs at most one more run after a restart."""
-    global _started
+def _last_started() -> str | None:
+    return (_state() or [None])[0]
+
+
+def _last_finished() -> str | None:
+    lines = _state()
+    return lines[0] if lines[1:2] == ["finished"] else None
+
+
+def _note_started(key: str, finished: bool = False) -> None:
+    """Notes that a run began in this switch to Covert, and with finished that it went to its
+    end (not held by the GPU, not stopped by leaving Covert, not cut off). Never raises: the key
+    is also kept in this process, so a file that can't be written costs at most one more run
+    after a restart."""
+    global _started, _finished
     _started = key
+    if finished:
+        _finished = key
     try:
         COVERT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         new = COVERT_STATE_FILE.with_name(COVERT_STATE_FILE.name + ".new")
-        new.write_text(key + "\n")
+        new.write_text(key + ("\nfinished\n" if finished else "\n"))
         os.replace(new, COVERT_STATE_FILE)
     except OSError as e:
         logger.error("Could not note which switch to Covert started the overnight batch (%s)",

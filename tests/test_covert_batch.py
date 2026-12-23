@@ -29,6 +29,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(night_batch, "_started", None)
     monkeypatch.setattr(night_batch, "_current", None)
     monkeypatch.setattr(night_batch, "_last_began", None)
+    monkeypatch.setattr(night_batch, "_finished", None)
     monkeypatch.setattr(night_batch, "COVERT_STATE_FILE", tmp_path / "state/covert-batch")
     monkeypatch.setattr(night_batch, "COVERT_CHECK_SECONDS", 0.01)
 
@@ -133,7 +134,7 @@ async def test_a_switch_to_covert_starts_the_batch_once(mode, started):
     await start()
     await start()
     assert started == ["night-batch"]
-    assert night_batch.COVERT_STATE_FILE.read_text().strip() == "APR-0007"
+    assert night_batch.COVERT_STATE_FILE.read_text().split() == ["APR-0007", "finished"]
 
 
 async def test_a_restart_does_not_start_it_again_for_the_same_switch(mode, started, monkeypatch):
@@ -163,6 +164,40 @@ async def test_a_1_30_run_after_the_switch_s_own_run_is_skipped(mode, started, s
     await start()
     await night_batch.run_night_batch()  # 1:30, same switch
     assert slow_work["runs"] == 1 and len(sent) == 1
+
+
+@pytest.mark.parametrize("stop", ["gpu", "left", "restart"])
+async def test_a_switch_run_that_did_not_finish_leaves_the_rest_to_1_30(mode, started, slow_work,
+                                                                        sent, monkeypatch, stop):
+    if stop == "gpu":
+        holds = iter(["gaming"])
+
+        async def check_gpu():
+            if reason := next(holds, None):
+                raise night_batch.GpuHeld(reason)
+        monkeypatch.setattr(night_batch, "check_gpu", check_gpu)
+        await start()
+    elif stop == "left":
+        slow_work["go_on"].clear()
+        await night_batch.start_in_covert()
+        await slow_work["started"].wait()
+        mode.covert = False
+        await asyncio.gather(*night_batch._background)
+        mode.covert, slow_work["go_on"] = True, asyncio.Event()
+        slow_work["go_on"].set()
+    else:  # the API stopped halfway
+        slow_work["go_on"].clear()
+        await night_batch.start_in_covert()
+        await slow_work["started"].wait()
+        await night_batch.stop_background()
+        monkeypatch.setattr(night_batch, "_started", None)
+        monkeypatch.setattr(night_batch, "_finished", None)
+        slow_work["go_on"].set()
+    await start()
+    assert started == ["night-batch"]  # the switch itself starts nothing more
+    reviewed = slow_work["runs"]
+    await night_batch.run_night_batch()  # 1:30
+    assert slow_work["runs"] == reviewed + 1
 
 
 async def test_a_1_30_run_in_a_switch_days_old_runs_again(mode, slow_work, sent):
@@ -251,10 +286,16 @@ async def test_the_run_it_starts_is_the_night_batch_job_itself(mode, monkeypatch
 
     async def record(job_id, result, error=None):
         recorded.append((job_id, result))
+    events = []
+
+    async def emit_event(what, spec, **kwargs):
+        events.append((what, spec.id))
     monkeypatch.setattr(service, "record", record)
+    monkeypatch.setattr(service, "emit_event", emit_event)
     slow_work["go_on"].set()
     await start()
     assert recorded == [("night-batch", "running"), ("night-batch", "ok")]
+    assert events == [("completed", "night-batch")]
     assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
 
 
