@@ -262,7 +262,7 @@ export default function CostsPage() {
       </Section>
 
       <Section title={`Income, last ${shownDays} days`} note="Read every hour from Stripe and Gumroad, read only. Amounts are what reached each account; refunds and disputes count against it.">
-        {data.income_sources.length === 0 ? (
+        {data.income_sources.length === 0 && !hasIncome(data.totals.income) ? (
           <Empty>
             Stripe and Gumroad are not read yet. Add LEDGER_STRIPE_KEYS (restricted keys) or
             LEDGER_GUMROAD_TOKEN to APEX&apos;s .env and restart the API.
