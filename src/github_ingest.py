@@ -50,6 +50,10 @@ CHECK_RUNS_PAGES = 2
 # Past this many seconds on one repo, the remaining PRs' CI is left unread (None), so one slow
 # repo can't hold up the others or run the job past its timeout
 REPO_SECONDS = 180
+# The whole run: past this no further repo is started, and PRs' CI is left unread. Kept well
+# inside the job's 20-minute timeout (src/scheduler/jobs.py), since a repo in progress can
+# still take a few gh calls of GH_TIMEOUT each
+RUN_SECONDS = 14 * 60
 MAX_ERROR = 300
 _clock = time.monotonic  # the tests move it
 
@@ -57,7 +61,8 @@ _clock = time.monotonic  # the tests move it
 # owner/name. GitHub's own rules: an owner is letters, digits and single hyphens, a name letters,
 # digits, ".", "_" and "-"
 _REPO = re.compile(
-    r"(?:(?:https?://)?(?:www\.)?github\.com/|git@github\.com:)?"
+    # The host in any letter case (a pasted https://GitHub.com/...); owner/name kept as written
+    r"(?i:(?:https?://)?(?:www\.)?github\.com/|git@github\.com:)?"
     r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})/"
     r"(?P<name>[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?")
 
@@ -196,7 +201,7 @@ async def count_open_prs(repo: str, first_page: int) -> tuple[int, bool]:
         return first_page, False
     try:
         found = await gh_api("search/issues?per_page=1&q=" + quote(f"repo:{repo} is:pr is:open"))
-        total = found.get("total_count")
+        total = found.get("total_count") if isinstance(found, dict) else None
         # A search that timed out on GitHub's side says incomplete_results: its total may be short
         if isinstance(total, int) and total >= first_page and found.get("incomplete_results") is not True:
             return total, False
@@ -230,8 +235,12 @@ def _author(commit: dict) -> str | None:
     return one_line(login or name, 100)
 
 
-async def read_repo(repo: str, now: datetime) -> RepoRead:
+async def read_repo(repo: str, now: datetime, run_deadline: float | None = None) -> RepoRead:
+    """run_deadline: when the whole run stops reading PRs' CI (see RUN_SECONDS), if sooner
+    than this repo's own REPO_SECONDS."""
     deadline = _clock() + REPO_SECONDS
+    if run_deadline is not None:
+        deadline = min(deadline, run_deadline)
     info = await gh_api(f"repos/{repo}")
     branch = info.get("default_branch") or "main"
     read = RepoRead(default_branch=branch, visibility=info.get("visibility"),
@@ -316,13 +325,24 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
     await db.execute(gone.where(RepoActivity.project_id.not_in(list(repos))) if repos else gone)
     await db.commit()
     counts = {"ok": 0, "failed": 0}
+    # The longest unread first: if a run stops at RUN_SECONDS, the next one starts with those
+    checked = dict((await db.execute(select(RepoActivity.project_id, RepoActivity.checked_at))).all())
+    order = sorted(repos, key=lambda pid: (checked.get(pid) is not None,
+                                           checked.get(pid) or now, str(pid)))
+    run_deadline = _clock() + RUN_SECONDS
     # Two projects may share a repo, also written in other letter cases: it is read once
     read_cache: dict[str, RepoRead | GitHubError] = {}
-    for project_id, repo in repos.items():
+    for n, project_id in enumerate(order):
+        repo = repos[project_id]
         key = repo.lower()
+        if key not in read_cache and _clock() >= run_deadline:
+            # Inside the job's timeout: what is left keeps its last read, and goes first next time
+            logger.warning("GitHub ingestor: stopped after %d s, %d project(s) left for the next run",
+                           RUN_SECONDS, len(order) - n)
+            break
         if key not in read_cache:
             try:
-                read_cache[key] = await read_repo(repo, now)
+                read_cache[key] = await read_repo(repo, now, run_deadline)
             except GitHubError as e:
                 read_cache[key] = e
             except (AttributeError, TypeError, KeyError, IndexError):

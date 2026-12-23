@@ -75,6 +75,10 @@ def fake_github(repo="Lazerhal/apex-control", commits=None, pulls=None, runs=Non
     ("git@github.com:Lazerhal/voltforge.git", "Lazerhal/voltforge"),
     ("Lazerhal/voltforge", "Lazerhal/voltforge"),
     ("  https://github.com/Lazerhal/x  ", "Lazerhal/x"),
+    # The host in any case; owner/name as written
+    ("https://GitHub.com/Lazerhal/Apex-Control", "Lazerhal/Apex-Control"),
+    ("HTTPS://WWW.GITHUB.COM/a/b", "a/b"),
+    ("git@GitHub.com:Lazerhal/voltforge.git", "Lazerhal/voltforge"),
 ])
 def test_repo_name(url, name):
     assert gi.repo_name(url) == name
@@ -364,11 +368,61 @@ async def test_pr_ci_stops_at_the_repo_time_limit(client, session, db, monkeypat
     await new_project(client, "apex", "APX", "Lazerhal/apex-control")
     pulls = [dict(p, head={"sha": PR_SHA}) for p in _pulls(5)]
     monkeypatch.setattr(gi, "gh_api", fake_github(pulls=pulls))
-    clock = iter([0.0, 1.0, 2.0, gi.REPO_SECONDS + 1, gi.REPO_SECONDS + 2, gi.REPO_SECONDS + 3])
+    # The run's deadline, the check before the repo, the repo's deadline, then one per PR
+    clock = iter([0.0, 0.0, 0.0, 1.0, 2.0, gi.REPO_SECONDS + 1, gi.REPO_SECONDS + 2,
+                  gi.REPO_SECONDS + 3])
     monkeypatch.setattr(gi, "_clock", lambda: next(clock))
     await gi.ingest(session, NOW)
     prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
     assert [p["ci"] for p in prs] == ["pending", "pending", None, None, None]
+
+
+async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
+        client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    vlf = await new_project(client, "volt", "VLF", "Lazerhal/voltforge")
+    apx_fake, vlf_fake = fake_github(), fake_github(repo="Lazerhal/voltforge")
+
+    async def gh_api(path):
+        return await (vlf_fake if "voltforge" in path else apx_fake)(path)
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    now = [0.0]
+    monkeypatch.setattr(gi, "_clock", lambda: now[0])
+
+    async def slow_read(repo, when, run_deadline=None):
+        result = await real_read(repo, when, run_deadline)
+        now[0] = gi.RUN_SECONDS + 1  # the first repo used up the run
+        return result
+    real_read = gi.read_repo
+    monkeypatch.setattr(gi, "read_repo", slow_read)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
+    first = {r["project_id"] for r in await db.fetch("select project_id from repo_activity")}
+    assert len(first) == 1
+    # The next run starts with the one left out
+    now[0] = 0.0
+    order = []
+
+    async def noting(repo, when, run_deadline=None):
+        order.append(repo)
+        return await real_read(repo, when, run_deadline)
+    monkeypatch.setattr(gi, "read_repo", noting)
+    assert await gi.ingest(session, NOW + timedelta(minutes=30)) == {"ok": 2, "failed": 0}
+    left_out = ({apx["id"], vlf["id"]} - {str(p) for p in first}).pop()
+    assert order[0] == ("Lazerhal/apex-control" if left_out == apx["id"] else "Lazerhal/voltforge")
+
+
+async def test_an_odd_search_answer_keeps_the_page_count(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    fake = fake_github(pulls=_pulls(100))
+
+    async def gh_api(path):
+        if path.startswith("search/issues?"):
+            return None  # JSON null
+        return await fake(path)
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
+    row = await db.fetchrow("select open_pr_count, open_prs_capped from repo_activity")
+    assert (row["open_pr_count"], row["open_prs_capped"]) == (100, True)
 
 
 async def test_a_case_only_change_is_the_same_repo(client, session, db, monkeypatch):
