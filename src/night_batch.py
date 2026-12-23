@@ -503,6 +503,10 @@ async def run_night_batch() -> None:
             if await _join(_current) != LEFT or _for_switch.get():
                 return
             logger.info("The run it waited for stopped as the PC left Covert: this one goes on")
+            # That run's job has recorded its end: the row says running again while this goes,
+            # so a crash now is marked interrupted, and this run's result is the last word
+            from src.scheduler.service import record
+            await record(JOB, "running")
             continue
         settings = get_settings()
         if not settings.night_batch_enabled:
@@ -556,14 +560,20 @@ async def _run(settings) -> str:
         global _last_began
         _last_began = datetime.now(timezone.utc)
         if stay or not known:
+            before = _started
             if stay:
                 # This switch to Covert has had its run, whoever started it (1:30 or the switch)
                 _note_started(stay["key"])
-            # Mode unknown (no read worked): watched as soon as a read shows Covert
+            # Mode unknown (no read worked): watched as soon as a read shows Covert, and that
+            # switch is noted then (left_covert)
             if await until_left_covert(work(report, settings), known):
                 report.held = LEFT_COVERT
-            elif stay and not report.held:  # not held by the GPU either: it went to its end
-                _note_started(stay["key"], finished=True)
+            elif not report.held and not report.failed:
+                # Went to its end with nothing left over: that night's 1:30 run is skipped. A
+                # part that failed is tried again at 1:30, and its result is the job's
+                key = stay["key"] if stay else (_started if _started != before else None)
+                if key:
+                    _note_started(key, finished=True)
         else:
             await work(report, settings)
         outcome = LEFT if report.held == LEFT_COVERT else HELD if report.held else FINISHED

@@ -322,8 +322,9 @@ from the switch, looks every 30 seconds and stops when the PC leaves Covert (any
 switched to with success). What it was doing is left for the next night, and Austin's report says
 "the PC left Covert mode". In Covert means the mode last switched to with success; a single
 Morpheus action since doesn't change that. Each switch starts one run, and a 1:30 run that begins
-in Covert counts as it; once a run in that switch has gone to its end, that night's 1:30 run is
-skipped. A run held by the GPU, stopped by leaving Covert or cut off leaves the rest to 1:30. One run at a time: one that would start while another runs waits for it and
+in Covert counts as it; once a run in that switch has gone to its end with no part failed, that
+night's 1:30 run is skipped. A run held by the GPU, stopped by leaving Covert, cut off or with a
+failed part leaves the rest to 1:30. One run at a time: one that would start while another runs waits for it and
 ends with its result. `NIGHT_BATCH_COVERT=false` turns the tie to Covert off (the 1:30 run stays).
 Nothing runs while `/pause` is on or `NIGHT_BATCH_ENABLED` is false.
 

@@ -407,7 +407,13 @@ async def test_a_run_begun_with_the_mode_unknown_outside_covert_runs_on(mode, sl
 
 
 async def test_a_1_30_run_waiting_on_a_switch_run_that_left_covert_does_the_rest(mode, started,
-                                                                                 slow_work, sent):
+                                                                                 slow_work, sent,
+                                                                                 monkeypatch):
+    recorded = []
+
+    async def record(job_id, result, error=None):
+        recorded.append((job_id, result))
+    monkeypatch.setattr(service, "record", record)
     slow_work["go_on"].clear()
     await night_batch.start_in_covert()
     await slow_work["started"].wait()
@@ -424,6 +430,36 @@ async def test_a_1_30_run_waiting_on_a_switch_run_that_left_covert_does_the_rest
     assert slow_work["stopped"] and slow_work["runs"] == 2
     assert sent == ["🌙 Overnight batch\nStopped early, the rest is for the next night: "
                     "the PC left Covert mode", "🌙 Overnight batch\nLocal reviews: #5"]
+    # The job's row says running again while the rest is done, after the first run's end
+    assert recorded == [("night-batch", "running")]
+
+
+async def test_a_switch_run_with_a_failed_part_leaves_a_retry_to_1_30(mode, started, slow_work,
+                                                                      sent):
+    slow_work["fail"] = True
+    await night_batch.start_in_covert()
+    await asyncio.gather(*night_batch._background, return_exceptions=True)
+    assert night_batch._started == mode.key and night_batch._finished is None
+    slow_work["fail"] = False
+    await night_batch.run_night_batch()  # 1:30
+    assert slow_work["runs"] == 2 and night_batch._finished == mode.key
+
+
+async def test_a_run_begun_with_the_mode_unknown_counts_for_the_switch_it_found(mode, slow_work,
+                                                                               sent):
+    mode.error = RuntimeError("database down")
+    run = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+    mode.error = None  # in Covert
+    for _ in range(100):
+        if night_batch._started == mode.key:
+            break
+        await asyncio.sleep(0.01)
+    slow_work["go_on"].set()
+    await run
+    assert night_batch._finished == mode.key
+    await night_batch.run_night_batch()  # 1:30: this switch has had its run
+    assert slow_work["runs"] == 1
 
 
 async def test_stopping_the_scheduler_waits_only_so_long(monkeypatch):
