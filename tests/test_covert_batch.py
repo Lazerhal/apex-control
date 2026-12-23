@@ -437,6 +437,7 @@ async def test_stopping_the_scheduler_waits_only_so_long(monkeypatch):
             await release.wait()  # work that doesn't end on a cancel
     task = asyncio.create_task(stubborn())
     night_batch._background.add(task)
+    await asyncio.sleep(0)  # started, so the cancel lands inside its try
     try:
         await asyncio.wait_for(night_batch.stop_background(), 1)
     finally:
