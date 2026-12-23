@@ -197,7 +197,8 @@ async def count_open_prs(repo: str, first_page: int) -> tuple[int, bool]:
     try:
         found = await gh_api("search/issues?per_page=1&q=" + quote(f"repo:{repo} is:pr is:open"))
         total = found.get("total_count")
-        if isinstance(total, int) and total >= first_page:
+        # A search that timed out on GitHub's side says incomplete_results: its total may be short
+        if isinstance(total, int) and total >= first_page and found.get("incomplete_results") is not True:
             return total, False
     except NotFound:
         pass
@@ -315,17 +316,19 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
     await db.execute(gone.where(RepoActivity.project_id.not_in(list(repos))) if repos else gone)
     await db.commit()
     counts = {"ok": 0, "failed": 0}
-    read_cache: dict[str, RepoRead | GitHubError] = {}  # two projects may share a repo
+    # Two projects may share a repo, also written in other letter cases: it is read once
+    read_cache: dict[str, RepoRead | GitHubError] = {}
     for project_id, repo in repos.items():
-        if repo not in read_cache:
+        key = repo.lower()
+        if key not in read_cache:
             try:
-                read_cache[repo] = await read_repo(repo, now)
+                read_cache[key] = await read_repo(repo, now)
             except GitHubError as e:
-                read_cache[repo] = e
+                read_cache[key] = e
             except (AttributeError, TypeError, KeyError, IndexError):
                 # An answer in another shape than GitHub documents: one repo, not the whole run
-                read_cache[repo] = GitHubError("GitHub's answer was not in the shape expected.")
-        found = read_cache[repo]
+                read_cache[key] = GitHubError("GitHub's answer was not in the shape expected.")
+        found = read_cache[key]
         if isinstance(found, GitHubError):
             counts["failed"] += 1
             logger.warning("GitHub ingestor: %s: %s", repo, found)

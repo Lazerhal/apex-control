@@ -46,7 +46,8 @@ def fake_github(repo="Lazerhal/apex-control", commits=None, pulls=None, runs=Non
 
     async def gh_api(path):
         calls.append(path)
-        base = f"repos/{repo}"
+        path = path.lower()  # GitHub's owner/name ignore case
+        base = f"repos/{repo}".lower()
         if path == base:
             return {"default_branch": branch, "visibility": visibility,
                     "pushed_at": "2026-12-23T10:05:00Z"}
@@ -329,6 +330,8 @@ def _pulls(n):
     (100, {"total_count": 1001}, 1001, False, True),
     (100, gi.GitHubError("gh api failed: HTTP 403"), 100, True, True),  # search refused
     (100, {"total_count": "odd"}, 100, True, True),
+    # GitHub's search timed out: its total may be short
+    (100, {"total_count": 150, "incomplete_results": True}, 100, True, True),
 ])
 async def test_open_pr_count(client, session, db, monkeypatch, on_page, search, count, capped,
                              searched):
@@ -444,11 +447,12 @@ async def test_an_odd_answer_fails_one_repo_only(client, session, db, monkeypatc
 
 async def test_rows_go_when_the_repo_or_project_does(client, session, db, monkeypatch):
     apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
-    vlf = await new_project(client, "volt", "VLF", "Lazerhal/apex-control")  # the same repo
+    # The same repo, in other letter cases
+    vlf = await new_project(client, "volt", "VLF", "lazerhal/Apex-Control")
     fake = fake_github()
     monkeypatch.setattr(gi, "gh_api", fake)
     assert await gi.ingest(session, NOW) == {"ok": 2, "failed": 0}
-    assert sum(1 for c in fake.calls if c == "repos/Lazerhal/apex-control") == 1  # read once
+    assert sum(1 for c in fake.calls if c.lower() == "repos/lazerhal/apex-control") == 1  # read once
     assert await db.fetchval("select count(*) from repo_activity") == 2
     await client.patch(f"/api/projects/{vlf['id']}", json={"github_repo": None})
     await gi.ingest(session, NOW)

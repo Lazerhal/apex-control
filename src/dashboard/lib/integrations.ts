@@ -166,11 +166,13 @@ export function countIntegrations(projects: IntegrationProject[]): IntegrationCo
     if (g.state === 'error' || g.state === 'stale') counts.problems += 1;
     if (g.ci === 'failure') counts.failingCi += 1;
     if (needsLook(g)) counts.needLook += 1;
-    // Two projects can share a repo: its PRs count once
+    // Two projects can share a repo: its PRs count once, from a project that has a count (one
+    // not read yet must not keep the other's count out)
     const repoKey = g.repo ? g.repo.toLowerCase() : null;
-    if (repoKey === null || !seenRepos.has(repoKey)) {
+    if (g.open_pr_count !== null && g.open_pr_count !== undefined
+        && (repoKey === null || !seenRepos.has(repoKey))) {
       if (repoKey !== null) seenRepos.add(repoKey);
-      counts.openPrs += g.open_pr_count ?? 0;
+      counts.openPrs += g.open_pr_count;
       if (g.open_pr_count_capped) counts.openPrsCapped = true;
     }
     counts.services += p.services.length;

@@ -110,6 +110,9 @@ describe('counts and filters', () => {
     // Two projects on one repo: its PRs count once
     const shared = [project('APX', { open_pr_count: 3, repo: 'Lazerhal/apex-control' }), project('VLF', { open_pr_count: 3, repo: 'lazerhal/APEX-control' })];
     assert.equal(m.countIntegrations(shared).openPrs, 3);
+    // One not read yet (no count) comes first: the other's count still counts
+    const waiting = [project('APX', { state: 'waiting', open_pr_count: null, repo: 'Lazerhal/vlf' }), project('VLF', { open_pr_count: 3 })];
+    assert.equal(m.countIntegrations(waiting).openPrs, 3);
     const many = [project('APX', { open_pr_count: 1000, open_pr_count_capped: true }), project('GGD', { open_pr_count: 2, repo: 'Lazerhal/ggd' })];
     assert.deepEqual([m.countIntegrations(many).openPrs, m.countIntegrations(many).openPrsCapped], [1002, true]);
     // A failed read that kept failing CI is one project to look at, not two
