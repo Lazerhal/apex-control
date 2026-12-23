@@ -390,6 +390,35 @@ async def test_a_spent_run_leaves_the_year_back_for_next_time(keys, client, db, 
     assert state["backfill_until"] == NOW - timedelta(days=100) and state["backfilled_at"] is None
 
 
+async def test_a_year_back_read_that_fails_keeps_the_new_records(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await db.execute(
+        "insert into income_sources (source, account, backfill_until) values "
+        "('stripe', 'DCL', $1)", NOW - timedelta(days=100))
+    [outcome] = await run_sync(Source({"has_more": False, "data": [txn(1)]},
+                                      httpx.Response(429)))
+    assert outcome.ok and outcome.read == 1
+    assert outcome.error == ("Read, but reading on into the year back failed (Stripe (DCL) asked "
+                             "APEX to slow down (429): the next hourly read tries again)")
+    assert await db.fetchval("select count(*) from income_records") == 1
+    state = await db.fetchrow("select * from income_sources")
+    assert state["backfill_until"] == NOW - timedelta(days=100) and state["last_ok_at"] == NOW
+    assert await db.fetchval("select count(*) from events where kind like 'ledger.%'") == 0
+
+
+async def test_the_year_back_read_waits_when_too_little_time_is_left(keys, client, db,
+                                                                     monkeypatch):
+    from src.ledger import sync
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await db.execute(
+        "insert into income_sources (source, account, backfill_until) values "
+        "('stripe', 'DCL', $1)", NOW - timedelta(days=100))
+    monkeypatch.setattr(sync, "RUN_BUDGET_SECONDS", sync.LONG_READ_MIN_SECONDS - 5)
+    source = Source({"has_more": False, "data": [txn(1)]})
+    await run_sync(source)
+    assert len(source.requests) == 1  # the recent read only
+
+
 async def test_a_recent_read_cut_short_says_so_not_the_year(keys, client, db, monkeypatch):
     keys(stripe_keys=f"DCL={STRIPE_KEY}")
     await db.execute("insert into income_sources (source, account, backfilled_at) values "

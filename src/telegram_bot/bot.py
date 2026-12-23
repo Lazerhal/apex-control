@@ -171,15 +171,19 @@ def costs_text(body: dict) -> str:
         month = max(row["monthly_cost_usd"] or 0, row["items_monthly_usd"] or 0)
         total_month += month
         income = row["income"]
-        has_income = income["sales"] or income["net_usd"] or income["other_currency"]
+        # As the Costs page's hasIncome: anything that came in or went back, in any currency
+        has_income = any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd",
+                                             "net_usd", "other_currency", "partly_refunded"))
         if not (month or row["model_paid_usd"] or has_income):
             continue
         label = row["project"]["key"] or row["project"]["apex_id"]
         parts = [f"costs {dollars(month)}/mo"]
         if row["model_paid_usd"]:
             parts.append(f"models {dollars(row['model_paid_usd'])}")
-        if income["sales"] or income["net_usd"]:
+        if any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd", "net_usd")):
             parts.append(f"income {dollars(income['net_usd'])} net")
+        if income["refunds_usd"]:
+            parts.append(f"{dollars(income['refunds_usd'])} refunds")
         if income["other_currency"]:
             parts.append(f"{income['other_currency']} in another currency")
         lines.append(f"  {label} {row['project']['name']}: " + ", ".join(parts))

@@ -43,6 +43,9 @@ class Read:
     reached: datetime | None = None  # the oldest time the read got to, any row counted or not
     # sync.py, for a run's reads together: a recent read (not the year back) stopped early
     recent_cut_short: bool = False
+    # sync.py: reading on into the year back failed, in Ledger's own words (the recent read
+    # before it went well and is saved)
+    later_error: str | None = None
     # Gumroad sales whose refund and dispute rows this read decided (made or not)
     sales_seen: frozenset[str] = frozenset()
 

@@ -38,6 +38,8 @@ CHUNK = 500  # rows a statement
 # Well inside the ledger-income job's 900 seconds: one more page per account after it (20
 # seconds at most each) and the saves still fit
 RUN_BUDGET_SECONDS = 480
+# The year-back read goes on only with this much of the budget left
+LONG_READ_MIN_SECONDS = 120
 MAX_NOTE = 300
 
 
@@ -84,6 +86,9 @@ def note(read: Read) -> str | None:
     if read.truncated:
         parts.append("the year back is not all read yet: the next read goes on from where "
                      "this one stopped")
+    if read.later_error:
+        again = "" if "tries again" in read.later_error else ": the next run tries again"
+        parts.append(f"reading on into the year back failed ({read.later_error}){again}")
     if read.recent_cut_short:
         parts.append("it stopped at its time or page limit before the oldest of its recent "
                      "records")
@@ -210,12 +215,20 @@ async def _read(account: Account, client, windows, deadline) -> tuple[Read, Read
     merged, long_read = Read(records=[]), None
     seen = set()
     for since, until, is_long in windows:
-        # Once the run's time is spent, the year-back read waits for the next run rather than
-        # read one page from the same place every time
-        if is_long and until is not None and deadline is not None \
-                and time.monotonic() > deadline:
+        going_on = is_long and until is not None
+        # The year-back read goes on only with time to get past where it stopped: with less
+        # left it waits for the next run rather than read a page or two from the same place
+        if going_on and deadline is not None \
+                and deadline - time.monotonic() < LONG_READ_MIN_SECONDS:
             continue
-        part = await account.read(client, since, until=until, deadline=deadline)
+        try:
+            part = await account.read(client, since, until=until, deadline=deadline)
+        except ReadError as e:
+            if not going_on:
+                raise
+            # The new records just read are still saved; the year back is tried next time
+            merged.later_error = str(e)
+            continue
         merged.records.extend(part.records)
         merged.skipped += part.skipped
         seen |= part.sales_seen

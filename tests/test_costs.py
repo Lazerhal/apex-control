@@ -252,7 +252,8 @@ async def test_austin_costs_shows_costs_and_income(austin, client, db):
     await add_income(db, None, "s1", "sale", 1000, 100, source="gumroad", account="gumroad")
     text = await costs_reply(austin)
     assert text.startswith("Costs and income, last 30 days")
-    assert "  APX APEX Control: costs $55.00/mo, models $1.50, income $96.20 net" in text
+    assert ("  APX APEX Control: costs $55.00/mo, models $1.50, income $96.20 net, "
+            "-$20.00 refunds") in text
     assert "QUI" not in text  # nothing to show for it
     assert "Costs: $55.00/mo ($660.00/yr)" in text
     assert "Income: $130.00 from 2 sales, -$20.00 refunds, $4.80 fees, $105.20 net" in text
@@ -266,6 +267,14 @@ async def test_austin_costs_shows_a_project_whose_income_is_in_another_currency(
     text = await costs_reply(austin)
     assert "  EUR Euro shop: costs $0.00/mo, 1 in another currency" in text
     assert "  1 in another currency, not added in" in text
+
+
+async def test_austin_costs_shows_a_refund_whose_net_is_zero(austin, client, db):
+    ref = await new_project(client, "Refunds", "REF")
+    # A $5 refund that the fee cancels out: net 0, but it happened
+    await add_income(db, ref, "txn_1", "refund", -500, -500)
+    text = await costs_reply(austin)
+    assert "  REF Refunds: costs $0.00/mo, income $0.00 net, -$5.00 refunds" in text
 
 
 async def test_austin_costs_says_how_each_source_read(austin, db, monkeypatch):
