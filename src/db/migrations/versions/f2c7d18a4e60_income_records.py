@@ -1,7 +1,7 @@
 """income_records and income_sources: Ledger's income from Stripe and Gumroad (src/ledger)
 
 Revision ID: f2c7d18a4e60
-Revises: e8b4a2c6d913
+Revises: f1c3a7e2b950
 Create Date: 2026-12-23 08:00:00.000000
 
 """
@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'f2c7d18a4e60'
-down_revision: Union[str, Sequence[str], None] = 'e8b4a2c6d913'
+down_revision: Union[str, Sequence[str], None] = 'f1c3a7e2b950'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -856,6 +856,41 @@ class ScoutReport(Base):
     )
 
 
+class RepoActivity(Base):
+    """What Sentinel's GitHub ingestor (src/github_ingest.py) last read of a project's repo: the
+    newest commit on its default branch, the commits of the last 7 days, the open PRs and CI.
+    One row per project. A failed read keeps the last good data and sets error."""
+    __tablename__ = "repo_activity"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"),
+                        nullable=False, unique=True)
+    # owner/name, as read from the project's github_repo
+    repo = Column(String(200), nullable=False)
+    default_branch = Column(String(255))
+    visibility = Column(String(20))
+    pushed_at = Column(DateTime(timezone=True))
+    last_commit_sha = Column(String(40))
+    last_commit_message = Column(String(300))
+    last_commit_author = Column(String(100))
+    last_commit_at = Column(DateTime(timezone=True))
+    # On the default branch in the 7 days before checked_at, at most COMMITS_PAGE
+    commits_7d = Column(Integer)
+    # The default branch's newest commit: one of CI_STATES in src/github_ingest.py
+    ci_state = Column(String(10))
+    open_pr_count = Column(Integer)
+    # True: GitHub's search could not count past the first full page, so there may be more
+    open_prs_capped = Column(Boolean, nullable=False, default=False, server_default="false")
+    # [{number, title, author, draft, updated_at, ci}], newest updated first
+    open_prs = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    checked_at = Column(DateTime(timezone=True), nullable=False)
+    # The last read that worked
+    ok_at = Column(DateTime(timezone=True))
+    error = Column(Text)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 # ── Project Type Extensions ───────────────────────────────────────
 
 class ProjectExtProductTool(Base):
