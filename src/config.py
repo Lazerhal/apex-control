@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing
     # documents, on the local model only. Off until turned on
     night_batch_enabled: bool = False
+    # Tied to Covert mode (src/machine/modes.py): switching the PC to Covert Sleep starts it,
+    # once for each switch, and a run going while the PC is in Covert stops when it leaves.
+    # False: it runs only at its time (1:30), and the mode changes nothing
+    night_batch_covert: bool = True
     # Where its drafts go. Never Scribe's folder: a draft is only read in once someone copies it
     night_drafts_dir: str = "~/.local/state/apex/drafts"
     # The time zone Austin shows times in (/today, /inbox): an IANA name
