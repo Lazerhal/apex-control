@@ -24,6 +24,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
+- `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 
 ## Scout
 
@@ -573,6 +574,44 @@ mains it ends at the agent's refusal (APEX starts the containers again and stays
 after). The full test is a real one: the UPS unplugged from the wall, with `UPS_SHUTDOWN=true` and
 a short `UPS_CANCEL_MINUTES`. The drill refuses to start during a real outage, and the job takes
 no round while it runs.
+
+## GitHub ingestor and the Integrations page
+
+Sentinel's GitHub ingestor (`src/github_ingest.py`, the `github-ingest` job) runs every 30 minutes.
+For each live project whose `github_repo` is a GitHub repo (`https://github.com/owner/name`,
+`git@github.com:owner/name.git` or `owner/name`) it reads the default branch, visibility and last
+push, the commits on the default branch in the last 7 days (one page: 100 shows as "100+"), the
+newest commit and its CI, and the open PRs (the 100 last updated, counted in full with one search
+call when there are more) with the CI of the newest 20. CI is one state from the check runs (up to
+200) and the commit statuses together: failure if anything failed, else pending if anything still
+runs, else success, else none; partial when there were more runs than it read and none of the
+read ones failed, and unknown when GitHub has no checks for that commit (a fork PR's head). After 3 minutes
+on one repo, the remaining PRs' CI is left unread (a PR left out this way shows the CI last read
+for the same commit, marked "last read", and goes first next time), and after 14 minutes the run starts no further
+repo (they keep their last read and go first next time, and so does a repo whose PRs' CI was left
+unread), inside the job's 20-minute timeout. It goes into `repo_activity`, one row per
+project. A repo that can't be read keeps its last good data, with the error; a project without a
+GitHub repo keeps no row.
+
+`gh` gets no `GH_TOKEN` or `GITHUB_TOKEN` from APEX's settings: the child process only has
+`PATH`, `HOME` and the like (`child_env` in `src/forge_worker/runner.py`), so it always reads
+with the saved gh login.
+
+It only reads, with `gh api` and the gh login of the user APEX runs as (the login the Grok reviews
+use; `GH_CONFIG_DIR` picks another). No token of its own. A private repo shows only if that login
+can see it. The job fails (and the supervisor says so) only when no repo it tried could be read,
+which usually means gh itself: `gh auth status` as that user. `GITHUB_INGEST=false` turns it off.
+To read once without waiting:
+
+```sh
+.venv/bin/python -m src.github_ingest
+```
+
+`GET /api/integrations` and the dashboard's Integrations page show, for each live project, its
+services from its docs (`docs/integrations.md`: name, status, tier, criticality, the service's own
+dashboard link when it is an http(s) address) and its GitHub part: connected, read failed (with
+why), not read lately (no good read in 90 minutes), not read yet, not a GitHub repo, or no repo;
+the newest commit, commits in 7 days, CI, and the open PRs with their CI.
 
 ## Grok review
 

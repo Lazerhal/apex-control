@@ -104,6 +104,9 @@ class Settings(BaseSettings):
     # a day, hand runs included; 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
     grok_reviews_per_day: int = Field(20, ge=0)
+    # Sentinel's GitHub ingestor (src/github_ingest.py): every 30 minutes, commits, open PRs and
+    # CI of each project's repo, read with the gh login of the user APEX runs as. false: none
+    github_ingest: bool = True
     # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
