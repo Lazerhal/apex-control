@@ -154,7 +154,8 @@ export type IntegrationCounts = {
 
 // A failed or stale read, or failing CI on the default branch
 export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
-  return github.state === 'error' || github.state === 'stale' || github.ci === 'failure';
+  // partial: the check runs not read may have failed
+  return github.state === 'error' || github.state === 'stale' || github.ci === 'failure' || github.ci === 'partial';
 }
 
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {

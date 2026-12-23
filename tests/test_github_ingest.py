@@ -116,8 +116,17 @@ def test_one_line():
     assert gi.one_line("Fix it\n\nbody", 300) == "Fix it"
     assert gi.one_line("a\x00b\tc   d", 300) == "a b c d"
     assert gi.one_line(None, 10) is None and gi.one_line("", 10) is None
+    assert gi.one_line(42, 10) is None
+    assert gi.one_line("half \ud800 a pair", 300) == "half ? a pair"  # Postgres can't hold it
     long = gi.one_line("word " * 100, 50)
     assert len(long) <= 50 and long.endswith("…")
+
+
+def test_all_failed():
+    assert gi.all_failed({"ok": 0, "failed": 2})
+    assert not gi.all_failed({"ok": 1, "failed": 2})
+    assert not gi.all_failed({"ok": 0, "failed": 0})
+    assert not gi.all_failed({"ok": 0, "failed": 2, "left": 3})  # some never tried
 
 
 # ── gh ────────────────────────────────────────────────────────────
@@ -178,7 +187,8 @@ async def test_reads_commits_prs_and_ci(client, session, db, monkeypatch):
     assert row["error"] is None
     assert json.loads(row["open_prs"]) == [{"number": 82, "title": "Integrations page",
                                             "author": "LazerhalDev", "draft": False,
-                                            "updated_at": "2026-12-23T11:00:00Z", "ci": "pending"}]
+                                            "updated_at": "2026-12-23T11:00:00+00:00",
+                                            "ci": "pending"}]
     since = next(c for c in fake.calls if "since=" in c)
     assert "since=2026-12-16T12:00:00Z" in since and "sha=main" in since
 
@@ -395,8 +405,8 @@ async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
         return result
     real_read = gi.read_repo
     monkeypatch.setattr(gi, "read_repo", slow_read)
-    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
-    first = {r["project_id"] for r in await db.fetch("select project_id from repo_activity")}
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0, "left": 1}
+    first ={r["project_id"] for r in await db.fetch("select project_id from repo_activity")}
     assert len(first) == 1
     # The next run starts with the one left out
     now[0] = 0.0
@@ -434,9 +444,48 @@ async def test_past_the_run_limit_a_repo_already_read_is_still_stored(
     order = [a["id"], b["id"], c["id"]]
     monkeypatch.setattr(gi, "sorted", lambda ids, key: sorted(ids, key=lambda p: order.index(str(p))),
                         raising=False)
-    assert await gi.ingest(session, NOW) == {"ok": 2, "failed": 0}
+    assert await gi.ingest(session, NOW) == {"ok": 2, "failed": 0, "left": 1}
     stored = {str(r["project_id"]) for r in await db.fetch("select project_id from repo_activity")}
     assert stored == {a["id"], c["id"]}
+
+
+async def test_a_row_the_database_refuses_fails_only_that_project(client, session, db, monkeypatch):
+    from sqlalchemy.exc import DataError
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    vlf = await new_project(client, "volt", "VLF", "Lazerhal/voltforge")
+    apx_fake, vlf_fake = fake_github(), fake_github(repo="Lazerhal/voltforge")
+
+    async def gh_api(path):
+        return await (vlf_fake if "voltforge" in path else apx_fake)(path)
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    real_store = gi.store
+
+    async def store(db_, project_id, repo, now, read, error):
+        if str(project_id) == apx["id"]:
+            raise DataError("insert", {}, Exception("value too long"))
+        return await real_store(db_, project_id, repo, now, read, error)
+    monkeypatch.setattr(gi, "store", store)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 1}
+    stored = [str(r["project_id"]) for r in await db.fetch("select project_id from repo_activity")]
+    assert stored == [vlf["id"]]
+
+
+async def test_stored_text_fits_its_columns(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    fake = fake_github(pulls=[dict(p, title="half \ud800", updated_at="2026-12-20T10:00:00Z")
+                              for p in _pulls(1)])
+
+    async def gh_api(path):
+        answer = await fake(path)
+        if path.lower() == "repos/lazerhal/apex-control":
+            answer = dict(answer, visibility="v" * 40)
+        return answer
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
+    row = await db.fetchrow("select visibility, open_prs from repo_activity")
+    assert len(row["visibility"]) <= 20
+    (pr,) = json.loads(row["open_prs"])
+    assert pr["title"] == "half ?" and pr["updated_at"] == "2026-12-20T10:00:00+00:00"
 
 
 def test_ci_deferred():

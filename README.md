@@ -546,7 +546,8 @@ call when there are more) with the CI of the newest 20. CI is one state from the
 runs, else success, else none; partial when there were more runs than it read and the read ones
 passed, and unknown when GitHub has no checks for that commit (a fork PR's head). After 3 minutes
 on one repo, the remaining PRs' CI is left unread, and after 14 minutes the run starts no further
-repo (they keep their last read and go first next time), inside the job's 20-minute timeout. It goes into `repo_activity`, one row per
+repo (they keep their last read and go first next time, and so does a repo whose PRs' CI was left
+unread), inside the job's 20-minute timeout. It goes into `repo_activity`, one row per
 project. A repo that can't be read keeps its last good data, with the error; a project without a
 GitHub repo keeps no row.
 
@@ -556,8 +557,8 @@ with the saved gh login.
 
 It only reads, with `gh api` and the gh login of the user APEX runs as (the login the Grok reviews
 use; `GH_CONFIG_DIR` picks another). No token of its own. A private repo shows only if that login
-can see it. The job fails (and the supervisor says so) only when no repo at all could be read,
-which usually means gh itself: `gh auth status` as that user. `GITHUB_INGEST=false` turns it off.
+can see it. The job fails (and the supervisor says so) only when every repo was tried and none
+could be read, which usually means gh itself: `gh auth status` as that user. `GITHUB_INGEST=false` turns it off.
 To read once without waiting:
 
 ```sh

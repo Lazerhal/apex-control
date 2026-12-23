@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
@@ -117,10 +118,12 @@ def ci_state(check_runs: list[dict], status: dict | None) -> str:
 
 def one_line(text: str | None, limit: int) -> str | None:
     """The first line of a commit message or title, with its spaces evened out, cut to fit.
-    NUL can't be stored, and other control characters only garble the page."""
-    if not text:
+    NUL and half a surrogate pair can't be stored, and other control characters only garble
+    the page."""
+    if not isinstance(text, str) or not text:
         return None
     line = re.sub(r"[\x00-\x1f\x7f]", " ", text.split("\n", 1)[0])
+    line = line.encode("utf-8", "replace").decode("utf-8")  # a lone surrogate becomes "?"
     return cut_text(" ".join(line.split()), limit - 1) or None
 
 
@@ -243,7 +246,8 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None)
         deadline = min(deadline, run_deadline)
     info = await gh_api(f"repos/{repo}")
     branch = info.get("default_branch") or "main"
-    read = RepoRead(default_branch=branch, visibility=info.get("visibility"),
+    # Stored cut to their columns; the branch is still asked for as GitHub wrote it
+    read = RepoRead(default_branch=one_line(branch, 255), visibility=one_line(info.get("visibility"), 20),
                     pushed_at=when(info.get("pushed_at")))
     since = (now - timedelta(days=COMMIT_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     ref = quote(branch, safe="")
@@ -267,12 +271,13 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None)
     read.open_pr_count, read.open_prs_capped = await count_open_prs(repo, len(pulls))
     for n, pull in enumerate(pulls):
         sha = (pull.get("head") or {}).get("sha")
+        updated = when(pull.get("updated_at"))
         read.open_prs.append({
             "number": pull.get("number"),
             "title": one_line(pull.get("title"), 200) or "",
             "author": one_line((pull.get("user") or {}).get("login"), 100),
             "draft": bool(pull.get("draft")),
-            "updated_at": pull.get("updated_at"),
+            "updated_at": updated.isoformat() if updated else None,
             # None: not read (past PRS_WITH_CI, or past the repo's REPO_SECONDS)
             "ci": await ci_or_unknown(repo, sha)
             if sha and n < PRS_WITH_CI and _clock() < deadline else None,
@@ -325,7 +330,8 @@ async def store(db: AsyncSession, project_id, repo: str, now: datetime,
 
 
 async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
-    """Reads every tracked repo once. Returns {"ok": n, "failed": n}."""
+    """Reads every tracked repo once. Returns {"ok": n, "failed": n}, with "left": n when the
+    run's time limit stopped it before n projects."""
     now = now or datetime.now(timezone.utc)
     repos = await tracked_repos(db)
     # A project that no longer has a GitHub repo (or was deleted) keeps no row
@@ -362,14 +368,21 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
                 # An answer in another shape than GitHub documents: one repo, not the whole run
                 read_cache[key] = GitHubError("GitHub's answer was not in the shape expected.")
         found = read_cache[key]
-        if isinstance(found, GitHubError):
-            counts["failed"] += 1
+        failed = isinstance(found, GitHubError)
+        if failed:
             logger.warning("GitHub ingestor: %s: %s", repo, found)
-            await store(db, project_id, repo, now, None, str(found)[:MAX_ERROR])
-        else:
-            counts["ok"] += 1
-            await store(db, project_id, repo, now, found, None)
+        try:
+            await store(db, project_id, repo, now, None if failed else found,
+                        str(found)[:MAX_ERROR] if failed else None)
+        except SQLAlchemyError as e:
+            # One row the database refused: that project fails, the rest of the run goes on
+            await db.rollback()
+            failed = True
+            logger.warning("GitHub ingestor: %s: could not be saved (%s)", repo, type(e).__name__)
+        counts["failed" if failed else "ok"] += 1
     if left:
+        # Not "every repo failed": these were not tried (run_job reads this)
+        counts["left"] = left
         logger.warning("GitHub ingestor: stopped after %d s, %d project(s) left for the next run",
                        RUN_SECONDS, left)
     return counts
@@ -383,20 +396,27 @@ async def run_job() -> None:
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         counts = await ingest(db)
-    if counts["failed"] and not counts["ok"]:
+    if all_failed(counts):
         raise GitHubError(f"None of the {counts['failed']} GitHub repos could be read; "
                           "see the Integrations page.")
     if counts["failed"]:
         logger.info("GitHub ingestor: %s", counts)
 
 
+def all_failed(counts: dict) -> bool:
+    """Every tracked repo was tried and none could be read. A run that stopped at its time
+    limit with some not tried is not that."""
+    return bool(counts["failed"]) and not counts["ok"] and not counts.get("left")
+
+
 async def _main() -> None:
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         counts = await ingest(db)
-    print(f"GitHub ingestor: {counts['ok']} repo(s) read, {counts['failed']} failed. "
+    left = f", {counts['left']} left for the next run" if counts.get("left") else ""
+    print(f"GitHub ingestor: {counts['ok']} repo(s) read, {counts['failed']} failed{left}. "
           "Details on the Integrations page.")
-    if counts["failed"] and not counts["ok"]:
+    if all_failed(counts):
         raise SystemExit(1)
 
 

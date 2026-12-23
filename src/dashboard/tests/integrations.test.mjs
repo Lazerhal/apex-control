@@ -125,6 +125,9 @@ describe('counts and filters', () => {
     // A failed read that kept failing CI is one project to look at, not two
     const both = [project('GGD', { state: 'error', ci: 'failure' })];
     assert.equal(m.countIntegrations(both).needLook, 1);
+    // partial CI: the check runs not read may have failed
+    assert.equal(m.needsLook({ state: 'ok', ci: 'partial' }), true);
+    assert.equal(m.needsLook({ state: 'ok', ci: 'unknown' }), false);
     assert.equal(m.filterProjects(both, 'problems').length, 1);
   });
 
