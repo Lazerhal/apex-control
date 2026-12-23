@@ -3,7 +3,8 @@
 It runs as its own Windows service and does three things:
 
 - Every minute it reads LibreHardwareMonitor (CPU, motherboard, fan, drive and GPU hot spot
-  readings) and the UPS's battery state, and sends them to APEX (POST /api/machine/readings).
+  readings), Windows' own memory use and the UPS's battery state, and sends them to APEX
+  (POST /api/machine/readings).
 - While a game from its list runs, it holds the GPU for Hunter (PUT /api/gpu/holds/morpheus),
   so the GPU broker keeps local model work off the GPU.
 - It takes a small, fixed list of actions from APEX Core (ALLOWED in actions.py): switch the
@@ -17,4 +18,4 @@ It uses only the Python standard library, plus pywin32 for the Windows service i
 same code is tested in APEX's CI on Linux. Setup and removal: README.md in this folder.
 """
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"

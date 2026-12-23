@@ -1,8 +1,9 @@
 """What the Windows side sends in: the readings APEX can't take from WSL.
 
 WSL sees the GPU (nvidia-smi) but not the CPU's temperature, the fans, the motherboard or
-Windows' own CPU and memory figures. Those come from LibreHardwareMonitor on Windows, through the
-Windows agent (Morpheus, windows/morpheus_agent). Until it runs, nothing sends them: the Machine
+Windows' own CPU and memory figures. Those come from LibreHardwareMonitor on Windows (memory from
+Windows itself, since LibreHardwareMonitor's RAM readings stay off), through the Windows agent
+(Morpheus, windows/morpheus_agent). Until it runs, nothing sends them: the Machine
 page shows the Windows source as not connected, and the alert rules for its sensors stay quiet.
 
 The agent sends them with POST /api/machine/readings (X-Bot-Auth with its own key,

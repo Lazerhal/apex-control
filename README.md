@@ -429,9 +429,11 @@ the machine.
   CPU and memory figures are WSL's own, not the whole PC's. `nvidia-smi` is looked for on the PATH
   and then in `/usr/lib/wsl/lib`.
 - **From Windows**: CPU, board and drive temperatures, the fans, the GPU hot spot and Windows' own
-  CPU and memory use come from LibreHardwareMonitor through the Windows agent (Morpheus), which is
-  not built yet. It will send them to `POST /api/machine/readings`; the names it should use are in
-  `src/machine/windows.py`. Until then the Machine page shows the Windows source as not connected.
+  CPU use come from LibreHardwareMonitor through the Windows agent (Morpheus,
+  `windows/morpheus_agent`); Windows' memory use comes from Windows itself, since
+  LibreHardwareMonitor's RAM readings stay off. The agent sends them to
+  `POST /api/machine/readings`; the names it uses are in `src/machine/windows.py`. While it isn't
+  running, the Machine page shows the Windows source as not connected.
 
 Every reading is kept for 7 days; each hour is also kept as one row per sensor (lowest, highest,
 average) for 180 days, written by the `machine-history` job at 5 past each hour, which also

@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import lhm, power, presence
+from . import lhm, memory, power, presence
 from .actions import Runner
 from .apex import Apex, ApexError
 from .config import Config
@@ -39,24 +39,31 @@ def setup_logging(cfg: Config) -> None:
 
 class Agent:
     def __init__(self, cfg: Config, apex: Apex | None = None, runner: Runner | None = None,
-                 read_tree=None, read_ups=power.read, running=presence.running_programs):
+                 read_tree=None, read_ups=power.read, running=presence.running_programs,
+                 read_memory=memory.read):
         self.cfg = cfg
         self.apex = apex or Apex(cfg.apex_url, cfg.key)
         self.runner = runner or Runner(cfg)
         self.read_tree = read_tree or (lambda: lhm.fetch(cfg.lhm_url))
         self.read_ups = read_ups
+        self.read_memory = read_memory
         self.running = running
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
-        """The readings to send, and what could not be read."""
+        """The readings to send, and what could not be read. Each source on its own: one that
+        fails doesn't keep the others' readings back."""
         found: list[tuple[str, float]] = []
         problems = []
         try:
             found += lhm.readings(self.read_tree(), self.cfg.drive_letters, self.cfg.ignore_fans)
         except lhm.LhmError as e:
+            problems.append(str(e))
+        try:
+            found += memory.readings(self.read_memory())
+        except memory.MemoryReadError as e:
             problems.append(str(e))
         if self.cfg.ups:
             found += power.readings(self.read_ups())
