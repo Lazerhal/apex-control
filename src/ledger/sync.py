@@ -2,8 +2,9 @@
 
 Runs every hour (the ledger-income job) and by hand (`python -m src.ledger sync`). With no key
 set it does nothing. The first read of an account goes back BACKFILL_DAYS. A long read cut
-short (page limit or the run's time budget) notes how far back it got, and the next run reads
-the new records and then goes on from there, until the year is read whole. Later reads go back
+short (page limit or the run's time budget) notes how far back it got and the page it stopped
+at, and the next run reads the new records and then goes on from that page, until the year is
+read whole. Later reads go back
 LOOKBACK_DAYS
 for its source: Stripe dates a refund or dispute itself, so a few days catch everything, while
 Gumroad marks a refund on the sale, so its reads go back past the Costs page's longest window
@@ -120,6 +121,44 @@ async def _state(session, account: Account) -> IncomeSource | None:
     return await session.get(IncomeSource, (account.source, account.account))
 
 
+async def _locked_state(session, account: Account) -> IncomeSource:
+    """The account's state row, made if there is none and locked until the transaction ends.
+    A manual sync and the hourly job may save the same account at once: the second waits for
+    the first, and neither fails on a row the other just made."""
+    await session.execute(insert(IncomeSource).values(
+        source=account.source, account=account.account).on_conflict_do_nothing())
+    return await session.get(IncomeSource, (account.source, account.account),
+                             with_for_update=True, populate_existing=True)
+
+
+@dataclass(frozen=True)
+class Window:
+    since: datetime
+    until: datetime | None = None
+    year_back: bool = False
+    cursor: str | None = None  # go on from this page of the same window
+
+    @property
+    def going_on(self) -> bool:
+        """A year-back read that goes on from where an earlier one stopped."""
+        return self.year_back and (self.until is not None or self.cursor is not None)
+
+
+def _resume(state: IncomeSource | None) -> Window | None:
+    """The stored place a year-back read stopped at, if it is readable."""
+    saved = state.backfill_resume if state is not None else None
+    if not isinstance(saved, dict) or not isinstance(saved.get("cursor"), str):
+        return None
+    try:
+        since = datetime.fromisoformat(saved["since"])
+        until = datetime.fromisoformat(saved["until"]) if saved.get("until") else None
+    except (KeyError, TypeError, ValueError):
+        return None
+    if since.tzinfo is None or (until is not None and until.tzinfo is None):
+        return None
+    return Window(since, until, True, saved["cursor"])
+
+
 def failed(state: IncomeSource | None) -> str | None:
     """The error of a last read that failed, None if it went well (a note on a read that went
     well is no failure)."""
@@ -130,24 +169,35 @@ def failed(state: IncomeSource | None) -> str | None:
 
 async def _save_state(session, account: Account, now: datetime, *, ok: bool,
                       error: str | None, read: int | None = None,
-                      long_read: Read | None = None) -> IncomeSource | None:
+                      long_read: Read | None = None,
+                      long_window: Window | None = None) -> IncomeSource:
     """Notes how a read went; returns the state as it was before, detached from the session.
-    long_read: the year-back read, if this run made one. Whole, it finishes the backfill; cut
-    short, it notes how far back it got, and the next run goes on from there."""
-    state = await _state(session, account)
+    long_read: the year-back read, if this run made one, and long_window what it read (also
+    when it failed). Whole, it finishes the backfill; cut short, it notes how far back it got
+    and the page it stopped at, and the next run goes on from there."""
+    state = await _locked_state(session, account)
     before = IncomeSource(last_run_at=state.last_run_at, last_ok_at=state.last_ok_at,
-                          last_error=state.last_error) if state else None
-    if state is None:
-        state = IncomeSource(source=account.source, account=account.account)
-        session.add(state)
+                          last_error=state.last_error)
     state.last_run_at, state.last_error = now, error
     if ok:
         state.last_ok_at, state.last_read = now, read
         if long_read is not None and not long_read.truncated:
             state.backfilled_at, state.backfill_until = state.backfilled_at or now, None
-        elif long_read is not None and long_read.reached is not None:
-            # Only ever further back: a read that got less far keeps the older point
-            state.backfill_until = min(filter(None, (state.backfill_until, long_read.reached)))
+            state.backfill_resume = None
+        elif long_read is not None:
+            if long_read.reached is not None:
+                # Only ever further back: a read that got less far keeps the older point
+                state.backfill_until = min(filter(None, (state.backfill_until,
+                                                         long_read.reached)))
+            # The next page of the same window; without one, the next run starts on the day
+            # of backfill_until
+            state.backfill_resume = {
+                "since": long_window.since.isoformat(),
+                "until": long_window.until.isoformat() if long_window.until else None,
+                "cursor": long_read.cursor} if long_read.cursor and long_window else None
+        elif long_window is not None and long_window.cursor:
+            # Going on from the stored page failed: next time from backfill_until's day
+            state.backfill_resume = None
     return before
 
 
@@ -209,48 +259,59 @@ async def _save_records(session, account: Account, read: Read) -> None:
             IncomeRecord.external_id.not_in(keep) if keep else true())))
 
 
-def _windows(account: Account, state: IncomeSource | None, now: datetime):
-    """What to read this time, as (since, until, the year-back read or not)."""
-    lookback = now - timedelta(days=LOOKBACK_DAYS[account.source])
+def _windows(account: Account, state: IncomeSource | None, now: datetime) -> list[Window]:
+    """What to read this time."""
+    recent = Window(now - timedelta(days=LOOKBACK_DAYS[account.source]))
     if state is not None and state.backfilled_at:
-        return [(lookback, None, False)]
+        return [recent]
+    if (resume := _resume(state)) is not None:
+        # Still reading back: the new records, then on from the page the last long read
+        # stopped at
+        return [recent, resume]
     if state is not None and state.backfill_until:
-        # Still reading back: the new records, then on from where the last long read stopped
-        return [(lookback, None, False), (now - timedelta(days=BACKFILL_DAYS),
-                                          state.backfill_until, True)]
-    return [(now - timedelta(days=BACKFILL_DAYS), None, True)]
+        # The same, from the day the last long read got to
+        return [recent, Window(now - timedelta(days=BACKFILL_DAYS), state.backfill_until, True)]
+    return [Window(now - timedelta(days=BACKFILL_DAYS), year_back=True)]
 
 
-async def _read(account: Account, client, windows, deadline) -> tuple[Read, Read | None]:
-    """Every window read, as one Read, and the year-back one on its own."""
-    merged, long_read = Read(records=[]), None
+async def _read(account: Account, client, windows: list[Window],
+                deadline) -> tuple[Read, Read | None, Window | None]:
+    """Every window read, as one Read, and the year-back one on its own with the window it
+    read (that window also when its read failed; None when none was tried)."""
+    merged, long_read, long_window = Read(records=[]), None, None
     seen = set()
-    for since, until, is_long in windows:
-        going_on = is_long and until is not None
+    for window in windows:
         # The year-back read goes on only with time to get past where it stopped: with less
         # left it waits for the next run rather than read a page or two from the same place
-        if going_on and deadline is not None \
+        if window.going_on and deadline is not None \
                 and deadline - time.monotonic() < LONG_READ_MIN_SECONDS:
             merged.year_back_waits = True
             continue
+        if window.year_back:
+            long_window = window
         try:
-            part = await account.read(client, since, until=until, deadline=deadline)
+            part = await account.read(client, window.since, until=window.until,
+                                      deadline=deadline, cursor=window.cursor)
         except ReadError as e:
-            if not going_on:
+            if not window.going_on:
                 raise
             # The new records just read are still saved; the year back is tried next time
             merged.later_error = str(e)
             continue
+        # Windows can overlap: a sale read again stands as this read found it, so a refund
+        # row from the earlier read never stays beside a dispute row from this one
+        if part.sales_seen:
+            merged.records = [r for r in merged.records if r.parent_id not in part.sales_seen]
         merged.records.extend(part.records)
         merged.skipped += part.skipped
         seen |= part.sales_seen
-        if is_long:
+        if window.year_back:
             long_read = part
             merged.truncated = part.truncated
         else:
             merged.recent_cut_short = part.truncated
     merged.sales_seen = frozenset(seen)
-    return merged, long_read
+    return merged, long_read, long_window
 
 
 async def sync_account(account: Account, client: httpx.AsyncClient, session_factory=None,
@@ -259,9 +320,9 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
     sessions = _sessions(session_factory)
     async with sessions() as session:
         windows = _windows(account, await _state(session, account), now)
-    outcome, long_read = Outcome(account), None
+    outcome, long_read, long_window = Outcome(account), None, None
     try:
-        read, long_read = await _read(account, client, windows, deadline)
+        read, long_read, long_window = await _read(account, client, windows, deadline)
     except ReadError as e:
         outcome.ok, outcome.error = False, str(e)[:MAX_NOTE]
     except Exception as e:  # a bug in a reader must not stop the other accounts
@@ -277,7 +338,7 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
                 await _remap(session, account)
             before = failed(await _save_state(
                 session, account, now, ok=outcome.ok, error=outcome.error, read=outcome.read,
-                long_read=long_read))
+                long_read=long_read, long_window=long_window))
     # Told once a failure starts or changes, and once it ends
     if not outcome.ok and outcome.error != before:
         await events.emit("ledger.income.failed", source="ledger", module="ledger",
@@ -308,3 +369,15 @@ async def sync_all(session_factory=None, client: httpx.AsyncClient | None = None
     finally:
         if own:
             await client.aclose()
+
+
+class IncomeReadFailed(Exception):
+    """Raised by the job after every account was read and saved, when a read failed. The text
+    names the accounts only; each one's error is on the Costs page."""
+
+
+def raise_if_failed(outcomes: list[Outcome]) -> None:
+    """A read that went well with a note is no failure."""
+    names = [o.account.name for o in outcomes if not o.ok]
+    if names:
+        raise IncomeReadFailed(f"Reading {', '.join(names)} failed; see the Costs page")

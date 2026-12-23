@@ -85,8 +85,10 @@ async def github_ingest() -> None:
 
 
 async def ledger_income() -> None:
-    from src.ledger.sync import sync_all
-    await sync_all()
+    # Every account is read and saved first; then a failed read makes the job fail, so the
+    # supervisor says so
+    from src.ledger.sync import raise_if_failed, sync_all
+    raise_if_failed(await sync_all())
 
 
 JOBS = (

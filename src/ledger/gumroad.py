@@ -79,10 +79,11 @@ def records(sale, products: dict[str, str]) -> list[Record]:
 
 async def read(client: httpx.AsyncClient, token: str, products: dict[str, str],
                since: datetime, until: datetime | None = None,
-               deadline: float | None = None) -> Read:
+               deadline: float | None = None, cursor: str | None = None) -> Read:
     """Every sale created since (from the day before, as Gumroad takes a date) and, with
-    until, up to that day. Stops at MAX_PAGES or the deadline (time.monotonic()), and then says
-    how far back it got."""
+    until, up to that day; with cursor, from that page of the same window on. Stops at
+    MAX_PAGES or the deadline (time.monotonic()), and then says how far back it got and the key
+    of the next page."""
     after = (since.astimezone(timezone.utc) - timedelta(days=1)).date().isoformat()
     first = {"after": after}
     if until is not None:
@@ -90,6 +91,8 @@ async def read(client: httpx.AsyncClient, token: str, products: dict[str, str],
         # changes nothing)
         first["before"] = (until.astimezone(timezone.utc) + timedelta(days=1)).date().isoformat()
     params = first
+    if isinstance(cursor, str) and PAGE_KEY.fullmatch(cursor):
+        params = {**first, "page_key": cursor}
     found = Read(records=[])
     seen = set()
     for page in range(MAX_PAGES):
@@ -121,5 +124,7 @@ async def read(client: httpx.AsyncClient, token: str, products: dict[str, str],
         params = {**first, "page_key": page_key}
     else:
         found.truncated = True
+    if found.truncated:
+        found.cursor = params.get("page_key")
     found.sales_seen = frozenset(seen)
     return found

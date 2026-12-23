@@ -185,7 +185,8 @@ def costs_text(body: dict) -> str:
         if any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd", "net_usd")):
             parts.append(f"income {dollars(income['net_usd'])} net")
         if income["refunds_usd"]:
-            parts.append(f"{dollars(income['refunds_usd'])} refunds")
+            # Signed: a refund or dispute taken back (a reversal) counts the other way
+            parts.append(f"refunds and disputes {dollars(income['refunds_usd'])}")
         if income["other_currency"]:
             parts.append(f"{income['other_currency']} in another currency")
         lines.append(f"  {label} {row['project']['name']}: " + ", ".join(parts))
@@ -195,7 +196,8 @@ def costs_text(body: dict) -> str:
     lines.append(f"Paid to models: {dollars(totals['model_paid_usd'])}")
     lines.append(f"Income: {dollars(income['sales_usd'])} from {income['sales']} "
                  f"{'sale' if income['sales'] == 1 else 'sales'}, "
-                 f"{dollars(income['refunds_usd'])} refunds, {dollars(income['fees_usd'])} fees, "
+                 f"refunds and disputes {dollars(income['refunds_usd'])}, "
+                 f"fees {dollars(income['fees_usd'])}, "
                  f"{dollars(income['net_usd'])} net")
     shared = totals["shared_income"]
     if any(shared[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd", "net_usd")):
@@ -207,12 +209,16 @@ def costs_text(body: dict) -> str:
     if income["partly_refunded"]:
         lines.append(f"  {income['partly_refunded']} partly refunded on Gumroad, amount unknown")
     sources = body.get("income_sources") or []
-    if not any(s["configured"] for s in sources):
+    if not sources:
         lines.append("Stripe and Gumroad are not read yet: no LEDGER_ key is set")
+    elif not any(s["configured"] for s in sources):
+        lines.append("No LEDGER_ key is set now: what was read before still counts")
     for source in sources:
         if not source["configured"]:
-            continue
-        if source["last_ok_at"] is None and source["error"] is None:
+            # As the Costs page: its key was taken out, what it read still counts
+            last = source["last_ok_at"]
+            state = "key taken out" + (f", last read {last[:10]}" if last else ", never read")
+        elif source["last_ok_at"] is None and source["error"] is None:
             state = "not read yet"
         elif source["error"] and (source["last_ok_at"] is None
                                   or source["last_run_at"] != source["last_ok_at"]):
@@ -233,7 +239,9 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except (KeyError, TypeError, ValueError):
         logger.exception("Could not read the costs")
         reply = "Could not read the APEX API's answer."
-    await update.effective_message.reply_text(reply)
+    # Many projects can make it longer than one Telegram message
+    for piece in split_message(reply):
+        await update.effective_message.reply_text(piece)
 
 
 @owner_only

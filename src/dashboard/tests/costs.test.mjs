@@ -158,7 +158,9 @@ describe('income', () => {
     assert.equal(costs.incomeNote(noIncome()), '');
     assert.equal(costs.incomeNote({ ...noIncome(), sales: 1 }), '1 sale');
     assert.equal(costs.incomeNote({ ...noIncome(), sales: 3, refunds_usd: -5, partly_refunded: 1, other_currency: 2 }),
-      '3 sales · -$5.00 refunded · 1 partly refunded · 2 in another currency');
+      '3 sales · refunds and disputes -$5.00 · 1 partly refunded · 2 in another currency');
+    // A reversal can leave the figure above zero: it reads as signed, never as "refunded"
+    assert.equal(costs.incomeNote({ ...noIncome(), refunds_usd: 10 }), 'refunds and disputes $10.00');
   });
 });
 

@@ -230,6 +230,11 @@ def austin(monkeypatch, app):
 
 
 async def costs_reply(bot):
+    [text] = await costs_replies(bot)
+    return text
+
+
+async def costs_replies(bot) -> list[str]:
     replies = []
 
     async def reply(text, **kwargs):
@@ -238,8 +243,7 @@ async def costs_reply(bot):
                              effective_chat=SimpleNamespace(id=1, type="private"),
                              effective_message=SimpleNamespace(reply_text=reply))
     await bot.cmd_costs(update, SimpleNamespace(args=[]))
-    [text] = replies
-    return text
+    return replies
 
 
 async def test_austin_costs_shows_costs_and_income(austin, client, db):
@@ -253,10 +257,11 @@ async def test_austin_costs_shows_costs_and_income(austin, client, db):
     text = await costs_reply(austin)
     assert text.startswith("Costs and income, last 30 days")
     assert ("  APX APEX Control: costs $55.00/mo, models $1.50, income $96.20 net, "
-            "-$20.00 refunds") in text
+            "refunds and disputes -$20.00") in text
     assert "QUI" not in text  # nothing to show for it
     assert "Costs: $55.00/mo ($660.00/yr)" in text
-    assert "Income: $130.00 from 2 sales, -$20.00 refunds, $4.80 fees, $105.20 net" in text
+    assert ("Income: $130.00 from 2 sales, refunds and disputes -$20.00, fees $4.80, "
+            "$105.20 net") in text
     assert "of which shared (no project): $9.00" in text
     assert "Stripe and Gumroad are not read yet: no LEDGER_ key is set" in text
 
@@ -282,7 +287,39 @@ async def test_austin_costs_shows_a_refund_whose_net_is_zero(austin, client, db)
     # A $5 refund that the fee cancels out: net 0, but it happened
     await add_income(db, ref, "txn_1", "refund", -500, -500)
     text = await costs_reply(austin)
-    assert "  REF Refunds: costs $0.00/mo, income $0.00 net, -$5.00 refunds" in text
+    assert "  REF Refunds: costs $0.00/mo, income $0.00 net, refunds and disputes -$5.00" in text
+
+
+async def test_austin_costs_signs_a_refund_taken_back(austin, client, db):
+    # A failed refund puts money back: the figure is above zero and never reads as refunded
+    ref = await new_project(client, "Reversal", "REV")
+    await add_income(db, ref, "txn_1", "refund", 1000, 0)
+    text = await costs_reply(austin)
+    assert "refunds and disputes $10.00" in text
+    assert "refunded" not in text
+
+
+async def test_austin_costs_after_every_key_was_taken_out(austin, db):
+    await db.execute(
+        "insert into income_sources (source, account, last_run_at, last_ok_at, last_read) "
+        "values ('stripe', 'DCL', '2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z', 4)")
+    text = await costs_reply(austin)
+    assert "No LEDGER_ key is set now: what was read before still counts" in text
+    assert "Stripe (DCL): key taken out, last read 2026-12-20" in text
+    assert "not read yet" not in text
+
+
+async def test_austin_costs_comes_in_pieces_when_long(austin, client, db):
+    from src.telegram_bot.bot import TELEGRAM_MAX_CHARS
+    for n in range(45):
+        project = await new_project(client, f"Income only project number {n:02d} " + "x" * 30,
+                                    f"Q{chr(65 + n // 26)}{chr(65 + n % 26)}")
+        await add_income(db, project, f"txn_{n}", "sale", 1000)
+    pieces = await costs_replies(austin)
+    assert len(pieces) > 1
+    assert all(len(p) <= TELEGRAM_MAX_CHARS for p in pieces)
+    assert sum("Income only project number" in line
+               for p in pieces for line in p.splitlines()) == 45
 
 
 async def test_austin_costs_says_how_each_source_read(austin, db, monkeypatch):

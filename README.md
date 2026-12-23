@@ -308,7 +308,9 @@ only reads: every call is a GET, and nothing here can create a charge, a refund 
 
 The first read of each key goes back a year. A run stops paging after 8 minutes (or 20,000
 Stripe transactions, or 1,000 Gumroad pages) and saves what it read; the next run reads the new
-records, then goes on from where the last one stopped, until the year is read whole. Later reads
+records, then goes on from the very page the last one stopped at (the source's page cursor is
+stored with the window it read; if going on from it fails, the next run starts on the day the
+last read got to), until the year is read whole. Later reads
 go back 7 days for Stripe, which dates refunds and disputes itself, and 95 days for Gumroad, past
 the Costs page's longest window, so a refund marked on an older sale still shows there. A Gumroad
 refund marked on a sale more than 95 days old is not picked up, so `GET /api/costs?days=` past 95
@@ -317,7 +319,9 @@ its project again from `LEDGER_STRIPE_KEYS` and `LEDGER_GUMROAD_PRODUCTS` as the
 project made later or a product added to the list takes its older income with it. Only US
 dollars are added up; a record in another currency is kept and counted as such. A failed read keeps what was read before, shows on
 the Costs page and in `/costs`, and records a `ledger.income.failed` event once (and
-`ledger.income.recovered` when it reads again). The source's answer is never stored or shown,
+`ledger.income.recovered` when it reads again). The ledger-income job then fails too, after every
+other key was read and saved, so the supervisor says so; a read that went well with a note does
+not. The source's answer is never stored or shown,
 only Ledger's own words, so a key never ends up in the database or a log.
 
 `GET /api/costs` gives each project's `income` (sales, refunds, fees and net in the window) and

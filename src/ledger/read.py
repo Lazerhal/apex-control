@@ -41,6 +41,8 @@ class Read:
     skipped: int = 0     # rows that were not readable, so not saved
     truncated: bool = False  # stopped at the page limit or the deadline: older rows not read
     reached: datetime | None = None  # the oldest time the read got to, any row counted or not
+    # Truncated: the source's cursor for the next page, so the same window can go on from there
+    cursor: str | None = None
     # sync.py, for a run's reads together: a recent read (not the year back) stopped early
     recent_cut_short: bool = False
     # sync.py: reading on into the year back failed, in Ledger's own words (the recent read

@@ -36,23 +36,39 @@ def record(account: str, txn) -> Record | None:
     amount, fee, net = (plain_int(txn.get(k)) for k in ("amount", "fee", "net"))
     created = plain_int(txn.get("created"))
     currency = txn.get("currency")
-    if None in (amount, fee, net, created) or created <= 0 \
+    at = created_at(created)
+    if None in (amount, fee, net, at) \
             or not isinstance(currency, str) or not CURRENCY.fullmatch(currency):
         raise ValueError("missing fields")
     return Record(source="stripe", account=account, external_id=txn_id, kind=kind,
-                  occurred_at=datetime.fromtimestamp(created, timezone.utc), currency=currency,
+                  occurred_at=at, currency=currency,
                   amount_minor=amount, fee_minor=fee, net_minor=net, project_key=account)
 
 
+def created_at(created) -> datetime | None:
+    """A transaction's created time, None if it is no time a datetime can hold."""
+    created = plain_int(created)
+    if not created or created <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(created, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 async def read(client: httpx.AsyncClient, account: str, key: str, since: datetime,
-               until: datetime | None = None, deadline: float | None = None) -> Read:
+               until: datetime | None = None, deadline: float | None = None,
+               cursor: str | None = None) -> Read:
     """Every counted transaction of the account created at or after since (and, with until,
-    at or before it), newest first. Stops at MAX_PAGES or the deadline (time.monotonic()), and
-    then says how far back it got."""
+    at or before it), newest first; with cursor, from the transaction after that one. Stops at
+    MAX_PAGES or the deadline (time.monotonic()), and then says how far back it got and where
+    the next page starts."""
     name = f"Stripe ({account})"
     params = {"limit": PAGE_SIZE, "created[gte]": int(since.timestamp())}
     if until is not None:
         params["created[lte]"] = int(until.timestamp())
+    if isinstance(cursor, str) and TXN_ID.fullmatch(cursor):
+        params["starting_after"] = cursor
     found = Read(records=[])
     for page in range(MAX_PAGES):
         if page and deadline is not None and time.monotonic() > deadline:
@@ -62,9 +78,8 @@ async def read(client: httpx.AsyncClient, account: str, key: str, since: datetim
         if not isinstance(data, list):
             raise ReadError(f"{name}'s answer was not readable")
         for txn in data:
-            created = plain_int(txn.get("created")) if isinstance(txn, dict) else None
-            if created and created > 0:
-                at = datetime.fromtimestamp(created, timezone.utc)
+            at = created_at(txn.get("created")) if isinstance(txn, dict) else None
+            if at is not None:
                 found.reached = at if found.reached is None else min(found.reached, at)
             try:
                 rec = record(account, txn)
@@ -82,4 +97,5 @@ async def read(client: httpx.AsyncClient, account: str, key: str, since: datetim
             raise ReadError(f"{name}'s answer was not readable")
         params = {**params, "starting_after": last_id}
     found.truncated = True
+    found.cursor = params.get("starting_after")
     return found

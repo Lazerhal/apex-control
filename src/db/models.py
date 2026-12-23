@@ -719,6 +719,10 @@ class IncomeSource(Base):
     backfilled_at = Column(DateTime(timezone=True))
     # How far back a year-back read cut short got: the next one goes on from there
     backfill_until = Column(DateTime(timezone=True))
+    # Where that read stopped, to go on from the very next page: {"since", "until", "cursor"},
+    # the window it read (ISO times, until may be null) and the source's page cursor (a Stripe
+    # transaction id or a Gumroad page key; no key). Null: go on from backfill_until's day
+    backfill_resume = Column(JSONB(none_as_null=True))  # None is SQL null, not JSON null
 
     __table_args__ = (
         CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_sources_source"),

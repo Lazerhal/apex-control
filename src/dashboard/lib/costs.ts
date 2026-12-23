@@ -12,7 +12,7 @@ export type CostProject = {
 // Income Ledger read from Stripe and Gumroad in the window, in US dollars (src/ledger)
 export type IncomeFigures = {
   sales_usd: number;
-  refunds_usd: number; // refunds and disputes: zero or less
+  refunds_usd: number; // refunds and disputes, signed: mostly less than zero, more after a reversal
   fees_usd: number;
   net_usd: number;
   sales: number;
@@ -209,7 +209,8 @@ export function hasUsdIncome(income: IncomeFigures | null | undefined): boolean 
 export function incomeNote(income: IncomeFigures): string {
   const parts: string[] = [];
   if (income.sales) parts.push(`${income.sales} ${income.sales === 1 ? 'sale' : 'sales'}`);
-  if (income.refunds_usd) parts.push(`${usd(income.refunds_usd)} refunded`);
+  // Signed: a refund or dispute that was taken back (a reversal) counts the other way
+  if (income.refunds_usd) parts.push(`refunds and disputes ${usd(income.refunds_usd)}`);
   if (income.partly_refunded) parts.push(`${income.partly_refunded} partly refunded`);
   if (income.other_currency) parts.push(`${income.other_currency} in another currency`);
   return parts.join(' · ');

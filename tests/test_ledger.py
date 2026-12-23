@@ -84,7 +84,9 @@ async def test_stripe_reads_every_page_with_a_get_and_the_key_as_a_bearer():
 
 async def test_stripe_skips_rows_it_cannot_read_and_keeps_the_rest():
     bad = [txn(9, net="10.00"), txn(8, net=True), txn(7, currency="US"), {"id": "nope"},
-           txn(6, amount=10**13), "text", txn(5, created=None)]
+           txn(6, amount=10**13), "text", txn(5, created=None),
+           # A time past the year 9999: no datetime holds it, so the row is skipped
+           txn(4, created=253402300800)]
     source = Source({"has_more": False, "data": [*bad, txn(1)]})
     async with source.client() as client:
         found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
@@ -98,6 +100,16 @@ async def test_stripe_stops_at_its_page_limit(monkeypatch):
     async with source.client() as client:
         found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
     assert found.truncated and len(found.records) == 2 and len(source.requests) == 2
+    # Where the next page starts, so the same window can go on from there
+    assert found.cursor == "txn_0001"
+
+
+async def test_stripe_goes_on_from_a_cursor():
+    source = Source({"has_more": False, "data": [txn(1)]})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE, cursor="txn_0002")
+    assert source.requests[0].url.params["starting_after"] == "txn_0002"
+    assert not found.truncated and found.cursor is None
 
 
 async def test_stripe_page_whose_last_row_has_no_id_is_an_error():
@@ -346,20 +358,115 @@ async def test_a_long_read_cut_short_goes_on_from_where_it_stopped(keys, client,
     assert state["backfilled_at"] is None and state["last_ok_at"] == NOW
     assert state["backfill_until"] == NOW - timedelta(days=100)
 
-    # Next time: the new records first, then the year back up to where the first read stopped
+    assert json.loads(state["backfill_resume"]) == {
+        "since": (NOW - timedelta(days=365)).isoformat(), "until": None, "cursor": "txn_0001"}
+
+    # Next time: the new records first, then the same year-back window from the page after
+    # the one the first read stopped at
     later = NOW + timedelta(hours=1)
     older = txn(0, created=int((NOW - timedelta(days=200)).timestamp()))
     source = Source({"has_more": False, "data": [txn(3)]}, {"has_more": False, "data": [older]})
     [outcome] = await run_sync(source, later)
     recent, rest = (r.url.params for r in source.requests)
     assert recent["created[gte]"] == str(int((later - timedelta(days=7)).timestamp()))
-    assert "created[lte]" not in recent
-    assert rest["created[gte]"] == str(int((later - timedelta(days=365)).timestamp()))
-    assert rest["created[lte]"] == str(int((NOW - timedelta(days=100)).timestamp()))
+    assert "created[lte]" not in recent and "starting_after" not in recent
+    assert rest["created[gte]"] == str(int((NOW - timedelta(days=365)).timestamp()))
+    assert "created[lte]" not in rest and rest["starting_after"] == "txn_0001"
     assert outcome.ok and outcome.error is None and outcome.read == 2
     state = await db.fetchrow("select * from income_sources")
     assert state["backfilled_at"] == later and state["backfill_until"] is None
+    assert state["backfill_resume"] is None
     assert await db.fetchval("select count(*) from income_records") == 4
+
+
+async def test_a_gumroad_day_too_full_for_one_run_goes_on_from_its_page(keys, client, db,
+                                                                       monkeypatch):
+    # One day's sales fill a whole run: the next run takes the next page, not the day again
+    monkeypatch.setattr(gumroad, "MAX_PAGES", 1)
+    keys(token=GUMROAD_TOKEN)
+    day = (NOW - timedelta(days=100)).isoformat()
+    await run_sync(Source({"success": True, "sales": [sale("s1", created_at=day)],
+                           "next_page_key": "page-2"}))
+    state = await db.fetchrow("select * from income_sources")
+    assert json.loads(state["backfill_resume"])["cursor"] == "page-2"
+    source = Source({"success": True, "sales": []},
+                    {"success": True, "sales": [sale("s2", created_at=day)],
+                     "next_page_key": "page-3"})
+    await run_sync(source, NOW + timedelta(hours=1))
+    recent, rest = (r.url.params for r in source.requests)
+    assert "page_key" not in recent
+    assert rest["page_key"] == "page-2" and "before" not in rest
+    assert rest["after"] == (NOW - timedelta(days=365 + 1)).date().isoformat()
+    state = await db.fetchrow("select * from income_sources")
+    assert json.loads(state["backfill_resume"])["cursor"] == "page-3"
+
+
+async def test_a_sale_read_by_both_windows_stands_as_the_later_read_found_it(keys, client, db):
+    # The year back goes on from 30 days ago, inside Gumroad's 95-day recent window: both reads
+    # see s1. Marked refunded in the first and charged back by the second, its price is taken
+    # back once
+    keys(token=GUMROAD_TOKEN)
+    await db.execute(
+        "insert into income_sources (source, account, backfill_until) values "
+        "('gumroad', 'gumroad', $1)", NOW - timedelta(days=30))
+    await run_sync(Source({"success": True, "sales": [sale("s1", refunded=True)]},
+                          {"success": True, "sales": [sale("s1", chargedback=True)]}))
+    assert {r["external_id"] for r in await db.fetch("select external_id from income_records")} \
+        == {"s1", "s1:dispute"}
+
+
+async def test_two_syncs_at_once_both_save(keys, client, db):
+    import asyncio
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    first, second = (Source({"has_more": False, "data": [txn(1)]}) for _ in range(2))
+    outcomes = await asyncio.gather(run_sync(first), run_sync(second))
+    assert all(o.ok for [o] in outcomes)
+    assert await db.fetchval("select count(*) from income_sources") == 1
+    assert await db.fetchval("select count(*) from income_records") == 1
+
+
+async def test_the_job_fails_after_every_account_is_saved(keys, client, db, monkeypatch):
+    from src.ledger import sync
+    from src.scheduler.jobs import ledger_income
+    keys(stripe_keys=f"DCL={STRIPE_KEY},GGD={STRIPE_KEY}")
+    source = Source(httpx.Response(401), {"has_more": False, "data": [txn(1)]})
+    monkeypatch.setattr(sync, "new_client", source.client)
+    with pytest.raises(sync.IncomeReadFailed) as failed:
+        await ledger_income()
+    assert str(failed.value) == "Reading Stripe (DCL) failed; see the Costs page"
+    assert STRIPE_KEY not in str(failed.value)
+    # GGD, read after the failure, is saved
+    assert await db.fetchval("select account from income_records") == "GGD"
+
+
+async def test_the_job_does_not_fail_for_a_note(keys, client, db, monkeypatch):
+    from src.ledger import sync
+    from src.scheduler.jobs import ledger_income
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    source = Source({"has_more": False, "data": [txn(1), {"id": "bad"}]})
+    monkeypatch.setattr(sync, "new_client", source.client)
+    await ledger_income()
+
+
+async def test_a_stored_page_that_fails_goes_on_from_the_day_next_time(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await db.execute(
+        "insert into income_sources (source, account, backfill_until, backfill_resume) values "
+        "('stripe', 'DCL', $1, $2)", NOW - timedelta(days=100),
+        json.dumps({"since": (NOW - timedelta(days=365)).isoformat(), "until": None,
+                    "cursor": "txn_0001"}))
+    source = Source({"has_more": False, "data": [txn(1)]}, httpx.Response(400))
+    [outcome] = await run_sync(source)
+    assert outcome.ok and "reading on into the year back failed" in outcome.error
+    state = await db.fetchrow("select * from income_sources")
+    assert state["backfill_resume"] is None
+    assert state["backfill_until"] == NOW - timedelta(days=100)
+    # So the next run reads up to that day, from its first page
+    source = Source({"has_more": False, "data": []}, {"has_more": False, "data": []})
+    await run_sync(source, NOW + timedelta(hours=1))
+    rest = source.requests[1].url.params
+    assert rest["created[lte]"] == str(int((NOW - timedelta(days=100)).timestamp()))
+    assert "starting_after" not in rest
 
 
 async def test_the_resume_point_only_moves_back(keys, client, db, monkeypatch):
