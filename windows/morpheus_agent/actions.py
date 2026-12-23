@@ -262,8 +262,16 @@ class Runner:
                 if cancelled == 0:
                     try:
                         code, out = self.command(plan.argv)
+                    except TimedOut as e:
+                        raise Failed(f"the shutdown or restart on its way was cancelled for the "
+                                     f"UPS's shutdown, which then {e}, so it may or may not be "
+                                     "scheduled") from None
                     except Failed as e:
                         code, out = -1, str(e)
+                    if code == ALREADY_SCHEDULED:
+                        raise Failed("the shutdown or restart on its way was cancelled for the "
+                                     "UPS's shutdown, but another one was scheduled before it "
+                                     "could be, so that one is on its way now")
                     if code != 0:
                         # Nothing is on its way now: said plainly, so the UPS flow's failure
                         # note doesn't read as if the earlier shutdown would still happen
