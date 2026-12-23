@@ -184,8 +184,10 @@ async def test_it_is_given_up_untried_long_after_the_confirm(client, agent, db, 
                      late)
     assert (await carry_out())["failed"] == 1
     assert agent.posted() == []
-    assert any(f"within {int(morpheus.POWER_WITHIN.total_seconds() // 60)} minutes" in m
-               for m in told)
+    said = [m for m in told if filed["key"] in m]
+    assert len(said) == 1 and "was dropped" in said[0]
+    assert f"within {int(morpheus.POWER_WITHIN.total_seconds() // 60)} minutes" in said[0]
+    assert "If Morpheus was down the whole time, it was never sent" in said[0]
     # Not counted: nothing was tried
     assert await db.fetchval("select level from action_levels where type = 'machine.shutdown'") \
         in (None, "L3")

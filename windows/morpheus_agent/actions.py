@@ -124,8 +124,9 @@ def check(cfg: Config, action, value) -> Plan:
             raise Refused(f"{action} is turned off in this agent's settings ({setting})")
         if value is not None:
             raise Refused(f"{action} takes no value")
+        # /d last, as in Microsoft's own examples (shutdown /r /t 60 /c "..." /d p:4:1)
         return Plan(action, None, (shutdown_exe(), switch, "/t", str(cfg.shutdown_delay_seconds),
-                                   "/d", "p:0:0", "/c", SHUTDOWN_COMMENT))
+                                   "/c", SHUTDOWN_COMMENT, "/d", "p:0:0"))
     if value is not None:
         raise Refused("ups_status takes no value")
     return Plan(action, None)

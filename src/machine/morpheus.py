@@ -411,6 +411,15 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # can't say the action didn't happen
         minutes = int(within.total_seconds() // 60)
         logger.warning("%s given up: no answer from Morpheus within %s minutes", name, minutes)
+        if req.type in POWER:
+            # Most often the agent was down the whole time and nothing was sent; APEX keeps no
+            # record across rounds of whether a call went out, so it says how to tell
+            return await _record(db, request_id, "failed", counts=False, note=(
+                f"{name} ({req.title}) was dropped: APEX couldn't get it done within {minutes} "
+                "minutes of the confirm, so it won't be tried again. If Morpheus was down the "
+                "whole time, it was never sent. Only a call that went out and got no answer could "
+                "have scheduled it: Morpheus's actions log says. File it again if you still want "
+                "it."))
         return await _record(db, request_id, "failed", counts=False, note=(
             f"{name} ({req.title}): APEX couldn't confirm it within {minutes} minutes of the OK "
             "(Morpheus didn't answer, or didn't take the call: APEX's log says which), so it "
