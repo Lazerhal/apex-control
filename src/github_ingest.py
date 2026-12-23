@@ -365,9 +365,12 @@ async def store(db: AsyncSession, project_id, repo: str, now: datetime,
             last_commit_message=None, last_commit_author=None, last_commit_at=None,
             commits_7d=None, ci_state=None, open_pr_count=None, open_prs_capped=False,
             open_prs=[], ok_at=None)
+    # Only over a row read at the same time or before: when two runs overlap (the scheduled one
+    # and a manual one), the one that started first and ends last can't write older data
     await db.execute(insert(RepoActivity).values(project_id=project_id, **values)
                      .on_conflict_do_update(index_elements=[RepoActivity.project_id],
-                                            set_={**update, "updated_at": now}))
+                                            set_={**update, "updated_at": now},
+                                            where=RepoActivity.checked_at <= now))
     await db.commit()
 
 
@@ -417,7 +420,9 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
             except GitHubError as e:
                 read_cache[key] = e
             except (AttributeError, TypeError, KeyError, IndexError):
-                # An answer in another shape than GitHub documents: one repo, not the whole run
+                # An answer in another shape than GitHub documents: one repo, not the whole run.
+                # The traceback goes to the log, so a bug here doesn't hide as GitHub's
+                logger.warning("GitHub ingestor: %s: unexpected answer", repo, exc_info=True)
                 read_cache[key] = GitHubError("GitHub's answer was not in the shape expected.")
         found = read_cache[key]
         failed = isinstance(found, GitHubError)

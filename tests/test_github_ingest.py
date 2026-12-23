@@ -692,6 +692,33 @@ async def test_a_failed_read_keeps_the_last_good_data(client, session, db, monke
     assert row["ok_at"] == NOW and row["last_commit_sha"] == SHA and row["open_pr_count"] == 1
 
 
+async def test_an_older_run_ending_last_does_not_write_over_a_newer_one(
+        client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    later = NOW + timedelta(minutes=30)
+    await gi.ingest(session, later)  # the run that started later finishes first
+
+    async def down(path):
+        raise gi.GitHubError("gh api failed: HTTP 502")
+    monkeypatch.setattr(gi, "gh_api", down)
+    await gi.ingest(session, NOW)  # the one that started earlier ends last
+    row = await db.fetchrow("select * from repo_activity")
+    assert row["checked_at"] == later and row["error"] is None and row["last_commit_sha"] == SHA
+
+
+async def test_an_unexpected_answer_is_logged_with_its_traceback(client, session, monkeypatch, caplog):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+
+    async def odd(path):
+        return {"default_branch": "main"} if path.lower() == "repos/lazerhal/apex-control" else 5
+    monkeypatch.setattr(gi, "gh_api", odd)
+    with caplog.at_level("WARNING", logger=gi.logger.name):
+        assert await gi.ingest(session, NOW) == {"ok": 0, "failed": 1}
+    hit = next(r for r in caplog.records if "unexpected answer" in r.getMessage())
+    assert hit.exc_info is not None
+
+
 async def test_a_changed_repo_drops_the_old_repos_data(client, session, db, monkeypatch):
     apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
     monkeypatch.setattr(gi, "gh_api", fake_github())
