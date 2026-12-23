@@ -1,8 +1,8 @@
 """The agent's door for APEX Core: a small HTTP server on 127.0.0.1 (listen_host, listen_port).
 
-    GET  /health    the agent's version, what it may do (actions.choices) and when it started
-                    (the service starts with Windows, so a start after APEX's UPS shutdown
-                    means Windows went down and came back, not only WSL)
+    GET  /health    the agent's version, what it may do (actions.choices) and when Windows
+                    booted (power.booted_at: how APEX tells a Windows reboot after its UPS
+                    shutdown from WSL or this agent restarting alone)
     POST /actions   {"action": "power_plan", "value": "balanced", "request": "A-12"}
 
 Every request needs the key in X-Morpheus-Key and must come from an allowed address
@@ -18,17 +18,14 @@ import os
 import socket
 import threading
 import time
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import VERSION
+from . import VERSION, power
 from .actions import ALLOWED, Failed, Refused, Runner, check, choices
 from .config import Config
 
 MAX_BODY = 4096
-# When this agent started, in UTC: shown by GET /health
-STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds")
 # The longest the agent waits on one read from a caller (a stalled client is cut off)
 READ_SECONDS = 10
 # How long a request waits for the action before it. Then it gets 503, and APEX tries again
@@ -170,7 +167,8 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 return
             if self.path == "/health":
                 return self._answer(200, {"ok": True, "version": VERSION, "actions": ALLOWED,
-                                          "choices": choices(cfg), "started_at": STARTED_AT})
+                                          "choices": choices(cfg),
+                                          "booted_at": power.booted_at()})
             self._record("refused", self.path, reason="unknown path")
             self._answer(404, {"refused": "unknown path"})
 

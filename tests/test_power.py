@@ -97,15 +97,15 @@ def settings(monkeypatch):
     monkeypatch.setattr(s, "ups_critical_runtime_min", 8)
     # The machine booted before the test's clock: no flow counts as followed by a reboot
     monkeypatch.setattr(power, "booted_at", lambda: START - timedelta(hours=1))
-    monkeypatch.setattr(power, "agent_started_at", agent_started(START - timedelta(hours=1)))
+    monkeypatch.setattr(power, "windows_booted_at", windows_booted(START - timedelta(hours=1)))
     return s
 
 
-def agent_started(when):
-    """The Windows agent's start time as its /health would give it (None: no answer)."""
-    async def started():
+def windows_booted(when):
+    """Windows' boot time as the agent's /health would give it (None: no answer)."""
+    async def booted():
         return when
-    return started
+    return booted
 
 
 @pytest.fixture
@@ -504,9 +504,9 @@ async def test_back_after_the_shutdown(sim, db, monkeypatch, tmp_path, settings)
     async with AsyncSessionLocal() as session:
         # Seconds later, in the same process: Windows is still shutting down, nothing to do
         assert await power.back_after_shutdown(session, sim.run) is None
-    # The PC booted again after the shutdown: WSL and the Windows agent both started since
+    # The PC booted again after the shutdown: WSL and Windows both booted since
     monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(hours=1))
-    monkeypatch.setattr(power, "agent_started_at", agent_started(START + timedelta(hours=1)))
+    monkeypatch.setattr(power, "windows_booted_at", windows_booted(START + timedelta(hours=1)))
     async with AsyncSessionLocal() as session:
         assert await power.back_after_shutdown(session, sim.run) == "back"
     assert sim.told[-1].startswith("APEX is back after the UPS shutdown at ")
@@ -695,12 +695,13 @@ async def test_an_apex_restart_is_not_a_reboot(sim, db, monkeypatch):
     assert (await row(db))["stage"] == "done" and sim.steps.started == []
 
 
-async def test_wsl_restarting_alone_is_not_a_reboot(sim, db, monkeypatch):
+async def test_wsl_and_the_agent_restarting_without_windows_is_not_a_reboot(sim, db, monkeypatch):
     await sim.round()
     sim.ups.battery(runtime=7)
     await sim.round()
     await _ups_hold(db)
-    # wsl --shutdown during the delay: WSL's kernel is new, the Windows agent isn't
+    # wsl --shutdown and an agent restart during the delay: WSL's kernel is new, but Windows'
+    # boot time (its uptime, which no agent restart changes) is still from before
     monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(minutes=1))
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
@@ -724,38 +725,60 @@ async def test_a_reboot_waits_for_the_windows_agent_to_answer(sim, db, monkeypat
     await _ups_hold(db)
     # WSL booted again, but the agent doesn't answer yet: neither back nor still up
     monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(minutes=5))
-    monkeypatch.setattr(power, "agent_started_at", agent_started(None))
+    monkeypatch.setattr(power, "windows_booted_at", windows_booted(None))
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
         assert await power.back_after_shutdown(session, sim.run) is None
     sim.clock.move(minutes=13)
     await sim.round()
     assert (await row(db))["stage"] == "done" and sim.steps.started == []
-    # The agent answers, started after the shutdown: Windows came back
-    monkeypatch.setattr(power, "agent_started_at", agent_started(START + timedelta(minutes=4)))
+    # The agent answers: Windows booted after the shutdown, so the PC came back
+    monkeypatch.setattr(power, "windows_booted_at", windows_booted(START + timedelta(minutes=4)))
     async with AsyncSessionLocal() as session:
         assert await power.back_after_shutdown(session, sim.run) == "back"
     assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
 
 
-async def test_the_agent_s_start_time_comes_from_its_health(monkeypatch):
+async def test_no_wsl_boot_time_decides_nothing(sim, db, monkeypatch):
+    await sim.round()
+    sim.ups.battery(runtime=7)
+    await sim.round()
+    await _ups_hold(db)
+    # /proc/stat unreadable: even a Windows boot after the shutdown isn't taken as one
+    monkeypatch.setattr(power, "booted_at", lambda: None)
+    monkeypatch.setattr(power, "windows_booted_at", windows_booted(START + timedelta(minutes=4)))
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await power.back_after_shutdown(session, sim.run) is None
+    sim.clock.move(minutes=13)
+    await sim.round()
+    assert (await row(db))["stage"] == "done" and sim.steps.started == []
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 1
+
+
+async def test_windows_boot_time_comes_from_the_agent_s_health(monkeypatch):
     from src.machine import morpheus
 
     async def health(method, path, **kw):
         assert (method, path) == ("GET", "/health")
-        return {"ok": True, "started_at": "2026-12-23T01:00:00+00:00"}
+        return {"ok": True, "booted_at": "2026-12-23T01:00:00+00:00"}
     monkeypatch.setattr(morpheus, "call", health)
-    assert await power.agent_started_at() == datetime(2026, 12, 23, 1, tzinfo=timezone.utc)
+    assert await power.windows_booted_at() == datetime(2026, 12, 23, 1, tzinfo=timezone.utc)
 
     async def old_agent(method, path, **kw):
         return {"ok": True}
     monkeypatch.setattr(morpheus, "call", old_agent)
-    assert await power.agent_started_at() is None
+    assert await power.windows_booted_at() is None
+
+    async def off_windows(method, path, **kw):
+        return {"ok": True, "booted_at": None}
+    monkeypatch.setattr(morpheus, "call", off_windows)
+    assert await power.windows_booted_at() is None
 
     async def down(method, path, **kw):
         raise morpheus.AgentError("Morpheus did not answer")
     monkeypatch.setattr(morpheus, "call", down)
-    assert await power.agent_started_at() is None
+    assert await power.windows_booted_at() is None
 
 
 async def test_a_request_filed_before_shutdown_was_turned_off_never_runs(sim, db, client,

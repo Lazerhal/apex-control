@@ -501,10 +501,10 @@ the machine hasn't booted since and APEX is still running 12 minutes later (a co
 counts against the type); until then, power coming back changes nothing, since Windows may still
 carry the shutdown out. When the PC has booted again after the shutdown, APEX starts the stopped
 containers, ends the GPU hold and tells you; it stays paused until `/resume`. "Booted again" needs
-both WSL's kernel boot time and the Morpheus agent's start time (in its `/health`; the agent is a
-Windows service, so it starts with Windows) to be after the shutdown: an APEX restart or a
-`wsl --shutdown` alone doesn't count. If WSL is back but the agent doesn't answer yet, APEX waits
-for it before deciding either way.
+both WSL's kernel boot time and Windows' own boot time (the Morpheus agent gives it in `/health`,
+from Windows' uptime) to be after the shutdown: an APEX restart, a `wsl --shutdown` or an agent
+restart doesn't count. If either time can't be read yet (the agent not answering), APEX waits
+before deciding either way.
 
 A battery at `UPS_CRITICAL_CHARGE_PCT` (30%) or `UPS_CRITICAL_RUNTIME_MIN` (8 minutes), or one the
 UPS says is low, starts the flow at once, even after a cancel or a flow that failed (once per

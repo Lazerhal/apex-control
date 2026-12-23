@@ -96,34 +96,36 @@ def booted_at(stat_file: str = "/proc/stat") -> datetime | None:
     return None
 
 
-async def agent_started_at() -> datetime | None:
-    """When the Morpheus agent started, from its /health. It runs as a Windows service, so it
-    starts with Windows: a WSL-only restart leaves it as it was. None: no answer, or an agent
-    from before 1.1.0 that doesn't say."""
+async def windows_booted_at() -> datetime | None:
+    """When Windows itself last booted, from the Morpheus agent's /health (Windows' uptime, so
+    neither WSL nor the agent restarting changes it). None: no answer, or an agent from before
+    1.1.0 that doesn't say."""
     from src.machine import morpheus
     try:
         health = await morpheus.call("GET", "/health", timeout=httpx.Timeout(5.0))
-        started = datetime.fromisoformat(str(health["started_at"]))
+        boot = datetime.fromisoformat(str(health["booted_at"]))
     except (morpheus.AgentError, morpheus.AgentRefused, KeyError, TypeError, ValueError):
         return None
-    return started if started.tzinfo else None
+    return boot if boot.tzinfo else None
 
 
 async def _rebooted_since(moment: datetime | None) -> bool | None:
-    """Whether the PC (Windows, not only WSL) booted after the moment. True only when both WSL's
-    kernel and the Windows agent started after it; False when either shows it didn't (WSL
-    restarting alone, or nothing restarted); None when WSL restarted but the agent doesn't
-    answer yet, so nothing is decided until it does. A shutdown still pending is never taken
-    for one that happened."""
+    """Whether Windows booted after the moment. True only when both WSL's kernel and Windows
+    booted after it; False when either shows it didn't (nothing restarted, or WSL or the agent
+    restarting alone); None when that can't be told yet (WSL's boot time unreadable, or the
+    agent not answering), so nothing is decided until it can. A shutdown still pending is never
+    taken for one that happened."""
     if moment is None:
         return False
     boot = booted_at()
-    if boot is not None and boot <= moment:
-        return False  # WSL didn't restart, so Windows didn't either
-    agent = await agent_started_at()
-    if agent is None:
+    if boot is None:
         return None
-    return agent > moment
+    if boot <= moment:
+        return False  # WSL didn't restart, so Windows didn't either
+    windows = await windows_booted_at()
+    if windows is None:
+        return None
+    return windows > moment
 
 
 class StepFailed(Exception):
