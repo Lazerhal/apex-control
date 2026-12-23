@@ -319,6 +319,38 @@ describe('machine modes', () => {
       assert.notEqual(m.stepLabel({ action, value: 1 }), action);
     }
   });
+  test('says which fans and lights a mode leaves out', () => {
+    const extras = [
+      { action: 'fan_config', value: 'quiet_build', set_up: true },
+      { action: 'rgb_profile', value: 'quiet_build', set_up: false },
+    ];
+    const mode = { name: 'quiet_build', label: 'Quiet Build', about: '', steps: [], extras };
+    assert.equal(m.extrasNote(mode, true), 'Not set up on Windows yet, so left out: lights (quiet_build).');
+    assert.equal(m.extrasNote({ ...mode, extras: extras.map(e => ({ ...e, set_up: true })) }, true), '');
+    assert.match(m.extrasNote({ ...mode, extras: extras.map(e => ({ ...e, set_up: null })) }, false), /once Morpheus answers: fans \(quiet_build\), lights \(quiet_build\)/);
+    // An API from before fans and lights: no extras, no line
+    assert.equal(m.extrasNote({ ...mode, extras: undefined }, true), '');
+    // The API's own field names
+    assert.ok(router.includes('agent_reachable=state["reachable"]'));
+    assert.ok(py('machine/modes.py').includes('"extras":'));
+  });
+  test('lists only the fan configs and light profiles Morpheus answers with', () => {
+    const agent = { configured: true, reachable: true, version: '1.0.0', actions: {}, error: null,
+      choices: { fan_config: ['quiet', 'loud'], rgb_profile: ['off', 7], power_plan: ['balanced'] } };
+    assert.deepEqual(m.fanLightChoices(agent), { fans: ['quiet', 'loud'], lights: ['off'] });
+    assert.deepEqual(m.fanLightChoices({ ...agent, reachable: false }), { fans: [], lights: [] });
+    assert.deepEqual(m.fanLightChoices({ ...agent, choices: null }), { fans: [], lights: [] });
+    assert.deepEqual(m.fanLightChoices(null), { fans: [], lights: [] });
+  });
+  test('says what happened to a fan or light request', () => {
+    const filed = { key: 'A-9', level: 'L2', status: 'pending', outcome: null };
+    assert.match(m.actionFiledNote('the quiet fan config', filed), /^Asked for the quiet fan config: A-9 waits for your OK/);
+    assert.equal(m.actionFiledNote('the off light profile', { ...filed, status: 'approved', outcome: 'ok' }), 'Done: the off light profile (A-9).');
+    assert.match(m.actionFiledNote('x', { ...filed, status: 'approved', outcome: 'failed' }), /^It failed/);
+    const l1 = m.actionFiledNote('x', { ...filed, level: 'L1' });
+    assert.match(l1, /\/promote machine\.control/);
+    assert.doesNotMatch(l1, /runs within/);
+  });
 });
 
 describe('shutdown and restart', () => {

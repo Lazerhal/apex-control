@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import approval_rules as rules
 from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
-from src.machine.modes import MODES, Mode
+from src.machine.modes import EXTRA_ACTIONS, MODES, Mode, is_set_up
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,8 @@ ACTIONS = {
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Read the UPS's state",
 }
+# How a mode's request names a fan or light step it left out
+EXTRA_WORDS = {"fan_config": "the Fan Control config", "rgb_profile": "the OpenRGB profile"}
 # The agent's actions only one part of APEX asks for, never through machine.control: the last
 # step of the UPS-safe shutdown (src/machine/power.py, machine.ups_shutdown)
 FLOW_ACTIONS = {
@@ -248,10 +250,13 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
     if that makes it approved (L4). Its steps are listed in the request, so Hunter sees what he
     approves; they run in order when it is carried out. Checked against the agent's choices
     first, like one action (request), so a settings gap never fails the request and drops
-    machine.mode to L1."""
+    machine.mode to L1. The fan config and RGB profile join only when the agent's settings list
+    them (modes.py); the request says which were left out."""
     from src import approvals
-    steps = mode.steps()
     state = await status(transport=transport)
+    choices = state["choices"] if state["reachable"] else None
+    steps = mode.steps(choices)
+    left_out = mode.left_out(choices)
     if state["reachable"]:
         problems = [f"{s['value']} ({p})" for s in steps
                     if (p := value_problem(state["choices"], s["action"], s["value"]))]
@@ -264,6 +269,12 @@ async def request_mode(db: AsyncSession, mode: Mode, *, requested_by: str, why: 
         raise approvals.Refused(503, "Morpheus isn't answering, so APEX can't check the mode "
                                      f"against its settings: {state['error']}")
     text = f"{mode.label} mode: " + ", then ".join(describe(s["action"], s["value"]) for s in steps)
+    if left_out:
+        why_out = ("isn't in the Windows agent's settings yet" if state["reachable"]
+                   else "can't be checked while the agent isn't answering, and this request "
+                        "won't add it later")
+        text += (". Left out, since it " + why_out + ": "
+                 + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in left_out))
     req = await approvals.create(
         db, kind=SCHEDULED_KIND if scheduled else MODE_KIND,
         title=f"Morpheus: switch to {mode.label} mode"[:200],
@@ -308,17 +319,19 @@ async def request_power(db: AsyncSession, kind: str, *, requested_by: str, why: 
 
 def _steps(kind: str, proposed: dict) -> list[dict] | None:
     """What a request asks the agent for, in order, or None when it is not one of ours. A
-    mode's steps must be exactly the mode's own: one filed through the generic route with other
-    steps does not run. A shutdown or restart runs only as its own type, asking for exactly its
-    own action: never as a machine.control action, and never the other one."""
+    mode's steps must be the mode's own (its base steps, then any of its fan and light steps, as
+    modes.Mode.allows says): one filed through the generic route with other steps does not run.
+    A shutdown or restart runs only as its own type, asking for exactly its own action: never as
+    a machine.control action, and never the other one."""
     if kind in POWER:
         return [{"action": POWER[kind], "value": None}] if proposed == {"action": POWER[kind]} \
             else None
     if "mode" in proposed:
         mode = MODES.get(proposed["mode"]) if isinstance(proposed["mode"], str) else None
-        if mode is None or proposed.get("steps") != mode.steps():
+        steps = proposed.get("steps")
+        if mode is None or not mode.allows(steps):
             return None
-        return mode.steps()
+        return [dict(s) for s in steps]
     action = proposed.get("action")
     if not isinstance(action, str) or action not in ACTIONS:
         return None
@@ -456,6 +469,14 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # whatever does. It waits, and is given up uncounted after CARRY_OUT_WITHIN
         logger.warning("%s waits: %s", name, state["error"])
         return None
+    skipped = []
+    if "mode" in proposed:
+        # A mode's fans and lights run only while the agent lists them by name, as when it was
+        # filed. One taken out of its settings since is left out, as filing would leave it out,
+        # and the rest of the mode still runs (Hunter is told)
+        skipped = [s for s in steps
+                   if s["action"] in EXTRA_ACTIONS and not is_set_up(state["choices"], s)]
+        steps = [s for s in steps if s not in skipped]
     problems = [p for s in steps if (p := power_problem(state["choices"], s["action"])
                                      if s["action"] in POWER_ACTIONS
                                      else value_problem(state["choices"], s["action"], s["value"]))]
@@ -496,6 +517,10 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                                                    repeated=answer.get("repeated") is True)
             done.append(step)
         outcome = "ok"
+        if skipped:
+            note = (f"{name} ({req.title}) ran without "
+                    + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in skipped)
+                    + ": no longer in the Windows agent's settings.")
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)
@@ -521,6 +546,13 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                     + ", ".join(describe(s["action"], s["value"]) for s in done)
                     + f". Not done: the rest, after {e}. Asking for the mode again does every "
                     "step again.")
+        else:
+            # Nothing was set: the agent's reason is all Hunter needs (the page has no other)
+            note = f"{name} ({req.title}) failed. {str(e).rstrip('.')}."
+        if skipped:
+            note += (" Left out before it started, no longer in the Windows agent's settings: "
+                     + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in skipped)
+                     + ".")
     return await _record(db, request_id, outcome, note=note)
 
 

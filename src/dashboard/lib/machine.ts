@@ -70,9 +70,50 @@ export type GpuStatus = {
 };
 
 // GET /api/machine/modes (src/machine/modes.py) and POST /api/machine/mode
-export type MachineMode = { name: string; label: string; about: string; steps: { action: string; value: string | number | null }[] };
+// steps: what a switch runs now. extras: the mode's fan and light steps, and whether Morpheus's
+// settings list them (null while it isn't answering): each runs with the mode only once listed
+export type ModeExtra = { action: string; value: string | number | null; set_up: boolean | null };
+export type MachineMode = { name: string; label: string; about: string; steps: { action: string; value: string | number | null }[]; extras: ModeExtra[] };
 export type ModeRequest = { mode: string; label: string; key: string; status: string; at: string | null };
-export type MachineModes = { modes: MachineMode[]; current: ModeRequest | null; waiting: ModeRequest | null };
+export type MachineModes = { modes: MachineMode[]; agent_reachable: boolean; current: ModeRequest | null; waiting: ModeRequest | null };
+
+// GET /api/machine/agent: whether APEX reaches Morpheus, and the values its settings allow
+export type AgentStatus = {
+  configured: boolean;
+  reachable: boolean;
+  version: string | null;
+  actions: Record<string, string>;
+  choices: Record<string, unknown> | null;
+  error: string | null;
+};
+
+// The Fan Control configs and OpenRGB profiles Morpheus may switch to, by its own settings
+export function fanLightChoices(agent: AgentStatus | null): { fans: string[]; lights: string[] } {
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  if (!agent?.reachable || !agent.choices) return { fans: [], lights: [] };
+  return { fans: list(agent.choices.fan_config), lights: list(agent.choices.rgb_profile) };
+}
+
+// The line under a mode about its fans and lights: which aren't set up on Windows yet, or ''
+export function extrasNote(mode: MachineMode, reachable: boolean): string {
+  const words = (e: ModeExtra) => `${e.action === 'fan_config' ? 'fans' : 'lights'} (${e.value})`;
+  if (!mode.extras?.length) return '';
+  if (!reachable) return `Fans and lights join once Morpheus answers: ${mode.extras.map(words).join(', ')}.`;
+  const missing = mode.extras.filter(e => e.set_up === false);
+  if (!missing.length) return '';
+  return `Not set up on Windows yet, so left out: ${missing.map(words).join(', ')}.`;
+}
+
+// The line shown after asking Morpheus for one fan config or light profile
+export function actionFiledNote(what: string, filed: ModeFiled): string {
+  if (filed.status === 'approved') {
+    if (filed.outcome === 'ok') return `Done: ${what} (${filed.key}).`;
+    if (filed.outcome === 'failed') return `It failed: ${what} (${filed.key}). Austin sent you Morpheus's reason.`;
+    return `${filed.key} approved: ${what} runs within a minute.`;
+  }
+  if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): single Morpheus actions dropped to L1 after a failure, so APEX won't do it. /promote machine.control in Austin lets it act again.`;
+  return `Asked for ${what}: ${filed.key} waits for your OK on the Approvals page or with /approve ${filed.key} in Austin. It runs within a minute of the OK.`;
+}
 export type ModeFiled = { key: string; level: string; status: string; outcome: string | null };
 
 // What a mode's step does, in a few words
