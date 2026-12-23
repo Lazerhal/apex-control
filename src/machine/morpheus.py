@@ -381,13 +381,15 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # whatever does. It waits, and is given up uncounted after CARRY_OUT_WITHIN
         logger.warning("%s waits: %s", name, state["error"])
         return None
-    problems = [p for s in steps if (p := value_problem(state["choices"], s["action"], s["value"]))]
+    skipped = []
     if "mode" in proposed:
-        # A mode's fans and lights run only when the agent lists them by name, as when it was
-        # filed: an agent that lists no such choices at all doesn't get them either
-        problems += [f"{s['action']} {s['value']} isn't in the agent's settings" for s in steps
-                     if s["action"] in EXTRA_ACTIONS and not is_set_up(state["choices"], s)
-                     and not value_problem(state["choices"], s["action"], s["value"])]
+        # A mode's fans and lights run only while the agent lists them by name, as when it was
+        # filed. One taken out of its settings since is left out, as filing would leave it out,
+        # and the rest of the mode still runs (Hunter is told)
+        skipped = [s for s in steps
+                   if s["action"] in EXTRA_ACTIONS and not is_set_up(state["choices"], s)]
+        steps = [s for s in steps if s not in skipped]
+    problems = [p for s in steps if (p := value_problem(state["choices"], s["action"], s["value"]))]
     if problems:
         logger.warning("%s not carried out: %s", name, "; ".join(problems))
         return await _record(db, request_id, "failed", counts=False,
@@ -412,6 +414,10 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                 note = f"{name}: {ups_summary(answer.get('ups'))}"
             done.append(step)
         outcome = "ok"
+        if skipped:
+            note = (f"{name} ({req.title}) ran without "
+                    + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in skipped)
+                    + ": no longer in the Windows agent's settings.")
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)

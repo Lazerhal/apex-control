@@ -127,6 +127,7 @@ class OpenRgb:
     def __init__(self, host: str = "127.0.0.1", port: int = 6742, timeout: float = 10):
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
+            self.lit = False  # whether any colours were set: the lights then need putting back
         except OSError as e:
             raise Failed(f"OpenRGB's SDK server did not answer on port {port} "
                          f"({type(e).__name__}): open OpenRGB and turn on Settings > SDK Server"
@@ -174,6 +175,7 @@ class OpenRgb:
         for led in range(device.leds):
             inside = zone is None or zone.start <= led < zone.start + zone.leds
             colours.append(struct.pack("<BBBB", *(colour if inside else (0, 0, 0)), 0))
+        self.lit = True
         self.send(SET_CUSTOM_MODE, device=device.index)
         payload = struct.pack("<H", len(colours)) + b"".join(colours)
         self.send(UPDATE_LEDS, struct.pack("<I", 4 + len(payload)) + payload, device=device.index)
@@ -220,7 +222,13 @@ def run(client, ask: Callable[[str], str], say: Callable[[str], None],
     while name := ask("Name one RGB device it missed, or press Enter if none: ").strip():
         missing.append(name[:100])
     link = [d.name for d in devices if d.is_icue_link]
-    has_link = yes_no(ask, "\nDoes the PC have Corsair iCUE Link devices (fans, pump, hub)? [y/n] ")
+    if link:
+        # OpenRGB found them, so they are there: the Fan Control question is always asked
+        has_link = True
+        say(f"\nOpenRGB lists Corsair iCUE Link: {', '.join(link)}.")
+    else:
+        has_link = yes_no(ask, "\nDoes the PC have Corsair iCUE Link devices (fans, pump, hub)? "
+                               "[y/n] ")
     fan_control_link = None
     if has_link:
         fan_control_link = yes_no(ask, "In Fan Control, with iCUE closed, can you see and set the "
@@ -278,7 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # Not the current folder: the documented one is under Program Files, which a normal
     # PowerShell can't write to
-    out = args.out or Path.home() / f"openrgb-device-test-{datetime.now():%Y-%m-%d-%H%M}.json"
+    # To the second, so two runs in a minute keep both results
+    out = args.out or Path.home() / f"openrgb-device-test-{datetime.now():%Y-%m-%d-%H%M%S}.json"
     print("Close SignalRGB and iCUE first (from the tray icons): they hold the devices too.\n"
           "OpenRGB must be open, with Settings > SDK Server started.\n")
     client = None
@@ -296,7 +305,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if client is not None:
             client.close()
-        if args.restore:
+        if client is None or not client.lit:
+            pass  # no colour was set: nothing to put back
+        elif args.restore:
             try:
                 load_openrgb_profile("127.0.0.1", args.port, args.restore)
                 print(f"Loaded the profile {args.restore!r} again.")

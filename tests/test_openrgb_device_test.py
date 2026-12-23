@@ -120,8 +120,8 @@ def test_every_zone_is_lit_alone_and_everything_passes():
     client = dt.OpenRgb(port=fake.port)
     assert client.version == 3  # what the test reads, though OpenRGB speaks 4
     # Hub: 2 zones; board: one zone with LEDs (lit whole); RAM: one zone; then no missing
-    # devices, iCUE Link yes, Fan Control yes, no LCD
-    ask = Answers("y", "y", "y", "y", "", "y", "y", "n")
+    # devices, Fan Control yes, no LCD (OpenRGB lists the Link hub, so that isn't asked)
+    ask = Answers("y", "y", "y", "y", "", "y", "n")
     said = []
     result = dt.run(client, ask, said.append, "red")
     client.close()
@@ -152,6 +152,26 @@ def test_a_device_that_did_not_light_a_missing_one_or_no_icue_link_fails():
     assert "LCD" in result["notes"][0]
     # A word that isn't an answer is asked again
     assert sum("Kingston" in q for q in ask.asked) == 2
+
+
+def test_a_link_device_openrgb_lists_always_brings_the_fan_control_question():
+    fake = FakeOpenRgb(devices=DEVICES[:1])
+    client = dt.OpenRgb(port=fake.port)
+    ask = Answers("y", "y", "", "n", "n")  # both zones lit; Fan Control can't drive them
+    result = dt.run(client, ask, lambda _: None)
+    client.close()
+    assert not any("Does the PC have Corsair iCUE Link" in q for q in ask.asked)
+    assert result["has_icue_link"] is True and result["passed"] is False
+    assert result["reasons"] == [
+        "Fan Control can't drive the iCUE Link fans and pump, so iCUE is still needed for them"]
+
+
+def test_nothing_to_put_back_when_openrgb_never_answered(tmp_path, capsys):
+    closed = socket.create_server(("127.0.0.1", 0))
+    port = closed.getsockname()[1]
+    closed.close()
+    dt.main(["--port", str(port), "--out", str(tmp_path / "r.json")])
+    assert "usual profile" not in capsys.readouterr().out
 
 
 def test_a_device_with_no_leds_is_not_lit_and_is_not_a_pass():

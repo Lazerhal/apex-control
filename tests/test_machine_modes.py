@@ -423,15 +423,17 @@ async def test_a_scheduled_mode_filed_while_the_agent_is_down_sends_only_the_bas
     assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 15)]
 
 
-async def test_a_fan_config_taken_out_of_windows_after_filing_is_not_sent(client, agent, db, told):
+async def test_a_fan_config_taken_out_of_windows_after_filing_is_left_out(client, agent, db, told):
     agent.choices.update(SET_UP)
     key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
     agent.choices["fan_config"] = []
     await approve(client, key)
-    assert (await carry_out())["failed"] == 1
-    assert agent.posted() == []  # nothing sent, and not counted against the mode's level
-    assert await db.fetchval(
-        "select count(*) from action_levels where type = 'machine.mode' and level = 'L1'") == 0
+    # The rest of the mode runs, as filing it now would; Hunter is told what was left out
+    assert (await carry_out())["ok"] == 1
+    assert agent.posted() == [("power_plan", "balanced"), ("display_timeout", 15),
+                              ("rgb_profile", "normal")]
+    assert any(m.startswith(f"{key} (Morpheus: switch to Normal mode) ran without the Fan "
+                            "Control config (normal)") for m in told)
 
 
 async def test_the_modes_page_says_which_fans_and_lights_are_set_up(client, agent):
@@ -455,8 +457,18 @@ async def test_an_agent_that_lists_no_fan_configs_at_all_is_sent_none(client, ag
     key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
     del agent.choices["fan_config"]  # an agent whose /health has no such key
     await approve(client, key)
+    assert (await carry_out())["ok"] == 1
+    assert ("fan_config", "normal") not in agent.posted()
+    assert agent.posted()[:2] == [("power_plan", "balanced"), ("display_timeout", 15)]
+
+
+async def test_a_base_step_windows_no_longer_allows_still_stops_the_mode(client, agent, db):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    agent.choices["power_plan"] = ["power_saver"]
+    await approve(client, key)
     assert (await carry_out())["failed"] == 1
-    assert agent.posted() == []
+    assert agent.posted() == []  # nothing sent, and not counted against the mode's level
     assert await db.fetchval(
         "select count(*) from action_levels where type = 'machine.mode' and level = 'L1'") == 0
 
