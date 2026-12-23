@@ -487,6 +487,13 @@ async def test_records_follow_the_keys_and_products_as_they_are_now(keys, client
     assert rows == {"txn_0001": uuid.UUID(dcl["id"]), "s1": None, "s2": uuid.UUID(ggd["id"])}
 
 
+async def test_gumroad_ids_in_standard_base64_are_taken():
+    [row] = gumroad.records(sale("ab+c/d==", product="P+q/r=="), {"P+q/r==": "GGD"})
+    assert (row.external_id, row.product, row.project_key) == ("ab+c/d==", "P+q/r==", "GGD")
+    assert settings(ledger_gumroad_products="P+q/r===GGD").ledger_gumroad_product_map == {
+        "P+q/r==": "GGD"}
+
+
 async def test_a_sale_refunded_and_charged_back_is_taken_back_once():
     rows = gumroad.records(sale("s1", refunded=True, chargedback=True), {})
     assert [(r.external_id, r.net_minor) for r in rows] == [("s1", 450), ("s1:dispute", -500)]

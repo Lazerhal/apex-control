@@ -195,8 +195,11 @@ def costs_text(body: dict) -> str:
                  f"{'sale' if income['sales'] == 1 else 'sales'}, "
                  f"{dollars(income['refunds_usd'])} refunds, {dollars(income['fees_usd'])} fees, "
                  f"{dollars(income['net_usd'])} net")
-    if totals["shared_income"]["net_usd"] or totals["shared_income"]["sales"]:
-        lines.append(f"  of which shared (no project): {dollars(totals['shared_income']['net_usd'])}")
+    shared = totals["shared_income"]
+    if any(shared[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd", "net_usd")):
+        lines.append(f"  of which shared (no project): {dollars(shared['net_usd'])}")
+    if shared["other_currency"]:
+        lines.append(f"  {shared['other_currency']} shared (no project) in another currency")
     if income["other_currency"]:
         lines.append(f"  {income['other_currency']} in another currency, not added in")
     if income["partly_refunded"]:

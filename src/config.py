@@ -306,7 +306,7 @@ class Settings(BaseSettings):
         for pair in filter(None, (p.strip() for p in value.split(","))):
             # A product id can end in "=" (Gumroad's are base64), so the last "=" splits
             product, sep, project = (part.strip() for part in pair.rpartition("="))
-            if not sep or not re.fullmatch(r"[A-Za-z0-9_\-=]{1,100}", product) \
+            if not sep or not re.fullmatch(r"[A-Za-z0-9_\-=+/]{1,100}", product) \
                     or not re.fullmatch(PROJECT_KEY_PATTERN, project):
                 raise ValueError("LEDGER_GUMROAD_PRODUCTS must be product_id=KEY pairs, comma "
                                  "separated, with each KEY a project key such as GGD")

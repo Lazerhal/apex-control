@@ -267,6 +267,14 @@ async def test_austin_costs_shows_a_project_whose_income_is_in_another_currency(
     text = await costs_reply(austin)
     assert "  EUR Euro shop: costs $0.00/mo, 1 in another currency" in text
     assert "  1 in another currency, not added in" in text
+    assert "shared (no project)" not in text
+
+
+async def test_austin_costs_says_when_shared_income_is_in_another_currency(austin, db):
+    await add_income(db, None, "s1", "sale", 1000, source="gumroad", account="gumroad",
+                     currency="eur")
+    text = await costs_reply(austin)
+    assert "  1 shared (no project) in another currency" in text
 
 
 async def test_austin_costs_shows_a_refund_whose_net_is_zero(austin, client, db):

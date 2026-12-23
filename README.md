@@ -290,6 +290,9 @@ only reads: every call is a GET, and nothing here can create a charge, a refund 
   API keys, Create restricted key) with **Balance transactions: Read** and nothing else. Charges
   count as sales; refunds, failed refunds, uncaptured amounts and disputes count against them;
   payouts, transfers and Stripe's own billing fees are skipped. Fee and net are Stripe's own.
+  Ledger knows each Stripe account by the project key it is listed under: to give a key to
+  another project, give that project the old key (or leave the old key listed), since records
+  already read stay under the key they were read with.
 - **Gumroad:** `GET /v2/sales` with `LEDGER_GUMROAD_TOKEN` (an access token with the
   `view_sales` scope), sent as a header, never in the address. `LEDGER_GUMROAD_PRODUCTS`
   (`product_id=KEY,...`) says which project each product belongs to; a product not listed is

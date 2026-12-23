@@ -22,8 +22,9 @@ ACCOUNT = "gumroad"
 # A page holds a few sales; 1,000 pages a read at most. A long read goes on from where it
 # stopped next time
 MAX_PAGES = 1000
-SALE_ID = re.compile(r"[A-Za-z0-9_\-=]{1,90}")
-PRODUCT_ID = re.compile(r"[A-Za-z0-9_\-=]{1,100}")
+# Gumroad's ids are base64, URL-safe (- _) or standard (+ /), with = padding
+SALE_ID = re.compile(r"[A-Za-z0-9_\-=+/]{1,90}")
+PRODUCT_ID = re.compile(r"[A-Za-z0-9_\-=+/]{1,100}")
 PAGE_KEY = re.compile(r"[A-Za-z0-9_\-=.:]{1,200}")
 CURRENCY = re.compile(r"[a-z]{3}")
 
