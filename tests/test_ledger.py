@@ -1,0 +1,395 @@
+"""Ledger's income (src/ledger): the Stripe and Gumroad readers against test data, the hourly
+sync that saves what they read, its settings, and `python -m src.ledger`.
+
+No test reaches Stripe or Gumroad: every answer comes from httpx.MockTransport.
+"""
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from src.ledger import gumroad, stripe
+from src.ledger.read import ReadError
+
+STRIPE_KEY = "rk_test_" + "A1b2C3d4E5" * 3
+GUMROAD_TOKEN = "gumroad-test-token-0123456789"
+NOW = datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc)
+SINCE = NOW - timedelta(days=35)
+
+
+def txn(n, category="charge", amount=1000, fee=59, currency="usd", **extra):
+    return {"id": f"txn_{n:04d}", "object": "balance_transaction", "amount": amount, "fee": fee,
+            "net": amount - fee, "currency": currency, "reporting_category": category,
+            "type": category, "created": int((NOW - timedelta(days=1)).timestamp()) + n,
+            **extra}
+
+
+def sale(sale_id, price=500, fee=50, product="prod-A==", **extra):
+    return {"id": sale_id, "product_id": product, "price": price, "gumroad_fee": fee,
+            "currency_symbol": "$", "created_at": "2026-12-20T10:00:00Z", "refunded": False,
+            "partially_refunded": False, "chargedback": False, "email": "buyer@example.com",
+            **extra}
+
+
+class Source:
+    """A pretend Stripe or Gumroad: answers in turn, and remembers every request."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, httpx.Response):
+            return answer
+        return httpx.Response(200, json=answer)
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self))
+
+
+# ── Stripe ────────────────────────────────────────────────────────
+
+async def test_stripe_reads_every_page_with_a_get_and_the_key_as_a_bearer():
+    source = Source(
+        {"object": "list", "has_more": True,
+         "data": [txn(3), txn(2, "payout", amount=-5000), txn(1, "refund", amount=-400, fee=0)]},
+        {"object": "list", "has_more": False, "data": [txn(0, "dispute", amount=-1000, fee=1500)]})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert [r.method for r in source.requests] == ["GET", "GET"]
+    first, second = source.requests
+    assert first.url.host == "api.stripe.com" and first.url.path == "/v1/balance_transactions"
+    assert first.headers["authorization"] == f"Bearer {STRIPE_KEY}"
+    assert first.url.params["created[gte]"] == str(int(SINCE.timestamp()))
+    assert first.url.params["limit"] == "100" and "starting_after" not in first.url.params
+    # The next page starts after the last transaction of the first, the skipped payout included
+    assert second.url.params["starting_after"] == "txn_0001"
+    by_id = {r.external_id: r for r in found.records}
+    assert set(by_id) == {"txn_0003", "txn_0001", "txn_0000"}  # the payout is not income
+    assert (by_id["txn_0003"].kind, by_id["txn_0003"].amount_minor, by_id["txn_0003"].fee_minor,
+            by_id["txn_0003"].net_minor) == ("sale", 1000, 59, 941)
+    assert by_id["txn_0001"].kind == "refund" and by_id["txn_0001"].amount_minor == -400
+    assert by_id["txn_0000"].kind == "dispute" and by_id["txn_0000"].net_minor == -2500
+    assert all(r.project_key == "DCL" and r.account == "DCL" for r in found.records)
+    assert by_id["txn_0003"].occurred_at.tzinfo is not None
+    assert found.skipped == 0 and not found.truncated
+
+
+async def test_stripe_skips_rows_it_cannot_read_and_keeps_the_rest():
+    bad = [txn(9, net="10.00"), txn(8, net=True), txn(7, currency="US"), {"id": "nope"},
+           txn(6, amount=10**13), "text", txn(5, created=None)]
+    source = Source({"has_more": False, "data": [*bad, txn(1)]})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert [r.external_id for r in found.records] == ["txn_0001"]
+    assert found.skipped == len(bad)
+
+
+async def test_stripe_stops_at_its_page_limit(monkeypatch):
+    monkeypatch.setattr(stripe, "MAX_PAGES", 2)
+    source = Source({"has_more": True, "data": [txn(2)]}, {"has_more": True, "data": [txn(1)]})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert found.truncated and len(found.records) == 2 and len(source.requests) == 2
+
+
+async def test_stripe_page_whose_last_row_has_no_id_is_an_error():
+    source = Source({"has_more": True, "data": [txn(2), {"amount": 1}]})
+    async with source.client() as client:
+        with pytest.raises(ReadError, match="not readable"):
+            await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+
+
+@pytest.mark.parametrize("answer,words", [
+    (httpx.Response(401, json={"error": {"message": f"Invalid API Key provided: {STRIPE_KEY}"}}),
+     "Stripe (DCL) refused the key (401)"),
+    (httpx.Response(403, text="forbidden"), "refused the key (403)"),
+    (httpx.Response(429, text="slow down"), "slow down (429)"),
+    (httpx.Response(500, text=STRIPE_KEY), "Stripe (DCL) answered 500"),
+    (httpx.Response(200, text="<html>"), "not readable"),
+    (httpx.Response(200, json=[1, 2]), "not readable"),
+    (httpx.Response(200, json={"data": "x"}), "not readable"),
+    (httpx.ReadTimeout("slow"), "did not answer in 20 seconds"),
+    (httpx.ConnectError(f"no route {STRIPE_KEY}"), "Could not reach Stripe (DCL)"),
+])
+async def test_stripe_errors_are_its_own_words_never_the_answer_or_the_key(answer, words):
+    source = Source(answer)
+    async with source.client() as client:
+        with pytest.raises(ReadError) as e:
+            await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert words in str(e.value) and STRIPE_KEY not in str(e.value)
+
+
+async def test_redirects_are_not_followed():
+    """A redirect would carry the key elsewhere: it is an error, never followed."""
+    source = Source(httpx.Response(302, headers={"location": "https://elsewhere.example/"}))
+    async with source.client() as client:
+        with pytest.raises(ReadError, match="answered 302"):
+            await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert len(source.requests) == 1
+
+
+# ── Gumroad ───────────────────────────────────────────────────────
+
+async def test_gumroad_reads_every_page_by_its_key_only():
+    source = Source(
+        {"success": True, "sales": [sale("s1"), sale("s2", product="other", refunded=True)],
+         "next_page_key": "20261220-abc", "next_page_url": "https://evil.example/steal"},
+        {"success": True, "sales": [sale("s3", chargedback=True, partially_refunded=True)]})
+    async with source.client() as client:
+        found = await gumroad.read(client, GUMROAD_TOKEN, {"prod-A==": "GGD"}, SINCE)
+    assert [r.method for r in source.requests] == ["GET", "GET"]
+    first, second = source.requests
+    assert (first.url.host, first.url.path) == ("api.gumroad.com", "/v2/sales")
+    assert second.url.host == "api.gumroad.com"  # next_page_url is never followed
+    assert first.headers["authorization"] == f"Bearer {GUMROAD_TOKEN}"
+    assert "access_token" not in first.url.params  # the token stays out of the address
+    assert first.url.params["after"] == (SINCE - timedelta(days=1)).date().isoformat()
+    assert second.url.params["page_key"] == "20261220-abc"
+    rows = {r.external_id: r for r in found.records}
+    assert set(rows) == {"s1", "s2", "s2:refund", "s3", "s3:dispute"}
+    assert (rows["s1"].amount_minor, rows["s1"].fee_minor, rows["s1"].net_minor) == (500, 50, 450)
+    assert rows["s1"].project_key == "GGD" and rows["s1"].product == "prod-A=="
+    assert rows["s2"].project_key is None  # a product not listed is shared
+    assert (rows["s2:refund"].kind, rows["s2:refund"].amount_minor,
+            rows["s2:refund"].parent_id) == ("refund", -500, "s2")
+    assert rows["s3:dispute"].kind == "dispute" and rows["s3"].partly_refunded
+    assert all(r.currency == "usd" for r in found.records)
+    assert found.sales_seen == {"s1", "s2", "s3"}
+    # Nothing about the buyer is kept
+    assert "buyer@example.com" not in repr(found)
+
+
+async def test_gumroad_skips_sales_it_cannot_read():
+    bad = [sale("a", price=-1), sale("b", created_at="2026-12-20"), sale("c", currency_symbol="CA$"),
+           sale("d", price="5"), sale("e/../x"), {"id": "f"}]
+    source = Source({"success": True, "sales": [*bad, sale("g", gumroad_fee=None, currency="EUR")]})
+    async with source.client() as client:
+        found = await gumroad.read(client, GUMROAD_TOKEN, {}, SINCE)
+    [row] = found.records
+    assert (row.external_id, row.currency, row.fee_minor) == ("g", "eur", 0)
+    assert found.skipped == len(bad)
+
+
+@pytest.mark.parametrize("body", [
+    {"success": False, "message": "bad token"}, {"success": True},
+    {"success": True, "sales": [sale("a")], "next_page_key": "bad key with spaces"},
+])
+async def test_gumroad_answers_it_cannot_read_are_errors(body):
+    source = Source(body)
+    async with source.client() as client:
+        with pytest.raises(ReadError, match="Gumroad's answer was not readable"):
+            await gumroad.read(client, GUMROAD_TOKEN, {}, SINCE)
+
+
+async def test_gumroad_page_key_that_repeats_is_an_error():
+    page = {"success": True, "sales": [sale("a")], "next_page_key": "k1"}
+    source = Source(page, page)
+    async with source.client() as client:
+        with pytest.raises(ReadError):
+            await gumroad.read(client, GUMROAD_TOKEN, {}, SINCE)
+
+
+async def test_gumroad_refusal_never_shows_the_token():
+    source = Source(httpx.Response(401, json={"message": f"token {GUMROAD_TOKEN} is bad"}))
+    async with source.client() as client:
+        with pytest.raises(ReadError) as e:
+            await gumroad.read(client, GUMROAD_TOKEN, {}, SINCE)
+    assert str(e.value) == "Gumroad refused the key (401)"
+
+
+# ── Settings ──────────────────────────────────────────────────────
+
+def settings(**values):
+    from src.config import Settings
+    return Settings(**values)
+
+
+def test_settings_take_restricted_stripe_keys_by_project_and_gumroad_products():
+    s = settings(ledger_stripe_keys=f" DCL={STRIPE_KEY} , GGD={STRIPE_KEY[:-1]}Z ,",
+                 ledger_gumroad_token=GUMROAD_TOKEN,
+                 ledger_gumroad_products="prod-A===GGD, 12345=VLF")
+    assert s.ledger_stripe_accounts == {"DCL": STRIPE_KEY, "GGD": STRIPE_KEY[:-1] + "Z"}
+    assert s.ledger_gumroad_product_map == {"prod-A==": "GGD", "12345": "VLF"}
+    empty = settings()
+    assert empty.ledger_stripe_accounts == {} and empty.ledger_gumroad_product_map == {}
+
+
+@pytest.mark.parametrize("value,words", [
+    ("sk_live_" + "x" * 30, "must be KEY=key pairs"),
+    ("DCL=sk_live_" + "x" * 30, "DCL's key must be a Stripe restricted key"),
+    ("DCL=pk_live_" + "x" * 30, "restricted key"),
+    ("dcl=rk_live_" + "x" * 30, "must be KEY=key pairs"),
+    (f"DCL={STRIPE_KEY},DCL={STRIPE_KEY}", "has DCL twice"),
+    ("DCL=", "restricted key"),
+])
+def test_settings_refuse_secret_keys_and_never_echo_one(value, words):
+    with pytest.raises(ValidationError) as e:
+        settings(ledger_stripe_keys=value)
+    assert words in str(e.value)
+    assert "x" * 30 not in str(e.value) and STRIPE_KEY not in str(e.value)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ledger_gumroad_token", "short"), ("ledger_gumroad_token", "has spaces in it 0123456789"),
+    ("ledger_gumroad_products", "prod-A"), ("ledger_gumroad_products", "a=GGD,a=DCL"),
+    ("ledger_gumroad_products", "a b=GGD"), ("ledger_gumroad_products", "a=ggd"),
+])
+def test_settings_refuse_bad_gumroad_values(field, value):
+    with pytest.raises(ValidationError):
+        settings(**{field: value})
+
+
+# ── Sync ──────────────────────────────────────────────────────────
+
+@pytest.fixture
+def keys(monkeypatch):
+    """Sets the Ledger keys for one test."""
+    from src.config import get_settings
+    current = get_settings()
+
+    def set_keys(stripe_keys="", token="", products=""):
+        monkeypatch.setattr(current, "ledger_stripe_keys", stripe_keys)
+        monkeypatch.setattr(current, "ledger_gumroad_token", token)
+        monkeypatch.setattr(current, "ledger_gumroad_products", products)
+    set_keys()
+    return set_keys
+
+
+async def new_project(client, name, key):
+    res = await client.post("/api/projects", json={"name": name, "type": "saas", "key": key})
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+async def run_sync(source, now=NOW):
+    from src.ledger.sync import sync_all
+    async with source.client() as client:
+        return await sync_all(client=client, now=now)
+
+
+async def test_sync_does_nothing_without_keys(keys):
+    from src.ledger.sync import sync_all
+    assert await sync_all() == []
+
+
+async def test_sync_saves_records_by_project_and_reads_again_without_doubling(keys, client, db):
+    dcl = await new_project(client, "DayCheck", "DCL")
+    keys(stripe_keys=f"DCL={STRIPE_KEY},ZZZ={STRIPE_KEY}")
+    source = Source({"has_more": False, "data": [txn(2), txn(1, "refund", amount=-400, fee=0)]},
+                    {"has_more": False, "data": [txn(9)]})
+    [d, z] = await run_sync(source)
+    assert (d.ok, d.read, z.ok, z.read) == (True, 2, True, 1)
+    # The first read of each key goes back a year
+    assert source.requests[0].url.params["created[gte]"] == str(
+        int((NOW - timedelta(days=365)).timestamp()))
+    rows = {r["external_id"]: r for r in await db.fetch("select * from income_records")}
+    assert rows["txn_0002"]["project_id"] == uuid.UUID(dcl["id"])
+    assert rows["txn_0009"]["project_id"] is None  # no project has the key ZZZ: shared
+    assert rows["txn_0001"]["amount_minor"] == -400 and rows["txn_0001"]["kind"] == "refund"
+    states = {r["account"]: r for r in await db.fetch("select * from income_sources")}
+    assert states["DCL"]["last_ok_at"] == NOW and states["DCL"]["backfilled_at"] == NOW
+    assert states["DCL"]["last_read"] == 2 and states["DCL"]["last_error"] is None
+
+    # Read again an hour later: only the last 35 days, and the same rows updated, not doubled
+    later = NOW + timedelta(hours=1)
+    source = Source({"has_more": False, "data": [txn(2, amount=1200)]},
+                    {"has_more": False, "data": []})
+    await run_sync(source, later)
+    assert source.requests[0].url.params["created[gte]"] == str(
+        int((later - timedelta(days=35)).timestamp()))
+    assert await db.fetchval("select count(*) from income_records") == 3
+    assert await db.fetchval(
+        "select amount_minor from income_records where external_id = 'txn_0002'") == 1200
+    assert (await db.fetchrow("select backfilled_at from income_sources where account = 'DCL'")
+            )["backfilled_at"] == NOW
+
+
+async def test_gumroad_refund_row_goes_when_the_mark_goes(keys, client, db):
+    ggd = await new_project(client, "Games", "GGD")
+    keys(token=GUMROAD_TOKEN, products="prod-A===GGD")
+    await run_sync(Source({"success": True, "sales": [sale("s1", refunded=True), sale("s2")]}))
+    rows = {r["external_id"]: r for r in await db.fetch("select * from income_records")}
+    assert set(rows) == {"s1", "s1:refund", "s2"}
+    assert rows["s1:refund"]["project_id"] == uuid.UUID(ggd["id"])
+    # Gumroad no longer marks s1 refunded (and s2 was not read this time: its rows stay)
+    await run_sync(Source({"success": True, "sales": [sale("s1")]}), NOW + timedelta(hours=1))
+    assert {r["external_id"] for r in await db.fetch("select external_id from income_records")} \
+        == {"s1", "s2"}
+
+
+async def test_failed_read_keeps_what_was_read_and_tells_once(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await run_sync(Source({"has_more": False, "data": [txn(1)]}))
+    for hour in (1, 2):
+        [outcome] = await run_sync(Source(httpx.Response(401, text="no")),
+                                   NOW + timedelta(hours=hour))
+        assert not outcome.ok and outcome.error == "Stripe (DCL) refused the key (401)"
+    state = await db.fetchrow("select * from income_sources")
+    assert state["last_ok_at"] == NOW and state["last_run_at"] == NOW + timedelta(hours=2)
+    assert state["last_error"] == "Stripe (DCL) refused the key (401)"
+    assert await db.fetchval("select count(*) from income_records") == 1
+    failed = await db.fetch("select * from events where kind = 'ledger.income.failed'")
+    assert len(failed) == 1  # the same error again is not news
+    assert failed[0]["module"] == "ledger" and STRIPE_KEY not in json.dumps(failed[0]["payload"])
+    await run_sync(Source({"has_more": False, "data": []}), NOW + timedelta(hours=3))
+    assert await db.fetchval(
+        "select count(*) from events where kind = 'ledger.income.recovered'") == 1
+    assert (await db.fetchrow("select last_error from income_sources"))["last_error"] is None
+
+
+async def test_a_reader_bug_does_not_stop_the_other_accounts(keys, client, db, monkeypatch):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}", token=GUMROAD_TOKEN)
+
+    async def broken(*args, **kwargs):
+        raise KeyError("boom")
+    monkeypatch.setattr(stripe, "read", broken)
+    outcomes = await run_sync(Source({"success": True, "sales": [sale("s1")]}))
+    assert [(o.account.name, o.ok) for o in outcomes] == [("Stripe (DCL)", False), ("Gumroad", True)]
+    assert outcomes[0].error == "Reading Stripe (DCL) failed (KeyError)"
+
+
+async def test_a_read_that_left_rows_out_says_so(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    unreadable = {"id": "txn_bad", "reporting_category": "charge"}
+    [outcome] = await run_sync(Source({"has_more": False, "data": [txn(1), unreadable]}))
+    assert outcome.ok and outcome.error == "Read, but 1 row was not readable and not saved"
+
+
+def test_the_hourly_job_is_listed():
+    from src.scheduler.jobs import JOBS
+    [job] = [j for j in JOBS if j.id == "ledger-income"]
+    assert job.module == "ledger" and job.quiet
+
+
+# ── By hand ───────────────────────────────────────────────────────
+
+async def test_check_reads_a_week_and_saves_nothing(keys, client, db, monkeypatch, capsys):
+    from src.ledger import __main__ as cli
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    source = Source({"has_more": False, "data": [txn(1), txn(2, "refund", amount=-5, fee=0)]})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(cli.httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(source)))
+    assert await cli.check() == 0
+    out = capsys.readouterr().out
+    assert "Stripe (DCL): ok, last 7 days: 1 refund, 1 sale" in out and STRIPE_KEY not in out
+    assert await db.fetchval("select count(*) from income_records") == 0
+
+
+async def test_check_without_keys_says_what_to_set(keys, capsys):
+    from src.ledger import __main__ as cli
+    assert await cli.check() == 1
+    assert "LEDGER_STRIPE_KEYS" in capsys.readouterr().out
+
+
+def test_cli_usage(capsys):
+    from src.ledger import __main__ as cli
+    assert cli.main(["charge"]) == 2
+    assert "check | sync" in capsys.readouterr().out

@@ -644,12 +644,24 @@ class CostProjectRef(BaseModel):
     name: str
     deleted: bool = False
 
+class IncomeFigures(BaseModel):
+    """Income Ledger read from Stripe and Gumroad in the window (src/ledger), in US dollars.
+    Records in another currency are counted in other_currency, not added in."""
+    sales_usd: float = 0       # money in
+    refunds_usd: float = 0     # refunds and disputes: zero or less (a won dispute adds back)
+    fees_usd: float = 0        # what Stripe and Gumroad kept
+    net_usd: float = 0         # what is left, as the sources give it
+    sales: int = 0             # how many sales
+    other_currency: int = 0
+    partly_refunded: int = 0   # Gumroad sales refunded in part, by an amount it does not give
+
 class CostProjectRow(BaseModel):
     """One live project: the figures written in its docs, and what the rows below add up to."""
     project: CostProjectRef
     stage: str
     monthly_cost_usd: float      # the estimate in the project's costs section
-    monthly_revenue_usd: float   # written by hand until Ledger reads Stripe and Gumroad
+    monthly_revenue_usd: float   # the estimate in its docs; what came in is income below
+    income: IncomeFigures        # read from Stripe and Gumroad, in the window
     cost_efficiency_flag: str
     items_monthly_usd: float     # its cost items with a fixed price, per month
     per_use_items: int           # its cost items priced by use, which have no monthly figure
@@ -696,6 +708,19 @@ class CostTotals(BaseModel):
     model_paid_usd: float
     model_plan_usd: float
     shared_model_paid_usd: float  # paid model calls that belong to no project
+    income: IncomeFigures         # every project's and the shared income, in the window
+    shared_income: IncomeFigures  # income of no live project: a product or key not mapped
+
+class IncomeSourceRow(BaseModel):
+    """One Stripe key or the Gumroad token, and how its last read went. Never the key."""
+    source: Literal["stripe", "gumroad"]
+    account: str
+    name: str
+    configured: bool  # False: its key was taken out; what it read still counts
+    last_run_at: Optional[datetime]
+    last_ok_at: Optional[datetime]
+    error: Optional[str]  # what went wrong or was left out, in Ledger's own words
+    last_read: Optional[int]
 
 class CostsResponse(BaseModel):
     days: int
@@ -705,6 +730,7 @@ class CostsResponse(BaseModel):
     items: list[CostItemRow]
     services: list[CostServiceRow]
     models: list[ModelSpendRow]
+    income_sources: list[IncomeSourceRow]
 
 
 # ── Machine page (src/machine) ────────────────────────────────────

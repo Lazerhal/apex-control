@@ -58,7 +58,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/summary <KEY> — last handoff, documents score and open tasks\n"
         "/missing <KEY> — what the project's documents still lack\n"
         "/idea <title> | <description> — log an idea\n"
-        "/costs — cost summary\n"
+        "/costs — costs and income, last 30 days\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
         "/forge status — the last 5 change requests\n"
@@ -151,27 +151,77 @@ async def cmd_projects(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"Error: {e}")
 
 
+COSTS_DAYS = 30
+
+
+def dollars(value) -> str:
+    """$1,234.50, or -$12.00."""
+    value = float(value or 0)
+    return f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+
+
+def costs_text(body: dict) -> str:
+    """/costs: what each project costs a month, its paid model calls and what came in over the
+    last COSTS_DAYS days, then the totals and how each income source's last read went."""
+    days = body["days"]
+    lines = [f"Costs and income, last {days} days\n" + "=" * 28]
+    total_month = 0.0
+    for row in body["projects"]:
+        # As on the Costs page: the larger of the docs' estimate and the fixed-price items
+        month = max(row["monthly_cost_usd"] or 0, row["items_monthly_usd"] or 0)
+        total_month += month
+        income = row["income"]
+        if not (month or row["model_paid_usd"] or income["sales"] or income["net_usd"]):
+            continue
+        label = row["project"]["key"] or row["project"]["apex_id"]
+        parts = [f"costs {dollars(month)}/mo"]
+        if row["model_paid_usd"]:
+            parts.append(f"models {dollars(row['model_paid_usd'])}")
+        if income["sales"] or income["net_usd"]:
+            parts.append(f"income {dollars(income['net_usd'])} net")
+        lines.append(f"  {label} {row['project']['name']}: " + ", ".join(parts))
+    totals = body["totals"]
+    income = totals["income"]
+    lines.append(f"\nCosts: {dollars(total_month)}/mo ({dollars(total_month * 12)}/yr)")
+    lines.append(f"Paid to models: {dollars(totals['model_paid_usd'])}")
+    lines.append(f"Income: {dollars(income['sales_usd'])} from {income['sales']} "
+                 f"{'sale' if income['sales'] == 1 else 'sales'}, "
+                 f"{dollars(income['refunds_usd'])} refunds, {dollars(income['fees_usd'])} fees, "
+                 f"{dollars(income['net_usd'])} net")
+    if totals["shared_income"]["net_usd"] or totals["shared_income"]["sales"]:
+        lines.append(f"  of which shared (no project): {dollars(totals['shared_income']['net_usd'])}")
+    if income["other_currency"]:
+        lines.append(f"  {income['other_currency']} in another currency, not added in")
+    if income["partly_refunded"]:
+        lines.append(f"  {income['partly_refunded']} partly refunded on Gumroad, amount unknown")
+    sources = body.get("income_sources") or []
+    if not any(s["configured"] for s in sources):
+        lines.append("Stripe and Gumroad are not read yet: no LEDGER_ key is set")
+    for source in sources:
+        if not source["configured"]:
+            continue
+        if source["last_ok_at"] is None and source["error"] is None:
+            state = "not read yet"
+        elif source["error"] and (source["last_ok_at"] is None
+                                  or source["last_run_at"] != source["last_ok_at"]):
+            state = f"last read failed: {source['error']}"
+        else:
+            state = source["error"] or "read"
+            state += f" ({source['last_read']} records)" if source["last_read"] is not None else ""
+        lines.append(f"{source['name']}: {state}")
+    return "\n".join(lines)
+
+
 @owner_only
 async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    import httpx
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.get(
-                "http://localhost:8001/api/projects",
-                headers={"X-Bot-Auth": settings.apex_internal_key},
-                timeout=10
-            )
-            projects = res.json()
-            total = sum(p["monthly_cost_usd"] for p in projects)
-            lines = ["Monthly Costs\n" + "="*28]
-            for p in projects:
-                if p["monthly_cost_usd"] > 0:
-                    lines.append(f"  {p['name']}: ${p['monthly_cost_usd']:.2f}")
-            lines.append(f"\nTotal: ${total:.2f}/mo")
-            lines.append(f"Annual: ${total*12:.2f}/yr")
-            await update.effective_message.reply_text("\n".join(lines))
-    except Exception as e:
-        await update.effective_message.reply_text(f"Error: {e}")
+        reply = costs_text(await api_json("GET", f"/api/costs?days={COSTS_DAYS}", "read costs"))
+    except ApiProblem as e:
+        reply = str(e)
+    except (KeyError, TypeError, ValueError):
+        logger.exception("Could not read the costs")
+        reply = "Could not read the APEX API's answer."
+    await update.effective_message.reply_text(reply)
 
 
 @owner_only

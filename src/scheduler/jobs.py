@@ -74,6 +74,11 @@ async def ups_watch() -> None:
     await watch()
 
 
+async def ledger_income() -> None:
+    from src.ledger.sync import sync_all
+    await sync_all()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -137,4 +142,11 @@ JOBS = (
         # A round is a few seconds; one that runs the flow takes minutes (Scribe 2, docker 3,
         # the agent 1 at most), and the rounds behind it wait (one at a time)
         run=ups_watch, timeout_seconds=600, grace_seconds=30, module="core", quiet=True),
+    JobSpec(
+        id="ledger-income", name="Income",
+        description="Reads income from Stripe and Gumroad (read only) for the Costs page and "
+                    "/costs. Does nothing until LEDGER_STRIPE_KEYS or LEDGER_GUMROAD_TOKEN is set.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A first read of a busy account pages through a year of records
+        run=ledger_income, timeout_seconds=900, module="ledger", quiet=True),
 )

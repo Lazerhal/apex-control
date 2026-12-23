@@ -185,7 +185,7 @@ async def test_an_edited_message_adds_nothing_twice(bot, apx, db, text, table):
 
 @pytest.mark.parametrize("text,expected", [
     ("/start", "Commands:"), ("/help", "Commands:"), ("/status", "Portfolio"),
-    ("/projects", "APEX Control"), ("/costs", "Total: $5.00"), ("/idea", "Usage"),
+    ("/projects", "APEX Control"), ("/costs", "Costs: $5.00/mo"), ("/idea", "Usage"),
     ("/project APX", "Stage: planning"), ("/task APX", "No unfinished tasks"), ("/note APX", "no notes"),
     ("/missing APX", "Documents: "), ("/summary APX", "No handoff yet")])
 async def test_an_edited_command_is_answered(bot, apx, text, expected):

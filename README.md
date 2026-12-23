@@ -24,6 +24,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
+- `src/ledger/` — Ledger: income from Stripe and Gumroad, read only, next to costs
 
 ## Scout
 
@@ -113,7 +114,7 @@ note - Add a note: /note KEY text, or /note KEY for the last ones
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
-costs - Cost summary
+costs - Costs and income, last 30 days
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
 approvals - What is waiting for your yes or no
 approve - Approve a request: /approve A-n, optionally with a note
@@ -276,6 +277,44 @@ routing class `plan` ran on a subscription: `cost_usd` is then what the run woul
 price, not money spent, so leave them out when you add up spending. A Claude Code or Grok run that
 was stopped early has no tokens or cost; a Forge Lite one has the tokens up to then.
 Claude Code sessions that a person works in, Forge and Remote Control included, are not logged.
+
+## Income (Ledger)
+
+`src/ledger/` reads each project's income from Stripe and Gumroad every hour (the
+`ledger-income` job) and keeps it in `income_records`, next to what APEX knows about costs. It
+only reads: every call is a GET, and nothing here can create a charge, a refund or a payout.
+
+- **Stripe:** `GET /v1/balance_transactions` for each key in `LEDGER_STRIPE_KEYS`, a list of
+  `KEY=key` pairs (`DCL=rk_live_...,GGD=rk_live_...`): one Stripe account per project. Only
+  restricted keys (`rk_`) are taken, never a secret key (`sk_`). Make one in Stripe (Developers,
+  API keys, Create restricted key) with **Balance transactions: Read** and nothing else. Charges
+  count as sales; refunds, failed refunds, uncaptured amounts and disputes count against them;
+  payouts, transfers and Stripe's own billing fees are skipped. Fee and net are Stripe's own.
+- **Gumroad:** `GET /v2/sales` with `LEDGER_GUMROAD_TOKEN` (an access token with the
+  `view_sales` scope), sent as a header, never in the address. `LEDGER_GUMROAD_PRODUCTS`
+  (`product_id=KEY,...`) says which project each product belongs to; a product not listed is
+  shared income. Gumroad marks a refund or chargeback on the sale with no date of its own, so
+  Ledger dates its refund row like the sale, and removes it if the mark goes. A partial refund
+  has no amount: the sale is counted in full and flagged. Nothing about the buyer is kept.
+
+The first read of each key goes back a year; later reads go back 35 days, so a refund marked on
+an older sale is caught within the Costs page's month. Only US dollars are added up; a record in
+another currency is kept and counted as such. A failed read keeps what was read before, shows on
+the Costs page and in `/costs`, and records a `ledger.income.failed` event once (and
+`ledger.income.recovered` when it reads again). The source's answer is never stored or shown,
+only Ledger's own words, so a key never ends up in the database or a log.
+
+`GET /api/costs` gives each project's `income` (sales, refunds, fees and net in the window) and
+`income_sources` (how each key's last read went, never the key). The Costs page shows them, and
+Austin's `/costs` shows costs and income for the last 30 days.
+
+The keys go into Bitwarden first, then into `.env`, then restart the API. Check them by hand
+(reads the last 7 days, saves nothing, prints no key) and read everything at once:
+
+```sh
+.venv/bin/python -m src.ledger check
+.venv/bin/python -m src.ledger sync
+```
 
 ## Scheduled jobs
 
