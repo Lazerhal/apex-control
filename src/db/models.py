@@ -12,6 +12,7 @@ import enum
 from src.db.base import Base
 from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES, STATUSES as APPROVAL_STATUSES
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
+from src.machine.power_rules import EVENT_KINDS as POWER_EVENT_KINDS, EVENT_SOURCES as POWER_EVENT_SOURCES, STAGES as POWER_STAGES, UPS_SOURCES
 from src.machine.sensors import SOURCES as MACHINE_SOURCES
 
 
@@ -466,11 +467,11 @@ class ControlState(Base):
 
 class GpuPresence(Base):
     """A hold on the GPU work (src/gpu_broker.py), one row per source: "manual" (/gpu in Telegram,
-    or the API) and "morpheus" (the Windows-side agent, later). in_use: batch jobs wait. gaming:
+    or the API), "morpheus" (the Windows-side agent) and "ups" (the safe-shutdown flow). in_use: batch jobs wait. gaming:
     every GPU job waits. A row past its until no longer counts; clearing a hold deletes its row."""
     __tablename__ = "gpu_presence"
     __table_args__ = (
-        CheckConstraint("source IN ('manual', 'morpheus')", name="ck_gpu_presence_source"),
+        CheckConstraint("source IN ('manual', 'morpheus', 'ups')", name="ck_gpu_presence_source"),
         CheckConstraint("level IN ('in_use', 'gaming')", name="ck_gpu_presence_level"),
     )
 
@@ -511,18 +512,63 @@ class MachineStateHistory(Base):
 
 
 class PowerEvent(Base):
+    """One entry in the power event log (src/machine/power.py): the UPS's signal found or lost,
+    mains lost or back, a low battery, and every part of the safe-shutdown flow. With the UPS's
+    figures at that moment where APEX had them. drill: from a simulated power loss."""
     __tablename__ = "power_events"
+    __table_args__ = (
+        CheckConstraint(f"kind IN {sql_list(POWER_EVENT_KINDS)}", name="ck_power_events_kind"),
+        CheckConstraint(f"source IN {sql_list(POWER_EVENT_SOURCES)}", name="ck_power_events_source"),
+        Index("idx_power_events_at", "at"),
+    )
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    event_type = Column(String(30), nullable=False)
-    ups_battery_pct_at_event = Column(Integer)
-    ups_runtime_minutes_at_event = Column(Integer)
-    action_taken = Column(Text)
-    telegram_notified = Column(Boolean, default=False)
-    jobs_paused = Column(Boolean, default=False)
-    shutdown_initiated = Column(Boolean, default=False)
-    resolved_at = Column(DateTime(timezone=True))
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    id = Column(BigInteger, Identity(), primary_key=True)
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    kind = Column(String(30), nullable=False)
+    source = Column(String(20), nullable=False)
+    on_battery = Column(Boolean)
+    charge_pct = Column(Float)
+    runtime_min = Column(Float)
+    detail = Column(Text)
+    drill = Column(Boolean, nullable=False, server_default=text("false"))
+
+
+class PowerState(Base):
+    """Where the UPS watch stands, one row (id 1): the UPS's last reading, the outage going on
+    (if any), its cancel window, and how far the safe-shutdown flow got."""
+    __tablename__ = "power_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_power_state_one_row"),
+        CheckConstraint(f"source IS NULL OR source IN {sql_list((*UPS_SOURCES, 'drill'))}",
+                        name="ck_power_state_source"),
+        CheckConstraint(f"stage IS NULL OR stage IN {sql_list(POWER_STAGES)}",
+                        name="ck_power_state_stage"),
+    )
+
+    id = Column(Integer, primary_key=True, default=1)
+    # The last reading: None while APEX has none
+    source = Column(String(20))
+    on_battery = Column(Boolean)
+    charge_pct = Column(Float)
+    runtime_min = Column(Float)
+    low_battery = Column(Boolean, nullable=False, server_default=text("false"))
+    read_at = Column(DateTime(timezone=True))
+    # Whether readings come in: false once none came for a while (signal_lost was logged)
+    signal = Column(Boolean, nullable=False, server_default=text("false"))
+    # The outage going on: when mains went, and when the cancel window ends (None: no countdown,
+    # as with UPS_SHUTDOWN=false). cancelled_*: Hunter's /ups cancel for this outage
+    outage_started_at = Column(DateTime(timezone=True))
+    due_at = Column(DateTime(timezone=True))
+    cancelled_by = Column(String(100))
+    cancelled_at = Column(DateTime(timezone=True))
+    low_told = Column(Boolean, nullable=False, server_default=text("false"))
+    # The flow: its approval request (machine.ups_shutdown) and how far it got
+    request_id = Column(UUID(as_uuid=True), ForeignKey("approval_requests.id", ondelete="SET NULL"))
+    stage = Column(String(20))
+    stage_at = Column(DateTime(timezone=True))
+    # A simulated power loss (python -m src.machine.power drill) is going on
+    drill = Column(Boolean, nullable=False, server_default=text("false"))
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
 class MachineReading(Base):

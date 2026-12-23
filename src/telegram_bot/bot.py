@@ -78,6 +78,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)\n"
         "/shutdown [reason] — shut the PC down (you approve, then confirm a code)\n"
         "/reboot [reason] — restart the PC (you approve, then confirm a code)\n"
+        "/ups — the UPS, a power outage and the last power events\n"
+        "/ups cancel — stop the safe shutdown after a power loss\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -860,6 +862,97 @@ async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def cmd_reboot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ask_power(update, "reboot")
+
+
+UPS_USAGE = ("Usage:\n/ups — the UPS, the outage going on and the last power events\n"
+             "/ups cancel — stop the safe shutdown for this outage")
+UPS_EVENTS_SHOWN = 5
+UPS_EVENT_WORDS = {
+    "signal_found": "UPS read", "signal_lost": "UPS signal lost", "on_battery": "power lost",
+    "battery_low": "battery low", "on_mains": "power back",
+    "shutdown_scheduled": "shutdown scheduled", "shutdown_cancelled": "shutdown cancelled",
+    "shutdown_filed": "shutdown filed", "shutdown_started": "shutdown started",
+    "step_ok": "step done", "step_failed": "step failed", "shutdown_done": "Windows shutting down",
+    "shutdown_failed": "shutdown failed", "containers_started": "containers started",
+}
+
+
+def ups_reply(state: dict) -> str:
+    settings, now = state["settings"], state["now"]
+    if settings["source"] == "off":
+        lines = ["The UPS isn't watched (UPS_SOURCE=off)."]
+    elif not now.get("signal"):
+        lines = [f"APEX can't read the UPS now ({settings['source']})."]
+    else:
+        power = ("on battery" if now.get("on_battery") else "on mains power"
+                 if now.get("on_battery") is False else "power source unknown")
+        parts = [power]
+        if now.get("charge_pct") is not None:
+            parts.append(f"{now['charge_pct']:.0f}% charged")
+        if now.get("runtime_min") is not None:
+            parts.append(f"about {now['runtime_min']:.0f} minutes of runtime")
+        lines = [f"UPS {', '.join(parts)} ({settings['source']})."]
+    if now.get("drill"):
+        lines.append("A drill (simulated power loss) is running.")
+    if now.get("outage_started_at"):
+        started = datetime.fromisoformat(now["outage_started_at"]).astimezone(local_zone())
+        lines.append(f"Power out since {clock(started)}.")
+        stage = now.get("stage")
+        if stage == "running":
+            lines.append("The safe shutdown is running.")
+        elif stage == "done":
+            lines.append("Windows was asked to shut down.")
+        elif stage == "filed" and now.get("request_key"):
+            lines.append(f"Safe shutdown filed: {now['request_key']}. /ups cancel to stop it.")
+        elif stage == "failed":
+            # Before the cancel: a low battery overrides a cancel, and that flow can fail too
+            lines.append("The safe shutdown didn't finish: APEX is likely paused.")
+        elif now.get("cancelled_at") or stage == "cancelled":
+            lines.append("The safe shutdown is off for this outage, unless the battery gets low.")
+        elif now.get("due_at"):
+            due = datetime.fromisoformat(now["due_at"]).astimezone(local_zone())
+            lines.append(f"APEX shuts down safely at {clock(due)}. /ups cancel to stop it.")
+    if settings["source"] != "off":
+        lines.append(
+            f"Automatic shutdown: on, {settings['cancel_minutes']} minutes to cancel."
+            if settings["shutdown"] else "Automatic shutdown: off (UPS_SHUTDOWN=false).")
+    if state.get("stopped_containers"):
+        lines.append("Waiting to be started again: " + ", ".join(
+            one_line(name, 40) for name in state["stopped_containers"]))
+    events = state.get("events") or []
+    if events:
+        lines.append("Last power events:")
+        for event in events[:UPS_EVENTS_SHOWN]:
+            at = datetime.fromisoformat(event["at"]).astimezone(local_zone())
+            word = UPS_EVENT_WORDS.get(event["kind"], event["kind"])
+            lines.append(f"- {at:%b} {at.day} {clock(at)}: {word}"
+                         + (" (drill)" if event.get("drill") else "")
+                         + (f", {one_line(event['detail'], 120)}" if event.get("detail") else ""))
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_ups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    words = (message.text or "").split()
+    if len(words) > 1 and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if len(words) == 1:
+            state = await api_json("GET", "/api/machine/power", "read the UPS's state")
+            await send_parts(message, ups_reply(state))
+            return
+        if len(words) != 2 or words[1].lower() != "cancel":
+            await message.reply_text(UPS_USAGE)
+            return
+        await api_json("POST", "/api/machine/power/cancel", "cancel the safe shutdown",
+                       owner=True)
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text("Cancelled: APEX won't shut down for this outage, unless the "
+                             "battery gets low. /ups shows where things stand.")
 
 
 async def send_parts(message, text: str) -> None:
@@ -1755,6 +1848,7 @@ COMMANDS = {
     "mode": (cmd_mode, True),
     "shutdown": (cmd_shutdown, True),
     "reboot": (cmd_reboot, True),
+    "ups": (cmd_ups, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")

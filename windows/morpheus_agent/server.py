@@ -1,6 +1,8 @@
 """The agent's door for APEX Core: a small HTTP server on 127.0.0.1 (listen_host, listen_port).
 
-    GET  /health    the agent's version and what it may do (actions.choices)
+    GET  /health    the agent's version, what it may do (actions.choices) and when Windows
+                    booted (power.booted_at: how APEX tells a Windows reboot after its UPS
+                    shutdown from WSL or this agent restarting alone)
     POST /actions   {"action": "power_plan", "value": "balanced", "request": "A-12"}
 
 Every request needs the key in X-Morpheus-Key and must come from an allowed address
@@ -21,7 +23,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import VERSION
+from . import VERSION, power
 from .actions import ALLOWED, POWER, Failed, NotAdded, Refused, Runner, Unsure, check, choices
 from .config import Config
 
@@ -169,7 +171,8 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 return
             if self.path == "/health":
                 return self._answer(200, {"ok": True, "version": VERSION, "actions": ALLOWED,
-                                          "choices": choices(cfg)})
+                                          "choices": choices(cfg),
+                                          "booted_at": power.booted_at()})
             self._record("refused", self.path, reason="unknown path")
             self._answer(404, {"refused": "unknown path"})
 

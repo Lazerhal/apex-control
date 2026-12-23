@@ -7,16 +7,23 @@ lists. check() turns a request into a plan, or refuses it; run() carries a plan 
     fan_config       a config named in fan_control         FanControl.exe -c <file>
     rgb_profile      a profile listed in openrgb           OpenRGB's SDK server: load profile
     ups_status       nothing                               reads the UPS's state (power.py)
+    ups_shutdown     nothing                               shutdown /s /t <ups_shutdown_seconds>,
+                                                           only while Windows itself sees the
+                                                           PC on the UPS's battery
     shutdown         nothing; only with allow_shutdown     shutdown.exe /s /t <delay>
     reboot           nothing; only with allow_reboot       shutdown.exe /r /t <delay>
                      (delay: shutdown_delay_seconds)
 
 Nothing goes through a shell, and nothing APEX sends ends up in a command line: APEX names a
-choice, and the command comes from the settings file. Shutdown and reboot are L3 in APEX (/approve,
-then /confirm with a code) and come only with an APEX approval (server.py); here they are also off
-until Hunter turns them on in the settings file. Windows gives shutdown_delay_seconds of notice,
-so the agent answers and APEX records it before the PC goes down; then Windows closes every
-program, unsaved work included. shutdown /a at the PC cancels it during the notice.
+choice, and the command comes from the settings file. ups_shutdown is the last step of APEX's
+UPS-safe shutdown flow (src/machine/power.py, machine.ups_shutdown): the agent checks the UPS
+itself first, so neither a wrong reading in APEX nor its key alone can shut the PC down on mains.
+
+Shutdown and reboot on request (/shutdown, /reboot) are L3 in APEX (/approve, then /confirm with
+a code) and come only with an APEX approval (server.py); here they are also off until Hunter
+turns them on in the settings file. Windows gives shutdown_delay_seconds of notice, so the agent
+answers and APEX records it before the PC goes down; then Windows closes every program, unsaved
+work included. shutdown /a at the PC cancels it during the notice.
 """
 import os
 import socket
@@ -36,6 +43,7 @@ ALLOWED = {
     "fan_config": "Switch the Fan Control config",
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Report the UPS's state",
+    "ups_shutdown": "Shut Windows down while the PC runs on the UPS's battery",
     "shutdown": "Shut the PC down (after the notice in shutdown_delay_seconds)",
     "reboot": "Restart the PC (after the notice in shutdown_delay_seconds)",
 }
@@ -43,10 +51,12 @@ ALLOWED = {
 POWER = {"shutdown": ("/s", "allow_shutdown"), "reboot": ("/r", "allow_reboot")}
 # Shown by Windows during the notice. Fixed: nothing APEX sends goes into the command line
 # No / in it: nothing in the comment can read as one of shutdown.exe's own switches
-SHUTDOWN_COMMENT = "APEX: Hunter approved this in Austin or on the dashboard."
+REQUEST_COMMENT = "APEX: Hunter approved this in Austin or on the dashboard."
 # shutdown.exe's answer when a shutdown or restart is already on its way
 ALREADY_SCHEDULED = 1190
 COMMAND_SECONDS = 20
+# Shown by Windows during the UPS safe shutdown's notice
+SHUTDOWN_COMMENT = "APEX: safe shutdown after a power loss (UPS on battery)"
 
 
 class Refused(Exception):
@@ -89,6 +99,7 @@ def choices(cfg: Config) -> dict[str, object]:
         "fan_config": sorted(cfg.fan_configs),
         "rgb_profile": list(cfg.openrgb_profiles),
         "ups_status": None,
+        "ups_shutdown": None,
         # Listed only when turned on: APEX files no request the agent would refuse
         **{action: None for action, (_, setting) in POWER.items() if getattr(cfg, setting)},
     }
@@ -133,9 +144,15 @@ def check(cfg: Config, action, value) -> Plan:
         # /d last, as in Microsoft's own example (shutdown /r /t 60 /c "..." /f /d p:4:1). /f
         # is implied by any /t above 0; written out, so no program can hold the shutdown up
         return Plan(action, None, (shutdown_exe(), switch, "/t", str(cfg.shutdown_delay_seconds),
-                                   "/c", SHUTDOWN_COMMENT, "/f", "/d", "p:0:0"))
+                                   "/c", REQUEST_COMMENT, "/f", "/d", "p:0:0"))
     if value is not None:
-        raise Refused("ups_status takes no value")
+        raise Refused(f"{action} takes no value")
+    if action == "ups_shutdown":
+        if not cfg.ups:
+            raise Refused("ups is off in the settings, so the agent doesn't watch the UPS and "
+                          "doesn't shut down for it")
+        return Plan(action, None, ("shutdown", "/s", "/t", str(cfg.ups_shutdown_seconds),
+                                   "/c", SHUTDOWN_COMMENT))
     return Plan(action, None)
 
 
@@ -230,6 +247,16 @@ class Runner:
                 raise Failed(f"shutdown.exe ended with {code}: {out[:200]}")
             # Windows only scheduled it: the agent answers now, well before the PC goes down
             return {"done": True, "in_seconds": self.cfg.shutdown_delay_seconds}
+        if plan.action == "ups_shutdown":
+            # The agent's own look at the UPS decides, not APEX's word
+            state = self.ups()
+            if state is None or state.on_battery is not True:
+                raise Failed("the PC is not on the UPS's battery as Windows sees it, so it is "
+                             "not shut down")
+            code, out = self.command(plan.argv)
+            if code != 0:
+                raise Failed(f"shutdown ended with {code}: {out[:200]}")
+            return {"done": True, "seconds": int(plan.argv[3]), "ups": state.as_dict()}
         state = self.ups()
         return {"done": True, "ups": state.as_dict() if state else None}
 

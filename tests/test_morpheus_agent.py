@@ -11,6 +11,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -368,10 +369,13 @@ def test_shutdown_and_reboot_are_off_unless_the_settings_turn_them_on(tmp_path):
     plan = actions.check(on, "shutdown", None)
     assert plan.argv[0].lower().endswith(r"system32\shutdown.exe") or plan.argv[0].endswith(
         "System32/shutdown.exe")
-    assert plan.argv[1:] == ("/s", "/t", "120", "/c", actions.SHUTDOWN_COMMENT, "/f", "/d",
+    assert plan.argv[1:] == ("/s", "/t", "120", "/c", actions.REQUEST_COMMENT, "/f", "/d",
                              "p:0:0")
-    # The comment holds nothing shutdown.exe could take for a switch (/a would abort)
-    assert "/" not in actions.SHUTDOWN_COMMENT and "-" not in actions.SHUTDOWN_COMMENT
+    # The comments hold nothing shutdown.exe could take for a switch (/a would abort), and the
+    # UPS's own shutdown keeps its own
+    for comment in (actions.REQUEST_COMMENT, actions.SHUTDOWN_COMMENT):
+        assert "/" not in comment and "-" not in comment
+    assert actions.REQUEST_COMMENT != actions.SHUTDOWN_COMMENT
     with pytest.raises(actions.Refused, match="allow_reboot"):
         actions.check(on, "reboot", None)
     with pytest.raises(actions.Refused, match="takes no value"):
@@ -637,6 +641,14 @@ def test_health_lists_what_apex_may_ask_for(served):
     assert status == 200 and body["ok"] is True
     assert set(body["actions"]) == set(actions.ALLOWED)
     assert body["choices"]["rgb_profile"] == ["Normal", "Off"]
+    # When Windows booted (None off Windows): APEX's sign that Windows itself came back after
+    # a UPS shutdown
+    assert "booted_at" in body and body["booted_at"] == power.booted_at()
+
+
+def test_windows_boot_time_is_now_less_the_uptime():
+    now = datetime(2026, 12, 23, 2, 0, 0, 500000, tzinfo=timezone.utc)
+    assert power.booted_at(uptime_ms=90 * 60 * 1000, now=now) == "2026-12-23T00:30:00+00:00"
 
 
 @pytest.mark.parametrize("key", [None, "wrong", KEY[:-1]])

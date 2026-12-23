@@ -573,7 +573,10 @@ def test_the_actions_job_is_scheduled():
 
 def test_apex_s_list_is_the_agent_s_list():
     from windows.morpheus_agent.actions import ALLOWED
-    # Shutdown and restart are their own types (machine.shutdown, machine.reboot), never
-    # machine.control actions
-    assert set(morpheus.ACTIONS) | set(morpheus.POWER_ACTIONS) == set(ALLOWED)
+    # Shutdown and restart are their own types (machine.shutdown, machine.reboot), and the UPS
+    # flow's shutdown is never one that can be asked for by hand: neither is machine.control's
+    assert set(morpheus.ACTIONS) | set(morpheus.POWER_ACTIONS) | set(morpheus.FLOW_ACTIONS) \
+        == set(ALLOWED)
     assert not set(morpheus.ACTIONS) & set(morpheus.POWER_ACTIONS)
+    assert not set(morpheus.ACTIONS) & set(morpheus.FLOW_ACTIONS)
+    assert not set(morpheus.POWER_ACTIONS) & set(morpheus.FLOW_ACTIONS)
