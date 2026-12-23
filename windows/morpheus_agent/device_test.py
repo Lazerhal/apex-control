@@ -277,6 +277,20 @@ def yes_no(ask: Callable[[str], str], question: str, allow_skip: bool = False) -
             return None
 
 
+def save_partial(out: Path, checks: list, why: str) -> bool:
+    """The answers given before the test stopped, with no PASS or FAIL: only what was seen.
+    Returns whether a file was written."""
+    if not checks:
+        return False
+    try:
+        out.write_text(json.dumps({"passed": None, "incomplete": True, "error": why,
+                                   "checks": checks}, indent=2), encoding="utf-8")
+    except OSError:
+        return False
+    print(f"The answers so far are in {out.resolve()}")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="py -3.12 -m morpheus_agent.device_test",
@@ -304,17 +318,12 @@ def main(argv: list[str] | None = None) -> int:
         # A dropped connection or an answer cut short is the test not running, not a FAIL
         why = str(e) if isinstance(e, Failed) else f"OpenRGB stopped answering ({type(e).__name__})"
         print(f"\nThe test couldn't run: {why}")
-        if checks:
-            # The answers given before it stopped are kept: no PASS or FAIL, only what was seen
-            try:
-                out.write_text(json.dumps({"passed": None, "incomplete": True, "error": why,
-                                           "checks": checks}, indent=2), encoding="utf-8")
-                print(f"The answers so far are in {out.resolve()}")
-            except OSError:
-                pass
+        save_partial(out, checks, why)
         return 2
     except (KeyboardInterrupt, EOFError):
-        print("\nStopped. Nothing was written.")
+        print("\nStopped.")
+        if not save_partial(out, checks, "stopped by hand"):
+            print("Nothing was written.")
         return 130
     finally:
         if client is not None:

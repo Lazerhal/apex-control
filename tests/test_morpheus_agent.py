@@ -385,6 +385,24 @@ def test_a_fan_config_switches_only_the_fan_control_already_running(cfg):
         actions.check(cfg, "fan_config", "quiet")) == {"done": True}
 
 
+def test_only_a_fan_control_at_a_desktop_counts():
+    listing = ('"System Idle Process","0","Services","0","8 K"\r\n'
+               '"FanControl.exe","4120","Services","0","90,112 K"\r\n'
+               '"explorer.exe","5016","Console","1","120,004 K"\r\n')
+    # The copy in session 0 (the service's own) is left out, and names are lower case
+    assert actions.desktop_programs(listing) == {"explorer.exe"}
+    assert actions.desktop_programs(listing.replace('","4120","Services","0"',
+                                                    '","4120","Console","1"')) == {
+        "fancontrol.exe", "explorer.exe"}
+
+
+def test_a_hand_over_with_no_fan_control_left_is_no_switch(cfg):
+    seen = iter([{"fancontrol.exe"}, {"explorer.exe"}])
+    runner = actions.Runner(cfg, start=lambda argv: (0, ""), running=lambda: next(seen))
+    with pytest.raises(actions.Failed, match="isn't running at your desktop any more"):
+        runner.run(actions.check(cfg, "fan_config", "quiet"))
+
+
 def test_a_launch_that_keeps_running_is_stopped():
     started = time.monotonic()
     code, note = actions.start_command((sys.executable, "-c", "import time; time.sleep(30)"),

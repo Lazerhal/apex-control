@@ -212,6 +212,11 @@ class Runner:
                                 "desktop" if gone else ""))
             if code != 0:
                 raise Failed(f"Fan Control ended with {code}")
+            # Handed over and ended: the desktop copy must still be there to have taken it
+            after = self.running()
+            if after is not None and PureWindowsPath(plan.argv[0]).name.lower() not in after:
+                raise Failed("Fan Control isn't running at your desktop any more, so the config "
+                             "can't have been switched: start it again")
             return {"done": True}
         if plan.action == "rgb_profile":
             self.openrgb(plan.value)
@@ -231,10 +236,29 @@ class Runner:
 
 
 def _running_programs() -> set[str] | None:
-    """The programs running now (presence.py's tasklist), imported here: presence imports this
-    module."""
-    from .presence import running_programs
-    return running_programs()
+    """The programs running at someone's desktop now, lower case: session 0 (services, and any
+    copy this agent started there) left out, so a hidden Fan Control never counts as the one at
+    Hunter's desktop. None when tasklist failed; nothing off Windows."""
+    if sys.platform != "win32":
+        return set()
+    try:
+        done = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                              timeout=COMMAND_SECONDS, shell=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    return desktop_programs(decode_output(done.stdout or b""))
+
+
+def desktop_programs(text: str) -> set[str]:
+    """The image names in tasklist's CSV (image, PID, session name, session number, memory)
+    outside session 0, lower case."""
+    import csv
+    import io
+    return {row[0].strip().lower() for row in csv.reader(io.StringIO(text))
+            if len(row) >= 4 and row[0].strip() and row[3].strip() != "0"}
 
 
 # ── OpenRGB's SDK server (Settings > SDK Server in OpenRGB, port 6742) ──

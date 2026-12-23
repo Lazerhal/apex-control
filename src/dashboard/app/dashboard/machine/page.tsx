@@ -178,7 +178,10 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
                 <div key={mode.name} style={{ ...card, borderColor: current ? 'var(--accent)' : 'var(--border)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
                     <span style={{ flex: 1, fontSize: '13px', fontWeight: 600 }}>{mode.label}</span>
-                    <button onClick={() => ask(mode)} disabled={asking !== null} style={{ ...smallButton, cursor: asking ? 'wait' : 'pointer' }}>
+                    {/* While Morpheus isn't answering, a switch can't be filed (the API's 503) */}
+                    <button onClick={() => ask(mode)} disabled={asking !== null || !state.agent_reachable}
+                      title={state.agent_reachable ? undefined : 'Morpheus isn\u2019t answering'}
+                      style={{ ...smallButton, cursor: asking ? 'wait' : state.agent_reachable ? 'pointer' : 'not-allowed' }}>
                       {asking === mode.name ? 'Asking...' : 'Switch'}
                     </button>
                   </div>

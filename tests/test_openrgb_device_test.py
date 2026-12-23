@@ -210,6 +210,23 @@ def test_a_run_cut_short_keeps_the_answers_so_far(tmp_path, monkeypatch, capsys)
     assert "answers so far" in capsys.readouterr().out
 
 
+def test_stopping_by_hand_keeps_the_answers_so_far(tmp_path, monkeypatch):
+    fake = FakeOpenRgb(devices=DEVICES)
+    answers = iter(["y"])
+
+    def answer(question):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise KeyboardInterrupt from None
+    monkeypatch.setattr("builtins.input", answer)
+    out = tmp_path / "r.json"
+    assert dt.main(["--port", str(fake.port), "--out", str(out)]) == 130
+    saved = json.loads(out.read_text())
+    assert saved["incomplete"] is True and saved["error"] == "stopped by hand"
+    assert [c["lit"] for c in saved["checks"]] == [True]
+
+
 def test_nothing_to_put_back_when_openrgb_never_answered(tmp_path, capsys):
     closed = socket.create_server(("127.0.0.1", 0))
     port = closed.getsockname()[1]
