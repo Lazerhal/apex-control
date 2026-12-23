@@ -171,8 +171,10 @@ async def commit_ci(repo: str, sha: str) -> str:
     total = 0
     complete = False
     for page in range(1, CHECK_RUNS_PAGES + 1):
-        answer = await gh_api(f"repos/{repo}/commits/{sha}/check-runs"
-                              f"?per_page={CHECK_RUNS_PAGE}&page={page}") or {}
+        # filter=latest (GitHub's default, said here): only the newest run of each check, so a
+        # failed attempt that a re-run passed doesn't count
+        answer = await gh_api(f"repos/{repo}/commits/{sha}/check-runs?filter=latest"
+                              f"&per_page={CHECK_RUNS_PAGE}&page={page}") or {}
         batch = answer.get("check_runs") or []
         runs.extend(batch)
         total = max(total, answer.get("total_count") or 0)
@@ -421,16 +423,18 @@ async def run_job() -> None:
     async with AsyncSessionLocal() as db:
         counts = await ingest(db)
     if all_failed(counts):
-        raise GitHubError(f"None of the {counts['failed']} GitHub repos could be read; "
+        left = f" ({counts['left']} more not tried)" if counts.get("left") else ""
+        raise GitHubError(f"None of the {counts['failed']} GitHub repos tried could be read{left}; "
                           "see the Integrations page.")
     if counts["failed"]:
         logger.info("GitHub ingestor: %s", counts)
 
 
 def all_failed(counts: dict) -> bool:
-    """Every tracked repo was tried and none could be read. A run that stopped at its time
-    limit with some not tried is not that."""
-    return bool(counts["failed"]) and not counts["ok"] and not counts.get("left")
+    """No repo could be read: every one tried failed. That holds also when the run's time limit
+    left some untried, since slow failures (gh hanging until GH_TIMEOUT) are what use the time
+    up; one good read is enough to say gh itself works."""
+    return bool(counts["failed"]) and not counts["ok"]
 
 
 async def _main() -> None:

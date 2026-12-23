@@ -126,7 +126,10 @@ def test_all_failed():
     assert gi.all_failed({"ok": 0, "failed": 2})
     assert not gi.all_failed({"ok": 1, "failed": 2})
     assert not gi.all_failed({"ok": 0, "failed": 0})
-    assert not gi.all_failed({"ok": 0, "failed": 2, "left": 3})  # some never tried
+    # Some never tried, but every one tried failed: gh is likely down (slow failures use the
+    # run's time up)
+    assert gi.all_failed({"ok": 0, "failed": 2, "left": 3})
+    assert not gi.all_failed({"ok": 1, "failed": 0, "left": 3})
 
 
 # ── gh ────────────────────────────────────────────────────────────

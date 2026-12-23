@@ -557,8 +557,8 @@ with the saved gh login.
 
 It only reads, with `gh api` and the gh login of the user APEX runs as (the login the Grok reviews
 use; `GH_CONFIG_DIR` picks another). No token of its own. A private repo shows only if that login
-can see it. The job fails (and the supervisor says so) only when every repo was tried and none
-could be read, which usually means gh itself: `gh auth status` as that user. `GITHUB_INGEST=false` turns it off.
+can see it. The job fails (and the supervisor says so) only when no repo it tried could be read,
+which usually means gh itself: `gh auth status` as that user. `GITHUB_INGEST=false` turns it off.
 To read once without waiting:
 
 ```sh
