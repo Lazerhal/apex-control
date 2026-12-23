@@ -67,6 +67,12 @@ class Unsure(Exception):
     APEX counts it neither way."""
 
 
+class NotAdded(Exception):
+    """Allowed, but Windows already had a shutdown or restart on its way, so this call
+    scheduled nothing. Known not done: kept as such, never run again, and APEX counts it
+    neither way."""
+
+
 @dataclass(frozen=True)
 class Plan:
     action: str
@@ -215,11 +221,11 @@ class Runner:
                 # Windows may have scheduled it all the same: not a failure that counts
                 raise Unsure(f"{e}, so the {plan.action} may or may not be scheduled") from None
             if code == ALREADY_SCHEDULED:
-                # Not this action's failure: the PC goes down anyway. Unsure, so APEX keeps the
-                # type's level and this approval is never run again
-                raise Unsure(f"a shutdown or restart was already on its way on this PC, so this "
-                             f"{plan.action} wasn't added to it (shutdown /a at the PC cancels the "
-                             "one on its way)")
+                # Not this action's failure, and nothing was scheduled by this call: APEX keeps
+                # the type's level, says plainly that it wasn't added, and doesn't send it again
+                raise NotAdded(f"a shutdown or restart was already on its way on this PC, so "
+                               f"this {plan.action} wasn't added to it (shutdown /a at the PC "
+                               "cancels the one on its way)")
             if code != 0:
                 raise Failed(f"shutdown.exe ended with {code}: {out[:200]}")
             # Windows only scheduled it: the agent answers now, well before the PC goes down

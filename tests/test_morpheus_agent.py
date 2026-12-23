@@ -401,8 +401,8 @@ def test_a_shutdown_is_scheduled_and_answered_before_the_pc_goes_down(tmp_path):
     runner = actions.Runner(cfg, command=commands)
     assert runner.run(actions.check(cfg, "reboot", None)) == {"done": True, "in_seconds": 60}
     assert commands.ran[0][1:3] == ("/r", "/t")
-    # Another one already scheduled is not this one's failure: unsure, so APEX keeps the level
-    with pytest.raises(actions.Unsure, match="already on its way"):
+    # Another one already scheduled is not this one's failure, and this one wasn't added
+    with pytest.raises(actions.NotAdded, match="wasn't added"):
         actions.Runner(cfg, command=Commands(code=actions.ALREADY_SCHEDULED)).run(
             actions.check(cfg, "shutdown", None))
     with pytest.raises(actions.Failed, match="shutdown.exe ended with 5"):
@@ -434,6 +434,20 @@ def test_a_real_shutdown_exe_timeout_reaches_the_runner_as_unsure(tmp_path, monk
     # Through run_command itself, a timeout is still a Failed for every other action
     with pytest.raises(actions.TimedOut):
         actions.run_command(("powercfg", "/list"))
+
+
+def test_a_shutdown_windows_already_had_answers_not_added_and_is_never_run_again(power_served):
+    send, log, commands = power_served
+    commands.code = actions.ALREADY_SCHEDULED
+    body = {"action": "reboot", "request": "A-6"}
+    status, answer = send("POST", "/actions", body)
+    assert status == 409 and answer["not_added"] is True and "wasn't added" in answer["refused"]
+    assert log[-1]["outcome"] == "not_added"
+    # A repeat gets the same answer, never a second shutdown.exe that could then add it
+    commands.code = 0
+    status, again = send("POST", "/actions", body)
+    assert status == 409 and again["not_added"] is True and again["repeated"] is True
+    assert len(commands.ran) == 1
 
 
 def test_an_unsure_shutdown_answers_500_and_is_never_run_again(power_served):

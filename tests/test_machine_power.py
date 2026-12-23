@@ -22,7 +22,7 @@ class PowerAgent(ModesAgent):
     def __init__(self):
         super().__init__()
         self.choices = dict(POWER_CHOICES)
-        self.failed = self.unsure = None
+        self.failed = self.unsure = self.not_added = None
         self.repeated = False
         self.on_health = None  # called on each /health: a slow answer, say
 
@@ -42,6 +42,11 @@ class PowerAgent(ModesAgent):
             # 500: shutdown.exe never answered, so nobody knows (Unsure in actions.py)
             return httpx.Response(500, json={"failed": "shutdown.exe did not finish in 20 "
                                                        "seconds, so it may or may not be scheduled"})
+        if action == self.not_added:
+            # 409 with not_added: Windows already had one on its way (NotAdded in actions.py)
+            return httpx.Response(409, json={"refused": "a shutdown or restart was already on its "
+                                                        f"way on this PC, so this {action} wasn't "
+                                                        "added to it", "not_added": True})
         if action in ("shutdown", "reboot"):
             return httpx.Response(200, json={"action": action, "value": None, "done": True,
                                              "in_seconds": 60,
@@ -85,8 +90,10 @@ async def file(client, action="shutdown", **extra):
 def test_shutdown_and_restart_are_l3_and_never_move_up():
     for kind in (morpheus.SHUTDOWN_KIND, morpheus.REBOOT_KIND):
         assert rules.table_level(kind) == "L3" and rules.is_fixed(kind)
-        # Asked for at a level that asks less of Hunter, it stays L3, with its code
-        assert rules.level_for("L3", "L2") == rules.level_for("L3", "L4") == "L3"
+        # Asked for at a level that asks less of Hunter, it stays L3, with its code (a request
+        # filed at L2 is checked below, in test_filed_by_the_generic_route_as_its_own_type_it_runs)
+        base = rules.table_level(kind)
+        assert rules.level_for(base, "L2") == rules.level_for(base, "L4") == "L3"
     assert set(MachinePowerIn.model_fields["action"].annotation.__args__) == set(
         morpheus.POWER.values())
 
@@ -232,6 +239,22 @@ async def test_an_answer_that_may_not_be_true_is_not_counted(client, agent, db, 
     assert any("shutdown.exe did not finish in 20 seconds" in m for m in told)
 
 
+async def test_one_windows_already_had_is_told_as_not_added_and_not_counted(client, agent, db,
+                                                                          told):
+    agent.not_added = "reboot"
+    filed = await file(client, "reboot")
+    await approve_and_confirm(client, filed["key"])
+    assert (await carry_out())["failed"] == 1
+    assert await db.fetchval("select level from action_levels where type = 'machine.reboot'") \
+        in (None, "L3")
+    said = [m for m in told if filed["key"] in m]
+    assert len(said) == 1 and "wasn't done" in said[0] and "wasn't added" in said[0]
+    assert "may or may not" not in said[0]
+    # Not sent again in a later round
+    assert (await carry_out()) == {"ok": 0, "failed": 0, "waiting": 0}
+    assert agent.posted().count(("reboot", None)) == 1
+
+
 async def test_a_repeated_answer_gives_no_new_countdown(client, agent, told):
     agent.repeated = True
     filed = await file(client)
@@ -315,14 +338,18 @@ async def test_from_the_generic_route_only_its_own_action_runs(client, agent, db
     assert agent.posted() == []
 
 
-async def test_filed_by_the_generic_route_as_its_own_type_it_runs(client, agent):
+@pytest.mark.parametrize("kind,action", [("machine.shutdown", "shutdown"),
+                                         ("machine.reboot", "reboot")])
+@pytest.mark.parametrize("asked", ["L2", "L4"])
+async def test_filed_by_the_generic_route_as_its_own_type_it_runs(client, agent, kind, action,
+                                                                  asked):
     res = await client.post("/api/approvals", json={
-        "type": "machine.reboot", "title": "Restart", "description": "Restart",
-        "requested_by": "test", "proposed_action": {"action": "reboot"}, "max_level": "L2"})
-    assert res.json()["level"] == "L3"  # never less
+        "type": kind, "title": "Power", "description": "Power",
+        "requested_by": "test", "proposed_action": {"action": action}, "max_level": asked})
+    assert res.json()["level"] == "L3"  # never less of Hunter, with its code
     await approve_and_confirm(client, res.json()["key"])
     assert (await carry_out())["ok"] == 1
-    assert agent.posted() == [("reboot", None)]
+    assert agent.posted() == [(action, None)]
 
 
 async def test_it_waits_behind_a_mode_approved_before_it(client, agent):

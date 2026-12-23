@@ -92,6 +92,11 @@ class AgentUnsure(AgentRefused):
     (its 409): it won't run it again, and nobody knows whether it happened."""
 
 
+class AgentNotAdded(AgentUnsure):
+    """A shutdown or restart the agent didn't add, because Windows already had one on its way
+    (its 409 with not_added): known not done, not counted, and not sent again."""
+
+
 def configured() -> bool:
     return bool(get_settings().apex_morpheus_key)
 
@@ -136,6 +141,8 @@ async def call(method: str, path: str, body: dict | None = None,
         # Busy with another action, or not ready: not this action's failure, so try again
         raise AgentError(f"Morpheus is busy: {why}")
     if status_code in UNSURE_STATUSES:
+        if status_code == 409 and data.get("not_added") is True:
+            raise AgentNotAdded(why)
         raise AgentUnsure(f"Morpheus: {why}")
     if status_code in REFUSED_STATUSES:
         raise AgentRefused(f"Morpheus: {why}")
@@ -487,6 +494,12 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)
         return None
+    except AgentNotAdded as e:
+        logger.warning("%s not added: %s", name, e)
+        return await _record(db, request_id, "failed", counts=False, note=(
+            f"{name} ({req.title}) wasn't done: {e}. It isn't counted against the type, and "
+            "APEX won't send it again. File it again if you still want it once that one is done "
+            "or cancelled."))
     except AgentUnsure as e:
         logger.warning("%s: %s", name, e)
         return await _record(db, request_id, "failed", counts=False, note=(
