@@ -94,7 +94,9 @@ def note(read: Read, year_back: bool = True) -> str | None:
         parts.append("the year back is not all read yet: the next run goes on with it")
     if read.later_error:
         again = "" if "tries again" in read.later_error else ": the next run tries again"
-        parts.append(f"reading on into the year back failed ({read.later_error}){again}")
+        what = ("going on from where the last recent read stopped" if read.later_recent
+                else "reading on into the year back")
+        parts.append(f"{what} failed ({read.later_error}){again}")
     if read.recent_cut_short:
         parts.append("it stopped at its time or page limit before the oldest of its recent "
                      "records")
@@ -137,11 +139,32 @@ class Window:
     until: datetime | None = None
     year_back: bool = False
     cursor: str | None = None  # go on from this page of the same window
+    # A recent read going on from the page where an earlier one was cut short
+    resumes_recent: bool = False
 
     @property
     def going_on(self) -> bool:
         """A year-back read that goes on from where an earlier one stopped."""
         return self.year_back and (self.until is not None or self.cursor is not None)
+
+
+def _when(value) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return at if at is not None and at.tzinfo is not None else None
+
+
+def _recent_resume(state: IncomeSource | None) -> tuple[Window, datetime] | None:
+    """Where a recent read cut short stopped, and when that read started, if readable."""
+    saved = state.recent_resume if state is not None else None
+    if not isinstance(saved, dict) or not isinstance(saved.get("cursor"), str):
+        return None
+    since, started = _when(saved.get("since")), _when(saved.get("started"))
+    if since is None or started is None:
+        return None
+    return Window(since, cursor=saved["cursor"], resumes_recent=True), started
 
 
 def _resume(state: IncomeSource | None) -> Window | None:
@@ -169,19 +192,22 @@ def failed(state: IncomeSource | None) -> str | None:
 
 async def _save_state(session, account: Account, now: datetime, *, ok: bool,
                       error: str | None, read: int | None = None,
-                      long_read: Read | None = None,
-                      long_window: Window | None = None,
+                      plan: "Plan | None" = None,
                       newest_whole: bool = False) -> IncomeSource:
     """Notes how a read went; returns the state as it was before, detached from the session.
-    long_read: the year-back read, if this run made one, and long_window what it read (also
-    when it failed). Whole, it finishes the backfill; cut short, it notes how far back it got
-    and the page it stopped at, and the next run goes on from there."""
+    plan.long_read: the year-back read, if this run made one, and plan.long_window what it
+    read (also when it failed). Whole, it finishes the backfill; cut short, it notes how far
+    back it got and the page it stopped at, and the next run goes on from there. A recent
+    read cut short leaves its page in plan.recent_resume the same way."""
+    plan = plan or Plan()
+    long_read, long_window = plan.long_read, plan.long_window
     state = await _locked_state(session, account)
     before = IncomeSource(last_run_at=state.last_run_at, last_ok_at=state.last_ok_at,
                           last_error=state.last_error)
     state.last_run_at, state.last_error = now, error
     if ok:
         state.last_ok_at, state.last_read = now, read
+        state.recent_resume = plan.recent_resume
         if newest_whole:
             state.read_through = now
         if long_read is not None and not long_read.truncated:
@@ -266,46 +292,65 @@ def _windows(account: Account, state: IncomeSource | None, now: datetime) -> lis
     """What to read this time. The recent read goes back its source's lookback, or further, to
     a day before the last read that got everything to the newest record: a PC off for a week,
     or a recent read cut short, leaves no gap."""
+    year_ago = now - timedelta(days=BACKFILL_DAYS)
     since = now - timedelta(days=LOOKBACK_DAYS[account.source])
     if state is not None and state.read_through is not None:
-        since = max(now - timedelta(days=BACKFILL_DAYS),
-                    min(since, state.read_through - timedelta(days=1)))
-    recent = Window(since)
+        since = max(year_ago, min(since, state.read_through - timedelta(days=1)))
+    if (cut_short := _recent_resume(state)) is not None:
+        # The last recent read was cut short: the records since it started, then on from
+        # the page it stopped at, so its window is read whole however full it is
+        resume, started = cut_short
+        recent = [Window(max(year_ago, started - timedelta(days=1))), resume]
+    else:
+        recent = [Window(since)]
     if state is not None and state.backfilled_at:
-        return [recent]
+        return recent
     if (resume := _resume(state)) is not None:
         # Still reading back: the new records, then on from the page the last long read
         # stopped at
-        return [recent, resume]
+        return [*recent, resume]
     if state is not None and state.backfill_until:
         # The same, from the day the last long read got to
-        return [recent, Window(now - timedelta(days=BACKFILL_DAYS), state.backfill_until, True)]
-    return [Window(now - timedelta(days=BACKFILL_DAYS), year_back=True)]
+        return [*recent, Window(year_ago, state.backfill_until, True)]
+    return [Window(year_ago, year_back=True)]
 
 
-async def _read(account: Account, client, windows: list[Window],
-                deadline) -> tuple[Read, Read | None, Window | None]:
-    """Every window read, as one Read, and the year-back one on its own with the window it
-    read (that window also when its read failed; None when none was tried)."""
-    merged, long_read, long_window = Read(records=[]), None, None
+@dataclass
+class Plan:
+    """What a run's reads leave for the next run, besides the records."""
+    long_read: Read | None = None
+    long_window: Window | None = None  # also when its read failed; None when none was tried
+    recent_resume: dict | None = None  # where a recent read cut short stopped
+
+
+async def _read(account: Account, client, windows: list[Window], deadline,
+                now: datetime) -> tuple[Read, Plan]:
+    """Every window read, as one Read, and what is left for the next run."""
+    merged, plan = Read(records=[]), Plan()
     seen = set()
+    budget = None if deadline is None else deadline - time.monotonic()
+    recent_whole = True
     for window in windows:
         # The year-back read goes on only with time to get past where it stopped: with less
         # left it waits for the next run rather than read a page or two from the same place
-        if window.going_on and deadline is not None \
-                and deadline - time.monotonic() < LONG_READ_MIN_SECONDS:
+        if window.going_on and deadline is not None and deadline - time.monotonic() \
+                < min(LONG_READ_MIN_SECONDS, budget / 2):
             merged.year_back_waits = True
             continue
+        if window.resumes_recent and plan.recent_resume is not None:
+            continue  # the new records were cut short too: their place covers this one's
         if window.year_back:
-            long_window = window
+            plan.long_window = window
         try:
             part = await account.read(client, window.since, until=window.until,
                                       deadline=deadline, cursor=window.cursor)
         except ReadError as e:
-            if not window.going_on:
+            if not (window.going_on or window.resumes_recent):
                 raise
-            # The new records just read are still saved; the year back is tried next time
-            merged.later_error = str(e)
+            # The new records just read are still saved; the rest is tried next time (a
+            # recent read from its start, as its stored page failed)
+            merged.later_error, merged.later_recent = str(e), window.resumes_recent
+            recent_whole = recent_whole and not window.resumes_recent
             continue
         # Windows can overlap: a sale read again stands as this read found it, so a refund
         # row from the earlier read never stays beside a dispute row from this one
@@ -315,17 +360,26 @@ async def _read(account: Account, client, windows: list[Window],
         merged.skipped += part.skipped
         seen |= part.sales_seen
         if window.year_back:
-            long_read = part
+            plan.long_read = part
             merged.truncated = part.truncated
             # The first year-back read starts at the newest record: whatever it did not get is
             # the backfill's to read, not the recent read's
-            merged.newest_whole = merged.newest_whole or (window.until is None
-                                                          and window.cursor is None)
-        else:
-            merged.recent_cut_short = part.truncated
-            merged.newest_whole = not part.truncated
+            if window.until is None and window.cursor is None:
+                merged.newest_whole = True
+            continue
+        merged.recent_cut_short = merged.recent_cut_short or part.truncated
+        if part.truncated:
+            recent_whole = False
+            # The next run reads the records since this run started, then goes on from this
+            # page down to the oldest start of the window being read
+            oldest = min(w.since for w in windows if not w.year_back)
+            plan.recent_resume = {"since": oldest.isoformat(), "cursor": part.cursor,
+                                  "started": now.isoformat()} if part.cursor else None
+    if any(not w.year_back for w in windows):
+        merged.newest_whole = recent_whole and plan.recent_resume is None \
+            and not merged.recent_cut_short
     merged.sales_seen = frozenset(seen)
-    return merged, long_read, long_window
+    return merged, plan
 
 
 async def sync_account(account: Account, client: httpx.AsyncClient, session_factory=None,
@@ -334,9 +388,9 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
     sessions = _sessions(session_factory)
     async with sessions() as session:
         windows = _windows(account, await _state(session, account), now)
-    outcome, long_read, long_window = Outcome(account), None, None
+    outcome, plan = Outcome(account), None
     try:
-        read, long_read, long_window = await _read(account, client, windows, deadline)
+        read, plan = await _read(account, client, windows, deadline, now)
     except ReadError as e:
         outcome.ok, outcome.error = False, str(e)[:MAX_NOTE]
     except Exception as e:  # a bug in a reader must not stop the other accounts
@@ -352,7 +406,7 @@ async def sync_account(account: Account, client: httpx.AsyncClient, session_fact
                 await _remap(session, account)
             before = failed(await _save_state(
                 session, account, now, ok=outcome.ok, error=outcome.error, read=outcome.read,
-                long_read=long_read, long_window=long_window,
+                plan=plan,
                 newest_whole=outcome.ok and read.newest_whole))
     # Told once a failure starts or changes, and once it ends
     if not outcome.ok and outcome.error != before:
@@ -376,11 +430,17 @@ async def sync_all(session_factory=None, client: httpx.AsyncClient | None = None
         return []
     own = client is None
     client = client or new_client()
-    # Every account's reads stop paging once the run has used RUN_BUDGET_SECONDS, so the job
-    # saves what it read before its own time limit; a long read goes on next time
-    deadline = time.monotonic() + RUN_BUDGET_SECONDS
+    # The run's reads stop paging once it has used RUN_BUDGET_SECONDS, so the job saves what
+    # it read before its own time limit; a long read goes on next time. Each account gets an
+    # even share of what is left, so a busy first key never leaves the others a page each
+    end = time.monotonic() + RUN_BUDGET_SECONDS
+    outcomes = []
     try:
-        return [await sync_account(a, client, session_factory, now, deadline) for a in found]
+        for n, account in enumerate(found):
+            share = max(0.0, end - time.monotonic()) / (len(found) - n)
+            outcomes.append(await sync_account(account, client, session_factory, now,
+                                               time.monotonic() + share))
+        return outcomes
     finally:
         if own:
             await client.aclose()

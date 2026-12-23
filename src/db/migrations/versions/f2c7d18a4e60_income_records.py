@@ -69,6 +69,7 @@ def upgrade() -> None:
         sa.Column('backfill_until', sa.DateTime(timezone=True), nullable=True),
         sa.Column('backfill_resume', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column('read_through', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('recent_resume', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.CheckConstraint(f"source IN {_in(SOURCES)}", name='ck_income_sources_source'),
         sa.PrimaryKeyConstraint('source', 'account'),
     )

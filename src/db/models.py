@@ -726,6 +726,10 @@ class IncomeSource(Base):
     # When a read last got everything from its window to the newest record: the next recent
     # read goes back to there (a day before), however long the PC was off
     read_through = Column(DateTime(timezone=True))
+    # A recent read cut short: {"since", "cursor", "started"}, its window's start, the page it
+    # stopped at and when it started. The next run reads what came in since, then goes on from
+    # that page
+    recent_resume = Column(JSONB(none_as_null=True))
 
     __table_args__ = (
         CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_sources_source"),

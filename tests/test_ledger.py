@@ -6,6 +6,7 @@ No test reaches Stripe or Gumroad: every answer comes from httpx.MockTransport.
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -339,17 +340,63 @@ async def test_a_pc_off_for_weeks_reads_back_to_its_last_whole_read(keys, client
     [outcome] = await run_sync(source, later)
     assert source.requests[0].url.params["created[gte]"] == str(
         int((NOW - timedelta(days=1)).timestamp()))
-    # That read was cut short: the next one goes back as far again, so nothing is skipped
+    # That read was cut short: it keeps its page, and read_through stays where it was
     assert outcome.ok and "before the oldest of its recent records" in outcome.error
-    assert (await db.fetchrow("select read_through from income_sources"))["read_through"] == NOW
+    state = await db.fetchrow("select read_through, recent_resume from income_sources")
+    assert state["read_through"] == NOW
+    assert json.loads(state["recent_resume"]) == {
+        "since": (NOW - timedelta(days=1)).isoformat(), "cursor": "txn_0001",
+        "started": later.isoformat()}
+    # The next run reads what came in since that read started, then goes on from its page,
+    # not from the newest page again
     monkeypatch.setattr(stripe, "MAX_PAGES", 200)
     even_later = later + timedelta(hours=1)
-    source = Source({"has_more": False, "data": [txn(1)]})
+    source = Source({"has_more": False, "data": [txn(5)]}, {"has_more": False, "data": [txn(0)]})
     await run_sync(source, even_later)
+    new, rest = (r.url.params for r in source.requests)
+    assert new["created[gte]"] == str(int((later - timedelta(days=1)).timestamp()))
+    assert "starting_after" not in new
+    assert rest["created[gte]"] == str(int((NOW - timedelta(days=1)).timestamp()))
+    assert rest["starting_after"] == "txn_0001"
+    state = await db.fetchrow("select read_through, recent_resume from income_sources")
+    assert state["read_through"] == even_later and state["recent_resume"] is None
+
+
+async def test_a_recent_page_that_fails_starts_the_window_again_next_time(keys, client, db):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await db.execute(
+        "insert into income_sources (source, account, backfilled_at, read_through, "
+        "recent_resume) values ('stripe', 'DCL', $1, $1, $2)", NOW - timedelta(days=20),
+        json.dumps({"since": (NOW - timedelta(days=21)).isoformat(), "cursor": "txn_0009",
+                    "started": (NOW - timedelta(hours=1)).isoformat()}))
+    source = Source({"has_more": False, "data": [txn(1)]}, httpx.Response(400))
+    [outcome] = await run_sync(source)
+    assert outcome.ok and "going on from where the last recent read stopped failed" \
+        in outcome.error
+    state = await db.fetchrow("select read_through, recent_resume from income_sources")
+    assert state["recent_resume"] is None and state["read_through"] == NOW - timedelta(days=20)
+    # So the next run reads the whole window from its start again
+    source = Source({"has_more": False, "data": []})
+    await run_sync(source, NOW + timedelta(hours=1))
     assert source.requests[0].url.params["created[gte]"] == str(
-        int((NOW - timedelta(days=1)).timestamp()))
-    assert (await db.fetchrow("select read_through from income_sources"))["read_through"] \
-        == even_later
+        int((NOW - timedelta(days=21)).timestamp()))
+    assert "starting_after" not in source.requests[0].url.params
+
+
+async def test_each_key_gets_its_share_of_the_run(keys, client, db, monkeypatch):
+    from src.ledger import sync
+    keys(stripe_keys=f"DCL={STRIPE_KEY},GGD={STRIPE_KEY}")
+    deadlines = []
+    real = sync.sync_account
+
+    async def spy(account, client, session_factory, now, deadline):
+        deadlines.append(deadline - sync.time.monotonic())
+        return await real(account, client, session_factory, now, deadline)
+    monkeypatch.setattr(sync, "sync_account", spy)
+    await run_sync(Source({"has_more": False, "data": []}, {"has_more": False, "data": []}))
+    # The first key gets half the run, and the second what is left
+    assert deadlines[0] == pytest.approx(sync.RUN_BUDGET_SECONDS / 2, abs=5)
+    assert deadlines[1] > sync.RUN_BUDGET_SECONDS / 2
 
 
 async def test_gumroad_refund_row_goes_when_the_mark_goes(keys, client, db):
@@ -568,7 +615,9 @@ async def test_the_year_back_read_waits_when_too_little_time_is_left(keys, clien
     await db.execute(
         "insert into income_sources (source, account, backfill_until) values "
         "('stripe', 'DCL', $1)", NOW - timedelta(days=100))
-    monkeypatch.setattr(sync, "RUN_BUDGET_SECONDS", sync.LONG_READ_MIN_SECONDS - 5)
+    # The recent read takes the run to its last 80 of 480 seconds: under the 120 it needs
+    ticks = iter([0, 0, 0, 0])
+    monkeypatch.setattr(sync, "time", SimpleNamespace(monotonic=lambda: next(ticks, 400)))
     source = Source({"has_more": False, "data": [txn(1)]})
     await run_sync(source)
     assert len(source.requests) == 1  # the recent read only

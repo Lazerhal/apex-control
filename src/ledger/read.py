@@ -48,6 +48,8 @@ class Read:
     # sync.py: reading on into the year back failed, in Ledger's own words (the recent read
     # before it went well and is saved)
     later_error: str | None = None
+    # sync.py: later_error came from going on with a recent read cut short, not the year back
+    later_recent: bool = False
     # sync.py: the year-back read was left for the next run (too little time left)
     year_back_waits: bool = False
     # sync.py: a read this run got everything from its window's start to the newest record
