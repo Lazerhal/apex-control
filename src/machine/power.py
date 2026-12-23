@@ -78,9 +78,26 @@ UNNOTED_AFTER = timedelta(minutes=2)
 STOPPED_FILE = "stopped.json"
 EVENTS_SHOWN = 50
 DOCKER = "docker"
-# When this process started: a flow that ended "done" before it means the PC went down and came
-# back (or APEX was restarted), not a shutdown still a few seconds away
-PROCESS_STARTED = datetime.now(timezone.utc)
+
+
+def booted_at(stat_file: str = "/proc/stat") -> datetime | None:
+    """When this machine (WSL's VM, which Windows starts afresh at every boot) last booted, from
+    the kernel's btime. A flow that ended "done" before it means the PC went down and came back;
+    an APEX restart alone leaves it as it was, so a shutdown still pending is never taken for one
+    that happened."""
+    try:
+        with open(stat_file) as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return datetime.fromtimestamp(int(line.split()[1]), timezone.utc)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _rebooted_since(moment: datetime | None) -> bool:
+    boot = booted_at()
+    return moment is not None and boot is not None and boot > moment
 
 
 class StepFailed(Exception):
@@ -212,14 +229,17 @@ class Steps:
         return "each project's documents saved"
 
     async def running_containers(self) -> list[str]:
-        names: list[str] = []
-        for project in get_settings().ups_stop_project_list:
-            result = await _docker("ps", "--filter", f"label=com.docker.compose.project={project}",
-                                   "--format", "{{.Names}}")
-            if not result.ok:
-                raise StepFailed(f"docker ps: {result.message()[:200]}")
-            names += [n.strip() for n in result.out.splitlines() if n.strip()]
-        return list(dict.fromkeys(names))
+        projects = get_settings().ups_stop_project_list
+        if not projects:
+            return []
+        # One listing however many projects (filters on the same key are OR'd), so the stop
+        # step takes at most two docker calls and stays inside the job's time
+        filters = [arg for project in projects
+                   for arg in ("--filter", f"label=com.docker.compose.project={project}")]
+        result = await _docker("ps", *filters, "--format", "{{.Names}}")
+        if not result.ok:
+            raise StepFailed(f"docker ps: {result.message()[:200]}")
+        return list(dict.fromkeys(n.strip() for n in result.out.splitlines() if n.strip()))
 
     async def stop(self, db: AsyncSession) -> str:
         projects = ", ".join(get_settings().ups_stop_project_list) or "none set"
@@ -370,13 +390,14 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
         await _cut_off(db, run)
         return "cut off"
 
-    if (st.stage == "done" and st.stage_at is not None and st.stage_at >= PROCESS_STARTED
+    if (st.stage == "done" and st.stage_at is not None and not _rebooted_since(st.stage_at)
             and moment - st.stage_at >= STILL_UP_AFTER):
-        # Windows took the shutdown but APEX still runs well past its delay (shutdown /a, or a
-        # shutdown that never finished): not done after all
+        # Windows took the shutdown, but the machine hasn't booted since and is still up well
+        # past the delay (shutdown /a, or a shutdown that never finished): not done after all
         await db.commit()
         await _still_up(db, run)
         st = await state(db, lock=True)
+    was_on_battery = st.on_battery
 
     if reading is None:
         if st.signal and (st.read_at is None or moment - st.read_at >= LOST_AFTER):
@@ -415,13 +436,25 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
                 messages.append(f"Power lost: the UPS is {reading.summary()}. Automatic shutdown "
                                 "is off (UPS_SHUTDOWN=false), so APEX only logs it.")
             outcome = "power lost"
+        elif (reading.on_battery is False and st.outage_started_at is not None
+                and st.stage == "done"):
+            # Windows took the shutdown and may still carry it out (the agent doesn't call it
+            # off): the outage, the hold and the stopped containers stay until the PC is back,
+            # or until it is plainly still up (_still_up, after STILL_UP_AFTER)
+            if was_on_battery:
+                log_event(db, "on_mains", source,
+                          f"after {_minutes(st.outage_started_at, moment)}", reading,
+                          drill=run.drill)
+                messages.append(f"Power back, but Windows was asked to shut down at "
+                                f"{clock(st.stage_at)} and may still do it. If it hasn't by "
+                                f"{clock(st.stage_at + STILL_UP_AFTER)}, APEX starts the "
+                                "containers again.")
         elif reading.on_battery is False and st.outage_started_at is not None:
             lasted = _minutes(st.outage_started_at, moment)
             log_event(db, "on_mains", source, f"after {lasted}", reading, drill=run.drill)
-            # After a flow that ended, its own message said what happened. One that asked
-            # Windows and is still here is cleaned up below (back_after_shutdown, next round)
-            release = st.stage in ("done", "failed")
-            if st.stage not in ("done", "failed"):
+            # After a flow that failed, its own message said what happened
+            release = st.stage == "failed"
+            if st.stage != "failed":
                 countdown = (st.due_at is not None and st.stage != "cancelled"
                              and not st.cancelled_at)
                 if st.stage == "filed":
@@ -432,10 +465,8 @@ async def decide(db: AsyncSession, run: Round, reading: UpsReading | None,
                 messages.append(f"Power back after {lasted}."
                                 + (" The shutdown is off." if countdown else ""))
             else:
-                messages.append(f"Power back after {lasted}."
-                                + (" Windows was asked to shut down but APEX is still running."
-                                   if st.stage == "done" else "")
-                                + " APEX stays paused: /resume once you've checked the PC.")
+                messages.append(f"Power back after {lasted}. APEX stays paused: /resume once "
+                                "you've checked the PC.")
             _end_outage(st)
             outcome = "power back"
 
@@ -610,6 +641,16 @@ async def run_flow(db: AsyncSession, run: Round, req: ApprovalRequest | None) ->
     if st.stage != "filed":
         await db.rollback()  # cancelled meanwhile
         return False
+    if not run.shutdown_on():
+        # Filed before UPS_SHUTDOWN was turned off (and APEX restarted): never run now
+        st.stage, st.stage_at = "cancelled", run.clock()
+        log_event(db, "shutdown_cancelled", source, "UPS_SHUTDOWN is false", drill=run.drill)
+        await db.commit()
+        if req is not None:
+            await _drop(db, req, "UPS_SHUTDOWN is false")
+        await run.say("A safe shutdown filed earlier didn't run: automatic shutdown is off now "
+                      "(UPS_SHUTDOWN=false).")
+        return False
     st.stage, st.stage_at = "running", run.clock()
     name = rules.key(req.number) if req is not None else "the drill"
     log_event(db, "shutdown_started", source, name, drill=run.drill)
@@ -718,21 +759,22 @@ async def back_after_shutdown(db: AsyncSession, run: Round) -> str | None:
     """APEX runs again after a flow that asked Windows to shut down: the outage is closed (a new
     one starts a new countdown) and the containers the flow stopped are started again. Then any
     containers still noted as stopped between outages (a flow that failed to start them)."""
+    global _start_failure_told
     from src import approvals
     st = await state(db, lock=True)
-    came_back = (st.stage == "done" and st.stage_at is not None
-                 and st.stage_at < PROCESS_STARTED)
+    came_back = st.stage == "done" and _rebooted_since(st.stage_at)
     when = st.stage_at
-    global _start_failure_told
     if came_back:
         # The next reading starts afresh: still on battery is a new outage, with a new window
         _end_outage(st)
         st.on_battery, st.drill = None, False
-    outage = st.outage_started_at is not None
+    # During an outage only a flow that failed gives its containers back (one still to run, or
+    # one Windows may still carry out, keeps them stopped)
+    held = st.outage_started_at is not None and st.stage != "failed"
     await db.commit()
     if came_back:
         await _release_gpu(db)
-    if outage or not (came_back or read_stopped()):
+    if held or not (came_back or read_stopped()):
         return None
     paused = await approvals.is_paused(db)
     await db.commit()
@@ -775,12 +817,21 @@ async def _still_up(db: AsyncSession, run: Round) -> None:
     if st.stage != "done":
         await db.rollback()
         return
-    when = st.stage_at
+    from src import approvals
+    when, request_id = st.stage_at, st.request_id
     st.stage, st.stage_at = "failed", run.clock()
     log_event(db, "shutdown_failed", run.source,
               f"Windows took the shutdown at {clock(when)} but APEX is still running",
               drill=run.drill)
     await db.commit()
+    if request_id is not None:
+        # Recorded as ok when Windows took it: corrected now, which counts against the level
+        req = (await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id)
+                                .with_for_update())).scalar_one_or_none()
+        if req is not None and req.outcome == "ok":
+            await approvals.record_outcome(db, req, "corrected", "ups")
+        else:
+            await db.rollback()
     restarted = await _restart_after_failure(db, run)
     await run.say(f"Windows was asked to shut down at {clock(when)}, but the PC is still running"
                   + (f", so APEX started the containers again ({restarted})" if restarted else "")
@@ -954,7 +1005,8 @@ def main() -> None:
     one.add_argument("--cancel-minutes", type=int, default=None,
                      help="the drill's cancel window (default UPS_CANCEL_MINUTES)")
     args = parser.parse_args()
-    if args.cancel_minutes is not None and not 1 <= args.cancel_minutes <= 60:
+    if args.command == "drill" and args.cancel_minutes is not None \
+            and not 1 <= args.cancel_minutes <= 60:
         parser.error("--cancel-minutes must be 1 to 60")
     sys.exit(asyncio.run(_cli(args)))
 

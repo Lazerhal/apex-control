@@ -186,11 +186,11 @@ async def read_morpheus(db, now: datetime | None = None) -> UpsReading:
     if not latest:
         raise UpsUnreadable("no UPS readings from the Windows agent in the last "
                             f"{int(FRESH_FOR.total_seconds() // 60)} minutes")
-    # One round's figures: only those from the newest round, so an old on_battery never stands
-    # beside a newer charge (the agent leaves on_battery out while Windows doesn't know)
+    # One round's figures: only those from the newest round (one POST shares one time), so an
+    # older on_battery never stands beside a newer charge: the agent leaves on_battery out while
+    # Windows doesn't know, and that must read as unknown
     newest = max(r.taken_at for r in latest.values())
-    current = {name: r.value for name, r in latest.items()
-               if newest - r.taken_at < timedelta(seconds=30)}
+    current = {name: r.value for name, r in latest.items() if r.taken_at == newest}
     flag = current.get("ups.on_battery")
     return UpsReading(source="morpheus", on_battery=None if flag is None else flag >= 0.5,
                       charge_pct=current.get("ups.charge_pct"),

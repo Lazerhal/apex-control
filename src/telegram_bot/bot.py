@@ -853,10 +853,11 @@ def ups_reply(state: dict) -> str:
             lines.append("Windows was asked to shut down.")
         elif stage == "filed" and now.get("request_key"):
             lines.append(f"Safe shutdown filed: {now['request_key']}. /ups cancel to stop it.")
+        elif stage == "failed":
+            # Before the cancel: a low battery overrides a cancel, and that flow can fail too
+            lines.append("The safe shutdown didn't finish: APEX is likely paused.")
         elif now.get("cancelled_at") or stage == "cancelled":
             lines.append("The safe shutdown is off for this outage, unless the battery gets low.")
-        elif stage == "failed":
-            lines.append("The safe shutdown didn't finish: APEX is likely paused.")
         elif now.get("due_at"):
             due = datetime.fromisoformat(now["due_at"]).astimezone(local_zone())
             lines.append(f"APEX shuts down safely at {clock(due)}. /ups cancel to stop it.")

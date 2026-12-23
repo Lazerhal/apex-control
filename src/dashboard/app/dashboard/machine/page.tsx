@@ -200,7 +200,8 @@ const TONE_COLOR = { danger: 'var(--danger)', warning: 'var(--warning)', ok: 'va
 function PowerSection({ loadedAt }: { loadedAt: number }) {
   const [state, setState] = useState<PowerStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  // A note belongs to the outage it was about: a later outage never shows it
+  const [note, setNote] = useState<{ text: string; outage: string | null } | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const cancellingNow = useRef(false);
   const latestLoad = useRef(0);
@@ -218,12 +219,16 @@ function PowerSection({ loadedAt }: { loadedAt: number }) {
     cancellingNow.current = true;
     setCancelling(true);
     setNote(null);
+    const outage = state?.now.outage_started_at ?? null;
     try {
       const power: PowerStatus = await apiFetch('/api/machine/power/cancel', { method: 'POST' });
+      // A load that started before the cancel must not put the countdown back
+      latestLoad.current++;
       setState(power);
-      setNote("Cancelled: APEX won't shut down for this outage, unless the battery gets low.");
+      setError(null);
+      setNote({ text: "Cancelled: APEX won't shut down for this outage, unless the battery gets low.", outage: power.now.outage_started_at });
     } catch (e) {
-      setNote(e instanceof ApiError && e.detail ? e.detail : 'Could not cancel the safe shutdown.');
+      setNote({ text: e instanceof ApiError && e.detail ? e.detail : 'Could not cancel the safe shutdown.', outage });
       load();
     } finally {
       cancellingNow.current = false;
@@ -261,7 +266,7 @@ function PowerSection({ loadedAt }: { loadedAt: number }) {
               </div>
             )}
           </div>
-          {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 10px' }}>{note}</p>}
+          {note && note.outage === state.now.outage_started_at && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 10px' }}>{note.text}</p>}
           {state.events.length === 0 ? <Empty>No power events yet.</Empty> : (
             <div style={{ overflowX: 'auto' }}>
               <table style={table}>

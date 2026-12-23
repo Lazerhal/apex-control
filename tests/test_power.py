@@ -96,6 +96,8 @@ def settings(monkeypatch):
     monkeypatch.setattr(s, "ups_cancel_minutes", 5)
     monkeypatch.setattr(s, "ups_critical_charge_pct", 30)
     monkeypatch.setattr(s, "ups_critical_runtime_min", 8)
+    # The machine booted before the test's clock: no flow counts as followed by a reboot
+    monkeypatch.setattr(power, "booted_at", lambda: START - timedelta(hours=1))
     return s
 
 
@@ -471,7 +473,7 @@ async def test_a_lost_signal_is_told_once_and_the_countdown_goes_on(sim, db):
     sim.ups.mains()
     await sim.round()
     assert sim.told[-2].startswith("APEX reads the UPS again: on mains power")
-    assert sim.told[-1].startswith("Power back after 5 minutes.")
+    assert sim.told[-1].startswith("Power back, but Windows was asked to shut down at 3:05 PM")
 
 
 async def test_a_flow_cut_off_by_a_restart_is_failed_and_cleaned_up(sim, db):
@@ -486,7 +488,7 @@ async def test_a_flow_cut_off_by_a_restart_is_failed_and_cleaned_up(sim, db):
 
 async def test_back_after_the_shutdown(sim, db, monkeypatch, tmp_path, settings):
     monkeypatch.setattr(settings, "ups_state_dir", str(tmp_path))
-    monkeypatch.setattr(power, "PROCESS_STARTED", START - timedelta(hours=1))
+    monkeypatch.setattr(power, "booted_at", lambda: START - timedelta(hours=1))
     await sim.round()
     sim.ups.battery(runtime=5)
     await sim.round()
@@ -495,8 +497,8 @@ async def test_back_after_the_shutdown(sim, db, monkeypatch, tmp_path, settings)
     async with AsyncSessionLocal() as session:
         # Seconds later, in the same process: Windows is still shutting down, nothing to do
         assert await power.back_after_shutdown(session, sim.run) is None
-    # The API restarted after the PC came back
-    monkeypatch.setattr(power, "PROCESS_STARTED", START + timedelta(hours=1))
+    # The PC booted again after the shutdown
+    monkeypatch.setattr(power, "booted_at", lambda: START + timedelta(hours=1))
     async with AsyncSessionLocal() as session:
         assert await power.back_after_shutdown(session, sim.run) == "back"
     assert sim.told[-1].startswith("APEX is back after the UPS shutdown at ")
@@ -619,7 +621,7 @@ async def test_power_back_after_a_failed_flow_ends_the_hold(sim, db):
 
 
 async def test_windows_taking_the_shutdown_but_staying_up_is_a_failure(sim, db, monkeypatch):
-    monkeypatch.setattr(power, "PROCESS_STARTED", START - timedelta(hours=1))
+    monkeypatch.setattr(power, "booted_at", lambda: START - timedelta(hours=1))
     await sim.round()
     sim.ups.battery(runtime=20)
     await sim.round()
@@ -637,6 +639,127 @@ async def test_windows_taking_the_shutdown_but_staying_up_is_a_failure(sim, db, 
                                    "still running, so APEX started the containers again")
     assert sim.steps.started == [True]
     assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+    # Recorded ok when Windows took it, corrected now: the level drops
+    req = await db.fetchrow("select outcome from approval_requests")
+    assert req["outcome"] == "corrected"
+    level = await db.fetchval("select level from action_levels where type = 'machine.ups_shutdown'")
+    assert level == "L3"
+
+
+async def test_power_back_after_windows_took_the_shutdown_keeps_everything_held(sim, db):
+    await sim.round()
+    sim.ups.battery(runtime=7)
+    await sim.round()
+    await _ups_hold(db)
+    sim.ups.mains()
+    sim.clock.move(seconds=15)
+    await sim.round()
+    state = await row(db)
+    assert (state["stage"], state["outage_started_at"] is not None) == ("done", True)
+    assert sim.told[-1] == ("Power back, but Windows was asked to shut down at 3:00 PM and may "
+                            "still do it. If it hasn't by 3:12 PM, APEX starts the containers "
+                            "again.")
+    sim.clock.move(seconds=15)
+    await sim.round()
+    assert [k for k in await kinds(db) if k == "on_mains"] == ["on_mains"]  # told once
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await power.back_after_shutdown(session, sim.run) is None
+    assert sim.steps.started == []
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 1
+    # Still up past the delay: a failure, and with mains the outage ends
+    sim.clock.move(minutes=12)
+    await sim.round()
+    state = await row(db)
+    assert (state["stage"], state["outage_started_at"]) == (None, None)
+    assert sim.steps.started == [True]
+    assert await db.fetchval("select count(*) from gpu_presence where source = 'ups'") == 0
+
+
+async def test_an_apex_restart_is_not_a_reboot(sim, db, monkeypatch):
+    await sim.round()
+    sim.ups.battery(runtime=7)
+    await sim.round()
+    # A new process, the same boot: the shutdown Windows took may still be pending
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        assert await power.back_after_shutdown(session, sim.run) is None
+    assert (await row(db))["stage"] == "done" and sim.steps.started == []
+
+
+async def test_a_request_filed_before_shutdown_was_turned_off_never_runs(sim, db, client,
+                                                                        settings, monkeypatch):
+    await client.post("/api/control/pause")
+    await sim.round()
+    sim.ups.battery()
+    await sim.round()
+    sim.clock.move(minutes=5)
+    await sim.round()
+    number = await db.fetchval("select number from approval_requests")
+    await approve(client, f"A-{number}")
+    monkeypatch.setattr(settings, "ups_shutdown", False)
+    await sim.round()
+    assert sim.steps.done == []
+    assert (await row(db))["stage"] == "cancelled"
+    assert await db.fetchval("select outcome_by from approval_requests") == "ups (not counted)"
+    assert "automatic shutdown is off now" in sim.told[-1]
+
+
+async def test_containers_a_failed_flow_could_not_start_are_tried_again(sim, db, monkeypatch,
+                                                                       tmp_path, settings):
+    monkeypatch.setattr(settings, "ups_state_dir", str(tmp_path))
+    sim.steps.answer = power.ShutdownAnswer(False, "Morpheus did not answer", counts=False)
+    tries = []
+
+    async def start_stopped():
+        tries.append(True)
+        if len(tries) == 1:
+            raise power.StepFailed("docker start: daemon not ready")
+        return ["litellm-litellm-1"]
+    sim.steps.start_stopped = start_stopped
+    power._write_stopped(["litellm-litellm-1"])
+    await sim.round()
+    sim.ups.battery(runtime=5)
+    await sim.round()
+    assert (await row(db))["stage"] == "failed" and len(tries) == 1
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:  # still on battery, the flow failed
+        assert await power.back_after_shutdown(session, sim.run) == "back"
+    assert len(tries) == 2
+    assert sim.told[-1] == ("The containers the UPS shutdown stopped are running again: "
+                            "litellm-litellm-1.")
+
+
+async def test_only_the_agent_s_newest_round_counts(anon, settings, monkeypatch):
+    from tests.conftest import MORPHEUS_KEY
+    monkeypatch.setattr(settings, "ups_source", "morpheus")
+    now = datetime.now(timezone.utc)
+    for taken, readings in ((now - timedelta(seconds=15), [("ups.on_battery", 1),
+                                                           ("ups.charge_pct", 60)]),
+                            (now, [("ups.charge_pct", 25)])):
+        res = await anon.post("/api/machine/readings", headers={"X-Bot-Auth": MORPHEUS_KEY},
+                              json={"source": "windows", "taken_at": taken.isoformat(),
+                                    "readings": [{"sensor": s, "value": v} for s, v in readings]})
+        assert res.status_code == 201, res.text
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        reading = await ups.read(db)
+    # Windows didn't know the power source in the newest round: unknown, not the older "battery"
+    assert (reading.on_battery, reading.charge_pct) == (None, 25.0)
+
+
+def test_the_status_command_parses(monkeypatch):
+    import sys
+    seen = []
+
+    async def cli(args):
+        seen.append(args.command)
+        return 0
+    monkeypatch.setattr(power, "_cli", cli)
+    monkeypatch.setattr(sys, "argv", ["power", "status"])
+    with pytest.raises(SystemExit) as done:
+        power.main()
+    assert done.value.code == 0 and seen == ["status"]
 
 
 async def test_the_bot_key_cannot_send_ups_readings(anon):
@@ -702,8 +825,10 @@ class Docker:
         if self.fail and args[0] == self.fail:
             return CommandResult(1, "", "permission denied")
         if args[0] == "ps":
-            project = args[2].rsplit("=", 1)[1]  # label=com.docker.compose.project=<name>
-            return CommandResult(0, "".join(f"{n}\n" for n in self.running.get(project, [])), "")
+            # --filter label=com.docker.compose.project=<name>, once per project (OR'd)
+            projects = [a.rsplit("=", 1)[1] for a in args if a.startswith("label=")]
+            return CommandResult(0, "".join(f"{n}\n" for p in projects
+                                            for n in self.running.get(p, [])), "")
         return CommandResult(0, "", "")
 
 
@@ -737,7 +862,7 @@ async def test_a_failed_docker_stop_keeps_the_note(docker):
 async def test_nothing_running_stops_nothing(docker):
     docker.running = {}
     assert await power.Steps().stop(None) == "no containers of litellm, hermes, searxng were running"
-    assert [c[0] for c in docker.calls] == ["ps", "ps", "ps"]
+    assert [c[0] for c in docker.calls] == ["ps"]  # one listing for every project
 
 
 async def test_a_dry_step_changes_nothing(docker):

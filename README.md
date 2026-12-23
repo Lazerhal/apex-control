@@ -497,15 +497,20 @@ A step that fails is logged and the next one still runs. If Windows wasn't shut 
 the containers again, stays paused and says what failed; the outcome counts against the type
 (it drops to L3, and from then on the shutdown waits for your OK), unless the agent couldn't be
 reached or power came back at the last moment. The same holds when Windows took the shutdown but
-APEX is still running 12 minutes later. When APEX runs again after the shutdown, it starts the
-stopped containers, ends the GPU hold and tells you; it stays paused until `/resume`.
+the machine hasn't booted since and APEX is still running 12 minutes later (a correction then
+counts against the type); until then, power coming back changes nothing, since Windows may still
+carry the shutdown out. When the PC has booted again after the shutdown (the kernel's boot time,
+so an APEX restart alone doesn't count), APEX starts the stopped containers, ends the GPU hold and
+tells you; it stays paused until `/resume`.
 
 A battery at `UPS_CRITICAL_CHARGE_PCT` (30%) or `UPS_CRITICAL_RUNTIME_MIN` (8 minutes), or one the
 UPS says is low, starts the flow at once, even after a cancel or a flow that failed (once per
 outage; APEX is paused by then, so that try waits for your `/approve`): the PC would lose power
 anyway. The `ups.*` readings that `UPS_SOURCE=morpheus` goes by are taken only with the Windows
 agent's own key.
-No reading for 2 minutes is a lost signal, told once; a countdown already going on goes on.
+A lost signal is told once: 2 minutes after the last read for `nut` and `apcupsd`, and about 3
+minutes after the agent's last reading for `morpheus` (its readings count that long). A countdown
+already going on goes on.
 
 `UPS_SHUTDOWN=false` (the default) logs and tells, and never shuts down: turn it on once the drill
 has passed. `GET /api/machine/power` gives the settings, the last reading, the outage and flow,
