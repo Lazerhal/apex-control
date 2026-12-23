@@ -272,25 +272,29 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None)
     for n, pull in enumerate(pulls):
         sha = (pull.get("head") or {}).get("sha")
         updated = when(pull.get("updated_at"))
-        read.open_prs.append({
+        entry = {
             "number": pull.get("number"),
             "title": one_line(pull.get("title"), 200) or "",
             "author": one_line((pull.get("user") or {}).get("login"), 100),
             "draft": bool(pull.get("draft")),
             "updated_at": updated.isoformat() if updated else None,
-            # None: not read (past PRS_WITH_CI, or past the repo's REPO_SECONDS)
-            "ci": await ci_or_unknown(repo, sha)
-            if sha and n < PRS_WITH_CI and _clock() < deadline else None,
-        })
+            "ci": None,  # not read: past PRS_WITH_CI, no head commit, or past the time limit
+        }
+        if sha and n < PRS_WITH_CI:
+            if _clock() < deadline:
+                entry["ci"] = await ci_or_unknown(repo, sha)
+            else:
+                entry["ci_skipped"] = True  # the time limit, not the PR: see ci_deferred
+        read.open_prs.append(entry)
     return read
 
 
 def ci_deferred(open_prs) -> bool:
-    """True if a stored read left some of its first PRS_WITH_CI PRs' CI unread (a time limit
-    stopped it), so the next run reads that repo early."""
+    """True if a stored read skipped some PR's CI at a time limit (see ci_skipped in
+    read_repo), so the next run reads that repo a little earlier."""
     if not isinstance(open_prs, list):
         return False
-    return any(isinstance(p, dict) and p.get("ci") is None for p in open_prs[:PRS_WITH_CI])
+    return any(isinstance(p, dict) and p.get("ci_skipped") is True for p in open_prs)
 
 
 async def tracked_repos(db: AsyncSession) -> dict:
@@ -339,13 +343,15 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
     await db.execute(gone.where(RepoActivity.project_id.not_in(list(repos))) if repos else gone)
     await db.commit()
     counts = {"ok": 0, "failed": 0}
-    # Never read first, then those whose PRs' CI was left unread at a time limit, then the
-    # longest unread: if a run stops at RUN_SECONDS, the next one starts with what it left
+    # Never read first, then the longest unread: if a run stops at RUN_SECONDS, the next one
+    # starts with what it left. A repo whose PRs' CI a time limit skipped counts as read one
+    # run earlier: it moves up, but never ahead of a repo left out for longer (a slow repo
+    # that always hits the limit doesn't keep the rest from being read)
     rows = (await db.execute(select(RepoActivity.project_id, RepoActivity.checked_at,
                                     RepoActivity.open_prs))).all()
-    checked = {pid: at for pid, at, _ in rows}
-    deferred = {pid for pid, _, prs in rows if ci_deferred(prs)}
-    order = sorted(repos, key=lambda pid: (checked.get(pid) is not None, pid not in deferred,
+    head_start = timedelta(minutes=INTERVAL_MINUTES)
+    checked = {pid: at - head_start if ci_deferred(prs) else at for pid, at, prs in rows}
+    order = sorted(repos, key=lambda pid: (checked.get(pid) is not None,
                                            checked.get(pid) or now, str(pid)))
     run_deadline = _clock() + RUN_SECONDS
     # Two projects may share a repo, also written in other letter cases: it is read once

@@ -385,6 +385,8 @@ async def test_pr_ci_stops_at_the_repo_time_limit(client, session, db, monkeypat
     await gi.ingest(session, NOW)
     prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
     assert [p["ci"] for p in prs] == ["pending", "pending", None, None, None]
+    assert [p.get("ci_skipped", False) for p in prs] == [False, False, True, True, True]
+    assert gi.ci_deferred(prs)
 
 
 async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
@@ -489,9 +491,9 @@ async def test_stored_text_fits_its_columns(client, session, db, monkeypatch):
 
 
 def test_ci_deferred():
-    assert gi.ci_deferred([{"ci": "success"}, {"ci": None}])
+    assert gi.ci_deferred([{"ci": "success"}, {"ci": None, "ci_skipped": True}])
     assert not gi.ci_deferred([{"ci": "success"}])
-    assert not gi.ci_deferred([{"ci": "success"}] * gi.PRS_WITH_CI + [{"ci": None}])  # past the 20
+    assert not gi.ci_deferred([{"ci": None}])  # past the 20, or no head commit: not a time limit
     assert not gi.ci_deferred(None)
     assert not gi.ci_deferred("odd")
 
@@ -509,7 +511,7 @@ async def test_a_repo_with_pr_ci_left_unread_goes_first_next_run(client, session
     await db.execute("update repo_activity set checked_at = $1", NOW)
     await db.execute("update repo_activity set checked_at = $1, open_prs = $2::jsonb"
                      " where project_id::text = $3", NOW + timedelta(minutes=1),
-                     json.dumps([{"number": 1, "ci": None}]), apx["id"])
+                     json.dumps([{"number": 1, "ci": None, "ci_skipped": True}]), apx["id"])
     order = []
     real_read = gi.read_repo
 
@@ -519,6 +521,15 @@ async def test_a_repo_with_pr_ci_left_unread_goes_first_next_run(client, session
     monkeypatch.setattr(gi, "read_repo", noting)
     assert await gi.ingest(session, NOW + timedelta(minutes=30)) == {"ok": 2, "failed": 0}
     assert order[0] == "Lazerhal/apex-control"
+    # But not ahead of a repo left out for longer than one run
+    await db.execute("update repo_activity set checked_at = $1, open_prs = $2::jsonb"
+                     " where project_id::text = $3", NOW + timedelta(hours=2),
+                     json.dumps([{"number": 1, "ci": None, "ci_skipped": True}]), apx["id"])
+    await db.execute("update repo_activity set checked_at = $1 where project_id::text != $2",
+                     NOW, apx["id"])
+    order.clear()
+    assert await gi.ingest(session, NOW + timedelta(hours=3)) == {"ok": 2, "failed": 0}
+    assert order[0] == "Lazerhal/voltforge"
 
 
 async def test_an_odd_search_answer_keeps_the_page_count(client, session, db, monkeypatch):

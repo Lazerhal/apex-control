@@ -120,6 +120,13 @@ describe('counts and filters', () => {
       const c = m.countIntegrations(rows);
       assert.deepEqual([c.openPrs, c.openPrsCapped], [7, true]);
     }
+    // An older capped 100 beside a newer exact 150: 150, not 150+
+    const old = project('APX', { open_pr_count: 100, open_pr_count_capped: true, repo: 'Lazerhal/apex-control' });
+    const exact = project('VLF', { open_pr_count: 150, repo: 'Lazerhal/apex-control' });
+    for (const rows of [[old, exact], [exact, old]]) {
+      const c = m.countIntegrations(rows);
+      assert.deepEqual([c.openPrs, c.openPrsCapped], [150, false]);
+    }
     const many = [project('APX', { open_pr_count: 1000, open_pr_count_capped: true }), project('GGD', { open_pr_count: 2, repo: 'Lazerhal/ggd' })];
     assert.deepEqual([m.countIntegrations(many).openPrs, m.countIntegrations(many).openPrsCapped], [1002, true]);
     // A failed read that kept failing CI is one project to look at, not two

@@ -172,10 +172,13 @@ export function countIntegrations(projects: IntegrationProject[]): IntegrationCo
     if (g.open_pr_count !== null && g.open_pr_count !== undefined) {
       const key = g.repo ? `repo:${g.repo.toLowerCase()}` : `project:${p.project.id}`;
       const prev = repoPrs.get(key);
-      repoPrs.set(key, {
-        count: Math.max(prev?.count ?? 0, g.open_pr_count),
-        capped: (prev?.capped ?? false) || Boolean(g.open_pr_count_capped),
-      });
+      const capped = Boolean(g.open_pr_count_capped);
+      // capped comes with the count it belongs to: an older 100+ beside a newer exact 150 is 150
+      if (!prev || g.open_pr_count > prev.count) {
+        repoPrs.set(key, { count: g.open_pr_count, capped });
+      } else if (g.open_pr_count === prev.count && capped) {
+        repoPrs.set(key, { count: prev.count, capped: true });
+      }
     }
     counts.services += p.services.length;
   }
