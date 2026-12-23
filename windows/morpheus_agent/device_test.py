@@ -13,7 +13,8 @@ colour and asks whether that part of the PC lit up, asks about devices OpenRGB d
 asks the two iCUE questions OpenRGB can't answer: whether Fan Control drives the iCUE Link fans
 and pump, and whether the cooler's LCD needs iCUE. It ends with PASS or FAIL and the reasons,
 and writes everything to a JSON file. Exit status: 0 PASS, 1 FAIL, 2 the test couldn't run (or
-its result couldn't be written), 3 a result, but --restore couldn't put the lights back. It
+its result couldn't be written; answers given before it stopped are still written), 3 PASS, but
+--restore couldn't put the lights back. It
 talks only to OpenRGB on this PC (127.0.0.1); nothing is
 sent anywhere else, and it changes nothing but the lights for the length of the test.
 """
@@ -195,8 +196,9 @@ def parts(device: Device) -> list[Zone | None]:
 
 
 def run(client, ask: Callable[[str], str], say: Callable[[str], None],
-        colour: str = "blue") -> dict:
-    """The test itself. ask() puts a question and returns the answer; say() prints."""
+        colour: str = "blue", checks: list | None = None) -> dict:
+    """The test itself. ask() puts a question and returns the answer; say() prints. checks: a
+    list the answers go into as they come, so a run cut short still has them."""
     rgb = COLOURS[colour]
     devices = client.devices()
     say(f"OpenRGB found {len(devices)} device(s):")
@@ -204,7 +206,7 @@ def run(client, ask: Callable[[str], str], say: Callable[[str], None],
         zones = ", ".join(f"{z.name} ({z.leds})" for z in d.zones) or "no zones"
         say(f"  {d.index + 1}. {d.name} [{d.kind}{', ' + d.vendor if d.vendor else ''}]: "
             f"{d.leds} LEDs; {zones}")
-    checks = []
+    checks = [] if checks is None else checks
     for d in devices:
         if d.leds == 0:
             checks.append({"device": d.name, "zone": None, "lit": None,
@@ -293,14 +295,23 @@ def main(argv: list[str] | None = None) -> int:
     print("Close SignalRGB and iCUE first (from the tray icons): they hold the devices too.\n"
           "OpenRGB must be open, with Settings > SDK Server started.\n")
     client = None
+    checks: list = []
     not_restored = False  # a --restore that failed: the lights stay on the test colour
     try:
         client = OpenRgb(port=args.port)
-        result = run(client, input, print, args.colour)
+        result = run(client, input, print, args.colour, checks)
     except (Failed, OSError, struct.error) as e:
         # A dropped connection or an answer cut short is the test not running, not a FAIL
         why = str(e) if isinstance(e, Failed) else f"OpenRGB stopped answering ({type(e).__name__})"
         print(f"\nThe test couldn't run: {why}")
+        if checks:
+            # The answers given before it stopped are kept: no PASS or FAIL, only what was seen
+            try:
+                out.write_text(json.dumps({"passed": None, "incomplete": True, "error": why,
+                                           "checks": checks}, indent=2), encoding="utf-8")
+                print(f"The answers so far are in {out.resolve()}")
+            except OSError:
+                pass
         return 2
     except (KeyboardInterrupt, EOFError):
         print("\nStopped. Nothing was written.")
@@ -333,9 +344,9 @@ def main(argv: list[str] | None = None) -> int:
               "--out and a folder you can write to, or copy the lines above.")
         return 2
     print(f"\nThe whole result is in {out.resolve()}")
-    if not_restored:
-        return 3  # the result stands, but the lights weren't put back
-    return 0 if result["passed"] else 1
+    if not result["passed"]:
+        return 1  # a FAIL stays a FAIL, put back or not (the line above says if not)
+    return 3 if not_restored else 0  # 3: it passed, but the lights weren't put back
 
 
 if __name__ == "__main__":

@@ -180,6 +180,36 @@ def test_lights_not_put_back_is_its_own_exit_status(tmp_path, monkeypatch, capsy
     assert "Couldn't load 'normal' again" in capsys.readouterr().out
 
 
+def test_a_fail_stays_a_fail_when_the_lights_are_not_put_back(tmp_path, monkeypatch):
+    fake = FakeOpenRgb(devices=DEVICES[2:])
+    answers = iter(["n", "", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda q: next(answers))
+
+    def refuse(host, port, name):
+        raise actions.Failed("gone")
+    monkeypatch.setattr(dt, "load_openrgb_profile", refuse)
+    assert dt.main(["--port", str(fake.port), "--out", str(tmp_path / "r.json"), "--restore",
+                    "normal"]) == 1
+
+
+def test_a_run_cut_short_keeps_the_answers_so_far(tmp_path, monkeypatch, capsys):
+    fake = FakeOpenRgb(devices=DEVICES)
+    answers = iter(["y", "n"])
+
+    def answer(question):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise ConnectionResetError("OpenRGB went away") from None
+    monkeypatch.setattr("builtins.input", answer)
+    out = tmp_path / "r.json"
+    assert dt.main(["--port", str(fake.port), "--out", str(out)]) == 2
+    saved = json.loads(out.read_text())
+    assert saved["passed"] is None and saved["incomplete"] is True
+    assert [c["lit"] for c in saved["checks"]] == [True, False]
+    assert "answers so far" in capsys.readouterr().out
+
+
 def test_nothing_to_put_back_when_openrgb_never_answered(tmp_path, capsys):
     closed = socket.create_server(("127.0.0.1", 0))
     port = closed.getsockname()[1]
