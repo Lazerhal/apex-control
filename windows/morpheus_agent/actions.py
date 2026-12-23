@@ -254,6 +254,13 @@ class Runner:
                 raise Failed("the PC is not on the UPS's battery as Windows sees it, so it is "
                              "not shut down")
             code, out = self.command(plan.argv)
+            if code == ALREADY_SCHEDULED:
+                # A shutdown or restart Hunter asked for is in its notice. On battery the UPS's
+                # shutdown takes its place (a restart would bring the PC back up during the
+                # outage): cancel that one, then schedule this one
+                cancelled, _ = self.command((plan.argv[0], "/a"))
+                if cancelled == 0:
+                    code, out = self.command(plan.argv)
             if code != 0:
                 raise Failed(f"shutdown ended with {code}: {out[:200]}")
             return {"done": True, "seconds": int(plan.argv[3]), "ups": state.as_dict()}

@@ -1,5 +1,6 @@
 """Shutdown and restart (/shutdown, /reboot, the Machine page): one L3 request each, carried out by
 the Windows agent only after Hunter approves and confirms the code, soon after, and only once."""
+import asyncio
 from datetime import timedelta
 
 import httpx
@@ -224,6 +225,26 @@ async def test_an_approved_request_runs_past_its_filing_expiry(client, agent, db
     filed = await file(client)
     await approve_and_confirm(client, filed["key"])
     await db.execute("update approval_requests set expires_at = now() - interval '1 minute'")
+    assert (await carry_out())["ok"] == 1
+
+
+async def test_approved_in_its_last_seconds_the_confirm_still_counts(client, agent, db):
+    filed = await file(client)
+    await db.execute("update approval_requests set expires_at = now() + interval '5 seconds'")
+    res = await client.post(f"/api/approvals/{filed['key']}/approve")
+    assert res.json()["status"] == "awaiting_confirm"
+    # The filing would have run out before the code's 60 seconds: it now lasts as long
+    assert await db.fetchval("select expires_at >= confirm_expires_at from approval_requests")
+    # Past the old deadline (5 seconds on), the code sent in time still confirms it
+    await asyncio.sleep(6)
+    from src import approvals
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        await approvals.expire_due(session)
+    assert await db.fetchval("select status from approval_requests") == "awaiting_confirm"
+    res = await client.post(f"/api/approvals/{filed['key']}/confirm",
+                            json={"code": res.json()["confirm_code"]})
+    assert res.status_code == 200, res.text
     assert (await carry_out())["ok"] == 1
 
 

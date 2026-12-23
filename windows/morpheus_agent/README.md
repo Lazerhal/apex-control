@@ -208,7 +208,10 @@ it has paused, saved the documents and stopped its containers. The agent then ch
 itself: only while Windows sees the PC on the UPS's battery does it run
 `shutdown /s /t <ups_shutdown_seconds>` (60 by default, 10 to 600 in `morpheus.json`). On mains,
 or with `"ups": false`, it refuses: neither a wrong reading in APEX nor the key alone can shut
-the PC down. It takes no value, and the same approval never runs twice (`done.json`).
+the PC down. It takes no value, and the same approval never runs twice (`done.json`). If a
+shutdown or restart Hunter asked for (`/shutdown`, `/reboot`) is still in its notice, the UPS's
+shutdown cancels it (`shutdown /a`) and takes its place, so a restart never brings the PC back up
+during the outage.
 
 With `UPS_SOURCE=morpheus` in APEX's `.env`, APEX reads the UPS from this agent's readings, so
 the UPS needs nothing more than its USB cable to Windows: no apcupsd or NUT.

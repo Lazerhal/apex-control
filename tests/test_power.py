@@ -1134,6 +1134,24 @@ def test_the_agent_shuts_down_only_on_battery():
         failing.run(plan)
 
 
+def test_on_battery_the_ups_shutdown_replaces_a_restart_on_its_way():
+    from windows.morpheus_agent import actions, power as agent_power
+    cfg = _agent_cfg()
+    plan = actions.check(cfg, "ups_shutdown", None)
+    ran, pending = [], ["reboot"]
+
+    def command(argv, timeout=20):
+        ran.append(argv)
+        if argv[1] == "/a":
+            pending.clear()
+            return 0, ""
+        return (actions.ALREADY_SCHEDULED, "already pending") if pending else (0, "")
+    runner = actions.Runner(cfg, command=command, ups=lambda: agent_power.UpsState(True, 61.0, 12))
+    assert runner.run(plan)["seconds"] == 60
+    # The restart Hunter asked for is cancelled, then the UPS's shutdown is scheduled
+    assert ran == [plan.argv, ("shutdown", "/a"), plan.argv]
+
+
 def test_the_agent_s_shutdown_takes_no_value_and_follows_its_settings():
     from windows.morpheus_agent import actions
     with pytest.raises(actions.Refused, match="takes no value"):

@@ -364,6 +364,10 @@ async def approve(db: AsyncSession, req: ApprovalRequest, actor: str, channel: s
         req.status = "awaiting_confirm"
         req.confirm_code_hash, req.confirm_channel = hash_code(code), channel
         req.confirm_expires_at = now() + timedelta(seconds=rules.CONFIRM_SECONDS)
+        # Approved in its last minute, a request still lives out its confirm window: a code
+        # sent in time is never refused because the filing ran out first
+        if req.expires_at is not None and req.expires_at < req.confirm_expires_at:
+            req.expires_at = req.confirm_expires_at
         await db.commit()
         await db.refresh(req)
         await approval_event("approval.awaiting_confirm", req, actor, to="awaiting_confirm")
