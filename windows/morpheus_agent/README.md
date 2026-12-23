@@ -13,15 +13,18 @@ What it does:
   minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
   switch the power plan, set the display timeout, switch the Fan Control config, load an OpenRGB
-  profile, report the UPS's state, and shut Windows down for APEX's UPS-safe shutdown
-  (`ups_shutdown`, below). Anything else is refused and written to `actions.log`.
+  profile, report the UPS's state, shut Windows down for APEX's UPS-safe shutdown
+  (`ups_shutdown`, below), and, only once turned on in its settings, shut the PC down or restart
+  it on Hunter's confirmed request. Anything else is refused and written to `actions.log`.
 
 Who may ask it: only APEX Core, with the key (`X-Morpheus-Key`), from an allowed address
 (localhost by default). In APEX every action is an approval request first
 (`src/machine/morpheus.py`): `machine.control` is L2 (Hunter approves it), and scheduled mode
-changes, later in Stage 3, are `machine.scheduled_mode` (L4). The one shutdown here is the UPS's
-(`machine.ups_shutdown`, below), and only on battery. Shutdown and reboot on request come later
-with `/shutdown` and `/reboot` (L3).
+changes, later in Stage 3, are `machine.scheduled_mode` (L4). The UPS's own shutdown is
+`machine.ups_shutdown` (below), and only on battery. Shutdown and restart on request are
+`machine.shutdown` and `machine.reboot` (L3: Hunter approves, then confirms with a code), and are
+never promoted to a more automatic level; after a failure drops one to L1, only Hunter's
+`/promote` brings it back, to L3.
 
 One key does both directions: the agent sends it to APEX as `X-Bot-Auth`, and APEX sends it to the
 agent as `X-Morpheus-Key`. In APEX it is `APEX_MORPHEUS_KEY` and opens only the readings and the
@@ -85,6 +88,9 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
      saved in OpenRGB, and turn on OpenRGB's SDK server (Settings > SDK Server, and start
      OpenRGB with `--server` at sign-in).
    - `games`: the .exe names of your games, e.g. `"eldenring.exe"`.
+   - `allow_shutdown` and `allow_reboot`: `false` in the example, so `/shutdown` and `/reboot`
+     are refused. Set either to `true` to let APEX shut the PC down or restart it (see
+     "Shutdown and restart" below), then restart the service.
 
 6. **Check, then send one round:**
 
@@ -240,6 +246,26 @@ device, the Corsair iCUE Link ones included. The test is his to run, at the PC:
 It talks only to OpenRGB on this PC and changes only the lights while it runs. Whether SignalRGB
 and iCUE are retired is decided from the result, by Hunter.
 
+## Shutdown and restart
+
+`/shutdown` and `/reboot` in Austin, or Shut down and Restart on the Machine page, file a
+`machine.shutdown` or `machine.reboot` request (L3). Nothing happens until Hunter approves it and
+confirms the code within 60 seconds. APEX then asks the agent at the next round of its
+once-a-minute job (later if an older request is still waiting ahead of it), and not at all if
+more than 5 minutes have passed since the confirm. The agent runs Windows' own
+`C:\Windows\System32\shutdown.exe /s` (or `/r`) with `shutdown_delay_seconds` of notice (60 by
+default, 60 to 600, so Austin's message reaches Hunter well before it ends), answers, and Austin says when the PC goes down. During the notice,
+`shutdown /a` at the PC cancels it. When the notice ends, Windows closes every program, unsaved
+work included; APEX, WSL and Austin go down with it.
+
+Both are off until `allow_shutdown` or `allow_reboot` is `true` in `morpheus.json` (then restart
+the service): until then APEX refuses the request before filing it. The agent also refuses either
+one that doesn't name an APEX approval (`A-n`), and never runs the same approval twice, so a PC
+that comes back up is not shut down again for the same request. The agent can't check that APEX
+confirmed that approval: like every action, it trusts whoever holds the key from an allowed
+address, which is APEX Core alone. APEX sends a shutdown or restart only after Hunter's confirm,
+and never more than 5 minutes after it.
+
 ## The UPS-safe shutdown (`ups_shutdown`)
 
 The last step of APEX's safe shutdown after a power loss (`src/machine/power.py`, README: UPS and
@@ -248,7 +274,10 @@ it has paused, saved the documents and stopped its containers. The agent then ch
 itself: only while Windows sees the PC on the UPS's battery does it run
 `shutdown /s /t <ups_shutdown_seconds>` (60 by default, 10 to 600 in `morpheus.json`). On mains,
 or with `"ups": false`, it refuses: neither a wrong reading in APEX nor the key alone can shut
-the PC down. It takes no value, and the same approval never runs twice (`done.json`).
+the PC down. It takes no value, and the same approval never runs twice (`done.json`). If a
+shutdown or restart Hunter asked for (`/shutdown`, `/reboot`) is still in its notice, the UPS's
+shutdown cancels it (`shutdown /a`) and takes its place, so a restart never brings the PC back up
+during the outage.
 
 With `UPS_SOURCE=morpheus` in APEX's `.env`, APEX reads the UPS from this agent's readings, so
 the UPS needs nothing more than its USB cable to Windows: no apcupsd or NUT.
@@ -259,5 +288,5 @@ restart the service (`py -3.12 morpheus_service.py restart`); `morpheus.json` ne
 ## Not here yet (later Stage 3 items)
 
 The machine modes' schedule, the cooler's LCD (not on the allowlist: adding it needs Hunter's
-OK), `/shutdown` and `/reboot`, and "in use" (a Windows service can't see the signed-in user's
-keyboard and mouse, so only gaming holds the GPU for now).
+OK), and "in use" (a Windows service can't see the signed-in user's keyboard and mouse, so only
+gaming holds the GPU for now).

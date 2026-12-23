@@ -10,14 +10,22 @@ lists. check() turns a request into a plan, or refuses it; run() carries a plan 
     ups_shutdown     nothing                               shutdown /s /t <ups_shutdown_seconds>,
                                                            only while Windows itself sees the
                                                            PC on the UPS's battery
+    shutdown         nothing; only with allow_shutdown     shutdown.exe /s /t <delay>
+    reboot           nothing; only with allow_reboot       shutdown.exe /r /t <delay>
+                     (delay: shutdown_delay_seconds)
 
 Nothing goes through a shell, and nothing APEX sends ends up in a command line: APEX names a
 choice, and the command comes from the settings file. ups_shutdown is the last step of APEX's
 UPS-safe shutdown flow (src/machine/power.py, machine.ups_shutdown): the agent checks the UPS
 itself first, so neither a wrong reading in APEX nor its key alone can shut the PC down on mains.
-Shutdown and reboot on request are not here: they are L3 in APEX and come with /shutdown and
-/reboot.
+
+Shutdown and reboot on request (/shutdown, /reboot) are L3 in APEX (/approve, then /confirm with
+a code) and come only with an APEX approval (server.py); here they are also off until Hunter
+turns them on in the settings file. Windows gives shutdown_delay_seconds of notice, so the agent
+answers and APEX records it before the PC goes down; then Windows closes every program, unsaved
+work included. shutdown /a at the PC cancels it during the notice.
 """
+import os
 import socket
 import struct
 import subprocess
@@ -36,8 +44,18 @@ ALLOWED = {
     "rgb_profile": "Load an OpenRGB profile",
     "ups_status": "Report the UPS's state",
     "ups_shutdown": "Shut Windows down while the PC runs on the UPS's battery",
+    "shutdown": "Shut the PC down (after the notice in shutdown_delay_seconds)",
+    "reboot": "Restart the PC (after the notice in shutdown_delay_seconds)",
 }
+# Turned on one by one in the settings file: off, the agent refuses them
+POWER = {"shutdown": ("/s", "allow_shutdown"), "reboot": ("/r", "allow_reboot")}
+# Shown by Windows during the notice. Fixed: nothing APEX sends goes into the command line
+# No / in it: nothing in the comment can read as one of shutdown.exe's own switches
+REQUEST_COMMENT = "APEX: Hunter approved this in Austin or on the dashboard."
+# shutdown.exe's answer when a shutdown or restart is already on its way
+ALREADY_SCHEDULED = 1190
 COMMAND_SECONDS = 20
+# Shown by Windows during the UPS safe shutdown's notice
 SHUTDOWN_COMMENT = "APEX: safe shutdown after a power loss (UPS on battery)"
 
 
@@ -47,6 +65,22 @@ class Refused(Exception):
 
 class Failed(Exception):
     """Allowed, but it did not work."""
+
+
+class TimedOut(Failed):
+    """A command did not finish in time: nobody knows whether it did its part."""
+
+
+class Unsure(Exception):
+    """Allowed and started, but nobody knows whether it happened (a shutdown.exe that never
+    answered may still have scheduled the shutdown). Kept as started: never run again, and
+    APEX counts it neither way."""
+
+
+class NotAdded(Exception):
+    """Allowed, but Windows already had a shutdown or restart on its way, so this call
+    scheduled nothing. Known not done: kept as such, never run again, and APEX counts it
+    neither way."""
 
 
 @dataclass(frozen=True)
@@ -66,7 +100,14 @@ def choices(cfg: Config) -> dict[str, object]:
         "rgb_profile": list(cfg.openrgb_profiles),
         "ups_status": None,
         "ups_shutdown": None,
+        # Listed only when turned on: APEX files no request the agent would refuse
+        **{action: None for action, (_, setting) in POWER.items() if getattr(cfg, setting)},
     }
+
+
+def shutdown_exe() -> str:
+    """Windows' own shutdown.exe by its full path, never whatever PATH finds first."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
 
 
 def check(cfg: Config, action, value) -> Plan:
@@ -94,6 +135,16 @@ def check(cfg: Config, action, value) -> Plan:
         if not isinstance(value, str) or value not in cfg.openrgb_profiles:
             raise Refused(f"rgb_profile must be one of: {', '.join(cfg.openrgb_profiles) or 'none set'}")
         return Plan(action, value)
+    if action in POWER:
+        switch, setting = POWER[action]
+        if not getattr(cfg, setting):
+            raise Refused(f"{action} is turned off in this agent's settings ({setting})")
+        if value is not None:
+            raise Refused(f"{action} takes no value")
+        # /d last, as in Microsoft's own example (shutdown /r /t 60 /c "..." /f /d p:4:1). /f
+        # is implied by any /t above 0; written out, so no program can hold the shutdown up
+        return Plan(action, None, (shutdown_exe(), switch, "/t", str(cfg.shutdown_delay_seconds),
+                                   "/c", REQUEST_COMMENT, "/f", "/d", "p:0:0"))
     if value is not None:
         raise Refused(f"{action} takes no value")
     if action == "ups_shutdown":
@@ -113,7 +164,7 @@ def run_command(argv: tuple[str, ...], timeout: float = COMMAND_SECONDS) -> tupl
     except FileNotFoundError:
         raise Failed(f"{Path(argv[0]).name} was not found") from None
     except subprocess.TimeoutExpired:
-        raise Failed(f"{Path(argv[0]).name} did not finish in {timeout:.0f} seconds") from None
+        raise TimedOut(f"{Path(argv[0]).name} did not finish in {timeout:.0f} seconds") from None
     out = decode_output(done.stdout or b"") + decode_output(done.stderr or b"")
     return done.returncode, out.strip()[-300:]
 
@@ -221,6 +272,22 @@ class Runner:
         if plan.action == "rgb_profile":
             self.openrgb(plan.value)
             return {"done": True}
+        if plan.action in POWER:
+            try:
+                code, out = self.command(plan.argv)
+            except TimedOut as e:
+                # Windows may have scheduled it all the same: not a failure that counts
+                raise Unsure(f"{e}, so the {plan.action} may or may not be scheduled") from None
+            if code == ALREADY_SCHEDULED:
+                # Not this action's failure, and nothing was scheduled by this call: APEX keeps
+                # the type's level, says plainly that it wasn't added, and doesn't send it again
+                raise NotAdded(f"a shutdown or restart was already on its way on this PC, so "
+                               f"this {plan.action} wasn't added to it (shutdown /a at the PC "
+                               "cancels the one on its way)")
+            if code != 0:
+                raise Failed(f"shutdown.exe ended with {code}: {out[:200]}")
+            # Windows only scheduled it: the agent answers now, well before the PC goes down
+            return {"done": True, "in_seconds": self.cfg.shutdown_delay_seconds}
         if plan.action == "ups_shutdown":
             # The agent's own look at the UPS decides, not APEX's word
             state = self.ups()
@@ -228,6 +295,30 @@ class Runner:
                 raise Failed("the PC is not on the UPS's battery as Windows sees it, so it is "
                              "not shut down")
             code, out = self.command(plan.argv)
+            if code == ALREADY_SCHEDULED:
+                # A shutdown or restart Hunter asked for is in its notice. On battery the UPS's
+                # shutdown takes its place (a restart would bring the PC back up during the
+                # outage): cancel that one, then schedule this one
+                cancelled, _ = self.command((plan.argv[0], "/a"))
+                if cancelled == 0:
+                    try:
+                        code, out = self.command(plan.argv)
+                    except TimedOut as e:
+                        raise Failed(f"the shutdown or restart on its way was cancelled for the "
+                                     f"UPS's shutdown, which then {e}, so it may or may not be "
+                                     "scheduled") from None
+                    except Failed as e:
+                        code, out = -1, str(e)
+                    if code == ALREADY_SCHEDULED:
+                        raise Failed("the shutdown or restart on its way was cancelled for the "
+                                     "UPS's shutdown, but another one was scheduled before it "
+                                     "could be, so that one is on its way now")
+                    if code != 0:
+                        # Nothing is on its way now: said plainly, so the UPS flow's failure
+                        # note doesn't read as if the earlier shutdown would still happen
+                        raise Failed(f"the shutdown or restart on its way was cancelled for the "
+                                     f"UPS's shutdown, which then ended with {code}: {out[:200]}. "
+                                     "Nothing is scheduled now")
             if code != 0:
                 raise Failed(f"shutdown ended with {code}: {out[:200]}")
             return {"done": True, "seconds": int(plan.argv[3]), "ups": state.as_dict()}

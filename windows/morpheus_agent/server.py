@@ -6,15 +6,17 @@
     POST /actions   {"action": "power_plan", "value": "balanced", "request": "A-12"}
 
 Every request needs the key in X-Morpheus-Key and must come from an allowed address
-(allowed_clients). Every action asked for is written to the actions log, done, refused or
-failed, with who asked and the APEX approval it came with; the key never is. One action runs at
-a time.
+(allowed_clients). Every action asked for is written to the actions log, done, refused, failed,
+unsure (it may or may not have happened) or not_added (Windows already had a shutdown on its
+way), with who asked and the APEX approval it came with; the key never is. One action runs at
+a time. Shutdown and reboot run only with an APEX approval (A-n), so a repeat is always known.
 """
 import hmac
 import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -22,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import VERSION, power
-from .actions import ALLOWED, Failed, Refused, Runner, check, choices
+from .actions import ALLOWED, POWER, Failed, NotAdded, Refused, Runner, Unsure, check, choices
 from .config import Config
 
 MAX_BODY = 4096
@@ -32,6 +34,8 @@ READ_SECONDS = 10
 LOCK_WAIT = 5
 # How long the agent remembers an approval it started or did, so a repeat is never run twice
 KEEP_SECONDS = 3600
+# An APEX approval's reference, as APEX sends it with an action (approval_rules.key)
+APPROVAL = re.compile(r"A-[1-9][0-9]{0,9}")
 audit = logging.getLogger("morpheus.actions")
 logger = logging.getLogger("morpheus")
 
@@ -79,7 +83,7 @@ class Done:
                 if not isinstance(loaded, dict):
                     raise ValueError("not an object")
                 self.items = {k: v for k, v in loaded.items() if isinstance(v, dict)
-                              and v.get("state") in ("started", "done", "failed")
+                              and v.get("state") in ("started", "done", "failed", "not_added")
                               and isinstance(v.get("at"), (int, float))}
             except (OSError, ValueError, UnicodeDecodeError) as e:
                 # Read once, at start: a fixed file takes effect when the service restarts
@@ -201,6 +205,12 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 # address", which says nothing about the action (APEX counts only this one)
                 self._record("refused", action, value, request, str(e))
                 return self._answer(422, {"refused": str(e)})
+            if action in POWER and not (isinstance(request, str) and APPROVAL.fullmatch(request)):
+                # Only with the APEX approval it was confirmed for, so done.json always knows a
+                # repeat: a PC that comes back up is never shut down again for the same request
+                why = f"{action} comes only with the APEX approval it was confirmed for (A-n)"
+                self._record("refused", action, value, request, why)
+                return self._answer(422, {"refused": why})
             if action != "ups_status" and done.broken:
                 # A request without its approval key would skip the record: nothing that
                 # changes the PC runs while the record can't be read (a UPS read changes nothing)
@@ -231,6 +241,11 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 if before["state"] == "failed":
                     self._record("failed", action, value, request, "already failed: not run again")
                     return self._answer(502, {**before["result"], "repeated": True})
+                if before["state"] == "not_added":
+                    self._record("not_added", action, value, request,
+                                 "already answered: not run again")
+                    return self._answer(409, {**before["result"], "not_added": True,
+                                              "repeated": True})
                 # Started, and the agent stopped before it could say how it went
                 why = "it may already have been done before the agent restarted: not run again"
                 self._record("refused", action, value, request, why)
@@ -254,6 +269,24 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                                      not_saved, request)
                 self._record("failed", action, value, request, str(e))
                 return self._answer(502, {"failed": str(e)})
+            except NotAdded as e:
+                # Nothing was scheduled by this call. Kept as such: a repeat gets this answer
+                # again, never a second shutdown.exe that could then add it. 409 with not_added:
+                # APEX doesn't count it, and tells Hunter it wasn't added
+                answer = {"refused": str(e)}
+                if seen is not None:
+                    try:
+                        done.put(seen, "not_added", answer)
+                    except NotRecorded as not_saved:
+                        logger.error("%s: %s was not added but is recorded as only started",
+                                     not_saved, request)
+                self._record("not_added", action, value, request, str(e))
+                return self._answer(409, {**answer, "not_added": True})
+            except Unsure as e:
+                # It stays "started": a repeat is refused (409), never run again, and APEX counts
+                # a 500 as unknown, not as the action's failure: so the log says unsure too
+                self._record("unsure", action, value, request, str(e))
+                return self._answer(500, {"failed": str(e)})
             except Exception as e:  # never the whole server
                 # It may have changed something before it broke, so it stays "started": a repeat
                 # is not run, and APEX counts a 500 as unknown, not as the action's failure

@@ -124,6 +124,8 @@ pause - Pause APEX: no new builds, no overnight batch, nothing approved automati
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
 mode - Machine mode: /mode, or /mode normal, quiet, covert or high
+shutdown - Shut the PC down: you approve, then confirm a code
+reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
@@ -172,7 +174,9 @@ the confirm code) and Austin says so. A sub-type (`sentinel.restart.retry`) shar
 level and record. Only runs filed at the type's current level, since its last change, count: after
 20 clean ones in a row Austin offers to move it up one level, which only you can do:
 `/promote <type>`. Money, secrets, deploys, outreach, shutdown and reboot never move up, nor do
-types outside the master plan's table. The dashboard lists every type's level and clean runs
+types outside the master plan's table. The one exception: after a failure drops shutdown or
+reboot to L1, `/promote machine.shutdown` (or `machine.reboot`) brings it back to L3, with its
+confirm code, and never higher. The dashboard lists every type's level and clean runs
 (`GET /api/approvals/levels`).
 
 A late or wrong code, or one sent from the other place (a Telegram code on the dashboard), ends
@@ -459,6 +463,30 @@ approval notice is the message. A message that could not be sent is tried again 
 `MACHINE_MONITOR=false` turns the readings off, `MACHINE_ALERTS=false` only the alerts. When
 `nvidia-smi` is there but fails, or a message can't be sent, the job counts as failed and the
 supervisor says so; the other readings are still saved.
+
+### Shutdown and restart
+
+`/shutdown [reason]` and `/reboot [reason]` in Austin, or Shut down and Restart on the Machine page
+(`POST /api/machine/power` with `{"action": "shutdown"}` or `"reboot"`), file one approval request:
+`machine.shutdown` or `machine.reboot`, both L3 in the master plan's table and never promoted to a
+more automatic level. A counted failure (the agent refused it or `shutdown.exe` failed) drops it
+to L1, only a suggestion; a missed 5-minute window, an unsure answer or a shutdown Windows already
+had leave the level as it is. From L1, `/promote machine.shutdown` (or `machine.reboot`) brings it
+back to L3, never higher. Nothing happens until you `/approve A-n` and send the `/confirm A-n <code>` line within
+60 seconds (or Approve and Confirm on the dashboard). The `morpheus-actions` job runs every minute
+and asks the Windows agent at its next round, unless an older Morpheus request is still waiting
+ahead of it (requests run oldest approval first). If more than 5 minutes have passed since the
+confirm, it is given up without being sent. The agent runs Windows' own `shutdown.exe` with the
+notice set in its settings (`shutdown_delay_seconds`, 60 by default and at least, at most 600), and Austin says
+when the PC goes down. `shutdown /a` at
+the PC cancels it during the notice. Then Windows closes every program, unsaved work included, and
+APEX, WSL and Austin go down with it.
+
+Before filing, APEX checks that the agent answers and that its settings turn the action on
+(`allow_shutdown`, `allow_reboot` in `morpheus.json`, both off in the example): otherwise the
+request is refused with the reason and nothing is filed. A request that does fail at the agent
+drops the type to L1, where APEX only suggests it, until you bring it back to L3 with
+`/promote`. The only automatic shutdown is the UPS one (`machine.ups_shutdown`, below).
 
 ## UPS and the safe shutdown
 

@@ -144,6 +144,21 @@ export function modeFiledNote(label: string, filed: ModeFiled): string {
   return `Asked for ${label}: ${filed.key} waits for your OK on the Approvals page or with /approve ${filed.key} in Austin. It runs within a minute of the OK.`;
 }
 
+// POST /api/machine/power: shut the PC down or restart it (machine.shutdown, machine.reboot: L3)
+export const POWER_ACTIONS = [
+  { action: 'shutdown', label: 'Shut down', what: 'shut the PC down', kind: 'machine.shutdown' },
+  { action: 'reboot', label: 'Restart', what: 'restart the PC', kind: 'machine.reboot' },
+] as const;
+export type PowerAction = (typeof POWER_ACTIONS)[number];
+
+// The line shown after asking for a shutdown or restart, from the API's answer
+export function powerFiledNote(power: PowerAction, filed: ModeFiled): string {
+  // After a failure the type drops to L1, where APEX only suggests. Only Hunter brings it back,
+  // to L3 and never higher (approval_rules.BACK_FROM_L1)
+  if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): ${power.kind} dropped to L1 after a failure, so APEX won't ${power.what}. Do it at the PC yourself, or bring it back to L3 with /promote ${power.kind} in Austin and ask again.`;
+  return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. APEX then sends it to the Windows agent at a once-a-minute round, after any older approved request. If APEX hasn't sent it 5 minutes after the confirm, it drops it. Windows gives its notice before it goes.`;
+}
+
 // The time spans the history charts offer. The API takes 1 hour to 180 days (store.HOURLY_DAYS)
 export const RANGES: { hours: number; label: string }[] = [
   { hours: 1, label: '1 hour' },

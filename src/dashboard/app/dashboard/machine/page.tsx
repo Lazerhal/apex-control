@@ -13,10 +13,12 @@ import {
   type MachineRule,
   type MachineSeries,
   type ModeFiled,
+  type PowerAction,
   type PowerStatus,
   GROUP_LABELS,
   LEVEL_STYLE,
   LINE_COLORS,
+  POWER_ACTIONS,
   RANGES,
   SOURCE_LABELS,
   actionFiledNote,
@@ -43,6 +45,7 @@ import {
   outageLine,
   powerEventTone,
   powerEventWords,
+  powerFiledNote,
   ruleFor,
   ruleTitle,
   runsOf,
@@ -199,6 +202,44 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
           {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
         </>
       )}
+    </Section>
+  );
+}
+
+// Shut down and restart. Asking files one L3 request: nothing happens until Hunter approves it
+// and confirms the code on the Approvals page or in Austin
+function ShutdownSection() {
+  const [note, setNote] = useState<string | null>(null);
+  const [asking, setAsking] = useState<string | null>(null);
+  // Set at once, before the next render: a double click files one request, not two
+  const askingNow = useRef(false);
+
+  async function ask(power: PowerAction) {
+    if (askingNow.current) return;
+    askingNow.current = true;
+    setAsking(power.action);
+    setNote(null);
+    try {
+      const filed: ModeFiled = await apiFetch('/api/machine/power', { method: 'POST', body: JSON.stringify({ action: power.action }) });
+      setNote(powerFiledNote(power, filed));
+    } catch (e) {
+      setNote(e instanceof ApiError && e.detail ? e.detail : `Could not ask to ${power.what}.`);
+    } finally {
+      askingNow.current = false;
+      setAsking(null);
+    }
+  }
+
+  return (
+    <Section title="Shut down and restart" note={<>Shut down or restart the PC through the Windows agent. Each asks for your OK and then a confirm code on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or in Austin (/shutdown, /reboot). Windows gives notice, then closes every program.</>}>
+      <div style={{ display: 'flex', gap: '8px' }}>
+        {POWER_ACTIONS.map(power => (
+          <button key={power.action} onClick={() => ask(power)} disabled={asking !== null} style={{ ...smallButton, cursor: asking ? 'wait' : 'pointer' }}>
+            {asking === power.action ? 'Asking...' : power.label}
+          </button>
+        ))}
+      </div>
+      {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
     </Section>
   );
 }
@@ -814,6 +855,8 @@ export default function MachinePage() {
 
       <PowerSection loadedAt={loadedAt} />
 
+      <ShutdownSection />
+
       <Section title="Recent alerts" note={`The last ${ALERT_LIMIT}, open ones first. Alerts only tell: nothing on the machine is changed.`}>
         {!alerts ? <Empty>The recent alerts could not be loaded.</Empty> : alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
@@ -874,7 +917,7 @@ export default function MachinePage() {
       </Section>
 
       <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-        The shutdown and reboot controls arrive later in Stage 3.
+        The modes&apos; schedule arrives later in Stage 3.
       </p>
     </div>
   );

@@ -1134,6 +1134,57 @@ def test_the_agent_shuts_down_only_on_battery():
         failing.run(plan)
 
 
+def test_on_battery_the_ups_shutdown_replaces_a_restart_on_its_way():
+    from windows.morpheus_agent import actions, power as agent_power
+    cfg = _agent_cfg()
+    plan = actions.check(cfg, "ups_shutdown", None)
+    ran, pending = [], ["reboot"]
+
+    def command(argv, timeout=20):
+        ran.append(argv)
+        if argv[1] == "/a":
+            pending.clear()
+            return 0, ""
+        return (actions.ALREADY_SCHEDULED, "already pending") if pending else (0, "")
+    runner = actions.Runner(cfg, command=command, ups=lambda: agent_power.UpsState(True, 61.0, 12))
+    assert runner.run(plan)["seconds"] == 60
+    # The restart Hunter asked for is cancelled, then the UPS's shutdown is scheduled
+    assert ran == [plan.argv, ("shutdown", "/a"), plan.argv]
+
+    # If the UPS's shutdown then fails, the step says that nothing is scheduled any more
+    calls = []
+
+    def fails_after_cancel(argv, timeout=20):
+        calls.append(argv)
+        if argv[1] == "/a":
+            return 0, ""
+        return (actions.ALREADY_SCHEDULED, "pending") if len(calls) == 1 else (5, "denied")
+    runner = actions.Runner(cfg, command=fails_after_cancel,
+                            ups=lambda: agent_power.UpsState(True, 61.0, 12))
+    with pytest.raises(actions.Failed, match="Nothing is scheduled now"):
+        runner.run(plan)
+
+    # Each other ending says what it leaves behind
+    def then(second):
+        seen = []
+
+        def command(argv, timeout=20):
+            seen.append(argv)
+            if argv[1] == "/a":
+                return 0, ""
+            if len(seen) == 1:
+                return actions.ALREADY_SCHEDULED, "pending"
+            return second()
+        return actions.Runner(cfg, command=command, ups=lambda: agent_power.UpsState(True, 61.0, 12))
+
+    def stalls():
+        raise actions.TimedOut("shutdown did not finish in 20 seconds")
+    with pytest.raises(actions.Failed, match="may or may not be scheduled"):
+        then(stalls).run(plan)
+    with pytest.raises(actions.Failed, match="that one is on its way now"):
+        then(lambda: (actions.ALREADY_SCHEDULED, "pending")).run(plan)
+
+
 def test_the_agent_s_shutdown_takes_no_value_and_follows_its_settings():
     from windows.morpheus_agent import actions
     with pytest.raises(actions.Refused, match="takes no value"):

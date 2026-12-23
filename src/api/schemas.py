@@ -823,6 +823,14 @@ class MachineModeIn(RequestModel):
     mode: Literal["normal", "quiet_build", "covert_sleep", "high_performance"]
     reason: Optional[str] = Field(default=None, max_length=300)
 
+class MachinePowerIn(RequestModel):
+    """Shut the PC down or restart it: one approval request (machine.shutdown or machine.reboot,
+    L3: Hunter approves, then confirms the code)."""
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["shutdown", "reboot"]
+    reason: Optional[str] = Field(default=None, max_length=300)
+
 class MachineModeStep(BaseModel):
     action: str
     value: Optional[Union[StrictStr, StrictInt]] = None
