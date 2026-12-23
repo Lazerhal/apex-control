@@ -249,9 +249,11 @@ async def test_a_commit_whose_ci_cant_be_read_keeps_the_rest(client, session, db
     monkeypatch.setattr(gi, "gh_api", no_ci)
     assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
     row = await db.fetchrow("select * from repo_activity")
-    assert row["error"] is None and row["ci_state"] is None and row["last_commit_sha"] == SHA
+    assert row["error"] is None and row["ci_state"] == "unknown" and row["last_commit_sha"] == SHA
     prs = json.loads(row["open_prs"])
-    assert [p["number"] for p in prs] == [82] and prs[0]["ci"] is None
+    assert [p["number"] for p in prs] == [82] and prs[0]["ci"] == "unknown"
+    github = (await client.get("/api/integrations")).json()["projects"][0]["github"]
+    assert github["ci"] == "unknown" and github["open_prs"][0]["ci"] == "unknown"
 
 
 async def test_other_ci_errors_still_fail_the_read(client, session, db, monkeypatch):
@@ -285,7 +287,7 @@ async def test_ci_with_no_total_reads_on_and_is_not_success(monkeypatch):
             return {"check_runs": [ok] * 100}  # no total_count, every page full
         return {"state": "pending", "total_count": 0}
     monkeypatch.setattr(gi, "gh_api", gh_api)
-    assert await gi.commit_ci("a/b", SHA) == "pending"
+    assert await gi.commit_ci("a/b", SHA) == "partial"
     assert asked == list(range(1, gi.CHECK_RUNS_PAGES + 1))
 
 
@@ -312,57 +314,74 @@ async def test_ci_not_success_when_runs_are_left_unread(monkeypatch):
             return {"total_count": 10_000, "check_runs": [ok] * 100}
         return {"state": "pending", "total_count": 0}
     monkeypatch.setattr(gi, "gh_api", gh_api)
-    assert await gi.commit_ci("a/b", SHA) == "pending"
+    # Not "pending": nothing it read is running. "partial": the unread ones may fail
+    assert await gi.commit_ci("a/b", SHA) == "partial"
 
 
-async def test_counts_every_open_pr_but_keeps_one_page(client, session, db, monkeypatch):
-    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
-    pull = {"number": 1, "title": "t", "user": {"login": "x"}, "draft": False,
-            "updated_at": None, "head": {"sha": None}}
-    pages = {1: [dict(pull, number=n) for n in range(100)],
-             2: [dict(pull, number=n) for n in range(100, 101)]}
-    fake = fake_github()
-
-    async def paged(path):
-        if "/pulls?" in path:
-            return pages[int(path.rsplit("page=", 1)[1])]
-        return await fake(path)
-    monkeypatch.setattr(gi, "gh_api", paged)
-    await gi.ingest(session, NOW)
-    row = await db.fetchrow("select open_pr_count, open_prs_capped, open_prs from repo_activity")
-    assert row["open_pr_count"] == 101 and len(json.loads(row["open_prs"])) == 100
-    assert row["open_prs_capped"] is False
+def _pulls(n):
+    return [{"number": i, "title": "t", "user": {"login": "x"}, "draft": False,
+             "updated_at": None, "head": {"sha": None}} for i in range(n)]
 
 
-@pytest.mark.parametrize("total, count, capped, pages_read", [
-    (gi.PRS_PAGE * gi.PRS_PAGES - 1, gi.PRS_PAGE * gi.PRS_PAGES - 1, False, gi.PRS_PAGES),
-    # Exactly full pages: the count can't see an end, so it says "at least"
-    (gi.PRS_PAGE * gi.PRS_PAGES, gi.PRS_PAGE * gi.PRS_PAGES, True, gi.PRS_PAGES),
-    (gi.PRS_PAGE * gi.PRS_PAGES + 1, gi.PRS_PAGE * gi.PRS_PAGES, True, gi.PRS_PAGES),
+@pytest.mark.parametrize("on_page, search, count, capped, searched", [
+    (99, None, 99, False, False),  # not a full page: that is the count
+    (100, {"total_count": 100}, 100, False, True),
+    (100, {"total_count": 1001}, 1001, False, True),
+    (100, gi.GitHubError("gh api failed: HTTP 403"), 100, True, True),  # search refused
+    (100, {"total_count": "odd"}, 100, True, True),
 ])
-async def test_pr_count_at_the_page_limit(client, session, db, monkeypatch, total, count, capped, pages_read):
+async def test_open_pr_count(client, session, db, monkeypatch, on_page, search, count, capped,
+                             searched):
     apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
-    pull = {"number": 1, "title": "t", "user": {"login": "x"}, "draft": False,
-            "updated_at": None, "head": {"sha": None}}
-    fake = fake_github()
+    fake = fake_github(pulls=_pulls(on_page))
     asked = []
 
-    async def paged(path):
-        if "/pulls?" in path:
-            page = int(path.rsplit("page=", 1)[1])
-            asked.append(page)
-            start = (page - 1) * gi.PRS_PAGE
-            return [dict(pull, number=n) for n in range(start, min(start + gi.PRS_PAGE, total))]
+    async def gh_api(path):
+        if path.startswith("search/issues?"):
+            asked.append(path)
+            if isinstance(search, Exception):
+                raise search
+            return search
         return await fake(path)
-    monkeypatch.setattr(gi, "gh_api", paged)
-    await gi.ingest(session, NOW)
-    row = await db.fetchrow("select open_pr_count, open_prs_capped from repo_activity")
+    monkeypatch.setattr(gi, "gh_api", gh_api)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}  # a failed count fails nothing
+    row = await db.fetchrow("select open_pr_count, open_prs_capped, open_prs from repo_activity")
     assert (row["open_pr_count"], row["open_prs_capped"]) == (count, capped)
-    assert max(asked) == pages_read
+    assert len(json.loads(row["open_prs"])) == on_page
+    assert bool(asked) is searched
+    if searched:
+        assert "repo%3ALazerhal/apex-control%20is%3Apr%20is%3Aopen" in asked[0]
     (item,) = (await client.get("/api/integrations")).json()["projects"]
     assert item["project"]["id"] == apx["id"]
     assert item["github"]["open_pr_count"] == count
     assert item["github"]["open_pr_count_capped"] is capped
+
+
+async def test_pr_ci_stops_at_the_repo_time_limit(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    pulls = [dict(p, head={"sha": PR_SHA}) for p in _pulls(5)]
+    monkeypatch.setattr(gi, "gh_api", fake_github(pulls=pulls))
+    clock = iter([0.0, 1.0, 2.0, gi.REPO_SECONDS + 1, gi.REPO_SECONDS + 2, gi.REPO_SECONDS + 3])
+    monkeypatch.setattr(gi, "_clock", lambda: next(clock))
+    await gi.ingest(session, NOW)
+    prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
+    assert [p["ci"] for p in prs] == ["pending", "pending", None, None, None]
+
+
+async def test_a_case_only_change_is_the_same_repo(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    await gi.ingest(session, NOW)
+    await client.patch(f"/api/projects/{apx['id']}", json={"github_repo": "lazerhal/Apex-Control"})
+    github = (await client.get("/api/integrations")).json()["projects"][0]["github"]
+    assert github["state"] != "waiting" and github["last_commit"]["sha"] == SHA
+
+    async def down(path):
+        raise gi.GitHubError("gh api failed: HTTP 502")
+    monkeypatch.setattr(gi, "gh_api", down)
+    await gi.ingest(session, NOW)
+    row = await db.fetchrow("select repo, last_commit_sha, error from repo_activity")
+    assert row["last_commit_sha"] == SHA and row["error"] == "gh api failed: HTTP 502"
 
 
 async def test_manual_run_exits_1_when_nothing_was_read(client, monkeypatch):

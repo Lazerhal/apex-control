@@ -7,7 +7,9 @@ export type IntegrationProjectRef = { id: string; apex_id: string; key: string |
 
 export type GithubCommit = { sha: string; message: string | null; author: string | null; at: string | null; url: string };
 
-export type CiState = 'success' | 'failure' | 'pending' | 'none';
+// The same states as CI_STATES in src/github_ingest.py (checked in the tests). partial: more
+// check runs than were read, the read ones passed; unknown: GitHub has no checks for the commit
+export type CiState = 'success' | 'failure' | 'pending' | 'none' | 'partial' | 'unknown';
 
 export type GithubPullRequest = {
   number: number;
@@ -86,6 +88,8 @@ export const CI_LABELS: Record<CiState, string> = {
   failure: 'CI failing',
   pending: 'CI running',
   none: 'no CI',
+  partial: 'CI partly read',
+  unknown: 'CI not readable',
 };
 
 export const CI_COLORS: Record<CiState, string> = {
@@ -93,6 +97,8 @@ export const CI_COLORS: Record<CiState, string> = {
   failure: '#EF4444',
   pending: '#F59E0B',
   none: '#6B7280',
+  partial: '#3B82F6',
+  unknown: '#6B7280',
 };
 
 // The short label for a project: its key, or its APEX id when it has no key

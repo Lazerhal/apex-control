@@ -918,7 +918,7 @@ class GithubPullRequest(BaseModel):
     author: Optional[str]
     draft: bool
     updated_at: Optional[datetime]
-    # success, failure, pending or none; None: not read (only the newest ones are)
+    # One of CI_STATES (src/github_ingest.py); None: not read (only the newest ones are)
     ci: Optional[str]
     url: str
 

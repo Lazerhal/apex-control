@@ -816,10 +816,10 @@ class RepoActivity(Base):
     last_commit_at = Column(DateTime(timezone=True))
     # On the default branch in the 7 days before checked_at, at most COMMITS_PAGE
     commits_7d = Column(Integer)
-    # The default branch's newest commit: success, failure, pending or none
+    # The default branch's newest commit: one of CI_STATES in src/github_ingest.py
     ci_state = Column(String(10))
     open_pr_count = Column(Integer)
-    # True: every page that is counted was full (PRS_PAGES), so there may be more
+    # True: GitHub's search could not count past the first full page, so there may be more
     open_prs_capped = Column(Boolean, nullable=False, default=False, server_default="false")
     # [{number, title, author, draft, updated_at, ci}], newest updated first
     open_prs = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))

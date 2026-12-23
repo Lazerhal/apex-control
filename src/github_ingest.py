@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -45,10 +46,12 @@ PRS_PAGE = 100
 # Open PRs whose CI is read, newest updated first; the others show without it
 PRS_WITH_CI = 20
 CHECK_RUNS_PAGE = 100
-CHECK_RUNS_PAGES = 5
-# Pages of open PRs counted; the first PRS_PAGE are stored
-PRS_PAGES = 10
+CHECK_RUNS_PAGES = 2
+# Past this many seconds on one repo, the remaining PRs' CI is left unread (None), so one slow
+# repo can't hold up the others or run the job past its timeout
+REPO_SECONDS = 180
 MAX_ERROR = 300
+_clock = time.monotonic  # the tests move it
 
 # owner/name, from https://github.com/owner/name(.git)(/), git@github.com:owner/name(.git) or
 # owner/name. GitHub's own rules: an owner is letters, digits and single hyphens, a name letters,
@@ -60,7 +63,9 @@ _REPO = re.compile(
 
 # Check-run conclusions that count as failed. success, neutral, skipped and stale don't
 FAILED_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
-CI_STATES = ("success", "failure", "pending", "none")
+# What ci_state gives, plus two of commit_ci's: partial (more check runs than were read, all of
+# the read ones passed) and unknown (GitHub has no checks for that commit, say a fork PR's head)
+CI_STATES = ("success", "failure", "pending", "none", "partial", "unknown")
 
 
 class GitHubError(Exception):
@@ -151,8 +156,9 @@ async def gh_api(path: str):
 
 
 async def commit_ci(repo: str, sha: str) -> str:
-    """The commit's CI from every page of its check runs (at most CHECK_RUNS_PAGES). When not
-    all of them could be read, a success is reported as pending: the unread ones may fail."""
+    """The commit's CI from its check runs (at most CHECK_RUNS_PAGES pages) and statuses. When
+    more runs exist than were read and the read ones all passed, it is partial: the unread
+    ones may fail, and nothing may be running."""
     runs: list[dict] = []
     total = 0
     complete = False
@@ -169,18 +175,35 @@ async def commit_ci(repo: str, sha: str) -> str:
             break
     status = await gh_api(f"repos/{repo}/commits/{sha}/status")
     state = ci_state(runs, status)
-    return "pending" if state == "success" and not complete else state
+    return "partial" if state == "success" and not complete else state
 
 
-async def ci_or_none(repo: str, sha: str) -> str | None:
-    """One commit's CI, or None when GitHub has no such commit (say a fork PR's head commit,
-    which the repo's own checks API may not know). Any other error (login, rate limit, GitHub
-    down) fails the repo's read as usual, so the page and the supervisor see it."""
+async def ci_or_unknown(repo: str, sha: str) -> str:
+    """One commit's CI, or unknown when GitHub has no checks for that commit (a 404, say a fork
+    PR's head commit). Any other error (login, rate limit, GitHub down) fails the repo's read as
+    usual, so the page and the supervisor see it."""
     try:
         return await commit_ci(repo, sha)
     except NotFound as e:
         logger.info("GitHub ingestor: CI of %s@%s not read: %s", repo, sha[:12], e)
-        return None
+        return "unknown"
+
+
+async def count_open_prs(repo: str, first_page: int) -> tuple[int, bool]:
+    """(count, capped). A first page that is not full is the count. A full one asks GitHub's
+    search for the total in one call; if that fails, the count is the page, marked capped."""
+    if first_page < PRS_PAGE:
+        return first_page, False
+    try:
+        found = await gh_api("search/issues?per_page=1&q=" + quote(f"repo:{repo} is:pr is:open"))
+        total = found.get("total_count")
+        if isinstance(total, int) and total >= first_page:
+            return total, False
+    except NotFound:
+        pass
+    except GitHubError as e:
+        logger.info("GitHub ingestor: open PRs of %s not counted: %s", repo, e)
+    return first_page, True
 
 
 @dataclass
@@ -194,9 +217,9 @@ class RepoRead:
     last_commit_author: str | None = None
     last_commit_at: datetime | None = None
     commits_7d: int = 0
-    ci_state: str | None = "none"  # None: could not be read
+    ci_state: str = "none"
     open_pr_count: int = 0
-    open_prs_capped: bool = False  # every counted page was full: there may be more
+    open_prs_capped: bool = False  # the count is only the first page: there may be more
     open_prs: list[dict] = field(default_factory=list)
 
 
@@ -207,6 +230,7 @@ def _author(commit: dict) -> str | None:
 
 
 async def read_repo(repo: str, now: datetime) -> RepoRead:
+    deadline = _clock() + REPO_SECONDS
     info = await gh_api(f"repos/{repo}")
     branch = info.get("default_branch") or "main"
     read = RepoRead(default_branch=branch, visibility=info.get("visibility"),
@@ -227,18 +251,11 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
         read.last_commit_author = _author(head)
         read.last_commit_at = when(((head.get("commit") or {}).get("committer") or {}).get("date"))
         if read.last_commit_sha:
-            read.ci_state = await ci_or_none(repo, read.last_commit_sha)
-    pulls: list[dict] = []
-    read.open_prs_capped = True  # until a page that is not full shows the end
-    for page in range(1, PRS_PAGES + 1):  # every page, for the count; only the first is kept
-        batch = await gh_api(f"repos/{repo}/pulls?state=open&sort=updated&direction=desc"
-                             f"&per_page={PRS_PAGE}&page={page}") or []
-        pulls.extend(batch)
-        if len(batch) < PRS_PAGE:
-            read.open_prs_capped = False
-            break
-    read.open_pr_count = len(pulls)
-    for n, pull in enumerate(pulls[:PRS_PAGE]):
+            read.ci_state = await ci_or_unknown(repo, read.last_commit_sha)
+    pulls = await gh_api(f"repos/{repo}/pulls?state=open&sort=updated&direction=desc"
+                         f"&per_page={PRS_PAGE}") or []
+    read.open_pr_count, read.open_prs_capped = await count_open_prs(repo, len(pulls))
+    for n, pull in enumerate(pulls):
         sha = (pull.get("head") or {}).get("sha")
         read.open_prs.append({
             "number": pull.get("number"),
@@ -246,8 +263,9 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
             "author": one_line((pull.get("user") or {}).get("login"), 100),
             "draft": bool(pull.get("draft")),
             "updated_at": pull.get("updated_at"),
-            # None: not read (past PRS_WITH_CI)
-            "ci": await ci_or_none(repo, sha) if sha and n < PRS_WITH_CI else None,
+            # None: not read (past PRS_WITH_CI, or past the repo's REPO_SECONDS)
+            "ci": await ci_or_unknown(repo, sha)
+            if sha and n < PRS_WITH_CI and _clock() < deadline else None,
         })
     return read
 
@@ -276,7 +294,8 @@ async def store(db: AsyncSession, project_id, repo: str, now: datetime,
     else:
         values = dict(repo=repo, checked_at=now, error=error)
         old = await db.scalar(select(RepoActivity.repo).where(RepoActivity.project_id == project_id))
-        update = values if old in (None, repo) else dict(
+        # GitHub's owner/name ignore case: Lazerhal/X and lazerhal/x are the same repo
+        update = values if old is None or old.lower() == repo.lower() else dict(
             values, default_branch=None, visibility=None, pushed_at=None, last_commit_sha=None,
             last_commit_message=None, last_commit_author=None, last_commit_at=None,
             commits_7d=None, ci_state=None, open_pr_count=None, open_prs_capped=False,

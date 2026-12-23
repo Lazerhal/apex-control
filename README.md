@@ -540,11 +540,18 @@ Sentinel's GitHub ingestor (`src/github_ingest.py`, the `github-ingest` job) run
 For each live project whose `github_repo` is a GitHub repo (`https://github.com/owner/name`,
 `git@github.com:owner/name.git` or `owner/name`) it reads the default branch, visibility and last
 push, the commits on the default branch in the last 7 days (one page: 100 shows as "100+"), the
-newest commit and its CI, and the open PRs with the CI of the newest 20. CI is one state from the
-check runs and the commit statuses together: failure if anything failed, else pending if anything
-still runs, else success, else none. It goes into `repo_activity`, one row per project. A repo that
-can't be read keeps its last good data, with the error; a project without a GitHub repo keeps no
-row.
+newest commit and its CI, and the open PRs (the 100 last updated, counted in full with one search
+call when there are more) with the CI of the newest 20. CI is one state from the check runs (up to
+200) and the commit statuses together: failure if anything failed, else pending if anything still
+runs, else success, else none; partial when there were more runs than it read and the read ones
+passed, and unknown when GitHub has no checks for that commit (a fork PR's head). After 3 minutes
+on one repo, the remaining PRs' CI is left unread. It goes into `repo_activity`, one row per
+project. A repo that can't be read keeps its last good data, with the error; a project without a
+GitHub repo keeps no row.
+
+`gh` gets no `GH_TOKEN` or `GITHUB_TOKEN` from APEX's settings: the child process only has
+`PATH`, `HOME` and the like (`child_env` in `src/forge_worker/runner.py`), so it always reads
+with the saved gh login.
 
 It only reads, with `gh api` and the gh login of the user APEX runs as (the login the Grok reviews
 use; `GH_CONFIG_DIR` picks another). No token of its own. A private repo shows only if that login

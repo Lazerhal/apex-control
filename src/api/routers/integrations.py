@@ -59,7 +59,8 @@ def github_status(project: Project, row: RepoActivity | None, now: datetime) -> 
     if repo is None:
         return GithubStatus(state="unsupported")
     url = f"https://github.com/{repo}"
-    if row is None or row.repo != repo:  # never read, or read before the repo changed
+    # Never read, or read before the repo changed (owner/name ignore case on GitHub)
+    if row is None or row.repo.lower() != repo.lower():
         return GithubStatus(state="waiting", repo=repo, url=url)
     if row.error:
         state = "error"
