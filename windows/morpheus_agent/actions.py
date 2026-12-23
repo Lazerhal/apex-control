@@ -130,7 +130,18 @@ def start_command(argv: tuple[str, ...], wait: float = 15) -> tuple[int | None, 
     try:
         return proc.wait(timeout=wait), ""
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if sys.platform == "win32":
+            # The whole tree: on Windows, killing the process leaves any it started running
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=10, shell=False,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # the kill below still ends the process itself, and its wait says if not
+        try:
+            proc.kill()
+        except OSError:
+            pass  # already ended
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:

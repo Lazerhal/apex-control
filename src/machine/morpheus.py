@@ -441,6 +441,10 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         else:
             # Nothing was set: the agent's reason is all Hunter needs (the page has no other)
             note = f"{name} ({req.title}) failed. {str(e).rstrip('.')}."
+        if skipped:
+            note += (" Left out before it started, no longer in the Windows agent's settings: "
+                     + ", ".join(f"{EXTRA_WORDS[s['action']]} ({s['value']})" for s in skipped)
+                     + ".")
     return await _record(db, request_id, outcome, note=note)
 
 

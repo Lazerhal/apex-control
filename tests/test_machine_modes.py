@@ -452,6 +452,18 @@ async def test_the_modes_page_says_which_fans_and_lights_are_set_up(client, agen
     assert [s["action"] for s in state["modes"][3]["steps"]] == ["power_plan", "display_timeout"]
 
 
+async def test_a_halfway_note_still_names_what_was_left_out(client, agent, told):
+    agent.choices.update(SET_UP)
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    agent.choices["fan_config"] = []
+    agent.refuse = "rgb_profile"
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    halfway = [m for m in told if "stopped halfway" in m]
+    assert halfway and "Left out before it started, no longer in the Windows agent's settings: " \
+                       "the Fan Control config (normal)." in halfway[0]
+
+
 async def test_an_agent_that_lists_no_fan_configs_at_all_is_sent_none(client, agent, db):
     agent.choices.update(SET_UP)
     key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
