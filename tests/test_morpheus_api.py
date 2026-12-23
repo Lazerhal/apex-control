@@ -491,7 +491,7 @@ async def test_an_error_inside_the_agent_is_unsure_not_counted(client, agent, db
     async with AsyncSessionLocal() as session:
         assert (await morpheus.carry_out_approved(session))["failed"] == 1
     assert await db.fetchval("select outcome_by from approval_requests") == "morpheus (not counted)"
-    assert any("cut short" in m for m in told)
+    assert any("couldn't say that it was done" in m and "the agent hit an error" in m for m in told)
 
 
 async def test_an_action_cut_short_by_a_restart_is_not_counted_and_not_run_again(client, agent,

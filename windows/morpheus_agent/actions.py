@@ -213,8 +213,11 @@ class Runner:
                 # Windows may have scheduled it all the same: not a failure that counts
                 raise Unsure(f"{e}, so the {plan.action} may or may not be scheduled") from None
             if code == ALREADY_SCHEDULED:
-                raise Failed("a shutdown or restart is already on its way on this PC (shutdown /a "
-                             "at the PC cancels it)")
+                # Not this action's failure: the PC goes down anyway. Unsure, so APEX keeps the
+                # type's level and this approval is never run again
+                raise Unsure(f"a shutdown or restart was already on its way on this PC, so this "
+                             f"{plan.action} wasn't added to it (shutdown /a at the PC cancels the "
+                             "one on its way)")
             if code != 0:
                 raise Failed(f"shutdown.exe ended with {code}: {out[:200]}")
             # Windows only scheduled it: the agent answers now, well before the PC goes down

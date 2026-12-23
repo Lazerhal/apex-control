@@ -213,6 +213,8 @@ async def test_an_answer_that_may_not_be_true_is_not_counted(client, agent, db, 
     assert await db.fetchval("select level from action_levels where type = 'machine.reboot'") \
         in (None, "L3")
     assert any("may or may not have happened" in m for m in told)
+    # The agent's own reason goes to Hunter too
+    assert any("shutdown.exe did not finish in 20 seconds" in m for m in told)
 
 
 async def test_a_repeated_answer_gives_no_new_countdown(client, agent, told):

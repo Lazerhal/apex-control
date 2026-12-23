@@ -398,7 +398,8 @@ def test_a_shutdown_is_scheduled_and_answered_before_the_pc_goes_down(tmp_path):
     runner = actions.Runner(cfg, command=commands)
     assert runner.run(actions.check(cfg, "reboot", None)) == {"done": True, "in_seconds": 60}
     assert commands.ran[0][1:3] == ("/r", "/t")
-    with pytest.raises(actions.Failed, match="already on its way"):
+    # Another one already scheduled is not this one's failure: unsure, so APEX keeps the level
+    with pytest.raises(actions.Unsure, match="already on its way"):
         actions.Runner(cfg, command=Commands(code=actions.ALREADY_SCHEDULED)).run(
             actions.check(cfg, "shutdown", None))
     with pytest.raises(actions.Failed, match="shutdown.exe ended with 5"):

@@ -726,7 +726,7 @@ export default function MachinePage() {
       </Section>
 
       <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-        Fans, lights, the UPS and shutdown controls arrive later in Stage 3.
+        Fans, lights and the UPS arrive later in Stage 3.
       </p>
     </div>
   );

@@ -474,9 +474,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentUnsure as e:
         logger.warning("%s: %s", name, e)
         return await _record(db, request_id, "failed", counts=False, note=(
-            f"{name} ({req.title}): Morpheus was cut short while carrying it out (it restarted, "
-            "or hit an error: see its log), so it may or may not have happened, and it won't be "
-            "tried again. Check the PC, and file it again if it didn't happen."))
+            f"{name} ({req.title}): Morpheus couldn't say that it was done ({e}), so it may or "
+            "may not have happened, and it won't be tried again. Check the PC, and file it "
+            "again if it didn't happen."))
     except AgentRefused as e:
         logger.warning("%s failed: %s", name, e)
         outcome = "failed"
