@@ -317,7 +317,8 @@ PC was off longer than that, the read goes back further, to a day before the las
 everything to the newest record, so no gap is left. A recent read cut short keeps its page: the
 next run reads what came in since, then goes on from that page. Each key gets an even share of
 what is left of the run's 8 minutes, so one busy key never leaves the others a page each. A
-Stripe row with no reporting category is counted as not readable, never as a payout. A Gumroad
+Stripe row with no reporting category (an older API version) goes by its type; one whose type
+cannot tell a sale from a payout (an adjustment) is counted as not readable, never as a payout. A Gumroad
 refund marked on a sale more than 95 days old is not picked up, so `GET /api/costs?days=` past 95
 can count such a sale in full. After each read every stored record of that key gets
 its project again from `LEDGER_STRIPE_KEYS` and `LEDGER_GUMROAD_PRODUCTS` as they are now, so a

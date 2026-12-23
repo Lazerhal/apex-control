@@ -88,8 +88,9 @@ async def test_stripe_skips_rows_it_cannot_read_and_keeps_the_rest():
            txn(6, amount=10**13), "text", txn(5, created=None),
            # A time past the year 9999: no datetime holds it, so the row is skipped
            txn(4, created=253402300800),
-           # No category: a sale cannot be told from a payout, so it is counted as not readable
-           txn(3, reporting_category=None), txn(2, reporting_category="")]
+           # No category, and no type that tells a sale from a payout: counted as not readable
+           txn(3, reporting_category=None, type="adjustment"),
+           txn(2, reporting_category="", type=None)]
     source = Source({"has_more": False, "data": [*bad, txn(1)]})
     async with source.client() as client:
         found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
@@ -105,6 +106,31 @@ async def test_stripe_stops_at_its_page_limit(monkeypatch):
     assert found.truncated and len(found.records) == 2 and len(source.requests) == 2
     # Where the next page starts, so the same window can go on from there
     assert found.cursor == "txn_0001"
+
+
+async def test_stripe_without_a_category_goes_by_type():
+    # An older API version sends type and no reporting_category
+    rows = [txn(4, reporting_category=None, type="charge"),
+            txn(3, reporting_category=None, type="payment_refund", amount=-200, fee=0),
+            txn(2, reporting_category=None, type="payout", amount=-5000)]
+    source = Source({"has_more": False, "data": rows})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert {r.external_id: r.kind for r in found.records} == {
+        "txn_0004": "sale", "txn_0003": "refund"}
+    assert found.skipped == 0  # the payout is not income
+
+
+async def test_stripe_reached_is_where_the_next_page_starts(monkeypatch):
+    # One row dated far back on the first page does not move the resume point past rows that
+    # were never read
+    monkeypatch.setattr(stripe, "MAX_PAGES", 1)
+    odd = txn(9, created=int((NOW - timedelta(days=300)).timestamp()))
+    source = Source({"has_more": True, "data": [odd, txn(2)]})
+    async with source.client() as client:
+        found = await stripe.read(client, "DCL", STRIPE_KEY, SINCE)
+    assert found.truncated
+    assert found.reached == datetime.fromtimestamp(txn(2)["created"], timezone.utc)
 
 
 async def test_stripe_goes_on_from_a_cursor():
@@ -381,6 +407,43 @@ async def test_a_recent_page_that_fails_starts_the_window_again_next_time(keys, 
     assert source.requests[0].url.params["created[gte]"] == str(
         int((NOW - timedelta(days=21)).timestamp()))
     assert "starting_after" not in source.requests[0].url.params
+
+
+async def test_a_stored_page_keeps_the_window_it_came_from(keys, client, db, monkeypatch):
+    # A Gumroad page key is only good with the query that gave it: when the new records are
+    # cut short too, their page is stored with their own window, and the older part is read
+    # again in full later rather than skipped
+    keys(token=GUMROAD_TOKEN)
+    started = NOW - timedelta(hours=1)
+    await db.execute(
+        "insert into income_sources (source, account, backfilled_at, read_through, "
+        "recent_resume) values ('gumroad', 'gumroad', $1, $1, $2)", NOW - timedelta(days=20),
+        json.dumps({"since": (NOW - timedelta(days=96)).isoformat(), "cursor": "page-old",
+                    "started": started.isoformat()}))
+    monkeypatch.setattr(gumroad, "MAX_PAGES", 1)
+    source = Source({"success": True, "sales": [sale("s1")], "next_page_key": "page-new"})
+    await run_sync(source)
+    assert len(source.requests) == 1  # the older page waits: the new one covers it
+    saved = json.loads((await db.fetchrow("select recent_resume from income_sources"))
+                       ["recent_resume"])
+    assert saved == {"since": (started - timedelta(days=1)).isoformat(), "cursor": "page-new",
+                     "started": NOW.isoformat()}
+    # Read whole from that page next time: the window from read_through is still owed
+    monkeypatch.setattr(gumroad, "MAX_PAGES", 1000)
+    later = NOW + timedelta(hours=1)
+    source = Source({"success": True, "sales": []}, {"success": True, "sales": []})
+    await run_sync(source, later)
+    assert source.requests[1].url.params["page_key"] == "page-new"
+    assert source.requests[1].url.params["after"] == (
+        started - timedelta(days=2)).date().isoformat()
+    state = await db.fetchrow("select read_through, recent_resume from income_sources")
+    assert state["recent_resume"] is None and state["read_through"] == NOW - timedelta(days=20)
+    source = Source({"success": True, "sales": []})
+    await run_sync(source, later + timedelta(hours=1))
+    assert source.requests[0].url.params["after"] == (
+        later + timedelta(hours=1) - timedelta(days=96)).date().isoformat()
+    assert (await db.fetchrow("select read_through from income_sources"))["read_through"] \
+        == later + timedelta(hours=1)
 
 
 async def test_each_key_gets_its_share_of_the_run(keys, client, db, monkeypatch):

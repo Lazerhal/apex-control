@@ -23,6 +23,20 @@ STRIPE_CATEGORIES = {
     "dispute_reversal": "dispute",
 }
 
+# For a transaction with no reporting_category (an older API version), its type instead. Every
+# other type (payout, transfer, stripe_fee, ...) is not income and is skipped, except the
+# unclear ones below
+STRIPE_TYPES = {
+    "charge": "sale",
+    "payment": "sale",
+    "refund": "refund",
+    "payment_refund": "refund",
+    "payment_failure_refund": "refund",
+}
+# Types that may or may not be income (an adjustment can be a dispute): with no category such a
+# row is counted as not readable, never guessed
+STRIPE_UNCLEAR_TYPES = frozenset({"adjustment"})
+
 # Gumroad's currency_symbol for a sale that has no currency field, by currency. Only "$" alone
 # is taken as US dollars: other dollar signs (CA$, A$) are other currencies
 GUMROAD_SYMBOLS = {"$": "usd"}

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import httpx
 
 from src.ledger.read import Read, ReadError, Record, get_json, plain_int
-from src.ledger.rules import STRIPE_CATEGORIES
+from src.ledger.rules import STRIPE_CATEGORIES, STRIPE_TYPES, STRIPE_UNCLEAR_TYPES
 
 URL = "https://api.stripe.com/v1/balance_transactions"
 PAGE_SIZE = 100
@@ -27,15 +27,10 @@ def record(account: str, txn) -> Record | None:
     ValueError for one it cannot read."""
     if not isinstance(txn, dict):
         raise ValueError("not an object")
-    category = txn.get("reporting_category")
     txn_id = txn.get("id")
     if not isinstance(txn_id, str) or not TXN_ID.fullmatch(txn_id):
         raise ValueError("no id")
-    # With no category Ledger cannot tell a sale from a payout: the row is counted as not
-    # readable, so the page says so, rather than quietly left out
-    if not isinstance(category, str) or not category:
-        raise ValueError("no reporting category")
-    kind = STRIPE_CATEGORIES.get(category)
+    kind = kind_of(txn)
     if kind is None:
         return None
     amount, fee, net = (plain_int(txn.get(k)) for k in ("amount", "fee", "net"))
@@ -48,6 +43,20 @@ def record(account: str, txn) -> Record | None:
     return Record(source="stripe", account=account, external_id=txn_id, kind=kind,
                   occurred_at=at, currency=currency,
                   amount_minor=amount, fee_minor=fee, net_minor=net, project_key=account)
+
+
+def kind_of(txn: dict) -> str | None:
+    """The kind of income a transaction is, None if it is none. By its reporting_category, or,
+    on an account whose API version sends none, by its type. Raises ValueError when neither
+    can tell a sale from a payout."""
+    category = txn.get("reporting_category")
+    if isinstance(category, str) and category:
+        return STRIPE_CATEGORIES.get(category)
+    kind_type = txn.get("type")
+    if not isinstance(kind_type, str) or not kind_type or kind_type in STRIPE_UNCLEAR_TYPES:
+        # The row is counted as not readable, so the page says so, never quietly left out
+        raise ValueError("no reporting category")
+    return STRIPE_TYPES.get(kind_type)
 
 
 def created_at(created) -> datetime | None:
@@ -83,9 +92,6 @@ async def read(client: httpx.AsyncClient, account: str, key: str, since: datetim
         if not isinstance(data, list):
             raise ReadError(f"{name}'s answer was not readable")
         for txn in data:
-            at = created_at(txn.get("created")) if isinstance(txn, dict) else None
-            if at is not None:
-                found.reached = at if found.reached is None else min(found.reached, at)
             try:
                 rec = record(account, txn)
             except ValueError:
@@ -93,6 +99,13 @@ async def read(client: httpx.AsyncClient, account: str, key: str, since: datetim
             else:
                 if rec is not None:
                     found.records.append(rec)
+        # How far back the read got: the last row of a page read whole, where the next page
+        # starts, never the oldest time on it (one row out of order must not move it past
+        # rows not read yet)
+        last_at = created_at(data[-1].get("created")) if data and isinstance(data[-1], dict) \
+            else None
+        if last_at is not None:
+            found.reached = last_at if found.reached is None else min(found.reached, last_at)
         if body.get("has_more") is not True or not data:
             return found
         # The next page starts after the last transaction of this one

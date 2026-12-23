@@ -18,7 +18,7 @@ added to LEDGER_GUMROAD_PRODUCTS, takes its records with it, however old.
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -141,6 +141,9 @@ class Window:
     cursor: str | None = None  # go on from this page of the same window
     # A recent read going on from the page where an earlier one was cut short
     resumes_recent: bool = False
+    # Read whole, this window and the ones before it cover the recent read's whole window. A
+    # stored page whose window starts later does not: the next run then reads it all again
+    covers_recent: bool = True
 
     @property
     def going_on(self) -> bool:
@@ -300,6 +303,7 @@ def _windows(account: Account, state: IncomeSource | None, now: datetime) -> lis
         # The last recent read was cut short: the records since it started, then on from
         # the page it stopped at, so its window is read whole however full it is
         resume, started = cut_short
+        resume = replace(resume, covers_recent=resume.since <= since)
         recent = [Window(max(year_ago, started - timedelta(days=1))), resume]
     else:
         recent = [Window(since)]
@@ -371,10 +375,13 @@ async def _read(account: Account, client, windows: list[Window], deadline,
         if part.truncated:
             recent_whole = False
             # The next run reads the records since this run started, then goes on from this
-            # page down to the oldest start of the window being read
-            oldest = min(w.since for w in windows if not w.year_back)
-            plan.recent_resume = {"since": oldest.isoformat(), "cursor": part.cursor,
+            # page, with the window that page belongs to (a source's page key is only good
+            # for the query that gave it)
+            plan.recent_resume = {"since": window.since.isoformat(), "cursor": part.cursor,
                                   "started": now.isoformat()} if part.cursor else None
+        # A stored page whose window starts after the recent read's start leaves the older
+        # part unread: read_through stays, so the next run reads the whole window again
+        recent_whole = recent_whole and window.covers_recent
     if any(not w.year_back for w in windows):
         merged.newest_whole = recent_whole and plan.recent_resume is None \
             and not merged.recent_cut_short

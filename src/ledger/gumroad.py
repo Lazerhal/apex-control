@@ -103,10 +103,14 @@ async def read(client: httpx.AsyncClient, token: str, products: dict[str, str],
         sales = body.get("sales")
         if body.get("success") is not True or not isinstance(sales, list):
             raise ReadError("Gumroad's answer was not readable")
+        # How far back the read got: the last sale of a page read whole, where the next page
+        # starts, never the oldest time on it (one sale out of order must not move it past
+        # sales not read yet)
+        last_at = occurred(sales[-1].get("created_at")) \
+            if sales and isinstance(sales[-1], dict) else None
+        if last_at is not None:
+            found.reached = last_at if found.reached is None else min(found.reached, last_at)
         for sale in sales:
-            at = occurred(sale.get("created_at")) if isinstance(sale, dict) else None
-            if at is not None:
-                found.reached = at if found.reached is None else min(found.reached, at)
             try:
                 rows = records(sale, products)
             except ValueError:
