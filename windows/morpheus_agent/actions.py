@@ -42,8 +42,8 @@ ALLOWED = {
 # Turned on one by one in the settings file: off, the agent refuses them
 POWER = {"shutdown": ("/s", "allow_shutdown"), "reboot": ("/r", "allow_reboot")}
 # Shown by Windows during the notice. Fixed: nothing APEX sends goes into the command line
-SHUTDOWN_COMMENT = ("APEX: Hunter approved this in Austin or on the dashboard. "
-                    "shutdown /a cancels it.")
+# No / in it: nothing in the comment can read as one of shutdown.exe's own switches
+SHUTDOWN_COMMENT = "APEX: Hunter approved this in Austin or on the dashboard."
 # shutdown.exe's answer when a shutdown or restart is already on its way
 ALREADY_SCHEDULED = 1190
 COMMAND_SECONDS = 20

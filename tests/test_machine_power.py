@@ -202,7 +202,20 @@ async def test_the_window_is_checked_again_after_a_slow_health_check(client, age
     agent.on_health = lambda: shift.append(morpheus.POWER_WITHIN + timedelta(seconds=1))
     assert (await carry_out())["failed"] == 1
     assert agent.posted() == []
-    assert any("may or may not have happened" in m for m in told)
+    # Not sent in this round: Hunter isn't told the PC may be going down
+    said = [m for m in told if filed["key"] in m]
+    assert len(said) == 1 and "wasn't sent" in said[0]
+    assert "may or may not have happened" not in said[0]
+    assert await db.fetchval("select outcome_by from approval_requests") == "morpheus (not counted)"
+
+
+async def test_an_approved_request_runs_past_its_filing_expiry(client, agent, db):
+    # expires_at only ends a request still waiting for Hunter; once confirmed, only the
+    # 5 minutes after the confirm count
+    filed = await file(client)
+    await approve_and_confirm(client, filed["key"])
+    await db.execute("update approval_requests set expires_at = now() - interval '1 minute'")
+    assert (await carry_out())["ok"] == 1
 
 
 async def test_an_answer_that_may_not_be_true_is_not_counted(client, agent, db, told):

@@ -451,8 +451,15 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
         # (the agent can't say what was set before, so nothing is undone)
         for step in steps:
             if step["action"] in POWER_ACTIONS and late():
-                # The check above was before /health: a shutdown is never sent past its window
-                return await give_up()
+                # The check above was before /health: a shutdown is never sent past its window.
+                # Not sent in this round, so not "may or may not have happened"
+                minutes = int(within.total_seconds() // 60)
+                logger.warning("%s not sent: its %s minutes ran out", name, minutes)
+                return await _record(db, request_id, "failed", counts=False, note=(
+                    f"{name} ({req.title}) wasn't sent: the {minutes} minutes after the confirm "
+                    "ran out just before APEX called Morpheus, so it won't be tried again. "
+                    "(Only if an earlier call got no answer could it have run: Morpheus's actions "
+                    "log says.) File it again if you still want it."))
             answer = await call("POST", "/actions", {"action": step["action"],
                                                      "value": step["value"], "request": name},
                                 transport=transport)

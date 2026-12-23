@@ -368,6 +368,8 @@ def test_shutdown_and_reboot_are_off_unless_the_settings_turn_them_on(tmp_path):
     assert plan.argv[0].lower().endswith(r"system32\shutdown.exe") or plan.argv[0].endswith(
         "System32/shutdown.exe")
     assert plan.argv[1:] == ("/s", "/t", "120", "/d", "p:0:0", "/c", actions.SHUTDOWN_COMMENT)
+    # The comment holds nothing shutdown.exe could take for a switch (/a would abort)
+    assert "/" not in actions.SHUTDOWN_COMMENT and "-" not in actions.SHUTDOWN_COMMENT
     with pytest.raises(actions.Refused, match="allow_reboot"):
         actions.check(on, "reboot", None)
     with pytest.raises(actions.Refused, match="takes no value"):
