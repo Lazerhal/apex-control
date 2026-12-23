@@ -18,6 +18,7 @@ export type GithubPullRequest = {
   draft: boolean;
   updated_at: string | null;
   ci: CiState | null; // null: not read (only the newest PRs are)
+  ci_carried?: boolean; // ci is from an earlier read of the same commit (a time limit skipped it)
   url: string;
 };
 
@@ -100,6 +101,11 @@ export const CI_COLORS: Record<CiState, string> = {
   partial: '#3B82F6',
   unknown: '#6B7280',
 };
+
+// A PR's CI label; carried: from an earlier read of the same commit (a time limit skipped it)
+export function ciLabel(state: CiState, carried = false): string {
+  return carried ? `${CI_LABELS[state]} (last read)` : CI_LABELS[state];
+}
 
 // The short label for a project: its key, or its APEX id when it has no key
 export function projectLabel(project: IntegrationProjectRef): string {

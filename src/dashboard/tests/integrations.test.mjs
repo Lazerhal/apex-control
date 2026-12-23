@@ -94,6 +94,11 @@ describe('shownPrs', () => {
     assert.equal(m.prsLabel({ open_pr_count: 1000, open_pr_count_capped: true }), '1000+ open PRs');
     assert.equal(m.prsLabel({ open_pr_count: null, open_pr_count_capped: false }), null);
   });
+
+  test('ciLabel marks CI carried from an earlier read', () => {
+    assert.equal(m.ciLabel('failure'), 'CI failing');
+    assert.equal(m.ciLabel('failure', true), 'CI failing (last read)');
+  });
 });
 
 describe('counts and filters', () => {

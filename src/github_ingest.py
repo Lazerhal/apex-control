@@ -306,6 +306,8 @@ async def read_repo(repo: str, now: datetime, run_deadline: float | None = None,
             # The time limit, not the PR (see ci_deferred). The last read's CI of this same
             # commit still shows, so a known failure doesn't vanish; a new commit shows none
             pr["ci"] = known.get((pr["number"], heads[n]))
+            if pr["ci"] is not None:
+                pr["ci_carried"] = True  # shown as from an earlier read
             pr["ci_skipped"] = skipped_before.get(pr["number"], 0) + 1  # runs in a row
     return read
 
@@ -384,14 +386,16 @@ async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
     # run earlier: it moves up, but never ahead of a repo left out for longer (a slow repo
     # that always hits the limit doesn't keep the rest from being read)
     rows = (await db.execute(select(RepoActivity.project_id, RepoActivity.checked_at,
-                                    RepoActivity.open_prs, RepoActivity.repo))).all()
+                                    RepoActivity.open_prs, RepoActivity.repo,
+                                    RepoActivity.ok_at))).all()
     head_start = timedelta(minutes=INTERVAL_MINUTES)
-    checked = {pid: at - head_start if ci_deferred(prs) else at for pid, at, prs, _ in rows}
-    # The last stored PRs of each repo (owner/name ignore case), from its newest row: a new
-    # project on a repo already read gets them, and a project whose repo changed gets the new
-    # repo's, never its old one's
+    checked = {pid: at - head_start if ci_deferred(prs) else at for pid, at, prs, _, _ in rows}
+    # The last stored PRs of each repo (owner/name ignore case), from its newest good read
+    # (ok_at; a failed read keeps the good data it had): a new project on a repo already read
+    # gets them, and a project whose repo changed gets the new repo's, never its old one's
     before: dict[str, list] = {}
-    for _, _, prs, name in sorted(rows, key=lambda r: r[1]):
+    for _, _, prs, name, ok_at in sorted((r for r in rows if r[4] is not None),
+                                         key=lambda r: r[4]):
         before[name.lower()] = prs
     order = sorted(repos, key=lambda pid: (checked.get(pid) is not None,
                                            checked.get(pid) or now, str(pid)))

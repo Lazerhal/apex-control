@@ -935,6 +935,8 @@ class GithubPullRequest(BaseModel):
     updated_at: Optional[datetime]
     # One of CI_STATES (src/github_ingest.py); None: not read (only the newest ones are)
     ci: Optional[str]
+    # True: ci is from an earlier read of the same head commit (a time limit skipped it now)
+    ci_carried: bool = False
     url: str
 
 class GithubStatus(BaseModel):

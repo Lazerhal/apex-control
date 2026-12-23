@@ -465,6 +465,32 @@ async def test_skipped_pr_ci_is_carried_only_for_the_same_commit(monkeypatch):
     read = await gi.read_repo("Lazerhal/apex-control", NOW, None, before)
     # 0: same commit, its failure still shows; 1: a new commit, nothing known for it yet
     assert [(p["ci"], p["ci_skipped"]) for p in read.open_prs] == [("failure", True), (None, True)]
+    assert [p.get("ci_carried", False) for p in read.open_prs] == [True, False]
+
+
+async def test_carried_ci_comes_from_the_newest_good_read(client, session, db, monkeypatch):
+    # APX read well (a failing PR); VLF, on the same repo, has only failed reads since, with a
+    # newer checked_at and no PRs. The carried CI comes from APX's good read.
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    vlf = await new_project(client, "volt", "VLF", "Lazerhal/apex-control")
+    pulls = [dict(p, head={"sha": PR_SHA}) for p in _pulls(1)]
+    monkeypatch.setattr(gi, "gh_api", fake_github(pulls=pulls))
+    await gi.ingest(session, NOW)
+    await db.execute("update repo_activity set open_prs = $1::jsonb where project_id::text = $2",
+                     json.dumps([{"number": 0, "sha": PR_SHA, "ci": "failure"}]), apx["id"])
+    await db.execute("update repo_activity set open_prs = '[]'::jsonb, ok_at = null,"
+                     " checked_at = $1, error = 'HTTP 502' where project_id::text = $2",
+                     NOW + timedelta(minutes=10), vlf["id"])
+    times = iter([0.0, 0.0, 0.0] + [gi.REPO_SECONDS + 1] * 20)  # no time for PR CI
+    monkeypatch.setattr(gi, "_clock", lambda: next(times))
+    await gi.ingest(session, NOW + timedelta(minutes=30))
+    prs = json.loads(await db.fetchval(
+        "select open_prs from repo_activity where project_id::text = $1", apx["id"]))
+    assert prs[0]["ci"] == "failure" and prs[0]["ci_carried"] is True
+    item = next(i for i in (await client.get("/api/integrations")).json()["projects"]
+                if i["project"]["id"] == apx["id"])
+    (pr,) = item["github"]["open_prs"]
+    assert pr["ci"] == "failure" and pr["ci_carried"] is True
 
 
 async def test_a_run_stops_at_its_time_limit_and_the_rest_goes_first_next(
@@ -807,5 +833,5 @@ async def test_page_skips_stored_prs_in_another_shape(client, session, db, monke
     github = (await client.get("/api/integrations")).json()["projects"][0]["github"]
     assert github["commits_7d_capped"] and github["ci"] is None
     assert github["open_prs"] == [{"number": 7, "title": "", "author": None, "draft": False,
-                                   "updated_at": None, "ci": None,
+                                   "updated_at": None, "ci": None, "ci_carried": False,
                                    "url": "https://github.com/Lazerhal/apex-control/pull/7"}]

@@ -45,10 +45,12 @@ def _pull(repo: str, item) -> GithubPullRequest | None:
         updated_at = datetime.fromisoformat(updated.replace("Z", "+00:00")) if isinstance(updated, str) else None
     except ValueError:
         updated_at = None
+    ci = _ci(item.get("ci"))
     return GithubPullRequest(
         number=item["number"], title=str(item.get("title") or ""),
         author=item.get("author") if isinstance(item.get("author"), str) else None,
-        draft=bool(item.get("draft")), updated_at=updated_at, ci=_ci(item.get("ci")),
+        draft=bool(item.get("draft")), updated_at=updated_at, ci=ci,
+        ci_carried=ci is not None and item.get("ci_carried") is True,
         url=f"https://github.com/{repo}/pull/{item['number']}")
 
 

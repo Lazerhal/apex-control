@@ -4,7 +4,7 @@ import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
 import {
   CI_COLORS,
-  CI_LABELS,
+  ciLabel,
   type CiState,
   type IntegrationFilter,
   type IntegrationProject,
@@ -55,9 +55,9 @@ function Badge({ label, color }: { label: string; color: string }) {
   );
 }
 
-function Ci({ state }: { state: CiState | null }) {
+function Ci({ state, carried = false }: { state: CiState | null; carried?: boolean }) {
   if (!state) return null;
-  return <Badge label={CI_LABELS[state]} color={CI_COLORS[state]} />;
+  return <Badge label={ciLabel(state, carried)} color={CI_COLORS[state]} />;
 }
 
 function Link({ href, children }: { href: string | null; children: ReactNode }) {
@@ -112,7 +112,7 @@ function GithubPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: bo
               <span style={{ fontFamily: 'var(--mono)', flexShrink: 0 }}><Link href={pr.url}>#{pr.number}</Link></span>
               <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>{pr.title}</span>
               {pr.draft && <Badge label="draft" color="#6B7280" />}
-              <Ci state={pr.ci} />
+              <Ci state={pr.ci} carried={pr.ci_carried} />
             </div>
           ))}
           {more > 0 && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>and {more}{moreCapped ? '+' : ''} more on GitHub</div>}
