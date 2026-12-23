@@ -294,25 +294,51 @@ async def test_turned_off_at_the_agent_since_filing_it_is_not_sent(client, agent
         in (None, "L3")
 
 
-async def test_a_failure_at_the_agent_drops_it_to_l1_for_good(client, agent, db, told, bot):
+async def test_a_failure_drops_it_to_l1_until_hunter_brings_it_back_to_l3(client, agent, db,
+                                                                         told, bot):
     agent.failed = "shutdown"
     filed = await file(client)
     await approve_and_confirm(client, filed["key"])
     assert (await carry_out())["failed"] == 1
     assert await db.fetchval("select level from action_levels where type = 'machine.shutdown'") == "L1"
-    assert any("machine.shutdown drops back from L3 to L1" in m for m in told)
+    assert any("machine.shutdown drops back from L3 to L1" in m
+               and "To bring it back to L3: /promote machine.shutdown" in m for m in told)
     # Only a suggestion now: filed, but never carried out
     agent.failed = None
     reply = await send(bot, "/shutdown")
     assert "is only a suggestion (L1)" in reply and "Do it at the PC yourself" in reply
+    assert "/promote machine.shutdown" in reply
     key = reply.split()[0]
     assert (await client.post(f"/api/approvals/{key}/approve")).json()["status"] == "approved"
     assert await carry_out() == {"ok": 0, "failed": 0, "waiting": 0}
-    # And it never moves up again
-    res = await client.post("/api/approvals/levels/machine.shutdown/promote")
-    assert res.status_code == 409 and "stays at its level" in res.json()["detail"]
     # The other one keeps its own level
     assert (await file(client, "reboot"))["level"] == "L3"
+    # Hunter brings it back from L1, to L3 with its confirm code, with no clean runs needed
+    res = await client.post("/api/approvals/levels/machine.shutdown/promote")
+    assert res.status_code == 200, res.text
+    assert res.json()["level"] == "L3"
+    assert await db.fetchval("select level from action_levels where type = 'machine.shutdown'") == "L3"
+    again = await file(client)
+    assert again["level"] == "L3"
+    await approve_and_confirm(client, again["key"])
+    assert (await carry_out())["ok"] == 1
+    # And never higher: at L3 /promote is refused
+    res = await client.post("/api/approvals/levels/machine.shutdown/promote")
+    assert res.status_code == 409 and "never higher" in res.json()["detail"]
+    assert await db.fetchval("select level from action_levels where type = 'machine.shutdown'") == "L3"
+
+
+@pytest.mark.parametrize("kind", ["machine.shutdown", "machine.reboot"])
+async def test_promote_never_moves_it_past_l3(client, kind):
+    res = await client.post(f"/api/approvals/levels/{kind}/promote")
+    assert res.status_code == 409 and "never higher" in res.json()["detail"]
+    assert rules.back_from_l1(kind) and rules.is_fixed(kind)
+
+
+def test_only_shutdown_and_restart_come_back_from_l1():
+    # The other fixed types still never move up
+    for kind in ("money.spend", "secrets.rotate", "deploy.apex", "outreach.email"):
+        assert rules.is_fixed(kind) and not rules.back_from_l1(kind)
 
 
 @pytest.mark.parametrize("kind,proposed", [

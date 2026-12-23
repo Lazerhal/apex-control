@@ -341,6 +341,7 @@ describe('shutdown and restart', () => {
     // At L1 nothing runs: no promise that it will
     const l1 = m.powerFiledNote(shutdown, { ...filed, level: 'L1' });
     assert.match(l1, /only a suggestion \(L1\): machine\.shutdown dropped to L1/);
+    assert.match(l1, /\/promote machine\.shutdown/);
     assert.doesNotMatch(l1, /runs within/);
   });
 });

@@ -112,8 +112,9 @@ export type PowerAction = (typeof POWER_ACTIONS)[number];
 
 // The line shown after asking for a shutdown or restart, from the API's answer
 export function powerFiledNote(power: PowerAction, filed: ModeFiled): string {
-  // After a failure the type drops to L1, where APEX only suggests, and it never moves up again
-  if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): ${power.kind} dropped to L1 after a failure, so APEX won't ${power.what}. Do it at the PC yourself.`;
+  // After a failure the type drops to L1, where APEX only suggests. Only Hunter brings it back,
+  // to L3 and never higher (approval_rules.BACK_FROM_L1)
+  if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): ${power.kind} dropped to L1 after a failure, so APEX won't ${power.what}. Do it at the PC yourself, or bring it back to L3 with /promote ${power.kind} in Austin and ask again.`;
   return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. APEX then sends it to the Windows agent at a once-a-minute round, after any older approved request. If APEX hasn't sent it 5 minutes after the confirm, it drops it. Windows gives its notice before it goes.`;
 }
 

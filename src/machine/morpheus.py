@@ -11,7 +11,8 @@ anything else it refuses and logs. Here every action is an approval request firs
     machine.reboot           restart the PC (/reboot, the Machine page)              L3
 
 Shutdown and restart are each their own type, never a machine.control action, and are never
-promoted to a more automatic level (approval_rules.FIXED): Hunter approves, then confirms a code. They run only
+promoted to a more automatic level (approval_rules.FIXED): Hunter approves, then confirms a code.
+After a failure drops one to L1, only Hunter's /promote brings it back, to L3. They run only
 within POWER_WITHIN of the confirm, not the 30 minutes other requests get, so the PC never goes
 down long after he asked. The agent does them only once its own settings turn them on.
 

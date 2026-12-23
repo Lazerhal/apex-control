@@ -822,10 +822,11 @@ def power_filed_reply(command: str, filed: dict) -> str:
     _, what, kind = POWER_COMMANDS[command]
     key = filed["key"]
     if filed["level"] == "L1":
-        # After a failure the type drops to L1, where APEX only suggests and never acts, and a
-        # shutdown or restart never moves up again (approval_rules.FIXED)
+        # After a failure the type drops to L1, where APEX only suggests and never acts. Only
+        # Hunter brings it back, to L3 and never higher (approval_rules.BACK_FROM_L1)
         return (f"{key} is only a suggestion (L1): {kind} dropped to L1 after a failure, so APEX "
-                f"won't {what}. Do it at the PC yourself.")
+                f"won't {what}. Do it at the PC yourself, or bring it back to L3 with "
+                f"/promote {kind} and ask again.")
     return (f"Asked to {what}: {key} (L3). To go ahead, /approve {key}, then send the /confirm "
             f"line it gives you within 60 seconds. APEX then sends it to the Windows agent at a "
             f"once-a-minute round, after any older approved request. If APEX hasn't sent it 5 "

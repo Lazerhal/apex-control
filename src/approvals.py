@@ -187,6 +187,16 @@ async def promote(db: AsyncSession, kind: str, actor: str) -> ActionLevel:
     (APEX does not act at L1), so there Hunter's word is enough."""
     if rules.never_reason(kind):
         raise Refused(409, f"{kind} is never done at any level")
+    if rules.is_fixed(kind) and rules.back_from_l1(kind):
+        # Dropped to L1 by a failure, it goes back to the master plan's level, and no further
+        row = await type_level(db, kind, lock=True)
+        kind, level, target = row.type, row.level, rules.table_level(row.type)
+        if level == "L1":
+            return await set_level(db, kind, target, actor,
+                                   f"brought back from L1 to {target} by Hunter")
+        await db.rollback()
+        raise Refused(409, f"{kind} is at {level}: it moves up only from L1 after a failure, "
+                           f"back to {target}, and never higher")
     if rules.is_fixed(kind):
         raise Refused(409, f"{kind} stays at its level: the master plan does not let it move up")
     if not rules.in_table(kind):
@@ -272,7 +282,10 @@ async def record_outcome(db: AsyncSession, req: ApprovalRequest, outcome: str, a
             row.reason = f"{name} {outcome}"
         message = (f"{name} ({req.type}) {outcome}: " + (
             f"{row.type} drops back from {before} to {row.level} "
-            f"({rules.LEVEL_NAMES[row.level]})." if row.level != before
+            f"({rules.LEVEL_NAMES[row.level]})."
+            + (f" To bring it back to {rules.table_level(row.type)}: /promote {row.type}"
+               if row.level == "L1" and rules.back_from_l1(row.type) else "")
+            if row.level != before
             else f"{row.type} stays at {before}, the lowest level." if before == rules.LEVELS[0]
             else f"{row.type} stays at {before}: its level changed since {name} was filed, "
                  "and its clean runs start again."))

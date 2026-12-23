@@ -173,7 +173,9 @@ the confirm code) and Austin says so. A sub-type (`sentinel.restart.retry`) shar
 level and record. Only runs filed at the type's current level, since its last change, count: after
 20 clean ones in a row Austin offers to move it up one level, which only you can do:
 `/promote <type>`. Money, secrets, deploys, outreach, shutdown and reboot never move up, nor do
-types outside the master plan's table. The dashboard lists every type's level and clean runs
+types outside the master plan's table. The one exception: after a failure drops shutdown or
+reboot to L1, `/promote machine.shutdown` (or `machine.reboot`) brings it back to L3, with its
+confirm code, and never higher. The dashboard lists every type's level and clean runs
 (`GET /api/approvals/levels`).
 
 A late or wrong code, or one sent from the other place (a Telegram code on the dashboard), ends
@@ -466,7 +468,8 @@ supervisor says so; the other readings are still saved.
 `/shutdown [reason]` and `/reboot [reason]` in Austin, or Shut down and Restart on the Machine page
 (`POST /api/machine/power` with `{"action": "shutdown"}` or `"reboot"`), file one approval request:
 `machine.shutdown` or `machine.reboot`, both L3 in the master plan's table and never promoted to a
-more automatic level. Nothing happens until you `/approve A-n` and send the `/confirm A-n <code>` line within
+more automatic level. A failure drops it to L1 (only a suggestion), and `/promote machine.shutdown`
+(or `machine.reboot`) brings it back to L3. Nothing happens until you `/approve A-n` and send the `/confirm A-n <code>` line within
 60 seconds (or Approve and Confirm on the dashboard). The `morpheus-actions` job runs every minute
 and asks the Windows agent at its next round, unless an older Morpheus request is still waiting
 ahead of it (requests run oldest approval first). If more than 5 minutes have passed since the
