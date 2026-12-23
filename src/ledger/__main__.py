@@ -10,10 +10,8 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-import httpx
-
 from src.ledger.read import ReadError
-from src.ledger.sync import accounts, note, sync_all
+from src.ledger.sync import accounts, new_client, note, sync_all
 
 CHECK_DAYS = 7
 USAGE = "Usage: python -m src.ledger check | sync"
@@ -26,7 +24,8 @@ async def check() -> int:
         return 1
     since = datetime.now(timezone.utc) - timedelta(days=CHECK_DAYS)
     failed = 0
-    async with httpx.AsyncClient() as client:
+    # As the hourly read: no proxy from the environment gets the keys (see new_client())
+    async with new_client() as client:
         for account in found:
             try:
                 read = await account.read(client, since)
@@ -39,7 +38,7 @@ async def check() -> int:
             summary = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items())) or "nothing"
             print(f"{account.name}: ok, last {CHECK_DAYS} days: {summary}"
                   + (f" ({shared} shared)" if shared else "")
-                  + (f". {note(read)}" if note(read) else ""))
+                  + (f". {note(read, year_back=False)}" if note(read, year_back=False) else ""))
     return 1 if failed else 0
 
 

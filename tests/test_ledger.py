@@ -385,9 +385,29 @@ async def test_a_spent_run_leaves_the_year_back_for_next_time(keys, client, db, 
     [outcome] = await run_sync(source)
     # Only the recent records were read; where the year-back read stopped is kept
     assert len(source.requests) == 1 and "created[lte]" not in source.requests[0].url.params
-    assert outcome.ok and outcome.error is None
+    # The page and /costs still say the year is not all read
+    assert outcome.ok and outcome.error == (
+        "Read, but the year back is not all read yet: the next run goes on with it")
     state = await db.fetchrow("select * from income_sources")
     assert state["backfill_until"] == NOW - timedelta(days=100) and state["backfilled_at"] is None
+
+
+def test_keys_are_never_sent_through_a_proxy_from_the_environment():
+    from src.ledger.sync import new_client
+    assert new_client()._trust_env is False
+
+
+async def test_check_says_a_short_read_stopped_early(keys, client, monkeypatch, capsys):
+    from src.ledger import __main__ as cli
+    monkeypatch.setattr(stripe, "MAX_PAGES", 1)
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    source = Source({"has_more": True, "data": [txn(1)]})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(cli, "new_client", lambda: real(transport=httpx.MockTransport(source)))
+    await cli.check()
+    out = capsys.readouterr().out
+    assert "it stopped at its time or page limit before the end of its window" in out
+    assert "year back" not in out
 
 
 async def test_a_year_back_read_that_fails_keeps_the_new_records(keys, client, db):
@@ -537,7 +557,7 @@ async def test_check_reads_a_week_and_saves_nothing(keys, client, db, monkeypatc
     keys(stripe_keys=f"DCL={STRIPE_KEY}")
     source = Source({"has_more": False, "data": [txn(1), txn(2, "refund", amount=-5, fee=0)]})
     real = httpx.AsyncClient
-    monkeypatch.setattr(cli.httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(source)))
+    monkeypatch.setattr(cli, "new_client", lambda: real(transport=httpx.MockTransport(source)))
     assert await cli.check() == 0
     out = capsys.readouterr().out
     assert "Stripe (DCL): ok, last 7 days: 1 refund, 1 sale" in out and STRIPE_KEY not in out

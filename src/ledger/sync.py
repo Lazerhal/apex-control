@@ -80,12 +80,17 @@ def accounts(settings=None) -> list[Account]:
     return found
 
 
-def note(read: Read) -> str | None:
-    """What a read that went well left out, in words for the page."""
+def note(read: Read, year_back: bool = True) -> str | None:
+    """What a read that went well left out, in words for the page. year_back: read is a run's
+    reads together (truncated then means the year-back read); False for one plain read."""
     parts = []
-    if read.truncated:
+    if read.truncated and not year_back:
+        parts.append("it stopped at its time or page limit before the end of its window")
+    elif read.truncated:
         parts.append("the year back is not all read yet: the next read goes on from where "
                      "this one stopped")
+    elif read.year_back_waits:
+        parts.append("the year back is not all read yet: the next run goes on with it")
     if read.later_error:
         again = "" if "tries again" in read.later_error else ": the next run tries again"
         parts.append(f"reading on into the year back failed ({read.later_error}){again}")
@@ -96,6 +101,12 @@ def note(read: Read) -> str | None:
         parts.append(f"{read.skipped} {'row was' if read.skipped == 1 else 'rows were'} "
                      "not readable and not saved")
     return ("Read, but " + " and ".join(parts))[:MAX_NOTE] if parts else None
+
+
+def new_client() -> httpx.AsyncClient:
+    """The client the keys are sent with. trust_env=False: a proxy or .netrc in the
+    environment never sees a key; the calls go straight to Stripe and Gumroad."""
+    return httpx.AsyncClient(trust_env=False)
 
 
 def _sessions(session_factory):
@@ -220,6 +231,7 @@ async def _read(account: Account, client, windows, deadline) -> tuple[Read, Read
         # left it waits for the next run rather than read a page or two from the same place
         if going_on and deadline is not None \
                 and deadline - time.monotonic() < LONG_READ_MIN_SECONDS:
+            merged.year_back_waits = True
             continue
         try:
             part = await account.read(client, since, until=until, deadline=deadline)
@@ -287,7 +299,7 @@ async def sync_all(session_factory=None, client: httpx.AsyncClient | None = None
     if not found:
         return []
     own = client is None
-    client = client or httpx.AsyncClient()
+    client = client or new_client()
     # Every account's reads stop paging once the run has used RUN_BUDGET_SECONDS, so the job
     # saves what it read before its own time limit; a long read goes on next time
     deadline = time.monotonic() + RUN_BUDGET_SECONDS

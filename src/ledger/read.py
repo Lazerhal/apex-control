@@ -46,6 +46,8 @@ class Read:
     # sync.py: reading on into the year back failed, in Ledger's own words (the recent read
     # before it went well and is saved)
     later_error: str | None = None
+    # sync.py: the year-back read was left for the next run (too little time left)
+    year_back_waits: bool = False
     # Gumroad sales whose refund and dispute rows this read decided (made or not)
     sales_seen: frozenset[str] = frozenset()
 
