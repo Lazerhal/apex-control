@@ -18,6 +18,7 @@ import {
   githubNote,
   projectLabel,
   safeLink,
+  prsLabel,
   shortSha,
   shownPrs,
 } from '@/lib/integrations';
@@ -37,7 +38,7 @@ function Chip({ label, active, onClick }: { label: string; active: boolean; onCl
   );
 }
 
-function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
+function Stat({ label, value, color }: { label: string; value: number | string; color?: string }) {
   return (
     <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 18px', minWidth: '110px' }}>
       <div style={{ fontSize: '22px', fontWeight: '700', fontFamily: 'var(--mono)', color: color || 'var(--text-primary)' }}>{value}</div>
@@ -77,7 +78,8 @@ function GithubPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: bo
   const g = item.github;
   const note = githubNote(g, ingestOn);
   const commits = commitsLabel(g);
-  const { shown, more } = shownPrs(g, PRS_SHOWN);
+  const { shown, more, moreCapped } = shownPrs(g, PRS_SHOWN);
+  const prs = prsLabel(g);
   return (
     <div style={{ flex: '1 1 340px', minWidth: 0 }}>
       <div style={label}>GitHub</div>
@@ -100,7 +102,7 @@ function GithubPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: bo
       )}
       <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '8px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
         {commits && <span>{commits}</span>}
-        {g.open_pr_count !== null && <span>{g.open_pr_count} open PR{g.open_pr_count === 1 ? '' : 's'}</span>}
+        {prs && <span>{prs}</span>}
         {g.ok_at && <span>read {ago(g.ok_at)}</span>}
       </div>
       {shown.length > 0 && (
@@ -113,7 +115,7 @@ function GithubPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: bo
               <Ci state={pr.ci} />
             </div>
           ))}
-          {more > 0 && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>and {more} more on GitHub</div>}
+          {more > 0 && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>and {more}{moreCapped ? '+' : ''} more on GitHub</div>}
         </div>
       )}
     </div>
@@ -206,7 +208,7 @@ export default function IntegrationsPage() {
             <Stat label="Projects" value={counts.projects} />
             <Stat label="GitHub connected" value={counts.connected} color={STATE_COLORS.ok} />
             <Stat label="Need a look" value={counts.needLook} color={counts.needLook ? '#EF4444' : undefined} />
-            <Stat label="Open PRs" value={counts.openPrs} />
+            <Stat label="Open PRs" value={counts.openPrsCapped ? `${counts.openPrs}+` : counts.openPrs} />
             <Stat label="Services" value={counts.services} />
           </div>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 16px' }}>

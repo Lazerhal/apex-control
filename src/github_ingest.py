@@ -177,6 +177,7 @@ class RepoRead:
     commits_7d: int = 0
     ci_state: str = "none"
     open_pr_count: int = 0
+    open_prs_capped: bool = False  # every counted page was full: there may be more
     open_prs: list[dict] = field(default_factory=list)
 
 
@@ -209,11 +210,13 @@ async def read_repo(repo: str, now: datetime) -> RepoRead:
         if read.last_commit_sha:
             read.ci_state = await commit_ci(repo, read.last_commit_sha)
     pulls: list[dict] = []
+    read.open_prs_capped = True  # until a page that is not full shows the end
     for page in range(1, PRS_PAGES + 1):  # every page, for the count; only the first is kept
         batch = await gh_api(f"repos/{repo}/pulls?state=open&sort=updated&direction=desc"
                              f"&per_page={PRS_PAGE}&page={page}") or []
         pulls.extend(batch)
         if len(batch) < PRS_PAGE:
+            read.open_prs_capped = False
             break
     read.open_pr_count = len(pulls)
     for n, pull in enumerate(pulls[:PRS_PAGE]):
@@ -248,6 +251,7 @@ async def store(db: AsyncSession, project_id, repo: str, now: datetime,
                       last_commit_author=read.last_commit_author,
                       last_commit_at=read.last_commit_at, commits_7d=read.commits_7d,
                       ci_state=read.ci_state, open_pr_count=read.open_pr_count,
+                      open_prs_capped=read.open_prs_capped,
                       open_prs=read.open_prs, checked_at=now, ok_at=now, error=None)
         update = values
     else:
@@ -256,7 +260,8 @@ async def store(db: AsyncSession, project_id, repo: str, now: datetime,
         update = values if old in (None, repo) else dict(
             values, default_branch=None, visibility=None, pushed_at=None, last_commit_sha=None,
             last_commit_message=None, last_commit_author=None, last_commit_at=None,
-            commits_7d=None, ci_state=None, open_pr_count=None, open_prs=[], ok_at=None)
+            commits_7d=None, ci_state=None, open_pr_count=None, open_prs_capped=False,
+            open_prs=[], ok_at=None)
     await db.execute(insert(RepoActivity).values(project_id=project_id, **values)
                      .on_conflict_do_update(index_elements=[RepoActivity.project_id],
                                             set_={**update, "updated_at": now}))

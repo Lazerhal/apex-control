@@ -940,6 +940,8 @@ class GithubStatus(BaseModel):
     commits_7d_capped: bool = False
     ci: Optional[str] = None
     open_pr_count: Optional[int] = None
+    # True: at least this many open PRs (every page counted was full), maybe more
+    open_pr_count_capped: bool = False
     open_prs: list[GithubPullRequest] = []
     checked_at: Optional[datetime] = None
     ok_at: Optional[datetime] = None

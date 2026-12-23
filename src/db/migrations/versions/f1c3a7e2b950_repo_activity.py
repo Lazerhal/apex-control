@@ -35,6 +35,7 @@ def upgrade() -> None:
     sa.Column('commits_7d', sa.Integer(), nullable=True),
     sa.Column('ci_state', sa.String(length=10), nullable=True),
     sa.Column('open_pr_count', sa.Integer(), nullable=True),
+    sa.Column('open_prs_capped', sa.Boolean(), server_default='false', nullable=False),
     sa.Column('open_prs', postgresql.JSONB(astext_type=sa.Text()),
               server_default=sa.text("'[]'::jsonb"), nullable=False),
     sa.Column('checked_at', sa.DateTime(timezone=True), nullable=False),

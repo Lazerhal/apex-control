@@ -269,8 +269,40 @@ async def test_counts_every_open_pr_but_keeps_one_page(client, session, db, monk
         return await fake(path)
     monkeypatch.setattr(gi, "gh_api", paged)
     await gi.ingest(session, NOW)
-    row = await db.fetchrow("select open_pr_count, open_prs from repo_activity")
+    row = await db.fetchrow("select open_pr_count, open_prs_capped, open_prs from repo_activity")
     assert row["open_pr_count"] == 101 and len(json.loads(row["open_prs"])) == 100
+    assert row["open_prs_capped"] is False
+
+
+@pytest.mark.parametrize("total, count, capped, pages_read", [
+    (gi.PRS_PAGE * gi.PRS_PAGES - 1, gi.PRS_PAGE * gi.PRS_PAGES - 1, False, gi.PRS_PAGES),
+    # Exactly full pages: the count can't see an end, so it says "at least"
+    (gi.PRS_PAGE * gi.PRS_PAGES, gi.PRS_PAGE * gi.PRS_PAGES, True, gi.PRS_PAGES),
+    (gi.PRS_PAGE * gi.PRS_PAGES + 1, gi.PRS_PAGE * gi.PRS_PAGES, True, gi.PRS_PAGES),
+])
+async def test_pr_count_at_the_page_limit(client, session, db, monkeypatch, total, count, capped, pages_read):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    pull = {"number": 1, "title": "t", "user": {"login": "x"}, "draft": False,
+            "updated_at": None, "head": {"sha": None}}
+    fake = fake_github()
+    asked = []
+
+    async def paged(path):
+        if "/pulls?" in path:
+            page = int(path.rsplit("page=", 1)[1])
+            asked.append(page)
+            start = (page - 1) * gi.PRS_PAGE
+            return [dict(pull, number=n) for n in range(start, min(start + gi.PRS_PAGE, total))]
+        return await fake(path)
+    monkeypatch.setattr(gi, "gh_api", paged)
+    await gi.ingest(session, NOW)
+    row = await db.fetchrow("select open_pr_count, open_prs_capped from repo_activity")
+    assert (row["open_pr_count"], row["open_prs_capped"]) == (count, capped)
+    assert max(asked) == pages_read
+    (item,) = (await client.get("/api/integrations")).json()["projects"]
+    assert item["project"]["id"] == apx["id"]
+    assert item["github"]["open_pr_count"] == count
+    assert item["github"]["open_pr_count_capped"] is capped
 
 
 async def test_manual_run_exits_1_when_nothing_was_read(client, monkeypatch):

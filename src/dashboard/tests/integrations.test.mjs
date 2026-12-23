@@ -20,7 +20,7 @@ const py = path => readFileSync(fileURLToPath(new URL(`../../${path}`, import.me
 const github = (extra = {}) => ({
   state: 'ok', repo: 'Lazerhal/apex-control', url: 'https://github.com/Lazerhal/apex-control',
   default_branch: 'main', visibility: 'public', pushed_at: null, last_commit: null,
-  commits_7d: 3, commits_7d_capped: false, ci: 'success', open_pr_count: 0, open_prs: [],
+  commits_7d: 3, commits_7d_capped: false, ci: 'success', open_pr_count: 0, open_pr_count_capped: false, open_prs: [],
   checked_at: null, ok_at: null, error: null, ...extra,
 });
 
@@ -84,6 +84,15 @@ describe('shownPrs', () => {
     assert.deepEqual(shown.map(p => p.number), [1, 2, 3, 4, 5]);
     assert.equal(more, 4);
     assert.equal(m.shownPrs(github({ open_prs: [pr(1)], open_pr_count: null }), 5).more, 0);
+    assert.equal(m.shownPrs(g, 5).moreCapped, false);
+    assert.equal(m.shownPrs(github({ open_prs: [pr(1)], open_pr_count: 1000, open_pr_count_capped: true }), 5).moreCapped, true);
+  });
+
+  test('prsLabel says "at least" when capped', () => {
+    assert.equal(m.prsLabel({ open_pr_count: 1, open_pr_count_capped: false }), '1 open PR');
+    assert.equal(m.prsLabel({ open_pr_count: 3, open_pr_count_capped: false }), '3 open PRs');
+    assert.equal(m.prsLabel({ open_pr_count: 1000, open_pr_count_capped: true }), '1000+ open PRs');
+    assert.equal(m.prsLabel({ open_pr_count: null, open_pr_count_capped: false }), null);
   });
 });
 
@@ -97,7 +106,9 @@ describe('counts and filters', () => {
   ];
 
   test('countIntegrations', () => {
-    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, needLook: 3, openPrs: 4, services: 3 });
+    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, needLook: 3, openPrs: 4, openPrsCapped: false, services: 3 });
+    const many = [project('APX', { open_pr_count: 1000, open_pr_count_capped: true }), project('GGD', { open_pr_count: 2 })];
+    assert.deepEqual([m.countIntegrations(many).openPrs, m.countIntegrations(many).openPrsCapped], [1002, true]);
     // A failed read that kept failing CI is one project to look at, not two
     const both = [project('GGD', { state: 'error', ci: 'failure' })];
     assert.equal(m.countIntegrations(both).needLook, 1);

@@ -35,6 +35,7 @@ export type GithubStatus = {
   commits_7d_capped: boolean;
   ci: CiState | null;
   open_pr_count: number | null;
+  open_pr_count_capped: boolean; // at least open_pr_count, maybe more
   open_prs: GithubPullRequest[];
   checked_at: string | null;
   ok_at: string | null;
@@ -119,11 +120,19 @@ export function commitsLabel(github: Pick<GithubStatus, 'commits_7d' | 'commits_
   return `${count} commit${n === 1 && !github.commits_7d_capped ? '' : 's'} in 7 days`;
 }
 
-// The open PRs, and how many more there are than the page lists
-export function shownPrs(github: Pick<GithubStatus, 'open_prs' | 'open_pr_count'>, limit: number): { shown: GithubPullRequest[]; more: number } {
+// "3 open PRs", "1000+ open PRs" (capped: at least that many), or null when not known
+export function prsLabel(github: Pick<GithubStatus, 'open_pr_count' | 'open_pr_count_capped'>): string | null {
+  if (github.open_pr_count === null || github.open_pr_count === undefined) return null;
+  const n = github.open_pr_count;
+  const count = github.open_pr_count_capped ? `${n}+` : String(n);
+  return `${count} open PR${n === 1 && !github.open_pr_count_capped ? '' : 's'}`;
+}
+
+// The open PRs, how many more there are than the page lists, and whether that is "at least"
+export function shownPrs(github: Pick<GithubStatus, 'open_prs' | 'open_pr_count' | 'open_pr_count_capped'>, limit: number): { shown: GithubPullRequest[]; more: number; moreCapped: boolean } {
   const shown = github.open_prs.slice(0, limit);
   const total = Math.max(github.open_pr_count ?? 0, github.open_prs.length);
-  return { shown, more: total - shown.length };
+  return { shown, more: total - shown.length, moreCapped: !!github.open_pr_count_capped };
 }
 
 export type IntegrationCounts = {
@@ -133,6 +142,7 @@ export type IntegrationCounts = {
   failingCi: number; // projects whose default branch's CI fails
   needLook: number; // projects with either: each counted once, as the "need a look" filter
   openPrs: number;
+  openPrsCapped: boolean; // some project has more than were counted: openPrs is "at least"
   services: number;
 };
 
@@ -142,7 +152,7 @@ export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
 }
 
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {
-  const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, services: 0 };
+  const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, openPrsCapped: false, services: 0 };
   for (const p of projects) {
     const g = p.github;
     if (g.state === 'ok') counts.connected += 1;
@@ -150,6 +160,7 @@ export function countIntegrations(projects: IntegrationProject[]): IntegrationCo
     if (g.ci === 'failure') counts.failingCi += 1;
     if (needsLook(g)) counts.needLook += 1;
     counts.openPrs += g.open_pr_count ?? 0;
+    if (g.open_pr_count_capped) counts.openPrsCapped = true;
     counts.services += p.services.length;
   }
   return counts;

@@ -78,7 +78,8 @@ def github_status(project: Project, row: RepoActivity | None, now: datetime) -> 
         visibility=row.visibility, pushed_at=row.pushed_at, last_commit=commit,
         commits_7d=row.commits_7d,
         commits_7d_capped=row.commits_7d is not None and row.commits_7d >= COMMITS_PAGE,
-        ci=_ci(row.ci_state), open_pr_count=row.open_pr_count, open_prs=pulls,
+        ci=_ci(row.ci_state), open_pr_count=row.open_pr_count,
+        open_pr_count_capped=bool(row.open_prs_capped), open_prs=pulls,
         checked_at=row.checked_at, ok_at=row.ok_at, error=row.error)
 
 

@@ -819,6 +819,8 @@ class RepoActivity(Base):
     # The default branch's newest commit: success, failure, pending or none
     ci_state = Column(String(10))
     open_pr_count = Column(Integer)
+    # True: every page that is counted was full (PRS_PAGES), so there may be more
+    open_prs_capped = Column(Boolean, nullable=False, default=False, server_default="false")
     # [{number, title, author, draft, updated_at, ci}], newest updated first
     open_prs = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     checked_at = Column(DateTime(timezone=True), nullable=False)
