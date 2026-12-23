@@ -1,6 +1,7 @@
 """The overnight batch as Covert mode's night shift (src/night_batch.py): it starts when the PC
 switches to Covert Sleep, once for each switch, and a run going in Covert stops when it leaves."""
 import asyncio
+import dataclasses
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -220,8 +221,7 @@ async def test_a_run_that_never_began_is_started_again(mode, started, sent, monk
 
 async def test_the_run_it_starts_is_the_night_batch_job_itself(mode, monkeypatch, slow_work,
                                                                sent):
-    """Through the scheduler's run_job: the job's time limit, and its result where the
-    supervisor looks."""
+    """Through the scheduler's run_job: its result is where the supervisor looks."""
     recorded = []
 
     async def record(job_id, result, error=None):
@@ -231,6 +231,36 @@ async def test_the_run_it_starts_is_the_night_batch_job_itself(mode, monkeypatch
     await start()
     assert recorded == [("night-batch", "running"), ("night-batch", "ok")]
     assert sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+
+
+async def test_the_night_batch_job_s_time_limit_stops_the_run_it_starts(mode, monkeypatch,
+                                                                         slow_work, sent):
+    (spec,) = [spec for spec in JOBS if spec.id == "night-batch"]
+    monkeypatch.setattr(service, "JOBS", (dataclasses.replace(spec, timeout_seconds=1),))
+    recorded = []
+
+    async def record(job_id, result, error=None):
+        recorded.append((job_id, result, error))
+
+    async def emit_event(*args, **kwargs):
+        pass
+    monkeypatch.setattr(service, "record", record)
+    monkeypatch.setattr(service, "emit_event", emit_event)
+    await start()
+    assert recorded == [("night-batch", "running", None), ("night-batch", "failed", "TimeoutError")]
+    assert slow_work["stopped"] and not night_batch.running()
+
+
+async def test_a_start_for_a_switch_the_pc_has_left_runs_nothing(mode, monkeypatch, slow_work,
+                                                                 sent):
+    async def run_job(job_id):
+        mode.covert = False  # switched away between the look and the run's beginning
+        await night_batch.run_night_batch()
+    monkeypatch.setattr(service, "run_job", run_job)
+    slow_work["go_on"].set()
+    await start()
+    assert not slow_work["started"].is_set() and sent == []
+    assert night_batch._started is None  # not noted: a later switch to Covert still starts it
 
 
 # ── Stopping it ───────────────────────────────────────────────────

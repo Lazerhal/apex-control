@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import subprocess
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -80,6 +81,9 @@ COVERT_STATE_FILE = Path.home() / ".local/state/apex/covert-batch"
 _current: asyncio.Task | None = None  # the run going now, in this process
 _started: str | None = None  # the switch to Covert a run last began in, in this process
 _background: set[asyncio.Task] = set()  # asyncio itself keeps no hold on running tasks
+# Set only inside the run start_in_covert starts: the switch to Covert it is for. That run does
+# nothing unless the PC is still in that switch when it begins
+_for_switch: ContextVar[str | None] = ContextVar("covert_switch", default=None)
 
 SYSTEM = """You fill in a project's documentation file. You get the file as it is now, with *Missing* where
 a value is missing, how each field is written, and facts from the project's repository.
@@ -486,6 +490,13 @@ async def _run(settings) -> None:
     report, told = Report(), True
     try:
         stay = await covert_now() if settings.night_batch_covert else None
+        wanted = _for_switch.get()
+        if wanted and (stay is None or stay["key"] != wanted):
+            # Started for a switch to Covert the PC has left (or whose mode can't be read now):
+            # never a run outside Covert. Not noted, so a switch still current is tried again
+            logger.info("The PC is no longer in the switch to Covert %s: no overnight batch now",
+                        wanted)
+            return
         if stay:
             # This switch to Covert has had its run, whoever started it (1:30 or the switch)
             _note_started(stay["key"])
@@ -548,6 +559,12 @@ async def start_in_covert() -> None:
         return  # if Hunter resumes while the PC is still in Covert, it starts then
     logger.info("The PC switched to Covert mode (%s): the overnight batch starts", stay["key"])
     from src.scheduler.service import run_job  # it imports the job list, which imports this
-    task = asyncio.get_running_loop().create_task(run_job(JOB))
+    # run_job applies the night-batch job's own time limit (3 hours), as for the 1:30 run. The
+    # task gets a copy of this context, so the switch it is for is set in it alone
+    token = _for_switch.set(stay["key"])
+    try:
+        task = asyncio.get_running_loop().create_task(run_job(JOB))
+    finally:
+        _for_switch.reset(token)
     _background.add(task)
     task.add_done_callback(_background.discard)
