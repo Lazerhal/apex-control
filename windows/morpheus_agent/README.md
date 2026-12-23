@@ -78,7 +78,9 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
      defaults).
    - `fan_control.configs`: a name for each Fan Control config you want APEX to switch to, and
      the full path of its .json file (Fan Control saves them in its Configurations folder).
-     Fan Control must already be running (its "Start with Windows" option).
+     Fan Control must already be running at your desktop (its "Start with Windows" option): the
+     agent only hands it the config, and refuses to start a copy of its own (see "Fans and
+     lights" below).
    - `openrgb.profiles`: leave empty until the OpenRGB device test passes. Then name the profiles
      saved in OpenRGB, and turn on OpenRGB's SDK server (Settings > SDK Server, and start
      OpenRGB with `--server` at sign-in).
@@ -171,8 +173,72 @@ switch to the `balanced` plan, Covert Sleep to `power_saver` and High Performanc
 `high_performance`, each with its own display timeout. So `power_plans` in `morpheus.json` needs
 those three names (as in the example). A mode is asked for with `/mode` in Austin or on the
 Machine page, waits for Hunter's OK, and then runs its steps in order. The agent needs nothing
-new for them. Fan Control configs and OpenRGB profiles join a mode once they are listed here and
-named in `modes.py`.
+new for them.
+
+## Fans and lights
+
+Each mode also names a Fan Control config and an OpenRGB profile after itself: `normal`,
+`quiet_build`, `covert_sleep` and `high_performance`. A mode runs its fan step once
+`fan_control.configs` lists its name, and its light step once `openrgb.profiles` does; until then
+it runs without them, and its approval request says what it left out. So set them up one at a
+time, in any order.
+
+1. **Fan Control:** make the four configs in Fan Control (File > Save as, or the configs menu),
+   e.g. `normal.json`, `quiet_build.json`, `covert_sleep.json`, `high_performance.json` in its
+   Configurations folder. List them in `morpheus.json`:
+
+   ```json
+   "fan_control": {
+     "exe": "C:\\Program Files (x86)\\FanControl\\FanControl.exe",
+     "configs": {
+       "normal": "C:\\Program Files (x86)\\FanControl\\Configurations\\normal.json",
+       "quiet_build": "C:\\Program Files (x86)\\FanControl\\Configurations\\quiet_build.json",
+       "covert_sleep": "C:\\Program Files (x86)\\FanControl\\Configurations\\covert_sleep.json",
+       "high_performance": "C:\\Program Files (x86)\\FanControl\\Configurations\\high_performance.json"
+     }
+   }
+   ```
+
+   The agent switches with `FanControl.exe -c <file>`, which hands the config to the Fan Control
+   running at your desktop. If Fan Control isn't running, the switch fails and says so. If the
+   launch keeps running instead of handing over (a copy in the service's own session, where
+   nobody would see it), the agent stops that copy and the switch fails: two copies must never
+   drive the fans. Try one switch first and check that Fan Control's window shows the new config.
+
+2. **OpenRGB:** run the device test below first. If it passes, save the four profiles in OpenRGB
+   under those names (for Covert Sleep, everything off), list them under `openrgb.profiles`,
+   and keep the SDK server on.
+
+3. Restart the service (`py -3.12 morpheus_service.py restart`). The Machine page's Mode cards
+   show what each mode now runs, and **Fans and lights** lists every config and profile, each
+   switchable on its own (an L2 request, like a mode).
+
+## The OpenRGB device test
+
+Hunter approved moving from SignalRGB and iCUE to OpenRGB on Dec 18, once OpenRGB drives every
+device, the Corsair iCUE Link ones included. The test is his to run, at the PC:
+
+1. Install OpenRGB (openrgb.org, the latest Windows release), run it once as Administrator so it
+   can reach the motherboard and RAM, and let it scan. Turn on **Settings > SDK Server > Start
+   Server** (port 6742).
+2. Quit SignalRGB and iCUE from their tray icons: they hold the devices too.
+3. In a normal PowerShell:
+
+   ```powershell
+   cd "C:\Program Files\APEX\Morpheus"
+   py -3.12 -m morpheus_agent.device_test
+   ```
+
+   It lists what OpenRGB found, lights each device (each zone, one at a time) and asks whether
+   it lit up, asks for any device it missed, and asks whether Fan Control can drive the iCUE Link
+   fans and pump with iCUE closed (that needs Fan Control's Corsair Link plugin) and whether the
+   cooler's LCD is in use (OpenRGB doesn't drive the LCD). It ends with PASS or FAIL and writes
+   `openrgb-device-test-<date>.json` in your user folder (`C:\Users\<you>`; `--out` picks
+   another place). `--restore <profile>` loads an OpenRGB
+   profile at the end; otherwise load your usual one (or start SignalRGB again).
+
+It talks only to OpenRGB on this PC and changes only the lights while it runs. Whether SignalRGB
+and iCUE are retired is decided from the result, by Hunter.
 
 ## The UPS-safe shutdown (`ups_shutdown`)
 
@@ -192,6 +258,6 @@ restart the service (`py -3.12 morpheus_service.py restart`); `morpheus.json` ne
 
 ## Not here yet (later Stage 3 items)
 
-The machine modes' schedule, fans and lights in the modes, `/shutdown` and `/reboot`, the OpenRGB
-device test, and "in use" (a Windows service can't see the signed-in user's keyboard and mouse,
-so only gaming holds the GPU for now).
+The machine modes' schedule, the cooler's LCD (not on the allowlist: adding it needs Hunter's
+OK), `/shutdown` and `/reboot`, and "in use" (a Windows service can't see the signed-in user's
+keyboard and mouse, so only gaming holds the GPU for now).

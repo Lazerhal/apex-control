@@ -2,6 +2,7 @@
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '@/lib/api';
 import {
+  type AgentStatus,
   type Chart,
   type GpuStatus,
   type MachineAlert,
@@ -18,6 +19,7 @@ import {
   LINE_COLORS,
   RANGES,
   SOURCE_LABELS,
+  actionFiledNote,
   ago,
   alertState,
   axisTicks,
@@ -27,6 +29,8 @@ import {
   chartsFor,
   describeSensor,
   detailOf,
+  extrasNote,
+  fanLightChoices,
   fmtTick,
   fmtValue,
   groupReadings,
@@ -156,7 +160,7 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
   }
 
   return (
-    <Section title="Mode" note={<>The PC&apos;s power plan and display, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. Fans and lights join the modes later.</>}>
+    <Section title="Mode" note={<>The PC&apos;s power plan, display, fans and lights, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. A mode&apos;s fans and lights run once a Fan Control config and an OpenRGB profile named after it are in Morpheus&apos;s settings.</>}>
       {!state ? <Empty>{error ?? 'Loading...'}</Empty> : (
         <>
           {/* A later load that failed: the last state stays, marked as possibly old */}
@@ -174,7 +178,10 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
                 <div key={mode.name} style={{ ...card, borderColor: current ? 'var(--accent)' : 'var(--border)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
                     <span style={{ flex: 1, fontSize: '13px', fontWeight: 600 }}>{mode.label}</span>
-                    <button onClick={() => ask(mode)} disabled={asking !== null} style={{ ...smallButton, cursor: asking ? 'wait' : 'pointer' }}>
+                    {/* While Morpheus isn't answering, a switch can't be filed (the API's 503) */}
+                    <button onClick={() => ask(mode)} disabled={asking !== null || !state.agent_reachable}
+                      title={state.agent_reachable ? undefined : 'Morpheus isn\u2019t answering'}
+                      style={{ ...smallButton, cursor: asking ? 'wait' : state.agent_reachable ? 'pointer' : 'not-allowed' }}>
                       {asking === mode.name ? 'Asking...' : 'Switch'}
                     </button>
                   </div>
@@ -182,6 +189,9 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
                   <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '6px', fontFamily: 'var(--mono)' }}>
                     {mode.steps.map(stepLabel).join(' · ')}
                   </div>
+                  {extrasNote(mode, state.agent_reachable) && (
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>{extrasNote(mode, state.agent_reachable)}</div>
+                  )}
                 </div>
               );
             })}
@@ -189,6 +199,75 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
           {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
         </>
       )}
+    </Section>
+  );
+}
+
+// The Fan Control configs and OpenRGB profiles Morpheus's settings list, each switchable on its
+// own. Asking files one approval request (machine.control, L2) and runs within a minute of the OK
+function FansLightsSection({ loadedAt }: { loadedAt: number }) {
+  const [agent, setAgent] = useState<AgentStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [asking, setAsking] = useState<string | null>(null);
+  const askingNow = useRef(false);
+  const latestLoad = useRef(0);
+
+  const load = useCallback(() => {
+    const id = ++latestLoad.current;
+    return apiFetch('/api/machine/agent')
+      .then((state: AgentStatus) => { if (id === latestLoad.current) { setAgent(state); setError(null); } })
+      .catch(e => { console.error(e); if (id === latestLoad.current) setError('Morpheus\u2019s state could not be loaded.'); });
+  }, []);
+
+  useEffect(() => { load(); }, [load, loadedAt]);
+
+  async function ask(action: 'fan_config' | 'rgb_profile', value: string) {
+    if (askingNow.current) return;
+    askingNow.current = true;
+    const id = `${action}:${value}`;
+    const what = action === 'fan_config' ? `the ${value} fan config` : `the ${value} light profile`;
+    setAsking(id);
+    setNote(null);
+    try {
+      const filed: ModeFiled = await apiFetch('/api/machine/actions', { method: 'POST', body: JSON.stringify({ action, value }) });
+      setNote(actionFiledNote(what, filed));
+    } catch (e) {
+      setNote(e instanceof ApiError && e.detail ? e.detail : `Could not ask for ${what}.`);
+    } finally {
+      askingNow.current = false;
+      setAsking(null);
+    }
+  }
+
+  const { fans, lights } = fanLightChoices(agent);
+  const row = (title: string, action: 'fan_config' | 'rgb_profile', names: string[], empty: string) => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+      <span style={{ fontSize: '12px', color: 'var(--text-muted)', width: '80px' }}>{title}</span>
+      {names.length === 0
+        ? <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{empty}</span>
+        : names.map(name => (
+          <button key={name} onClick={() => ask(action, name)} disabled={asking !== null} style={{ ...smallButton, cursor: asking ? 'wait' : 'pointer' }}>
+            {asking === `${action}:${name}` ? 'Asking...' : name.replace(/_/g, ' ')}
+          </button>
+        ))}
+    </div>
+  );
+
+  return (
+    <Section title="Fans and lights" note="Fan Control configs and OpenRGB profiles that Morpheus's own settings list. Each switch waits for your OK, like a mode.">
+      {/* A later load that failed: the last state stays, marked as possibly old */}
+      {agent && error && <p role="alert" style={{ fontSize: '12px', color: 'var(--danger)', margin: '0 0 8px' }}>{error} This is what it showed last.</p>}
+      {!agent ? <Empty>{error ?? 'Loading...'}</Empty>
+        : !agent.configured ? <Empty>Morpheus isn&apos;t set up yet (APEX_MORPHEUS_KEY), so APEX can&apos;t switch fans or lights.</Empty>
+        : !agent.reachable ? <Empty>Morpheus isn&apos;t answering, so its fan configs and light profiles can&apos;t be read{agent.error ? `: ${agent.error}` : '.'}</Empty>
+        : (
+          <>
+            {row('Fans', 'fan_config', fans, 'No Fan Control configs in its settings yet (fan_control.configs).')}
+            {row('Lights', 'rgb_profile', lights, 'No OpenRGB profiles in its settings yet (openrgb.profiles, after the device test).')}
+            {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '4px 0 0' }}>{note}</p>}
+          </>
+        )}
     </Section>
   );
 }
@@ -731,6 +810,7 @@ export default function MachinePage() {
       </Section>
 
       <ModeSection loadedAt={loadedAt} />
+      <FansLightsSection loadedAt={loadedAt} />
 
       <PowerSection loadedAt={loadedAt} />
 
@@ -794,7 +874,7 @@ export default function MachinePage() {
       </Section>
 
       <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-        Fans, lights and the shutdown and reboot controls arrive later in Stage 3.
+        The shutdown and reboot controls arrive later in Stage 3.
       </p>
     </div>
   );

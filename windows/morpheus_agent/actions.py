@@ -23,7 +23,7 @@ import struct
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable
 
 from . import power
@@ -133,8 +133,10 @@ def decode_output(raw: bytes) -> str:
 
 
 def start_command(argv: tuple[str, ...], wait: float = 15) -> tuple[int | None, str]:
-    """Starts a command that may keep running (Fan Control, when it was not running yet).
-    Returns its exit code, or None if it still runs after wait seconds."""
+    """Starts a command that should hand its work to a copy already running and end (FanControl.exe
+    -c <config> passes the config to the Fan Control that runs at Hunter's desktop). Returns its
+    exit code, or None if it still ran after wait seconds: then it became a copy of its own (in
+    the service's session, where nobody sees it), and it is stopped, so two never drive the fans."""
     try:
         proc = subprocess.Popen(list(argv), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -143,17 +145,37 @@ def start_command(argv: tuple[str, ...], wait: float = 15) -> tuple[int | None, 
     try:
         return proc.wait(timeout=wait), ""
     except subprocess.TimeoutExpired:
-        return None, "still running"
+        if sys.platform == "win32":
+            # The whole tree: on Windows, killing the process leaves any it started running
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=10, shell=False,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # the kill below still ends the process itself, and its wait says if not
+        try:
+            proc.kill()
+        except OSError:
+            pass  # already ended
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Still there: say so, so a hidden copy never runs on unnoticed
+            return None, f"kept running and couldn't be stopped: end {Path(argv[0]).name} " \
+                         "in Task Manager's Details tab (the one not in your session)"
+        return None, "kept running, so it was stopped"
 
 
 class Runner:
     """Carries plans out. Its parts are replaced in the tests."""
 
     def __init__(self, cfg: Config, command: Callable = run_command, start: Callable = start_command,
-                 openrgb: Callable | None = None, ups: Callable = power.read):
+                 openrgb: Callable | None = None, ups: Callable = power.read,
+                 running: Callable | None = None):
         self.cfg = cfg
         self.command = command
         self.start = start
+        self.running = running or _running_programs
         self.openrgb = openrgb or (lambda name: load_openrgb_profile(cfg.openrgb_host,
                                                                      cfg.openrgb_port, name))
         self.ups = ups
@@ -173,10 +195,29 @@ class Runner:
         if plan.action == "fan_config":
             if not Path(plan.argv[-1]).is_file():
                 raise Failed(f"the Fan Control config {Path(plan.argv[-1]).name} is not there")
+            # Only a Fan Control already running at the desktop switches configs: started from
+            # here, it would run in the service's own session, unseen, beside any other copy
+            running = self.running()
+            if running is not None and PureWindowsPath(plan.argv[0]).name.lower() not in running:
+                raise Failed("Fan Control isn't running, so its config can't be switched: start "
+                             "it at your desktop (its \"Start with Windows\" option keeps it on)")
             code, note = self.start(plan.argv)
-            if code not in (0, None):
+            if code is None:
+                # If that copy had taken over from the desktop one, stopping it left none: say so
+                after = self.running()
+                gone = after is not None and PureWindowsPath(plan.argv[0]).name.lower() not in after
+                raise Failed("Fan Control started a copy of its own instead of switching the one "
+                             f"at your desktop ({note}): the config wasn't switched"
+                             + ("; Fan Control isn't running now, so start it again at your "
+                                "desktop" if gone else ""))
+            if code != 0:
                 raise Failed(f"Fan Control ended with {code}")
-            return {"done": True, "note": note} if note else {"done": True}
+            # Handed over and ended: the desktop copy must still be there to have taken it
+            after = self.running()
+            if after is not None and PureWindowsPath(plan.argv[0]).name.lower() not in after:
+                raise Failed("Fan Control isn't running at your desktop any more, so the config "
+                             "can't have been switched: start it again")
+            return {"done": True}
         if plan.action == "rgb_profile":
             self.openrgb(plan.value)
             return {"done": True}
@@ -192,6 +233,32 @@ class Runner:
             return {"done": True, "seconds": int(plan.argv[3]), "ups": state.as_dict()}
         state = self.ups()
         return {"done": True, "ups": state.as_dict() if state else None}
+
+
+def _running_programs() -> set[str] | None:
+    """The programs running at someone's desktop now, lower case: session 0 (services, and any
+    copy this agent started there) left out, so a hidden Fan Control never counts as the one at
+    Hunter's desktop. None when tasklist failed; nothing off Windows."""
+    if sys.platform != "win32":
+        return set()
+    try:
+        done = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                              timeout=COMMAND_SECONDS, shell=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    return desktop_programs(decode_output(done.stdout or b""))
+
+
+def desktop_programs(text: str) -> set[str]:
+    """The image names in tasklist's CSV (image, PID, session name, session number, memory)
+    outside session 0, lower case."""
+    import csv
+    import io
+    return {row[0].strip().lower() for row in csv.reader(io.StringIO(text))
+            if len(row) >= 4 and row[0].strip() and row[3].strip() != "0"}
 
 
 # ── OpenRGB's SDK server (Settings > SDK Server in OpenRGB, port 6742) ──
