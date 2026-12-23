@@ -260,7 +260,16 @@ class Runner:
                 # outage): cancel that one, then schedule this one
                 cancelled, _ = self.command((plan.argv[0], "/a"))
                 if cancelled == 0:
-                    code, out = self.command(plan.argv)
+                    try:
+                        code, out = self.command(plan.argv)
+                    except Failed as e:
+                        code, out = -1, str(e)
+                    if code != 0:
+                        # Nothing is on its way now: said plainly, so the UPS flow's failure
+                        # note doesn't read as if the earlier shutdown would still happen
+                        raise Failed(f"the shutdown or restart on its way was cancelled for the "
+                                     f"UPS's shutdown, which then ended with {code}: {out[:200]}. "
+                                     "Nothing is scheduled now")
             if code != 0:
                 raise Failed(f"shutdown ended with {code}: {out[:200]}")
             return {"done": True, "seconds": int(plan.argv[3]), "ups": state.as_dict()}
