@@ -1,0 +1,142 @@
+// Tests for lib/integrations.ts: the Integrations page's labels, links, counts and filters.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const modulePath = fileURLToPath(new URL('../lib/integrations.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const m = compiled.exports;
+
+const py = path => readFileSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), 'utf8');
+
+const github = (extra = {}) => ({
+  state: 'ok', repo: 'Lazerhal/apex-control', url: 'https://github.com/Lazerhal/apex-control',
+  default_branch: 'main', visibility: 'public', pushed_at: null, last_commit: null,
+  commits_7d: 3, commits_7d_capped: false, ci: 'success', open_pr_count: 0, open_prs: [],
+  checked_at: null, ok_at: null, error: null, ...extra,
+});
+
+const project = (key, gh = {}, services = []) => ({
+  project: { id: `id-${key}`, apex_id: `APEX-${key}`, key, name: `${key} name` },
+  github: github(gh),
+  services,
+});
+
+const pr = n => ({ number: n, title: `pr ${n}`, author: 'x', draft: false, updated_at: null, ci: null, url: `https://github.com/a/b/pull/${n}` });
+
+describe('the API and the page agree', () => {
+  test('the same GitHub states as the schema', () => {
+    const literal = py('api/schemas.py').match(/state: Literal\[([^\]]+)\]/)[1];
+    const states = literal.split(',').map(s => s.trim().replace(/"/g, ''));
+    assert.deepEqual([...states].sort(), [...m.GITHUB_STATES].sort());
+    for (const s of m.GITHUB_STATES) {
+      assert.ok(m.STATE_LABELS[s] && m.STATE_COLORS[s], s);
+    }
+  });
+
+  test('the same CI states as the ingestor', () => {
+    const literal = py('github_ingest.py').match(/CI_STATES = \(([^)]+)\)/)[1];
+    const states = literal.split(',').map(s => s.trim().replace(/"/g, '')).filter(Boolean);
+    assert.deepEqual([...states].sort(), Object.keys(m.CI_LABELS).sort());
+    assert.deepEqual(Object.keys(m.CI_COLORS).sort(), Object.keys(m.CI_LABELS).sort());
+  });
+
+  test('the page is in the menu', () => {
+    const sidebar = readFileSync(fileURLToPath(new URL('../components/sidebar.tsx', import.meta.url)), 'utf8');
+    assert.match(sidebar, /href: '\/dashboard\/integrations'/);
+  });
+});
+
+describe('safeLink', () => {
+  test('keeps http and https', () => {
+    assert.equal(m.safeLink('https://railway.app/project/x'), 'https://railway.app/project/x');
+    assert.equal(m.safeLink('http://localhost:3000/'), 'http://localhost:3000/');
+  });
+  test('drops anything else', () => {
+    for (const bad of [null, undefined, '', 'javascript:alert(1)', 'data:text/html,x', 'not a url', 'ftp://x/y', '//evil.com']) {
+      assert.equal(m.safeLink(bad), null, String(bad));
+    }
+  });
+});
+
+describe('commitsLabel', () => {
+  test('counts, with + when capped', () => {
+    assert.equal(m.commitsLabel({ commits_7d: 0, commits_7d_capped: false }), '0 commits in 7 days');
+    assert.equal(m.commitsLabel({ commits_7d: 1, commits_7d_capped: false }), '1 commit in 7 days');
+    assert.equal(m.commitsLabel({ commits_7d: 12, commits_7d_capped: false }), '12 commits in 7 days');
+    assert.equal(m.commitsLabel({ commits_7d: 100, commits_7d_capped: true }), '100+ commits in 7 days');
+    assert.equal(m.commitsLabel({ commits_7d: null, commits_7d_capped: false }), null);
+  });
+});
+
+describe('shownPrs', () => {
+  test('lists up to the limit and counts the rest, also those not stored', () => {
+    const g = github({ open_prs: [1, 2, 3, 4, 5, 6].map(pr), open_pr_count: 9 });
+    const { shown, more } = m.shownPrs(g, 5);
+    assert.deepEqual(shown.map(p => p.number), [1, 2, 3, 4, 5]);
+    assert.equal(more, 4);
+    assert.equal(m.shownPrs(github({ open_prs: [pr(1)], open_pr_count: null }), 5).more, 0);
+  });
+});
+
+describe('counts and filters', () => {
+  const all = [
+    project('APX', { open_pr_count: 3 }, [{ id: 's1', name: 'Railway' }]),
+    project('GGD', { state: 'error', error: 'HTTP 502', ci: null }),
+    project('DCL', { ci: 'failure', open_pr_count: 1 }, [{ id: 's2', name: 'Stripe' }, { id: 's3', name: 'Supabase' }]),
+    project('VLF', { state: 'not_set', repo: null, ci: null, open_pr_count: null }),
+    project('BAT', { state: 'stale' }),
+  ];
+
+  test('countIntegrations', () => {
+    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, openPrs: 4, services: 3 });
+  });
+
+  test('need a look: a failed or stale read, or failing CI', () => {
+    assert.deepEqual(m.filterProjects(all, 'problems').map(p => p.project.key), ['GGD', 'DCL', 'BAT']);
+    assert.deepEqual(m.filterProjects(all, 'connected').map(p => p.project.key), ['APX', 'DCL']);
+    assert.equal(m.filterProjects(all, 'all').length, 5);
+  });
+
+  test('search finds names, keys, repos and services', () => {
+    assert.deepEqual(m.filterProjects(all, 'all', 'stripe').map(p => p.project.key), ['DCL']);
+    assert.deepEqual(m.filterProjects(all, 'all', 'vlf').map(p => p.project.key), ['VLF']);
+    assert.equal(m.filterProjects(all, 'all', 'apex-control').length, 4);
+    assert.deepEqual(m.filterProjects(all, 'problems', 'ggd name').map(p => p.project.key), ['GGD']);
+  });
+});
+
+describe('githubNote', () => {
+  test('says why there is no data', () => {
+    assert.equal(m.githubNote(github(), true), null);
+    assert.match(m.githubNote(github({ state: 'not_set' }), true), /No GitHub repo/);
+    assert.match(m.githubNote(github({ state: 'unsupported' }), true), /not a GitHub repo/);
+    assert.match(m.githubNote(github({ state: 'waiting' }), true), /next run/);
+    assert.match(m.githubNote(github({ state: 'waiting' }), false), /GITHUB_INGEST=false/);
+    assert.match(m.githubNote(github({ state: 'stale' }), true), /may not be running/);
+    assert.equal(m.githubNote(github({ state: 'error', error: 'HTTP 502' }), true), 'Last read failed: HTTP 502');
+    assert.equal(m.githubNote(github({ state: 'error' }), true), 'Last read failed.');
+  });
+});
+
+describe('small helpers', () => {
+  test('projectLabel, shortSha and ago', () => {
+    assert.equal(m.projectLabel({ key: null, apex_id: 'PROD-002' }), 'PROD-002');
+    assert.equal(m.projectLabel({ key: 'APX', apex_id: 'x' }), 'APX');
+    assert.equal(m.shortSha('abcdef0123456789'), 'abcdef0');
+    const now = Date.UTC(2026, 11, 23, 12);
+    assert.equal(m.ago(null, now), 'date unknown');
+    assert.equal(m.ago(new Date(now - 30_000).toISOString(), now), 'just now');
+    assert.equal(m.ago(new Date(now - 5 * 60_000).toISOString(), now), '5 min ago');
+    assert.equal(m.ago(new Date(now - 3 * 3600_000).toISOString(), now), '3 h ago');
+    assert.equal(m.ago(new Date(now - 49 * 3600_000).toISOString(), now), '2 d ago');
+  });
+});

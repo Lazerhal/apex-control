@@ -895,3 +895,78 @@ class PowerStatus(BaseModel):
     events: list[PowerEventItem]
     # Containers the flow stopped that wait to be started again
     stopped_containers: list[str]
+
+
+# ── Integrations page (GET /api/integrations) ────────────────────
+
+class IntegrationProjectRef(BaseModel):
+    id: uuid.UUID
+    apex_id: str
+    key: Optional[str]
+    name: str
+
+class GithubCommit(BaseModel):
+    sha: str
+    message: Optional[str]
+    author: Optional[str]
+    at: Optional[datetime]
+    url: str
+
+class GithubPullRequest(BaseModel):
+    number: int
+    title: str
+    author: Optional[str]
+    draft: bool
+    updated_at: Optional[datetime]
+    # success, failure, pending or none; None: not read (only the newest ones are)
+    ci: Optional[str]
+    url: str
+
+class GithubStatus(BaseModel):
+    """A project's GitHub repo as the ingestor last read it.
+
+    state: not_set (no github_repo), unsupported (not a GitHub repo address), waiting (not read
+    yet), ok, stale (no good read for a while: the ingestor is off or not running) or error (the
+    last read failed; the data shown is the last good one)."""
+    state: Literal["not_set", "unsupported", "waiting", "ok", "stale", "error"]
+    repo: Optional[str] = None
+    url: Optional[str] = None
+    default_branch: Optional[str] = None
+    visibility: Optional[str] = None
+    pushed_at: Optional[datetime] = None
+    last_commit: Optional[GithubCommit] = None
+    commits_7d: Optional[int] = None
+    # True: there were at least this many (one page), maybe more
+    commits_7d_capped: bool = False
+    ci: Optional[str] = None
+    open_pr_count: Optional[int] = None
+    open_prs: list[GithubPullRequest] = []
+    checked_at: Optional[datetime] = None
+    ok_at: Optional[datetime] = None
+    error: Optional[str] = None
+
+class IntegrationService(BaseModel):
+    """A service the project's docs list (docs/integrations.md)."""
+    id: uuid.UUID
+    name: str
+    purpose: str
+    tier: Optional[str]
+    status: Optional[str]
+    criticality: Optional[str]
+    # Only an http(s) address, else None
+    dashboard_url: Optional[str]
+
+class IntegrationProject(BaseModel):
+    project: IntegrationProjectRef
+    github: GithubStatus
+    services: list[IntegrationService]
+
+class GithubIngestInfo(BaseModel):
+    enabled: bool
+    interval_minutes: int
+    # The newest read of any repo
+    last_checked_at: Optional[datetime]
+
+class IntegrationsResponse(BaseModel):
+    github_ingest: GithubIngestInfo
+    projects: list[IntegrationProject]

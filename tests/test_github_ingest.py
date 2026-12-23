@@ -1,0 +1,365 @@
+"""Sentinel's GitHub ingestor (src/github_ingest.py) and the Integrations page's API
+(GET /api/integrations). GitHub is faked: gh_api answers from a dict of paths."""
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from src import github_ingest as gi
+from src.forge_worker.runner import CommandResult
+
+NOW = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+SHA = "a" * 40
+PR_SHA = "b" * 40
+
+
+@pytest.fixture
+async def session():
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as s:
+        yield s
+
+
+async def new_project(client, name, key, repo=None):
+    body = {"name": name, "type": "saas", "key": key}
+    if repo is not None:
+        body["github_repo"] = repo
+    res = await client.post("/api/projects", json=body)
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def fake_github(repo="Lazerhal/apex-control", commits=None, pulls=None, runs=None,
+                status=None, branch="main", visibility="public"):
+    """The answers gh_api gives, by path start, for one repo."""
+    commits = [{"sha": SHA, "author": {"login": "Lazerhal"},
+                "commit": {"message": "Fix the thing\n\nLonger body",
+                           "author": {"name": "Hunter"},
+                           "committer": {"date": "2026-12-23T10:00:00Z"}}}] if commits is None else commits
+    pulls = [{"number": 82, "title": "Integrations page", "user": {"login": "LazerhalDev"},
+              "draft": False, "updated_at": "2026-12-23T11:00:00Z", "head": {"sha": PR_SHA}}] \
+        if pulls is None else pulls
+    runs = runs or {SHA: [{"status": "completed", "conclusion": "success"}],
+                    PR_SHA: [{"status": "in_progress", "conclusion": None}]}
+    status = status or {}
+    calls = []
+
+    async def gh_api(path):
+        calls.append(path)
+        base = f"repos/{repo}"
+        if path == base:
+            return {"default_branch": branch, "visibility": visibility,
+                    "pushed_at": "2026-12-23T10:05:00Z"}
+        if path.startswith(f"{base}/commits?"):
+            return commits if "since=" in path else commits[:1]
+        if path.startswith(f"{base}/pulls?"):
+            return pulls
+        for sha in (SHA, PR_SHA):
+            if path.startswith(f"{base}/commits/{sha}/check-runs"):
+                return {"total_count": len(runs.get(sha, [])), "check_runs": runs.get(sha, [])}
+            if path == f"{base}/commits/{sha}/status":
+                return status.get(sha, {"state": "pending", "total_count": 0})
+        raise gi.GitHubError("GitHub has no such repo, or the gh login can't see it.")
+    gh_api.calls = calls
+    return gh_api
+
+
+# ── Pure helpers ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize("url, name", [
+    ("https://github.com/Lazerhal/apex-control", "Lazerhal/apex-control"),
+    ("https://github.com/Lazerhal/apex-control.git", "Lazerhal/apex-control"),
+    ("https://github.com/Lazerhal/apex-control/", "Lazerhal/apex-control"),
+    ("http://www.github.com/a-b/c.d_e", "a-b/c.d_e"),
+    ("git@github.com:Lazerhal/voltforge.git", "Lazerhal/voltforge"),
+    ("Lazerhal/voltforge", "Lazerhal/voltforge"),
+    ("  https://github.com/Lazerhal/x  ", "Lazerhal/x"),
+])
+def test_repo_name(url, name):
+    assert gi.repo_name(url) == name
+
+
+@pytest.mark.parametrize("url", [
+    None, "", "https://gitlab.com/a/b", "https://github.com/a", "https://github.com/a/b/c",
+    "https://github.com/-a/b", "https://github.com/a--b/c", "https://github.com/a/..",
+    "https://github.com/a/b?x=1", "https://evil.com/github.com/a/b", "a/b c",
+])
+def test_repo_name_refuses_other_addresses(url):
+    assert gi.repo_name(url) is None
+
+
+@pytest.mark.parametrize("runs, status, state", [
+    ([], None, "none"),
+    ([], {"state": "pending", "total_count": 0}, "none"),
+    ([{"status": "completed", "conclusion": "success"},
+      {"status": "completed", "conclusion": "skipped"}], None, "success"),
+    ([{"status": "completed", "conclusion": "neutral"}], None, "success"),
+    ([{"status": "completed", "conclusion": "success"}, {"status": "queued"}], None, "pending"),
+    ([{"status": "queued"}, {"status": "completed", "conclusion": "failure"}], None, "failure"),
+    ([{"status": "completed", "conclusion": "timed_out"}], None, "failure"),
+    ([{"status": "completed", "conclusion": "cancelled"}], None, "failure"),
+    ([], {"state": "success", "total_count": 2}, "success"),
+    ([], {"state": "error", "total_count": 1}, "failure"),
+    ([{"status": "completed", "conclusion": "success"}], {"state": "pending", "total_count": 1}, "pending"),
+    ([{"status": "completed", "conclusion": "success"}], {"state": "failure", "total_count": 1}, "failure"),
+])
+def test_ci_state(runs, status, state):
+    assert gi.ci_state(runs, status) == state
+
+
+def test_one_line():
+    assert gi.one_line("Fix it\n\nbody", 300) == "Fix it"
+    assert gi.one_line("a\x00b\tc   d", 300) == "a b c d"
+    assert gi.one_line(None, 10) is None and gi.one_line("", 10) is None
+    long = gi.one_line("word " * 100, 50)
+    assert len(long) <= 50 and long.endswith("…")
+
+
+# ── gh ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("err, said", [
+    ("gh: Not Found (HTTP 404)", "no such repo"),
+    ("gh: Bad credentials (HTTP 401)", "gh auth login"),
+    ("To get started with GitHub CLI, please run:  gh auth login", "gh auth login"),
+    ("gh: Server Error (HTTP 502)", "HTTP 502"),
+])
+async def test_gh_errors_in_plain_words(monkeypatch, err, said):
+    async def run(args, cwd, timeout, gh_config=None):
+        assert args[:2] == ["gh", "api"] and args[-1] == "repos/a/b"
+        return CommandResult(1, "", err)
+    monkeypatch.setattr(gi, "run_command", run)
+    with pytest.raises(gi.GitHubError, match=said):
+        await gi.gh_api("repos/a/b")
+
+
+async def test_gh_error_hides_tokens(monkeypatch):
+    async def run(args, cwd, timeout, gh_config=None):
+        return CommandResult(1, "", "failed with token=ghp_" + "x" * 36)
+    monkeypatch.setattr(gi, "run_command", run)
+    with pytest.raises(gi.GitHubError) as e:
+        await gi.gh_api("repos/a/b")
+    assert "ghp_" not in str(e.value)
+
+
+async def test_gh_answer_as_json(monkeypatch):
+    async def run(args, cwd, timeout, gh_config=None):
+        return CommandResult(0, json.dumps({"default_branch": "main"}), "")
+    monkeypatch.setattr(gi, "run_command", run)
+    assert await gi.gh_api("repos/a/b") == {"default_branch": "main"}
+
+    async def not_json(args, cwd, timeout, gh_config=None):
+        return CommandResult(0, "<html>", "")
+    monkeypatch.setattr(gi, "run_command", not_json)
+    with pytest.raises(gi.GitHubError, match="not JSON"):
+        await gi.gh_api("repos/a/b")
+
+
+# ── Ingesting ─────────────────────────────────────────────────────
+
+async def test_reads_commits_prs_and_ci(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "https://github.com/Lazerhal/apex-control")
+    await new_project(client, "no repo", "NOR")
+    fake = fake_github()
+    monkeypatch.setattr(gi, "gh_api", fake)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 0}
+    row = await db.fetchrow("select * from repo_activity")
+    assert str(row["project_id"]) == apx["id"] and row["repo"] == "Lazerhal/apex-control"
+    assert row["default_branch"] == "main" and row["visibility"] == "public"
+    assert row["last_commit_sha"] == SHA and row["last_commit_message"] == "Fix the thing"
+    assert row["last_commit_author"] == "Lazerhal"
+    assert row["last_commit_at"] == datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
+    assert row["commits_7d"] == 1 and row["ci_state"] == "success"
+    assert row["open_pr_count"] == 1 and row["checked_at"] == NOW and row["ok_at"] == NOW
+    assert row["error"] is None
+    assert json.loads(row["open_prs"]) == [{"number": 82, "title": "Integrations page",
+                                            "author": "LazerhalDev", "draft": False,
+                                            "updated_at": "2026-12-23T11:00:00Z", "ci": "pending"}]
+    since = next(c for c in fake.calls if "since=" in c)
+    assert "since=2026-12-16T12:00:00Z" in since and "sha=main" in since
+
+
+async def test_quiet_week_still_shows_the_newest_commit(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    fake = fake_github()
+    old = fake
+
+    async def no_recent(path):
+        if "since=" in path:
+            old.calls.append(path)
+            return []
+        return await old(path)
+    monkeypatch.setattr(gi, "gh_api", no_recent)
+    await gi.ingest(session, NOW)
+    row = await db.fetchrow("select commits_7d, last_commit_sha from repo_activity")
+    assert row["commits_7d"] == 0 and row["last_commit_sha"] == SHA
+
+
+async def test_ci_only_for_the_newest_prs(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    pulls = [{"number": n, "title": f"pr {n}", "user": {"login": "x"}, "draft": n % 2 == 0,
+              "updated_at": None, "head": {"sha": PR_SHA}} for n in range(gi.PRS_WITH_CI + 3)]
+    monkeypatch.setattr(gi, "gh_api", fake_github(pulls=pulls))
+    await gi.ingest(session, NOW)
+    prs = json.loads(await db.fetchval("select open_prs from repo_activity"))
+    assert len(prs) == gi.PRS_WITH_CI + 3
+    assert [p["ci"] for p in prs[gi.PRS_WITH_CI:]] == [None] * 3
+    assert {p["ci"] for p in prs[:gi.PRS_WITH_CI]} == {"pending"}
+
+
+async def test_a_failed_read_keeps_the_last_good_data(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    await gi.ingest(session, NOW)
+
+    async def down(path):
+        raise gi.GitHubError("gh api failed: HTTP 502")
+    monkeypatch.setattr(gi, "gh_api", down)
+    later = NOW + timedelta(minutes=30)
+    assert await gi.ingest(session, later) == {"ok": 0, "failed": 1}
+    row = await db.fetchrow("select * from repo_activity")
+    assert row["error"] == "gh api failed: HTTP 502" and row["checked_at"] == later
+    assert row["ok_at"] == NOW and row["last_commit_sha"] == SHA and row["open_pr_count"] == 1
+
+
+async def test_a_changed_repo_drops_the_old_repos_data(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    await gi.ingest(session, NOW)
+    res = await client.patch(f"/api/projects/{apx['id']}", json={"github_repo": "Lazerhal/other"})
+    assert res.status_code == 200, res.text
+
+    async def missing(path):
+        raise gi.GitHubError("GitHub has no such repo, or the gh login can't see it.")
+    monkeypatch.setattr(gi, "gh_api", missing)
+    await gi.ingest(session, NOW)
+    row = await db.fetchrow("select * from repo_activity")
+    assert row["repo"] == "Lazerhal/other" and row["error"].startswith("GitHub has no such repo")
+    assert row["last_commit_sha"] is None and row["ok_at"] is None and row["open_pr_count"] is None
+
+
+async def test_an_odd_answer_fails_one_repo_only(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    await new_project(client, "volt", "VLF", "Lazerhal/voltforge")
+    good = fake_github(repo="Lazerhal/voltforge")
+
+    async def odd(path):
+        if path == "repos/Lazerhal/apex-control":
+            return ["not", "a", "repo"]
+        return await good(path)
+    monkeypatch.setattr(gi, "gh_api", odd)
+    assert await gi.ingest(session, NOW) == {"ok": 1, "failed": 1}
+    errors = dict(await db.fetch("select repo, error from repo_activity"))
+    assert errors == {"Lazerhal/apex-control": "GitHub's answer was not in the shape expected.",
+                      "Lazerhal/voltforge": None}
+
+
+async def test_rows_go_when_the_repo_or_project_does(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    vlf = await new_project(client, "volt", "VLF", "Lazerhal/apex-control")  # the same repo
+    fake = fake_github()
+    monkeypatch.setattr(gi, "gh_api", fake)
+    assert await gi.ingest(session, NOW) == {"ok": 2, "failed": 0}
+    assert sum(1 for c in fake.calls if c == "repos/Lazerhal/apex-control") == 1  # read once
+    assert await db.fetchval("select count(*) from repo_activity") == 2
+    await client.patch(f"/api/projects/{vlf['id']}", json={"github_repo": None})
+    await gi.ingest(session, NOW)
+    assert await db.fetchval("select count(*) from repo_activity") == 1
+    await client.delete(f"/api/projects/{apx['id']}")
+    await gi.ingest(session, NOW)
+    assert await db.fetchval("select count(*) from repo_activity") == 0
+
+
+async def test_job_raises_only_when_every_repo_failed(client, monkeypatch):
+    from src.config import get_settings
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+
+    async def down(path):
+        raise gi.GitHubError("gh is not logged in for the user APEX runs as (gh auth login).")
+    monkeypatch.setattr(gi, "gh_api", down)
+    with pytest.raises(gi.GitHubError, match="None of the 1"):
+        await gi.run_job()
+    off = get_settings().model_copy(update={"github_ingest": False})
+    monkeypatch.setattr(gi, "get_settings", lambda: off)
+    await gi.run_job()  # off: reads nothing, so nothing fails
+
+
+def test_the_job_is_listed():
+    from src.scheduler.jobs import JOBS
+    spec = next(s for s in JOBS if s.id == "github-ingest")
+    assert spec.module == "sentinel" and spec.quiet
+    assert spec.trigger(timezone.utc).interval == timedelta(minutes=gi.INTERVAL_MINUTES)
+
+
+# ── GET /api/integrations ─────────────────────────────────────────
+
+async def test_page_without_projects(client):
+    res = await client.get("/api/integrations")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["projects"] == []
+    assert body["github_ingest"] == {"enabled": True, "interval_minutes": 30, "last_checked_at": None}
+
+
+async def test_needs_a_login(anon):
+    assert (await anon.get("/api/integrations")).status_code == 401
+
+
+async def test_page_states_services_and_github(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "https://github.com/Lazerhal/apex-control")
+    await new_project(client, "games", "GGD")
+    await new_project(client, "elsewhere", "DCL", "https://gitlab.com/a/b")
+    await new_project(client, "volt", "VLF", "Lazerhal/voltforge")
+    await db.execute(
+        "insert into services (id, project_id, name, purpose, tier, status, criticality, dashboard_url) "
+        "values (gen_random_uuid(), $1, 'Railway', 'hosting', 'hobby', 'active', 'critical', "
+        "'https://railway.app/x'), (gen_random_uuid(), $1, 'cloudflare', 'dns', null, null, "
+        "'important', 'javascript:alert(1)')", __import__("uuid").UUID(apx["id"]))
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    real_now = datetime.now(timezone.utc)
+    await gi.ingest(session, real_now)  # voltforge fails: the fake knows only apex-control
+    res = await client.get("/api/integrations")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert [p["project"]["key"] for p in body["projects"]] == ["APX", "DCL", "GGD", "VLF"]
+    by_key = {p["project"]["key"]: p for p in body["projects"]}
+    github = by_key["APX"]["github"]
+    assert github["state"] == "ok" and github["repo"] == "Lazerhal/apex-control"
+    assert github["url"] == "https://github.com/Lazerhal/apex-control"
+    assert github["last_commit"]["url"] == f"https://github.com/Lazerhal/apex-control/commit/{SHA}"
+    assert github["ci"] == "success" and github["commits_7d"] == 1 and not github["commits_7d_capped"]
+    assert github["open_prs"][0]["url"] == "https://github.com/Lazerhal/apex-control/pull/82"
+    assert github["open_prs"][0]["ci"] == "pending"
+    assert [s["name"] for s in by_key["APX"]["services"]] == ["cloudflare", "Railway"]
+    assert by_key["APX"]["services"][1]["dashboard_url"] == "https://railway.app/x"
+    assert by_key["APX"]["services"][0]["dashboard_url"] is None  # not a web address
+    assert by_key["GGD"]["github"] == {**by_key["GGD"]["github"], "state": "not_set", "repo": None}
+    assert by_key["DCL"]["github"]["state"] == "unsupported"
+    assert by_key["VLF"]["github"]["state"] == "error"
+    assert by_key["VLF"]["github"]["error"].startswith("GitHub has no such repo")
+    assert body["github_ingest"]["last_checked_at"] is not None
+
+
+async def test_page_says_waiting_and_stale(client, session, db, monkeypatch):
+    apx = await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    github = lambda: client.get("/api/integrations")  # noqa: E731
+    assert (await github()).json()["projects"][0]["github"]["state"] == "waiting"
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    await gi.ingest(session, datetime.now(timezone.utc) - gi.STALE_AFTER - timedelta(minutes=1))
+    assert (await github()).json()["projects"][0]["github"]["state"] == "stale"
+    # Read, then the project's repo changed: the old read says nothing about the new one
+    await client.patch(f"/api/projects/{apx['id']}", json={"github_repo": "Lazerhal/voltforge"})
+    assert (await github()).json()["projects"][0]["github"]["state"] == "waiting"
+
+
+async def test_page_skips_stored_prs_in_another_shape(client, session, db, monkeypatch):
+    await new_project(client, "apex", "APX", "Lazerhal/apex-control")
+    monkeypatch.setattr(gi, "gh_api", fake_github())
+    await gi.ingest(session, datetime.now(timezone.utc))
+    await db.execute("""update repo_activity set commits_7d = 100, ci_state = 'weird',
+                        open_prs = '[{"number": "1"}, 5, {"number": 7, "title": null,
+                        "updated_at": "nonsense", "ci": "odd"}]'::jsonb""")
+    github = (await client.get("/api/integrations")).json()["projects"][0]["github"]
+    assert github["commits_7d_capped"] and github["ci"] is None
+    assert github["open_prs"] == [{"number": 7, "title": "", "author": None, "draft": False,
+                                   "updated_at": None, "ci": None,
+                                   "url": "https://github.com/Lazerhal/apex-control/pull/7"}]

@@ -74,6 +74,11 @@ async def ups_watch() -> None:
     await watch()
 
 
+async def github_ingest() -> None:
+    from src.github_ingest import run_job
+    await run_job()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -137,4 +142,12 @@ JOBS = (
         # A round is a few seconds; one that runs the flow takes minutes (Scribe 2, docker 3,
         # the agent 1 at most), and the rounds behind it wait (one at a time)
         run=ups_watch, timeout_seconds=600, grace_seconds=30, module="core", quiet=True),
+    JobSpec(
+        id="github-ingest", name="GitHub ingestor",
+        description="Reads commits, open PRs and CI of each project's GitHub repo for the "
+                    "Integrations page, with the gh login. Off when GITHUB_INGEST is false.",
+        # INTERVAL_MINUTES in src/github_ingest.py. A few gh calls a repo, 30 s each at most
+        trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
+        run=github_ingest, timeout_seconds=20 * 60, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
 )

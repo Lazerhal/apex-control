@@ -1,0 +1,291 @@
+"""Sentinel's GitHub ingestor: commits, open PRs and CI of each project's repo, for the
+Integrations page.
+
+Every 30 minutes (the github-ingest job in src/scheduler/jobs.py) it reads, for each live project
+whose github_repo is a GitHub repo: the repo (default branch, visibility, last push), the commits
+on the default branch in the last 7 days, the newest commit and its CI, and the open PRs with the
+CI of each one's newest commit. What it read goes into repo_activity, one row per project. A
+repo that could not be read keeps its last good data, with the error and when it was tried.
+
+It only reads, through `gh api` with the gh login of the user APEX runs as (the same login the
+Grok reviews use; GH_CONFIG_DIR picks another one). It needs no token of its own. Off when
+GITHUB_INGEST=false. Run once by hand, without waiting for the job:
+
+    .venv/bin/python -m src.github_ingest
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.config import get_settings
+from src.db.models import Project, RepoActivity
+from src.forge_worker.runner import cut_text, run_command, scrub
+
+logger = logging.getLogger(__name__)
+
+INTERVAL_MINUTES = 30
+# Past this, the page calls a repo's data stale: two runs missed
+STALE_AFTER = timedelta(minutes=3 * INTERVAL_MINUTES)
+GH_TIMEOUT = 30
+COMMIT_DAYS = 7
+# One page of commits: a repo with more in 7 days shows "100+"
+COMMITS_PAGE = 100
+PRS_PAGE = 100
+# Open PRs whose CI is read, newest updated first; the others show without it
+PRS_WITH_CI = 20
+CHECK_RUNS_PAGE = 100
+MAX_ERROR = 300
+
+# owner/name, from https://github.com/owner/name(.git)(/), git@github.com:owner/name(.git) or
+# owner/name. GitHub's own rules: an owner is letters, digits and single hyphens, a name letters,
+# digits, ".", "_" and "-"
+_REPO = re.compile(
+    r"(?:(?:https?://)?(?:www\.)?github\.com/|git@github\.com:)?"
+    r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})/"
+    r"(?P<name>[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?")
+
+# Check-run conclusions that count as failed. success, neutral, skipped and stale don't
+FAILED_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+CI_STATES = ("success", "failure", "pending", "none")
+
+
+class GitHubError(Exception):
+    """Why a repo could not be read, in words safe to store and show."""
+
+
+def repo_name(github_repo: str | None) -> str | None:
+    """owner/name of a GitHub repo address, or None for anything else."""
+    match = _REPO.fullmatch((github_repo or "").strip())
+    if not match or match["name"] in (".", ".."):
+        return None
+    return f"{match['owner']}/{match['name']}"
+
+
+def ci_state(check_runs: list[dict], status: dict | None) -> str:
+    """One state for a commit, from its check runs (GitHub Actions and apps) and its commit
+    statuses (the older API some services use): failure if anything failed, else pending if
+    anything still runs, else success if anything ran, else none."""
+    states = set()
+    for run in check_runs:
+        if run.get("status") != "completed":
+            states.add("pending")
+        elif run.get("conclusion") in FAILED_CONCLUSIONS:
+            states.add("failure")
+        else:
+            states.add("success")
+    if status and status.get("total_count"):
+        combined = status.get("state")
+        states.add({"failure": "failure", "error": "failure", "pending": "pending",
+                    "success": "success"}.get(combined, "pending"))
+    for state in ("failure", "pending", "success"):
+        if state in states:
+            return state
+    return "none"
+
+
+def one_line(text: str | None, limit: int) -> str | None:
+    """The first line of a commit message or title, with its spaces evened out, cut to fit.
+    NUL can't be stored, and other control characters only garble the page."""
+    if not text:
+        return None
+    line = re.sub(r"[\x00-\x1f\x7f]", " ", text.split("\n", 1)[0])
+    return cut_text(" ".join(line.split()), limit - 1) or None
+
+
+def when(value) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+async def gh_api(path: str):
+    """GET one GitHub REST path through gh, as JSON."""
+    config = os.environ.get("GH_CONFIG_DIR")
+    try:
+        result = await run_command(
+            ["gh", "api", "-H", "Accept: application/vnd.github+json",
+             "-H", "X-GitHub-Api-Version: 2022-11-28", path],
+            cwd=tempfile.gettempdir(), timeout=GH_TIMEOUT,
+            gh_config=Path(config) if config else None)
+    except OSError as e:
+        raise GitHubError(f"gh could not be started ({e.strerror}).") from None
+    if not result.ok:
+        message = result.message()
+        if "HTTP 404" in message:
+            raise GitHubError("GitHub has no such repo, or the gh login can't see it.")
+        if "HTTP 401" in message or "gh auth login" in message:
+            raise GitHubError("gh is not logged in for the user APEX runs as (gh auth login).")
+        raise GitHubError(f"gh api failed: {cut_text(scrub(message), MAX_ERROR - 20, keep_end=True)}")
+    try:
+        return json.loads(result.out)
+    except ValueError:
+        raise GitHubError("GitHub's answer was not JSON.") from None
+
+
+async def commit_ci(repo: str, sha: str) -> str:
+    runs = await gh_api(f"repos/{repo}/commits/{sha}/check-runs?per_page={CHECK_RUNS_PAGE}")
+    status = await gh_api(f"repos/{repo}/commits/{sha}/status")
+    return ci_state((runs or {}).get("check_runs") or [], status)
+
+
+@dataclass
+class RepoRead:
+    """One repo as it was read."""
+    default_branch: str
+    visibility: str | None
+    pushed_at: datetime | None
+    last_commit_sha: str | None = None
+    last_commit_message: str | None = None
+    last_commit_author: str | None = None
+    last_commit_at: datetime | None = None
+    commits_7d: int = 0
+    ci_state: str = "none"
+    open_pr_count: int = 0
+    open_prs: list[dict] = field(default_factory=list)
+
+
+def _author(commit: dict) -> str | None:
+    login = (commit.get("author") or {}).get("login")
+    name = ((commit.get("commit") or {}).get("author") or {}).get("name")
+    return one_line(login or name, 100)
+
+
+async def read_repo(repo: str, now: datetime) -> RepoRead:
+    info = await gh_api(f"repos/{repo}")
+    branch = info.get("default_branch") or "main"
+    read = RepoRead(default_branch=branch, visibility=info.get("visibility"),
+                    pushed_at=when(info.get("pushed_at")))
+    since = (now - timedelta(days=COMMIT_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ref = quote(branch, safe="")
+    commits = await gh_api(f"repos/{repo}/commits?sha={ref}&since={since}&per_page={COMMITS_PAGE}")
+    read.commits_7d = len(commits or [])
+    if not commits:  # nothing in 7 days: the newest commit is older
+        commits = await gh_api(f"repos/{repo}/commits?sha={ref}&per_page=1")
+    if commits:
+        head = commits[0]
+        read.last_commit_sha = head.get("sha")
+        read.last_commit_message = one_line((head.get("commit") or {}).get("message"), 300)
+        read.last_commit_author = _author(head)
+        read.last_commit_at = when(((head.get("commit") or {}).get("committer") or {}).get("date"))
+        if read.last_commit_sha:
+            read.ci_state = await commit_ci(repo, read.last_commit_sha)
+    pulls = await gh_api(f"repos/{repo}/pulls?state=open&sort=updated&direction=desc"
+                         f"&per_page={PRS_PAGE}") or []
+    read.open_pr_count = len(pulls)
+    for n, pull in enumerate(pulls):
+        sha = (pull.get("head") or {}).get("sha")
+        read.open_prs.append({
+            "number": pull.get("number"),
+            "title": one_line(pull.get("title"), 200) or "",
+            "author": one_line((pull.get("user") or {}).get("login"), 100),
+            "draft": bool(pull.get("draft")),
+            "updated_at": pull.get("updated_at"),
+            # None: not read (past PRS_WITH_CI)
+            "ci": await commit_ci(repo, sha) if sha and n < PRS_WITH_CI else None,
+        })
+    return read
+
+
+async def tracked_repos(db: AsyncSession) -> dict:
+    """{project id: owner/name} of every live project with a GitHub repo."""
+    rows = await db.execute(select(Project.id, Project.github_repo)
+                            .where(Project.deleted_at.is_(None), Project.github_repo.is_not(None)))
+    return {pid: name for pid, url in rows if (name := repo_name(url))}
+
+
+async def store(db: AsyncSession, project_id, repo: str, now: datetime,
+                read: RepoRead | None, error: str | None) -> None:
+    """Saves one repo's read. A failed one keeps the last good data, unless that was of
+    another repo (the project's github_repo changed)."""
+    if read is not None:
+        values = dict(repo=repo, default_branch=read.default_branch, visibility=read.visibility,
+                      pushed_at=read.pushed_at, last_commit_sha=read.last_commit_sha,
+                      last_commit_message=read.last_commit_message,
+                      last_commit_author=read.last_commit_author,
+                      last_commit_at=read.last_commit_at, commits_7d=read.commits_7d,
+                      ci_state=read.ci_state, open_pr_count=read.open_pr_count,
+                      open_prs=read.open_prs, checked_at=now, ok_at=now, error=None)
+        update = values
+    else:
+        values = dict(repo=repo, checked_at=now, error=error)
+        old = await db.scalar(select(RepoActivity.repo).where(RepoActivity.project_id == project_id))
+        update = values if old in (None, repo) else dict(
+            values, default_branch=None, visibility=None, pushed_at=None, last_commit_sha=None,
+            last_commit_message=None, last_commit_author=None, last_commit_at=None,
+            commits_7d=None, ci_state=None, open_pr_count=None, open_prs=[], ok_at=None)
+    await db.execute(insert(RepoActivity).values(project_id=project_id, **values)
+                     .on_conflict_do_update(index_elements=[RepoActivity.project_id],
+                                            set_={**update, "updated_at": now}))
+    await db.commit()
+
+
+async def ingest(db: AsyncSession, now: datetime | None = None) -> dict:
+    """Reads every tracked repo once. Returns {"ok": n, "failed": n}."""
+    now = now or datetime.now(timezone.utc)
+    repos = await tracked_repos(db)
+    # A project that no longer has a GitHub repo (or was deleted) keeps no row
+    gone = delete(RepoActivity)
+    await db.execute(gone.where(RepoActivity.project_id.not_in(list(repos))) if repos else gone)
+    await db.commit()
+    counts = {"ok": 0, "failed": 0}
+    read_cache: dict[str, RepoRead | GitHubError] = {}  # two projects may share a repo
+    for project_id, repo in repos.items():
+        if repo not in read_cache:
+            try:
+                read_cache[repo] = await read_repo(repo, now)
+            except GitHubError as e:
+                read_cache[repo] = e
+            except (AttributeError, TypeError, KeyError, IndexError):
+                # An answer in another shape than GitHub documents: one repo, not the whole run
+                read_cache[repo] = GitHubError("GitHub's answer was not in the shape expected.")
+        found = read_cache[repo]
+        if isinstance(found, GitHubError):
+            counts["failed"] += 1
+            logger.warning("GitHub ingestor: %s: %s", repo, found)
+            await store(db, project_id, repo, now, None, str(found)[:MAX_ERROR])
+        else:
+            counts["ok"] += 1
+            await store(db, project_id, repo, now, found, None)
+    return counts
+
+
+async def run_job() -> None:
+    """The scheduled job. Raises (so the supervisor says so) only when every repo failed: then
+    the cause is likely gh itself. One repo's error shows on the Integrations page."""
+    if not get_settings().github_ingest:
+        return
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        counts = await ingest(db)
+    if counts["failed"] and not counts["ok"]:
+        raise GitHubError(f"None of the {counts['failed']} GitHub repos could be read; "
+                          "see the Integrations page.")
+    if counts["failed"]:
+        logger.info("GitHub ingestor: %s", counts)
+
+
+async def _main() -> None:
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        counts = await ingest(db)
+    print(f"GitHub ingestor: {counts['ok']} repo(s) read, {counts['failed']} failed. "
+          "Details on the Integrations page.")
+
+
+if __name__ == "__main__":
+    asyncio.run(_main())
