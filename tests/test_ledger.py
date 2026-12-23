@@ -361,6 +361,45 @@ async def test_a_long_read_cut_short_goes_on_from_where_it_stopped(keys, client,
     assert await db.fetchval("select count(*) from income_records") == 4
 
 
+async def test_the_resume_point_only_moves_back(keys, client, db, monkeypatch):
+    monkeypatch.setattr(stripe, "MAX_PAGES", 1)
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    at = lambda days: int((NOW - timedelta(days=days)).timestamp())  # noqa: E731
+    await run_sync(Source({"has_more": True, "data": [txn(9, created=at(100))]}))
+    # The next year-back read gets less far back (a page of newer rows): the point stays
+    source = Source({"has_more": False, "data": []},
+                    {"has_more": True, "data": [txn(8, created=at(50))]})
+    await run_sync(source, NOW + timedelta(hours=1))
+    assert (await db.fetchrow("select backfill_until from income_sources"))["backfill_until"] \
+        == NOW - timedelta(days=100)
+
+
+async def test_a_spent_run_leaves_the_year_back_for_next_time(keys, client, db, monkeypatch):
+    from src.ledger import sync
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await db.execute(
+        "insert into income_sources (source, account, backfill_until) values "
+        "('stripe', 'DCL', $1)", NOW - timedelta(days=100))
+    monkeypatch.setattr(sync, "RUN_BUDGET_SECONDS", -1)
+    source = Source({"has_more": False, "data": [txn(1)]})
+    [outcome] = await run_sync(source)
+    # Only the recent records were read; where the year-back read stopped is kept
+    assert len(source.requests) == 1 and "created[lte]" not in source.requests[0].url.params
+    assert outcome.ok and outcome.error is None
+    state = await db.fetchrow("select * from income_sources")
+    assert state["backfill_until"] == NOW - timedelta(days=100) and state["backfilled_at"] is None
+
+
+async def test_a_recent_read_cut_short_says_so_not_the_year(keys, client, db, monkeypatch):
+    keys(stripe_keys=f"DCL={STRIPE_KEY}")
+    await db.execute("insert into income_sources (source, account, backfilled_at) values "
+                     "('stripe', 'DCL', $1)", NOW - timedelta(days=1))
+    monkeypatch.setattr(stripe, "MAX_PAGES", 1)
+    [outcome] = await run_sync(Source({"has_more": True, "data": [txn(1)]}))
+    assert outcome.error == ("Read, but it stopped at its time or page limit before the oldest "
+                             "of its recent records")
+
+
 async def test_reads_stop_paging_at_the_deadline():
     source = Source({"has_more": True, "data": [txn(2)]}, {"has_more": True, "data": [txn(1)]})
     async with source.client() as client:

@@ -41,6 +41,8 @@ class Read:
     skipped: int = 0     # rows that were not readable, so not saved
     truncated: bool = False  # stopped at the page limit or the deadline: older rows not read
     reached: datetime | None = None  # the oldest time the read got to, any row counted or not
+    # sync.py, for a run's reads together: a recent read (not the year back) stopped early
+    recent_cut_short: bool = False
     # Gumroad sales whose refund and dispute rows this read decided (made or not)
     sales_seen: frozenset[str] = frozenset()
 

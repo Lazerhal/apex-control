@@ -84,6 +84,9 @@ def note(read: Read) -> str | None:
     if read.truncated:
         parts.append("the year back is not all read yet: the next read goes on from where "
                      "this one stopped")
+    if read.recent_cut_short:
+        parts.append("it stopped at its time or page limit before the oldest of its recent "
+                     "records")
     if read.skipped:
         parts.append(f"{read.skipped} {'row was' if read.skipped == 1 else 'rows were'} "
                      "not readable and not saved")
@@ -127,7 +130,8 @@ async def _save_state(session, account: Account, now: datetime, *, ok: bool,
         if long_read is not None and not long_read.truncated:
             state.backfilled_at, state.backfill_until = state.backfilled_at or now, None
         elif long_read is not None and long_read.reached is not None:
-            state.backfill_until = long_read.reached
+            # Only ever further back: a read that got less far keeps the older point
+            state.backfill_until = min(filter(None, (state.backfill_until, long_read.reached)))
     return before
 
 
@@ -206,13 +210,20 @@ async def _read(account: Account, client, windows, deadline) -> tuple[Read, Read
     merged, long_read = Read(records=[]), None
     seen = set()
     for since, until, is_long in windows:
+        # Once the run's time is spent, the year-back read waits for the next run rather than
+        # read one page from the same place every time
+        if is_long and until is not None and deadline is not None \
+                and time.monotonic() > deadline:
+            continue
         part = await account.read(client, since, until=until, deadline=deadline)
         merged.records.extend(part.records)
         merged.skipped += part.skipped
-        merged.truncated = merged.truncated or part.truncated
         seen |= part.sales_seen
         if is_long:
             long_read = part
+            merged.truncated = part.truncated
+        else:
+            merged.recent_cut_short = part.truncated
     merged.sales_seen = frozenset(seen)
     return merged, long_read
 
