@@ -28,6 +28,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "telegram_owner_chat_id", "42")
     monkeypatch.setattr(night_batch, "_started", None)
     monkeypatch.setattr(night_batch, "_current", None)
+    monkeypatch.setattr(night_batch, "_last_began", None)
     monkeypatch.setattr(night_batch, "COVERT_STATE_FILE", tmp_path / "state/covert-batch")
     monkeypatch.setattr(night_batch, "COVERT_CHECK_SECONDS", 0.01)
 
@@ -91,9 +92,10 @@ def sent(monkeypatch):
 def slow_work(monkeypatch):
     """Local reviews that go on until they are stopped; the drafts find nothing to do."""
     state = {"started": asyncio.Event(), "stopped": False, "go_on": asyncio.Event(),
-             "fail": False}
+             "fail": False, "runs": 0}
 
     async def review(report):
+        state["runs"] += 1
         state["started"].set()
         try:
             await state["go_on"].wait()
@@ -152,9 +154,32 @@ async def test_a_state_file_that_cannot_be_written_still_starts_it_once(mode, st
 
 async def test_the_next_switch_to_covert_starts_it_again(mode, started):
     await start()
-    mode.key = "APR-0009"
+    mode.key, mode.at = "APR-0009", now()
     await start()
     assert started == ["night-batch", "night-batch"]
+
+
+async def test_a_1_30_run_after_the_switch_s_own_run_is_skipped(mode, started, slow_work, sent):
+    await start()
+    await night_batch.run_night_batch()  # 1:30, same switch
+    assert slow_work["runs"] == 1 and len(sent) == 1
+
+
+async def test_a_1_30_run_in_a_switch_days_old_runs_again(mode, slow_work, sent):
+    mode.at = now() - night_batch.COVERT_START_WITHIN - timedelta(hours=1)
+    slow_work["go_on"].set()
+    await night_batch.run_night_batch()
+    await night_batch.run_night_batch()  # the next night, still in Covert
+    assert slow_work["runs"] == 2
+
+
+async def test_a_run_that_could_not_read_the_mode_counts_for_the_switch(mode, started,
+                                                                        slow_work):
+    mode.error = RuntimeError("database down")
+    await night_batch.run_night_batch()  # 1:30, unwatched
+    mode.error = None
+    await start()
+    assert started == [] and slow_work["runs"] == 1
 
 
 async def test_another_mode_starts_nothing(mode, started):
@@ -348,6 +373,41 @@ async def test_a_second_run_s_time_limit_never_stops_the_first(mode, slow_work, 
     slow_work["go_on"].set()
     await first
     assert not slow_work["stopped"] and sent == ["🌙 Overnight batch\nLocal reviews: #5"]
+
+
+async def test_a_run_while_paused_still_waits_for_the_one_going(mode, slow_work, sent,
+                                                                 monkeypatch):
+    first = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+
+    async def paused():
+        return True
+    monkeypatch.setattr(night_batch, "apex_paused", paused)  # /pause stops no run that goes
+    second = asyncio.create_task(night_batch.run_night_batch())
+    await asyncio.sleep(0.05)
+    assert not second.done()
+    slow_work["go_on"].set()
+    await asyncio.gather(first, second)
+
+
+async def test_a_waiting_run_fails_when_the_run_it_waits_for_is_stopped(mode, slow_work, sent):
+    first = asyncio.create_task(night_batch.run_night_batch())
+    await slow_work["started"].wait()
+    second = asyncio.create_task(night_batch.run_night_batch())
+    await asyncio.sleep(0.05)
+    first.cancel()
+    with pytest.raises(RuntimeError, match="was stopped"):
+        await second
+    assert first.cancelled() and slow_work["stopped"]
+
+
+async def test_stopping_the_scheduler_stops_the_run_covert_started(mode, started, slow_work,
+                                                                    sent):
+    slow_work["go_on"].clear()
+    await night_batch.start_in_covert()
+    await slow_work["started"].wait()
+    await night_batch.stop_background()
+    assert slow_work["stopped"] and not night_batch.running() and not night_batch._background
 
 
 async def test_the_job_s_time_limit_stops_the_work_behind_the_watch(mode):

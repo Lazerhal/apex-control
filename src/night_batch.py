@@ -80,6 +80,9 @@ COVERT_STATE_FILE = Path.home() / ".local/state/apex/covert-batch"
 
 _current: asyncio.Task | None = None  # the run going now, in this process
 _started: str | None = None  # the switch to Covert a run last began in, in this process
+# When a run last began, in this process: a switch to Covert before it has had its night, also
+# when that run couldn't read the mode
+_last_began: datetime | None = None
 _background: set[asyncio.Task] = set()  # asyncio itself keeps no hold on running tasks
 # Set only inside the run start_in_covert starts: the switch to Covert it is for. That run does
 # nothing unless the PC is still in that switch when it begins
@@ -464,18 +467,22 @@ async def until_left_covert(job) -> bool:
 
 async def run_night_batch() -> None:
     """The scheduled job, also the run that Covert mode starts (start_in_covert)."""
+    global _current
+    if running():
+        # One run at a time. This one takes the result of the run that is going, and ends with
+        # it: the night-batch job's result (jobs_registry) never says a run ended while it goes.
+        # Before the checks below, which only keep a new run from starting (/pause stops none)
+        logger.info("An overnight batch is already running: this one waits for it")
+        await _join(_current)
+        return
     settings = get_settings()
     if not settings.night_batch_enabled:
         return
     if await apex_paused():
         logger.info("APEX is paused (/pause): no overnight batch tonight")
         return
-    global _current
-    if running():
-        # One run at a time. This one takes the result of the run that is going, and ends with
-        # it: the night-batch job's result (jobs_registry) never says a run ended while it goes
-        logger.info("An overnight batch is already running: this one waits for it")
-        await asyncio.shield(_current)
+    if running():  # began while this one read the pause
+        await _join(_current)
         return
     # Its owner's time limit stops it (awaiting a task passes the cancel on), a joiner's doesn't
     _current = asyncio.ensure_future(_run(settings))
@@ -484,6 +491,18 @@ async def run_night_batch() -> None:
 
 def running() -> bool:
     return _current is not None and not _current.done()
+
+
+async def _join(run: asyncio.Task) -> None:
+    """Waits for the run that is going and ends with its result. When that run was stopped (its
+    owner's time limit, or the API stopping) this one fails rather than looking cancelled
+    itself; a stop aimed at this one still stops only this one."""
+    try:
+        await asyncio.shield(run)
+    except asyncio.CancelledError:
+        if run.cancelled() and not asyncio.current_task().cancelling():
+            raise RuntimeError("The overnight batch this run waited for was stopped") from None
+        raise
 
 
 async def _run(settings) -> None:
@@ -497,6 +516,15 @@ async def _run(settings) -> None:
             logger.info("The PC is no longer in the switch to Covert %s: no overnight batch now",
                         wanted)
             return
+        if stay and wanted is None and recent(stay) \
+                and stay["key"] in (_started, _last_started()):
+            # The 1:30 run, and this night's switch to Covert has had its run: one a night. A
+            # switch older than COVERT_START_WITHIN (Covert for days) gets the 1:30 run again
+            logger.info("The overnight batch already ran in this switch to Covert (%s)",
+                        stay["key"])
+            return
+        global _last_began
+        _last_began = datetime.now(timezone.utc)
         if stay:
             # This switch to Covert has had its run, whoever started it (1:30 or the switch)
             _note_started(stay["key"])
@@ -538,6 +566,23 @@ def _note_started(key: str) -> None:
                      type(e).__name__)
 
 
+def recent(stay: dict) -> bool:
+    """Whether a switch to Covert was made within COVERT_START_WITHIN."""
+    at = stay["at"]
+    return at is not None and datetime.now(timezone.utc) - at <= COVERT_START_WITHIN
+
+
+async def stop_background() -> None:
+    """When the scheduler stops: the run start_in_covert started is no scheduler job, so it is
+    stopped here, before another process can take the scheduler over. Like a job cut off, it
+    stays recorded as running, and the next start marks it as interrupted."""
+    tasks = list(_background)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _background.difference_update(tasks)
+
+
 async def start_in_covert() -> None:
     """Every minute (the covert-batch job): once the PC has switched to Covert Sleep, starts the
     overnight batch, once for that switch. It runs as the night-batch job itself (its time limit,
@@ -552,9 +597,10 @@ async def start_in_covert() -> None:
     stay = await covert_stay()
     if stay is None or stay["key"] in (_started, _last_started()):
         return
-    at = stay["at"]
-    if at is None or datetime.now(timezone.utc) - at > COVERT_START_WITHIN:
+    if not recent(stay):
         return
+    if _last_began is not None and _last_began >= stay["at"]:
+        return  # a run began after the switch (one that couldn't read the mode, too)
     if await apex_paused():
         return  # if Hunter resumes while the PC is still in Covert, it starts then
     logger.info("The PC switched to Covert mode (%s): the overnight batch starts", stay["key"])
