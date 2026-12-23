@@ -543,7 +543,7 @@ async def _join(run: asyncio.Task) -> str:
 
 async def _run(settings) -> str:
     """One run. Returns how it ended: FINISHED, HELD (by the GPU), LEFT (Covert) or SKIPPED."""
-    report, told, outcome = Report(), True, SKIPPED
+    report, told, outcome, finished_key = Report(), True, SKIPPED, None
     try:
         stay, known = await covert_now() if settings.night_batch_covert else (None, True)
         wanted = _for_switch.get()
@@ -573,11 +573,10 @@ async def _run(settings) -> str:
             if await until_left_covert(work(report, settings), known):
                 report.held = LEFT_COVERT
             elif not report.held and not report.failed:
-                # Went to its end with nothing left over: that night's 1:30 run is skipped. A
-                # part that failed is tried again at 1:30, and its result is the job's
-                key = stay["key"] if stay else (_started if _started != before else None)
-                if key:
-                    _note_started(key, finished=True)
+                # Went to its end with nothing left over: that night's 1:30 run is skipped, once
+                # the report has reached Hunter too (below). A part that failed, or a report
+                # that didn't arrive, is tried again at 1:30, and its result is the job's
+                finished_key = stay["key"] if stay else (_started if _started != before else None)
         else:
             await work(report, settings)
         outcome = LEFT if report.held == LEFT_COVERT else HELD if report.held else FINISHED
@@ -591,6 +590,8 @@ async def _run(settings) -> str:
         raise RuntimeError(f"{len(report.failed)} parts of the overnight batch failed")
     if not told:  # the drafts would not be made again: the job's own failure is the notice
         raise RuntimeError("The overnight batch's report did not reach Telegram")
+    if finished_key:
+        _note_started(finished_key, finished=True)
     return outcome
 
 

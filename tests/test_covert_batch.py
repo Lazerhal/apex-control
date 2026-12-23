@@ -448,6 +448,26 @@ async def test_a_switch_run_with_a_failed_part_leaves_a_retry_to_1_30(mode, star
     assert slow_work["runs"] == 2 and night_batch._finished == mode.key
 
 
+async def test_a_switch_run_whose_report_did_not_arrive_leaves_a_retry_to_1_30(mode, started,
+                                                                               slow_work,
+                                                                               monkeypatch):
+    async def refused(token, chat, text):
+        return False
+    monkeypatch.setattr(night_batch, "send", refused)
+    await night_batch.start_in_covert()
+    results = await asyncio.gather(*night_batch._background, return_exceptions=True)
+    assert [type(r) for r in results] == [RuntimeError] and night_batch._finished is None
+    assert night_batch.COVERT_STATE_FILE.read_text().split() == [mode.key]
+    sent = []
+
+    async def send(token, chat, text):
+        sent.append(text)
+        return True
+    monkeypatch.setattr(night_batch, "send", send)
+    await night_batch.run_night_batch()  # 1:30
+    assert slow_work["runs"] == 2 and night_batch._finished == mode.key
+
+
 async def test_a_run_begun_with_the_mode_unknown_counts_for_the_switch_it_found(mode, slow_work,
                                                                                sent):
     mode.error = RuntimeError("database down")
