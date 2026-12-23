@@ -21,9 +21,9 @@ Holds pause the GPU work while Hunter uses the PC. A hold has a level and an end
   leaving Austin silent for minutes.
 
 Each hold comes from a source, one row each in gpu_presence: "manual" (/gpu in Telegram, or the
-API) and "morpheus", the Windows-side agent, which isn't built yet. Morpheus will set its row
-every minute or so with a short end time, so a hold it stops renewing ends by itself. The
-strongest hold that has not ended counts.
+API), "morpheus", the Windows-side agent, which sets its row every minute or so with a short end
+time, so a hold it stops renewing ends by itself, and "ups", set by the safe-shutdown flow after a
+power loss (src/machine/power.py). The strongest hold that has not ended counts.
 
 The broker lives in the process that runs the jobs (the API, which also runs the scheduler). A
 local review run by hand from a shell has a queue of its own, but sees the same holds and checks
@@ -50,7 +50,8 @@ KINDS = (INTERACTIVE, BATCH)
 IDLE, IN_USE, GAMING = "idle", "in_use", "gaming"
 HOLD_LEVELS = (IN_USE, GAMING)  # what a source can set; no row means idle
 _STRENGTH = {IDLE: 0, IN_USE: 1, GAMING: 2}
-SOURCES = ("manual", "morpheus")
+# "ups": the safe-shutdown flow after a power loss (src/machine/power.py) holds everything
+SOURCES = ("manual", "morpheus", "ups")
 
 # OLLAMA_NUM_PARALLEL in infra/ollama/apex.conf: questions the loaded model answers at once
 SLOTS = 2
@@ -97,6 +98,8 @@ class Hold:
     set_by: str | None = None
 
     def describe(self) -> str:
+        if self.source == "ups":
+            return "the PC is shutting down after a power loss"
         what = "Hunter is gaming" if self.level == GAMING else "the PC is in use"
         return f"{what} ({self.reason})" if self.reason else what
 

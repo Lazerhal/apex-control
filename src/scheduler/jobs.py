@@ -69,6 +69,11 @@ async def morpheus_actions() -> None:
     await morpheus_actions()
 
 
+async def ups_watch() -> None:
+    from src.machine.power import watch
+    await watch()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -123,4 +128,13 @@ JOBS = (
         # Each call waits at most 60 seconds. A round that runs long makes the next one wait
         # (one at a time); what it didn't reach is carried out by the next round
         run=morpheus_actions, timeout_seconds=150, grace_seconds=60, module="core", quiet=True),
+    JobSpec(
+        id="ups-watch", name="UPS watch",
+        description="Reads the UPS, logs power events, and after a power loss runs the safe "
+                    "shutdown once the cancel window ends. Reads nothing while UPS_SOURCE is off; "
+                    "never shuts down while UPS_SHUTDOWN is false.",
+        trigger=lambda tz: IntervalTrigger(seconds=15, timezone=tz),
+        # A round is a few seconds; one that runs the flow takes minutes (Scribe 2, docker 3,
+        # the agent 1 at most), and the rounds behind it wait (one at a time)
+        run=ups_watch, timeout_seconds=600, grace_seconds=30, module="core", quiet=True),
 )

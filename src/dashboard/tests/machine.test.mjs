@@ -352,3 +352,50 @@ describe('machine modes', () => {
     assert.doesNotMatch(l1, /runs within/);
   });
 });
+
+describe('the Power section', () => {
+  const quiet = {
+    source: 'morpheus', signal: true, on_battery: false, charge_pct: 100, runtime_min: 44.6, low_battery: false,
+    read_at: '2026-12-22T00:59:50Z', outage_started_at: null, due_at: null, cancelled_by: null, cancelled_at: null,
+    stage: null, stage_at: null, request_key: null, drill: false,
+  };
+  const settings = { source: 'morpheus', shutdown: true, cancel_minutes: 5, critical_charge_pct: 30, critical_runtime_min: 8, stop_projects: ['litellm'] };
+  const status = n => ({ settings, now: { ...quiet, ...n }, events: [], stopped_containers: [] });
+  const now = Date.parse('2026-12-22T01:00:00Z');
+
+  test('has words for every kind of power event the log keeps', () => {
+    const kinds = [...py('machine/power_rules.py').match(/EVENT_KINDS = \(([\s\S]*?)\n\)/)[1].matchAll(/"([a-z_]+)"/g)].map(k => k[1]);
+    assert.ok(kinds.length >= 14);
+    assert.deepEqual(Object.keys(m.POWER_EVENT_WORDS).sort(), [...kinds].sort());
+    for (const kind of kinds) assert.notEqual(m.powerEventWords(kind), kind);
+    assert.equal(m.powerEventTone('on_battery'), 'danger');
+    assert.equal(m.powerEventTone('on_mains'), 'ok');
+  });
+  test('says how the UPS is', () => {
+    assert.equal(m.upsLine(status({})), 'On mains power, 100% charged, about 45 minutes of runtime (morpheus).');
+    assert.equal(m.upsLine(status({ on_battery: true, charge_pct: 61, runtime_min: 12, low_battery: true })),
+      'On battery, 61% charged, about 12 minutes of runtime, battery low (morpheus).');
+    assert.equal(m.upsLine(status({ signal: false })), "APEX can't read the UPS now (morpheus).");
+    assert.equal(m.upsLine({ ...status({}), settings: { ...settings, source: 'off' } }), "The UPS isn't watched (UPS_SOURCE=off).");
+  });
+  test('says where an outage and its shutdown stand', () => {
+    assert.equal(m.outageLine(quiet, now), null);
+    const out = { ...quiet, on_battery: true, outage_started_at: '2026-12-22T00:58:00Z' };
+    assert.equal(plain(m.outageLine({ ...out, due_at: '2026-12-22T01:03:00Z' }, now, 'America/Chicago')),
+      'Power out since 6:58 PM. APEX shuts down safely at 7:03 PM.');
+    assert.match(m.outageLine({ ...out, due_at: '2026-12-22T01:03:00Z', cancelled_at: '2026-12-22T00:59:00Z' }, now), /off for this outage, unless the battery gets low/);
+    assert.match(m.outageLine({ ...out, stage: 'filed', request_key: 'A-9' }, now), /filed \(A-9\)/);
+    assert.match(m.outageLine({ ...out, stage: 'running' }, now), /running/);
+    assert.match(m.outageLine({ ...out, stage: 'done' }, now), /Windows was asked to shut down/);
+    assert.match(m.outageLine(out, now), /only logs it/);
+  });
+  test('offers Cancel only while the shutdown can still be stopped', () => {
+    const out = { ...quiet, on_battery: true, outage_started_at: '2026-12-22T00:58:00Z', due_at: '2026-12-22T01:03:00Z' };
+    assert.equal(m.canCancel(quiet), false);
+    assert.equal(m.canCancel(out), true);
+    assert.equal(m.canCancel({ ...out, stage: 'filed' }), true);
+    assert.equal(m.canCancel({ ...out, stage: 'running' }), false);
+    assert.equal(m.canCancel({ ...out, cancelled_at: '2026-12-22T00:59:00Z' }), false);
+    assert.equal(m.canCancel({ ...out, due_at: null }), false);
+  });
+});

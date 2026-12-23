@@ -7,6 +7,7 @@ the UPS-safe shutdown flow is its own item in Stage 3 and lives in APEX Core, no
 import ctypes
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 NO_BATTERY = 128
 UNKNOWN = 255
@@ -52,6 +53,21 @@ def read() -> UpsState | None:
         return None
     return from_status(status.ACLineStatus, status.BatteryFlag, status.BatteryLifePercent,
                        status.BatteryLifeTime)
+
+
+def booted_at(uptime_ms: int | None = None, now: datetime | None = None) -> str | None:
+    """When Windows last booted, in UTC to the second: now less GetTickCount64. APEX reads it
+    in /health to tell a Windows reboot after its UPS shutdown from WSL or this agent restarting
+    alone. The flow's `shutdown /s` is a full shutdown (Fast Startup only applies to /hybrid),
+    so the count starts again at the next boot. None off Windows."""
+    if uptime_ms is None:
+        if sys.platform != "win32":
+            return None
+        tick = ctypes.windll.kernel32.GetTickCount64  # type: ignore[attr-defined]
+        tick.restype = ctypes.c_uint64
+        uptime_ms = int(tick())
+    moment = (now or datetime.now(timezone.utc)) - timedelta(milliseconds=uptime_ms)
+    return moment.replace(microsecond=0).isoformat()
 
 
 def readings(state: UpsState | None) -> list[tuple[str, float]]:
