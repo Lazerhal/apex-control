@@ -449,7 +449,8 @@ async def left_covert(known: bool = True, reads: list | None = None) -> bool:
     stop: it looks again next time. Started with the mode unknown (no read worked as the run
     began), the first read that works decides: in Covert, the switch is noted and watched from
     then on; not in Covert, it returns False and the run goes on unwatched, as a 1:30 run
-    outside Covert does. reads, if given, gets each read that worked (the stay, or None)."""
+    outside Covert does. reads, if given, gets each read: the stay, None (not in Covert), or
+    the exception of a read that failed."""
     while True:
         await asyncio.sleep(COVERT_CHECK_SECONDS)
         try:
@@ -457,6 +458,8 @@ async def left_covert(known: bool = True, reads: list | None = None) -> bool:
         except Exception as e:
             logger.warning("Could not read the machine mode (%s): the overnight batch goes on",
                            type(e).__name__)
+            if reads is not None:
+                reads.append(e)
             continue
         if reads is not None:
             reads.append(stay)

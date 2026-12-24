@@ -131,21 +131,34 @@ class Plans(list):
 
     def __init__(self, *args):
         super().__init__(*args)
-        self.unreadable: list[str] = []
+        self.unreadable: list[tuple[str, str]] = []  # (sleep or hibernate, what went wrong)
 
 
 GUARD_SENSOR = "power.guard.unseen"
 
 
+def _unreadable(plans) -> list[tuple[str, str]]:
+    return list(getattr(plans, "unreadable", []))
+
+
+def no_sleep_setting(plans: list[Plan]) -> int:
+    """Plans that gave no "Sleep after" setting, though Windows wasn't asked in vain: Windows
+    still has a sleep timeout for them, unseen, so each counts as unseen. A missing hibernate
+    setting is just hibernate being off, and counts for nothing."""
+    unread = sum(kind == "sleep" for kind, _ in _unreadable(plans))
+    return sum(plan.sleep_ac_s is None for plan in plans) - unread
+
+
 def unseen(plans: list[Plan] | None) -> float:
-    """How many timers the guard can't watch: those Windows wouldn't give, the sleep-enabled
-    plans left out past MAX_PLANS, and 1 for a list Windows didn't finish. Sent each round as
-    GUARD_SENSOR, so APEX alerts when the guard itself goes blind (src/machine/alerts.py)."""
+    """How many timers the guard can't watch: those Windows wouldn't give, plans with no sleep
+    setting, the sleep-enabled plans left out past MAX_PLANS, and 1 for a list Windows didn't
+    finish. Sent each round as GUARD_SENSOR, so APEX alerts when the guard itself goes blind
+    (src/machine/alerts.py)."""
     if not plans:
         return 0.0
     missed = (sum(would_sleep(plan) for plan in plans)
               - sum(would_sleep(plan) for _, plan in chosen(plans))) if len(plans) > MAX_PLANS else 0
-    return float(len(getattr(plans, "unreadable", [])) + missed
+    return float(len(_unreadable(plans)) + no_sleep_setting(plans) + missed
                  + (0 if getattr(plans, "complete", True) else 1))
 
 
@@ -153,7 +166,10 @@ def problems(plans: list[Plan] | None) -> str | None:
     """What to report when not every plan's timers are read and sent, else None."""
     if not plans:
         return None
-    found = list(getattr(plans, "unreadable", []))
+    found = [text for _, text in _unreadable(plans)]
+    if missing := no_sleep_setting(plans):
+        found.append(f"{missing} power plans gave no sleep timer setting, so when they let the "
+                     f"PC sleep can't be seen")
     if not getattr(plans, "complete", True):
         found.append(f"Windows lists more than {MAX_LISTED} power plans and the rest weren't "
                      f"read, so a plan that lets the PC sleep may be missed")
@@ -253,7 +269,7 @@ def read(powrprof=None) -> list[Plan] | None:
                 # One timer Windows won't give never keeps the others back: it is left out
                 # and reported (problems)
                 timers.append(None)
-                plans.unreadable.append(f"{name}'s {kind} timer: {e}")
+                plans.unreadable.append((kind, f"{name}'s {kind} timer: {e}"))
         plans.append(Plan(name, *timers, guid=guid, active=guid == active))
     if not plans:
         raise SleepReadError("Windows listed no power plans")

@@ -83,7 +83,14 @@ class Agent:
         # The timers and the UPS's readings keep their room (at most 2 * MAX_PLANS + 4): anything
         # cut is cut from the sensors, and said
         ups = power.readings(self.read_ups()) if self.cfg.ups else []
-        timers = timers[:max(0, MAX_READINGS - len(ups))]  # only if MAX_READINGS were tiny
+        keep = max(0, MAX_READINGS - len(ups))  # only short if MAX_READINGS were tiny
+        if len(timers) > keep and keep:
+            # Timers cut to fit are timers the guard can't see: counted, and said
+            cut = len(timers) - keep
+            timers = [(timers[0][0], timers[0][1] + cut)] + timers[1:keep]
+            problems.append(f"{cut} power plan timer readings left out: at most "
+                            f"{MAX_READINGS} go in one round")
+        timers = timers[:keep]
         room = max(0, MAX_READINGS - len(timers) - len(ups))
         if len(found) > room:
             problems.append(f"{len(found) - room} sensor readings left out: at most "

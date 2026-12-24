@@ -89,11 +89,13 @@ async def drill(minutes: float = DEFAULT_MINUTES, work=None) -> Result:
     left = await night_batch.until_left_covert(stand_in(), reads=reads)
     at = datetime.now(timezone.utc)
     if not left:
-        if not reads:
+        worked = [r for r in reads if not isinstance(r, Exception)]
+        if reads and not worked:
             return Result(False, f"The machine mode couldn't be read at all during the "
                                  f"{minutes:g} minutes, so the test can't tell whether the "
                                  f"stop works.", 2)
-        if reads[-1] is None:
+        # No look at all (a wait shorter than one look): Covert as the test began, so still in it
+        if worked and worked[-1] is None:
             # The watch saw the PC out of Covert, but the stand-in ended first: not a stop
             return Result(False, "The PC left Covert but the stand-in batch was not stopped: "
                                  "stop-on-leave failed.", 1)

@@ -164,6 +164,13 @@ async def test_a_switch_away_the_stand_in_outran_is_not_still_in_covert(pc, sent
     assert (result.code, result.ran) == (1, True) and "was not stopped" in result.text
 
 
+async def test_a_wait_shorter_than_one_look_is_still_in_covert_not_unreadable(pc, sent,
+                                                                            monkeypatch):
+    monkeypatch.setattr(night_batch, "COVERT_CHECK_SECONDS", 5)  # no look before the end
+    result = await covert_drill.drill(minutes=0.001)
+    assert result.code == 1 and "Still in Covert" in result.text
+
+
 def test_minutes_are_checked():
     with pytest.raises(SystemExit):
         covert_drill.main(["--minutes", "0"])

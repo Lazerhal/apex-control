@@ -215,6 +215,27 @@ def test_past_twenty_plans_every_one_that_would_sleep_goes_first_then_the_one_in
     assert "plan_0" in sent and len(sent) == 20
 
 
+def test_a_plan_with_no_sleep_setting_is_unseen_but_no_hibernate_setting_is_fine():
+    plans = [sleep_timers.Plan("Balanced", 0, None), sleep_timers.Plan("Odd", None, 0)]
+    assert sleep_timers.unseen(plans) == 1.0
+    assert "1 power plans gave no sleep timer setting" in sleep_timers.problems(plans)
+    # A sleep timer Windows wouldn't give counts once, not twice
+    read = sleep_timers.Plans([sleep_timers.Plan("Odd", None, 0)])
+    read.unreadable = [("sleep", "Odd's sleep timer: error 5")]
+    assert sleep_timers.unseen(read) == 1.0
+
+
+def test_timers_cut_to_fit_count_as_unseen(cfg, monkeypatch):
+    import windows.morpheus_agent.agent as agent_module
+    monkeypatch.setattr(agent_module, "MAX_READINGS", 6)
+    cfg = replace(cfg, ups=True)
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_memory=lambda: 52.4,
+                  read_ups=lambda: power.UpsState(True, 80.0, 12.5), read_sleep=lambda: PLANS)
+    found, problems = agent.readings()
+    assert len(found) == 6 and dict(found)["power.guard.unseen"] == 5.0  # 8 timer rows, 3 kept
+    assert any("5 power plan timer readings left out" in p for p in problems)
+
+
 def test_a_name_with_no_latin_letters_takes_the_start_of_its_id():
     plans = [sleep_timers.Plan("省电", 600, 0, guid="a1b2c3d4-0000-4000-8000-000000000000"),
              sleep_timers.Plan("高性能", 0, 0, guid="e5f6a7b8-0000-4000-8000-000000000000")]
@@ -224,7 +245,7 @@ def test_a_name_with_no_latin_letters_takes_the_start_of_its_id():
 def test_the_guard_says_how_many_timers_it_can_t_see():
     assert sleep_timers.unseen(PLANS) == 0.0 and sleep_timers.unseen(None) == 0.0
     plans = sleep_timers.Plans(PLANS)
-    plans.unreadable = ["Balanced's hibernate timer: error 5"]
+    plans.unreadable = [("hibernate", "Balanced's hibernate timer: error 5")]
     plans.complete = False
     assert sleep_timers.unseen(plans) == 2.0
     many = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
