@@ -14,7 +14,7 @@ through Austin when any of them is above 0 (src/machine/alerts.py). The display 
 fine and not read here.
 
 This only reads, through powrprof's read calls (PowerEnumerate, PowerReadFriendlyName,
-PowerReadACValueIndex): nothing on Windows is changed. Fixing a timer is Hunter's, in Power
+PowerReadACValueIndex, PowerGetActiveScheme): nothing on Windows is changed. Fixing a timer is Hunter's, in Power
 Options. Battery (DC) timers are left out: on battery the UPS-safe shutdown flow decides.
 """
 import ctypes
@@ -46,6 +46,8 @@ class Plan:
     name: str
     sleep_ac_s: int | None  # seconds idle on wall power before sleep; 0 never; None not there
     hibernate_ac_s: int | None  # the same for hibernate
+    guid: str | None = None  # the plan's own id, which never changes
+    active: bool = False  # the plan Windows uses now
 
 
 def part(name: str) -> str:
@@ -67,25 +69,36 @@ def would_sleep(plan: Plan) -> bool:
     return any(s is not None and s > 0 for s in (plan.sleep_ac_s, plan.hibernate_ac_s))
 
 
+def names(plans: list[Plan]) -> list[str]:
+    """Each plan's name part. Two plans whose names make the same part are told apart by their
+    ids: the one with the lowest id keeps the plain part, each other one gets the start of its
+    own id (balanced_381b4222), so a name always stays with its plan whatever order Windows
+    lists them in. Plans with no id (none on Windows) are numbered in list order instead."""
+    bases = [part(plan.name) for plan in plans]
+    out = list(bases)
+    for base in set(bases):
+        same = [i for i, b in enumerate(bases) if b == base]
+        if len(same) < 2:
+            continue
+        if all(plans[i].guid for i in same):
+            for i in sorted(same, key=lambda i: plans[i].guid)[1:]:
+                out[i] = f"{base}_{plans[i].guid.replace('-', '')[:8]}"
+        else:
+            for n, i in enumerate(same[1:], start=2):
+                out[i] = f"{base}_{n}"
+    return out
+
+
 def readings(plans: list[Plan] | None) -> list[tuple[str, float]]:
-    """Two readings a plan, in minutes (0 never). Two plans whose names make the same part are
-    told apart by _2, _3... in the order Windows lists them. A timer the plan doesn't have is
-    left out. Past MAX_PLANS (see too_many), the plans that would let the PC sleep go first, so
-    the cut never hides one from the alerts."""
+    """Two readings a plan, in minutes (0 never), named as names() says. A timer the plan
+    doesn't have is left out. Past MAX_PLANS (see too_many), the plan in use goes first, then
+    the plans that would let the PC sleep, so the cut never hides the one that can put it to
+    sleep now."""
     if not plans:
         return []
-    named, seen = [], set()
-    for plan in plans:
-        base = name = part(plan.name)
-        n = 1
-        while name in seen:
-            n += 1
-            name = f"{base}_{n}"
-        seen.add(name)
-        named.append((name, plan))
+    named = list(zip(names(plans), plans))
     if len(named) > MAX_PLANS:
-        named = ([x for x in named if would_sleep(x[1])]
-                 + [x for x in named if not would_sleep(x[1])])[:MAX_PLANS]
+        named = sorted(named, key=lambda x: (not x[1].active, not would_sleep(x[1])))[:MAX_PLANS]
     out = []
     for name, plan in named:
         for kind, seconds in (("sleep", plan.sleep_ac_s), ("hibernate", plan.hibernate_ac_s)):
@@ -110,8 +123,8 @@ def too_many(plans: list[Plan] | None) -> str | None:
     if len(plans) > MAX_PLANS:
         sleepy = sum(would_sleep(plan) for plan in plans)
         problems.append(
-            f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (every one that "
-            f"would let the PC sleep first)"
+            f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (the one in use "
+            f"first, then every one that would let the PC sleep)"
             + (f", and {sleepy} would let it sleep, so {sleepy - MAX_PLANS} of those aren't sent"
                if sleepy > MAX_PLANS else ""))
     if not problems:
@@ -156,6 +169,20 @@ def _timer(powrprof, scheme: _Guid, setting: str) -> int | None:
     return int(value.value)
 
 
+def _active(powrprof) -> str | None:
+    """The id of the plan Windows uses now (PowerGetActiveScheme), or None if it won't say:
+    that only changes which plans go first past MAX_PLANS."""
+    found = ctypes.POINTER(_Guid)()
+    if powrprof.PowerGetActiveScheme(None, ctypes.byref(found)) != ERROR_SUCCESS or not found:
+        return None
+    try:
+        return str(uuid.UUID(bytes_le=bytes(found.contents)))
+    finally:
+        # Windows allocated it for this call (LocalFree, kernel32); a stand-in brings its own
+        free = getattr(powrprof, "LocalFree", None) or ctypes.windll.kernel32.LocalFree  # type: ignore[attr-defined]
+        free(found)
+
+
 def read(powrprof=None) -> list[Plan] | None:
     """Every power plan's timers now. None off Windows (the tests, a check in WSL), unless a
     stand-in for powrprof is given. Raises SleepReadError when Windows doesn't answer."""
@@ -163,6 +190,7 @@ def read(powrprof=None) -> list[Plan] | None:
         if sys.platform != "win32":
             return None
         powrprof = ctypes.windll.powrprof  # type: ignore[attr-defined]
+    active = _active(powrprof)
     plans = Plans()
     plans.complete = False  # until Windows says there are no more
     for index in range(MAX_LISTED + 1):
@@ -178,8 +206,10 @@ def read(powrprof=None) -> list[Plan] | None:
         if err != ERROR_SUCCESS:
             raise SleepReadError(f"Windows did not list its power plans (PowerEnumerate error "
                                  f"{err})")
+        guid = str(uuid.UUID(bytes_le=bytes(scheme)))
         plans.append(Plan(_name(powrprof, scheme), _timer(powrprof, scheme, SLEEP_AFTER),
-                          _timer(powrprof, scheme, HIBERNATE_AFTER)))
+                          _timer(powrprof, scheme, HIBERNATE_AFTER), guid=guid,
+                          active=guid == active))
     if not plans:
         raise SleepReadError("Windows listed no power plans")
     return plans

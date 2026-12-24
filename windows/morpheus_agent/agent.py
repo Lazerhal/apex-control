@@ -66,17 +66,23 @@ class Agent:
             found += memory.readings(self.read_memory())
         except memory.MemoryReadError as e:
             problems.append(str(e))
+        timers: list[tuple[str, float]] = []
         try:
             # The never-sleep guard: every power plan's sleep and hibernate timers
             plans = self.read_sleep()
-            found += sleep_timers.readings(plans)
+            timers = sleep_timers.readings(plans)
             if problem := sleep_timers.too_many(plans):
                 problems.append(problem)
         except sleep_timers.SleepReadError as e:
             problems.append(str(e))
-        # The UPS's readings keep their room: anything cut is cut from the others
+        # The timers and the UPS's readings keep their room (at most 2 * MAX_PLANS + 3): anything
+        # cut is cut from the sensors, and said
         ups = power.readings(self.read_ups()) if self.cfg.ups else []
-        return found[:MAX_READINGS - len(ups)] + ups, problems
+        room = max(0, MAX_READINGS - len(timers) - len(ups))
+        if len(found) > room:
+            problems.append(f"{len(found) - room} sensor readings left out: at most "
+                            f"{MAX_READINGS} go in one round")
+        return found[:room] + timers + ups, problems
 
     def _say(self, part: str, problems: list[str]) -> None:
         """A problem goes in the log once, not every round; its end is logged too. The readings

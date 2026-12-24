@@ -59,8 +59,9 @@ def utc(moment: datetime) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
-async def drill(minutes: float = DEFAULT_MINUTES) -> Result:
-    """The test itself. Prints what to do and what it sees."""
+async def drill(minutes: float = DEFAULT_MINUTES, work=None) -> Result:
+    """The test itself. Prints what to do and what it sees. work: the stand-in's own wait, a
+    coroutine function (the tests'); by default it waits the minutes out."""
     began = datetime.now(timezone.utc)
     stay, known = await night_batch.covert_now()
     if not known:
@@ -79,7 +80,7 @@ async def drill(minutes: float = DEFAULT_MINUTES) -> Result:
 
     async def stand_in() -> None:
         try:
-            await asyncio.sleep(minutes * 60)
+            await (work() if work else asyncio.sleep(minutes * 60))
         except asyncio.CancelledError:
             stopped.set()
             raise

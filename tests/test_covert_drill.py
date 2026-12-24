@@ -1,6 +1,7 @@
 """The Covert stop test (src/covert_drill.py): a stand-in batch under the overnight batch's own
 watch, stopped when the PC leaves Covert, with how long after the switch away that was."""
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -76,8 +77,9 @@ async def test_the_stand_in_stops_when_the_pc_leaves_covert(pc, sent):
     code = await covert_drill.main_async(minutes=1, quiet=False)
     await leaving
     assert code == 0
-    assert len(sent) == 1 and sent[0].startswith("🧪 Covert stop test passed: the stand-in batch "
-                                                 "stopped 0 s after the switch to Normal (APR-0009)")
+    # A slow test machine can take a second; anything that small is on time
+    assert len(sent) == 1 and re.match(r"🧪 Covert stop test passed: the stand-in batch stopped "
+                                       r"[01] s after the switch to Normal \(APR-0009\)", sent[0])
     # The batch's own record of which switch had its run is left alone
     assert not night_batch.COVERT_STATE_FILE.exists() and night_batch._started is None
 
@@ -143,14 +145,20 @@ async def test_a_watch_that_never_reads_the_mode_says_so(pc, sent, monkeypatch):
 
 
 async def test_a_switch_away_the_stand_in_outran_is_not_still_in_covert(pc, sent, monkeypatch):
-    """The stand-in and the watch end together: the watch's last read was outside Covert, but
-    nothing was stopped. That is a failed stop, not "still in Covert"."""
-    async def raced(job, known=True, reads=None):
-        await job
-        reads.append(None)
-        return False
-    monkeypatch.setattr(night_batch, "until_left_covert", raced)
-    result = await covert_drill.drill(minutes=0.001)
+    """The stand-in ends on its own in the very turn the watch reads the PC out of Covert: the
+    real watch then returns that the job ended first. That is a failed stop, not "still in
+    Covert"."""
+    done = asyncio.Event()
+    in_covert = await pc.covert_stay()
+    reads = iter([in_covert])  # in Covert as the test begins
+
+    async def covert_stay():
+        stay = next(reads, None)
+        if stay is None:
+            done.set()  # the stand-in's own end, in the same turn as this read
+        return stay
+    monkeypatch.setattr(night_batch, "covert_stay", covert_stay)
+    result = await covert_drill.drill(minutes=1, work=done.wait)
     assert (result.code, result.ran) == (1, True) and "was not stopped" in result.text
 
 

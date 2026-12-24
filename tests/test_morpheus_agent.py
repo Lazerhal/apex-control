@@ -194,6 +194,21 @@ def test_every_plan_s_sleep_and_hibernate_timers_are_sent_in_minutes():
         ("power.plan.ultimate_performance_apex_build.hibernate_ac_min", 0.0)]
 
 
+def test_two_plans_with_one_name_keep_their_names_whatever_the_order():
+    """Windows' order is not the plans' own: a name goes by the plan's id."""
+    a = sleep_timers.Plan("Balanced", 0, 0, guid="381b4222-f694-41f0-9685-ff5bb260df2e")
+    b = sleep_timers.Plan("Balanced", 600, 0, guid="9a1d7f3e-0000-4000-8000-000000000001")
+    assert sleep_timers.names([a, b]) == sleep_timers.names([b, a])[::-1] \
+        == ["balanced", "balanced_9a1d7f3e"]
+
+
+def test_past_twenty_plans_the_one_in_use_goes_first():
+    plans = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
+    plans[24] = sleep_timers.Plan("Plan 24", 900, 0, active=True)
+    found = dict(sleep_timers.readings(plans))
+    assert found["power.plan.plan_24.sleep_ac_min"] == 15.0
+
+
 def test_two_plans_with_one_name_stay_two():
     plans = [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("balanced", 600, 0),
              sleep_timers.Plan("Balanced!", 0, 0)]
@@ -238,9 +253,9 @@ def test_more_plans_that_would_sleep_than_are_sent_is_said():
 class FakePowrprof:
     """powrprof's three read calls over a list of (name, sleep s, hibernate s or None)."""
 
-    def __init__(self, plans, end=True):
-        self.plans, self.end = plans, end
-        self.by_guid = {}
+    def __init__(self, plans, end=True, active=None):
+        self.plans, self.end, self.active = plans, end, active  # active: its 1-based place
+        self.by_guid, self.freed = {}, False
 
     def PowerEnumerate(self, root, scheme, subgroup, access, index, buffer, size):
         assert access == sleep_timers.ACCESS_SCHEME
@@ -259,6 +274,17 @@ class FakePowrprof:
         ctypes.memmove(buffer, name, len(name))
         return sleep_timers.ERROR_SUCCESS
 
+    def PowerGetActiveScheme(self, root, out):
+        if not self.active:
+            return 2
+        self._active = sleep_timers._Guid()
+        self._active.Data1 = self.active
+        out._obj.contents = self._active
+        return sleep_timers.ERROR_SUCCESS
+
+    def LocalFree(self, pointer):
+        self.freed = True
+
     def PowerReadACValueIndex(self, root, scheme, subgroup, setting, value):
         _, sleep, hibernate = self.by_guid[scheme._obj.Data1]
         which = sleep if bytes(setting._obj) == uuid.UUID(sleep_timers.SLEEP_AFTER).bytes_le \
@@ -270,9 +296,14 @@ class FakePowrprof:
 
 
 def test_the_plans_are_read_through_powrprof():
-    plans = sleep_timers.read(FakePowrprof([("Balanced", 0, 0), ("Power saver", 1800, None)]))
-    assert plans == [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("Power saver", 1800, None)]
-    assert plans.complete and sleep_timers.too_many(plans) is None
+    fake = FakePowrprof([("Balanced", 0, 0), ("Power saver", 1800, None)], active=2)
+    plans = sleep_timers.read(fake)
+    assert [(p.name, p.sleep_ac_s, p.hibernate_ac_s, p.active) for p in plans] == [
+        ("Balanced", 0, 0, False), ("Power saver", 1800, None, True)]
+    assert plans[0].guid.startswith("00000001-") and plans[1].guid.startswith("00000002-")
+    assert plans.complete and sleep_timers.too_many(plans) is None and fake.freed
+    # Windows that won't say which plan is in use: read all the same
+    assert not any(p.active for p in sleep_timers.read(FakePowrprof([("Balanced", 0, 0)])))
 
 
 def test_a_powrprof_error_is_a_problem_not_a_crash():
