@@ -1,0 +1,209 @@
+"""/build: the first step of the idea pipeline, an idea's spec, drafted after Hunter's OK.
+
+/build <idea> files one approval request of type idea.to_spec (L2 in the master plan's "Approval
+levels by action type" table: APEX prepares it and waits for Hunter's OK). Once he approves it,
+the idea-specs job asks the local model on this PC (never an outside one: ideas can be private
+business) for a short build spec, keeps it on the idea (structured_description), marks the idea
+spec_ready and has Austin say so. The request's outcome is recorded, so idea.to_spec builds its
+record like every other action type.
+
+The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
+Stage 6 of the master plan; /build says so for an idea whose spec is ready.
+
+While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume.
+A request whose spec can't be drafted (the model is busy, the GPU held) is tried again each round,
+for DRAFT_FOR_HOURS after its approval; then it ends as failed, not counted against the type (the
+model, not the action, failed), and Austin says so.
+"""
+import logging
+import uuid
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src import approval_rules as rules
+from src import approvals
+from src.config import get_settings
+from src.db.models import ApprovalRequest, Idea
+from src.events import emit
+
+logger = logging.getLogger(__name__)
+
+KIND = "idea.to_spec"
+SPEC_READY = "spec_ready"
+# Statuses of an idea that /build no longer files a spec request for
+NO_NEW_SPEC = frozenset({SPEC_READY, "promoted", "archived", "rejected", "killed"})
+REQUESTED_BY = "austin"
+# Short enough to read in Telegram, long enough for a first spec
+SPEC_TOKENS = 1500
+MAX_SPEC_CHARS = 20_000
+# How long one draft may wait for its turn on the GPU in a round, and how long it is tried at all
+GPU_WAIT_SECONDS = 60
+DRAFT_FOR_HOURS = 12
+# Specs drafted in one round: each can take a few minutes on the local model
+PER_ROUND = 2
+
+SYSTEM = """You turn a raw product or project idea into a short build spec for its owner.
+Write plain Markdown with exactly these sections, in this order:
+## Problem
+## Who it is for
+## Core features for a first version
+## Out of scope for now
+## Technical approach
+## Open questions
+## First three steps
+Keep it under 600 words. Use short bullet points. Say only what the idea supports; where it does \
+not say, list the gap under Open questions instead of inventing an answer. Do not add a title."""
+
+
+def ref(idea_id: uuid.UUID | str) -> str:
+    """The short reference Austin shows for an idea: the first 6 characters of its id."""
+    return str(idea_id).replace("-", "")[:6]
+
+
+class BuildRefused(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest | None:
+    """The idea's spec request that is still waiting for Hunter, or approved and not done."""
+    waiting = ApprovalRequest.status.in_(tuple(rules.OPEN))
+    not_done = (ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
+    query = (select(ApprovalRequest)
+             .where(ApprovalRequest.type == KIND, waiting | not_done,
+                    ApprovalRequest.proposed_action["idea_id"].astext == str(idea_id))
+             .order_by(ApprovalRequest.created_at.desc()).limit(1))
+    return (await db.execute(query)).scalar_one_or_none()
+
+
+async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
+                       automatic: bool = True) -> ApprovalRequest:
+    """Files the idea's spec request (idea.to_spec), unless it has a spec, or a request for one
+    waits or is under way. idea must be locked, so two /build at once file one request."""
+    if idea.status in NO_NEW_SPEC:
+        detail = ("its spec is ready: /build " + ref(idea.id) + " shows it"
+                  if idea.status == SPEC_READY else f"it is {idea.status}")
+        raise BuildRefused(409, f"No spec request for {ref(idea.id)}: {detail}")
+    if (pending := await open_request(db, idea.id)) is not None:
+        what = ("is being drafted" if pending.status == "approved"
+                else "waits for your OK: /approve " + rules.key(pending.number))
+        raise BuildRefused(409, f"The spec for {ref(idea.id)} {what}")
+    return await approvals.create(
+        db, kind=KIND, title=f"Draft a build spec for the idea: {idea.title}"[:200],
+        description=("APEX asks the local model on this PC (never an outside one) for a short "
+                     "build spec of this idea: problem, users, first-version features, what is "
+                     "out of scope, technical approach, open questions and first steps. It is "
+                     "kept on the idea; nothing else changes. Scaffolding a repo is a later "
+                     "step with its own approval (L3).\n\n"
+                     f"Idea {ref(idea.id)}: {idea.title}\n\n{idea.raw_description}")[:20_000],
+        requested_by=requested_by,
+        proposed_action={"idea_id": str(idea.id), "step": "spec"},
+        automatic=automatic)
+
+
+# ── The idea-specs job ────────────────────────────────────────────
+
+def _model():
+    from src import gpu_broker, llm
+    return llm.RoutedModel("local", get_settings().litellm_apex_key, max_tokens=SPEC_TOKENS,
+                           gpu_kind=gpu_broker.BATCH, gpu_wait=GPU_WAIT_SECONDS,
+                           gpu_stop_on_hold=True)
+
+
+async def _due(db: AsyncSession) -> list[uuid.UUID]:
+    rows = await db.execute(
+        select(ApprovalRequest.id)
+        .where(ApprovalRequest.type == KIND, ApprovalRequest.status == "approved",
+               ApprovalRequest.level != "L1", ApprovalRequest.outcome.is_(None))
+        .order_by(ApprovalRequest.responded_at, ApprovalRequest.number).limit(PER_ROUND))
+    return list(rows.scalars())
+
+
+async def _locked(db: AsyncSession, request_id: uuid.UUID) -> ApprovalRequest | None:
+    """The request, locked, if it still waits for its spec."""
+    req = (await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id)
+                            .with_for_update())).scalar_one_or_none()
+    return req if req and req.status == "approved" and req.outcome is None else None
+
+
+async def _end(db: AsyncSession, req: ApprovalRequest, outcome: str, why: str,
+               counts: bool) -> None:
+    await approvals.record_outcome(db, req, outcome, "idea-specs", counts=counts)
+    await approvals.tell_owner(why)
+
+
+async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
+    """Drafts one approved request's spec. Returns what happened, for the log."""
+    from src.llm import ProviderError
+    async with session_factory() as db:
+        req = await _locked(db, request_id)
+        if req is None:
+            return "already done"
+        name = rules.key(req.number)
+        idea_id = (req.proposed_action or {}).get("idea_id")
+        try:
+            idea = await db.get(Idea, uuid.UUID(str(idea_id)))
+        except ValueError:
+            idea = None
+        if idea is None or idea.deleted_at is not None:
+            await _end(db, req, "failed", f"{name}: no spec drafted, the idea was deleted.",
+                       counts=False)
+            return "idea gone"
+        title, raw = idea.title, idea.raw_description
+        approved_at = req.responded_at or req.created_at
+        await db.commit()  # no lock held while the model works
+    try:
+        spec = (await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
+                                     sensitive=True)).strip()
+        problem = None if spec else "the model gave an empty answer"
+    except ProviderError as e:
+        spec, problem = "", str(e)
+    async with session_factory() as db:
+        req = await _locked(db, request_id)
+        if req is None:
+            return "done meanwhile"
+        if problem:
+            if approvals.now() - approved_at < timedelta(hours=DRAFT_FOR_HOURS):
+                await db.rollback()
+                logger.info("%s: spec not drafted yet (%s), tried again next round", name, problem)
+                return "later"
+            await _end(db, req, "failed",
+                       f"{name}: no spec drafted for the idea {ref(idea_id)} in "
+                       f"{DRAFT_FOR_HOURS} hours ({problem}). /build {ref(idea_id)} asks again.",
+                       counts=False)
+            return "gave up"
+        idea = (await db.execute(select(Idea).where(Idea.id == uuid.UUID(str(idea_id)))
+                                 .with_for_update())).scalar_one_or_none()
+        if idea is None or idea.deleted_at is not None:
+            await _end(db, req, "failed", f"{name}: no spec kept, the idea was deleted.",
+                       counts=False)
+            return "idea gone"
+        idea.structured_description = spec[:MAX_SPEC_CHARS]
+        idea.status = SPEC_READY
+        await approvals.record_outcome(db, req, "ok", "idea-specs")
+    await emit("idea.spec_ready", "api", module="core",
+               payload={"idea_id": str(idea_id), "approval": name})
+    await approvals.tell_owner(f"Spec ready for the idea {ref(idea_id)}: {title[:100]}\n"
+                               f"/build {ref(idea_id)} shows it.")
+    return "drafted"
+
+
+async def draft_specs(session_factory=None, model=None) -> None:
+    """The idea-specs job: drafts the specs Hunter approved, PER_ROUND at a time."""
+    if session_factory is None:
+        from src.db.session import AsyncSessionLocal as session_factory
+    async with session_factory() as db:
+        if await approvals.is_paused(db):
+            return
+        due = await _due(db)
+    if not due:
+        return
+    model = model or _model()
+    for request_id in due:
+        result = await draft_one(request_id, session_factory, model)
+        logger.info("Idea spec %s: %s", request_id, result)
+        if result == "later":
+            break  # the model or the GPU isn't free: the others wait for the next round too

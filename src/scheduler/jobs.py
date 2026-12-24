@@ -84,6 +84,11 @@ async def github_ingest() -> None:
     await run_job()
 
 
+async def idea_specs() -> None:
+    from src.idea_build import draft_specs
+    await draft_specs()
+
+
 async def ledger_income() -> None:
     # Every account is read and saved first; then a failed read makes the job fail, so the
     # supervisor says so
@@ -177,4 +182,12 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A first read of a busy account pages through a year of records
         run=ledger_income, timeout_seconds=900, module="ledger", quiet=True),
+    JobSpec(
+        id="idea-specs", name="Idea specs",
+        description="Drafts the build spec of each idea Hunter approved with /build "
+                    "(idea.to_spec), on the local model. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        # Two specs a round, each a few minutes on the local model at most (llm deadline 185 s,
+        # plus a minute's wait for the GPU)
+        run=idea_specs, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
 )

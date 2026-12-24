@@ -115,6 +115,9 @@ note - Add a note: /note KEY text, or /note KEY for the last ones
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
+build - Ideas, or a build spec for one: /build, or /build ref
+recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
+weekly - What happened in the last 7 days: /weekly, or /weekly days
 costs - Costs and income, last 30 days
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
 approvals - What is waiting for your yes or no
@@ -146,6 +149,26 @@ For debugging, the bot logs every update it receives at INFO: the update id, the
 whether the sender is the owner, and only the first word of the text (invisible characters in
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
+
+### /recommend, /weekly and /build
+
+- `/recommend` lists the open findings of every live project (`GET /api/findings`), most severe
+  first, each with a 6-character ref; `/recommend KEY` lists one project's. `/recommend ref status`
+  marks one (reviewed, accepted, in-progress, done, rejected or new), as the Findings page does.
+  Findings are L1: APEX only suggests, and marking one records what you decided. Oracle's daily
+  findings engine comes in Stage 5; until then the list holds only findings added some other way.
+- `/weekly` (or `/weekly 14`, 1 to 31 days) counts what happened, from `GET /api/weekly`: per live
+  project the tasks finished (with their titles) and added, notes, handoffs, Forge change requests
+  opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
+  model calls with their cost. Nothing is written and no model is asked.
+- `/build` lists the ideas with their refs. `/build ref` files an `idea.to_spec` request (L2,
+  `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
+  a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
+  short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
+  `/build ref` then shows the spec. A spec the model can't draft (busy, or the GPU held) is tried
+  again each round for 12 hours, then the request ends as failed without counting against
+  `idea.to_spec`. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
+  pipeline in Stage 6.
 
 ## Approvals
 

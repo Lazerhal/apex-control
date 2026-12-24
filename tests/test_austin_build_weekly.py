@@ -1,0 +1,221 @@
+"""Austin's /recommend, /weekly and /build, the weekly numbers (GET /api/weekly), and the idea
+specs /build asks for (src/idea_build.py)."""
+import uuid
+from datetime import timedelta
+
+import pytest
+
+from src import idea_build
+from tests.test_approvals import told  # noqa: F401 (fixture)
+from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
+
+
+async def add_finding(db, project, title="Add a sitemap", severity="medium", status="new",
+                      action=None, age_hours=1):
+    finding_id = uuid.uuid4()
+    await db.execute(
+        """insert into recommendations
+               (id, project_id, type, severity, title, rationale, status, generated_at,
+                suggested_action)
+           values ($1, $2, 'seo', $3, $4, 'why', $5, now() - make_interval(hours => $6), $7)""",
+        finding_id, uuid.UUID(project["id"]), severity, title, status, age_hours, action)
+    return finding_id
+
+
+def ref(item_id) -> str:
+    return str(item_id).replace("-", "")[:6]
+
+
+# ── /recommend ────────────────────────────────────────────────────
+
+async def test_recommend_lists_open_findings_most_severe_first(bot, apx, client, db):
+    assert (await send(bot, "/recommend")).startswith("Open findings: none.\nOracle's daily")
+    ggd = (await client.post("/api/projects", json={"name": "Gear Game", "type": "saas",
+                                                    "key": "GGD"})).json()
+    low = await add_finding(db, apx, "Tidy the footer", severity="low")
+    high = await add_finding(db, ggd, "Fix the broken checkout", severity="high",
+                             action="Roll back the last deploy")
+    await add_finding(db, apx, "Old one", status="done")
+    reply = await send(bot, "/recommend")
+    assert reply.startswith("Open findings (2):\n")
+    assert f"{ref(high)} [high, new] GGD: Fix the broken checkout\nDo: Roll back" in reply
+    assert f"{ref(low)} [low, new] APX: Tidy the footer" in reply
+    assert reply.index(ref(high)) < reply.index(ref(low)) and "Old one" not in reply
+    reply = await send(bot, "/recommend apx")
+    assert reply.startswith("Open findings for APEX Control (1):") and "GGD" not in reply
+    assert "No project with the key ZZZ" in await send(bot, "/recommend ZZZ")
+
+
+async def test_recommend_marks_a_finding_by_its_ref(bot, apx, db):
+    finding = await add_finding(db, apx)
+    assert await send(bot, f"/recommend {ref(finding).upper()} in_progress") == (
+        f"{ref(finding)} marked in-progress: Add a sitemap")
+    assert await db.fetchval("select status from recommendations") == "in-progress"
+    # A closed one can still be found, and opened again
+    await send(bot, f"/recommend {ref(finding)} done")
+    assert await send(bot, f"/recommend {ref(finding)[:4]} new") == (
+        f"{ref(finding)} marked new: Add a sitemap")
+    assert "Usage:" in await send(bot, f"/recommend {ref(finding)} maybe")
+    assert "not a finding ref" in await send(bot, "/recommend xyz done")
+    assert "No finding" in await send(bot, "/recommend ffffff done")
+    assert "Edited messages" in await send(bot, f"/recommend {ref(finding)} done", edited=True)
+    assert await db.fetchval("select status from recommendations") == "new"
+
+
+# ── /weekly ───────────────────────────────────────────────────────
+
+async def test_weekly_counts_the_last_days(bot, apx, client, db):
+    empty = await send(bot, "/weekly")
+    assert empty.startswith("Last 7 days (") and "Nothing changed in any project." in empty
+    path = f"/api/projects/{apx['id']}/tasks"
+    for title in ("Fix the header", "Write tests", "Ship it"):
+        await client.post(path, json={"title": title})
+    tasks = {t["title"]: t["id"] for t in await db.fetch("select id, title from tasks")}
+    await client.patch(f"{path}/{tasks['Ship it']}", json={"status": "done"})
+    await client.post(f"/api/projects/{apx['id']}/notes", json={"content": "a note"})
+    await client.post("/api/ideas", json={"title": "An idea", "raw_description": "Do it"})
+    await add_finding(db, apx)
+    await add_finding(db, apx, "Too old", age_hours=24 * 10)
+    # A project with nothing in the week is left out
+    await client.post("/api/projects", json={"name": "Quiet", "type": "saas", "key": "QQ"})
+    week = (await client.get("/api/weekly")).json()
+    (row,) = week["projects"]
+    assert (row["key"], row["tasks_done"], row["tasks_added"], row["notes"],
+            row["findings_new"]) == ("APX", 1, 3, 1, 1)
+    assert row["tasks_done_titles"] == [{"apex_task_id": "T-003", "title": "Ship it"}]
+    assert week["ideas_logged"] == 1 and week["days"] == 7
+    reply = await send(bot, "/weekly")
+    assert ("APEX Control (APX): 1 task done, 3 tasks added, 1 note, 1 new finding\n"
+            "✓ T-003 Ship it") in reply
+    assert "Ideas logged: 1\nApprovals: 0 approved by you, 0 automatic" in reply
+    assert "Model calls: 0 (0 failed), $0.00" in reply
+    assert (await client.get("/api/weekly", params={"days": 32})).status_code == 422
+    for wrong in ("/weekly 0", "/weekly 32", "/weekly two", "/weekly 7 more"):
+        assert (await send(bot, wrong)).startswith("Usage:"), wrong
+
+
+async def test_weekly_counts_findings_only_in_the_window(client, apx, db):
+    await add_finding(db, apx, "Three days old", age_hours=72)
+    assert (await client.get("/api/weekly", params={"days": 2})).json()["projects"] == []
+    (row,) = (await client.get("/api/weekly", params={"days": 4})).json()["projects"]
+    assert row["findings_new"] == 1
+
+
+# ── /build ────────────────────────────────────────────────────────
+
+class FakeModel:
+    def __init__(self, answer="## Problem\nIt is hard.", fail=None):
+        self.answer, self.fail, self.calls = answer, fail, []
+
+    async def complete(self, system, user, *, task_type, sensitive, **kwargs):
+        self.calls.append((user, task_type, sensitive))
+        if self.fail:
+            from src.llm import ProviderError
+            raise ProviderError(self.fail)
+        return self.answer
+
+
+@pytest.fixture
+async def idea(client):
+    res = await client.post("/api/ideas", json={"title": "Quote tracker",
+                                                "raw_description": "Track machine shop quotes"})
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def sessions():
+    from src.db.session import AsyncSessionLocal
+    return AsyncSessionLocal
+
+
+async def test_build_lists_ideas_and_files_a_spec_request(bot, idea, client, db, told):
+    assert (await send(bot, "/build")).startswith(
+        f"Ideas (1), newest first:\n{ref(idea['id'])} [new] Quote tracker")
+    reply = await send(bot, f"/build {ref(idea['id'])}")
+    assert reply.startswith("A-") and " filed (L2): draft a build spec for Quote tracker" in reply
+    key = reply.split()[0]
+    req = await db.fetchrow("select type, level, status, proposed_action from approval_requests")
+    assert (req["type"], req["level"], req["status"]) == ("idea.to_spec", "L2", "pending")
+    assert f'"idea_id": "{idea["id"]}"' in req["proposed_action"]
+    # Asked again while it waits: no second request
+    assert f"waits for your OK: /approve {key}" in await send(bot, f"/build {ref(idea['id'])}")
+    assert await db.fetchval("select count(*) from approval_requests") == 1
+    assert "Edited messages" in await send(bot, f"/build {ref(idea['id'])}", edited=True)
+    assert "No idea" in await send(bot, "/build abcdef")
+
+
+async def test_an_approved_spec_is_drafted_kept_and_shown(bot, idea, client, db, told):
+    key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
+    model = FakeModel()
+    # Not approved yet: nothing is drafted
+    await idea_build.draft_specs(sessions(), model)
+    assert model.calls == []
+    assert (await client.post(f"/api/approvals/{key}/approve")).status_code == 200
+    await idea_build.draft_specs(sessions(), model)
+    (call,) = model.calls
+    assert call[1:] == ("idea.spec", True) and "Track machine shop quotes" in call[0]
+    row = await db.fetchrow("select status, structured_description from ideas")
+    assert tuple(row) == ("spec_ready", "## Problem\nIt is hard.")
+    assert await db.fetchval("select outcome from approval_requests") == "ok"
+    assert any(m.startswith(f"Spec ready for the idea {ref(idea['id'])}") for m in told)
+    assert (await client.get("/api/weekly")).json()["approvals"]["approved"] == 1
+    reply = await send(bot, f"/build {ref(idea['id'])}")
+    assert reply.startswith("Build spec for Quote tracker") and "It is hard." in reply
+    assert "Stage 6" in reply
+    # Done once: another round asks nothing
+    await idea_build.draft_specs(sessions(), model)
+    assert len(model.calls) == 1
+    res = await client.post(f"/api/ideas/{idea['id']}/build")
+    assert res.status_code == 409 and "spec is ready" in res.json()["detail"]
+
+
+async def test_a_spec_the_model_cannot_draft_waits_then_ends_uncounted(bot, idea, client, db,
+                                                                       told):
+    key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
+    await client.post(f"/api/approvals/{key}/approve")
+    model = FakeModel(fail="local timed out")
+    await idea_build.draft_specs(sessions(), model)
+    assert await db.fetchval("select outcome from approval_requests") is None
+    assert "being drafted" in (await client.post(f"/api/ideas/{idea['id']}/build")).json()["detail"]
+    await db.execute("update approval_requests set responded_at = now() - $1::interval",
+                     timedelta(hours=idea_build.DRAFT_FOR_HOURS + 1))
+    await idea_build.draft_specs(sessions(), model)
+    row = await db.fetchrow("select outcome, outcome_by from approval_requests")
+    assert row["outcome"] == "failed" and row["outcome_by"].startswith("idea-specs")
+    # Not counted: idea.to_spec keeps its level
+    level = (await client.get("/api/approvals/levels")).json()
+    assert {t["type"]: t["level"] for t in level}.get("idea.to_spec", "L2") == "L2"
+    assert any("no spec drafted" in m for m in told)
+    assert await db.fetchval("select status from ideas") == "new"
+
+
+async def test_no_spec_is_drafted_while_apex_is_paused(bot, idea, client, told):
+    key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
+    await client.post(f"/api/approvals/{key}/approve")
+    assert (await client.post("/api/control/pause")).status_code == 200
+    model = FakeModel()
+    await idea_build.draft_specs(sessions(), model)
+    assert model.calls == []
+
+
+async def test_a_deleted_idea_ends_its_request(bot, idea, client, db, told):
+    key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
+    await client.post(f"/api/approvals/{key}/approve")
+    await db.execute("update ideas set deleted_at = now()")
+    await idea_build.draft_specs(sessions(), FakeModel())
+    assert await db.fetchval("select outcome from approval_requests") == "failed"
+    assert (await client.post(f"/api/ideas/{idea['id']}/build")).status_code == 404
+
+
+def test_the_new_commands_are_in_the_bot_and_botfather_s_list():
+    from src.telegram_bot import bot as module
+    readme = open("README.md", encoding="utf-8").read()
+    for name in ("recommend", "weekly", "build"):
+        assert name in module.COMMANDS
+        assert f"\n{name} - " in readme
+
+
+def test_the_idea_specs_job_is_scheduled():
+    from src.scheduler.jobs import JOBS
+    (job,) = [j for j in JOBS if j.id == "idea-specs"]
+    assert job.run.__name__ == "idea_specs"

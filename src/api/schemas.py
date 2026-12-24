@@ -296,8 +296,17 @@ class IdeaResponse(BaseModel):
     status: str
     source: str
     created_at: datetime
+    # The build spec drafted after /build (src/idea_build.py), once there is one
+    structured_description: Optional[str] = None
     class Config:
         from_attributes = True
+
+class IdeaBuildFiled(BaseModel):
+    """The spec request /build filed for an idea (idea.to_spec), and the idea's short ref."""
+    key: str
+    level: str
+    status: str
+    idea_ref: str
 
 class EventCreate(RequestModel):
     kind: str = Field(min_length=1, max_length=50)

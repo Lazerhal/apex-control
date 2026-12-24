@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from src import approval_rules, approvals, idea_build
+from src.api.routers.approvals import owner
+from src.auth import get_current_user_or_bot
 from src.db.session import get_db
 from src.db.models import Idea
-from src.api.schemas import IdeaCreate, IdeaResponse, SafeText
+from src.api.schemas import IdeaBuildFiled, IdeaCreate, IdeaResponse, SafeText
 from src.events import emit
 import uuid
 
@@ -34,3 +37,29 @@ async def get_idea(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     if not idea:
         raise HTTPException(status_code=404, detail="Idea not found")
     return idea
+
+
+@router.post("/{idea_id}/build", response_model=IdeaBuildFiled, status_code=status.HTTP_201_CREATED)
+async def build_idea(idea_id: uuid.UUID, request: Request,
+                     user: dict = Depends(get_current_user_or_bot),
+                     db: AsyncSession = Depends(get_db)):
+    """/build: files the idea's spec request (idea.to_spec, L2: Hunter approves it); the
+    idea-specs job drafts the spec on the local model once it is approved (src/idea_build.py).
+    409 when the idea has a spec, or a request for one waits or is under way."""
+    result = await db.execute(select(Idea).where(Idea.id == idea_id, Idea.deleted_at.is_(None))
+                              .with_for_update())
+    idea = result.scalar_one_or_none()
+    if not idea:
+        raise HTTPException(status_code=404, detail="Idea not found")
+    try:
+        owner(request, user)
+        automatic, who = True, "hunter"
+    except HTTPException:
+        # Anyone else's request waits for Hunter's OK whatever its level
+        automatic, who = user.get("type") == "bot", str(user.get("sub") or "unknown")[:100]
+    try:
+        req = await idea_build.request_spec(db, idea, requested_by=who, automatic=automatic)
+    except (idea_build.BuildRefused, approvals.Refused) as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
+    return IdeaBuildFiled(key=approval_rules.key(req.number), level=req.level, status=req.status,
+                          idea_ref=idea_build.ref(idea_id))
