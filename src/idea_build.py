@@ -71,11 +71,12 @@ class BuildRefused(Exception):
 async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest | None:
     """The idea's spec request that is still waiting for Hunter, or approved and not done."""
     waiting = ApprovalRequest.status.in_(tuple(rules.OPEN))
-    # An approved L1 request was a suggestion only: APEX never drafts it, so it is not under way
-    not_done = ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
-                & (ApprovalRequest.level != "L1"))
+    not_done = (ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
     query = (select(ApprovalRequest)
-             .where(ApprovalRequest.type == KIND, waiting | not_done,
+             # An L1 request is a suggestion only, waiting or approved: APEX never drafts it, so
+             # it holds up no new request (after /promote idea.to_spec)
+             .where(ApprovalRequest.type == KIND, ApprovalRequest.level != "L1",
+                    waiting | not_done,
                     ApprovalRequest.proposed_action["idea_id"].astext == str(idea_id))
              .order_by(ApprovalRequest.created_at.desc()).limit(1))
     return (await db.execute(query)).scalar_one_or_none()
@@ -171,13 +172,15 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         title, raw = idea.title, idea.raw_description
         await db.commit()  # no lock held while the model works
     try:
-        spec = (await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
-                                     sensitive=True)).strip()
+        answer = await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
+                                      sensitive=True)
+        # Postgres takes no NUL in text
+        spec = (answer or "").replace("\x00", "").strip()
         problem = None if spec else "the model gave an empty answer"
     except GpuHeldError:
         return "held"  # not a try: the GPU is Hunter's for now
     except ProviderError as e:
-        spec, problem = "", str(e)
+        spec, problem = "", str(e) or "the model gave no answer"
     async with session_factory() as db:
         req = await _locked(db, request_id)
         if req is None:

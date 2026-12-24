@@ -31,9 +31,10 @@ async def test_recommend_lists_open_findings_most_severe_first(bot, apx, client,
     assert (await send(bot, "/recommend")).startswith("Open findings: none.\nOracle's daily")
     ggd = (await client.post("/api/projects", json={"name": "Gear Game", "type": "saas",
                                                     "key": "GGD"})).json()
-    low = await add_finding(db, apx, "Tidy the footer", severity="low")
+    # The high one is older: newest first would list the low one first
     high = await add_finding(db, ggd, "Fix the broken checkout", severity="high",
-                             action="Roll back the last deploy")
+                             action="Roll back the last deploy", age_hours=5)
+    low = await add_finding(db, apx, "Tidy the footer", severity="low")
     await add_finding(db, apx, "Old one", status="done")
     reply = await send(bot, "/recommend")
     assert reply.startswith("Open findings (2):\n")
@@ -108,7 +109,7 @@ class FakeModel:
 
     async def complete(self, system, user, *, task_type, sensitive, **kwargs):
         self.calls.append((user, task_type, sensitive))
-        if self.fail:
+        if self.fail is not None:
             from src.llm import ProviderError
             raise ProviderError(self.fail)
         return self.answer
@@ -292,8 +293,11 @@ async def test_an_l1_spec_request_does_not_block_the_idea(bot, idea, client, db,
     model = FakeModel()
     await idea_build.draft_specs(sessions(), model)
     assert model.calls == []
+    # A pending L1 one doesn't hold up the next either
     res = await client.post(f"/api/ideas/{idea['id']}/build")
     assert res.status_code == 201 and res.json()["level"] == "L1"
+    res = await client.post(f"/api/ideas/{idea['id']}/build")
+    assert res.status_code == 201
 
 
 async def test_only_hunter_s_own_spec_request_is_approved_at_once(bot, idea, client, db, anon):
@@ -305,3 +309,18 @@ async def test_only_hunter_s_own_spec_request_is_approved_at_once(bot, idea, cli
     await db.execute("update approval_requests set status = 'cancelled'")
     res = await client.post(f"/api/ideas/{idea['id']}/build")
     assert (res.status_code, res.json()["status"]) == (201, "approved")
+
+
+@pytest.mark.parametrize("answer, fail", [("\x00 \n", None), ("", None), (None, "")])
+async def test_a_blank_answer_is_a_failed_try(bot, idea, client, db, told, answer, fail):
+    await approved_build(bot, client, idea)
+    await idea_build.draft_specs(sessions(), FakeModel(answer=answer, fail=fail))
+    row = await db.fetchrow("select status, structured_description from ideas")
+    assert tuple(row) == ("new", None)
+    assert await db.fetchval("select proposed_action->>'tries' from approval_requests") == "1"
+
+
+async def test_a_nul_in_the_spec_is_dropped(bot, idea, client, db, told):
+    await approved_build(bot, client, idea)
+    await idea_build.draft_specs(sessions(), FakeModel(answer="## Problem\x00\nHard."))
+    assert await db.fetchval("select structured_description from ideas") == "## Problem\nHard."
