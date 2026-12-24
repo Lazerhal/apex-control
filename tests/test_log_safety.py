@@ -138,6 +138,9 @@ JWT = "eyJhbGciOiJIUzI1NiJ9" + "a" * 20 + ".eyJzdWIiOiIxIn0.c2lnbmF0dXJlc2lnbmF0
     ("TUNNEL_TOKEN = abc123", "TUNNEL_TOKEN = [redacted]"),
     (f"auth failed for {JWT}, retrying", "auth failed for [redacted], retrying"),
     (f"GET /verify/{JWT}?next=/", "GET /verify/[redacted]?next=/"),
+    # A short header ({"alg":"HS256"}, 20 characters) and a short payload
+    ("GET /verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln ok", "GET /verify/[redacted] ok"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.", "[redacted]"),
     (f"https://example.test/auth/{TUNNEL}", "https://example.test/auth/[redacted]"),
     (f"{TUNNEL} and {BOT}", "[redacted] and 123456789:[redacted]"),
 ])

@@ -277,9 +277,12 @@ argument to a command.
 Next time, only steps 2 to 5 are needed (the drop-in is already in place): rotate, save to
 Bitwarden, the `sudo -v`, `read` and `sudo tee` lines, then `sudo systemctl restart cloudflared`
 and the checks. With the older-cloudflared drop-in, the file is `/etc/cloudflared/tunnel.env`
-and its one line is `TUNNEL_TOKEN=<token>`: write it with
-`sudo tee /etc/cloudflared/tunnel.env >/dev/null <<<"TUNNEL_TOKEN=$TOKEN"` in place of the
-`tunnel.token` line.
+and its one line is `TUNNEL_TOKEN=<token>`. Create it root-only first, then write it, in place of
+the two `tunnel.token` lines (`install` and `tee`), and check it the same way:
+
+    sudo install -m 600 -o root -g root /dev/null /etc/cloudflared/tunnel.env
+    sudo tee /etc/cloudflared/tunnel.env >/dev/null <<<"TUNNEL_TOKEN=$TOKEN"; unset TOKEN
+    sudo stat -c '%U %G %a' /etc/cloudflared/tunnel.env       # root root 600
 
 ## Telegram commands (BotFather `/setcommands`)
 

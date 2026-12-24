@@ -525,6 +525,15 @@ def test_redact_hides_a_cloudflare_tunnel_token_whole():
     assert out == "cloudflared tunnel run --token [redacted]\nTUNNEL_TOKEN=[redacted]\nfound [redacted]"
 
 
+@pytest.mark.parametrize("text", [
+    '{"password": "eyJ' + "a" * 35 + ':hunter22"}', "password=eyJ" + "a" * 35 + "!hunter22",
+    "password: eyJ" + "a" * 35 + ":hunter22", "token=eyJ" + "a" * 35 + "/hunter22",
+])
+def test_redact_hides_a_secret_field_whole_when_it_starts_like_a_token(text):
+    from src.forge_worker.runner import redact
+    assert "hunter22" not in redact(text) and "hunter22" not in redact(redact(text))
+
+
 async def test_failure_logs_are_redacted(client, apx, worker, fakes, caplog):
     caplog.set_level(logging.INFO, logger="src.forge_worker")
     token = "ghp_" + "Z" * 36
