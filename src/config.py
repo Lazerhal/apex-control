@@ -103,6 +103,23 @@ class Settings(BaseSettings):
     apex_timezone: str = "America/Chicago"
     # When Austin sends the morning brief, as HH:MM in APEX_TIMEZONE. Empty: no brief
     morning_brief_time: str = ""
+    # Plain-language requests (src/telegram_bot/plain.py): a message that is not a command but
+    # reads as one ("what's on my calendar", "add a task to APX: ...") is handled as that command.
+    # One that changes something is shown first and done only after the owner says yes. false:
+    # every such message goes to Hermes, as before
+    plain_language: bool = True
+    # When Austin's own rules find no command in a message that looks like a request, ask the local
+    # model ("local" in LiteLLM, on this PC) which one it is. false: rules only
+    plain_language_model: bool = True
+    # Voice memos (src/voice.py): faster-whisper on this PC, from requirements-voice.txt. The model
+    # by faster-whisper's name (or a folder holding one). auto: the GPU when it has
+    # VOICE_GPU_FREE_GB free, else the processor; cuda or cpu: only that one (cuda still falls
+    # back to the processor if the card fails)
+    voice_model: str = "large-v3-turbo"
+    voice_device: Literal["auto", "cuda", "cpu"] = "auto"
+    voice_gpu_free_gb: float = Field(2.0, ge=0, le=64)
+    # The memo's language as a code (en). Empty: worked out from each memo
+    voice_language: str = "en"
     # Grok reviews of new PR commits, every 15 minutes (src/grok_auto_review.py). At most this many
     # a day, hand runs included; 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True

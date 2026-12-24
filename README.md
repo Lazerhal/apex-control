@@ -115,13 +115,83 @@ scripts/google_auth.py at the keyboard".
 
 With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sends the owner a
 brief each day at that time. It holds today's calendar events, the emails from the last 24
-hours (sender and subject only, out of the 10 newest), what APEX did automatically (L4
-approvals) in the last day with how to undo each where it can be, open and critical tasks, new
-ideas, and each project's documents score. Empty (the default) means no brief. If the calendar, the email
-or the API cannot be read, that part is one line and the rest still comes. A network error from
+hours (sender and subject only, out of the 10 newest), what needs attention (open machine
+alerts, CI failing on a project's default branch, a GitHub read that fails or is out of date,
+approval requests waiting for you), what APEX did automatically (L4 approvals) in the last day
+with how to undo each where it can be, Forge's change requests that are open or ended since
+yesterday, each project's open pull requests with their CI (as the GitHub ingestor last read
+them), open and critical tasks, new ideas, and each project's documents score. It only reads
+the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/approvals`,
+`/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it at once.
+Empty (the default) means no brief at the set time; `/brief` still works. If the calendar, the
+email or any part from the API cannot be read, that part is one line and the rest still comes. A network error from
 Telegram is tried 3 times, 5 minutes apart (or as long as Telegram asks); a refusal such as a
 blocked bot is not tried again. If the PC was asleep and the brief is more than 3 hours late, that
 day's brief is skipped. The bot reads the setting at start: restart `apex-bot` after changing it.
+
+### Plain-language requests
+
+A message that is not a command but reads as one is handled as that command
+(`src/telegram_bot/plain.py`): "what's on my calendar" runs `/today`, "how's APX doing" runs
+`/project APX`, "add a task to APX: fix the login page" is `/task APX fix the login page`. A
+project can be named by its key, its name ("gear game daily"), or its key spelled out ("A P X").
+
+- **Only reads** (`/status`, `/projects`, `/project`, `/summary`, `/missing`, `/task KEY`,
+  `/note KEY`, `/costs`, `/today`, `/inbox`, `/approvals`, `/brief`, `/gpu`, `/mode`, `/ups`,
+  `/forge status`): Austin says which command (`→ /today`) and runs it.
+- **Changes something** (`/task`, `/note`, `/idea`, `/forge`, `/scout`, `/mode <mode>`, `/gpu
+  gaming|using|clear`, `/pause`, `/resume`, `/shutdown`, `/reboot`, `/new`): Austin shows the
+  command and does it only when you type `yes` (or `no` to drop it) within 5 minutes. Any other
+  message drops it. The command then runs through its own handler, exactly as if you had typed
+  it, with its own checks and approval levels: `/shutdown` still files its L3 request, which
+  still needs `/approve` and `/confirm`.
+- **Never from plain words:** `/approve`, `/reject`, `/confirm` and `/promote`. A misheard
+  number would decide the wrong request, so Austin asks you to type them.
+- **A part missing** ("add a task: buy coolant"): Austin asks which project, and a reply of just
+  its key (or its name) finishes the request, which then waits for your yes like any other.
+
+Only a typed `yes` or `no` answers (punctuation aside: "Yes," counts), and only one sent after the
+question: a yes that was already on its way while a memo or the local model was worked out does
+not answer the new question. Any command you send drops a request waiting for a yes.
+
+Everything else goes to Hermes, as before. When the rules find nothing but the message starts
+like a request ("jot", "remind", "add", ...) or names a project, Austin first asks the local
+model (`local` in LiteLLM, on this PC, as an interactive GPU job: `POST /api/austin/understand`,
+logged as `austin.understand` in `model_runs`, without the text). Its answer is checked by the
+same rules and always shown first, even a command that only reads; an answer that is not one good
+command goes to Hermes. A project whose name is one of the rules' own words ("Status") is named
+by its key. `PLAIN_LANGUAGE_MODEL=false` keeps it to the rules;
+`PLAIN_LANGUAGE=false` sends every message that is not a command to Hermes, as before.
+
+### Voice memos
+
+Send Austin a voice memo (up to 5 minutes; an audio file or a forwarded track is not a memo and is
+ignored; a memo whose length can't be read is refused before it is opened) and it replies with
+what it heard ("Heard: ..."), then
+handles the words like a typed message: a request as above, anything else to Hermes. A spoken
+"yes" never confirms anything: only a typed one does. The words are worked out on this PC by
+faster-whisper (`POST /api/austin/transcribe`, `src/voice.py`); nothing is sent to an outside
+service, the audio goes to the worker through a pipe and is never written to disk, and the words
+are not stored (a `hermes.transcribe` row in `model_runs`, without them).
+
+faster-whisper runs in a process of its own (`src/voice_worker.py`), one per step, so a step that
+hangs is killed (fetching the model: 30 minutes; a memo: 10) and its card memory goes with it.
+The model's weights are fetched first, outside any GPU turn. Then the memo waits for its turn with
+the GPU broker as an interactive job and runs on the card when it has `VOICE_GPU_FREE_GB` (2) free
+next to what Ollama keeps loaded; otherwise, while you are gaming (`/gpu gaming`), or if the card
+fails (no CUDA libraries, out of memory, too slow), it runs on the processor, which is slower.
+
+It needs faster-whisper, which is not in `requirements.txt`:
+
+```
+pip install -r requirements-voice.txt
+```
+
+then restart `apex-api`. The first memo downloads the model (`VOICE_MODEL`, default
+`large-v3-turbo`, about 1.6 GB) from Hugging Face once; later memos read it from the cache. For
+the GPU, faster-whisper also needs NVIDIA's cuBLAS and cuDNN 9 for CUDA 12 (see faster-whisper's
+README); without them memos still work, on the processor. Settings: `VOICE_DEVICE` (`auto`,
+`cuda` or `cpu`), `VOICE_LANGUAGE` (`en`; empty to work it out from each memo).
 
 ## Logs and secrets
 
@@ -166,6 +236,7 @@ scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
 inbox - The 10 newest emails
+brief - The morning brief now
 help - Show the command list
 ```
 
@@ -323,9 +394,9 @@ from a shell has a queue of its own, but sees the same holds and checks memory t
 `GPU_BROKER=false` in `.env` turns the broker off: local calls then run at once, as before.
 
 `infra/hermes` runs Hermes Agent on `127.0.0.1:8642`, a local assistant in a sandbox: it can reach the
-model router and nothing else. Austin passes every message that is not a command on to it, over
-`POST /api/hermes/chat`, in one ongoing conversation until `/new`. That needs `HERMES_API_KEY` in
-APEX's `.env`, the same key as in `infra/hermes/.env`. Each question is a `hermes.chat` row in
+model router and nothing else. Austin passes every message that is not a command or a
+plain-language request (see above) on to it, over `POST /api/hermes/chat`, in one ongoing
+conversation until `/new`. That needs `HERMES_API_KEY` in APEX's `.env`, the same key as in `infra/hermes/.env`. Each question is a `hermes.chat` row in
 `model_runs`. What was said is only kept by Telegram and by Hermes, not in APEX's database or logs
 (except for the first word, see above). The supervisor reports when Hermes is down.
 

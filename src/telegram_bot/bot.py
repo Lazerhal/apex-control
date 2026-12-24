@@ -14,6 +14,7 @@ from telegram.ext import (
     ContextTypes, filters
 )
 from src import approval_rules, log_safety
+from src.telegram_bot import plain
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 
@@ -49,6 +50,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "APEX Control Bot online.\n\n"
         "Any message that is not a command goes to Hermes, the local assistant. What you say to it "
         "stays on your PC (and in this chat).\n\n"
+        "Plain words work too (\"what's on my calendar\", \"add a task to APX: ...\"), and so do "
+        "voice memos, turned into words on your PC. I run what only reads; anything that changes "
+        "something I show you first, and do it when you type yes.\n\n"
         "Commands:\n"
         "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
@@ -88,6 +92,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
         "/inbox — the 10 newest emails (read-only)\n"
+        "/brief — the morning brief now\n"
         "/help — show this message"
     )
 
@@ -1746,11 +1751,17 @@ async def ask_hermes(update: Update, text: str):
 
 @owner_only
 async def chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """A message that is not a command."""
+    """A message that is not a command: a plain-language request (src/telegram_bot/plain.py), the
+    owner's yes or no to one, or a message for Hermes."""
     _, text = split_invisible_prefix(update.effective_message.text or "")
-    if text:
-        async with hermes_turn:
-            await ask_hermes(update, text)
+    if not text:
+        return
+    async with hermes_turn:  # in the order they came in
+        handled, command = await answer_pending(update, text)
+        if not handled:
+            command = await handle_plain(update, text)
+    if command:  # outside the turn: /new and others take it themselves
+        await run_as_typed(update, context, command)
 
 
 @owner_only
@@ -1767,6 +1778,313 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await ask_hermes(update, parts[1])
         else:
             await message.reply_text("New conversation. Hermes still has the notes it made earlier.")
+
+
+# ── Plain-language requests and voice memos ───────────────────────
+# A message that reads as a command is handled as that command (plain.py says which). One that
+# only reads runs at once; one that changes something is shown, and runs only after the owner
+# types "yes", through the command's own handler: its checks and approvals are the same as typed.
+# Voice memos are turned into words on this PC (POST /api/austin/transcribe), shown, then
+# handled the same way. A spoken "yes" never confirms anything: only a typed one does.
+
+PENDING_SECONDS = 300
+# Only the words the question names: "ok" or "sure" must never run /shutdown
+YES_WORDS = frozenset({"yes"})
+NO_WORDS = frozenset({"no"})
+EARLY_KEY_REPLY = ("That came before my question, so I did nothing with it. The question is still "
+                   "open: send just the project's key, or no.")
+EARLY_YES_REPLY = ("That came before my question, so I did nothing. The question is still open: "
+                   "send yes to do it, or no.")
+PENDING_REPLY = "I read that as:\n{command}\n\nSend yes to do it, or no."
+UNDERSTAND_TIMEOUT_SECONDS = 150
+# The API's worst case: fetching the model the first time, an earlier memo, the GPU wait, then the
+# memo on the card and again on the processor (src/voice.py)
+VOICE_TIMEOUT_SECONDS = 4600
+VOICE_MAX_SECONDS = 300
+HEARD_CHARS = 4000  # all the worker gives back (src/voice_worker.py): what is shown is what is used
+
+
+class Pending:
+    """The one request waiting for the owner: a command waiting for a yes, or (needs_key) a
+    command waiting for its project's key, with {key} where it goes. asked_in: the id of the
+    message that asked, so only an answer sent after it counts (message ids in a chat only go
+    up)."""
+
+    def __init__(self, command: str, asked_at: float, asked_in: int, needs_key: bool = False,
+                 asked_on: datetime | None = None, asked_for: int | None = None):
+        self.command, self.asked_at, self.asked_in = command, asked_at, asked_in
+        # The id of the owner's message that made the request: a command sent after it (even
+        # one handled while the question was being sent) means the owner moved on
+        self.asked_for = asked_for
+        self.needs_key = needs_key
+        self.asked_on = asked_on  # Telegram's time for the question, when it gave one
+
+
+def _too_late(update: Update, waiting: Pending) -> bool:
+    """Whether the answer came more than PENDING_SECONDS after the question, by the times
+    Telegram gave both messages: an answer that waited behind a voice memo is not late for it."""
+    sent_on = getattr(update.effective_message, "date", None)
+    if isinstance(sent_on, datetime) and isinstance(waiting.asked_on, datetime):
+        return (sent_on - waiting.asked_on).total_seconds() > PENDING_SECONDS
+    return _monotonic() - waiting.asked_at > PENDING_SECONDS
+
+
+def answer_word(text: str) -> str:
+    """The message as one plain word: "Yes!" and "yes," are "yes"."""
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+
+
+pending: Pending | None = None
+
+
+def _monotonic() -> float:
+    import time as _time
+    return _time.monotonic()
+
+
+async def run_as_typed(update: Update, context: ContextTypes.DEFAULT_TYPE, command: str) -> None:
+    """Runs a command through its own handler, exactly as if the owner had typed it."""
+    name = command[1:].split(maxsplit=1)[0].lower()
+    entry = COMMANDS.get(name)
+    if entry is None:
+        await update.effective_message.reply_text(f"Austin has no /{name} command.")
+        return
+    logger.info("Plain-language request handled as /%s", name)
+    context.args = command.split()[1:]
+    await entry[0](_RetypedUpdate(update, command), context)
+
+
+async def answer_pending(update: Update, text: str) -> tuple[bool, str | None]:
+    """(whether the text was the owner's yes or no to the command waiting for it, the command to
+    run now). Any other message drops the waiting command: an old yes must never run something
+    asked about before it."""
+    global pending
+    waiting, pending = pending, None
+    if waiting is None:
+        return False, None
+    if moved_on(waiting):
+        return False, None
+    if waiting.needs_key:
+        return await answer_key(update, text, waiting), None
+    word = answer_word(text)
+    if word not in YES_WORDS | NO_WORDS:
+        return False, None
+    sent_in = getattr(update.effective_message, "message_id", None)
+    if not isinstance(sent_in, int) or sent_in <= waiting.asked_in:
+        # Sent before the question (it waited while the question was worked out): it answers
+        # an older one, never this one. The question stays open
+        pending = waiting
+        await update.effective_message.reply_text(EARLY_YES_REPLY)
+        return True, None
+    if _too_late(update, waiting):
+        await update.effective_message.reply_text(
+            f"That was more than {PENDING_SECONDS // 60} minutes ago, so I did nothing. "
+            f"Send the request again, or the command:\n{waiting.command}")
+        return True, None
+    if word in NO_WORDS:
+        await update.effective_message.reply_text("OK, nothing done.")
+        return True, None
+    return True, waiting.command
+
+
+def _sent_after(update: Update, waiting: Pending) -> bool:
+    sent_in = getattr(update.effective_message, "message_id", None)
+    return isinstance(sent_in, int) and sent_in > waiting.asked_in
+
+
+async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
+    """Whether the text answered "which project?": a project's key (then the finished command
+    is asked about like any other, and still waits for a yes) or no. Anything else is a new
+    message, and the question is dropped. A message sent before the question leaves it open."""
+    global pending
+    if not _sent_after(update, waiting):
+        # Sent before the question: never its answer, and not run either (it may be the key)
+        pending = waiting
+        await update.effective_message.reply_text(EARLY_KEY_REPLY)
+        return True
+    if _too_late(update, waiting):
+        await update.effective_message.reply_text(
+            f"That was more than {PENDING_SECONDS // 60} minutes after my question, so I did "
+            f"nothing. Send the whole request again.")
+        return True
+    if answer_word(text) in NO_WORDS:
+        await update.effective_message.reply_text("OK, nothing done.")
+        return True
+    keys, aliases = await project_names()
+    if not keys:  # the projects could not be read: the question stays open
+        pending = waiting
+        await update.effective_message.reply_text(
+            "I couldn't read the projects just now, so I did nothing. The question is still open: "
+            "send the key again in a moment, or no.")
+        return True
+    key = plain.key_answer(text, keys, aliases)
+    if key is None:
+        return False
+    await ask_first(update.effective_message, waiting.command.format(key=key))
+    return True
+
+
+async def ask_first(message, command: str, needs_key: bool = False, question: str = "") -> None:
+    """Shows the question, then arms the waiting request with the question's own id: an answer
+    sent before it never counts."""
+    global pending
+    asked = None
+    # Shown whole, in as many pieces as Telegram needs; an answer counts after the last one
+    for piece in split_message(question or PENDING_REPLY.format(command=command)):
+        asked = await message.reply_text(piece)
+    asked_in = getattr(asked, "message_id", None)
+    if not isinstance(asked_in, int):
+        asked_in = getattr(message, "message_id", None)
+    if isinstance(asked_in, int):
+        asked_on = getattr(asked, "date", None)
+        asked_for = getattr(message, "message_id", None)
+        pending = Pending(command, _monotonic(), asked_in, needs_key,
+                          asked_on if isinstance(asked_on, datetime) else None,
+                          asked_for if isinstance(asked_for, int) else None)
+    else:
+        logger.warning("Plain language: no message id to tie an answer to, nothing waits for one")
+
+
+async def project_names() -> tuple[frozenset[str], dict[str, str]]:
+    """The projects' keys and their other names, or none if the API can't be read (then only
+    the requests that need no project are understood)."""
+    try:
+        projects = await api_json("GET", "/api/projects", "fetch the projects")
+    except Exception as e:
+        logger.warning("Plain language: could not read the projects (%s)", type(e).__name__)
+        return frozenset(), {}
+    keys = frozenset(p["key"] for p in projects if p.get("key"))
+    return keys, plain.aliases_for(projects)
+
+
+async def ask_model(text: str, keys: frozenset[str]) -> "plain.Understood | None":
+    """The local model's reading of a message the rules found nothing in, checked by the same
+    rules. None: a message for Hermes (also when the model can't be asked)."""
+    import httpx
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/austin/understand", headers=_api_headers(),
+                                    json={"text": text[:2000], "keys": sorted(keys),
+                                          "commands": sorted(COMMANDS)},
+                                    timeout=UNDERSTAND_TIMEOUT_SECONDS)
+        if res.status_code >= 400:
+            logger.warning("Plain language: the local model gave no answer (%s)", res.status_code)
+            return None
+        body = res.json()
+    except Exception as e:
+        logger.warning("Plain language: could not ask the local model (%s)", type(e).__name__)
+        return None
+    if body.get("kind") == "unclear" and body.get("question"):
+        # Not tied to a waiting request: the answer has to come as a whole new request
+        return plain.Understood(plain.UNCLEAR, reply=one_line(body["question"], 300)
+                                + " (Send the whole request again with the answer.)")
+    if body.get("kind") == "command":
+        found = plain.check_command(str(body.get("command") or ""), keys, frozenset(COMMANDS))
+        # What the model made of it is always shown first, even a command that only reads
+        if found is not None and found.kind == plain.RUN:
+            return plain.Understood(plain.ASK, found.command)
+        return found
+    return None
+
+
+async def handle_plain(update: Update, text: str) -> str | None:
+    """A message, typed or spoken, that is not a command: ask, refuse, ask back or Hermes, or the
+    command to run now (one that only reads)."""
+    message = update.effective_message
+    found = None
+    if settings.plain_language:
+        keys, aliases = await project_names()
+        found = plain.understand(text, keys, frozenset(COMMANDS), aliases)
+        if (found is None and settings.plain_language_model
+                and plain.looks_like_request(text, keys, aliases)):
+            found = await ask_model(plain.with_keys(text, aliases), keys)
+    if found is None:
+        await ask_hermes(update, text)
+    elif found.kind == plain.RUN:
+        await message.reply_text(f"→ {found.command}")
+        return found.command
+    elif found.kind == plain.ASK:
+        await ask_first(message, found.command)
+    elif found.needs_key:  # UNCLEAR, only the project missing: a reply of just its key will do
+        await ask_first(message, found.needs_key, needs_key=True, question=found.reply)
+    else:  # REFUSE or UNCLEAR
+        await message.reply_text(found.reply)
+    return None
+
+
+@owner_only
+async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A voice memo: its words are worked out on this PC, shown, then handled as a typed
+    message would be (but a spoken yes confirms nothing)."""
+    global pending
+    message = update.effective_message
+    memo = message.voice  # voice memos only: a forwarded track or audio file is not a request
+    if memo is None:
+        return
+    if not isinstance(memo.duration, int):
+        await message.reply_text("I couldn't tell how long that memo is, so I didn't open it. "
+                                 "Try recording it again, or type it.")
+        return
+    if memo.duration > VOICE_MAX_SECONDS:
+        await message.reply_text(f"That memo is longer than {VOICE_MAX_SECONDS // 60} minutes. "
+                                 "Send a shorter one, or type it.")
+        return
+    command = None
+    # The words first, outside the turn: a typed yes or message is not held up by a memo
+    typing = asyncio.create_task(show_typing(update.effective_chat))
+    try:
+        text = await transcribe_memo(message, memo)
+    finally:
+        typing.cancel()
+    if text is None:
+        return
+    if not text:
+        await message.reply_text("I couldn't make out any words in that memo.")
+        return
+    async with hermes_turn:
+        await message.reply_text(f"Heard: {one_line(text, HEARD_CHARS)}")
+        # A memo is a new request: whatever waited is dropped, unless the memo is the project's
+        # key that a request asked for. A spoken yes never confirms: only a typed one does
+        waiting, pending = pending, None
+        if (waiting is None or not waiting.needs_key or moved_on(waiting)
+                or not await answer_key(update, text, waiting)):
+            command = await handle_plain(update, text)
+    if command:
+        await run_as_typed(update, context, command)
+
+
+async def transcribe_memo(message, memo) -> str | None:
+    """The memo's words, or None after telling the owner what went wrong."""
+    import httpx
+    try:
+        data = bytes(await (await memo.get_file()).download_as_bytearray())
+    except Exception as e:
+        logger.error("Could not download a voice memo (%s)", type(e).__name__)
+        await message.reply_text("Could not download the memo from Telegram. Try again.")
+        return None
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/austin/transcribe", content=data,
+                                    headers={**_api_headers(),
+                                             "Content-Type": memo.mime_type or "audio/ogg"},
+                                    timeout=VOICE_TIMEOUT_SECONDS)
+    except Exception as e:
+        logger.error("Voice memo request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return None
+    if res.status_code >= 400:
+        await message.reply_text(f"Could not work out the memo's words ({res.status_code}): "
+                                 f"{_detail(res)}")
+        return None
+    return str(res.json().get("text") or "").strip()
+
+
+@owner_only
+async def cmd_brief(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/brief: the morning brief now."""
+    text = await morning_brief_text(datetime.now(local_zone()))
+    for piece in split_message(text):
+        await update.effective_message.reply_text(piece, disable_web_page_preview=True)
 
 
 # ── Google: /today and /inbox ─────────────────────────────────────
@@ -2027,11 +2345,151 @@ async def brief_automatic_lines(now: datetime) -> list[str]:
     return lines
 
 
+# ── The brief across projects: what needs attention, Forge's work and open pull requests ──
+# Each part reads stored data through the API's own lists, and a part that can't be read is one
+# line: the rest of the brief still comes
+
+BRIEF_FORGE_SHOWN = 8
+BRIEF_PRS_SHOWN = 5   # per project
+BRIEF_ALERTS_SHOWN = 5
+FORGE_OPEN = ("queued", "planning", "building", "review", "approved")
+FORGE_WORDS = {"queued": "queued", "planning": "being planned", "building": "building",
+               "review": "waiting for your review", "approved": "approved, not merged yet",
+               "merged": "merged", "failed": "failed", "rejected": "rejected",
+               "cancelled": "cancelled"}
+CI_WORDS = {"success": "CI passing", "failure": "CI failing", "pending": "CI running",
+            "partial": "CI passing so far", "none": "no CI", "unknown": "CI not known"}
+
+
+def _at(iso) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+async def _brief_part(what: str, read):
+    """read()'s lines, or one line saying the part could not be read."""
+    try:
+        return await read()
+    except ApiProblem as e:
+        return [str(e)]
+    except Exception as e:  # an answer in another shape
+        logger.error("Morning brief: unexpected %s answer: %s", what, type(e).__name__)
+        return [f"Could not read the {what} this morning."]
+
+
+async def brief_attention_lines(now: datetime) -> list[str]:
+    """Anything broken or waiting: machine alerts, failing CI on a default branch, a GitHub read
+    that fails, and approval requests waiting for Hunter."""
+    async def alerts():
+        found = await api_json("GET", "/api/machine/alerts", "fetch the machine alerts",
+                               params={"include_ended": "false", "limit": BRIEF_ALERTS_SHOWN + 1})
+        lines = [f"Machine {a['severity']}: {one_line(a['rule'], 50)} on "
+                 f"{one_line(a['sensor'], 60)} ({a['value']:g})"
+                 for a in found[:BRIEF_ALERTS_SHOWN]]
+        if len(found) > BRIEF_ALERTS_SHOWN:
+            lines.append("… and more machine alerts on the dashboard's Machine page")
+        return lines
+
+    async def github():
+        body = await api_json("GET", "/api/integrations", "fetch the GitHub status")
+        lines = []
+        for item in body["projects"]:
+            key, gh = item["project"]["key"] or item["project"]["name"], item["github"]
+            label = one_line(key, 30)
+            if gh["state"] == "error":
+                lines.append(f"{label}: the last GitHub read failed")
+            elif gh["state"] == "stale":
+                lines.append(f"{label}: GitHub not read for a while")
+            elif gh["state"] == "ok" and gh.get("ci") == "failure":
+                branch = one_line(gh.get("default_branch") or "the default branch", 40)
+                lines.append(f"{label}: CI failing on {branch}")
+        return lines
+
+    async def approvals():
+        waiting = await api_json("GET", "/api/approvals", "fetch the approvals",
+                                 params={"status": "open", "limit": 100})
+        if not waiting:
+            return []
+        count = len(waiting) if len(waiting) < 100 else "100+"
+        word = "request is" if len(waiting) == 1 else "requests are"
+        return [f"{count} approval {word} waiting for you: /approvals"]
+
+    lines = [*await _brief_part("machine alerts", alerts), *await _brief_part("GitHub status", github),
+             *await _brief_part("approvals", approvals)]
+    return ["Needs attention:", *(lines or ["Nothing that APEX can see"])]
+
+
+FORGE_ENDED = ("merged", "failed", "rejected", "cancelled")
+FORGE_PAGE = 100  # the API's list gives at most 500; one status rarely has this many
+
+
+async def brief_forge_lines(now: datetime) -> list[str]:
+    """Forge's change requests that are still open, and the ones that ended in the last day.
+    Read one status at a time, so old closed requests never crowd out the open ones."""
+    async def read():
+        since = now.astimezone(timezone.utc) - timedelta(days=1)
+        shown, full = [], False
+        for status in (*FORGE_OPEN, *FORGE_ENDED):
+            params = {"status": status, "limit": FORGE_PAGE}
+            if status in FORGE_ENDED:  # the API filters: a request asked long ago still counts
+                params["ended_since"] = since.isoformat()
+            found = await api_json("GET", "/api/change-requests", "fetch Forge's requests",
+                                   params=params)
+            recent = [cr for cr in found if status in FORGE_OPEN or
+                      ((ended := _at(cr.get("finished_at") or cr.get("updated_at"))) and ended >= since)]
+            shown += recent
+            full = full or len(found) >= FORGE_PAGE
+        if not shown and not full:
+            return ["Forge: nothing open, nothing finished since yesterday"]
+        lines = [f"Forge ({len(shown)}{'+' if full else ''}):"]
+        for cr in shown[:BRIEF_FORGE_SHOWN]:
+            line = f"{cr['key']} {FORGE_WORDS.get(cr['status'], cr['status'])}"
+            if cr.get("pr_number"):
+                line += f", PR #{cr['pr_number']}"
+            lines.append(f"{line}: {one_line(cr['text'], 80)}")
+        if len(shown) > BRIEF_FORGE_SHOWN:
+            lines.append(f"… and {len(shown) - BRIEF_FORGE_SHOWN} more: /forge status")
+        if full:
+            lines.append("There may be more: the dashboard's Forge page lists them all")
+        return lines
+    return await _brief_part("Forge requests", read)
+
+
+async def brief_pr_lines(now: datetime) -> list[str]:
+    """Open pull requests in each project's repo, as Sentinel's GitHub ingestor last read them."""
+    async def read():
+        body = await api_json("GET", "/api/integrations", "fetch the pull requests")
+        lines = []
+        for item in body["projects"]:
+            gh, prs = item["github"], item["github"].get("open_prs") or []
+            if not prs:
+                continue
+            label = one_line(item["project"]["key"] or item["project"]["name"], 30)
+            total = gh.get("open_pr_count") or len(prs)
+            more = "+" if gh.get("open_pr_count_capped") else ""
+            lines.append(f"{label} ({total}{more} open):")
+            for pr in prs[:BRIEF_PRS_SHOWN]:
+                ci = CI_WORDS.get(pr.get("ci")) if pr.get("ci") else None
+                draft = "draft, " if pr.get("draft") else ""
+                tail = f" ({draft}{ci})" if ci else (" (draft)" if draft else "")
+                lines.append(f"#{pr['number']} {one_line(pr['title'], 70)}{tail}")
+            if total > BRIEF_PRS_SHOWN:
+                lines.append(f"… and {total - BRIEF_PRS_SHOWN}{more} more")
+        return ["Pull requests:", *lines] if lines else ["Pull requests: none open"]
+    return await _brief_part("pull requests", read)
+
+
 async def morning_brief_text(now: datetime) -> str:
     title = f"Good morning. {now.strftime('%A, %B')} {now.day}"
     automatic = await brief_automatic_lines(now)
     return "\n".join([title, "", *await brief_google_lines(now),
-                      *(["", *automatic] if automatic else []), "", *await brief_apex_lines()])
+                      "", *await brief_attention_lines(now),
+                      *(["", *automatic] if automatic else []),
+                      "", *await brief_forge_lines(now), "", *await brief_pr_lines(now),
+                      "", *await brief_apex_lines()])
 
 
 def seconds_until(clock_time: str, now: datetime) -> float:
@@ -2136,6 +2594,7 @@ COMMANDS = {
     "new": (cmd_new, False),
     "today": (cmd_today, False),
     "inbox": (cmd_inbox, False),
+    "brief": (cmd_brief, False),
     "help": (cmd_help, True),
     "status": (cmd_status, True),
     "projects": (cmd_projects, True),
@@ -2192,9 +2651,41 @@ def first_word_for_log(text: str | None) -> str | None:
     return ascii(prefix[:LOGGED_WORD_CHARS] + (words[0][:LOGGED_WORD_CHARS] if words else ""))
 
 
+last_command_id: int | None = None  # the newest command message from the owner
+
+
+def moved_on(waiting: Pending) -> bool:
+    """Whether a command came from the owner after the message that made the request: then the
+    request is dropped, also if the command was handled while its question was being sent."""
+    if last_command_id is None:
+        return False
+    after = waiting.asked_for if waiting.asked_for is not None else waiting.asked_in
+    return last_command_id > after
+
+
+async def drop_pending_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A command from the owner, typed or pasted, drops a request waiting for a yes, like any
+    other message: an old yes must never run something after the owner moved on. log_update
+    calls it for every update, before the commands (group -1); it replies to nothing."""
+    global pending, last_command_id
+    user, chat, message = update.effective_user, update.effective_chat, update.message
+    if message is None or not user or user.id != OWNER_ID:
+        return
+    if not chat or chat.id != OWNER_ID or chat.type != "private":
+        return
+    _, text = split_invisible_prefix(message.text or "")
+    if text.startswith("/"):
+        pending = None
+        sent_in = getattr(message, "message_id", None)
+        if isinstance(sent_in, int) and (last_command_id is None or sent_in > last_command_id):
+            last_command_id = sent_in
+
+
 async def log_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Logs every update that reaches the bot, from anyone: its id, the chat type, whether the
-    sender is the owner, and only the first word of its text. Replies to nothing."""
+    sender is the owner, and only the first word of its text. Replies to nothing. An owner's
+    command first drops a plain-language request waiting for a yes."""
+    await drop_pending_on_command(update, context)
     user, chat, message = update.effective_user, update.effective_chat, update.effective_message
     logger.info("Update %s: chat_type=%s owner=%s first_word=%s", update.update_id,
                 chat.type if chat else None, bool(user and user.id == OWNER_ID),
@@ -2269,6 +2760,8 @@ def build_app() -> Application:
     # Only new messages: correcting a typo in an old one must not ask it again
     app.add_handler(MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE, chat_message,
                                    block=False))
+    app.add_handler(MessageHandler(filters.VOICE & filters.UpdateType.MESSAGE,
+                                   voice_message, block=False))
     return app
 
 

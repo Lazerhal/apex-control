@@ -1,0 +1,7 @@
+# Voice memos (src/voice.py): faster-whisper, on this PC. Not in requirements.txt, so APEX runs
+# without it; install with `pip install -r requirements-voice.txt` in APEX's environment, then
+# restart apex-api. For the GPU it also needs NVIDIA's cuBLAS and cuDNN 9 for CUDA 12; without
+# them memos run on the processor.
+faster-whisper==1.2.1
+# faster-whisper opens audio with av's metadata_errors option, which av 19 no longer takes
+av==18.1.1
