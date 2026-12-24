@@ -309,8 +309,14 @@ async def test_austin_costs_after_every_key_was_taken_out(austin, db):
     assert "not read yet" not in text
 
 
-async def test_austin_costs_comes_in_pieces_when_long(austin, client, db):
+async def test_austin_costs_comes_in_pieces_when_long(austin, client, db, monkeypatch):
+    from src.api.routers import projects
     from src.telegram_bot.bot import TELEGRAM_MAX_CHARS
+    # A project's apex_id ends in 4 random hex digits, so 45 projects share one about 1.5% of
+    # the time and the 500 fails this test; numbered ids keep it about the message's length
+    numbers = iter(range(45))
+    monkeypatch.setattr(projects, "generate_apex_id",
+                        lambda kind: f"APEX-SAAS-202612-T{next(numbers):03d}")
     for n in range(45):
         project = await new_project(client, f"Income only project number {n:02d} " + "x" * 30,
                                     f"Q{chr(65 + n // 26)}{chr(65 + n % 26)}")

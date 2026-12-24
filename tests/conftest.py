@@ -18,6 +18,10 @@ from pathlib import Path
 import pytest
 
 from tests.db_guard import UnsafeDatabaseError, check_database_is_empty, check_database_url
+# --shard=N/M for CI's parallel jobs; pytest finds hooks by name in this module
+from tests.sharding import (  # noqa: F401
+    pytest_addoption, pytest_collection_modifyitems, pytest_report_header,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 USERNAME, PASSWORD = "tester", "correct-test-password"
