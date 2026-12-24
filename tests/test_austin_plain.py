@@ -230,6 +230,7 @@ async def austin(monkeypatch, app, client):
         transport=httpx.ASGITransport(app=app)))
     monkeypatch.setattr(bot, "OWNER_ID", 1)
     monkeypatch.setattr(bot, "pending", None)
+    monkeypatch.setattr(bot, "last_command_id", None)
     monkeypatch.setattr(bot.settings, "plain_language", True)
     monkeypatch.setattr(bot.settings, "plain_language_model", True)
     fakes = SimpleNamespace(model=FakeModel(), hermes=FakeHermes(), heard=[], words="")
@@ -443,6 +444,44 @@ async def test_lateness_goes_by_telegrams_times(austin, client, monkeypatch):
     yes.effective_message.date = sent + timedelta(minutes=2)  # but sent on time
     await austin.bot.chat_message(yes, context())
     assert await tasks(client) == ["one"]
+
+
+async def test_a_command_handled_while_the_question_is_sent_drops_it(austin, client):
+    update, _ = message("shut down the computer")
+
+    async def reply(answer, **options):
+        # Meanwhile the owner's /status arrives and is handled (handlers don't wait on each other)
+        command, _ = message("/status")
+        command.update_id = 9
+        await austin.bot.log_update(command, context())
+        return SimpleNamespace(message_id=next(_ids))
+    update.effective_message.reply_text = reply
+    await austin.bot.chat_message(update, context())
+    assert await say(austin, "yes") == ["Hermes: yes"]
+
+
+async def test_a_late_key_is_told_and_not_run(austin, client, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(austin.bot, "_monotonic", lambda: now[0])
+    await say(austin, "add a task: buy coolant")
+    now[0] += austin.bot.PENDING_SECONDS + 1
+    replies = await say(austin, "APX")
+    assert replies == ["That was more than 5 minutes after my question, so I did nothing. "
+                       "Send the whole request again."]
+
+
+async def test_projects_that_cannot_be_read_leave_which_project_open(austin, client, monkeypatch):
+    await say(austin, "add a task: buy coolant")
+    real, down = austin.bot.project_names, [True]
+
+    async def names():
+        return (frozenset(), {}) if down[0] else await real()
+    monkeypatch.setattr(austin.bot, "project_names", names)
+    assert (await say(austin, "APX"))[0].startswith("I couldn't read the projects just now")
+    down[0] = False
+    await say(austin, "APX")
+    await say(austin, "yes")
+    assert await tasks(client) == ["buy coolant"]
 
 
 def test_the_template_keeps_the_owners_words():

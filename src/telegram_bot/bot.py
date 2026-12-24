@@ -1560,7 +1560,7 @@ UNDERSTAND_TIMEOUT_SECONDS = 150
 # memo on the card and again on the processor (src/voice.py)
 VOICE_TIMEOUT_SECONDS = 3800
 VOICE_MAX_SECONDS = 300
-HEARD_CHARS = 1000
+HEARD_CHARS = 4000  # all the worker gives back (src/voice_worker.py): what is shown is what is used
 
 
 class Pending:
@@ -1570,8 +1570,11 @@ class Pending:
     up)."""
 
     def __init__(self, command: str, asked_at: float, asked_in: int, needs_key: bool = False,
-                 asked_on: datetime | None = None):
+                 asked_on: datetime | None = None, asked_for: int | None = None):
         self.command, self.asked_at, self.asked_in = command, asked_at, asked_in
+        # The id of the owner's message that made the request: a command sent after it (even
+        # one handled while the question was being sent) means the owner moved on
+        self.asked_for = asked_for
         self.needs_key = needs_key
         self.asked_on = asked_on  # Telegram's time for the question, when it gave one
 
@@ -1618,6 +1621,8 @@ async def answer_pending(update: Update, text: str) -> tuple[bool, str | None]:
     waiting, pending = pending, None
     if waiting is None:
         return False, None
+    if moved_on(waiting):
+        return False, None
     if waiting.needs_key:
         return await answer_key(update, text, waiting), None
     word = answer_word(text)
@@ -1657,11 +1662,20 @@ async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
         await update.effective_message.reply_text(EARLY_KEY_REPLY)
         return True
     if _too_late(update, waiting):
-        return False
+        await update.effective_message.reply_text(
+            f"That was more than {PENDING_SECONDS // 60} minutes after my question, so I did "
+            f"nothing. Send the whole request again.")
+        return True
     if answer_word(text) in NO_WORDS:
         await update.effective_message.reply_text("OK, nothing done.")
         return True
     keys, aliases = await project_names()
+    if not keys:  # the projects could not be read: the question stays open
+        pending = waiting
+        await update.effective_message.reply_text(
+            "I couldn't read the projects just now, so I did nothing. The question is still open: "
+            "send the key again in a moment, or no.")
+        return True
     key = plain.key_answer(text, keys, aliases)
     if key is None:
         return False
@@ -1679,8 +1693,10 @@ async def ask_first(message, command: str, needs_key: bool = False, question: st
         asked_in = getattr(message, "message_id", None)
     if isinstance(asked_in, int):
         asked_on = getattr(asked, "date", None)
+        asked_for = getattr(message, "message_id", None)
         pending = Pending(command, _monotonic(), asked_in, needs_key,
-                          asked_on if isinstance(asked_on, datetime) else None)
+                          asked_on if isinstance(asked_on, datetime) else None,
+                          asked_for if isinstance(asked_for, int) else None)
     else:
         logger.warning("Plain language: no message id to tie an answer to, nothing waits for one")
 
@@ -1782,7 +1798,8 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # A memo is a new request: whatever waited is dropped, unless the memo is the project's
         # key that a request asked for. A spoken yes never confirms: only a typed one does
         waiting, pending = pending, None
-        if waiting is None or not waiting.needs_key or not await answer_key(update, text, waiting):
+        if (waiting is None or not waiting.needs_key or moved_on(waiting)
+                or not await answer_key(update, text, waiting)):
             command = await handle_plain(update, text)
     if command:
         await run_as_typed(update, context, command)
@@ -2382,19 +2399,34 @@ def first_word_for_log(text: str | None) -> str | None:
     return ascii(prefix[:LOGGED_WORD_CHARS] + (words[0][:LOGGED_WORD_CHARS] if words else ""))
 
 
+last_command_id: int | None = None  # the newest command message from the owner
+
+
+def moved_on(waiting: Pending) -> bool:
+    """Whether a command came from the owner after the message that made the request: then the
+    request is dropped, also if the command was handled while its question was being sent."""
+    if last_command_id is None:
+        return False
+    after = waiting.asked_for if waiting.asked_for is not None else waiting.asked_in
+    return last_command_id > after
+
+
 async def drop_pending_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A command from the owner, typed or pasted, drops a request waiting for a yes, like any
     other message: an old yes must never run something after the owner moved on. log_update
     calls it for every update, before the commands (group -1); it replies to nothing."""
-    global pending
+    global pending, last_command_id
     user, chat, message = update.effective_user, update.effective_chat, update.message
-    if pending is None or message is None or not user or user.id != OWNER_ID:
+    if message is None or not user or user.id != OWNER_ID:
         return
     if not chat or chat.id != OWNER_ID or chat.type != "private":
         return
     _, text = split_invisible_prefix(message.text or "")
     if text.startswith("/"):
         pending = None
+        sent_in = getattr(message, "message_id", None)
+        if isinstance(sent_in, int) and (last_command_id is None or sent_in > last_command_id):
+            last_command_id = sent_in
 
 
 async def log_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
