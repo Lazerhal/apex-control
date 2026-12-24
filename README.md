@@ -25,6 +25,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
+- `src/ledger/` — Ledger: income from Stripe and Gumroad, read only, next to costs
 
 ## Scout
 
@@ -114,7 +115,7 @@ note - Add a note: /note KEY text, or /note KEY for the last ones
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
-costs - Cost summary
+costs - Costs and income, last 30 days
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
 approvals - What is waiting for your yes or no
 approve - Approve a request: /approve A-n, optionally with a note
@@ -281,6 +282,65 @@ routing class `plan` ran on a subscription: `cost_usd` is then what the run woul
 price, not money spent, so leave them out when you add up spending. A Claude Code or Grok run that
 was stopped early has no tokens or cost; a Forge Lite one has the tokens up to then.
 Claude Code sessions that a person works in, Forge and Remote Control included, are not logged.
+
+## Income (Ledger)
+
+`src/ledger/` reads each project's income from Stripe and Gumroad every hour (the
+`ledger-income` job) and keeps it in `income_records`, next to what APEX knows about costs. It
+only reads: every call is a GET, and nothing here can create a charge, a refund or a payout.
+
+- **Stripe:** `GET /v1/balance_transactions` for each key in `LEDGER_STRIPE_KEYS`, a list of
+  `KEY=key` pairs (`DCL=rk_live_...,GGD=rk_live_...`): one Stripe account per project. Only
+  restricted keys (`rk_`) are taken, never a secret key (`sk_`). Make one in Stripe (Developers,
+  API keys, Create restricted key) with **Balance transactions: Read** and nothing else. Charges
+  count as sales; refunds, failed refunds, uncaptured amounts and disputes count against them;
+  payouts, transfers and Stripe's own billing fees are skipped. Fee and net are Stripe's own.
+  Ledger knows each Stripe account by the project key it is listed under: to give a key to
+  another project, give that project the old key (or leave the old key listed), since records
+  already read stay under the key they were read with.
+- **Gumroad:** `GET /v2/sales` with `LEDGER_GUMROAD_TOKEN` (an access token with the
+  `view_sales` scope), sent as a header, never in the address. `LEDGER_GUMROAD_PRODUCTS`
+  (`product_id=KEY,...`) says which project each product belongs to; a product not listed is
+  shared income. Gumroad marks a refund or chargeback on the sale with no date of its own, so
+  Ledger dates its refund row like the sale, and removes it if the mark goes (a sale marked both
+  is taken back once). A partial refund has no amount: the sale is counted in full and flagged.
+  Nothing about the buyer is kept.
+
+The first read of each key goes back a year. A run stops paging after 8 minutes (or 20,000
+Stripe transactions, or 1,000 Gumroad pages) and saves what it read; the next run reads the new
+records, then goes on from the very page the last one stopped at (the source's page cursor is
+stored with the window it read; if going on from it fails, the next run starts on the day the
+last read got to), until the year is read whole. Later reads
+go back 7 days for Stripe, which dates refunds and disputes itself, and 95 days for Gumroad, past
+the Costs page's longest window, so a refund marked on an older sale still shows there. If the
+PC was off longer than that, the read goes back further, to a day before the last read that got
+everything to the newest record, so no gap is left. A recent read cut short keeps its page: the
+next run reads what came in since, then goes on from that page. Each key gets an even share of
+what is left of the run's 8 minutes, so one busy key never leaves the others a page each. A
+Stripe row with no reporting category (an older API version) goes by its type; one whose type
+cannot tell a sale from a payout (an adjustment) is counted as not readable, never as a payout. A Gumroad
+refund marked on a sale more than 95 days old is not picked up, so `GET /api/costs?days=` past 95
+can count such a sale in full. After each read every stored record of that key gets
+its project again from `LEDGER_STRIPE_KEYS` and `LEDGER_GUMROAD_PRODUCTS` as they are now, so a
+project made later or a product added to the list takes its older income with it. Only US
+dollars are added up; a record in another currency is kept and counted as such. A failed read keeps what was read before, shows on
+the Costs page and in `/costs`, and records a `ledger.income.failed` event once (and
+`ledger.income.recovered` when it reads again). The ledger-income job then fails too, after every
+other key was read and saved, so the supervisor says so; a read that went well with a note does
+not. The source's answer is never stored or shown,
+only Ledger's own words, so a key never ends up in the database or a log.
+
+`GET /api/costs` gives each project's `income` (sales, refunds, fees and net in the window) and
+`income_sources` (how each key's last read went, never the key). The Costs page shows them, and
+Austin's `/costs` shows costs and income for the last 30 days.
+
+The keys go into Bitwarden first, then into `.env`, then restart the API. Check them by hand
+(reads the last 7 days, saves nothing, prints no key) and read everything at once:
+
+```sh
+.venv/bin/python -m src.ledger check
+.venv/bin/python -m src.ledger sync
+```
 
 ## Scheduled jobs
 

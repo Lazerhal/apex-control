@@ -84,6 +84,13 @@ async def github_ingest() -> None:
     await run_job()
 
 
+async def ledger_income() -> None:
+    # Every account is read and saved first; then a failed read makes the job fail, so the
+    # supervisor says so
+    from src.ledger.sync import raise_if_failed, sync_all
+    raise_if_failed(await sync_all())
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -163,4 +170,11 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
         run=github_ingest, timeout_seconds=20 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
+    JobSpec(
+        id="ledger-income", name="Income",
+        description="Reads income from Stripe and Gumroad (read only) for the Costs page and "
+                    "/costs. Does nothing until LEDGER_STRIPE_KEYS or LEDGER_GUMROAD_TOKEN is set.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A first read of a busy account pages through a year of records
+        run=ledger_income, timeout_seconds=900, module="ledger", quiet=True),
 )

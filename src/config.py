@@ -7,6 +7,9 @@ from urllib.parse import urlsplit
 import ipaddress
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import os
+import re
+
+from src.forge_rules import PROJECT_KEY_PATTERN
 
 MIN_SECRET_LENGTH = 32
 
@@ -149,6 +152,15 @@ class Settings(BaseSettings):
     ups_stop_projects: str = "hermes,langfuse,litellm,searxng"
     # Where the flow notes which containers it stopped, to start them again after the restart
     ups_state_dir: str = "~/.local/state/apex/ups"
+    # Ledger's income (src/ledger), read only, every hour. Each project's own Stripe key, as
+    # KEY=key pairs, comma separated (e.g. "DCL=rk_live_..."): restricted keys only (rk_), with
+    # nothing but Balance transactions: Read. Empty: Stripe is not read
+    ledger_stripe_keys: str = ""
+    # Gumroad's access token (view_sales scope). Empty: Gumroad is not read
+    ledger_gumroad_token: str = ""
+    # Which project each Gumroad product belongs to, as product_id=KEY pairs, comma separated.
+    # A product not listed counts as shared income
+    ledger_gumroad_products: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -261,6 +273,72 @@ class Settings(BaseSettings):
                 raise ValueError("MORNING_BRIEF_TIME must be a time as HH:MM, e.g. 07:00, or empty")
             value = f"{int(hour):02d}:{minute}"
         return value
+
+    @field_validator("ledger_stripe_keys")
+    @classmethod
+    def stripe_keys_are_restricted_and_named(cls, value: str) -> str:
+        # The messages name the project key, never the Stripe key
+        value = value.strip()
+        seen, keys = set(), set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            project, sep, key = (part.strip() for part in pair.partition("="))
+            # One Stripe account under two projects would move its records back and forth
+            if key and key in keys:
+                raise ValueError(f"LEDGER_STRIPE_KEYS: {project} has the same key as another "
+                                 "project; each Stripe account belongs to one project")
+            keys.add(key)
+            if not sep or not re.fullmatch(PROJECT_KEY_PATTERN, project):
+                raise ValueError("LEDGER_STRIPE_KEYS must be KEY=key pairs, comma separated, with "
+                                 "each KEY a project key such as DCL")
+            if project in seen:
+                raise ValueError(f"LEDGER_STRIPE_KEYS has {project} twice")
+            seen.add(project)
+            # A restricted key is the only kind Stripe lets us limit to reading: a secret key
+            # (sk_) could also charge, refund and pay out, so it is refused
+            if not re.fullmatch(r"rk_(live|test)_[A-Za-z0-9]{10,250}", key):
+                raise ValueError(f"LEDGER_STRIPE_KEYS: {project}'s key must be a Stripe restricted "
+                                 "key (rk_live_... or rk_test_...) with only Balance transactions: "
+                                 "Read")
+        return value
+
+    @field_validator("ledger_gumroad_token")
+    @classmethod
+    def gumroad_token_is_a_token(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", value):
+            raise ValueError("LEDGER_GUMROAD_TOKEN must be a Gumroad access token: letters, "
+                             "digits, - and _ only")
+        return value
+
+    @field_validator("ledger_gumroad_products")
+    @classmethod
+    def gumroad_products_are_named(cls, value: str) -> str:
+        value = value.strip()
+        seen = set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            # A product id can end in "=" (Gumroad's are base64), so the last "=" splits
+            product, sep, project = (part.strip() for part in pair.rpartition("="))
+            if not sep or not re.fullmatch(r"[A-Za-z0-9_\-=+/]{1,100}", product) \
+                    or not re.fullmatch(PROJECT_KEY_PATTERN, project):
+                raise ValueError("LEDGER_GUMROAD_PRODUCTS must be product_id=KEY pairs, comma "
+                                 "separated, with each KEY a project key such as GGD")
+            if product in seen:
+                raise ValueError(f"LEDGER_GUMROAD_PRODUCTS has {product} twice")
+            seen.add(product)
+        return value
+
+    @property
+    def ledger_stripe_accounts(self) -> dict[str, str]:
+        """Each project key and its Stripe key."""
+        pairs = (pair.partition("=") for pair in self.ledger_stripe_keys.split(",") if pair.strip())
+        return {project.strip(): key.strip() for project, _, key in pairs}
+
+    @property
+    def ledger_gumroad_product_map(self) -> dict[str, str]:
+        """Each Gumroad product id and the project key it belongs to."""
+        pairs = (pair.rpartition("=") for pair in self.ledger_gumroad_products.split(",")
+                 if pair.strip())
+        return {product.strip(): project.strip() for product, _, project in pairs}
 
     @property
     def ups_stop_project_list(self) -> list[str]:

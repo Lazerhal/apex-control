@@ -12,17 +12,26 @@ import {
   costsQuery,
   countKinds,
   filterItems,
+  hasIncome,
   hasNoCosts,
+  hasUsdIncome,
+  incomeNote,
   itemPrice,
+  netColor,
   monthlyKnown,
   projectLabel,
   projectOptions,
   runsLabel,
   sharedModels,
   sortProjects,
+  sourceState,
   splitModels,
   usd,
 } from '@/lib/costs';
+
+const TONE_COLORS = {
+  ok: 'var(--success)', warning: 'var(--warning)', error: '#EF4444', muted: 'var(--text-muted)',
+} as const;
 
 // New model runs are logged all the time, so the page refreshes itself this often
 const REFRESH_MS = 60_000;
@@ -160,7 +169,7 @@ export default function CostsPage() {
       <div style={{ flex: 1 }}>
         <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Costs</h1>
         <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
-          What each project costs, the services it pays for, and what models cost it
+          What each project costs, the services it pays for, what models cost it, and what came in
         </p>
       </div>
       <button onClick={() => load(days)} style={smallButton}>Refresh</button>
@@ -191,7 +200,7 @@ export default function CostsPage() {
       {header}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Model spend over</span>
+        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Model spend and income over</span>
         {WINDOWS.map(w => <Chip key={w} label={`${w} days`} active={days === w} onClick={() => setDays(w)} />)}
         {/* A failed load is not still loading: its error shows instead, over the older data */}
         {days !== shownDays && !loadError && <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading {days} days...</span>}
@@ -199,7 +208,7 @@ export default function CostsPage() {
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Known cost a month" value={usd(knownMonthly)} />
-        <Stat label="Income a month" value={usd(data.totals.revenue_monthly_usd)} color="var(--success)" />
+        <Stat label={`Income, net, ${shownDays}d`} value={usd(data.totals.income.net_usd)} color={netColor(data.totals.income.net_usd)} />
         <Stat label={`Paid to models, ${shownDays}d`} value={usd(data.totals.model_paid_usd)} color="var(--accent)" />
         <Stat label={`Plan runs at list price, ${shownDays}d`} value={usd(data.totals.model_plan_usd)} color="var(--text-muted)" />
         <Stat label={`Shared model spend, ${shownDays}d`} value={usd(data.totals.shared_model_paid_usd)} color="var(--warning)" />
@@ -207,7 +216,7 @@ export default function CostsPage() {
 
       {errorBox}
 
-      <Section title="By project" note="Monthly figures come from each project's docs; model spend is for the window above.">
+      <Section title="By project" note="Monthly figures come from each project's docs; model spend and income (Stripe, Gumroad) are for the window above.">
         {projects.length === 0 ? <Empty>No projects yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
             <table style={table}>
@@ -216,7 +225,8 @@ export default function CostsPage() {
                   <th style={th}>Project</th>
                   <th style={thNum}>Estimate a month</th>
                   <th style={thNum}>Items a month</th>
-                  <th style={thNum}>Income a month</th>
+                  <th style={thNum}>Income estimate a month</th>
+                  <th style={thNum}>Income, net</th>
                   <th style={thNum}>Models paid</th>
                   <th style={thNum}>Plan runs</th>
                 </tr>
@@ -237,13 +247,67 @@ export default function CostsPage() {
                       {usd(r.items_monthly_usd)}
                       {r.per_use_items > 0 && <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>+ {r.per_use_items} per use</div>}
                     </td>
-                    <td style={{ ...num, color: r.monthly_revenue_usd ? 'var(--success)' : undefined }}>{usd(r.monthly_revenue_usd)}</td>
+                    <td style={{ ...num, color: 'var(--text-muted)' }}>{usd(r.monthly_revenue_usd)}</td>
+                    <td style={{ ...num, color: netColor(r.income.net_usd) }}>
+                      {usd(r.income.net_usd)}
+                      {incomeNote(r.income) && <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{incomeNote(r.income)}</div>}
+                    </td>
                     <td style={num}>{usd(r.model_paid_usd)}</td>
                     <td style={{ ...num, color: 'var(--text-muted)' }}>{usd(r.model_plan_usd)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </Section>
+
+      <Section title={`Income, last ${shownDays} days`} note="Read every hour from Stripe and Gumroad, read only. Amounts are what reached each account; refunds and disputes count against it.">
+        {data.income_sources.length === 0 && !hasIncome(data.totals.income) ? (
+          <Empty>
+            Stripe and Gumroad are not read yet. Add LEDGER_STRIPE_KEYS (restricted keys) or
+            LEDGER_GUMROAD_TOKEN to APEX&apos;s .env and restart the API.
+          </Empty>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+              <Stat label="Sales" value={usd(data.totals.income.sales_usd)} color="var(--success)" />
+              <Stat label="Refunds and disputes" value={usd(data.totals.income.refunds_usd)} color="var(--warning)" />
+              <Stat label="Fees kept" value={usd(data.totals.income.fees_usd)} color="var(--text-muted)" />
+              <Stat label="Net" value={usd(data.totals.income.net_usd)} color={netColor(data.totals.income.net_usd)} />
+              {hasUsdIncome(data.totals.shared_income) && (
+                <Stat label="Of it shared (no project)" value={usd(data.totals.shared_income.net_usd)} color="var(--warning)" />
+              )}
+            </div>
+            {data.totals.shared_income.other_currency > 0 && (
+              <p style={{ margin: 0, fontSize: '12px', color: 'var(--warning)' }}>
+                {data.totals.shared_income.other_currency} shared (no project) in another currency
+              </p>
+            )}
+            {incomeNote(data.totals.income) && (
+              <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>{incomeNote(data.totals.income)}</p>
+            )}
+            <div style={{ overflowX: 'auto' }}>
+              <table style={table}>
+                <thead>
+                  <tr>
+                    <th style={th}>Source</th>
+                    <th style={th}>Last read</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.income_sources.map(s => {
+                    const state = sourceState(s);
+                    return (
+                      <tr key={`${s.source}/${s.account}`}>
+                        <td style={td}>{s.name}</td>
+                        <td style={{ ...td, color: TONE_COLORS[state.tone], fontSize: '12px' }}>{state.label}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </Section>
@@ -354,7 +418,7 @@ export default function CostsPage() {
         {shared.length > 0 && <div style={{ marginBottom: '12px' }}><ModelTable rows={shared} valueLabel="Cost" /></div>}
         {shared.length === 0 && <Empty>No paid model runs without a project in the last {shownDays} days.</Empty>}
         <p style={{ margin: '10px 0 0', fontSize: '12px', color: 'var(--text-muted)' }}>
-          Shared subscriptions and bills, and income from Stripe and Gumroad, arrive with Ledger in Stage 4.
+          Shared subscriptions and bills arrive with Ledger in Stage 4.
         </p>
       </Section>
     </div>

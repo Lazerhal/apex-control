@@ -1,11 +1,14 @@
-"""The Costs page: what each project costs, its vendors, and what models cost it. Read only.
+"""The Costs page: what each project costs, its vendors, what models cost it, and what came in.
+Read only.
 
 It reads what APEX already holds: the costs section of each project's docs (cost_items and
-the project's own monthly figures), its services, and model_runs. Shared costs that belong to
-no project, income from Stripe and Gumroad, and real bills arrive with Ledger later.
+the project's own monthly figures), its services, model_runs, and the income Ledger reads from
+Stripe and Gumroad (income_records, src/ledger). Shared subscriptions and real bills arrive
+with Ledger later.
 """
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -15,9 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.schemas import (
     CostItemRow, CostProjectRef, CostProjectRow, CostServiceRow, CostTotals, CostsResponse,
-    ModelSpendRow)
-from src.db.models import CostItem, ModelRun, Project, Service
+    IncomeFigures, IncomeSourceRow, ModelSpendRow)
+from src.db.models import CostItem, IncomeRecord, IncomeSource, ModelRun, Project, Service
 from src.db.session import get_db
+from src.ledger.sync import accounts
 from src.model_log import ON_A_PLAN
 
 router = APIRouter(prefix="/api/costs", tags=["costs"])
@@ -51,6 +55,61 @@ def monthly(item: CostItem) -> float | None:
     if per_month is None or amount is None:
         return None
     return round(float(Decimal(str(amount)) * per_month), 4)
+
+
+@dataclass
+class Income:
+    """Income added up in cents (US dollars only) until it becomes IncomeFigures."""
+    sales: int = 0
+    refunds: int = 0
+    fees: int = 0
+    net: int = 0
+    count: int = 0
+    other: int = 0
+    partly: int = 0
+
+    def add(self, row) -> None:
+        if not row.usd:
+            self.other += row.n
+            return
+        amount, fee, net = int(row.amount), int(row.fee), int(row.net)
+        if row.kind == "sale":
+            self.sales += amount
+            self.count += row.n
+            self.partly += row.partly
+        else:
+            self.refunds += amount
+        self.fees += fee
+        self.net += net
+
+    def __iadd__(self, other: "Income") -> "Income":
+        for name in self.__dataclass_fields__:
+            setattr(self, name, getattr(self, name) + getattr(other, name))
+        return self
+
+    def figures(self) -> IncomeFigures:
+        return IncomeFigures(sales_usd=self.sales / 100, refunds_usd=self.refunds / 100,
+                             fees_usd=self.fees / 100, net_usd=self.net / 100, sales=self.count,
+                             other_currency=self.other, partly_refunded=self.partly)
+
+
+def income_sources(stored: list[IncomeSource]) -> list[IncomeSourceRow]:
+    """Every account a key is set for, and any that read income before its key was taken out."""
+    states = {(s.source, s.account): s for s in stored}
+    rows, names = [], {}
+    for account in accounts():
+        names[(account.source, account.account)] = account.name
+    for key in list(names) + sorted(set(states) - set(names)):
+        state = states.get(key)
+        source, account = key
+        rows.append(IncomeSourceRow(
+            source=source, account=account, configured=key in names,
+            name=names.get(key) or ("Gumroad" if source == "gumroad" else f"Stripe ({account})"),
+            last_run_at=state.last_run_at if state else None,
+            last_ok_at=state.last_ok_at if state else None,
+            error=state.last_error if state else None,
+            last_read=state.last_read if state else None))
+    return rows
 
 
 def ref(project: Project) -> CostProjectRef:
@@ -93,6 +152,22 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
         .where(ModelRun.created_at >= since)
         .group_by(ModelRun.project_id, ModelRun.provider, ModelRun.model, on_plan))).all()
 
+    usd = (IncomeRecord.currency == "usd").label("usd")
+    income_rows = (await db.execute(
+        select(IncomeRecord.project_id, IncomeRecord.kind, usd, func.count().label("n"),
+               func.count().filter(IncomeRecord.partly_refunded).label("partly"),
+               func.coalesce(func.sum(IncomeRecord.amount_minor), 0).label("amount"),
+               func.coalesce(func.sum(IncomeRecord.fee_minor), 0).label("fee"),
+               func.coalesce(func.sum(IncomeRecord.net_minor), 0).label("net"))
+        .where(IncomeRecord.occurred_at >= since)
+        .group_by(IncomeRecord.project_id, IncomeRecord.kind, usd))).all()
+    stored_sources = list(await db.scalars(
+        select(IncomeSource).order_by(IncomeSource.source, IncomeSource.account)))
+    # Income of a project deleted since, or of no project, is shared
+    income = defaultdict(Income)
+    for row in income_rows:
+        income[row.project_id if row.project_id in live else None].add(row)
+
     # A run may belong to a project deleted since; it still cost what it cost
     run_projects = {p.id: p for p in await db.scalars(select(Project).where(
         Project.id.in_({row.project_id for row in spend if row.project_id} - set(live))))}
@@ -127,18 +202,24 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
     rows = [CostProjectRow(
         project=ref(p), stage=p.stage, monthly_cost_usd=money(p.monthly_cost_usd) or 0.0,
         monthly_revenue_usd=money(p.monthly_revenue_usd) or 0.0,
+        income=income[p.id].figures(),
         cost_efficiency_flag=p.cost_efficiency_flag or "healthy",
         items_monthly_usd=round(item_monthly[p.id], 4), per_use_items=per_use[p.id],
         model_paid_usd=round(paid[p.id], 6), model_plan_usd=round(plan[p.id], 6))
         for p in projects]
 
+    all_income = Income()
+    for part in list(income.values()):
+        all_income += part
     totals = CostTotals(
         projects_monthly_usd=round(sum(r.monthly_cost_usd for r in rows), 2),
         items_monthly_usd=round(sum(item_monthly.values()), 4),
         revenue_monthly_usd=round(sum(r.monthly_revenue_usd for r in rows), 2),
         model_paid_usd=round(sum(paid.values()), 6),
         model_plan_usd=round(sum(plan.values()), 6),
-        shared_model_paid_usd=round(paid[None], 6))
+        shared_model_paid_usd=round(paid[None], 6),
+        income=all_income.figures(),
+        shared_income=income[None].figures())
 
     return CostsResponse(
         days=days, since=since, totals=totals, projects=rows, items=item_rows,
@@ -146,4 +227,4 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
             id=s.id, project=ref(live[s.project_id]), name=s.name, tier=s.tier,
             monthly_cost_usd=money(s.monthly_cost_usd), criticality=s.criticality)
             for s in services],
-        models=models)
+        models=models, income_sources=income_sources(stored_sources))

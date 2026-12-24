@@ -17,11 +17,16 @@ const costs = compiled.exports;
 
 const proj = (key, extra = {}) => ({ id: `id-${key}`, apex_id: `APEX-${key}`, key, name: key.toLowerCase(), deleted: false, ...extra });
 
+const noIncome = () => ({
+  sales_usd: 0, refunds_usd: 0, fees_usd: 0, net_usd: 0, sales: 0, other_currency: 0, partly_refunded: 0,
+});
+
 const row = (key, extra = {}) => ({
   project: proj(key),
   stage: 'live',
   monthly_cost_usd: 0,
   monthly_revenue_usd: 0,
+  income: noIncome(),
   cost_efficiency_flag: 'healthy',
   items_monthly_usd: 0,
   per_use_items: 0,
@@ -105,6 +110,7 @@ describe('projects', () => {
     assert.equal(costs.hasNoCosts(row('A')), true);
     assert.equal(costs.hasNoCosts(row('A', { per_use_items: 1 })), false);
     assert.equal(costs.hasNoCosts(row('A', { model_plan_usd: 0.5 })), false);
+    assert.equal(costs.hasNoCosts(row('A', { income: { ...noIncome(), sales: 1, sales_usd: 5, net_usd: 4.5 } })), false);
   });
   test('offers each project once, in order', () => {
     assert.deepEqual(costs.projectOptions([row('GGD'), row('APX'), row('GGD')]), ['APX', 'GGD']);
@@ -127,6 +133,65 @@ describe('model spend', () => {
   test('says how runs went', () => {
     assert.equal(costs.runsLabel({ runs: 1, failed: 0, unpriced: 0 }), '1 run');
     assert.equal(costs.runsLabel({ runs: 12, failed: 1, unpriced: 2 }), '12 runs, 1 failed, 2 with no cost reported');
+  });
+});
+
+describe('income', () => {
+  test('anything that came in or went back counts, in any currency', () => {
+    assert.equal(costs.hasIncome(noIncome()), false);
+    assert.equal(costs.hasIncome(null), false);
+    assert.equal(costs.hasIncome({ ...noIncome(), refunds_usd: -3, net_usd: -3 }), true);
+    assert.equal(costs.hasIncome({ ...noIncome(), other_currency: 2 }), true);
+  });
+  test('a dollar figure shows only for income in dollars', () => {
+    assert.equal(costs.hasUsdIncome({ ...noIncome(), other_currency: 2 }), false);
+    assert.equal(costs.hasUsdIncome({ ...noIncome(), fees_usd: 0.3 }), true);
+    assert.equal(costs.hasUsdIncome(null), false);
+  });
+  test('net is green only for money made, red for a loss', () => {
+    assert.equal(costs.netColor(12.5), 'var(--success)');
+    assert.equal(costs.netColor(-12.5), '#EF4444');
+    assert.equal(costs.netColor(0), undefined);
+    assert.equal(costs.netColor(null), undefined);
+  });
+  test('notes sales, refunds and what was not added in', () => {
+    assert.equal(costs.incomeNote(noIncome()), '');
+    assert.equal(costs.incomeNote({ ...noIncome(), sales: 1 }), '1 sale');
+    assert.equal(costs.incomeNote({ ...noIncome(), sales: 3, refunds_usd: -5, partly_refunded: 1, other_currency: 2 }),
+      '3 sales · refunds and disputes -$5.00 · 1 partly refunded · 2 in another currency');
+    // A reversal can leave the figure above zero: it reads as signed, never as "refunded"
+    assert.equal(costs.incomeNote({ ...noIncome(), refunds_usd: 10 }), 'refunds and disputes $10.00');
+  });
+});
+
+describe('income sources', () => {
+  const now = Date.parse('2026-12-23T10:00:00Z');
+  const src = (extra = {}) => ({
+    source: 'stripe', account: 'DCL', name: 'Stripe (DCL)', configured: true,
+    last_run_at: '2026-12-23T08:00:00Z', last_ok_at: '2026-12-23T08:00:00Z', error: null, last_read: 4, ...extra,
+  });
+  test('read, with its record count', () => {
+    assert.deepEqual(costs.sourceState(src(), now), { label: 'read 2 h ago, 4 records', tone: 'ok' });
+    assert.deepEqual(costs.sourceState(src({ last_read: 1 }), now), { label: 'read 2 h ago, 1 record', tone: 'ok' });
+  });
+  test('a read that left something out says so', () => {
+    const state = costs.sourceState(src({ error: 'Read, but 1 row was not readable and not saved' }), now);
+    assert.equal(state.tone, 'warning');
+    assert.match(state.label, /^read 2 h ago, 4 records\. Read, but 1 row/);
+  });
+  test('a failed last read is an error, even after a good one', () => {
+    const state = costs.sourceState(src({ last_run_at: '2026-12-23T09:30:00Z', error: 'Stripe (DCL) refused the key (401)' }), now);
+    assert.deepEqual(state, { label: 'last read failed (30 min ago): Stripe (DCL) refused the key (401)', tone: 'error' });
+    assert.equal(costs.sourceState(src({ last_ok_at: null, error: 'x' }), now).tone, 'error');
+  });
+  test('not read yet, and a key taken out', () => {
+    assert.equal(costs.sourceState(src({ last_run_at: null, last_ok_at: null, last_read: null }), now).tone, 'muted');
+    assert.deepEqual(costs.sourceState(src({ configured: false }), now), { label: 'key taken out; last read 2 h ago', tone: 'muted' });
+  });
+  test('ago', () => {
+    assert.equal(costs.ago(null, now), 'never');
+    assert.equal(costs.ago('2026-12-23T09:59:40Z', now), 'just now');
+    assert.equal(costs.ago('2026-12-20T10:00:00Z', now), '3 d ago');
   });
 });
 

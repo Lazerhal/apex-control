@@ -12,6 +12,7 @@ import enum
 from src.db.base import Base
 from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES, STATUSES as APPROVAL_STATUSES
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
+from src.ledger.rules import KINDS as INCOME_KINDS, SOURCES as INCOME_SOURCES
 from src.machine.power_rules import EVENT_KINDS as POWER_EVENT_KINDS, EVENT_SOURCES as POWER_EVENT_SOURCES, STAGES as POWER_STAGES, UPS_SOURCES
 from src.machine.sensors import SOURCES as MACHINE_SOURCES
 
@@ -662,6 +663,76 @@ class ModelRun(Base):
     __table_args__ = (
         CheckConstraint("status IN ('ok', 'failed')", name="ck_model_runs_status"),
         Index("idx_model_runs_project_provider", "project_id", "provider", "created_at"),
+    )
+
+
+class IncomeRecord(Base):
+    """One piece of income Ledger read from Stripe or Gumroad (src/ledger): a sale, a refund or a
+    dispute, with its amounts in the currency's smallest unit as the source gave them. Read only:
+    APEX never creates charges, refunds or payouts."""
+    __tablename__ = "income_records"
+
+    id = Column(BigInteger, Identity(), primary_key=True)
+    source = Column(String(10), nullable=False)
+    # Which login it was read with: the project key a Stripe key belongs to, or "gumroad"
+    account = Column(String(20), nullable=False)
+    # The source's own id: a Stripe balance transaction, or a Gumroad sale (":refund" and
+    # ":dispute" after it for what Ledger makes of its flags)
+    external_id = Column(String(120), nullable=False)
+    # The Gumroad sale a refund or dispute row comes from
+    parent_id = Column(String(100))
+    kind = Column(String(10), nullable=False)
+    # None: shared income, or a project key no live project has
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    product = Column(String(100))  # Gumroad's product id
+    occurred_at = Column(DateTime(timezone=True), nullable=False)
+    currency = Column(String(3), nullable=False)
+    amount_minor = Column(BigInteger, nullable=False)  # signed: a refund is negative
+    fee_minor = Column(BigInteger, nullable=False, server_default="0")
+    net_minor = Column(BigInteger, nullable=False)
+    # Gumroad says a sale was partly refunded but not by how much
+    partly_refunded = Column(Boolean, nullable=False, server_default=text("false"))
+    synced_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_records_source"),
+        CheckConstraint(f"kind IN {sql_list(INCOME_KINDS)}", name="ck_income_records_kind"),
+        CheckConstraint("currency ~ '^[a-z]{3}$'", name="ck_income_records_currency"),
+        UniqueConstraint("source", "external_id", name="uq_income_records_source_external"),
+        Index("idx_income_records_occurred", "occurred_at"),
+        Index("idx_income_records_project", "project_id", "occurred_at"),
+    )
+
+
+class IncomeSource(Base):
+    """How Ledger's last read of one Stripe key or the Gumroad token went. Holds no key."""
+    __tablename__ = "income_sources"
+
+    source = Column(String(10), primary_key=True)
+    account = Column(String(20), primary_key=True)
+    last_run_at = Column(DateTime(timezone=True))
+    last_ok_at = Column(DateTime(timezone=True))
+    # Ledger's own words, never the source's answer: None after a read that went well
+    last_error = Column(String(300))
+    last_read = Column(Integer)  # records read by the last read that went well
+    # When the year-back read was first read whole: later reads look back less far
+    backfilled_at = Column(DateTime(timezone=True))
+    # How far back a year-back read cut short got: the next one goes on from there
+    backfill_until = Column(DateTime(timezone=True))
+    # Where that read stopped, to go on from the very next page: {"since", "until", "cursor"},
+    # the window it read (ISO times, until may be null) and the source's page cursor (a Stripe
+    # transaction id or a Gumroad page key; no key). Null: go on from backfill_until's day
+    backfill_resume = Column(JSONB(none_as_null=True))  # None is SQL null, not JSON null
+    # When a read last got everything from its window to the newest record: the next recent
+    # read goes back to there (a day before), however long the PC was off
+    read_through = Column(DateTime(timezone=True))
+    # A recent read cut short: {"since", "cursor", "started"}, its window's start, the page it
+    # stopped at and when it started. The next run reads what came in since, then goes on from
+    # that page
+    recent_resume = Column(JSONB(none_as_null=True))
+
+    __table_args__ = (
+        CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_sources_source"),
     )
 
 

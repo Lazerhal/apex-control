@@ -9,11 +9,35 @@ export type CostProject = {
   deleted: boolean;
 };
 
+// Income Ledger read from Stripe and Gumroad in the window, in US dollars (src/ledger)
+export type IncomeFigures = {
+  sales_usd: number;
+  refunds_usd: number; // refunds and disputes, signed: mostly less than zero, more after a reversal
+  fees_usd: number;
+  net_usd: number;
+  sales: number;
+  other_currency: number; // records in another currency, not added in
+  partly_refunded: number; // Gumroad sales refunded in part, by an amount it does not give
+};
+
+// One Stripe key or the Gumroad token, and how its last read went
+export type IncomeSource = {
+  source: 'stripe' | 'gumroad';
+  account: string;
+  name: string;
+  configured: boolean; // false: its key was taken out; what it read still counts
+  last_run_at: string | null;
+  last_ok_at: string | null;
+  error: string | null;
+  last_read: number | null;
+};
+
 export type CostProjectRow = {
   project: CostProject;
   stage: string;
   monthly_cost_usd: number;
-  monthly_revenue_usd: number;
+  monthly_revenue_usd: number; // the estimate in its docs
+  income: IncomeFigures; // what came in, in the window
   cost_efficiency_flag: string;
   items_monthly_usd: number;
   per_use_items: number;
@@ -62,6 +86,8 @@ export type CostTotals = {
   model_paid_usd: number;
   model_plan_usd: number;
   shared_model_paid_usd: number;
+  income: IncomeFigures;
+  shared_income: IncomeFigures; // income of no live project
 };
 
 export type Costs = {
@@ -72,6 +98,7 @@ export type Costs = {
   items: CostItem[];
   services: CostService[];
   models: ModelSpend[];
+  income_sources: IncomeSource[];
 };
 
 // The windows the page offers for model spend, in days; the API takes 1 to 365
@@ -159,10 +186,66 @@ export function sortProjects<T extends CostProjectRow>(rows: T[]): T[] {
     || (a.project.id < b.project.id ? -1 : a.project.id > b.project.id ? 1 : 0));
 }
 
-// True when a project has nothing recorded at all: no estimate, no items, no model spend
+// True when a project has nothing recorded at all: no estimate, no items, no model spend and
+// no income
 export function hasNoCosts(row: CostProjectRow): boolean {
   return !row.monthly_cost_usd && !row.items_monthly_usd && !row.per_use_items
-    && !row.model_paid_usd && !row.model_plan_usd;
+    && !row.model_paid_usd && !row.model_plan_usd && !hasIncome(row.income);
+}
+
+// True when anything came in or went back in the window, in any currency
+export function hasIncome(income: IncomeFigures | null | undefined): boolean {
+  return !!income && !!(income.sales || income.sales_usd || income.refunds_usd || income.net_usd
+    || income.other_currency);
+}
+
+// True when anything in US dollars came in or went back: what a dollar figure can show
+export function hasUsdIncome(income: IncomeFigures | null | undefined): boolean {
+  return !!income && !!(income.sales || income.sales_usd || income.refunds_usd || income.fees_usd
+    || income.net_usd);
+}
+
+// What else a project's income figure needs said: "3 sales · 1 partly refunded"
+export function incomeNote(income: IncomeFigures): string {
+  const parts: string[] = [];
+  if (income.sales) parts.push(`${income.sales} ${income.sales === 1 ? 'sale' : 'sales'}`);
+  // Signed: a refund or dispute that was taken back (a reversal) counts the other way
+  if (income.refunds_usd) parts.push(`refunds and disputes ${usd(income.refunds_usd)}`);
+  if (income.partly_refunded) parts.push(`${income.partly_refunded} partly refunded`);
+  if (income.other_currency) parts.push(`${income.other_currency} in another currency`);
+  return parts.join(' · ');
+}
+
+// The colour of a net income figure: green only for money made, red for a loss
+export function netColor(net: number | null | undefined): string | undefined {
+  if (!net || !Number.isFinite(net)) return undefined;
+  return net > 0 ? 'var(--success)' : '#EF4444';
+}
+
+// How long ago, in the largest whole unit
+export function ago(iso: string | null, now: number = Date.now()): string {
+  const t = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(t)) return 'never';
+  const minutes = Math.max(0, Math.floor((now - t) / 60_000));
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return `${Math.floor(hours / 24)} d ago`;
+}
+
+export type SourceState = { label: string; tone: 'ok' | 'warning' | 'error' | 'muted' };
+
+// How an income source stands: not read yet, its last read failed, read with a note, or read
+export function sourceState(s: IncomeSource, now: number = Date.now()): SourceState {
+  if (!s.configured) return { label: `key taken out; last read ${ago(s.last_ok_at, now)}`, tone: 'muted' };
+  if (!s.last_run_at) return { label: 'not read yet: the hourly read picks it up', tone: 'muted' };
+  if (s.error && s.last_run_at !== s.last_ok_at) {
+    return { label: `last read failed (${ago(s.last_run_at, now)}): ${s.error}`, tone: 'error' };
+  }
+  const read = s.last_read === null ? '' : `, ${s.last_read} ${s.last_read === 1 ? 'record' : 'records'}`;
+  if (s.error) return { label: `read ${ago(s.last_ok_at, now)}${read}. ${s.error}`, tone: 'warning' };
+  return { label: `read ${ago(s.last_ok_at, now)}${read}`, tone: 'ok' };
 }
 
 // Model spend split in two: what was paid, and runs on a plan, valued at list price
