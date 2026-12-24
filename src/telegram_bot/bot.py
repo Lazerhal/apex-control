@@ -1432,6 +1432,10 @@ def finding_lines(findings: list[dict], title: str) -> list[str]:
     if not findings:
         return [f"{title}: none.", NO_FINDINGS_YET]
     more = "+" if len(findings) >= FINDINGS_SEARCHED else ""
+    # The API sends them most severe first already; sorted here too, so the order never depends
+    # on it (stable: newest first within a severity, as the API has them)
+    rank = {name: n for n, name in enumerate(("critical", "high", "medium", "low"))}
+    findings = sorted(findings, key=lambda f: rank.get(f["severity"], len(rank)))
     lines = [f"{title} ({len(findings)}{more}):"]
     for f in findings[:FINDINGS_SHOWN]:
         key = f["project"].get("key") or one_line(f["project"].get("name"), 30)

@@ -191,7 +191,8 @@ async def test_a_spec_the_model_cannot_draft_is_tried_again_then_ends_uncounted(
     await idea_build.draft_specs(sessions(), model)
     assert await db.fetchval("select outcome from approval_requests") is None
     assert await db.fetchval("select proposed_action->>'tries' from approval_requests") == "1"
-    assert "being drafted" in (await client.post(f"/api/ideas/{idea['id']}/build")).json()["detail"]
+    again = await client.post(f"/api/ideas/{idea['id']}/build")
+    assert "waits for the local model" in again.json()["detail"]
     for _ in range(idea_build.MAX_TRIES - 1):
         await idea_build.draft_specs(sessions(), model)
     assert len(model.calls) == idea_build.MAX_TRIES

@@ -96,7 +96,8 @@ async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
                   if idea.status == SPEC_READY else f"it is {idea.status}")
         raise BuildRefused(409, f"No spec request for {ref(idea.id)}: {detail}")
     if (pending := await open_request(db, idea.id)) is not None:
-        what = ("is being drafted" if pending.status == "approved"
+        what = ("is approved and waits for the local model (it runs every 5 minutes, not while "
+                "APEX is paused or the GPU is held)" if pending.status == "approved"
                 else "waits for your OK: /approve " + rules.key(pending.number))
         raise BuildRefused(409, f"The spec for {ref(idea.id)} {what}")
     # A waiting L1 request (filed while the type was L1) is replaced by this one, so they don't
