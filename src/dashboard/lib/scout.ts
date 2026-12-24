@@ -74,8 +74,9 @@ export function filterReports(reports: ScoutReport[], search: string): ScoutRepo
 // listed then, and the question as sent
 export type Waiting = { question: string; sensitive: boolean; since: number; known: string[] };
 
-// How far the API's clock may run behind the browser's
-export const CLOCK_SKEW_MS = 5_000;
+// How far the API's clock may run behind the browser's. Generous: a report that was listed
+// before the question went out is already left out by its id
+export const CLOCK_SKEW_MS = 120_000;
 
 // The stored reports that may answer it, newest first: new since it was sent, as private as it
 // was, and the same question. A private report's question is not in the list, so each new

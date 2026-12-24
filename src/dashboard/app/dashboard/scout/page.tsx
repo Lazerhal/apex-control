@@ -227,13 +227,23 @@ export default function ScoutPage() {
         body: JSON.stringify({ question: text, project: askProject || null, sensitive: privateQuestion }),
       });
       setQuestion('');
-      let newest: ScoutReport[] = [];
+      let newest: ScoutReport[] = reports;
       try {
         newest = await newestReports();
       } catch (e) {
         console.error(e);
       }
-      showReport(newest.length ? newest : reports, res.id, privateQuestion);
+      // The answer is on the list even when the list could not be read again or is older
+      if (!newest.some(r => r.id === res.id)) {
+        try {
+          const detail: ScoutReportDetail = await apiFetch(reportPath(res.id));
+          setDetails(prev => ({ ...prev, [detail.id]: detail }));
+          newest = [detail, ...newest];
+        } catch (e) {
+          console.error(e);
+        }
+      }
+      showReport(newest, res.id, privateQuestion);
     } catch (e) {
       console.error(e);
       const status = e instanceof ApiError ? e.status : null;

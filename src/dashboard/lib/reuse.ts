@@ -96,11 +96,14 @@ export type AssetForm = {
   tags: string; // separated by commas
   quality_score: string; // '' or 1 to 5
   last_validated: string; // '' or YYYY-MM-DD
+  // A source project with no key, by its APEX id: shown in source_project, kept as long as the
+  // field still reads it, cleared when the field is emptied. '' when there is none
+  source_fixed: string;
 };
 
 export function emptyForm(): AssetForm {
   return { name: '', type: 'code', description: '', source_project: '', repo_path: '',
-    used_by: '', tags: '', quality_score: '', last_validated: '' };
+    used_by: '', tags: '', quality_score: '', last_validated: '', source_fixed: '' };
 }
 
 export function formOf(asset: ReuseAsset): AssetForm {
@@ -108,7 +111,8 @@ export function formOf(asset: ReuseAsset): AssetForm {
     name: asset.name,
     type: asset.type,
     description: asset.description,
-    source_project: asset.source_project?.key ?? '',
+    source_project: asset.source_project ? projectLabel(asset.source_project) : '',
+    source_fixed: asset.source_project && !asset.source_project.key ? asset.source_project.apex_id : '',
     repo_path: asset.repo_path ?? '',
     used_by: asset.used_by.map(p => p.key).filter(Boolean).join(', '),
     tags: asset.tags.join(', '),
@@ -129,7 +133,7 @@ export type AssetBody = {
   name: string;
   type: string;
   description: string;
-  source_project: string | null;
+  source_project?: string | null; // left out: keep the source project as it is
   repo_path: string | null;
   used_by: string[];
   tags: string[];
@@ -148,7 +152,10 @@ export function bodyOf(form: AssetForm): { body: AssetBody } | { error: string }
   if (!description) return { error: 'Say what it is and what it does.' };
   const usedBy = splitKeys(form.used_by);
   const bad = usedBy.filter(k => !/^[A-Z]{2,5}$/.test(k));
-  const source = form.source_project.trim().toUpperCase();
+  const typed = form.source_project.trim();
+  // The keyless source the form was opened with, still there: kept as it is
+  const keepSource = form.source_fixed !== '' && typed === form.source_fixed;
+  const source = keepSource ? '' : typed.toUpperCase();
   if (source && !/^[A-Z]{2,5}$/.test(source)) bad.unshift(source);
   if (bad.length) return { error: `Not a project key: ${bad.join(', ')}` };
   if (usedBy.length > MAX_USED_BY) return { error: `At most ${MAX_USED_BY} projects.` };
@@ -165,7 +172,7 @@ export function bodyOf(form: AssetForm): { body: AssetBody } | { error: string }
   return {
     body: {
       name, type: form.type, description,
-      source_project: source || null,
+      ...(keepSource ? {} : { source_project: source || null }),
       repo_path: form.repo_path.trim() || null,
       used_by: usedBy, tags, quality_score: quality,
       last_validated: validated || null,
@@ -182,7 +189,8 @@ export function patchOf(initial: AssetForm, form: AssetForm): { body: Partial<As
   const before = bodyOf(initial);
   if ('error' in before) return next; // what was stored cannot be compared: send it all
   const body: Partial<AssetBody> = {};
-  for (const key of Object.keys(next.body) as (keyof AssetBody)[]) {
+  const keys = new Set([...Object.keys(next.body), ...Object.keys(before.body)]) as Set<keyof AssetBody>;
+  for (const key of keys) {
     if (JSON.stringify(next.body[key]) !== JSON.stringify(before.body[key])) {
       (body as Record<string, unknown>)[key] = next.body[key];
     }

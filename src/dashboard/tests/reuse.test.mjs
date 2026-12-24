@@ -102,8 +102,11 @@ describe('the form', () => {
 
   test('an edit sends only what changed', () => {
     const base = reuse.formOf(asset({ source_project: { ...APX, key: null }, used_by: [GGD] }));
-    assert.equal(base.source_project, ''); // a source with no key cannot be shown by key
+    // A source with no key shows by its APEX id, stays while the field reads it, and clears
+    assert.equal(base.source_project, 'SAAS-001');
     assert.deepEqual(reuse.patchOf(base, base), { body: {} });
+    assert.deepEqual(reuse.patchOf(base, { ...base, source_project: '' }), { body: { source_project: null } });
+    assert.deepEqual(reuse.patchOf(base, { ...base, source_project: 'ggd' }), { body: { source_project: 'GGD' } });
     assert.deepEqual(reuse.patchOf(base, { ...base, name: 'Auth kit' }), { body: { name: 'Auth kit' } });
     assert.deepEqual(reuse.patchOf(base, { ...base, used_by: 'ggd, APX' }), { body: { used_by: ['GGD', 'APX'] } });
     assert.deepEqual(reuse.patchOf(base, { ...base, tags: 'AUTH' }), { body: {} }); // same tag, cleaned

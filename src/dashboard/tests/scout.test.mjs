@@ -75,9 +75,9 @@ describe('answerCandidates', () => {
     assert.deepEqual(scout.answerCandidates(list.slice(0, 2), waiting), []);
   });
 
-  test('allows a few seconds of clock skew, not a minute', () => {
-    assert.equal(scout.answerCandidates([report({ id: 'n', question: 'Q?', created_at: at(-3) })], waiting).length, 1);
-    assert.equal(scout.answerCandidates([report({ id: 'n', question: 'Q?', created_at: at(-50) })], waiting).length, 0);
+  test('allows two minutes of clock skew, not more', () => {
+    assert.equal(scout.answerCandidates([report({ id: 'n', question: 'Q?', created_at: at(-100) })], waiting).length, 1);
+    assert.equal(scout.answerCandidates([report({ id: 'n', question: 'Q?', created_at: at(-200) })], waiting).length, 0);
   });
 
   test('every new private report is a candidate for a private question, never for an open one', () => {

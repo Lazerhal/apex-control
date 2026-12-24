@@ -89,7 +89,7 @@ function AssetEditor({ initial, saving, error, onSave, onCancel }: {
             {TYPES.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         </Field>
-        <Field label="Comes from (project key)"><input value={form.source_project} onChange={set('source_project')} placeholder="APX" maxLength={5} style={input} /></Field>
+        <Field label="Comes from (project key)"><input value={form.source_project} onChange={set('source_project')} placeholder="APX" maxLength={30} style={input} /></Field>
         <Field label="Path in its repo, or a link"><input value={form.repo_path} onChange={set('repo_path')} placeholder="src/auth.py" maxLength={500} style={input} /></Field>
         <Field label="Used by (project keys)"><input value={form.used_by} onChange={set('used_by')} placeholder="GGD, DCL" style={input} /></Field>
         <Field label="Tags (comma separated)"><input value={form.tags} onChange={set('tags')} placeholder="auth, jwt" style={input} /></Field>
