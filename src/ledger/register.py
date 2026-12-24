@@ -223,8 +223,9 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
         # The vendor's own gaps
         if billed or v.status == "trial":
             if v.billing is None:
+                cost = ", and what does it cost" if amount(v.amount_usd) is None else ""
                 vendor_gaps.append(Gap("billing", f"{v.name}: how does it bill (monthly, yearly, "
-                                       "per use, free or one-time)?", vendor_id=v.id))
+                                       f"per use, free or one-time){cost}?", vendor_id=v.id))
             elif v.billing not in ("free",) and amount(v.amount_usd) is None:
                 vendor_gaps.append(Gap("amount", f"{v.name}: what does it cost?", vendor_id=v.id))
             needs_date = v.status == "trial" or (billed and v.billing == "fixed-annual")
