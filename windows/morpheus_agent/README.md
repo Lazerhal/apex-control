@@ -7,8 +7,10 @@ settings; Morpheus can.
 What it does:
 
 - **Readings, every minute:** CPU, motherboard, fan, drive and GPU hot spot readings from
-  LibreHardwareMonitor, plus the UPS's battery state, sent to `POST /api/machine/readings`. They
-  show on the Machine page and feed the alert rules (`src/machine/alerts.py`).
+  LibreHardwareMonitor, Windows' memory use straight from Windows (`memory.py`, the same "In use"
+  share Task Manager shows), plus the UPS's battery state, sent to `POST /api/machine/readings`.
+  They show on the Machine page and feed the alert rules (`src/machine/alerts.py`). Memory never
+  comes from LibreHardwareMonitor: its RAM readings stay off (step 3).
 - **Gaming hold:** while a program from its `games` list runs, it holds the GPU (`gaming`, 3
   minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
@@ -55,12 +57,25 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    py -3.12 -m win32.scripts.pywin32_postinstall -install
    ```
 
-3. **LibreHardwareMonitor.** Download the latest release from
+3. **LibreHardwareMonitor.** First, **make sure SignalRGB isn't running, and never run it
+   alongside LibreHardwareMonitor.** The two together froze the PC twice, and SignalRGB is being
+   retired (master plan, Stage 3). Quit it from its tray icon (or end it in Task Manager), then
+   take it out of the startup apps (Settings > Apps > Startup) or uninstall it, so it doesn't
+   come back at the next sign-in. RGB goes through OpenRGB once its device test passes (below),
+   and is optional until then.
+
+   Then download the latest release from
    github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases, unzip it to
    `C:\Program Files\LibreHardwareMonitor`, and run `LibreHardwareMonitor.exe` as Administrator.
    In its Options menu tick **Run On Windows Startup** and **Start Minimized**, then **Remote Web
    Server > Run** (port 8085). If Windows Firewall asks about it, allow nothing: Morpheus reads it
    on this PC only.
+
+   **Keep its RAM readings off.** Untick RAM in its list of hardware, so it never reads the
+   memory modules. Then quit it and check that `LibreHardwareMonitor.config` beside the .exe
+   has `<add key="ramMenuItem" value="false" />`, and start it again. Its memory reads collided
+   with SignalRGB on the memory bus and froze the PC twice (Dec 23), so this stays off for good;
+   Morpheus takes the memory figure from Windows instead.
 
 4. **The agent's files.** Copy the `windows` folder out of WSL (check the distro's name with
    `wsl -l` first):
@@ -122,12 +137,23 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    ```
 
    **401** is right: it answered, and refused a call without the key. **000** means WSL can't
-   reach Windows' localhost (WSL's default NAT networking). Then pick one:
+   reach Windows' localhost, which is what WSL's default NAT networking does.
 
-   - **Mirrored networking (simplest, Windows 11 22H2 or later):** add `networkingMode=mirrored`
-     under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` (this restarts every
-     APEX service). Nothing else changes.
-   - **Stay on NAT:** in WSL, `ip route show default dev eth0` gives the Windows host's address (the
+   **The build node runs WSL with mirrored networking** (since Dec 23), so APEX reaches the agent
+   on `http://127.0.0.1:8766`, the agent keeps its defaults (`listen_host` 127.0.0.1, callers
+   from localhost only), APEX's `.env` needs no `MORPHEUS_URL`, and no firewall rule is needed.
+   It is set in `%UserProfile%\.wslconfig` (Windows 11 22H2 or later):
+
+   ```ini
+   [wsl2]
+   networkingMode=mirrored
+   ```
+
+   A change to it takes effect after `wsl --shutdown`, which stops every APEX service; they
+   start again with WSL. Check it in WSL with `wslinfo --networking-mode` (it prints
+   `mirrored`). If the curl above gives 000 on mirrored networking, check that file first.
+
+   - **Only if WSL ever goes back to NAT:** in WSL, `ip route show default dev eth0` gives the Windows host's address (the
      `via` one, e.g. 172.24.16.1) and `ip -4 addr show eth0` gives WSL's own network (e.g.
      172.24.18.5/20, so 172.24.16.0/20). In `morpheus.json` set `"listen_host"` to the Windows
      host's address and add WSL's network to `"allowed_clients"` (the agent refuses any other
@@ -143,7 +169,8 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
 
      Restart the service and `sudo systemctl restart apex-api`, then run the curl above with
      the new address. NAT's addresses can change when Windows restarts; if APEX stops reaching
-     the agent after a restart, redo these settings and the firewall rule (or switch to mirrored).
+     the agent after a restart, redo these settings and the firewall rule (or switch back to
+     mirrored).
 
 9. **Try one action** from WSL:
 
@@ -154,6 +181,20 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
 
    Austin tells you about the request; `/approve A-n`, and within a minute the plan switches
    (check with `powercfg /getactivescheme`).
+
+## Updating it
+
+After a deploy that changes this folder, copy the `windows` folder again (step 4's `robocopy`
+line) and restart the service in an admin PowerShell:
+
+```powershell
+cd "C:\Program Files\APEX\Morpheus"
+py -3.12 morpheus_service.py restart
+```
+
+`morpheus.json` and `key.txt` stay as they are unless the change says otherwise. Then, in WSL,
+`cd ~/repos/apex-control && .venv/bin/python -m src.machine.morpheus status` gives the version
+the agent now runs.
 
 ## Removing it
 
@@ -222,12 +263,16 @@ time, in any order.
 ## The OpenRGB device test
 
 Hunter approved moving from SignalRGB and iCUE to OpenRGB on Dec 18, once OpenRGB drives every
-device, the Corsair iCUE Link ones included. The test is his to run, at the PC:
+device, the Corsair iCUE Link ones included. Since Dec 23 SignalRGB is retired whatever the test
+shows (it froze the PC twice running alongside LibreHardwareMonitor); if OpenRGB can't cover the
+devices, RGB control is optional. The test is his to run, at the PC, with LibreHardwareMonitor's
+RAM readings off (step 3):
 
 1. Install OpenRGB (openrgb.org, the latest Windows release), run it once as Administrator so it
    can reach the motherboard and RAM, and let it scan. Turn on **Settings > SDK Server > Start
    Server** (port 6742).
-2. Quit SignalRGB and iCUE from their tray icons: they hold the devices too.
+2. Quit iCUE from its tray icon: it holds the devices too. SignalRGB should already be gone;
+   if it still runs, quit it.
 3. In a normal PowerShell:
 
    ```powershell
@@ -241,10 +286,10 @@ device, the Corsair iCUE Link ones included. The test is his to run, at the PC:
    cooler's LCD is in use (OpenRGB doesn't drive the LCD). It ends with PASS or FAIL and writes
    `openrgb-device-test-<date>.json` in your user folder (`C:\Users\<you>`; `--out` picks
    another place). `--restore <profile>` loads an OpenRGB
-   profile at the end; otherwise load your usual one (or start SignalRGB again).
+   profile at the end; otherwise load your usual one in OpenRGB. Don't start SignalRGB again.
 
-It talks only to OpenRGB on this PC and changes only the lights while it runs. Whether SignalRGB
-and iCUE are retired is decided from the result, by Hunter.
+It talks only to OpenRGB on this PC and changes only the lights while it runs. Whether iCUE is
+retired too is decided from the result, by Hunter.
 
 ## Shutdown and restart
 

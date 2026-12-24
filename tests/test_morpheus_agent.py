@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from windows.morpheus_agent import actions, apex, config, lhm, power, presence
+from windows.morpheus_agent import actions, apex, config, lhm, memory, power, presence
 from windows.morpheus_agent.__main__ import main
 from windows.morpheus_agent.agent import Agent
 from windows.morpheus_agent.server import allowed_client, make_server
@@ -157,7 +157,7 @@ def test_readings_from_a_new_libre_hardware_monitor():
     got = dict(lhm.readings(NEW_TREE, {"Samsung SSD 990 PRO 2TB": "C"}, ("Fan #7",)))
     assert got == {
         "cpu.temp_c": 61.5, "cpu.power_w": 88.2, "host.cpu.util_pct": 12.5,
-        "host.mem.used_pct": 47.3, "board.temp_c": 38.0, "gpu0.hotspot_c": 64.0,
+        "board.temp_c": 38.0, "gpu0.hotspot_c": 64.0,
         "gpu0.fan.rpm": 1400.0, "fan.cpu_fan.rpm": 1020.0, "fan.chassis_fan_1.rpm": 880.0,
         "fan.chassis_fan_1_2.rpm": 870.0, "fan.aio_pump.rpm": 2400.0,
         "drive.c.temp_c": 41.0, "drive.wd_blue_4tb.temp_c": 35.0}
@@ -168,9 +168,60 @@ def test_every_reading_is_a_name_apex_takes():
     from src.machine.sensors import valid_name
     from src.machine.windows import readings_from
     from datetime import datetime, timezone
-    items = lhm.readings(NEW_TREE) + power.readings(power.UpsState(True, 80.0, 12.5))
+    items = lhm.readings(NEW_TREE) + power.readings(power.UpsState(True, 80.0, 12.5)) \
+        + memory.readings(47.3)
     assert all(valid_name(name) and not OWN_SENSORS.match(name) for name, _ in items)
     assert len(readings_from(items, None, datetime.now(timezone.utc))) == len(items)
+
+
+# ── Memory, from Windows itself ───────────────────────────────────
+
+def test_libre_hardware_monitor_s_memory_is_never_sent():
+    """Its RAM readings stay off (ramMenuItem false); one it still shows is left out, so the
+    figure always comes from Windows."""
+    assert not any(name.startswith("host.mem") for name, _ in lhm.readings(NEW_TREE))
+
+
+@pytest.mark.parametrize("total,available,expected", [
+    (32 * 2**30, 24 * 2**30, 25.0), (64 * 2**30, 0, 100.0), (64 * 2**30, 64 * 2**30, 0.0),
+    (3, 1, 66.7)])
+def test_memory_use_is_the_share_of_physical_memory_in_use(total, available, expected):
+    assert memory.used_pct(total, available) == expected
+
+
+@pytest.mark.parametrize("total,available", [(0, 0), (-1, 0), (8, 9), (8, -1)])
+def test_memory_figures_that_can_t_be_right_are_refused(total, available):
+    with pytest.raises(memory.MemoryReadError, match="can't be right"):
+        memory.used_pct(total, available)
+
+
+def test_memory_is_not_read_off_windows():
+    if sys.platform != "win32":
+        assert memory.read() is None
+    assert memory.readings(None) == []
+    assert memory.readings(41.2) == [("host.mem.used_pct", 41.2)]
+
+
+def test_a_round_sends_windows_memory_and_lhm_s_readings_each_on_their_own(cfg):
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_ups=lambda: None,
+                  read_memory=lambda: 52.4)
+    found, problems = agent.readings()
+    assert dict(found)["host.mem.used_pct"] == 52.4 and "cpu.temp_c" in dict(found)
+    assert problems == []
+
+    def broken():
+        raise memory.MemoryReadError("Windows did not give its memory use")
+    agent.read_memory = broken
+    found, problems = agent.readings()
+    assert "host.mem.used_pct" not in dict(found) and "cpu.temp_c" in dict(found)
+    assert problems == ["Windows did not give its memory use"]
+
+    def no_lhm():
+        raise lhm.LhmError("LibreHardwareMonitor did not answer")
+    agent.read_tree, agent.read_memory = no_lhm, lambda: 52.4
+    found, problems = agent.readings()
+    assert found == [("host.mem.used_pct", 52.4)]
+    assert problems == ["LibreHardwareMonitor did not answer"]
 
 
 def drive(n, name, temp):

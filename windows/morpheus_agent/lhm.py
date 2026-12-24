@@ -1,8 +1,12 @@
 """Readings from LibreHardwareMonitor's web server (its data.json), named the way APEX names them
 (src/machine/windows.py in apex-control):
 
-    cpu.temp_c  cpu.power_w  host.cpu.util_pct  host.mem.used_pct  board.temp_c
+    cpu.temp_c  cpu.power_w  host.cpu.util_pct  board.temp_c
     gpu0.hotspot_c  gpu0.fan.rpm  fan.<label>.rpm  drive.<letter or name>.temp_c
+
+Windows' memory use (host.mem.used_pct) is not read here: it comes from Windows itself
+(memory.py). LibreHardwareMonitor's RAM readings stay off (ramMenuItem false), and any memory
+sensor it still shows is left out.
 
 data.json is a tree: the PC, then each piece of hardware (CPU, motherboard and its fan chip, GPU,
 memory, drives), then groups (Temperatures, Fans, Load, Powers), then the sensors, whose Value is
@@ -40,7 +44,6 @@ CPU_POWER = ("cpu package", "package")
 BOARD_TEMPS = ("motherboard", "system", "mainboard")
 HOTSPOT = ("gpu hot spot", "hot spot", "gpu hotspot", "hotspot")
 DRIVE_TEMPS = ("temperature", "composite temperature", "temperature 1", "composite")
-MEMORY_LOAD = ("memory", "physical memory")
 # The maker part of an NVIDIA GPU's id, or its icon's name in older versions
 NVIDIA = ("gpu-nvidia", "nvidiagpu", "nvidia")
 
@@ -187,8 +190,6 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
             out["cpu.power_w"] = power["value"]
         if load := _pick(of("cpu", "load", cpu), ("cpu total", "total")):
             out["host.cpu.util_pct"] = load["value"]
-    if memory := _pick(of("memory", "load"), MEMORY_LOAD):
-        out["host.mem.used_pct"] = memory["value"]
     if board := _pick(of("board", "temperature"), BOARD_TEMPS):
         out["board.temp_c"] = board["value"]
     # gpu0 is the NVIDIA GPU that nvidia-smi in WSL calls 0: never an integrated one. With more
