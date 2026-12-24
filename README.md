@@ -25,6 +25,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
+- `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors and Plausible traffic into findings
 - `src/ledger/` — Ledger: income from Stripe and Gumroad, read only, next to costs
 
 ## Scout
@@ -904,6 +905,79 @@ services from its docs (`docs/integrations.md`: name, status, tier, criticality,
 dashboard link when it is an http(s) address) and its GitHub part: connected, read failed (with
 why), not read lately (no good read in 90 minutes), not read yet, not a GitHub repo, or no repo;
 the newest commit, commits in 7 days, CI, and the open PRs with their CI.
+
+## Findings from Sentry and Plausible
+
+Sentinel's findings ingestor (`src/findings_ingest/`, the `findings-ingest` job) runs every hour
+and turns Sentry errors and Plausible traffic into findings: rows of `recommendations`, which the
+Findings page, `/recommend`, the Reports page and `/weekly` already show. It only reads. Each
+source stays off, and nothing fails, until its settings are all there; then the other still runs.
+
+**Sentry.** For each `KEY=org/project` in `SENTRY_PROJECTS` (a key may repeat: DCL has a backend
+and a frontend project), one `GET /api/0/organizations/{org}/issues/` with `project`,
+`query=is:unresolved`, `statsPeriod=24h` and `sort=freq`, 25 issues at most. Each unresolved issue
+with events in the last 24 hours is one `bug-fix` finding, ranked from those 24 hours:
+
+| Severity | When |
+| --- | --- |
+| critical | a fatal error (a crash), or 1,000+ events, or 100+ users |
+| high | Sentry says escalating or regressed, or new today with 10+ events, or 100+ events, or 20+ users |
+| medium | any other error, and an unhandled exception at any level |
+| low | a handled warning, info or debug message |
+
+The finding says how many events and users, the level, Sentry's own status, where it happened,
+and a link to the issue (made from the org and the issue's id, never taken from Sentry's answer).
+
+**Plausible.** For each `KEY=domain` in `PLAUSIBLE_SITES`, Stats API v2 (`POST /api/v2/query` at
+`PLAUSIBLE_URL`; Plausible CE 2.1 or newer) for the last 7 whole days, up to yesterday in
+`APEX_TIMEZONE`, and the 7 before them. A site with under 50 visitors the week before gets nothing,
+since small numbers swing. Otherwise:
+
+| Severity | When | Type |
+| --- | --- | --- |
+| critical | visitors at 5% of the week before or less: the script may be gone, or the site down | bug-fix |
+| high | visitors down 40% or more | traffic-opportunity |
+| medium | visitors down 25% or more | traffic-opportunity |
+| medium | bounce rate up 15 points or more | ux-improvement |
+| low | visitors up 50% or more: see what drove it | traffic-opportunity |
+
+The finding gives both weeks' visitors, pageviews, bounce rate and visit length, and this week's
+top sources (one more query, only when there is a finding).
+
+**One finding each.** A finding's last supporting signal is its source (`Source: sentry
+hal-builds/123`, `Source: plausible geargamedaily.com visitors 2026-W52`), and later runs find it by
+that, so nothing is made twice. An open finding (new, reviewed, accepted, in progress) gets its
+severity and numbers brought up to date, and keeps its status. A rejected one is never touched
+again. A done one stays done, unless it is a Sentry issue still happening 24 hours after it was
+marked done (or one Sentry calls regressed): then it is new again, and says it came back. A
+Plausible finding is kept for its ISO week; a visitors finding still open from an earlier week is
+updated rather than made again. A new or reopened finding is a `finding.created` or
+`finding.reopened` event (module sentinel).
+
+**Failures.** A Sentry project or Plausible site that can't be read (wrong name, refused token,
+down) is logged in APEX's own words, never the source's answer; the others are still read and
+saved, then the job fails naming what failed, so the supervisor says so. A key in
+`SENTRY_PROJECTS` or `PLAUSIBLE_SITES` with no live project fails it the same way.
+
+**Settings** (`.env`; tokens go into Bitwarden first):
+
+- `SENTRY_TOKEN`: a Sentry personal token (User settings, Personal Tokens) with only
+  **event:read**; or an internal integration with only Issue & Event: Read. Organization tokens
+  (`sntrys_`) can't read issues.
+- `SENTRY_PROJECTS`: `GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend,DCL=hal-builds/diycutlist-frontend`
+- `SENTRY_URL`: `https://sentry.io` unless Sentry is self-hosted.
+- `PLAUSIBLE_URL`: the Plausible address APEX reaches, e.g. `https://plausible.example.com`.
+- `PLAUSIBLE_KEY`: a Stats API key (Plausible: Account settings, API keys, Stats API).
+- `PLAUSIBLE_SITES`: for example `GGD=geargamedaily.com,DCL=diycutlist.com`, each domain exactly
+  as the site is named in Plausible.
+- `FINDINGS_INGEST=false` turns the whole job off.
+
+To see what it would make without writing anything, then to run it once:
+
+```sh
+.venv/bin/python -m src.findings_ingest --dry-run
+.venv/bin/python -m src.findings_ingest
+```
 
 ## Grok review
 

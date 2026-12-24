@@ -177,6 +177,20 @@ class Settings(BaseSettings):
     # Which project each Gumroad product belongs to, as product_id=KEY pairs, comma separated.
     # A product not listed counts as shared income
     ledger_gumroad_products: str = ""
+    # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
+    # traffic into findings, read only. false: none. Each source is off until its settings are set
+    findings_ingest: bool = True
+    # A Sentry token that can read issues and events (event:read) and nothing else
+    sentry_token: str = ""
+    sentry_url: str = "https://sentry.io"
+    # Which Sentry projects each APEX project has, as KEY=org/project pairs, comma separated
+    # (e.g. "GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend"). A key may repeat
+    sentry_projects: str = ""
+    # Plausible (self-hosted on Coolify): its address, a Stats API key, and each project's site
+    # as KEY=domain pairs, comma separated (e.g. "GGD=geargamedaily.com")
+    plausible_url: str = ""
+    plausible_key: str = ""
+    plausible_sites: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -342,6 +356,92 @@ class Settings(BaseSettings):
                 raise ValueError(f"LEDGER_GUMROAD_PRODUCTS has {product} twice")
             seen.add(product)
         return value
+
+    @field_validator("sentry_url", "plausible_url")
+    @classmethod
+    def address_is_web(cls, value: str, info) -> str:
+        value = value.strip().rstrip("/")
+        if not value:
+            return value
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            parts = None
+        if not parts or parts.scheme not in ("http", "https") or not parts.hostname \
+                or parts.query or parts.fragment or parts.username or parts.password:
+            raise ValueError(f"{info.field_name.upper()} must be an http(s) address with no "
+                             "login, query or fragment, e.g. https://plausible.example.com")
+        return value
+
+    @field_validator("sentry_token", "plausible_key")
+    @classmethod
+    def token_is_one_word(cls, value: str, info) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_\-.=+/]{8,500}", value):
+            raise ValueError(f"{info.field_name.upper()} must be one token, with no spaces")
+        return value
+
+    @field_validator("sentry_projects")
+    @classmethod
+    def sentry_projects_are_named(cls, value: str) -> str:
+        seen = set()
+        for pair in value.split(","):
+            if not pair.strip():
+                continue
+            key, _, project = (part.strip() for part in pair.partition("="))
+            org, _, slug = project.partition("/")
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", org) \
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,99}", slug):
+                raise ValueError("SENTRY_PROJECTS must be KEY=org/project pairs, comma separated, "
+                                 "e.g. GGD=hal-builds/geargamedaily")
+            # One Sentry project under two APEX projects would give each issue two findings
+            if (org, slug) in seen:
+                raise ValueError(f"SENTRY_PROJECTS has {org}/{slug} twice")
+            seen.add((org, slug))
+        return value
+
+    @field_validator("plausible_sites")
+    @classmethod
+    def plausible_sites_are_named(cls, value: str) -> str:
+        seen = set()
+        for pair in value.split(","):
+            if not pair.strip():
+                continue
+            key, _, site = (part.strip() for part in pair.partition("="))
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", site):
+                raise ValueError("PLAUSIBLE_SITES must be KEY=domain pairs, comma separated, "
+                                 "e.g. GGD=geargamedaily.com")
+            if site.lower() in seen:
+                raise ValueError(f"PLAUSIBLE_SITES has {site} twice")
+            seen.add(site.lower())
+        return value
+
+    @property
+    def sentry_project_list(self) -> list[tuple[str, str, str]]:
+        """Each APEX project key with one of its Sentry projects: (key, org, project)."""
+        found = []
+        for pair in self.sentry_projects.split(","):
+            if pair.strip():
+                key, _, project = (part.strip() for part in pair.partition("="))
+                org, _, slug = project.partition("/")
+                found.append((key, org, slug))
+        return found
+
+    @property
+    def plausible_site_list(self) -> list[tuple[str, str]]:
+        """Each APEX project key with its Plausible site: (key, domain)."""
+        pairs = (pair.partition("=") for pair in self.plausible_sites.split(",") if pair.strip())
+        return [(key.strip(), site.strip()) for key, _, site in pairs]
+
+    @property
+    def sentry_ready(self) -> bool:
+        return bool(self.sentry_token and self.sentry_url and self.sentry_projects.strip())
+
+    @property
+    def plausible_ready(self) -> bool:
+        return bool(self.plausible_url and self.plausible_key and self.plausible_sites.strip())
 
     @property
     def ledger_stripe_accounts(self) -> dict[str, str]:
