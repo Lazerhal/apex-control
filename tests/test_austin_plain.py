@@ -104,7 +104,8 @@ def test_a_missing_or_unknown_project_is_asked_back(text, start):
 
 @pytest.mark.parametrize("text", [
     "What is 2+2?", "tell me a joke", "what do you think about the plan?", "thanks", "yes", "hi",
-    "approve the plan", "forge ahead with the plan", "/task APX typed", "", "   ",
+    "approve the plan", "forge ahead with the plan", "/task APX typed", "", "   ", "go on",
+    "carry on",
 ])
 def test_everything_else_is_for_hermes(text):
     assert understood(text) is None

@@ -170,7 +170,8 @@ _POWER = [
 ]
 _PAUSE = re.compile(r"pause(?:\s+(?:apex|everything|all\s+work|the\s+builds?|builds?|forge))?"
                     r"(?:\s*(?:[:,\-–—]\s*|\s+because\s+|\s+for\s+)(?P<rest>.+))?", re.IGNORECASE)
-_RESUME = re.compile(r"(?:resume|unpause|carry\s+on|go\s+on)(?:\s+(?:apex|everything|work|builds?))?",
+# Not "go on" or "carry on": in a chat they mean "tell me more"
+_RESUME = re.compile(r"(?:resume|unpause)(?:\s+(?:apex|everything|work|builds?))?",
                      re.IGNORECASE)
 _GPU_HOLD = re.compile(
     r"i(?:'m|\s+am)\s+(?P<what>gaming|playing(?:\s+a\s+game|\s+games)?|using\s+the\s+(?:pc|computer|gpu))"
