@@ -516,6 +516,15 @@ def test_redact():
     assert len(redact("x " * 1000)) == 500
 
 
+def test_redact_hides_a_cloudflare_tunnel_token_whole():
+    # Base64 with / and + in it: the long-string pattern alone would leave pieces of it
+    from src.forge_worker.runner import redact
+    from tests.test_log_safety import TUNNEL
+    assert "/" in TUNNEL or "+" in TUNNEL
+    out = redact(f"cloudflared tunnel run --token {TUNNEL}\nTUNNEL_TOKEN={TUNNEL}\nfound {TUNNEL}")
+    assert out == "cloudflared tunnel run --token [redacted]\nTUNNEL_TOKEN=[redacted]\nfound [redacted]"
+
+
 async def test_failure_logs_are_redacted(client, apx, worker, fakes, caplog):
     caplog.set_level(logging.INFO, logger="src.forge_worker")
     token = "ghp_" + "Z" * 36

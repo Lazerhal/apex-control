@@ -128,9 +128,84 @@ day's brief is skipped. The bot reads the setting at start: restart `apex-bot` a
 The API, the bot and the worker call `src/log_safety.install()` at start. It sets the `httpx`
 and `httpcore` loggers to WARNING, because httpx logs every request URL at INFO and a Telegram
 Bot API URL contains the bot token. As a backstop it also redacts anything shaped like
-`bot<digits>:<token>` from every log line (message, arguments and tracebacks) from any logger.
+`bot<digits>:<token>` from every log line (message, arguments and tracebacks) from any logger,
+and so for Cloudflare tunnel tokens and JWTs (anything that starts `eyJ`) and the value after
+`--token` or `TUNNEL_TOKEN=`. The Forge worker's redaction of child-process output hides them too.
 If a token was logged before this change, it is still in the old logs: rotate it with
 BotFather (`/revoke`) and clear or rotate the logs.
+
+## Rotating the Cloudflare tunnel token
+
+`cloudflared service install <token>` puts the token in the unit's `ExecStart`, so it shows in
+`ps aux`, `/proc/<pid>/cmdline`, `systemctl show` and `systemctl cat`. The drop-in
+`infra/cloudflared/token.conf` replaces that `ExecStart` with
+`cloudflared --no-autoupdate tunnel run --token-file /etc/cloudflared/tunnel.token`: cloudflared
+reads the token from a root-only file, so `ps` shows only the path, and nothing logs it.
+`--token-file` needs cloudflared 2025.4.0 or later (this PC has 2026.6.1). On an older one, install
+`infra/cloudflared/older-cloudflared-token-env.conf` as `token.conf` instead: it passes the token
+as `TUNNEL_TOKEN` through `EnvironmentFile=/etc/cloudflared/tunnel.env` (one line,
+`TUNNEL_TOKEN=<token>`), which also keeps it out of `ps`, and `systemctl show` does not print an
+environment file's contents. APEX itself never needs the token, so it is not in `.env`.
+
+The token goes only into that file. It is typed in with `read -s`, so it never shows on screen,
+in the shell history or in `ps`, and is never an argument to a command.
+
+1. Check the version (2025.4.0 or later uses `token.conf`) and where cloudflared is (the drop-in
+   runs `/usr/bin/cloudflared`; if this says another path, change the drop-in's last line to it):
+
+       cloudflared --version
+       command -v cloudflared
+
+2. In the Cloudflare dashboard: Networking, Tunnels, your tunnel, Overview, Tunnel token card,
+   **Rotate token**. If the old token may have leaked, tick **Also disconnect existing replicas**:
+   the tunnel is then down until step 4 is done. Copy the new token.
+3. Save it in Bitwarden.
+4. Write it to the root-only file, install the drop-in, take the old token out of the original
+   unit file, and restart (from `~/repos/apex-control`, after `git pull`):
+
+       sudo -v
+       sudo mkdir -p /etc/cloudflared
+       sudo install -m 600 -o root -g root /dev/null /etc/cloudflared/tunnel.token
+       read -rsp 'New tunnel token (paste from Bitwarden; nothing shows): ' TOKEN; echo
+       printf '%s\n' "$TOKEN" | sudo tee /etc/cloudflared/tunnel.token >/dev/null; unset TOKEN
+       sudo install -D -m 644 -o root -g root infra/cloudflared/token.conf \
+         /etc/systemd/system/cloudflared.service.d/token.conf
+       sudo sed -i -E 's#--token[=[:space:]]+[^[:space:]]+#--token-file /etc/cloudflared/tunnel.token#' \
+         "$(systemctl show -p FragmentPath --value cloudflared)"
+       sudo systemctl daemon-reload
+       sudo systemctl restart cloudflared
+
+   The `sed` line swaps `--token <old token>` in the original unit
+   (`/etc/systemd/system/cloudflared.service`) for the same `--token-file`, so the old token is
+   no longer on disk there and the unit is right even without the drop-in. Run again, it changes
+   nothing.
+5. Check (each count must be 0; the brackets stop `grep` from finding its own command line):
+
+       sudo stat -c '%U %G %a' /etc/cloudflared/tunnel.token      # root root 600
+       ps aux | grep '[c]loudflared'                               # ... --token-file /etc/cloudflared/tunnel.token
+       ps aux | grep -c '[e]yJ'                                    # 0
+       systemctl show cloudflared | grep -c '[e]yJ'                # 0
+       systemctl cat cloudflared | grep -c '[e]yJ'                 # 0
+       sudo journalctl -u cloudflared --no-pager | grep -c '[e]yJ'  # 0 (cloudflared never logs it)
+       systemctl is-active cloudflared                             # active
+       sudo journalctl -u cloudflared --since '5 min ago' --no-pager | grep -c 'Registered tunnel connection'
+
+   The last count should be 1 or more (usually 4), and the dashboard should show the tunnel as
+   Healthy. If cloudflared fails with "Failed to read token file" or "Provided Tunnel token is not
+   valid", repeat the two `read`/`printf` lines of step 4 and restart.
+6. Old copies of the old token are dead once it is rotated, but worth removing. Each command
+   prints a count, never the token:
+
+       grep -c '[e]yJ' ~/.bash_history                             # the old `service install` line
+       grep -c '^CLOUDFLARE_TUNNEL_TOKEN=.' ~/repos/apex-control/.env
+
+   If the first is not 0: `history -c; sed -i '/[e]yJ/d' ~/.bash_history` (`history -c` in every
+   open shell, or one writes the line back when it closes). If the second is not 0:
+   `sed -i '/^CLOUDFLARE_TUNNEL_TOKEN=/d' ~/repos/apex-control/.env` (APEX does not read it).
+
+Next time, only steps 2 to 5 are needed (the drop-in is already in place): rotate, save to
+Bitwarden, the `sudo -v`, `read` and `printf` lines, then `sudo systemctl restart cloudflared` and
+the checks.
 
 ## Telegram commands (BotFather `/setcommands`)
 

@@ -67,7 +67,6 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_owner_chat_id: str = ""
     hermes_telegram_bot_token: str = ""
-    cloudflare_tunnel_token: str = ""
     anthropic_api_key: str = ""
     google_api_key: str = ""
     deepseek_api_key: str = ""

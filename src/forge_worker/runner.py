@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from src.log_safety import TOKEN_VALUE, TUNNEL_TOKEN
 from src.model_log import reported_usage
 
 # The only environment variables a child process gets: never the worker's own settings
@@ -70,6 +71,10 @@ def _hide_field(match: re.Match) -> str:
 _REDACT = (
     # First: a password in a URL can look like a field (https://me:password:x@host)
     (re.compile(r"(\w+://)[^\s/@]+@"), r"\1[redacted]@"),
+    # A Cloudflare tunnel token or a JWT, whole: base64 with / in it, which the long-string
+    # pattern below would only take in pieces; and --token <x> or TUNNEL_TOKEN=<x>
+    (TUNNEL_TOKEN, "[redacted]"),
+    (TOKEN_VALUE, r"\1[redacted]"),
     (_FIELD, _hide_field),
     (re.compile(r"\b(gh[pousr]_|github_pat_|glpat-|xox[abpr]-|sk-(ant-)?)[\w-]{8,}"), "[redacted]"),
     (re.compile(r"(?i)\b(bearer|token|basic)\s+[\w.~+/=-]{8,}"), r"\1 [redacted]"),
