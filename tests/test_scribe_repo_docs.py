@@ -307,3 +307,105 @@ async def test_files_without_an_id_are_taken_as_the_named_project(repo):
     result = await repo_docs.import_files("VLF", repo.files())
     assert result.refused is None
     assert (await repo.project_now())["goal"] == "Sell it"
+
+
+def test_a_broken_apex_md_stops_nothing(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "project-overview.md").write_text(
+        "---\napex_id: APEX-PROD-202606-001\n---\n\n## Project identity\n\n| Field | Value |\n"
+        "| --- | --- |\n| Type | product-tool |\n| Stage | planning |\n")
+    (tmp_path / "APEX.md").write_bytes(b"\xff\xfe not text")
+    files, problems = repo_docs.read_repo(tmp_path)
+    assert problems == [] and list(files) == ["docs/project-overview.md"]
+
+
+def test_check_takes_new_rows_as_an_import_does(tmp_path):
+    data = {"project-identity": {"apex_id": "APEX-PROD-202606-001", "name": "VoltForge",
+                                 "type": "product-tool", "stage": "planning"},
+            "task-backlog": {"tasks": [{"title": "Write it", "priority": "low", "type": "bug"}]}}
+    for path, text in write(data, "product-tool", "planning").items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    files, _ = repo_docs.read_repo(tmp_path)
+    assert repo_docs.check_files(files, datetime.now(zone()).date()).problems == []
+
+
+def test_an_id_of_another_shape_is_not_printed(tmp_path, capsys):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "project-overview.md").write_text(
+        "---\napex_id: sk-ant-abcdefghijklmnopqrstuvwx1234\n---\n\n## Project identity\n\n"
+        "| Field | Value |\n| --- | --- |\n| Type | sk-ant-zyxwvutsrqponmlkjihg9876 |\n| Stage | planning |\n")
+    repo_docs.run_check(tmp_path)
+    out = capsys.readouterr().out
+    assert "sk-ant" not in out and out.startswith("an ID APEX can't read: ?, planning")
+
+
+async def test_a_missing_cell_clears_nothing_with_replace(repo, client):
+    await client.post(f"{repo.url}/tasks", json={"title": "First", "description": "Keep this"})
+    await repo.copy()
+    repo.edit("docs/tasks.md", "| Keep this |", "|  |")
+    repo.edit("docs/tasks.md", "| First |", "| First one |")
+    result = await repo_docs.import_files("VLF", repo.files(), replace=True)
+    assert result.refused is None
+    (task,) = await repo.rows("tasks")
+    assert (task["title"], task["description"]) == ("First one", "Keep this")
+
+
+async def test_a_row_without_an_id_is_imported_once(repo):
+    await repo.copy()
+    header = next(line for line in repo.read("docs/tasks.md").splitlines() if line.startswith("| ID |"))
+    text = repo.read("docs/tasks.md").split("## Task backlog")[0]
+    (repo.repo / "docs/tasks.md").write_text(
+        text + "## Task backlog\n\n### Tasks\n\n" + header + "\n"
+        + "|" + " --- |" * (header.count("|") - 1) + "\n" + task_row(header, "Third") + "\n")
+    assert (await repo_docs.import_files("VLF", repo.files())).refused is None
+    again = await repo_docs.import_files("VLF", repo.files())
+    assert again.refused is None and again.plan.added == [] and again.plan.kept == []
+    assert [t["title"] for t in await repo.rows("tasks")] == ["Third"]
+
+
+async def test_a_known_issue_is_named_by_its_place_not_its_words(repo, client):
+    await repo.copy()
+    repo.edit("docs/known-issues.md", f"### Issues\n\n{MISSING}",
+              "### Issues\n\n|Description|Severity|Type|Fix status|\n|-|-|-|-|\n|The private leak|high|bug|open|")
+    plan, _ = await repo_docs.diff("VLF", repo.files())
+    assert plan.added == ["Known issues, new row"]
+    await repo_docs.import_files("VLF", repo.files())
+    repo.edit("docs/known-issues.md", "|high|", "|low|")
+    plan, _ = await repo_docs.diff("VLF", repo.files())
+    assert plan.kept == ["Known issues, row 1"] and "private" not in str(plan)
+
+
+async def test_a_handoff_of_the_same_day_is_kept_even_with_replace(repo):
+    await repo.copy()
+    day = datetime.now(zone()).date() - timedelta(days=1)
+
+    def handoff(done):
+        return (f"## Handoff\n\n| Field | Value |\n| --- | --- |\n| Last session date | {day} |\n\n"
+                f"### Last session tool\n\nClaude Code\n\n### What was done\n\n{done}\n\n"
+                "### What remains\n\nThe rest\n\n### What is blocked\n\nNothing\n\n"
+                "### Next model should\n\nGo on\n")
+    head = repo.read("docs/handoff.md").split("## Handoff")[0]
+    (repo.repo / "docs/handoff.md").write_text(head + handoff("Wrote docs"))
+    await repo_docs.import_files("VLF", repo.files())
+    (repo.repo / "docs/handoff.md").write_text(head + handoff("Wrote other docs"))
+    result = await repo_docs.import_files("VLF", repo.files(), replace=True)
+    assert result.plan.kept == ["Handoff (APEX's is as new or newer)"]
+    assert [(r["what_was_done"], r["session_date"]) for r in await repo.rows("handoffs")] == [
+        ("Wrote docs", day)]
+
+
+async def test_a_folder_changed_after_the_first_sync_stops_the_import(repo, monkeypatch):
+    await repo.copy()
+    repo.edit("docs/project-overview.md", f"### Goal\n\n{MISSING}", "### Goal\n\nSell it")
+    first = repo_docs.sync_project
+
+    async def sync_then_edit(project_id):
+        result = await first(project_id)
+        path = repo.folder / "docs/what-works.md"
+        path.write_text(path.read_text().replace(MISSING, "- Something", 1))
+        return result
+    monkeypatch.setattr(repo_docs, "sync_project", sync_then_edit)
+    result = await repo_docs.import_files("VLF", repo.files())
+    assert result.refused == "a file in Scribe's folder changed during the import"
+    assert (await repo.project_now())["goal"] is None

@@ -16,6 +16,7 @@ a set of files with anything doubtful in it: then nothing is imported. Section a
 printed, never what is written in them.
 """
 import asyncio
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -27,10 +28,10 @@ from src.db.models import DocSyncState, Project
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.scribe.markdown import parse, write
-from src.scribe.schema import FILES, is_missing, load
+from src.scribe.schema import FILES, PATTERNS, is_missing, load
 from src.scribe.store import TABLES, TODAY_COLUMNS, Store, zone
 from src.scribe.sync import (
-    IN_SYNC, Changes, _apply, check, compare, read_files, sync_project,
+    IN_SYNC, Changes, _apply, _same, check, compare, folder_of, read_files, sync_project,
 )
 from src.scribe.validate import SECRET, as_day, validate
 
@@ -47,8 +48,9 @@ def read_repo(path: Path) -> tuple[dict[str, str], list[str]]:
     if not (path / "docs").is_dir():
         return {}, [f"{path} has no docs folder"]
     files, unreadable = read_files(path)
+    # APEX.md is never read back, so a broken one stops nothing
     files.pop("APEX.md", None)
-    problems = list(unreadable.values())
+    problems = [why for name, why in unreadable.items() if name != "APEX.md"]
     if not files and not problems:
         problems.append("docs/ has none of the files APEX knows (docs/project-overview.md and the others)")
     return files, problems
@@ -83,13 +85,13 @@ def check_files(files: dict[str, str], today: date) -> Checked:
         known = False
     if not known:
         # Without them there is no score, but a wrong value or a secret elsewhere is still said
-        report = validate(parsed.data, "infrastructure", "idea", today)
+        report = validate(_as_stored(parsed.data, today), "infrastructure", "idea", today)
         checked.problems += [str(p) for p in report.problems if p.severity != "warning"
                              and not (p.section == IDENTITY and p.field in ("type", "stage"))]
         return checked
     checked.problems += [f"{sections[n].title} is not for a {checked.project_type} project"
                          for n in parsed.data if not sections[n].applies(checked.project_type)]
-    report = validate(parsed.data, checked.project_type, checked.stage, today)
+    report = validate(_as_stored(parsed.data, today), checked.project_type, checked.stage, today)
     checked.score, checked.missing = report.score, report.missing
     for problem in report.problems:
         (checked.warnings if problem.severity == "warning" else checked.problems).append(str(problem))
@@ -111,16 +113,41 @@ class Plan:
         return not self.changes
 
 
+def _same_row(row: dict, theirs: dict, name: str, key: str) -> bool:
+    """Whether a row the file gives without an ID is one APEX has: every other cell the same, and
+    a date left empty that an import would have filled in counts as the same too."""
+    for column in (set(row) | set(theirs)) - {key}:
+        if is_missing(row.get(column)) and (name, column) in TODAY_COLUMNS:
+            continue
+        if not _same(row.get(column), theirs.get(column)):
+            return False
+    return True
+
+
 def _from_file(new: dict, now: dict) -> dict:
-    """The file's data as an import takes it: a field marked missing clears nothing, and the rows
+    """The file's data as an import takes it. A field or a row's cell marked missing clears
+    nothing; a row without an ID that APEX already has (imported before) is that row; and the rows
     APEX has that the file leaves out stay."""
     new = {name: {f: v for f, v in values.items() if not is_missing(v)} for name, values in new.items()}
     for name, table in TABLES.items():
         rows, theirs = new.get(name, {}).get(table.field), (now.get(name) or {}).get(table.field)
         if not isinstance(rows, list) or not isinstance(theirs, list):
             continue
-        keys = {row.get(table.key) for row in rows if isinstance(row, dict)}
-        new[name][table.field] = rows + [row for row in theirs if row.get(table.key) not in keys]
+        by_key = {row.get(table.key): row for row in theirs if row.get(table.key)}
+        named = {row.get(table.key) for row in rows if isinstance(row, dict) and row.get(table.key)}
+        used, merged = set(), []
+        for row in rows:
+            if isinstance(row, dict):
+                given = {c: v for c, v in row.items() if not is_missing(v)}
+                found = by_key.get(row.get(table.key))
+                if found is None and table.prefix and not row.get(table.key):
+                    found = next((r for k, r in by_key.items() if k not in named | used
+                                  and _same_row(row, r, name, table.key)), None)
+                if found is not None:
+                    used.add(found[table.key])
+                    row = {**found, **given, table.key: found[table.key]}
+            merged.append(row)
+        new[name][table.field] = merged + [row for k, row in by_key.items() if k not in named | used]
     return new
 
 
@@ -145,6 +172,20 @@ def _as_stored(data: dict, today: date) -> dict:
     return data
 
 
+def _shown_id(apex_id: str | None) -> str:
+    """An APEX ID as it may be printed: a value of another shape may be anything, a secret too."""
+    if apex_id is None:
+        return "no project"
+    return apex_id if re.fullmatch(PATTERNS["apex_id"], apex_id) else "an ID APEX can't read"
+
+
+def _row(section: str, row: dict, place: int) -> str:
+    """Which row, in words. Only the IDs APEX hands out are printed: other keys, like a known
+    issue's description, are what is written in the row."""
+    table = TABLES[section]
+    return row.get(table.key) if table.prefix and row.get(table.key) else f"row {place}"
+
+
 def _title(section: str, name: str | None = None) -> str:
     spec = load()[section]
     return f"{spec.title}, {spec.fields[name].title}" if name else spec.title
@@ -156,7 +197,7 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
     plan = Plan(Changes(), problems=list(parsed.problems))
     # Files that name no project are taken as the one the command names, as a sync takes them
     if parsed.apex_id not in (None, apex_id):
-        plan.problems.append(f"the files are for {parsed.apex_id}, and this project is {apex_id}")
+        plan.problems.append(f"the files are for {_shown_id(parsed.apex_id)}, and this project is {apex_id}")
     if wrong := [n for n in parsed.data if not load()[n].applies(project_type)]:
         plan.problems += [f"{_title(n)} is not for a {project_type} project" for n in wrong]
     # Every value in the files, also those an import would leave out: one wrong value or secret
@@ -184,7 +225,7 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
             plan.kept.append(_title(section, name))
     for section, index, values in found.rows:
         row = now[section][TABLES[section].field][index]
-        where = f"{_title(section)}, {row.get(TABLES[section].key)}"
+        where = f"{_title(section)}, {_row(section, row, index + 1)}"
         if replace:
             taken.rows.append((section, index, values))
             plan.added.append(f"{where} (changed)")
@@ -197,11 +238,14 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
                                  "keeps out of the files. Leave the ID empty to get the next one")
             continue
         taken.new_rows.append((section, row))
-        plan.added.append(f"{_title(section)}, new row {row.get(table.key) or ''}".rstrip())
+        shown = row.get(table.key) if table.prefix and row.get(table.key) else ""
+        plan.added.append(f"{_title(section)}, new row {shown}".rstrip())
     if found.handoff:
         theirs = as_day(found.handoff.get("last_session_date"))
         ours = as_day((now.get("handoff") or {}).get("last_session_date"))
-        if replace or ours is None or (theirs and theirs > ours):
+        # Only a newer one, also with --replace: one of the same day would be stored as today's
+        # (Store.set_handoff), not as the file's
+        if ours is None or (theirs and theirs > ours):
             taken.handoff = found.handoff
             plan.added.append(f"{_title('handoff')} of {theirs or today}")
         else:
@@ -258,6 +302,14 @@ async def import_files(key: str, files: dict[str, str], replace: bool = False) -
         project = await _project(session, key, lock=True)
         if project is None:
             return Imported(None, refused=f"there is no project {key.upper()}")
+        # The folder again, now that the project is locked: a file changed since the first sync would
+        # be overwritten by the closing one
+        state = await session.scalar(
+            select(DocSyncState).where(DocSyncState.project_id == project.id))
+        written = (state.written_files if state else None) or {}
+        on_disk, _ = await asyncio.to_thread(read_files, folder_of(project))
+        if any(on_disk.get(path) not in (None, written.get(path)) for path in FILES):
+            return Imported(None, refused="a file in Scribe's folder changed during the import")
         store = await Store(session, project).load()
         plan = await plan_import(store, files, project.apex_id, project.type, project.stage,
                                  today, replace)
@@ -273,7 +325,9 @@ async def import_files(key: str, files: dict[str, str], replace: bool = False) -
     await emit("docs.imported", "scribe", module="scribe", project_id=project_id,
                payload={"apex_id": apex_id, "changes": len(plan.added)})
     if done is None:
-        return Imported(plan, refused="the project was deleted during the import")
+        # What was taken in is stored: only the files weren't written
+        return Imported(plan, None, ["the project was deleted after the import was stored, so its "
+                                     "files weren't written"])
     return Imported(plan, done.status, done.details, done.written)
 
 
@@ -301,8 +355,11 @@ def run_check(path: Path) -> int:
         _say(problems)
         return 1
     checked = check_files(files, datetime.now(zone()).date())
-    _say([f"{checked.apex_id or 'no apex_id'}: {checked.project_type or '?'}, "
-          f"{checked.stage or '?'}, {len(files)} files"
+    sections = load()
+    kind = checked.project_type if checked.project_type in sections[IDENTITY].fields["type"].values else "?"
+    stage = checked.stage if checked.stage in sections[IDENTITY].fields["stage"].values else "?"
+    _say([f"{_shown_id(checked.apex_id) if checked.apex_id else 'no apex_id'}: {kind}, {stage}, "
+          f"{len(files)} files"
           + (f", score {checked.score}" if checked.score is not None else ""),
           *_listed("Missing", [f"{_title(s)}: " + ", ".join(load()[s].fields[f].title for f in fs)
                                for s, fs in checked.missing.items()]),
@@ -336,7 +393,7 @@ async def run_import(key: str, path: Path, replace: bool) -> int:
     if result.refused:
         lines.append(f"Nothing was imported: {result.refused}.")
     else:
-        lines.append(f"Scribe's folder: {result.sync_status}"
+        lines.append(f"Scribe's folder: {result.sync_status or 'not written'}"
                      + (f", wrote {', '.join(result.written)}" if result.written else ""))
     lines += _listed("Sync details", result.details)
     _say(lines)
