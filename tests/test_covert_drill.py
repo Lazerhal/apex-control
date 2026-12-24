@@ -142,6 +142,18 @@ async def test_a_watch_that_never_reads_the_mode_says_so(pc, sent, monkeypatch):
     assert (result.code, result.ran) == (2, True) and "couldn't be read at all" in result.text
 
 
+async def test_a_switch_away_the_stand_in_outran_is_not_still_in_covert(pc, sent, monkeypatch):
+    """The stand-in and the watch end together: the watch's last read was outside Covert, but
+    nothing was stopped. That is a failed stop, not "still in Covert"."""
+    async def raced(job, known=True, reads=None):
+        await job
+        reads.append(None)
+        return False
+    monkeypatch.setattr(night_batch, "until_left_covert", raced)
+    result = await covert_drill.drill(minutes=0.001)
+    assert (result.code, result.ran) == (1, True) and "was not stopped" in result.text
+
+
 def test_minutes_are_checked():
     with pytest.raises(SystemExit):
         covert_drill.main(["--minutes", "0"])

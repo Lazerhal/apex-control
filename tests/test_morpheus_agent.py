@@ -1,6 +1,7 @@
 """The Windows agent (windows/morpheus_agent), tested on Linux: its settings, what it reads from
 LibreHardwareMonitor and the UPS, its allowlist, its server and its rounds. Nothing here needs
 Windows: the commands, OpenRGB and APEX are stand-ins."""
+import ctypes
 import io
 import json
 import logging
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -223,7 +225,75 @@ def test_past_twenty_plans_the_ones_that_would_sleep_are_sent_first_and_it_says_
     assert len(found) == 2 * sleep_timers.MAX_PLANS
     assert found["power.plan.plan_25.sleep_ac_min"] == 10.0
     assert "30 power plans" in sleep_timers.too_many(plans)
+    assert "aren't sent" not in sleep_timers.too_many(plans)
     assert sleep_timers.too_many(plans[:20]) is None and sleep_timers.too_many(None) is None
+
+
+def test_more_plans_that_would_sleep_than_are_sent_is_said():
+    plans = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
+    assert len(sleep_timers.readings(plans)) == 2 * sleep_timers.MAX_PLANS
+    assert "25 would let it sleep, so 5 of those aren't sent" in sleep_timers.too_many(plans)
+
+
+class FakePowrprof:
+    """powrprof's three read calls over a list of (name, sleep s, hibernate s or None)."""
+
+    def __init__(self, plans, end=True):
+        self.plans, self.end = plans, end
+        self.by_guid = {}
+
+    def PowerEnumerate(self, root, scheme, subgroup, access, index, buffer, size):
+        assert access == sleep_timers.ACCESS_SCHEME
+        if index >= len(self.plans):
+            return sleep_timers.ERROR_NO_MORE_ITEMS if self.end else 5
+        guid = buffer._obj
+        guid.Data1 = index + 1
+        self.by_guid[index + 1] = self.plans[index]
+        return sleep_timers.ERROR_SUCCESS
+
+    def PowerReadFriendlyName(self, root, scheme, subgroup, setting, buffer, size):
+        name = (self.by_guid[scheme._obj.Data1][0] + "\x00").encode("utf-16-le")
+        if buffer is None:
+            size._obj.value = len(name)
+            return sleep_timers.ERROR_MORE_DATA
+        ctypes.memmove(buffer, name, len(name))
+        return sleep_timers.ERROR_SUCCESS
+
+    def PowerReadACValueIndex(self, root, scheme, subgroup, setting, value):
+        _, sleep, hibernate = self.by_guid[scheme._obj.Data1]
+        which = sleep if bytes(setting._obj) == uuid.UUID(sleep_timers.SLEEP_AFTER).bytes_le \
+            else hibernate
+        if which is None:
+            return sleep_timers.ERROR_FILE_NOT_FOUND
+        value._obj.value = which
+        return sleep_timers.ERROR_SUCCESS
+
+
+def test_the_plans_are_read_through_powrprof():
+    plans = sleep_timers.read(FakePowrprof([("Balanced", 0, 0), ("Power saver", 1800, None)]))
+    assert plans == [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("Power saver", 1800, None)]
+    assert plans.complete and sleep_timers.too_many(plans) is None
+
+
+def test_a_powrprof_error_is_a_problem_not_a_crash():
+    with pytest.raises(sleep_timers.SleepReadError, match="PowerEnumerate error 5"):
+        sleep_timers.read(FakePowrprof([("Balanced", 0, 0)], end=False))
+
+
+def test_past_the_read_limit_the_list_is_reported_incomplete(monkeypatch):
+    monkeypatch.setattr(sleep_timers, "MAX_LISTED", 3)
+    plans = sleep_timers.read(FakePowrprof([(f"Plan {n}", 0, 0) for n in range(5)]))
+    assert len(plans) == 3 and not plans.complete
+    assert "more than 3 power plans" in sleep_timers.too_many(plans)
+    exact = sleep_timers.read(FakePowrprof([(f"Plan {n}", 0, 0) for n in range(3)]))
+    assert len(exact) == 3 and exact.complete
+
+
+def test_a_list_windows_didn_t_finish_is_said():
+    plans = sleep_timers.Plans([sleep_timers.Plan("Balanced", 0, 0)])
+    assert sleep_timers.too_many(plans) is None
+    plans.complete = False
+    assert "more than 1000 power plans" in sleep_timers.too_many(plans)
 
 
 def test_the_ups_readings_keep_their_room(cfg, monkeypatch):

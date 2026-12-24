@@ -94,19 +94,37 @@ def readings(plans: list[Plan] | None) -> list[tuple[str, float]]:
     return out
 
 
+class Plans(list):
+    """read()'s answer: the plans, and whether Windows' list was read to its end."""
+    complete = True
+
+
 def too_many(plans: list[Plan] | None) -> str | None:
-    """The problem to report when not every plan's timers can be sent, else None."""
-    if not plans or len(plans) <= MAX_PLANS:
+    """The problem to report when not every plan's timers are read and sent, else None."""
+    if not plans:
         return None
-    return (f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (every one that "
-            f"would let the PC sleep first), so delete the plans you don't use")
+    problems = []
+    if not getattr(plans, "complete", True):
+        problems.append(f"Windows lists more than {MAX_LISTED} power plans and the rest weren't "
+                        f"read, so a plan that lets the PC sleep may be missed")
+    if len(plans) > MAX_PLANS:
+        sleepy = sum(would_sleep(plan) for plan in plans)
+        problems.append(
+            f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (every one that "
+            f"would let the PC sleep first)"
+            + (f", and {sleepy} would let it sleep, so {sleepy - MAX_PLANS} of those aren't sent"
+               if sleepy > MAX_PLANS else ""))
+    if not problems:
+        return None
+    return "; ".join(problems) + ". Delete the plans you don't use"
 
 
 # ── Reading them on Windows ───────────────────────────────────────
 
 class _Guid(ctypes.Structure):
-    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
-                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+    # Fixed widths (a GUID is 16 bytes everywhere), so the same layout is tested on Linux
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_uint8 * 8)]
 
 
 def _guid(text: str) -> _Guid:
@@ -114,7 +132,7 @@ def _guid(text: str) -> _Guid:
 
 
 def _name(powrprof, scheme: _Guid) -> str:
-    size = ctypes.c_ulong(0)
+    size = ctypes.c_uint32(0)
     err = powrprof.PowerReadFriendlyName(None, ctypes.byref(scheme), None, None, None,
                                          ctypes.byref(size))
     if err not in (ERROR_SUCCESS, ERROR_MORE_DATA) or size.value == 0:
@@ -127,7 +145,7 @@ def _name(powrprof, scheme: _Guid) -> str:
 
 
 def _timer(powrprof, scheme: _Guid, setting: str) -> int | None:
-    value = ctypes.c_ulong(0)
+    value = ctypes.c_uint32(0)
     err = powrprof.PowerReadACValueIndex(None, ctypes.byref(scheme), ctypes.byref(_guid(
         SLEEP_SUBGROUP)), ctypes.byref(_guid(setting)), ctypes.byref(value))
     if err == ERROR_FILE_NOT_FOUND:
@@ -138,20 +156,25 @@ def _timer(powrprof, scheme: _Guid, setting: str) -> int | None:
     return int(value.value)
 
 
-def read() -> list[Plan] | None:
-    """Every power plan's timers now. None off Windows (the tests, a check in WSL). Raises
-    SleepReadError when Windows doesn't answer."""
-    if sys.platform != "win32":
-        return None
-    powrprof = ctypes.windll.powrprof  # type: ignore[attr-defined]
-    plans = []
-    for index in range(MAX_LISTED):
+def read(powrprof=None) -> list[Plan] | None:
+    """Every power plan's timers now. None off Windows (the tests, a check in WSL), unless a
+    stand-in for powrprof is given. Raises SleepReadError when Windows doesn't answer."""
+    if powrprof is None:
+        if sys.platform != "win32":
+            return None
+        powrprof = ctypes.windll.powrprof  # type: ignore[attr-defined]
+    plans = Plans()
+    plans.complete = False  # until Windows says there are no more
+    for index in range(MAX_LISTED + 1):
         scheme = _Guid()
-        size = ctypes.c_ulong(ctypes.sizeof(_Guid))
+        size = ctypes.c_uint32(ctypes.sizeof(_Guid))
         err = powrprof.PowerEnumerate(None, None, None, ACCESS_SCHEME, index,
                                       ctypes.byref(scheme), ctypes.byref(size))
         if err == ERROR_NO_MORE_ITEMS:
+            plans.complete = True
             break
+        if index == MAX_LISTED:
+            break  # one more than the limit is there: not read, and reported (too_many)
         if err != ERROR_SUCCESS:
             raise SleepReadError(f"Windows did not list its power plans (PowerEnumerate error "
                                  f"{err})")

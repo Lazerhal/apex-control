@@ -92,6 +92,10 @@ async def drill(minutes: float = DEFAULT_MINUTES) -> Result:
             return Result(False, f"The machine mode couldn't be read at all during the "
                                  f"{minutes:g} minutes, so the test can't tell whether the "
                                  f"stop works.", 2)
+        if reads[-1] is None:
+            # The watch saw the PC out of Covert, but the stand-in ended first: not a stop
+            return Result(False, "The PC left Covert but the stand-in batch was not stopped: "
+                                 "stop-on-leave failed.", 1)
         return Result(False, f"Still in Covert after {minutes:g} minutes, so nothing was "
                              f"stopped. Run it again and switch away sooner.", 1)
     if not stopped.is_set():
