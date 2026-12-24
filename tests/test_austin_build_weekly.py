@@ -381,7 +381,9 @@ async def test_the_idea_list_leaves_the_spec_out(client, idea, db):
     assert one["structured_description"] == "long spec"
 
 
-async def test_a_busy_gpu_counts_no_try(bot, idea, client, db, told):
+async def test_a_busy_gpu_counts_no_try_but_ends_after_a_day(bot, idea, client, db, told,
+                                                             monkeypatch):
+    monkeypatch.setattr(idea_build, "MAX_BUSY_ROUNDS", 3)
     await approved_build(bot, client, idea)
 
     class Busy(FakeModel):
@@ -389,16 +391,24 @@ async def test_a_busy_gpu_counts_no_try(bot, idea, client, db, told):
             from src.llm import GpuBusyError
             self.calls.append(args)
             raise GpuBusyError("no turn on the GPU: waited for the night batch")
-    for _ in range(idea_build.MAX_TRIES + 1):
+    for _ in range(2):
         await idea_build.draft_specs(sessions(), Busy())
-    row = await db.fetchrow("select outcome, proposed_action->>'tries' as tries "
-                            "from approval_requests")
-    assert (row["outcome"], row["tries"]) == (None, None)
+    row = await db.fetchrow("select outcome, proposed_action->>'tries' as tries, "
+                            "proposed_action->>'busy' as busy from approval_requests")
+    assert (row["outcome"], row["tries"], row["busy"]) == (None, None, "2")
+    await idea_build.draft_specs(sessions(), Busy())
+    assert await db.fetchval("select outcome from approval_requests") == "failed"
+    assert any("the GPU had no turn" in m for m in told)
 
 
 def test_a_spec_needs_most_of_its_sections():
     assert idea_build.looks_like_spec(SPEC)
     assert not idea_build.looks_like_spec("## Problem\nNo.\n## Open questions\n- ?")
+    # Headings only count on a line of their own, whole
+    assert not idea_build.looks_like_spec(
+        "I won't write ## Problem, ## Who it is for, ## Open questions or ## Technical approach.")
+    assert not idea_build.looks_like_spec(
+        "## Problematic\n## Who it is for us\n## Open questions\n## Technical approach")
 
 
 async def test_a_spec_request_is_filed_only_through_build(client):

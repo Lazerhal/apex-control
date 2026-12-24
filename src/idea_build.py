@@ -18,6 +18,7 @@ failed), and Austin says so. An idea deleted, or moved on (NO_NEW_SPEC), before 
 ends its request the same way, and the idea is left as it is.
 """
 import logging
+import re
 import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +42,8 @@ MAX_SPEC_CHARS = 20_000
 # How long one draft may wait for its turn on the GPU in a round, and how often it is tried
 GPU_WAIT_SECONDS = 60
 MAX_TRIES = 12
+# Rounds a request may get no turn on the GPU (other work holds it) before it ends: a day of rounds
+MAX_BUSY_ROUNDS = 288
 # Specs drafted in one round: each can take a few minutes on the local model
 PER_ROUND = 2
 # Of the idea's text, what the model gets: its context (16,384 tokens) also holds the answer
@@ -163,14 +166,16 @@ async def _tell(text: str) -> None:
         logger.exception("Austin could not be told: %s", text.split("\n")[0])
 
 
-SECTIONS = ("## Problem", "## Who it is for", "## Core features", "## Out of scope",
-            "## Technical approach", "## Open questions", "## First three steps")
+# The headings SYSTEM asks for, each on a line of its own
+SECTIONS = ("Problem", "Who it is for", "Core features for a first version", "Out of scope for now",
+            "Technical approach", "Open questions", "First three steps")
 # A refusal or a line of junk is no spec: at least this many of SECTIONS must be there
 MIN_SECTIONS = 4
 
 
 def looks_like_spec(text: str) -> bool:
-    return sum(heading in text for heading in SECTIONS) >= MIN_SECTIONS
+    return sum(bool(re.search(rf"^##\s+{re.escape(heading)}\s*$", text, re.MULTILINE))
+               for heading in SECTIONS) >= MIN_SECTIONS
 
 
 def storable(text: str) -> str:
@@ -193,6 +198,23 @@ async def _idea(db: AsyncSession, idea_id, lock: bool = False) -> Idea | None:
     except ValueError:
         return None
     return (await db.execute(query.with_for_update() if lock else query)).scalar_one_or_none()
+
+
+async def _busy(session_factory, request_id, name: str, idea_id, why: str) -> str:
+    async with session_factory() as db:
+        req = await _locked(db, request_id)
+        if req is None:
+            return "done meanwhile"
+        busy = int((req.proposed_action or {}).get("busy") or 0) + 1
+        if busy < MAX_BUSY_ROUNDS:
+            req.proposed_action = {**(req.proposed_action or {}), "busy": busy}
+            await db.commit()
+            return "held"
+        await _end(db, req, "failed",
+                   f"{name}: no spec drafted for the idea {ref(idea_id)}: the GPU had no turn "
+                   f"for it in {MAX_BUSY_ROUNDS} rounds ({why}). /build {ref(idea_id)} asks again.",
+                   counts=False)
+        return "gave up"
 
 
 async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
@@ -221,8 +243,11 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         problem = (None if looks_like_spec(spec) else
                    "the model gave an empty answer" if not spec else
                    "the answer wasn't a spec (too few of its sections)")
-    except (GpuHeldError, GpuBusyError):
-        return "held"  # not a try: the GPU is Hunter's, or busy with other work, for now
+    except GpuHeldError:
+        return "held"  # not a try: the GPU is Hunter's for now
+    except GpuBusyError as e:
+        # Not a try either, but counted apart, so a GPU that never frees up ends it in time
+        return await _busy(session_factory, request_id, name, idea_id, str(e))
     except ProviderError as e:
         spec, problem = "", str(e) or "the model gave no answer"
     except Exception as e:  # anything else counts as a try too, so it can't repeat for ever
