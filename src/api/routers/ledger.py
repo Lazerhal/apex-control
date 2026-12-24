@@ -1,0 +1,292 @@
+"""Ledger's register: every project's costs, dependencies and status (src/ledger/register.py).
+
+GET /api/ledger works out, for every live project, what it depends on (the register's vendors,
+with its share of each), what that costs a month, what its docs add (cost items and services no
+vendor covers), its paid model spend and net income over the window, a money status, and what
+is still unknown. Vendors nobody has given a figure stay unknown and are listed to fill in.
+
+Hunter keeps the register from the Costs page: vendors are added, changed and removed here, and
+each project's use of one is set or removed by the project's key. This only records what a
+vendor costs and who uses it: nothing here pays, changes or cancels anything at a vendor.
+"""
+import uuid
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import case, func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from src.api.ledger_schemas import (
+    DependencyUpdate, LedgerDependencyItem, LedgerGapItem, LedgerProjectItem, LedgerProjectStatus,
+    LedgerRenewalItem, LedgerResponse, LedgerTotals, LedgerVendorItem, LedgerVendorUse,
+    VendorCreate, VendorUpdate)
+from src.api.routers.costs import monthly as item_monthly
+from src.api.schemas import MessageResponse, TaskBoardProject
+from src.db.models import (CostItem, IncomeRecord, LedgerDependency, LedgerVendor, ModelRun,
+                           Project, Service)
+from src.db.session import get_db
+from src.events import emit
+from src.ledger.register import amount, build
+from src.model_log import ON_A_PLAN
+
+router = APIRouter(prefix="/api/ledger", tags=["ledger"])
+
+VENDOR_FIELDS = ("name", "category", "plan", "billing", "amount_usd", "renews_on", "status",
+                 "notes")
+
+
+def _ref(p: Project) -> TaskBoardProject:
+    return TaskBoardProject(id=p.id, apex_id=p.apex_id, key=p.key, name=p.name)
+
+
+async def _project(db: AsyncSession, key: str) -> Project:
+    found = await db.scalar(select(Project).where(Project.key == key.upper(),
+                                                  Project.deleted_at.is_(None)))
+    if found is None:
+        raise HTTPException(status_code=422, detail=f"No live project with key {key.upper()}")
+    return found
+
+
+async def _vendor(db: AsyncSession, vendor_id: uuid.UUID, lock: bool = False) -> LedgerVendor:
+    vendor = await db.get(LedgerVendor, vendor_id, with_for_update=lock)
+    if vendor is None:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    return vendor
+
+
+async def _name_taken(db: AsyncSession, name: str, other_than: uuid.UUID | None = None) -> bool:
+    query = select(LedgerVendor.id).where(func.lower(LedgerVendor.name) == name.lower())
+    if other_than is not None:
+        query = query.where(LedgerVendor.id != other_than)
+    return await db.scalar(query) is not None
+
+
+async def _commit(db: AsyncSession) -> None:
+    """Commit, with a vendor name taken by a write at the same moment answered as 409."""
+    try:
+        await db.commit()
+    except IntegrityError as e:
+        await db.rollback()
+        if "uq_ledger_vendors_name" in str(e.orig):
+            raise HTTPException(status_code=409, detail="A vendor with that name exists") from None
+        if "uq_ledger_dependencies_vendor_project" in str(e.orig):
+            raise HTTPException(status_code=409,
+                                detail="That project's use of this vendor changed meanwhile: "
+                                       "try again") from None
+        raise
+
+
+def _gap(g, live: dict) -> LedgerGapItem:
+    project = live.get(g.project_id) if g.project_id else None
+    return LedgerGapItem(field=g.field, text=g.text, project=_ref(project) if project else None,
+                         vendor_id=g.vendor_id)
+
+
+@router.get("", response_model=LedgerResponse)
+async def get_ledger(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depends(get_db)):
+    """Every live project's costs, dependencies and status, every vendor in the register, the
+    renewals coming up in the next 30 days, and what is still unknown. Model spend and income
+    are for the last `days` days; vendor and docs figures are a month."""
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    # One snapshot for every query below, as GET /api/costs
+    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+
+    projects = list(await db.scalars(
+        select(Project).where(Project.deleted_at.is_(None)).order_by(Project.name, Project.id)))
+    vendors = list(await db.scalars(
+        select(LedgerVendor).options(selectinload(LedgerVendor.dependencies))
+        .order_by(func.lower(LedgerVendor.name), LedgerVendor.id)))
+    items = await db.scalars(
+        select(CostItem).join(Project, CostItem.project_id == Project.id)
+        .where(Project.deleted_at.is_(None), CostItem.active.is_not(False))
+        .order_by(CostItem.name, CostItem.id))
+    items_by_project = defaultdict(list)
+    for item in items:
+        items_by_project[item.project_id].append((item.name, item_monthly(item)))
+    services = await db.scalars(
+        select(Service).join(Project, Service.project_id == Project.id)
+        .where(Project.deleted_at.is_(None),
+               Service.status.is_(None) | (Service.status == "active"))
+        .order_by(Service.name, Service.id))
+    services_by_project = defaultdict(list)
+    for service in services:
+        services_by_project[service.project_id].append(service)
+
+    paid_rows = (await db.execute(
+        select(ModelRun.project_id, func.coalesce(func.sum(
+            case((ModelRun.cost_usd == Decimal("NaN"), None), else_=ModelRun.cost_usd)), 0))
+        .where(ModelRun.created_at >= since, ModelRun.project_id.is_not(None),
+               ModelRun.routing_class.is_distinct_from(ON_A_PLAN))
+        .group_by(ModelRun.project_id))).all()
+    model_paid = {pid: amount(cost) or 0.0 for pid, cost in paid_rows}
+
+    income_rows = (await db.execute(
+        select(IncomeRecord.project_id, func.count(),
+               func.coalesce(func.sum(IncomeRecord.net_minor), 0))
+        .where(IncomeRecord.occurred_at >= since, IncomeRecord.currency == "usd",
+               IncomeRecord.project_id.is_not(None))
+        .group_by(IncomeRecord.project_id))).all()
+    income_net = {pid: (int(net) / 100, n > 0) for pid, n, net in income_rows}
+
+    register = build(projects=projects, vendors=vendors, items_by_project=items_by_project,
+                     services_by_project=services_by_project, model_paid=model_paid,
+                     income_net=income_net, today=now.date())
+    live = {p.id: p for p in projects}
+
+    project_items = []
+    for pl in register.projects:
+        p = pl.project
+        project_items.append(LedgerProjectItem(
+            project=_ref(p),
+            status=LedgerProjectStatus(stage=p.stage, status_note=p.status_note,
+                                       updated_at=p.updated_at, money=pl.money,
+                                       cost_efficiency_flag=p.cost_efficiency_flag or "healthy"),
+            vendors_monthly_usd=pl.vendors_usd, docs_monthly_usd=pl.docs_usd,
+            docs_covered=pl.docs_named, model_paid_usd=pl.model_paid_usd,
+            total_monthly_usd=pl.total_usd, income_net_usd=pl.income_net_usd,
+            has_income=pl.has_income, net_usd=pl.net_usd, unknown=pl.unknown,
+            dependencies=[LedgerDependencyItem(
+                project=_ref(p), vendor_id=line.vendor.id, vendor=line.vendor.name,
+                category=line.vendor.category, vendor_status=line.vendor.status,
+                purpose=line.dependency.purpose, criticality=line.dependency.criticality,
+                status=line.dependency.status,
+                share_pct_set=amount(line.dependency.share_pct), share_pct=line.share_pct,
+                monthly_usd=line.monthly_usd, docs_monthly_usd=line.docs_monthly_usd,
+                docs_differ=line.docs_differ) for line in pl.dependencies],
+            gaps=[_gap(g, live) for g in pl.gaps]))
+
+    vendor_items = [LedgerVendorItem(
+        id=row.vendor.id, name=row.vendor.name, category=row.vendor.category,
+        plan=row.vendor.plan, billing=row.vendor.billing, amount_usd=amount(row.vendor.amount_usd),
+        monthly_usd=row.monthly_usd, renews_on=row.vendor.renews_on, status=row.vendor.status,
+        notes=row.vendor.notes, source=row.vendor.source,
+        shared_pct=round(row.split.shared_pct, 2),
+        projects=[LedgerVendorUse(project=_ref(p), status=d.status,
+                                  share_pct=round(row.split.shares.get(p.id, 0.0), 2))
+                  for d, p in sorted(row.uses, key=lambda u: (u[1].key or u[1].apex_id))],
+        created_at=row.vendor.created_at, updated_at=row.vendor.updated_at)
+        for row in register.vendors]
+
+    projects_total = sum(pl.total_usd for pl in register.projects)
+    totals = LedgerTotals(
+        vendors_monthly_usd=round(sum(r.monthly_usd or 0.0 for r in register.vendors), 2),
+        shared_monthly_usd=round(register.shared_usd, 2),
+        shared_unknown=register.shared_unknown,
+        projects_monthly_usd=round(projects_total, 2),
+        model_paid_usd=round(sum(pl.model_paid_usd for pl in register.projects), 6),
+        income_net_usd=round(sum(pl.income_net_usd for pl in register.projects), 2),
+        unknown=sum(pl.unknown for pl in register.projects) + register.shared_unknown,
+        gaps=len(register.gaps))
+
+    return LedgerResponse(
+        days=days, since=since, today=now.date(), totals=totals, projects=project_items,
+        vendors=vendor_items,
+        renewals=[LedgerRenewalItem(vendor_id=r.vendor.id, vendor=r.vendor.name,
+                                    renews_on=r.renews_on, days=r.days,
+                                    amount_usd=amount(r.vendor.amount_usd),
+                                    billing=r.vendor.billing) for r in register.renewals],
+        gaps=[_gap(g, live) for g in register.gaps])
+
+
+async def _vendor_item(db: AsyncSession, vendor_id: uuid.UUID) -> LedgerVendorItem:
+    """One vendor as GET /api/ledger lists it, after a write: the transaction is ended first
+    (rolling back reads only), so the read takes a fresh snapshot. Every object the session
+    holds is stale after it, so callers pass ids, never objects."""
+    await db.rollback()
+    body = await get_ledger(days=30, db=db)
+    for item in body.vendors:
+        if item.id == vendor_id:
+            return item
+    raise HTTPException(status_code=404, detail="Vendor not found")
+
+
+@router.post("/vendors", response_model=LedgerVendorItem, status_code=201)
+async def create_vendor(data: VendorCreate, db: AsyncSession = Depends(get_db)):
+    """A vendor, with the projects that use it (by key)."""
+    if await _name_taken(db, data.name):
+        raise HTTPException(status_code=409, detail="A vendor with that name exists")
+    projects = [await _project(db, d.project) for d in data.projects]
+    vendor = LedgerVendor(**{f: getattr(data, f) for f in VENDOR_FIELDS}, source="hunter")
+    vendor.dependencies = [
+        LedgerDependency(project_id=p.id, purpose=d.purpose, criticality=d.criticality,
+                         status=d.status, share_pct=d.share_pct)
+        for p, d in zip(projects, data.projects)]
+    db.add(vendor)
+    await _commit(db)
+    vendor_id, keys = vendor.id, [p.key for p in projects]
+    await emit("ledger.vendor.created", "api", module="ledger",
+               payload={"vendor_id": str(vendor_id), "projects": keys})
+    return await _vendor_item(db, vendor_id)
+
+
+@router.patch("/vendors/{vendor_id}", response_model=LedgerVendorItem)
+async def update_vendor(vendor_id: uuid.UUID, data: VendorUpdate,
+                        db: AsyncSession = Depends(get_db)):
+    """Changes only the fields sent. A vendor seeded by `python -m src.ledger seed` becomes
+    Hunter's once he changes it, so a later seed leaves it alone (it does anyway)."""
+    vendor = await _vendor(db, vendor_id, lock=True)
+    sent = data.model_fields_set & set(VENDOR_FIELDS)
+    if "name" in sent and await _name_taken(db, data.name, other_than=vendor.id):
+        raise HTTPException(status_code=409, detail="A vendor with that name exists")
+    for f in sent:
+        setattr(vendor, f, getattr(data, f))
+    if sent:
+        vendor.source = "hunter"
+    await _commit(db)
+    await emit("ledger.vendor.updated", "api", module="ledger",
+               payload={"vendor_id": str(vendor_id), "fields": sorted(sent)})
+    return await _vendor_item(db, vendor_id)
+
+
+@router.delete("/vendors/{vendor_id}", response_model=MessageResponse)
+async def delete_vendor(vendor_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """Takes a vendor out of the register, with every project's use of it. Mark it cancelled
+    instead to keep the record."""
+    vendor = await _vendor(db, vendor_id, lock=True)
+    await db.delete(vendor)
+    await _commit(db)
+    await emit("ledger.vendor.deleted", "api", module="ledger",
+               payload={"vendor_id": str(vendor_id)})
+    return {"message": "Vendor removed from the register"}
+
+
+@router.put("/vendors/{vendor_id}/projects/{key}", response_model=LedgerVendorItem)
+async def set_dependency(vendor_id: uuid.UUID, key: str, data: DependencyUpdate,
+                         db: AsyncSession = Depends(get_db)):
+    """Says how a project uses a vendor: made, or replaced whole."""
+    vendor = await _vendor(db, vendor_id, lock=True)
+    project = await _project(db, key)
+    dependency = await db.scalar(select(LedgerDependency).where(
+        LedgerDependency.vendor_id == vendor.id, LedgerDependency.project_id == project.id))
+    if dependency is None:
+        dependency = LedgerDependency(vendor_id=vendor.id, project_id=project.id)
+        db.add(dependency)
+    dependency.purpose = data.purpose
+    dependency.criticality = data.criticality
+    dependency.status = data.status
+    dependency.share_pct = data.share_pct
+    await _commit(db)
+    await emit("ledger.dependency.set", "api", module="ledger", project_id=project.id,
+               payload={"vendor_id": str(vendor_id), "status": data.status})
+    return await _vendor_item(db, vendor_id)
+
+
+@router.delete("/vendors/{vendor_id}/projects/{key}", response_model=LedgerVendorItem)
+async def remove_dependency(vendor_id: uuid.UUID, key: str, db: AsyncSession = Depends(get_db)):
+    """The project no longer uses the vendor. The vendor stays in the register."""
+    vendor = await _vendor(db, vendor_id, lock=True)
+    project = await _project(db, key)
+    dependency = await db.scalar(select(LedgerDependency).where(
+        LedgerDependency.vendor_id == vendor.id, LedgerDependency.project_id == project.id))
+    if dependency is None:
+        raise HTTPException(status_code=404, detail=f"{project.key} does not use this vendor")
+    await db.delete(dependency)
+    await _commit(db)
+    await emit("ledger.dependency.removed", "api", module="ledger", project_id=project.id,
+               payload={"vendor_id": str(vendor_id)})
+    return await _vendor_item(db, vendor_id)

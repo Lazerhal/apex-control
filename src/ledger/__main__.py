@@ -2,8 +2,10 @@
 
     .venv/bin/python -m src.ledger check   # reads the last 7 days of each account, saves nothing
     .venv/bin/python -m src.ledger sync    # what the hourly job does, now
+    .venv/bin/python -m src.ledger seed    # adds the vendors APEX knows to the register
 
-Both only read from Stripe and Gumroad. Neither prints a key.
+check and sync only read from Stripe and Gumroad, and neither prints a key. seed only adds to
+the register (src/ledger/seed.py) and calls nothing outside APEX.
 """
 import asyncio
 import sys
@@ -14,7 +16,7 @@ from src.ledger.read import ReadError
 from src.ledger.sync import accounts, new_client, note, sync_all
 
 CHECK_DAYS = 7
-USAGE = "Usage: python -m src.ledger check | sync"
+USAGE = "Usage: python -m src.ledger check | sync | seed"
 
 
 async def check() -> int:
@@ -53,11 +55,31 @@ async def sync() -> int:
     return 0 if all(o.ok for o in outcomes) else 1
 
 
+async def seed_register() -> int:
+    from src.ledger.seed import seed  # only here: check and sync never load the register
+    result = await seed()
+    for name in result.vendors_added:
+        print(f"Added {name}")
+    for use in result.uses_added:
+        print(f"  used by: {use}")
+    if result.vendors_kept:
+        print(f"Already in the register, left as they are: {', '.join(result.vendors_kept)}")
+    if result.missing_projects:
+        print("No live project with key " + ", ".join(result.missing_projects)
+              + ": their uses were skipped (add them on the Costs page)")
+    print(f"{len(result.vendors_added)} vendors and {len(result.uses_added)} uses added. "
+          "The Costs page lists what is still unknown.")
+    return 0
+
+
+COMMANDS = {"check": check, "sync": sync, "seed": seed_register}
+
+
 def main(argv: list[str]) -> int:
-    if argv not in (["check"], ["sync"]):
+    if len(argv) != 1 or argv[0] not in COMMANDS:
         print(USAGE)
         return 2
-    return asyncio.run(check() if argv == ["check"] else sync())
+    return asyncio.run(COMMANDS[argv[0]]())
 
 
 if __name__ == "__main__":
