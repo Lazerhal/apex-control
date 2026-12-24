@@ -293,11 +293,14 @@ async def test_an_l1_spec_request_does_not_block_the_idea(bot, idea, client, db,
     model = FakeModel()
     await idea_build.draft_specs(sessions(), model)
     assert model.calls == []
-    # A pending L1 one doesn't hold up the next either
+    # A pending L1 one doesn't hold up the next either: it is replaced
     res = await client.post(f"/api/ideas/{idea['id']}/build")
     assert res.status_code == 201 and res.json()["level"] == "L1"
     res = await client.post(f"/api/ideas/{idea['id']}/build")
     assert res.status_code == 201
+    statuses = [r["status"] for r in await db.fetch(
+        "select status from approval_requests order by number")]
+    assert statuses == ["approved", "cancelled", "pending"]
 
 
 async def test_only_hunter_s_own_spec_request_is_approved_at_once(bot, idea, client, db, anon):
@@ -324,3 +327,21 @@ async def test_a_nul_in_the_spec_is_dropped(bot, idea, client, db, told):
     await approved_build(bot, client, idea)
     await idea_build.draft_specs(sessions(), FakeModel(answer="## Problem\x00\nHard."))
     assert await db.fetchval("select structured_description from ideas") == "## Problem\nHard."
+
+
+async def test_any_draft_error_counts_a_try_and_long_ideas_are_cut(bot, client, db, told):
+    idea = (await client.post("/api/ideas", json={"title": "Long", "raw_description": "y" * 20_000})).json()
+    await approved_build(bot, client, idea)
+
+    class Breaks(FakeModel):
+        async def complete(self, system, user, **kwargs):
+            self.calls.append(user)
+            raise RuntimeError("unexpected")
+    model = Breaks()
+    await idea_build.draft_specs(sessions(), model)
+    assert await db.fetchval("select proposed_action->>'tries' from approval_requests") == "1"
+    assert len(model.calls[0]) < idea_build.RAW_CHARS + 100
+
+
+def test_storable_text_has_no_nul_or_lone_surrogate():
+    assert idea_build.storable(" a\x00b\ud800c ") == "abc"

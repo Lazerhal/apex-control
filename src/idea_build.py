@@ -43,6 +43,8 @@ GPU_WAIT_SECONDS = 60
 MAX_TRIES = 12
 # Specs drafted in one round: each can take a few minutes on the local model
 PER_ROUND = 2
+# Of the idea's text, what the model gets: its context (16,384 tokens) also holds the answer
+RAW_CHARS = 8_000
 
 SYSTEM = """You turn a raw product or project idea into a short build spec for its owner.
 Write plain Markdown with exactly these sections, in this order:
@@ -94,7 +96,18 @@ async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
         what = ("is being drafted" if pending.status == "approved"
                 else "waits for your OK: /approve " + rules.key(pending.number))
         raise BuildRefused(409, f"The spec for {ref(idea.id)} {what}")
-    return await approvals.create(
+    # A waiting L1 request (filed while the type was L1) is replaced by this one, so they don't
+    # pile up; held in this transaction with the idea's lock
+    stale = (await db.execute(
+        select(ApprovalRequest)
+        .where(ApprovalRequest.type == KIND, ApprovalRequest.level == "L1",
+               ApprovalRequest.status.in_(tuple(rules.OPEN)),
+               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id))
+        .with_for_update())).scalars().all()
+    for old in stale:
+        old.status, old.decided_by, old.responded_at = "cancelled", REQUESTED_BY, approvals.now()
+        old.confirm_code_hash = old.confirm_channel = old.confirm_expires_at = None
+    req = await approvals.create(
         db, kind=KIND, title=f"Draft a build spec for the idea: {idea.title}"[:200],
         description=("APEX asks the local model on this PC (never an outside one) for a short "
                      "build spec of this idea: problem, users, first-version features, what is "
@@ -105,6 +118,9 @@ async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
         requested_by=requested_by,
         proposed_action={"idea_id": str(idea.id), "step": "spec"},
         automatic=automatic)
+    for old in stale:
+        await approvals.approval_event("approval.cancelled", old, REQUESTED_BY, to="cancelled")
+    return req
 
 
 # ── The idea-specs job ────────────────────────────────────────────
@@ -138,6 +154,11 @@ async def _end(db: AsyncSession, req: ApprovalRequest, outcome: str, why: str,
     await approvals.tell_owner(why)
 
 
+def storable(text: str) -> str:
+    """The text as Postgres can keep it: no NUL, no lone surrogate."""
+    return "".join(c for c in text if c != "\x00" and not 0xD800 <= ord(c) <= 0xDFFF).strip()
+
+
 def _gone(idea: Idea | None) -> str | None:
     """Why no spec is kept for the idea any more, or None if it still wants one."""
     if idea is None or idea.deleted_at is not None:
@@ -169,18 +190,23 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         if why := _gone(idea):
             await _end(db, req, "failed", f"{name}: no spec drafted, {why}.", counts=False)
             return why
-        title, raw = idea.title, idea.raw_description
+        if await approvals.is_paused(db):
+            await db.rollback()
+            return "paused"
+        title, raw = idea.title, idea.raw_description[:RAW_CHARS]
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
                                       sensitive=True)
-        # Postgres takes no NUL in text
-        spec = (answer or "").replace("\x00", "").strip()
+        spec = storable(answer or "")
         problem = None if spec else "the model gave an empty answer"
     except GpuHeldError:
         return "held"  # not a try: the GPU is Hunter's for now
     except ProviderError as e:
         spec, problem = "", str(e) or "the model gave no answer"
+    except Exception as e:  # anything else counts as a try too, so it can't repeat for ever
+        logger.exception("%s: the spec draft failed", name)
+        spec, problem = "", f"the draft failed ({type(e).__name__})"
     async with session_factory() as db:
         req = await _locked(db, request_id)
         if req is None:
@@ -225,5 +251,5 @@ async def draft_specs(session_factory=None, model=None) -> None:
     for request_id in due:
         result = await draft_one(request_id, session_factory, model)
         logger.info("Idea spec %s: %s", request_id, result)
-        if result == "held":
-            break  # the GPU is held: the others wait for the next round too
+        if result in ("held", "paused"):
+            break  # the GPU is held, or APEX paused: the others wait for the next round too
