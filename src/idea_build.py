@@ -232,7 +232,8 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         req = await _locked(db, request_id)
         if req is None:
             return "done meanwhile"
-        if await approvals.is_paused(db):
+        # Held until this transaction ends, so a /pause at the same moment waits for it
+        if (await approvals.control_state(db, share=True)).paused:
             # Paused while the model worked: nothing is kept, and it is drafted again after /resume
             await db.rollback()
             return "paused"

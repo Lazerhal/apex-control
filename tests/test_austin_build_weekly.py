@@ -399,3 +399,10 @@ async def test_a_busy_gpu_counts_no_try(bot, idea, client, db, told):
 def test_a_spec_needs_most_of_its_sections():
     assert idea_build.looks_like_spec(SPEC)
     assert not idea_build.looks_like_spec("## Problem\nNo.\n## Open questions\n- ?")
+
+
+async def test_a_spec_request_is_filed_only_through_build(client):
+    res = await client.post("/api/approvals", json={
+        "type": "idea.to_spec", "title": "t", "description": "d", "requested_by": "x",
+        "proposed_action": {"idea_id": str(uuid.uuid4())}})
+    assert res.status_code == 422 and "/build" in res.json()["detail"]

@@ -1480,7 +1480,8 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                                   "limit": FINDINGS_SEARCHED})
                 if len(findings) >= FINDINGS_SEARCHED:
                     raise ApiProblem(f"There are {FINDINGS_SEARCHED}+ findings, so a short ref may "
-                                     "match the wrong one: use the full id from the Findings page.")
+                                     "match the wrong one: mark it on the Findings page, or send "
+                                     "its full id (/recommend <id> <status>).")
                 finding_id = by_ref(findings, words[1], "finding")["id"]
             done = await api_json("PATCH", f"/api/findings/{finding_id}", "mark the finding",
                                   json={"status": status})
