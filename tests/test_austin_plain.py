@@ -402,6 +402,40 @@ async def test_anything_else_after_which_project_is_a_new_message(austin, client
     assert (await say(austin, "APX"))[0] == "→ /project APX"  # no longer an answer: the project
 
 
+async def test_no_to_which_project_drops_it(austin, client):
+    await say(austin, "add a task: buy coolant")
+    assert await say(austin, "No.") == ["OK, nothing done."]
+    assert austin.bot.pending is None and austin.hermes.asked == []
+
+
+async def test_a_key_sent_before_which_project_leaves_it_open(austin, client):
+    early = next(_ids)
+    await say(austin, "add a task: buy coolant")
+    await say(austin, "APX", message_id=early)  # a message of its own, sent before the question
+    assert austin.bot.pending is not None and austin.bot.pending.needs_key
+    await say(austin, "APX")
+    await say(austin, "yes")
+    assert await tasks(client) == ["buy coolant"]
+
+
+async def test_lateness_goes_by_telegrams_times(austin, client, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    sent = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    now = [1000.0]
+    monkeypatch.setattr(austin.bot, "_monotonic", lambda: now[0])
+    update, _ = message("add a task to APX: one")
+
+    async def reply(answer, **options):
+        return SimpleNamespace(message_id=next(_ids), date=sent)
+    update.effective_message.reply_text = reply
+    await austin.bot.chat_message(update, context())
+    now[0] += 3600  # handled an hour later, behind a slow memo
+    yes, replies = message("yes")
+    yes.effective_message.date = sent + timedelta(minutes=2)  # but sent on time
+    await austin.bot.chat_message(yes, context())
+    assert await tasks(client) == ["one"]
+
+
 def test_the_template_keeps_the_owners_words():
     found = understood("add a task: fix {the} footer")
     assert found.needs_key == "/task {key} fix (the) footer"
@@ -452,7 +486,8 @@ async def test_a_model_answer_that_is_not_a_good_command_goes_to_hermes(austin, 
 
 async def test_the_model_can_ask_back_and_refuse(austin):
     austin.model.answer = "UNCLEAR: Which project is that for?"
-    assert await say(austin, "remind me about the coolant") == ["Which project is that for?"]
+    assert await say(austin, "remind me about the coolant") == [
+        "Which project is that for? (Send the whole request again with the answer.)"]
     austin.model.answer = "/approve A-1"
     assert "only taken as typed commands" in (await say(austin, "remind me to approve one"))[0]
 
@@ -510,6 +545,25 @@ async def test_a_spoken_key_answers_which_project(austin, client):
     austin.words = "GearGame Daily."
     replies = await memo(austin, FakeMemo())
     assert replies[-1] == "I read that as:\n/note GGD call the supplier\n\nSend yes to do it, or no."
+
+
+async def test_a_typed_yes_is_not_held_up_by_a_memo(austin, client):
+    import threading
+    release = threading.Event()
+    await say(austin, "add a task to APX: one")
+
+    def slow(data, model, device, language):
+        release.wait(5)
+        return voice.Heard(text="What is the weather?", device=device, seconds=1, language=None)
+    from src.api.routers.austin import get_transcriber
+    from src.main import app
+    app.dependency_overrides[get_transcriber] = lambda: voice.Transcriber("tiny", device="cpu", run=slow)
+    task = asyncio.create_task(memo(austin, FakeMemo()))
+    await asyncio.sleep(0.2)
+    await asyncio.wait_for(say(austin, "yes"), 5)  # answered while the memo is worked out
+    assert await tasks(client) == ["one"]
+    release.set()
+    await task
 
 
 async def test_a_memo_that_is_chat_goes_to_hermes(austin):

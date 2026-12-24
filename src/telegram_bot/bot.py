@@ -1567,9 +1567,20 @@ class Pending:
     message that asked, so only an answer sent after it counts (message ids in a chat only go
     up)."""
 
-    def __init__(self, command: str, asked_at: float, asked_in: int, needs_key: bool = False):
+    def __init__(self, command: str, asked_at: float, asked_in: int, needs_key: bool = False,
+                 asked_on: datetime | None = None):
         self.command, self.asked_at, self.asked_in = command, asked_at, asked_in
         self.needs_key = needs_key
+        self.asked_on = asked_on  # Telegram's time for the question, when it gave one
+
+
+def _too_late(update: Update, waiting: Pending) -> bool:
+    """Whether the answer came more than PENDING_SECONDS after the question, by the times
+    Telegram gave both messages: an answer that waited behind a voice memo is not late for it."""
+    sent_on = getattr(update.effective_message, "date", None)
+    if isinstance(sent_on, datetime) and isinstance(waiting.asked_on, datetime):
+        return (sent_on - waiting.asked_on).total_seconds() > PENDING_SECONDS
+    return _monotonic() - waiting.asked_at > PENDING_SECONDS
 
 
 def answer_word(text: str) -> str:
@@ -1617,7 +1628,7 @@ async def answer_pending(update: Update, text: str) -> tuple[bool, str | None]:
         pending = waiting
         await update.effective_message.reply_text(EARLY_YES_REPLY)
         return True, None
-    if _monotonic() - waiting.asked_at > PENDING_SECONDS:
+    if _too_late(update, waiting):
         await update.effective_message.reply_text(
             f"That was more than {PENDING_SECONDS // 60} minutes ago, so I did nothing. "
             f"Send the request again, or the command:\n{waiting.command}")
@@ -1634,10 +1645,18 @@ def _sent_after(update: Update, waiting: Pending) -> bool:
 
 
 async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
-    """Whether the text was a project's key, the answer to "which project?". Then the finished
-    command is asked about like any other (it still waits for a yes)."""
-    if not _sent_after(update, waiting) or _monotonic() - waiting.asked_at > PENDING_SECONDS:
+    """Whether the text answered "which project?": a project's key (then the finished command
+    is asked about like any other, and still waits for a yes) or no. Anything else is a new
+    message, and the question is dropped. A message sent before the question leaves it open."""
+    global pending
+    if not _sent_after(update, waiting):
+        pending = waiting
         return False
+    if _too_late(update, waiting):
+        return False
+    if answer_word(text) in NO_WORDS:
+        await update.effective_message.reply_text("OK, nothing done.")
+        return True
     keys, aliases = await project_names()
     key = plain.key_answer(text, keys, aliases)
     if key is None:
@@ -1655,7 +1674,9 @@ async def ask_first(message, command: str, needs_key: bool = False, question: st
     if not isinstance(asked_in, int):
         asked_in = getattr(message, "message_id", None)
     if isinstance(asked_in, int):
-        pending = Pending(command, _monotonic(), asked_in, needs_key)
+        asked_on = getattr(asked, "date", None)
+        pending = Pending(command, _monotonic(), asked_in, needs_key,
+                          asked_on if isinstance(asked_on, datetime) else None)
     else:
         logger.warning("Plain language: no message id to tie an answer to, nothing waits for one")
 
@@ -1690,7 +1711,9 @@ async def ask_model(text: str, keys: frozenset[str]) -> "plain.Understood | None
         logger.warning("Plain language: could not ask the local model (%s)", type(e).__name__)
         return None
     if body.get("kind") == "unclear" and body.get("question"):
-        return plain.Understood(plain.UNCLEAR, reply=one_line(body["question"], 300))
+        # Not tied to a waiting request: the answer has to come as a whole new request
+        return plain.Understood(plain.UNCLEAR, reply=one_line(body["question"], 300)
+                                + " (Send the whole request again with the answer.)")
     if body.get("kind") == "command":
         return plain.check_command(str(body.get("command") or ""), keys, frozenset(COMMANDS))
     return None
@@ -1735,17 +1758,18 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                  "Send a shorter one, or type it.")
         return
     command = None
+    # The words first, outside the turn: a typed yes or message is not held up by a memo
+    typing = asyncio.create_task(show_typing(update.effective_chat))
+    try:
+        text = await transcribe_memo(message, memo)
+    finally:
+        typing.cancel()
+    if text is None:
+        return
+    if not text:
+        await message.reply_text("I couldn't make out any words in that memo.")
+        return
     async with hermes_turn:
-        typing = asyncio.create_task(show_typing(update.effective_chat))
-        try:
-            text = await transcribe_memo(message, memo)
-        finally:
-            typing.cancel()
-        if text is None:
-            return
-        if not text:
-            await message.reply_text("I couldn't make out any words in that memo.")
-            return
         await message.reply_text(f"Heard: {one_line(text, HEARD_CHARS)}")
         # A memo is a new request: whatever waited is dropped, unless the memo is the project's
         # key that a request asked for. A spoken yes never confirms: only a typed one does
