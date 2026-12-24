@@ -315,7 +315,8 @@ async def import_files(key: str, files: dict[str, str], replace: bool = False) -
         state = await session.scalar(
             select(DocSyncState).where(DocSyncState.project_id == project.id))
         written = (state.written_files if state else None) or {}
-        on_disk, unreadable = await asyncio.to_thread(read_files, folder_of(project), tuple(FILES))
+        # APEX.md too: the closing sync reads it, so an unreadable one would leave the import half done
+        on_disk, unreadable = await asyncio.to_thread(read_files, folder_of(project))
         if unreadable or any(on_disk.get(path) not in (None, written.get(path)) for path in FILES):
             return Imported(None, refused="a file in Scribe's folder changed during the import")
         store = await Store(session, project).load()

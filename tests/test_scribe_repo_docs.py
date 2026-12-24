@@ -435,3 +435,18 @@ async def test_an_unreadable_file_in_the_folder_stops_the_import(repo, monkeypat
     result = await repo_docs.import_files("VLF", repo.files())
     assert result.refused == "a file in Scribe's folder changed during the import"
     assert (await repo.project_now())["goal"] is None
+
+
+async def test_an_unreadable_apex_md_in_the_folder_stops_the_import(repo, monkeypatch):
+    await repo.copy()
+    repo.edit("docs/project-overview.md", f"### Goal\n\n{MISSING}", "### Goal\n\nSell it")
+    first = repo_docs.sync_project
+
+    async def sync_then_break(project_id):
+        result = await first(project_id)
+        (repo.folder / "APEX.md").write_bytes(b"\xff\xfe not text")
+        return result
+    monkeypatch.setattr(repo_docs, "sync_project", sync_then_break)
+    result = await repo_docs.import_files("VLF", repo.files())
+    assert result.refused == "a file in Scribe's folder changed during the import"
+    assert (await repo.project_now())["goal"] is None
