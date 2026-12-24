@@ -262,10 +262,11 @@ async def to_the_end(function, *arguments):
         raise
 
 
-def read_files(folder: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """({path: text}, {path: why it can't be read}) of the files APEX knows."""
+def read_files(folder: Path, paths: tuple[str, ...] = (*FILES, ROOT_FILE)
+               ) -> tuple[dict[str, str], dict[str, str]]:
+    """({path: text}, {path: why it can't be read}) of the files APEX knows, or of those paths."""
     files, problems = {}, {}
-    for path in (*FILES, ROOT_FILE):
+    for path in paths:
         try:
             with open(folder / path, "rb") as file:
                 content = file.read(MAX_FILE_BYTES + 1)

@@ -177,7 +177,7 @@ async def test_new_rows_are_added_and_rows_left_out_stay(repo, client):
         "\n".join(kept + [task_row(header, "Third"), task_row(header, "Fourth", "T-009")]) + "\n")
     plan, _ = await repo_docs.diff("VLF", repo.files())
     assert plan.problems == [], plan.problems
-    assert plan.added == ["Task backlog, new row", "Task backlog, new row T-009"]
+    assert plan.added == ["Task backlog, new row 1", "Task backlog, new row T-009"]
     result = await repo_docs.import_files("VLF", repo.files())
     assert result.refused is None, result
     tasks = {t["apex_task_id"]: t["title"] for t in await repo.rows("tasks")}
@@ -361,7 +361,8 @@ async def test_a_row_without_an_id_is_imported_once(repo):
         + "|" + " --- |" * (header.count("|") - 1) + "\n" + task_row(header, "Third") + "\n")
     assert (await repo_docs.import_files("VLF", repo.files())).refused is None
     again = await repo_docs.import_files("VLF", repo.files())
-    assert again.refused is None and again.plan.added == [] and again.plan.kept == []
+    assert again.refused is None and again.plan.added == []
+    assert again.plan.kept == ["Task backlog, T-001 (APEX has it already)"]
     assert [t["title"] for t in await repo.rows("tasks")] == ["Third"]
 
 
@@ -370,7 +371,7 @@ async def test_a_known_issue_is_named_by_its_place_not_its_words(repo, client):
     repo.edit("docs/known-issues.md", f"### Issues\n\n{MISSING}",
               "### Issues\n\n|Description|Severity|Type|Fix status|\n|-|-|-|-|\n|The private leak|high|bug|open|")
     plan, _ = await repo_docs.diff("VLF", repo.files())
-    assert plan.added == ["Known issues, new row"]
+    assert plan.added == ["Known issues, new row 1"]
     await repo_docs.import_files("VLF", repo.files())
     repo.edit("docs/known-issues.md", "|high|", "|low|")
     plan, _ = await repo_docs.diff("VLF", repo.files())
@@ -407,6 +408,30 @@ async def test_a_folder_changed_after_the_first_sync_stops_the_import(repo, monk
         path.write_text(path.read_text().replace(MISSING, "- Something", 1))
         return result
     monkeypatch.setattr(repo_docs, "sync_project", sync_then_edit)
+    result = await repo_docs.import_files("VLF", repo.files())
+    assert result.refused == "a file in Scribe's folder changed during the import"
+    assert (await repo.project_now())["goal"] is None
+
+
+async def test_two_new_known_issues_are_told_apart(repo):
+    await repo.copy()
+    repo.edit("docs/known-issues.md", f"### Issues\n\n{MISSING}",
+              "### Issues\n\n|Description|Severity|Type|Fix status|\n|-|-|-|-|\n"
+              "|One|high|bug|open|\n|Two|low|bug|open|")
+    plan, _ = await repo_docs.diff("VLF", repo.files())
+    assert plan.added == ["Known issues, new row 1", "Known issues, new row 2"]
+
+
+async def test_an_unreadable_file_in_the_folder_stops_the_import(repo, monkeypatch):
+    await repo.copy()
+    repo.edit("docs/project-overview.md", f"### Goal\n\n{MISSING}", "### Goal\n\nSell it")
+    first = repo_docs.sync_project
+
+    async def sync_then_break(project_id):
+        result = await first(project_id)
+        (repo.folder / "docs/what-works.md").write_bytes(b"\xff\xfe not text")
+        return result
+    monkeypatch.setattr(repo_docs, "sync_project", sync_then_break)
     result = await repo_docs.import_files("VLF", repo.files())
     assert result.refused == "a file in Scribe's folder changed during the import"
     assert (await repo.project_now())["goal"] is None

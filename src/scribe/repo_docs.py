@@ -9,7 +9,7 @@ format of APEX_MARKDOWN_SCHEMA.md); APEX.md is never read back. Nothing is writt
 
 An import only adds: a field APEX has no value for, a row APEX doesn't have, and a handoff newer
 than APEX's last one. What APEX already has stays, and is listed; --replace takes the file's value
-for those too. Rows the files leave out are kept, and the project's identity (its ID, type, stage
+for fields and rows too, never an older or same-day handoff. Rows the files leave out are kept, and the project's identity (its ID, type, stage
 and dates) is never changed from a file. Files that name no apex_id are taken as the project the
 command names; a file whose ID is another project's is refused, and so is
 a set of files with anything doubtful in it: then nothing is imported. Section and field names are
@@ -47,10 +47,9 @@ def read_repo(path: Path) -> tuple[dict[str, str], list[str]]:
     """The repo's documents: ({path: text}, why some can't be read). APEX.md is left out."""
     if not (path / "docs").is_dir():
         return {}, [f"{path} has no docs folder"]
-    files, unreadable = read_files(path)
-    # APEX.md is never read back, so a broken one stops nothing
-    files.pop("APEX.md", None)
-    problems = [why for name, why in unreadable.items() if name != "APEX.md"]
+    # APEX.md is never read back, so it isn't even opened
+    files, unreadable = read_files(path, tuple(FILES))
+    problems = list(unreadable.values())
     if not files and not problems:
         problems.append("docs/ has none of the files APEX knows (docs/project-overview.md and the others)")
     return files, problems
@@ -104,7 +103,7 @@ def check_files(files: dict[str, str], today: date) -> Checked:
 class Plan:
     changes: Changes                                   # what an import stores
     added: list[str] = field(default_factory=list)     # in words, for the owner
-    kept: list[str] = field(default_factory=list)      # APEX has its own; --replace takes the file's
+    kept: list[str] = field(default_factory=list)      # APEX has its own (--replace: fields, rows)
     identity: list[str] = field(default_factory=list)  # differs, and stays as APEX has it
     problems: list[str] = field(default_factory=list)  # nothing can be imported
 
@@ -124,10 +123,10 @@ def _same_row(row: dict, theirs: dict, name: str, key: str) -> bool:
     return True
 
 
-def _from_file(new: dict, now: dict) -> dict:
+def _from_file(new: dict, now: dict, matched: list | None = None) -> dict:
     """The file's data as an import takes it. A field or a row's cell marked missing clears
-    nothing; a row without an ID that APEX already has (imported before) is that row; and the rows
-    APEX has that the file leaves out stay."""
+    nothing; a row without an ID that APEX already has (imported before) is that row, and goes in
+    matched as (section, its ID); and the rows APEX has that the file leaves out stay."""
     new = {name: {f: v for f, v in values.items() if not is_missing(v)} for name, values in new.items()}
     for name, table in TABLES.items():
         rows, theirs = new.get(name, {}).get(table.field), (now.get(name) or {}).get(table.field)
@@ -143,6 +142,8 @@ def _from_file(new: dict, now: dict) -> dict:
                 if found is None and table.prefix and not row.get(table.key):
                     found = next((r for k, r in by_key.items() if k not in named | used
                                   and _same_row(row, r, name, table.key)), None)
+                    if found is not None and matched is not None:
+                        matched.append((name, found[table.key]))
                 if found is not None:
                     used.add(found[table.key])
                     row = {**found, **given, table.key: found[table.key]}
@@ -212,11 +213,13 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
     plan.identity = [_title(IDENTITY, f) for f, v in (parsed.data.get(IDENTITY) or {}).items()
                      if f in (now.get(IDENTITY) or {}) and not is_missing(v) and v != now[IDENTITY][f]]
     # APEX's documents as they are count as what was there before: nothing is a clash
-    found = compare(now, _from_file(new, now), now, today.isoformat())
+    matched = []
+    found = compare(now, _from_file(new, now, matched), now, today.isoformat())
     if found.problems:
         plan.problems = found.problems
         return plan
     taken = plan.changes
+    plan.kept += [f"{_title(section)}, {key} (APEX has it already)" for section, key in matched]
     for (section, name), value in found.fields.items():
         if replace or is_missing((now.get(section) or {}).get(name)):
             taken.fields[section, name] = value
@@ -231,6 +234,7 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
             plan.added.append(f"{where} (changed)")
         else:
             plan.kept.append(where)
+    unnamed: dict[str, int] = {}
     for section, row in found.new_rows:
         table = TABLES[section]
         if table.prefix and row.get(table.key) and await store.has_id(section, row[table.key]):
@@ -238,8 +242,12 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
                                  "keeps out of the files. Leave the ID empty to get the next one")
             continue
         taken.new_rows.append((section, row))
-        shown = row.get(table.key) if table.prefix and row.get(table.key) else ""
-        plan.added.append(f"{_title(section)}, new row {shown}".rstrip())
+        if table.prefix and row.get(table.key):
+            shown = row[table.key]
+        else:  # a number, for rows that are told apart by what is written in them
+            unnamed[section] = unnamed.get(section, 0) + 1
+            shown = str(unnamed[section])
+        plan.added.append(f"{_title(section)}, new row {shown}")
     if found.handoff:
         theirs = as_day(found.handoff.get("last_session_date"))
         ours = as_day((now.get("handoff") or {}).get("last_session_date"))
@@ -307,8 +315,8 @@ async def import_files(key: str, files: dict[str, str], replace: bool = False) -
         state = await session.scalar(
             select(DocSyncState).where(DocSyncState.project_id == project.id))
         written = (state.written_files if state else None) or {}
-        on_disk, _ = await asyncio.to_thread(read_files, folder_of(project))
-        if any(on_disk.get(path) not in (None, written.get(path)) for path in FILES):
+        on_disk, unreadable = await asyncio.to_thread(read_files, folder_of(project), tuple(FILES))
+        if unreadable or any(on_disk.get(path) not in (None, written.get(path)) for path in FILES):
             return Imported(None, refused="a file in Scribe's folder changed during the import")
         store = await Store(session, project).load()
         plan = await plan_import(store, files, project.apex_id, project.type, project.stage,
@@ -339,7 +347,7 @@ def _listed(title: str, lines: list[str]) -> list[str]:
 
 def _plan_lines(plan: Plan) -> list[str]:
     lines = (_listed("Would take in" if plan.problems else "Takes in", plan.added)
-             + _listed("APEX has its own (kept; --replace takes the file's)", plan.kept)
+             + _listed("Kept as APEX has it (--replace takes the file's fields and rows)", plan.kept)
              + _listed("Identity differs (APEX's stays)", plan.identity)
              + _listed("Can't be imported", plan.problems))
     return lines or ["Nothing to take in: APEX has all of it."]

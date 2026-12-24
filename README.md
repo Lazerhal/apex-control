@@ -645,7 +645,7 @@ the format above), as VoltForge's does. `src/scribe/repo_docs.py` brings them in
 
 An import only adds: a field APEX has no value for, a task, decision, risk or other row APEX doesn't
 have, and a handoff newer than APEX's last one. What APEX already has stays and is listed;
-`--replace` takes the file's value for those too. `*Missing*` in a file clears nothing, rows the
+`--replace` takes the file's value for fields and rows too, but never a handoff that isn't newer. `*Missing*` in a file clears nothing, rows the
 file leaves out stay, and the identity (ID, type, stage, dates) never changes from a file. Files
 that name no `apex_id` count as the project the command names; files that name another project's,
 anything in them that is wrong or looks like a secret, or a Scribe folder that isn't in sync stop
