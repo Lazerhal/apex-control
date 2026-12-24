@@ -654,9 +654,8 @@ prints section and field names, never what is in them. The event `docs.imported`
 changes were taken in.
 
 Only this format is read. A repo whose documents are in another shape (a README, notes) needs them
-written into these files first. GearGame Daily (`huntfishdaily`) and DIY Cut List
-(`project-planner`) have theirs in `docs/` with no `apex_id`, so they import as GGD and DCL:
-`check`, then `diff`, then `import`.
+written into these files first. GearGame Daily's and DIY Cut List's repos keep theirs in `docs/`
+with no `apex_id`, so they import as GGD and DCL: `check`, then `diff`, then `import`.
 
 Every night at 23:40, `src/scribe/handoff.py` writes a handoff for each project in development or live
 that something happened in since its last one: merged pull requests and commits (read from the checkout
