@@ -63,6 +63,7 @@ def pytest_addoption(parser):
                     help="write the node ids kept in this shard to PATH")
 
 
+@pytest.hookimpl(trylast=True)  # after -k, -m and other deselection, so the list is what runs
 def pytest_collection_modifyitems(config, items):
     option = config.getoption("--shard")
     if option is None:

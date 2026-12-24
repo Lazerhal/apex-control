@@ -44,10 +44,13 @@ def test_long_files_are_spread_out():
 
 def test_a_new_file_counts_as_an_average_file():
     durations = {"tests/test_a.py": 10.0, "tests/test_b.py": 30.0}
-    shard_of = sharding.assign(["tests/test_a.py", "tests/test_b.py", "tests/test_new.py"], 2,
-                               durations)
+    files = ["tests/test_a.py", "tests/test_b.py", "tests/test_new.py"]
     # test_new (20 s, the average) joins test_a (10 s) rather than test_b (30 s)
+    shard_of = sharding.assign(files, 2, durations)
     assert shard_of["tests/test_new.py"] == shard_of["tests/test_a.py"]
+    # Over 3 shards it goes second, ahead of test_a: a small constant would put it last
+    assert sharding.assign(files, 3, durations) == {
+        "tests/test_b.py": 1, "tests/test_new.py": 2, "tests/test_a.py": 3}
 
 
 def test_durations_file_lists_only_files_that_exist():
