@@ -117,6 +117,13 @@ def test_only_commands_the_bot_has_are_used():
     assert understood("weekly review", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
 
 
+def test_a_project_named_like_a_rule_word_keeps_the_rules():
+    aliases = plain.aliases_for([{"key": "STA", "name": "Status"}, {"key": "NTE", "name": "Notes"}])
+    assert "status" not in aliases and "notes" not in aliases
+    keys = frozenset({"STA", "NTE"})
+    assert plain.understand("status", keys, COMMANDS, aliases) == Understood(RUN, "/status")
+
+
 def test_other_names_for_a_project():
     assert ALIASES["gear game daily"] == ALIASES["geargame daily"] == "GGD"
     assert ALIASES["a p x"] == ALIASES["a.p.x."] == "APX"
@@ -160,7 +167,8 @@ def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
     "/task XYZ Fix it", "/forge lite APX x", "/forge cancel APX-1", "/forge APX",
     "/mode turbo", "/gpu melt", "/today now", "/project", "/project XYZ", "/summary APX GGD",
     "/unknown thing", "/weekly", "task APX x", "", "/resume now", "/new please", "/idea",
-    "/scout", "/Status!",
+    "/scout", "/Status!", "/gpu gaming 999", "/gpu gaming 0", "/gpu gaming soon",
+    "/gpu using 2 because", "/gpu clear now",
 ])
 def test_a_model_answer_that_is_not_one_good_command_is_dropped(command):
     assert plain.check_command(command, KEYS, COMMANDS) is None
@@ -411,7 +419,8 @@ async def test_no_to_which_project_drops_it(austin, client):
 async def test_a_key_sent_before_which_project_leaves_it_open(austin, client):
     early = next(_ids)
     await say(austin, "add a task: buy coolant")
-    await say(austin, "APX", message_id=early)  # a message of its own, sent before the question
+    replies = await say(austin, "APX", message_id=early)  # sent before the question
+    assert replies == [austin.bot.EARLY_KEY_REPLY]  # not run as /project APX either
     assert austin.bot.pending is not None and austin.bot.pending.needs_key
     await say(austin, "APX")
     await say(austin, "yes")
@@ -482,6 +491,12 @@ async def test_a_model_answer_that_is_not_a_good_command_goes_to_hermes(austin, 
     text = "remind me about the coolant"
     assert await say(austin, text) == [f"Hermes: {text}"]
     assert austin.bot.pending is None
+
+
+async def test_even_a_reading_command_from_the_model_is_shown_first(austin):
+    austin.model.answer = "/inbox"
+    replies = await say(austin, "remind me what mail came")
+    assert replies == ["I read that as:\n/inbox\n\nSend yes to do it, or no."]
 
 
 async def test_the_model_can_ask_back_and_refuse(austin):

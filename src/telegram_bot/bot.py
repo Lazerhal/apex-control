@@ -1550,6 +1550,8 @@ PENDING_SECONDS = 300
 # Only the words the question names: "ok" or "sure" must never run /shutdown
 YES_WORDS = frozenset({"yes"})
 NO_WORDS = frozenset({"no"})
+EARLY_KEY_REPLY = ("That came before my question, so I did nothing with it. The question is still "
+                   "open: send just the project's key, or no.")
 EARLY_YES_REPLY = ("That came before my question, so I did nothing. The question is still open: "
                    "send yes to do it, or no.")
 PENDING_REPLY = "I read that as:\n{command}\n\nSend yes to do it, or no."
@@ -1650,8 +1652,10 @@ async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
     message, and the question is dropped. A message sent before the question leaves it open."""
     global pending
     if not _sent_after(update, waiting):
+        # Sent before the question: never its answer, and not run either (it may be the key)
         pending = waiting
-        return False
+        await update.effective_message.reply_text(EARLY_KEY_REPLY)
+        return True
     if _too_late(update, waiting):
         return False
     if answer_word(text) in NO_WORDS:
@@ -1715,7 +1719,11 @@ async def ask_model(text: str, keys: frozenset[str]) -> "plain.Understood | None
         return plain.Understood(plain.UNCLEAR, reply=one_line(body["question"], 300)
                                 + " (Send the whole request again with the answer.)")
     if body.get("kind") == "command":
-        return plain.check_command(str(body.get("command") or ""), keys, frozenset(COMMANDS))
+        found = plain.check_command(str(body.get("command") or ""), keys, frozenset(COMMANDS))
+        # What the model made of it is always shown first, even a command that only reads
+        if found is not None and found.kind == plain.RUN:
+            return plain.Understood(plain.ASK, found.command)
+        return found
     return None
 
 

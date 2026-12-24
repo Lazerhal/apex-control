@@ -128,8 +128,9 @@ Everything else goes to Hermes, as before. When the rules find nothing but the m
 like a request ("jot", "remind", "add", ...) or names a project, Austin first asks the local
 model (`local` in LiteLLM, on this PC, as an interactive GPU job: `POST /api/austin/understand`,
 logged as `austin.understand` in `model_runs`, without the text). Its answer is checked by the
-same rules and treated the same way (shown first if it changes something); an answer that is not
-one good command goes to Hermes. `PLAIN_LANGUAGE_MODEL=false` keeps it to the rules;
+same rules and always shown first, even a command that only reads; an answer that is not one good
+command goes to Hermes. A project whose name is one of the rules' own words ("Status") is named
+by its key. `PLAIN_LANGUAGE_MODEL=false` keeps it to the rules;
 `PLAIN_LANGUAGE=false` sends every message that is not a command to Hermes, as before.
 
 ### Voice memos

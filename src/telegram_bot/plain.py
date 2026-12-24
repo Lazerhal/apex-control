@@ -31,6 +31,15 @@ CHANGES = frozenset({"task", "note", "idea", "forge", "scout", "mode", "pause", 
                      "shutdown", "reboot", "new", "build"})
 # Decisions on an approval request: only ever typed
 TYPED_ONLY = frozenset({"approve", "reject", "confirm", "promote"})
+# Words the rules read as part of a request, never as a project's name
+RESERVED = frozenset(
+    READ_ONLY | READ_ONLY_BARE | READ_ONLY_KEYED | CHANGES | TYPED_ONLY
+    | {"projects", "notes", "tasks", "ideas", "costs", "calendar", "schedule", "agenda", "email",
+       "emails", "mail", "spending", "income", "overview", "power", "gpu", "machine", "pc",
+       "computer", "conversation", "research", "privately", "offline", "yes", "no", "please",
+       "austin", "hermes", "normal", "quiet", "covert", "high", "performance", "gaming",
+       "today", "tomorrow", "weekly", "review", "summary", "missing", "docs", "documents",
+       "recommendations", "status", "brief", "briefing", "inbox", "help", "change", "requests"})
 MODES = {"normal": "normal", "quiet": "quiet", "quiet build": "quiet", "covert": "covert",
          "covert sleep": "covert", "high": "high", "high performance": "high",
          "performance": "high"}
@@ -228,7 +237,9 @@ def aliases_for(projects: list[dict]) -> dict[str, str]:
         spelled = " ".join(key)
         names |= {spelled, spelled.replace(" ", ". ") + ".", spelled.replace(" ", ".") + "."}
         for name in names:
-            if len(name) >= 3 and name.upper() != key:
+            # A name that is one of the rules' own words ("Status", "Notes") would change
+            # what every request with that word means: it stays a name, never a key
+            if len(name) >= 3 and name.upper() != key and name.lower() not in RESERVED:
                 seen.setdefault(name.lower(), set()).add(key)
     return {name: next(iter(found)) for name, found in seen.items() if len(found) == 1}
 
@@ -401,9 +412,17 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
             return None
         return Understood(ASK, f"/mode {args[0].lower()}")
     if name == "gpu":
-        if not args or args[0].lower() not in ("gaming", "using", "clear"):
+        words = " ".join(args).split()
+        level = words[0].lower() if words else ""
+        if level == "clear" and len(words) == 1:
+            return Understood(ASK, "/gpu clear")
+        if level not in ("gaming", "using") or len(words) > 2:
             return None
-        return Understood(ASK, f"/gpu {' '.join(a.lower() for a in args)}")
+        if len(words) == 2:  # the hours, as the rules give them: a whole number, 1 to 24
+            if not re.fullmatch(r"\d{1,2}", words[1]) or not 1 <= int(words[1]) <= MAX_GPU_HOURS:
+                return None
+            return Understood(ASK, f"/gpu {level} {int(words[1])}")
+        return Understood(ASK, f"/gpu {level}")
     if name in ("idea", "scout", "build"):
         return Understood(ASK, command) if args else None
     # pause [reason], resume, shutdown, reboot, new
