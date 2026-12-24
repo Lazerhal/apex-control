@@ -1,7 +1,7 @@
 from pydantic import (AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StrictInt,
                       StrictStr, field_validator)
 from typing import Annotated, Literal, Optional, Union
-from datetime import datetime
+from datetime import date, datetime
 from src.db.models import ProjectStage, ProjectType
 from src.approval_rules import (LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES,
                                 STATUSES as APPROVAL_STATUSES, TYPE_PATTERN as APPROVAL_TYPE_PATTERN)
@@ -228,6 +228,228 @@ class FindingItem(BaseModel):
     updated_at: Optional[datetime]
     project: TaskBoardProject
 
+# The kinds of thing the reuse registry (reusable_assets) holds; the Reuse page offers these
+REUSE_TYPES = ("code", "component", "prompt", "template", "workflow", "config", "doc", "other")
+REUSE_MAX_TAGS = 20
+REUSE_MAX_USED_BY = 50
+
+def _clean_tags(value):
+    """Tags trimmed, lower case, without blanks or repeats, in the order given."""
+    if value is None:
+        return value
+    seen = []
+    for tag in value:
+        tag = tag.strip().lower()
+        if tag and tag not in seen:
+            seen.append(tag)
+    return seen
+
+# A tag is one word or phrase: no comma, which the page uses between tags
+ReuseTag = Annotated[str, Field(max_length=40, pattern=r"^[^,]*$")]
+
+class ReuseAssetFields(RequestModel):
+    """What the Reuse page may set on a registry entry. Projects are named by key."""
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default=None, min_length=1, max_length=100)
+    type: Literal[REUSE_TYPES] = Field(default=None)
+    description: str = Field(default=None, min_length=1, max_length=5_000)
+    # Where it lives: the project it comes from, and a path or link in that repo
+    source_project: Optional[ProjectKeyRef] = None
+    repo_path: Optional[str] = Field(default=None, max_length=500)
+    used_by: list[ProjectKeyRef] = Field(default=None, max_length=REUSE_MAX_USED_BY)
+    tags: list[ReuseTag] = Field(default=None, max_length=REUSE_MAX_TAGS)
+    # 1 (rough) to 5 (proven in several projects); None: not rated
+    quality_score: Optional[int] = Field(default=None, ge=1, le=5)
+    last_validated: Optional[date] = None
+
+    @field_validator("name", "description", "repo_path")
+    @classmethod
+    def trimmed(cls, value):
+        if value is None:
+            return value
+        value = value.strip()
+        if not value:
+            raise ValueError("cannot be blank")
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def tags_cleaned(cls, value):
+        return _clean_tags(value)
+
+    @field_validator("used_by")
+    @classmethod
+    def used_by_once(cls, value):
+        return None if value is None else list(dict.fromkeys(value))
+
+class ReuseAssetCreate(ReuseAssetFields):
+    name: str = Field(min_length=1, max_length=100)
+    type: Literal[REUSE_TYPES]
+    description: str = Field(min_length=1, max_length=5_000)
+    used_by: list[ProjectKeyRef] = Field(default_factory=list, max_length=REUSE_MAX_USED_BY)
+    tags: list[ReuseTag] = Field(default_factory=list, max_length=REUSE_MAX_TAGS)
+
+class ReuseAssetUpdate(ReuseAssetFields):
+    """Only the fields sent change; name, type, description, used_by and tags cannot be null.
+    used_by names projects by key: projects without a key, and deleted ones, already in the
+    list stay in it, since no key can name them."""
+
+class ReuseAssetItem(BaseModel):
+    id: uuid.UUID
+    name: str
+    type: str
+    description: str
+    source_project: Optional[TaskBoardProject]
+    repo_path: Optional[str]
+    # A link to open when repo_path is a web address, or a path in the source project's GitHub repo
+    repo_url: Optional[str]
+    used_by: list[TaskBoardProject]
+    # Projects in used_by that are deleted or gone: counted, not named
+    used_by_gone: int
+    tags: list[str]
+    quality_score: Optional[int]
+    last_validated: Optional[date]
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
+
+class ReuseResponse(BaseModel):
+    assets: list[ReuseAssetItem]
+    # Oracle's open findings of type reuse-suggestion: chances to share something
+    suggestions: list[FindingItem]
+
+# The Reports page (GET /api/reports): a summary of the last day or week, and each project's health
+REPORT_PERIODS = ("day", "week")
+HEALTH_LEVELS = ("good", "watch", "attention")
+
+class ReportTask(BaseModel):
+    id: uuid.UUID
+    title: str
+    priority: str
+    status: Optional[str]
+    completed_at: Optional[datetime]
+    created_at: Optional[datetime]
+    project: TaskBoardProject
+
+class ReportChange(BaseModel):
+    """A Forge change request that finished or failed in the period."""
+    id: uuid.UUID
+    key: str
+    text: str
+    status: str
+    pr_url: Optional[str]
+    error: Optional[str]
+    finished_at: Optional[datetime]
+    project: TaskBoardProject
+
+class ReportPullRequest(BaseModel):
+    """An open PR nobody has touched for a while, from the GitHub ingestor's last read."""
+    number: int
+    title: str
+    updated_at: Optional[datetime]
+    url: str
+    project: TaskBoardProject
+
+class ReportSpend(BaseModel):
+    project: Optional[TaskBoardProject]  # None: calls with no project
+    cost_usd: float
+    calls: int
+
+class ReportIncome(BaseModel):
+    currency: str
+    gross_minor: int
+    net_minor: int
+    sales: int
+    refunds: int
+
+class ReportMoney(BaseModel):
+    # Paid calls only. Runs on a plan (a subscription) store a list price, counted apart
+    model_cost_usd: float
+    model_plan_usd: float
+    model_calls: int
+    model_failures: int
+    spend_by_project: list[ReportSpend]
+    income: list[ReportIncome]
+    # What the projects' own monthly figures add up to now (not per period)
+    monthly_cost_usd: float
+    monthly_revenue_usd: float
+
+class ReportActivity(BaseModel):
+    events: int
+    errors: int
+    by_module: dict[str, int]
+
+class ReportIntake(BaseModel):
+    ideas: int
+    findings: int
+    scout_reports: int
+    approvals_requested: int
+
+class ReportMachine(BaseModel):
+    alerts_started: int
+    critical_alerts: int
+    open_alerts: int
+
+class ReportStuck(BaseModel):
+    """How things stand now, whatever the period. Lists are capped; the counts are whole."""
+    blocked_tasks: list[ReportTask]
+    blocked_count: int
+    forge_failed: list[ReportChange]  # still failed: not queued again since
+    forge_failed_count: int
+    approvals_pending: int
+    oldest_pending_approval_at: Optional[datetime]
+    stale_prs: list[ReportPullRequest]
+    stale_pr_count: int
+    # True: some repo has more open PRs than the GitHub ingestor keeps, or a live project's repo
+    # has no good read yet, so an idle PR may not be counted
+    stale_prs_partial: bool
+    ci_failing: list[TaskBoardProject]
+
+class ReportShipped(BaseModel):
+    tasks_done: list[ReportTask]
+    tasks_done_count: int
+    forge_merged: list[ReportChange]
+    forge_merged_count: int
+    # Commits on default branches in the last 7 days, from the GitHub ingestor, each repo once;
+    # week only. capped: a repo had a full page of commits, or a live project's repo has no
+    # good read yet, so the sum is a lower bound
+    commits_7d: Optional[int]
+    commits_7d_capped: bool
+
+class ProjectHealth(BaseModel):
+    project: TaskBoardProject
+    stage: str
+    health: Literal[HEALTH_LEVELS]
+    reasons: list[str]
+    completeness_score: int
+    doc_sync: Optional[str]
+    doc_freshness_warning: bool
+    open_tasks: int
+    critical_tasks: int
+    blocked_tasks: int
+    open_findings: int
+    urgent_findings: int
+    github: Optional[str]  # the GitHub ingestor's state for the repo, None with no repo set
+    ci: Optional[str]
+    last_commit_at: Optional[datetime]
+    open_prs: Optional[int]
+    monthly_cost_usd: float
+    monthly_revenue_usd: float
+    cost_efficiency_flag: str
+
+class ReportResponse(BaseModel):
+    period: Literal[REPORT_PERIODS]
+    since: datetime
+    until: datetime
+    shipped: ReportShipped
+    stuck: ReportStuck
+    next_up: list[ReportTask]
+    money: ReportMoney
+    activity: ReportActivity
+    intake: ReportIntake
+    machine: ReportMachine
+    projects: list[ProjectHealth]
+
 class NoteCreate(RequestModel):
     content: str
     source: str = Field(default="dashboard", max_length=50)
@@ -434,6 +656,31 @@ class ScoutResearchResponse(BaseModel):
     provider_used: str
     # True: answered from the local model's own knowledge, with no search and no sources
     offline: bool
+
+class ScoutReportItem(BaseModel):
+    """One stored Scout report on the Scout page's list: the answer cut to a preview. A
+    sensitive report's question and preview are left out (null) of the list; only the report
+    itself (ScoutReportDetail) holds them."""
+    id: uuid.UUID
+    created_at: datetime
+    question: Optional[str]
+    project: Optional[TaskBoardProject]
+    # True: asked as private, answered offline by the local model alone
+    sensitive: bool
+    provider_used: str
+    model: str
+    answer_preview: Optional[str]
+    source_count: int
+    fallback_reason: Optional[str]
+    requested_by: str
+    latency_ms: Optional[int]
+
+class ScoutReportDetail(ScoutReportItem):
+    """One stored Scout report whole. A source the page cannot link to has no url."""
+    question: str
+    answer_preview: str
+    answer: str
+    sources: list[ScoutSource]
 
 class HermesChatRequest(RequestModel):
     model_config = ConfigDict(extra="forbid")

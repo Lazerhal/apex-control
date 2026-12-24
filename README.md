@@ -52,6 +52,36 @@ In Telegram, Austin takes `/scout <question>` and `/scout private <question>` (o
 "Offline answer, no sources") and replies with the answer and up to 5 source links, split into
 several messages when long.
 
+The dashboard's Scout page lists the stored reports (`GET /api/scout/reports?project=&limit=`,
+newest first, answers cut to a preview; `GET /api/scout/reports/{id}` for one whole, its sources
+numbered as the answer cites them and only http(s) ones linked) and asks new questions through the
+same `POST /api/scout/research`. A private question is hidden on the page until shown. Research can
+outlast the tunnel's wait; the page then says so and checks the list every 15 seconds for the
+stored report.
+
+## Reuse registry and the Reuse page
+
+`reusable_assets` is the shared component and reuse registry: code, components, prompts,
+templates, workflows, configs and docs one project has and others can use. The Reuse page keeps
+it by hand for now (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
+key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
+project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
+findings of type `reuse-suggestion`. Oracle's registry work (Stage 5) seeds and checks the
+registry and writes those suggestions; until then the page starts empty.
+
+## Reports page
+
+`GET /api/reports?period=day|week` works out the last 24 hours or 7 days on request from what
+APEX already stores, and writes nothing: tasks done and Forge changes merged; what is stuck
+(blocked tasks, failed Forge requests, approvals waiting, open PRs untouched for 3 days, failing
+CI on a default branch); the most urgent open tasks; model spend per project and Ledger income;
+events per module; new ideas, findings, Scout reports and approvals; machine alerts. Each live
+project gets a health of good, watch or attention with its reasons (CI failing, critical
+findings, docs in conflict and a failed GitHub read need attention; critical or blocked tasks,
+high findings, stale docs, a low spec score or no commit for 30 days on a live or active project,
+and a cost flag are worth watching). Oracle's written weekly review (Stage 5) and `/weekly` add
+their own words later; the page is the review's data until then.
+
 ## Google (Calendar and Gmail, read-only)
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes
