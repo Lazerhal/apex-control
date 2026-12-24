@@ -44,6 +44,8 @@ EXPECTED = {
                                       "this power plan puts the PC to sleep, 0 never (each plan "
                                       "Windows has, its name made a name part: power_saver)",
     "power.plan.<plan>.hibernate_ac_min": "The same for hibernate, 0 never",
+    "power.guard.unseen": "How many timers the never-sleep guard can't watch this round, 0 "
+                          "when it sees them all",
 }
 
 # How far a reading's own time may be from APEX's clock. No more than the alert rules' slack

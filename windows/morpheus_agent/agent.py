@@ -68,16 +68,22 @@ class Agent:
             problems.append(str(e))
         timers: list[tuple[str, float]] = []
         try:
-            # The never-sleep guard: every power plan's sleep and hibernate timers
+            # The never-sleep guard: every power plan's sleep and hibernate timers, and how many
+            # it can't watch (0 when it sees them all)
             plans = self.read_sleep()
-            timers = sleep_timers.readings(plans)
+            if plans is not None:
+                timers = [(sleep_timers.GUARD_SENSOR, sleep_timers.unseen(plans))] \
+                    + sleep_timers.readings(plans)
             if problem := sleep_timers.problems(plans):
                 problems.append(problem)
-        except sleep_timers.SleepReadError as e:
-            problems.append(str(e))
-        # The timers and the UPS's readings keep their room (at most 2 * MAX_PLANS + 3): anything
+        except Exception as e:  # whatever went wrong, the other readings still go
+            problems.append(str(e) if isinstance(e, sleep_timers.SleepReadError)
+                            else f"The power plans' timers couldn't be read ({type(e).__name__}: {e})")
+            timers = [(sleep_timers.GUARD_SENSOR, 1.0)]  # blind this round: APEX alerts
+        # The timers and the UPS's readings keep their room (at most 2 * MAX_PLANS + 4): anything
         # cut is cut from the sensors, and said
         ups = power.readings(self.read_ups()) if self.cfg.ups else []
+        timers = timers[:max(0, MAX_READINGS - len(ups))]  # only if MAX_READINGS were tiny
         room = max(0, MAX_READINGS - len(timers) - len(ups))
         if len(found) > room:
             problems.append(f"{len(found) - room} sensor readings left out: at most "

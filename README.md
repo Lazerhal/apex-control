@@ -544,11 +544,13 @@ under the clear level, which is a little lower:
 | Disk space | `disk.*.used_pct` | 90% | 85% | 3 |
 | Plan sleep timer (Windows) | `power.plan.*.sleep_ac_min` | 0 min (Never) | 0 min | 2 |
 | Plan hibernate timer (Windows) | `power.plan.*.hibernate_ac_min` | 0 min (Never) | 0 min | 2 |
+| Never-sleep guard can't see (Windows) | `power.guard.unseen` | 0 | 0 | 2 |
 
 The last two are the never-sleep guard: the build node must never sleep or hibernate on wall
 power, so every power plan Windows has is watched, not only the one in use, since the modes switch
 plans. Their message says which plan, and to set its timer to Never in Power Options; the display
-turning off is fine and isn't watched. Battery timers aren't watched: on the UPS's battery the
+turning off is fine and isn't watched. The third says when the guard itself is blind: timers
+Windows wouldn't give, sleep-enabled plans past the 20 sent, or a round whose read failed. Battery timers aren't watched: on the UPS's battery the
 UPS-safe shutdown flow decides.
 
 Austin sends one message when an alert starts and one when it is over. Telling the owner is the

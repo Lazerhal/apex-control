@@ -766,8 +766,8 @@ export default function MachinePage() {
             <div key={a.id} style={{ fontSize: '13px', color: 'var(--text-primary)', marginTop: '2px' }}>
               {/* An open alert can be back under its limit and still waiting to clear, so it says
                   how long it has been open, not how long it has been over */}
-              {alertTitle(a, rules)}: now <b style={{ fontFamily: 'var(--mono)' }}>{fmtValue(a.value, describeUnit(a.sensor, rules, now))}</b>,
-              limit {fmtValue(a.threshold, describeUnit(a.sensor, rules, now))}, open for {lasted(a.started_at, null, loadedAt)}
+              {alertTitle(a, rules)}: now <b style={{ fontFamily: 'var(--mono)' }}>{fmtReading(a.sensor, a.value, describeUnit(a.sensor, rules, now))}</b>,
+              limit {fmtReading(a.sensor, a.threshold, describeUnit(a.sensor, rules, now))}, open for {lasted(a.started_at, null, loadedAt)}
             </div>
           ))}
         </div>
@@ -881,8 +881,8 @@ export default function MachinePage() {
                         {alertTitle(a, rules)}
                         <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{a.sensor}</div>
                       </td>
-                      <td style={num}>{fmtValue(a.peak, unit)}</td>
-                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtValue(a.threshold, unit)}</td>
+                      <td style={num}>{fmtReading(a.sensor, a.peak, unit)}</td>
+                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtReading(a.sensor, a.threshold, unit)}</td>
                       <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                         {new Date(a.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
                       </td>
@@ -906,8 +906,8 @@ export default function MachinePage() {
                 {rules.map(r => (
                   <tr key={r.id}>
                     <td style={td}>{ruleTitle(r)}<div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{r.sensors}</div></td>
-                    <td style={num}>{fmtValue(r.over, r.unit)}</td>
-                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtValue(r.clear, r.unit)}</td>
+                    <td style={num}>{fmtReading(r.sensors, r.over, r.unit)}</td>
+                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtReading(r.sensors, r.clear, r.unit)}</td>
                     <td style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} minutes in a row</td>
                   </tr>
                 ))}

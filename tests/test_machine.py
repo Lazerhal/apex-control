@@ -301,7 +301,7 @@ def test_rules_match_only_their_sensors():
     # A gap between the two keeps a reading at the limit from starting and ending it again; the
     # sleep timers are a yes or no (above 0, or never), so theirs is none
     assert len(ids) == len(set(ids)) and all(
-        rule.clear < rule.over or rule.id in ("plan_sleep", "plan_hibernate") for rule in alerts.RULES)
+        rule.clear < rule.over or rule.id in ("plan_sleep", "plan_hibernate", "guard_unseen") for rule in alerts.RULES)
 
 
 async def test_an_alert_starts_is_told_and_ends(session, db, sent):
@@ -360,6 +360,16 @@ async def test_the_never_sleep_guard_alerts_on_a_plan_that_would_sleep(session, 
     await alerts.tell_all(session)
     assert sorted(sent[2:]) == ["✅ Power plan high performance no longer hibernates the PC on wall power",
                                 "✅ Power plan power saver no longer puts the PC to sleep on wall power"]
+
+
+async def test_a_guard_that_can_t_see_some_timers_alerts(session, db, sent):
+    await series(db, "power.guard.unseen", [2, 2], source="windows")
+    started, _ = await alerts.evaluate(session)
+    assert [a.rule for a in started] == ["guard_unseen"]
+    await alerts.tell_all(session)
+    assert sent == ["😴 The never-sleep guard can't see 2 of the power plans' timers, so a plan "
+                    "could let the PC sleep without an alert. Morpheus's agent.log says why "
+                    "(power.guard.unseen)"]
 
 
 async def test_one_reading_of_a_sleep_timer_is_not_yet_an_alert(session, db, sent):

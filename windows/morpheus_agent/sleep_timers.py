@@ -50,11 +50,14 @@ class Plan:
     active: bool = False  # the plan Windows uses now
 
 
-def part(name: str) -> str:
+def part(name: str, guid: str | None = None) -> str:
     """A plan's name as a sensor name part, as APEX's sensors.slug makes it ("Power saver" is
-    power_saver), cut to MAX_NAME_PART."""
+    power_saver), cut to MAX_NAME_PART. A name with no letters a to z or digits ("省电") is
+    plan_ and the start of the plan's id, so Austin's message still points at one plan."""
     text = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:MAX_NAME_PART].strip("_")
-    return text or "plan"
+    if text:
+        return text
+    return f"plan_{guid.replace('-', '')[:8]}" if guid else "plan"
 
 
 def minutes(seconds: int | None) -> float | None:
@@ -74,7 +77,7 @@ def names(plans: list[Plan]) -> list[str]:
     ids: the one with the lowest id keeps the plain part, each other one gets the start of its
     own id (balanced_381b4222), so a name always stays with its plan whatever order Windows
     lists them in. Plans with no id (none on Windows) are numbered in list order instead."""
-    bases = [part(plan.name) for plan in plans]
+    bases = [part(plan.name, plan.guid) for plan in plans]
     out = list(bases)
     for base in set(bases):
         same = [i for i, b in enumerate(bases) if b == base]
@@ -129,6 +132,21 @@ class Plans(list):
     def __init__(self, *args):
         super().__init__(*args)
         self.unreadable: list[str] = []
+
+
+GUARD_SENSOR = "power.guard.unseen"
+
+
+def unseen(plans: list[Plan] | None) -> float:
+    """How many timers the guard can't watch: those Windows wouldn't give, the sleep-enabled
+    plans left out past MAX_PLANS, and 1 for a list Windows didn't finish. Sent each round as
+    GUARD_SENSOR, so APEX alerts when the guard itself goes blind (src/machine/alerts.py)."""
+    if not plans:
+        return 0.0
+    missed = (sum(would_sleep(plan) for plan in plans)
+              - sum(would_sleep(plan) for _, plan in chosen(plans))) if len(plans) > MAX_PLANS else 0
+    return float(len(getattr(plans, "unreadable", [])) + missed
+                 + (0 if getattr(plans, "complete", True) else 1))
 
 
 def problems(plans: list[Plan] | None) -> str | None:

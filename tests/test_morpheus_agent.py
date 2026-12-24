@@ -215,6 +215,33 @@ def test_past_twenty_plans_every_one_that_would_sleep_goes_first_then_the_one_in
     assert "plan_0" in sent and len(sent) == 20
 
 
+def test_a_name_with_no_latin_letters_takes_the_start_of_its_id():
+    plans = [sleep_timers.Plan("省电", 600, 0, guid="a1b2c3d4-0000-4000-8000-000000000000"),
+             sleep_timers.Plan("高性能", 0, 0, guid="e5f6a7b8-0000-4000-8000-000000000000")]
+    assert sleep_timers.names(plans) == ["plan_a1b2c3d4", "plan_e5f6a7b8"]
+
+
+def test_the_guard_says_how_many_timers_it_can_t_see():
+    assert sleep_timers.unseen(PLANS) == 0.0 and sleep_timers.unseen(None) == 0.0
+    plans = sleep_timers.Plans(PLANS)
+    plans.unreadable = ["Balanced's hibernate timer: error 5"]
+    plans.complete = False
+    assert sleep_timers.unseen(plans) == 2.0
+    many = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
+    assert sleep_timers.unseen(many) == 5.0
+
+
+def test_a_round_whose_timer_read_breaks_sends_the_rest_and_says_the_guard_is_blind(cfg):
+    def broken():
+        raise OSError("powrprof.dll not found")
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_ups=lambda: None,
+                  read_memory=lambda: 52.4, read_sleep=broken)
+    found, problems = agent.readings()
+    got = dict(found)
+    assert got["power.guard.unseen"] == 1.0 and got["host.mem.used_pct"] == 52.4
+    assert "cpu.temp_c" in got and "OSError: powrprof.dll not found" in problems[0]
+
+
 def test_a_made_name_never_takes_another_plan_s_own():
     plans = [sleep_timers.Plan("Balanced", 0, 0, guid="11111111-0000-4000-8000-000000000000"),
              sleep_timers.Plan("Balanced", 600, 0, guid="9a1d7f3e-0000-4000-8000-000000000000"),
@@ -382,13 +409,15 @@ def test_a_round_sends_the_sleep_timers_on_their_own(cfg):
                   read_memory=lambda: 52.4, read_sleep=lambda: PLANS)
     found, problems = agent.readings()
     assert dict(found)["power.plan.power_saver.sleep_ac_min"] == 30.0 and problems == []
+    assert dict(found)["power.guard.unseen"] == 0.0
     assert dict(found)["host.mem.used_pct"] == 52.4 and "cpu.temp_c" in dict(found)
 
     def broken():
         raise sleep_timers.SleepReadError("Windows did not list its power plans")
     agent.read_sleep = broken
     found, problems = agent.readings()
-    assert not any(name.startswith("power.") for name, _ in found)
+    assert not any(name.startswith("power.plan.") for name, _ in found)
+    assert dict(found)["power.guard.unseen"] == 1.0  # blind this round, and APEX hears it
     assert dict(found)["host.mem.used_pct"] == 52.4
     assert problems == ["Windows did not list its power plans"]
 

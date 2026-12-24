@@ -257,6 +257,7 @@ export function describeSensor(sensor: string): { group: SensorGroup; label: str
   // The never-sleep guard: each power plan's timers on wall power (sleep_timers.py on Windows)
   m = sensor.match(/^power\.plan\.(.+)\.(sleep|hibernate)_ac_min$/);
   if (m) return { group: 'sleep', label: `${words(m[1])}: ${m[2] === 'sleep' ? 'sleep' : 'hibernate'} after` };
+  if (sensor === 'power.guard.unseen') return { group: 'sleep', label: "Timers the guard can't see" };
   return { group: 'other', label: sensor };
 }
 

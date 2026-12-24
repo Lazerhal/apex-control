@@ -95,6 +95,12 @@ RULES = (
          starts="😴 {name} would hibernate the PC after {value} idle on wall power. Set "
                 "\"Hibernate after\" to Never for it in Power Options ({sensor})",
          clears="✅ {name} no longer hibernates the PC on wall power"),  # Windows
+    # The guard itself going blind: timers Windows wouldn't give, or plans it couldn't send
+    Rule("guard_unseen", "power.guard.unseen", "Never-sleep guard", over=0, clear=0, minutes=2,
+         starts="😴 The never-sleep guard can't see {value} of the power plans' timers, so a "
+                "plan could let the PC sleep without an alert. Morpheus's agent.log says why "
+                "({sensor})",
+         clears="✅ The never-sleep guard sees every power plan's timers again"),  # Windows
 )
 
 

@@ -102,6 +102,9 @@ describe('sensor names', () => {
     assert.equal(m.fmtReading('power.plan.balanced.hibernate_ac_min', 0, 'min'), 'Never');
     assert.equal(m.fmtReading('ups.runtime_min', 0, 'min'), '0 min');
     assert.equal(m.fmtReading('cpu.temp_c', 0, '°C'), '0°C');
+    // A rule's pattern reads the same, so its limit shows as Never too
+    assert.equal(m.fmtReading('power.plan.*.sleep_ac_min', 0, 'min'), 'Never');
+    assert.deepEqual(m.describeSensor('power.guard.unseen'), { group: 'sleep', label: "Timers the guard can't see" });
     const rule = { id: 'plan_sleep', sensors: 'power.plan.*.sleep_ac_min', label: 'Power plan {}', over: 0, clear: 0, minutes: 2, severity: 'warning', unit: 'min' };
     assert.equal(m.levelOf(0, rule), 'ok');
     assert.equal(m.levelOf(15, rule), 'over');
