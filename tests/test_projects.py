@@ -130,3 +130,48 @@ async def test_key_is_unique_among_live_projects(client, project, db):
     # A deleted project's key can be given to another
     await client.delete(f"/api/projects/{project['id']}")
     assert (await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})).status_code == 200
+
+
+# ── apex_id clashes ───────────────────────────────────────────────
+
+def _ids_in_turn(monkeypatch, *ids):
+    """Has generate_apex_id hand out these ids in order, and returns how many it gave."""
+    from src.api.routers import projects
+    given = iter(ids)
+    calls = []
+    monkeypatch.setattr(projects, "generate_apex_id", lambda kind: calls.append(kind) or next(given))
+    return calls
+
+
+async def test_a_taken_apex_id_is_drawn_again(client, project, db, monkeypatch):
+    calls = _ids_in_turn(monkeypatch, project["apex_id"], project["apex_id"], "APEX-SAAS-202612-B0B0")
+    res = await client.post("/api/projects", json={"name": "second", "type": "saas", "key": "SEC"})
+    assert res.status_code == 201, res.text
+    assert res.json()["apex_id"] == "APEX-SAAS-202612-B0B0" and len(calls) == 3
+    assert await db.fetchval("select count(*) from projects") == 2
+    assert await db.fetchval("select count(*) from doc_sync_states") == 2
+    assert (await client.get(f"/api/projects/apex/{project['apex_id']}")).json()["name"] == "demo"
+
+
+async def test_a_deleted_projects_apex_id_is_not_reused(client, project, monkeypatch):
+    await client.delete(f"/api/projects/{project['id']}")
+    _ids_in_turn(monkeypatch, project["apex_id"], "APEX-SAAS-202612-C0C0")
+    res = await client.post("/api/projects", json={"name": "second", "type": "saas"})
+    assert res.status_code == 201 and res.json()["apex_id"] == "APEX-SAAS-202612-C0C0"
+
+
+async def test_a_taken_key_is_still_a_409_after_an_apex_id_clash(client, project, db, monkeypatch):
+    await client.patch(f"/api/projects/{project['id']}", json={"key": "APX"})
+    _ids_in_turn(monkeypatch, project["apex_id"], "APEX-SAAS-202612-D0D0")
+    res = await client.post("/api/projects", json={"name": "two", "type": "saas", "key": "APX"})
+    assert res.status_code == 409 and "APX" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from projects") == 1
+
+
+async def test_creating_stops_after_five_clashes(client, project, db, monkeypatch):
+    from src.api.routers.projects import APEX_ID_TRIES
+    calls = _ids_in_turn(monkeypatch, *[project["apex_id"]] * 10)
+    res = await client.post("/api/projects", json={"name": "two", "type": "saas"})
+    assert res.status_code == 500 and len(calls) == APEX_ID_TRIES == 5
+    assert await db.fetchval("select count(*) from projects") == 1
+    assert (await client.post("/api/projects", json={"name": "two", "type": "saas"})).status_code == 500
