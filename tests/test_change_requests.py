@@ -1,6 +1,7 @@
 """Forge change requests: /api/change-requests, numbering, status rules and the model rule."""
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -211,6 +212,22 @@ async def test_list_filters(client, apx, ggd, db):
     for bad in ({"status": "done"}, {"project": "apx1"}, {"limit": 0}, {"limit": 501}):
         assert (await client.get(URL, params=bad)).status_code == 422
     assert a1 and g1
+
+
+async def test_list_what_ended_since_whenever_it_was_asked(client, apx, db):
+    old, new, open_ = [await new_cr(client, "APX") for _ in range(3)]
+    await db.execute("update change_requests set created_at = now() - interval '30 days', "
+                     "finished_at = now() - interval '1 hour', status = 'merged' where key = $1",
+                     old["key"])
+    await db.execute("update change_requests set finished_at = now() - interval '3 days', "
+                     "status = 'merged' where key = $1", new["key"])
+    keys = lambda res: [c["key"] for c in res.json()]
+    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    assert keys(await client.get(URL, params={"ended_since": since})) == [old["key"]]
+    assert keys(await client.get(URL, params={"status": "merged", "ended_since": since})) == [
+        old["key"]]
+    assert (await client.get(URL, params={"ended_since": "yesterday"})).status_code == 422
+    assert open_
 
 
 async def test_deleted_projects_requests_are_hidden(client, apx):

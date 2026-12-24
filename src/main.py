@@ -11,7 +11,7 @@ from src.api.routers import (approvals, change_requests, costs, docs, findings, 
                              integrations, machine, scout, task_board)
 from src.api.routers import reports, reuse
 from src.api.routers import auth as auth_router
-from src.api.routers import weekly
+from src.api.routers import austin, weekly
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -92,6 +92,7 @@ app.include_router(scout.router, dependencies=[Depends(get_current_user_or_bot)]
 app.include_router(reuse.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(reports.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(hermes.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(austin.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(approvals.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(approvals.control_router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(machine.router, dependencies=[Depends(get_current_user_or_bot)])

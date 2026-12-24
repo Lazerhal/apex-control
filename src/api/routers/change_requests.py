@@ -127,6 +127,7 @@ async def list_change_requests(
     status: CRStatus | None = None,
     project: ProjectKeyRef | None = None,
     limit: int = Query(100, ge=1, le=500),
+    ended_since: datetime | None = None,
     db: AsyncSession = Depends(get_db),
 ):
     query = (select(ChangeRequest, Project.key)
@@ -136,6 +137,11 @@ async def list_change_requests(
         query = query.where(ChangeRequest.status == status)
     if project:
         query = query.where(Project.key == project)
+    if ended_since:
+        # Finished since then, whenever it was asked for: the list is newest-asked first
+        query = query.where(ChangeRequest.status.in_(FINISHED),
+                            func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at)
+                            >= ended_since)
     query = query.order_by(ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(limit)
     return [_response(cr, key) for cr, key in (await db.execute(query)).all()]
 
