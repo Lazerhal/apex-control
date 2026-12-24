@@ -126,7 +126,7 @@ JOBS = (
         run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
     JobSpec(
         id="covert-batch", name="Overnight batch in Covert mode",
-        description="Starts the overnight batch when the PC switches to Covert Sleep, once for "
+        description="Starts the overnight batch when the PC switches to Covert, once for "
                     "each switch; a run going in Covert stops when the PC leaves it. Does nothing "
                     "until NIGHT_BATCH_ENABLED is true; off when NIGHT_BATCH_COVERT is false.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),

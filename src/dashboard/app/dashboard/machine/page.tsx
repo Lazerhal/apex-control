@@ -34,6 +34,7 @@ import {
   extrasNote,
   fanLightChoices,
   fmtTick,
+  fmtReading,
   fmtValue,
   groupReadings,
   historyQuery,
@@ -452,7 +453,7 @@ function ReadingRow({ sensor, value, unit, rules, detail, takenAt, now }: {
         {level !== 'ok' && (
           <span style={{ fontSize: '11px', color: style.color }}>{style.icon} {style.label}</span>
         )}
-        <span style={{ fontFamily: 'var(--mono)', fontWeight: 600 }}>{fmtValue(value, unit)}</span>
+        <span style={{ fontFamily: 'var(--mono)', fontWeight: 600 }}>{fmtReading(sensor, value, unit)}</span>
       </div>
       {detail && <div style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'right', fontFamily: 'var(--mono)' }}>{detail}</div>}
       {pct !== null && (

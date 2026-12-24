@@ -8,7 +8,9 @@ What it does:
 
 - **Readings, every minute:** CPU, motherboard, fan, drive and GPU hot spot readings from
   LibreHardwareMonitor, Windows' memory use straight from Windows (`memory.py`, the same "In use"
-  share Task Manager shows), plus the UPS's battery state, sent to `POST /api/machine/readings`.
+  share Task Manager shows), every power plan's sleep and hibernate timers on wall power
+  (`sleep_timers.py`, the never-sleep guard: only read, never changed), plus the UPS's battery
+  state, sent to `POST /api/machine/readings`.
   They show on the Machine page and feed the alert rules (`src/machine/alerts.py`). Memory never
   comes from LibreHardwareMonitor: its RAM readings stay off (step 3).
 - **Gaming hold:** while a program from its `games` list runs, it holds the GPU (`gaming`, 3
@@ -216,7 +218,7 @@ connected. LibreHardwareMonitor, Fan Control and OpenRGB stay as they were.
 ## Machine modes
 
 APEX's four modes (`src/machine/modes.py`) use only the actions above: Normal and Quiet Build
-switch to the `balanced` plan, Covert Sleep to `power_saver` and High Performance to
+switch to the `balanced` plan, Covert to `power_saver` and High Performance to
 `high_performance`, each with its own display timeout. So `power_plans` in `morpheus.json` needs
 those three names (as in the example). A mode is asked for with `/mode` in Austin or on the
 Machine page, waits for Hunter's OK, and then runs its steps in order. The agent needs nothing
@@ -253,7 +255,7 @@ time, in any order.
    drive the fans. Try one switch first and check that Fan Control's window shows the new config.
 
 2. **OpenRGB:** run the device test below first. If it passes, save the four profiles in OpenRGB
-   under those names (for Covert Sleep, everything off), list them under `openrgb.profiles`,
+   under those names (for Covert, everything off), list them under `openrgb.profiles`,
    and keep the SDK server on.
 
 3. Restart the service (`py -3.12 morpheus_service.py restart`). The Machine page's Mode cards

@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import lhm, memory, power, presence
+from . import lhm, memory, power, presence, sleep_timers
 from .actions import Runner
 from .apex import Apex, ApexError
 from .config import Config
@@ -40,13 +40,14 @@ def setup_logging(cfg: Config) -> None:
 class Agent:
     def __init__(self, cfg: Config, apex: Apex | None = None, runner: Runner | None = None,
                  read_tree=None, read_ups=power.read, running=presence.running_programs,
-                 read_memory=memory.read):
+                 read_memory=memory.read, read_sleep=sleep_timers.read):
         self.cfg = cfg
         self.apex = apex or Apex(cfg.apex_url, cfg.key)
         self.runner = runner or Runner(cfg)
         self.read_tree = read_tree or (lambda: lhm.fetch(cfg.lhm_url))
         self.read_ups = read_ups
         self.read_memory = read_memory
+        self.read_sleep = read_sleep
         self.running = running
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
@@ -64,6 +65,11 @@ class Agent:
         try:
             found += memory.readings(self.read_memory())
         except memory.MemoryReadError as e:
+            problems.append(str(e))
+        try:
+            # The never-sleep guard: every power plan's sleep and hibernate timers
+            found += sleep_timers.readings(self.read_sleep())
+        except sleep_timers.SleepReadError as e:
             problems.append(str(e))
         if self.cfg.ups:
             found += power.readings(self.read_ups())

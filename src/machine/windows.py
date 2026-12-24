@@ -40,6 +40,10 @@ EXPECTED = {
     "ups.on_battery": "1 while the PC runs on the UPS's battery, else 0",
     "ups.charge_pct": "The UPS battery's charge",
     "ups.runtime_min": "How long the UPS battery lasts at this load, in minutes",
+    "power.plan.<plan>.sleep_ac_min": "The never-sleep guard: minutes idle on wall power before "
+                                      "this power plan puts the PC to sleep, 0 never (each plan "
+                                      "Windows has, its name made a name part: power_saver)",
+    "power.plan.<plan>.hibernate_ac_min": "The same for hibernate, 0 never",
 }
 
 # How far a reading's own time may be from APEX's clock. No more than the alert rules' slack

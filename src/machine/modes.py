@@ -1,4 +1,4 @@
-"""The four machine modes (master plan, Stage 3): Normal, Quiet Build, Covert Sleep and High
+"""The four machine modes (master plan, Stage 3): Normal, Quiet Build, Covert and High
 Performance. A mode is a short list of the Windows agent's own actions (src/machine/morpheus.py
 ACTIONS), done in order: the power plan, then when the display turns off, then the Fan Control
 config, then the OpenRGB profile.
@@ -97,9 +97,12 @@ MODES = {mode.name: mode for mode in (
          "after 10 minutes, quiet fans, soft lights.",
          power_plan="balanced", display_timeout=10, fan_config="quiet_build",
          rgb_profile="quiet_build"),
-    Mode("covert_sleep", "Covert Sleep",
-         "Overnight: the power saver plan, the display off after a minute, slow fans and the "
-         "lights off.",
+    # Shown as Covert, not Covert Sleep, so its name doesn't suggest the PC sleeps (it never
+    # should: the never-sleep guard). Its name stays covert_sleep: the saved requests, the
+    # agent's fan config and OpenRGB profile, and morpheus.json all use it
+    Mode("covert_sleep", "Covert",
+         "Overnight, with the PC awake: the power saver plan, the display off after a minute, "
+         "slow fans and the lights off.",
          power_plan="power_saver", display_timeout=1, fan_config="covert_sleep",
          rgb_profile="covert_sleep"),
     Mode("high_performance", "High Performance",

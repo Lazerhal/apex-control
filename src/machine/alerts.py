@@ -56,6 +56,11 @@ class Rule:
     clear: float  # and is over at or below this
     minutes: int  # for this many readings in a row (one a minute)
     severity: str = "warning"
+    # Its own wording for the start and the end (back under the limit), where the usual "is at
+    # 30 min: over 0 min" would say little. {name} is name_of, {value} the figure and {sensor}
+    # its name
+    starts: str | None = None
+    clears: str | None = None
 
     def pattern(self) -> re.Pattern:
         return re.compile("^" + re.escape(self.sensors).replace(r"\*", "([a-z0-9_-]+)") + "$")
@@ -79,6 +84,17 @@ RULES = (
     Rule("wsl_memory", "mem.used_pct", "WSL memory use", over=95, clear=85, minutes=5),
     Rule("pc_memory", "host.mem.used_pct", "PC memory use", over=95, clear=85, minutes=5),  # Windows
     Rule("disk_full", "disk.*.used_pct", "Disk {}", over=90, clear=85, minutes=3),
+    # The never-sleep guard (Windows, sleep_timers.py): any power plan that would let the PC
+    # sleep or hibernate on wall power, the modes' plans or any other, since a mode switches
+    # plans. 0 is never; the display turning off is fine and not read
+    Rule("plan_sleep", "power.plan.*.sleep_ac_min", "Power plan {}", over=0, clear=0, minutes=2,
+         starts="😴 {name} would put the PC to sleep after {value} idle on wall power. Set "
+                "\"Put the computer to sleep\" to Never for it in Power Options ({sensor})",
+         clears="✅ {name} no longer puts the PC to sleep on wall power"),  # Windows
+    Rule("plan_hibernate", "power.plan.*.hibernate_ac_min", "Power plan {}", over=0, clear=0, minutes=2,
+         starts="😴 {name} would hibernate the PC after {value} idle on wall power. Set "
+                "\"Hibernate after\" to Never for it in Power Options ({sensor})",
+         clears="✅ {name} no longer hibernates the PC on wall power"),  # Windows
 )
 
 
@@ -96,6 +112,9 @@ def duration(start: datetime, end: datetime) -> str:
 
 
 def start_text(rule: Rule, alert: MachineAlert) -> str:
+    if rule.starts:
+        return rule.starts.format(name=rule.name_of(alert.sensor),
+                                  value=fmt(alert.sensor, alert.value), sensor=alert.sensor)
     return (f"⚠️ {rule.name_of(alert.sensor)} is at {fmt(alert.sensor, alert.value)}: over "
             f"{fmt(alert.sensor, rule.over)} for {rule.minutes} minutes ({alert.sensor})")
 
@@ -105,6 +124,9 @@ def end_text(rule: Rule, alert: MachineAlert) -> str:
         return (f"❔ {rule.name_of(alert.sensor)} has sent no readings for {STALE_MINUTES} minutes, "
                 f"so its alert is closed (last {fmt(alert.sensor, alert.value)}, highest "
                 f"{fmt(alert.sensor, alert.peak)})")
+    if rule.clears:
+        return rule.clears.format(name=rule.name_of(alert.sensor),
+                                  value=fmt(alert.sensor, alert.value), sensor=alert.sensor)
     return (f"✅ {rule.name_of(alert.sensor)} is back to {fmt(alert.sensor, alert.value)} "
             f"(highest {fmt(alert.sensor, alert.peak)}, over the limit for "
             f"{duration(alert.started_at, alert.ended_at)})")

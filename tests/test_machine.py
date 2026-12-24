@@ -54,7 +54,8 @@ def sent(monkeypatch):
 @pytest.mark.parametrize("sensor, unit", [
     ("gpu0.temp_c", "°C"), ("gpu0.vram_used_pct", "%"), ("gpu0.vram_used_mb", "MB"),
     ("disk.root.free_gb", "GB"), ("gpu0.power_w", "W"), ("fan.cpu_fan.rpm", "rpm"),
-    ("gpu0.fan.rpm", "rpm"), ("cpu.load_1m", ""), ("cpu.clock_mhz", "MHz")])
+    ("gpu0.fan.rpm", "rpm"), ("cpu.load_1m", ""), ("cpu.clock_mhz", "MHz"),
+    ("power.plan.balanced.sleep_ac_min", "min"), ("ups.runtime_min", "min")])
 def test_unit_comes_from_the_name(sensor, unit):
     assert sensors.unit_of(sensor) == unit
 
@@ -297,7 +298,10 @@ def test_rules_match_only_their_sensors():
     assert alerts.rule_by_id("disk_full").name_of("disk.mnt_f.used_pct") == "Disk mnt f"
     assert alerts.fmt("gpu0.temp_c", 87.0) == "87°C" and alerts.fmt("disk.root.free_gb", 3.25) == "3.2 GB"
     ids = [rule.id for rule in alerts.RULES]
-    assert len(ids) == len(set(ids)) and all(rule.clear < rule.over for rule in alerts.RULES)
+    # A gap between the two keeps a reading at the limit from starting and ending it again; the
+    # sleep timers are a yes or no (above 0, or never), so theirs is none
+    assert len(ids) == len(set(ids)) and all(
+        rule.clear < rule.over or rule.id in ("plan_sleep", "plan_hibernate") for rule in alerts.RULES)
 
 
 async def test_an_alert_starts_is_told_and_ends(session, db, sent):
@@ -326,6 +330,41 @@ async def test_an_alert_starts_is_told_and_ends(session, db, sent):
                                                "order by seq")]
     assert kinds == ["machine.alert_started", "machine.alert_ended"]
     assert await db.fetchval("select count(*) from machine_alerts where end_told_at is not null") == 1
+
+
+async def test_the_never_sleep_guard_alerts_on_a_plan_that_would_sleep(session, db, sent):
+    """Any power plan with a sleep or hibernate timer on wall power starts an alert in its own
+    words; 0 (never) is fine, and setting it back to never ends it."""
+    await series(db, "power.plan.power_saver.sleep_ac_min", [30, 30], source="windows")
+    await series(db, "power.plan.power_saver.hibernate_ac_min", [0, 0], source="windows")
+    await series(db, "power.plan.balanced.sleep_ac_min", [0, 0], source="windows")
+    await series(db, "power.plan.high_performance.hibernate_ac_min", [180, 180], source="windows")
+    started, ended = await alerts.evaluate(session)
+    assert sorted((a.rule, a.sensor) for a in started) == [
+        ("plan_hibernate", "power.plan.high_performance.hibernate_ac_min"),
+        ("plan_sleep", "power.plan.power_saver.sleep_ac_min")] and not ended
+    await alerts.tell_all(session)
+    assert sorted(sent) == sorted([
+        "😴 Power plan power saver would put the PC to sleep after 30 min idle on wall power. "
+        "Set \"Put the computer to sleep\" to Never for it in Power Options "
+        "(power.plan.power_saver.sleep_ac_min)",
+        "😴 Power plan high performance would hibernate the PC after 180 min idle on wall power. "
+        "Set \"Hibernate after\" to Never for it in Power Options "
+        "(power.plan.high_performance.hibernate_ac_min)"])
+
+    await db.execute("delete from machine_readings")
+    await series(db, "power.plan.power_saver.sleep_ac_min", [0, 0], source="windows")
+    await series(db, "power.plan.high_performance.hibernate_ac_min", [0, 0], source="windows")
+    started, ended = await alerts.evaluate(session)
+    assert not started and len(ended) == 2
+    await alerts.tell_all(session)
+    assert sorted(sent[2:]) == ["✅ Power plan high performance no longer hibernates the PC on wall power",
+                                "✅ Power plan power saver no longer puts the PC to sleep on wall power"]
+
+
+async def test_one_reading_of_a_sleep_timer_is_not_yet_an_alert(session, db, sent):
+    await series(db, "power.plan.balanced.sleep_ac_min", [15], source="windows")
+    assert await alerts.evaluate(session) == ([], [])
 
 
 async def test_the_opening_peak_is_from_the_minutes_judged(session, db, sent):

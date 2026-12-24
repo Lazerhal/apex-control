@@ -381,7 +381,7 @@ Austin then tells the owner what was done and what failed. Each question is logg
 as `local.review` or `night.doc_draft`.
 
 It is also Covert mode's night shift. The `covert-batch` job looks every minute: once the PC has
-switched to Covert Sleep (`/mode covert`, or the Machine page), it starts the batch, once for that
+switched to Covert (`/mode covert`, or the Machine page), it starts the batch, once for that
 switch, and only within 12 hours of it. A run that starts while the PC is in Covert, at 1:30 or
 from the switch, looks every 30 seconds and stops when the PC leaves Covert (any other mode
 switched to with success). What it was doing is left for the next night, and Austin's report says
@@ -392,6 +392,16 @@ night's 1:30 run is skipped. A run held by the GPU, stopped by leaving Covert, c
 failed part leaves the rest to 1:30. One run at a time: one that would start while another runs waits for it and
 ends with its result. `NIGHT_BATCH_COVERT=false` turns the tie to Covert off (the 1:30 run stays).
 Nothing runs while `/pause` is on or `NIGHT_BATCH_ENABLED` is false.
+
+To prove the stop on the real PC: switch to Covert (`/mode covert`, approved), run
+
+    .venv/bin/python -m src.covert_drill              # waits up to 15 minutes; --minutes 5, --quiet
+
+and switch away (`/mode normal`, approved). It runs a stand-in for the batch's work (it only
+waits: no model, GPU, PR comment or draft) under the same watch a real run has, and says here and
+through Austin how many seconds after the switch away it stopped: it passes within 45 seconds
+(one 30-second look plus a read). It leaves the batch's record of which switch had its run alone,
+so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
 
 ## Project documents (Scribe)
 
@@ -491,7 +501,9 @@ the machine.
 - **From Windows**: CPU, board and drive temperatures, the fans, the GPU hot spot and Windows' own
   CPU use come from LibreHardwareMonitor through the Windows agent (Morpheus,
   `windows/morpheus_agent`); Windows' memory use comes from Windows itself, since
-  LibreHardwareMonitor's RAM readings stay off. The agent sends them to
+  LibreHardwareMonitor's RAM readings stay off. Each power plan's sleep and hibernate timers on
+  wall power (the never-sleep guard, `power.plan.<plan>.sleep_ac_min` and `.hibernate_ac_min`,
+  0 meaning never) come from Windows' own power settings. The agent sends them to
   `POST /api/machine/readings`; the names it uses are in `src/machine/windows.py`. While it isn't
   running, the Machine page shows the Windows source as not connected.
 
@@ -529,6 +541,14 @@ under the clear level, which is a little lower:
 | WSL memory | `mem.used_pct` | 95% | 85% | 5 |
 | PC memory (Windows) | `host.mem.used_pct` | 95% | 85% | 5 |
 | Disk space | `disk.*.used_pct` | 90% | 85% | 3 |
+| Plan sleep timer (Windows) | `power.plan.*.sleep_ac_min` | 0 min (Never) | 0 min | 2 |
+| Plan hibernate timer (Windows) | `power.plan.*.hibernate_ac_min` | 0 min (Never) | 0 min | 2 |
+
+The last two are the never-sleep guard: the build node must never sleep or hibernate on wall
+power, so every power plan Windows has is watched, not only the one in use, since the modes switch
+plans. Their message says which plan, and to set its timer to Never in Power Options; the display
+turning off is fine and isn't watched. Battery timers aren't watched: on the UPS's battery the
+UPS-safe shutdown flow decides.
 
 Austin sends one message when an alert starts and one when it is over. Telling the owner is the
 master plan's `sentinel.monitor` action (L4), so each message is filed as an approval request of

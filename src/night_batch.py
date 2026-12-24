@@ -16,7 +16,7 @@ the next night rather than waiting for the GPU.
 At the end Austin tells the owner what was done. Turned on with NIGHT_BATCH_ENABLED=true.
 
 It is the night shift of Covert mode (master plan, Stage 3): besides its time (1:30), it starts
-when the PC switches to Covert Sleep (start_in_covert, the covert-batch job), once for each switch.
+when the PC switches to Covert (start_in_covert, the covert-batch job), once for each switch.
 A run that starts while the PC is in Covert, at either time, stops when the PC leaves Covert:
 where it was, with the rest left for the next night, and Austin says so. In Covert means the mode
 last switched to with success (src/machine/morpheus.py last_mode). NIGHT_BATCH_COVERT=false turns
@@ -423,7 +423,7 @@ async def work(report: Report, settings) -> None:
 
 
 async def covert_stay() -> dict | None:
-    """The switch to Covert Sleep the PC is in now (its request's key, and when it was done), or
+    """The switch to Covert the PC is in now (its request's key, and when it was done), or
     None when the mode last switched to with success is another one, or there is none."""
     from src.machine import morpheus
     async with AsyncSessionLocal() as db:
@@ -657,7 +657,7 @@ async def stop_background() -> None:
 
 
 async def start_in_covert() -> None:
-    """Every minute (the covert-batch job): once the PC has switched to Covert Sleep, starts the
+    """Every minute (the covert-batch job): once the PC has switched to Covert, starts the
     overnight batch, once for that switch. It runs as the night-batch job itself (its time limit,
     and its result where the supervisor looks), in the background, so this job ends at once.
     The run itself notes the switch once it begins (_run): one that never began, because it was

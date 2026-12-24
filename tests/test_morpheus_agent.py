@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from windows.morpheus_agent import actions, apex, config, lhm, memory, power, presence
+from windows.morpheus_agent import actions, apex, config, lhm, memory, power, presence, sleep_timers
 from windows.morpheus_agent.__main__ import main
 from windows.morpheus_agent.agent import Agent
 from windows.morpheus_agent.server import allowed_client, make_server
@@ -169,9 +169,71 @@ def test_every_reading_is_a_name_apex_takes():
     from src.machine.windows import readings_from
     from datetime import datetime, timezone
     items = lhm.readings(NEW_TREE) + power.readings(power.UpsState(True, 80.0, 12.5)) \
-        + memory.readings(47.3)
+        + memory.readings(47.3) + sleep_timers.readings(PLANS)
     assert all(valid_name(name) and not OWN_SENSORS.match(name) for name, _ in items)
     assert len(readings_from(items, None, datetime.now(timezone.utc))) == len(items)
+
+
+# ── The never-sleep guard: every power plan's timers ──────────────
+
+PLANS = [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("Power saver", 1800, None),
+         sleep_timers.Plan("High performance", 0, 10800),
+         sleep_timers.Plan("Ultimate Performance (APEX build)", 90, 0)]
+
+
+def test_every_plan_s_sleep_and_hibernate_timers_are_sent_in_minutes():
+    assert sleep_timers.readings(PLANS) == [
+        ("power.plan.balanced.sleep_ac_min", 0.0), ("power.plan.balanced.hibernate_ac_min", 0.0),
+        # A timer the plan doesn't have (hibernate off) is left out, not sent as never
+        ("power.plan.power_saver.sleep_ac_min", 30.0),
+        ("power.plan.high_performance.sleep_ac_min", 0.0),
+        ("power.plan.high_performance.hibernate_ac_min", 180.0),
+        ("power.plan.ultimate_performance_apex_build.sleep_ac_min", 1.5),
+        ("power.plan.ultimate_performance_apex_build.hibernate_ac_min", 0.0)]
+
+
+def test_two_plans_with_one_name_stay_two():
+    plans = [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("balanced", 600, 0),
+             sleep_timers.Plan("Balanced!", 0, 0)]
+    names = [name for name, _ in sleep_timers.readings(plans)]
+    assert names[::2] == ["power.plan.balanced.sleep_ac_min", "power.plan.balanced_2.sleep_ac_min",
+                          "power.plan.balanced_3.sleep_ac_min"]
+
+
+def test_a_plan_name_always_makes_a_name_part_apex_takes():
+    from src.machine.sensors import valid_name
+    plans = [sleep_timers.Plan("Économie d'énergie", 0, 0), sleep_timers.Plan("省电", 0, 0),
+             sleep_timers.Plan("x" * 300, 60, 0), sleep_timers.Plan("2 Gaming", 0, 0)]
+    names = [name for name, _ in sleep_timers.readings(plans)]
+    assert all(valid_name(name) for name in names), names
+    assert names[2] == "power.plan.plan.sleep_ac_min"  # nothing left of the name
+
+
+def test_at_most_twenty_plans_are_sent():
+    plans = [sleep_timers.Plan(f"Plan {n}", 0, 0) for n in range(30)]
+    assert len(sleep_timers.readings(plans)) == 2 * sleep_timers.MAX_PLANS
+
+
+def test_sleep_timers_are_not_read_off_windows():
+    if sys.platform != "win32":
+        assert sleep_timers.read() is None
+    assert sleep_timers.readings(None) == [] and sleep_timers.readings([]) == []
+
+
+def test_a_round_sends_the_sleep_timers_on_their_own(cfg):
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_ups=lambda: None,
+                  read_memory=lambda: 52.4, read_sleep=lambda: PLANS)
+    found, problems = agent.readings()
+    assert dict(found)["power.plan.power_saver.sleep_ac_min"] == 30.0 and problems == []
+    assert dict(found)["host.mem.used_pct"] == 52.4 and "cpu.temp_c" in dict(found)
+
+    def broken():
+        raise sleep_timers.SleepReadError("Windows did not list its power plans")
+    agent.read_sleep = broken
+    found, problems = agent.readings()
+    assert not any(name.startswith("power.") for name, _ in found)
+    assert dict(found)["host.mem.used_pct"] == 52.4
+    assert problems == ["Windows did not list its power plans"]
 
 
 # ── Memory, from Windows itself ───────────────────────────────────
