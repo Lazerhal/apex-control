@@ -6,7 +6,7 @@ from src.api.routers.approvals import owner
 from src.auth import get_current_user_or_bot
 from src.db.session import get_db
 from src.db.models import Idea
-from src.api.schemas import IdeaBuildFiled, IdeaCreate, IdeaResponse, SafeText
+from src.api.schemas import IdeaBuildFiled, IdeaCreate, IdeaDetail, IdeaResponse, SafeText
 from src.events import emit
 import uuid
 
@@ -30,7 +30,7 @@ async def create_idea(data: IdeaCreate, db: AsyncSession = Depends(get_db)):
                payload={"idea_id": str(idea.id), "title": idea.title, "idea_source": idea.source})
     return idea
 
-@router.get("/{idea_id}", response_model=IdeaResponse)
+@router.get("/{idea_id}", response_model=IdeaDetail)
 async def get_idea(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Idea).where(Idea.id == idea_id, Idea.deleted_at.is_(None)))
     idea = result.scalar_one_or_none()

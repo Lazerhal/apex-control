@@ -296,10 +296,13 @@ class IdeaResponse(BaseModel):
     status: str
     source: str
     created_at: datetime
-    # The build spec drafted after /build (src/idea_build.py), once there is one
-    structured_description: Optional[str] = None
     class Config:
         from_attributes = True
+
+class IdeaDetail(IdeaResponse):
+    """One idea with its build spec, drafted after /build (src/idea_build.py), once there is one.
+    Kept off the list: a spec can be 20,000 characters."""
+    structured_description: Optional[str] = None
 
 class IdeaBuildFiled(BaseModel):
     """The spec request /build filed for an idea (idea.to_spec), and the idea's short ref."""

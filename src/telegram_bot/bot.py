@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import unicodedata
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
@@ -1469,21 +1470,19 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 raise ApiProblem(RECOMMEND_USAGE)
             if is_edit(update):
                 raise ApiProblem(NOT_DECIDED_ON_EDIT)
-            findings = await api_json("GET", "/api/findings", "fetch the findings",
-                                      params={"include_closed": "true",
-                                              "limit": FINDINGS_SEARCHED})
-            full = len(words[1].replace("-", "")) == 32
-            if len(findings) >= FINDINGS_SEARCHED and not full:
-                raise ApiProblem(f"There are {FINDINGS_SEARCHED}+ findings, so a short ref may "
-                                 "match the wrong one: use the full id from the Findings page.")
-            try:
-                finding = by_ref(findings, words[1], "finding")
-            except ApiProblem as e:
-                if len(findings) < FINDINGS_SEARCHED or not str(e).startswith("No finding"):
-                    raise
-                raise ApiProblem(f"{e} Only the {FINDINGS_SEARCHED} newest were searched: mark "
-                                 "an older one on the Findings page.") from None
-            done = await api_json("PATCH", f"/api/findings/{finding['id']}", "mark the finding",
+            wanted = words[1].replace("-", "").lower()
+            if re.fullmatch(r"[0-9a-f]{32}", wanted):
+                # A full id, e.g. from the Findings page: marked directly, however many there are
+                finding_id = str(uuid.UUID(wanted))
+            else:
+                findings = await api_json("GET", "/api/findings", "fetch the findings",
+                                          params={"include_closed": "true",
+                                                  "limit": FINDINGS_SEARCHED})
+                if len(findings) >= FINDINGS_SEARCHED:
+                    raise ApiProblem(f"There are {FINDINGS_SEARCHED}+ findings, so a short ref may "
+                                     "match the wrong one: use the full id from the Findings page.")
+                finding_id = by_ref(findings, words[1], "finding")["id"]
+            done = await api_json("PATCH", f"/api/findings/{finding_id}", "mark the finding",
                                   json={"status": status})
             reply = f"{short_ref(done['id'])} marked {done['status']}: {one_line(done['title'])}"
         else:
@@ -1583,6 +1582,9 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             idea = by_ref(ideas, words[1], "idea")
             ref = short_ref(idea["id"])
+            if idea["status"] == SPEC_READY:
+                # The list leaves the spec out: it can be long
+                idea = await api_json("GET", f"/api/ideas/{idea['id']}", "fetch the idea")
             if idea["status"] == SPEC_READY and idea.get("structured_description"):
                 reply = (f"Build spec for {one_line(idea['title'])} ({ref})\n\n"
                          f"{idea['structured_description'].strip()}\n\n{SCAFFOLD_LATER}")

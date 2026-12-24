@@ -58,6 +58,11 @@ async def test_recommend_marks_a_finding_by_its_ref(bot, apx, db):
     assert "Usage:" in await send(bot, f"/recommend {ref(finding)} maybe")
     assert "not a finding ref" in await send(bot, "/recommend xyz done")
     assert "No finding" in await send(bot, "/recommend ffffff done")
+    # A full id is marked directly
+    assert await send(bot, f"/recommend {finding} reviewed") == (
+        f"{ref(finding)} marked reviewed: Add a sitemap")
+    assert "404" in await send(bot, f"/recommend {uuid.uuid4()} done")
+    await send(bot, f"/recommend {ref(finding)} new")
     assert "Edited messages" in await send(bot, f"/recommend {ref(finding)} done", edited=True)
     assert await db.fetchval("select status from recommendations") == "new"
 
@@ -345,3 +350,25 @@ async def test_any_draft_error_counts_a_try_and_long_ideas_are_cut(bot, client, 
 
 def test_storable_text_has_no_nul_or_lone_surrogate():
     assert idea_build.storable(" a\x00b\ud800c ") == "abc"
+
+
+async def test_a_pause_while_the_model_works_keeps_nothing(bot, idea, client, db, told):
+    await approved_build(bot, client, idea)
+
+    class PausesIt(FakeModel):
+        async def complete(self, *args, **kwargs):
+            await db.execute("insert into control_state (id, paused) values (1, true) "
+                             "on conflict (id) do update set paused = true")
+            return await super().complete(*args, **kwargs)
+    await idea_build.draft_specs(sessions(), PausesIt())
+    row = await db.fetchrow("select status, structured_description from ideas")
+    assert tuple(row) == ("new", None)
+    assert await db.fetchval("select outcome from approval_requests") is None
+
+
+async def test_the_idea_list_leaves_the_spec_out(client, idea, db):
+    await db.execute("update ideas set structured_description = 'long spec'")
+    (listed,) = (await client.get("/api/ideas")).json()
+    assert "structured_description" not in listed
+    one = (await client.get(f"/api/ideas/{idea['id']}")).json()
+    assert one["structured_description"] == "long spec"

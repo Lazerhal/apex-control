@@ -150,8 +150,17 @@ async def _locked(db: AsyncSession, request_id: uuid.UUID) -> ApprovalRequest | 
 
 async def _end(db: AsyncSession, req: ApprovalRequest, outcome: str, why: str,
                counts: bool) -> None:
+    # record_outcome commits (and so unlocks the request) before Austin is told
     await approvals.record_outcome(db, req, outcome, "idea-specs", counts=counts)
-    await approvals.tell_owner(why)
+    await _tell(why)
+
+
+async def _tell(text: str) -> None:
+    """Best effort: what it reports is already saved."""
+    try:
+        await approvals.tell_owner(text)
+    except Exception:
+        logger.exception("Austin could not be told: %s", text.split("\n")[0])
 
 
 def storable(text: str) -> str:
@@ -211,6 +220,10 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         req = await _locked(db, request_id)
         if req is None:
             return "done meanwhile"
+        if await approvals.is_paused(db):
+            # Paused while the model worked: nothing is kept, and it is drafted again after /resume
+            await db.rollback()
+            return "paused"
         if problem:
             tries = int((req.proposed_action or {}).get("tries") or 0) + 1
             if tries < MAX_TRIES:
@@ -232,8 +245,8 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         await approvals.record_outcome(db, req, "ok", "idea-specs")
     await emit("idea.spec_ready", "api", module="core",
                payload={"idea_id": str(idea_id), "approval": name})
-    await approvals.tell_owner(f"Spec ready for the idea {ref(idea_id)}: {title[:100]}\n"
-                               f"/build {ref(idea_id)} shows it.")
+    await _tell(f"Spec ready for the idea {ref(idea_id)}: {title[:100]}\n"
+                f"/build {ref(idea_id)} shows it.")
     return "drafted"
 
 
