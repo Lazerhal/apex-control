@@ -87,6 +87,14 @@ describe('formatting', () => {
     assert.equal(reports.money(500, 'isk'), '5.00 ISK'); // two decimals, as the ledger has it
   });
 
+  test('spend not in the listed rows', () => {
+    const m = { model_cost_usd: 10, spend_by_project: [{ project: APX, cost_usd: 4, calls: 1 }] };
+    assert.equal(reports.otherSpend(m), 6); // a deleted project's 6 dollars
+    assert.equal(reports.otherSpend({ ...m, model_cost_usd: 4 }), 0);
+    const many = Array.from({ length: 8 }, () => ({ project: APX, cost_usd: 1, calls: 1 }));
+    assert.equal(reports.otherSpend({ model_cost_usd: 8, spend_by_project: many }), 2);
+  });
+
   test('zero-decimal currencies match the ledger', () => {
     const rules = readFileSync(fileURLToPath(new URL('../../ledger/rules.py', import.meta.url)), 'utf8');
     const block = rules.match(/ZERO_DECIMAL = frozenset\(\{([^}]*)\}\)/);

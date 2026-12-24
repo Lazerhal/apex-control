@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.approval_rules import OPEN as APPROVAL_OPEN
 from src.api.routers.integrations import github_status
-from src.github_ingest import COMMITS_PAGE
+from src.github_ingest import COMMITS_PAGE, repo_name
 from src.api.schemas import (
     FINDING_CLOSED_STATUSES, REPORT_PERIODS, ProjectHealth, ReportActivity, ReportChange,
     ReportIncome, ReportIntake, ReportMachine, ReportMoney, ReportPullRequest, ReportResponse,
@@ -178,7 +178,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     since = until - PERIODS[period]
     in_period = lambda column: and_(column >= since, column <= until)  # noqa: E731
     # Every query below reads one snapshot, so each list agrees with its count
-    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
 
     projects = (await db.execute(
         select(Project).where(Project.deleted_at.is_(None))
@@ -237,6 +237,11 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         repo = (gh.repo or "").lower()
         if repo not in repo_reads or gh.ok_at > repo_reads[repo][0].ok_at:
             repo_reads[repo] = (gh, p)
+    # A live project's repo with no good read yet (never read, only failed, or changed since):
+    # its commits and PRs are missing, so the totals are lower bounds
+    unread = {name.lower() for p in projects
+              if (name := repo_name(p.github_repo or "")) is not None} - set(repo_reads)
+    stale_prs_partial = bool(unread)
     for gh, p in repo_reads.values():
         # The ingestor keeps the newest PRs only: an older idle one may not be among them
         if gh.open_pr_count_capped or (gh.open_pr_count or 0) > len(gh.open_prs):
@@ -252,7 +257,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         counts = [gh.commits_7d for gh, _ in repo_reads.values() if gh.commits_7d is not None]
         commits_7d = sum(counts)
         # A repo read stops at one page of commits: past it the sum is at least this many
-        commits_7d_capped = any(n >= COMMITS_PAGE for n in counts)
+        commits_7d_capped = bool(unread) or any(n >= COMMITS_PAGE for n in counts)
     stale_prs.sort(key=lambda pr: pr.updated_at)
     order = {p.id: n for n, p in enumerate(projects)}
     ci_failing.sort(key=lambda ref: order[ref.id])

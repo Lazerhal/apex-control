@@ -15,7 +15,9 @@ import {
   money,
   projectLabel,
   stuckCount,
+  otherSpend,
   safeLink,
+  SPEND_ROWS,
   usd,
 } from '@/lib/reports';
 
@@ -223,7 +225,7 @@ export default function ReportsPage() {
                 </Muted>
               )}
               {r.stuck.stale_prs_partial && (
-                <Muted>Some repos have more open PRs than APEX reads, so idle PRs may be missing here.</Muted>
+                <Muted>Some repos' PRs were not all read (too many open, or no good read yet), so idle PRs may be missing here.</Muted>
               )}
             </Section>
 
@@ -236,13 +238,16 @@ export default function ReportsPage() {
                 <Row><span style={{ flex: 1 }}>On plans (list price, not paid)</span><span style={{ fontFamily: 'var(--mono)', color: 'var(--text-muted)' }}>{usd(r.money.model_plan_usd)}</span></Row>
               )}
               <Row><span style={{ flex: 1 }}>Model calls</span><span style={{ fontFamily: 'var(--mono)' }}>{r.money.model_calls}{r.money.model_failures ? ` (${r.money.model_failures} failed)` : ''}</span></Row>
-              {r.money.spend_by_project.slice(0, 6).map(s => (
+              {r.money.spend_by_project.slice(0, SPEND_ROWS).map(s => (
                 <Row key={s.project?.id ?? 'none'}>
                   <Key project={s.project} />
                   <span style={{ flex: 1 }} />
                   <span style={{ fontFamily: 'var(--mono)' }}>{usd(s.cost_usd)}</span>
                 </Row>
               ))}
+              {otherSpend(r.money) > 0 && (
+                <Row><Muted>other and deleted projects</Muted><span style={{ flex: 1 }} /><span style={{ fontFamily: 'var(--mono)' }}>{usd(otherSpend(r.money))}</span></Row>
+              )}
               {r.money.income.length === 0
                 ? <Row><span style={{ flex: 1 }}>Income</span><Muted>none recorded</Muted></Row>
                 : r.money.income.map(i => (

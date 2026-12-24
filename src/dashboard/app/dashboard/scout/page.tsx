@@ -290,7 +290,8 @@ export default function ScoutPage() {
       // told apart from an older one, so the page does not wait for it
       if (mayStillFinish(status, detail) && asker !== null && known !== null) {
         setQuestion('');
-        setWaiting({ question: text, sensitive: privateQuestion, since, known, requestedBy: asker });
+        // Scout stores who asked cut to 100 characters
+        setWaiting({ question: text, sensitive: privateQuestion, since, known, requestedBy: asker.slice(0, 100) });
       } else if (mayStillFinish(status, detail)) {
         setQuestion('');
         setAskError('The answer did not reach this page. Scout may still store it: refresh the list in a few minutes.');

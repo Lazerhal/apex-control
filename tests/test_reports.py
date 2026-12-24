@@ -124,7 +124,18 @@ async def test_commits_count_each_repo_once_and_only_the_current_repo(client, db
     await repo(db, two, commits=3)
     await repo(db, moved, commits=50, name="o/old")  # read before the project's repo changed
     week = await report(client, "week")
+    # o/new has no read yet, so 3 is only a lower bound, and its PRs are not known either
+    assert (week["shipped"]["commits_7d"], week["shipped"]["commits_7d_capped"]) == (3, True)
+    assert week["stuck"]["stale_prs_partial"] is True
+
+
+async def test_every_repo_read_is_a_whole_count(client, db):
+    apx = await new_project(client, "apex", "APX", github_repo="https://github.com/o/r")
+    await new_project(client, "no repo", "NOR")
+    await repo(db, apx, commits=3)
+    week = await report(client, "week")
     assert (week["shipped"]["commits_7d"], week["shipped"]["commits_7d_capped"]) == (3, False)
+    assert week["stuck"]["stale_prs_partial"] is False
 
 
 async def test_a_failed_first_read_never_hides_a_good_read_of_the_same_repo(client, db):

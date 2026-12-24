@@ -400,8 +400,8 @@ class ReportStuck(BaseModel):
     oldest_pending_approval_at: Optional[datetime]
     stale_prs: list[ReportPullRequest]
     stale_pr_count: int
-    # True: some repo has more open PRs than the GitHub ingestor keeps, so an older idle PR may
-    # not be counted
+    # True: some repo has more open PRs than the GitHub ingestor keeps, or a live project's repo
+    # has no good read yet, so an idle PR may not be counted
     stale_prs_partial: bool
     ci_failing: list[TaskBoardProject]
 
@@ -411,7 +411,8 @@ class ReportShipped(BaseModel):
     forge_merged: list[ReportChange]
     forge_merged_count: int
     # Commits on default branches in the last 7 days, from the GitHub ingestor, each repo once;
-    # week only. capped: a repo had a full page of commits, so the sum is a lower bound
+    # week only. capped: a repo had a full page of commits, or a live project's repo has no
+    # good read yet, so the sum is a lower bound
     commits_7d: Optional[int]
     commits_7d_capped: bool
 
