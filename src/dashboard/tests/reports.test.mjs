@@ -84,6 +84,7 @@ describe('formatting', () => {
     assert.equal(reports.money(91100, 'usd'), '911.00 USD');
     assert.equal(reports.money(500, 'jpy'), '500 JPY');
     assert.equal(reports.money(500, 'XOF'), '500 XOF');
+    assert.equal(reports.money(500, 'isk'), '5.00 ISK'); // two decimals, as the ledger has it
   });
 
   test('zero-decimal currencies match the ledger', () => {
