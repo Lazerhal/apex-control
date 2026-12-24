@@ -71,6 +71,9 @@ async def test_the_brief(bot, projects):
         "Good morning. Wednesday, December 9\n\n"
         "Calendar:\n10:00 AM — Standup @ Zoom\n\n"
         "Email, last 24 hours (2):\n• Ann — Quote\n• bob@example.com — (no subject)\n\n"
+        "Needs attention:\nNothing that APEX can see\n\n"
+        "Forge: nothing open, nothing finished since yesterday\n\n"
+        "Pull requests: none open\n\n"
         "Tasks: 0 open, 0 critical. Ideas: 0 new\n"
         "Documents: APX 0, GGD 0")
     (_, start, end), _ = bot.fake_google.calls
@@ -316,3 +319,116 @@ def test_a_wrong_brief_time_stops_startup(value):
             "_env_file": None}
     with pytest.raises(ValueError, match="MORNING_BRIEF_TIME must be a time as HH:MM"):
         Settings(**base, morning_brief_time=value)
+
+
+# ── Across projects: what needs attention, Forge's work, open pull requests ──
+
+def canned(monkeypatch, bot, answers: dict):
+    """api_json answers from `answers` by path; a path that is an exception is raised."""
+    asked = []
+
+    async def api_json(method, path, what, owner=False, **kwargs):
+        asked.append((path, kwargs.get("params")))
+        answer = answers[path]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(bot, "api_json", api_json)
+    return asked
+
+
+def project(key, state="ok", ci="success", prs=(), count=None, capped=False):
+    return {"project": {"id": "x", "apex_id": "a", "key": key, "name": f"{key} name"},
+            "services": [],
+            "github": {"state": state, "ci": ci, "default_branch": "main", "open_prs": list(prs),
+                       "open_pr_count": len(prs) if count is None else count,
+                       "open_pr_count_capped": capped}}
+
+
+def pr(number, title, ci="success", draft=False):
+    return {"number": number, "title": title, "ci": ci, "draft": draft, "url": "u"}
+
+
+async def test_what_needs_attention(bot, monkeypatch):
+    asked = canned(monkeypatch, bot, {
+        "/api/machine/alerts": [{"severity": "critical", "rule": "gpu_hot", "sensor": "gpu.temp",
+                                 "value": 91.5}],
+        "/api/integrations": {"projects": [project("APX", ci="failure"), project("GGD", "error"),
+                                           project("DCL", "stale"), project("VLF", "not_set")]},
+        "/api/approvals": [{"key": "A-1"}, {"key": "A-2"}]})
+    assert await bot.brief_attention_lines(NOW) == [
+        "Needs attention:",
+        "Machine critical: gpu_hot on gpu.temp (91.5)",
+        "APX: CI failing on main",
+        "GGD: the last GitHub read failed",
+        "DCL: GitHub not read for a while",
+        "2 approval requests are waiting for you: /approvals"]
+    assert ("/api/machine/alerts", {"include_ended": "false", "limit": 6}) in asked
+    assert ("/api/approvals", {"status": "open", "limit": 100}) in asked
+
+
+async def test_a_part_that_fails_is_one_line_and_the_others_still_come(bot, monkeypatch):
+    canned(monkeypatch, bot, {"/api/machine/alerts": bot.ApiProblem("Could not reach the APEX API."),
+                              "/api/integrations": {"projects": "not a list of projects"},
+                              "/api/approvals": [{"key": "A-1"}]})
+    assert await bot.brief_attention_lines(NOW) == [
+        "Needs attention:", "Could not reach the APEX API.",
+        "Could not read the GitHub status this morning.",
+        "1 approval request is waiting for you: /approvals"]
+
+
+def cr(key, status, text="Add a footer", updated="2026-12-09T12:00:00Z", finished=None, pr_number=None):
+    return {"key": key, "status": status, "text": text, "updated_at": updated,
+            "finished_at": finished, "pr_number": pr_number}
+
+
+async def test_forge_lists_what_is_open_and_what_ended_since_yesterday(bot, monkeypatch):
+    canned(monkeypatch, bot, {"/api/change-requests": [
+        cr("APX-9", "review", "Dark mode\nfor the dashboard", pr_number=93),
+        cr("GGD-2", "building"),
+        cr("APX-8", "merged", finished="2026-12-09T03:00:00Z"),
+        cr("APX-7", "failed", finished="2026-12-07T03:00:00Z"),  # two days ago: left out
+    ]})
+    assert await bot.brief_forge_lines(NOW) == [
+        "Forge (3):",
+        "APX-9 waiting for your review, PR #93: Dark mode for the dashboard",
+        "GGD-2 building: Add a footer",
+        "APX-8 merged: Add a footer"]
+
+
+async def test_forge_with_nothing_is_one_line_and_many_are_cut(bot, monkeypatch):
+    canned(monkeypatch, bot, {"/api/change-requests": [
+        cr("APX-1", "cancelled", finished="2026-12-01T00:00:00Z")]})
+    assert await bot.brief_forge_lines(NOW) == [
+        "Forge: nothing open, nothing finished since yesterday"]
+    canned(monkeypatch, bot, {"/api/change-requests": [
+        cr(f"APX-{n}", "queued") for n in range(10)]})
+    lines = await bot.brief_forge_lines(NOW)
+    assert lines[0] == "Forge (10):" and len(lines) == 1 + bot.BRIEF_FORGE_SHOWN + 1
+    assert lines[-1] == "… and 2 more: /forge status"
+
+
+async def test_open_pull_requests_by_project(bot, monkeypatch):
+    many = [pr(n, f"PR {n}") for n in range(1, 7)]
+    canned(monkeypatch, bot, {"/api/integrations": {"projects": [
+        project("APX", prs=[pr(89, "Austin /recommend", "failure"), pr(90, "Pages", None, True)]),
+        project("GGD", prs=many, count=30, capped=True),
+        project("DCL")]}})
+    assert await bot.brief_pr_lines(NOW) == [
+        "Pull requests:",
+        "APX (2 open):", "#89 Austin /recommend (CI failing)", "#90 Pages (draft)",
+        "GGD (30+ open):", "#1 PR 1 (CI passing)", "#2 PR 2 (CI passing)", "#3 PR 3 (CI passing)",
+        "#4 PR 4 (CI passing)", "#5 PR 5 (CI passing)", "… and 25+ more"]
+
+
+async def test_the_brief_command_sends_it_now(bot, projects, monkeypatch):
+    replies = []
+
+    async def reply(text, **options):
+        replies.append(text)
+    msg = SimpleNamespace(text="/brief", reply_text=reply)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             message=msg, effective_chat=SimpleNamespace(id=1, type="private"))
+    await bot.cmd_brief(update, None)
+    assert len(replies) == 1 and replies[0].startswith("Good morning.")
+    assert "Needs attention:" in replies[0] and replies[0].endswith("Documents: APX 0, GGD 0")
