@@ -27,7 +27,7 @@ from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.scribe.markdown import parse, write
 from src.scribe.schema import FILES, is_missing, load
-from src.scribe.store import TABLES, Store, zone
+from src.scribe.store import TABLES, TODAY_COLUMNS, Store, zone
 from src.scribe.sync import (
     IN_SYNC, Changes, _apply, check, compare, read_files, sync_project,
 )
@@ -123,6 +123,27 @@ def _from_file(new: dict, now: dict) -> dict:
     return new
 
 
+def _as_stored(data: dict, today: date) -> dict:
+    """The files' data with what an import fills in for a new row: its ID, and today where a
+    date may be left out (as sync.check does)."""
+    data = {name: dict(values) for name, values in data.items()}
+    for name, table in TABLES.items():
+        rows = (data.get(name) or {}).get(table.field)
+        if not isinstance(rows, list):
+            continue
+        filled = []
+        for row in rows:
+            if isinstance(row, dict):
+                row = {**{c: today.isoformat() for section, c in TODAY_COLUMNS
+                          if section == name and is_missing(row.get(c))}, **{
+                          k: v for k, v in row.items() if not is_missing(v)}}
+                if table.prefix and not row.get(table.key):
+                    row[table.key] = f"{table.prefix}-000"
+            filled.append(row)
+        data[name][table.field] = filled
+    return data
+
+
 def _title(section: str, name: str | None = None) -> str:
     spec = load()[section]
     return f"{spec.title}, {spec.fields[name].title}" if name else spec.title
@@ -139,7 +160,8 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
         plan.problems += [f"{_title(n)} is not for a {project_type} project" for n in wrong]
     # Every value in the files, also those an import would leave out: one wrong value or secret
     # anywhere and nothing is taken in. The rules about the whole project are not about the files
-    plan.problems += [str(p) for p in validate(parsed.data, project_type, stage, today).problems
+    plan.problems += [str(p) for p in validate(_as_stored(parsed.data, today), project_type, stage,
+                                               today).problems
                       if p.severity == "error" or p.message == SECRET]
     if plan.problems:
         return plan
