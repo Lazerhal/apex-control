@@ -1472,6 +1472,10 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
             findings = await api_json("GET", "/api/findings", "fetch the findings",
                                       params={"include_closed": "true",
                                               "limit": FINDINGS_SEARCHED})
+            full = len(words[1].replace("-", "")) == 32
+            if len(findings) >= FINDINGS_SEARCHED and not full:
+                raise ApiProblem(f"There are {FINDINGS_SEARCHED}+ findings, so a short ref may "
+                                 "match the wrong one: use the full id from the Findings page.")
             try:
                 finding = by_ref(findings, words[1], "finding")
             except ApiProblem as e:
@@ -1585,9 +1589,15 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif is_edit(update):
                 reply = NOT_ADDED_AGAIN
             else:
+                # Austin's own key, when set, files it as Hunter's own request
                 filed = await api_json("POST", f"/api/ideas/{idea['id']}/build",
-                                       "ask for the spec")
-                if filed["status"] == "approved":
+                                       "ask for the spec",
+                                       owner=bool(settings.apex_owner_bot_key))
+                if filed["level"] == "L1":
+                    reply = (f"{filed['key']} filed, but idea.to_spec is at L1 (suggest only) "
+                             "after a failure or a correction, so APEX won't draft the spec. "
+                             "/promote idea.to_spec moves it back to L2; then /build again.")
+                elif filed["status"] == "approved":
                     reply = (f"{filed['key']} approved automatically ({filed['level']}): the local "
                              f"model drafts the spec for {one_line(idea['title'])}, and I tell "
                              "you when it's ready.")

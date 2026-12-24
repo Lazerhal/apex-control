@@ -55,9 +55,9 @@ async def build_idea(idea_id: uuid.UUID, request: Request,
         owner(request, user)
         automatic, who = True, "hunter"
     except HTTPException:
-        # As machine.py's _requester: APEX itself (the bot passing on Hunter's /build) may have
-        # an L4 type approved at once; anyone else's request waits for his OK whatever its level
-        automatic, who = user.get("type") == "bot", str(user.get("sub") or "unknown")[:100]
+        # Only Hunter's own request (the dashboard, or Austin with its own key) may be approved
+        # at once once the type is L4; anyone else's waits for his OK whatever its level
+        automatic, who = False, str(user.get("sub") or "unknown")[:100]
     try:
         req = await idea_build.request_spec(db, idea, requested_by=who, automatic=automatic)
     except (idea_build.BuildRefused, approvals.Refused) as e:

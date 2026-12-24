@@ -71,7 +71,9 @@ class BuildRefused(Exception):
 async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest | None:
     """The idea's spec request that is still waiting for Hunter, or approved and not done."""
     waiting = ApprovalRequest.status.in_(tuple(rules.OPEN))
-    not_done = (ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
+    # An approved L1 request was a suggestion only: APEX never drafts it, so it is not under way
+    not_done = ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
+                & (ApprovalRequest.level != "L1"))
     query = (select(ApprovalRequest)
              .where(ApprovalRequest.type == KIND, waiting | not_done,
                     ApprovalRequest.proposed_action["idea_id"].astext == str(idea_id))

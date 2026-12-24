@@ -217,6 +217,8 @@ async def test_an_idea_the_model_fails_on_does_not_hold_up_the_next(bot, client,
 
 async def test_a_held_gpu_stops_the_round_without_counting_a_try(bot, idea, client, db, told):
     await approved_build(bot, client, idea)
+    second = (await client.post("/api/ideas", json={"title": "Second", "raw_description": "x"})).json()
+    await approved_build(bot, client, second)
 
     class Held(FakeModel):
         async def complete(self, *args, **kwargs):
@@ -226,10 +228,11 @@ async def test_a_held_gpu_stops_the_round_without_counting_a_try(bot, idea, clie
     model = Held()
     for _ in range(idea_build.MAX_TRIES + 1):
         await idea_build.draft_specs(sessions(), model)
+    # One call a round: the second idea waits behind the hold
     assert len(model.calls) == idea_build.MAX_TRIES + 1
-    row = await db.fetchrow("select outcome, proposed_action->>'tries' as tries "
-                            "from approval_requests")
-    assert (row["outcome"], row["tries"]) == (None, None)
+    rows = await db.fetch("select outcome, proposed_action->>'tries' as tries "
+                          "from approval_requests")
+    assert [(r["outcome"], r["tries"]) for r in rows] == [(None, None)] * 2
 
 
 async def test_an_idea_moved_on_while_the_spec_is_drafted_is_left_as_it_is(bot, idea, client,
@@ -275,3 +278,30 @@ def test_the_idea_specs_job_is_scheduled():
     from src.scheduler.jobs import JOBS
     (job,) = [j for j in JOBS if j.id == "idea-specs"]
     assert job.run.__name__ == "idea_specs"
+
+
+async def test_an_l1_spec_request_does_not_block_the_idea(bot, idea, client, db, told):
+    """After a failure drops idea.to_spec to L1, APEX never drafts: /build says so, and the
+    approved L1 request doesn't count as one under way."""
+    await db.execute("insert into action_levels (type, level, clean_runs) values "
+                     "('idea.to_spec', 'L1', 0)")
+    reply = await send(bot, f"/build {ref(idea['id'])}")
+    assert "is at L1 (suggest only)" in reply and "/promote idea.to_spec" in reply
+    key = reply.split()[0]
+    assert (await client.post(f"/api/approvals/{key}/approve")).status_code == 200
+    model = FakeModel()
+    await idea_build.draft_specs(sessions(), model)
+    assert model.calls == []
+    res = await client.post(f"/api/ideas/{idea['id']}/build")
+    assert res.status_code == 201 and res.json()["level"] == "L1"
+
+
+async def test_only_hunter_s_own_spec_request_is_approved_at_once(bot, idea, client, db, anon):
+    from tests.conftest import INTERNAL_KEY
+    await db.execute("insert into action_levels (type, level, clean_runs) values "
+                     "('idea.to_spec', 'L4', 0)")
+    res = await anon.post(f"/api/ideas/{idea['id']}/build", headers={"X-Bot-Auth": INTERNAL_KEY})
+    assert (res.status_code, res.json()["status"]) == (201, "pending")
+    await db.execute("update approval_requests set status = 'cancelled'")
+    res = await client.post(f"/api/ideas/{idea['id']}/build")
+    assert (res.status_code, res.json()["status"]) == (201, "approved")
