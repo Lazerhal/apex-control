@@ -1,0 +1,110 @@
+// The Scout page's data and the pure helpers it uses (tested in tests/scout.test.mjs).
+// Reports are what Scout researched (POST /api/scout/research, /scout in Telegram), stored in
+// scout_reports. Answers come from a model reading web pages, so they are shown as plain text.
+
+export type ScoutProject = {
+  id: string;
+  apex_id: string;
+  key: string | null;
+  name: string;
+};
+
+export type ScoutReport = {
+  id: string;
+  created_at: string;
+  question: string;
+  project: ScoutProject | null;
+  sensitive: boolean; // asked as private: answered offline by the local model alone
+  provider_used: string;
+  model: string;
+  answer_preview: string;
+  source_count: number;
+  fallback_reason: string | null;
+  requested_by: string;
+  latency_ms: number | null;
+};
+
+export type ScoutSource = { title: string; url: string }; // url '': not a link
+
+export type ScoutReportDetail = ScoutReport & {
+  answer: string;
+  sources: ScoutSource[];
+};
+
+// The API's largest page; the page asks for more as Show more is pressed
+export const PAGE = 50;
+export const MAX_LIMIT = 200;
+
+export function reportsQuery(params: { project?: string | null; limit?: number }): string {
+  const q = new URLSearchParams();
+  if (params.project && params.project !== 'all') q.set('project', params.project);
+  if (params.limit) q.set('limit', String(Math.min(Math.max(1, params.limit), MAX_LIMIT)));
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
+
+export function reportPath(id: string): string {
+  return `/api/scout/reports/${encodeURIComponent(id)}`;
+}
+
+// Where an answer came from, in words
+export function providerLabel(report: Pick<ScoutReport, 'provider_used' | 'sensitive'>): string {
+  if (report.sensitive) return 'offline, local model';
+  return report.provider_used === 'nvidia' ? 'web + Nemotron' : 'web + local model';
+}
+
+export function projectLabel(project: ScoutProject | null): string {
+  return project ? project.key || project.apex_id : 'no project';
+}
+
+// Words to find in the question or the answer's preview; a private question is searched too,
+// since only its text on screen is hidden
+export function filterReports(reports: ScoutReport[], search: string): ScoutReport[] {
+  const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return reports;
+  return reports.filter(r => {
+    const text = `${r.question} ${r.answer_preview}`.toLowerCase();
+    return words.every(w => text.includes(w));
+  });
+}
+
+// The parts of an answer, with each [n] that names a source made a reference to it, so the page
+// can link it. Text stays text; numbers outside the sources stay as written.
+export type AnswerPart = { text: string } | { source: number; label: string };
+
+export function answerParts(answer: string, sourceCount: number): AnswerPart[] {
+  const parts: AnswerPart[] = [];
+  const pattern = /\[(\d{1,3})\]/g;
+  let last = 0;
+  for (const match of answer.matchAll(pattern)) {
+    const n = Number(match[1]);
+    if (n < 1 || n > sourceCount) continue;
+    const at = match.index ?? 0;
+    if (at > last) parts.push({ text: answer.slice(last, at) });
+    parts.push({ source: n, label: match[0] });
+    last = at + match[0].length;
+  }
+  if (last < answer.length) parts.push({ text: answer.slice(last) });
+  return parts;
+}
+
+// A failed research call that may still finish on the server: the browser lost the answer
+// (the tunnel or the proxy gave up waiting) but Scout keeps going and stores the report.
+// Scout's own failures (502 or 500 with its detail, 4xx) are final.
+export function mayStillFinish(status: number | null, detail: string | null): boolean {
+  if (status === null) return true; // no answer at all: a network error
+  if (status === 504 || status === 524) return true;
+  return (status === 500 || status === 502) && !detail;
+}
+
+export function researchError(status: number | null, detail: string | null): string {
+  if (status === 404) return detail || 'That project no longer exists.';
+  if (status === 422) return 'Scout could not take that question. Keep it under 2,000 characters.';
+  if (status === 429) return 'Too many questions at once. Try again in a minute.';
+  return detail || 'Scout could not answer.';
+}
+
+export function seconds(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '';
+  return ms < 1000 ? `${ms} ms` : `${Math.round(ms / 100) / 10} s`;
+}
