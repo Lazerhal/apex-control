@@ -7,8 +7,10 @@ import {
   PAGE,
   type ScoutReport,
   type ScoutReportDetail,
+  type Waiting,
   answerParts,
   filterReports,
+  findAnswer,
   mayStillFinish,
   projectLabel,
   providerLabel,
@@ -105,7 +107,7 @@ export default function ScoutPage() {
   const [privateQuestion, setPrivateQuestion] = useState(false);
   const [asking, setAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
-  const [waiting, setWaiting] = useState<{ question: string; since: number } | null>(null);
+  const [waiting, setWaiting] = useState<Waiting | null>(null);
 
   useEffect(() => {
     api.getProjects().then((list: { key: string | null; name: string }[]) =>
@@ -170,10 +172,13 @@ export default function ScoutPage() {
         console.error(e);
         return;
       }
-      const found = newest.find(r => r.question === waiting.question && Date.parse(r.created_at) >= waiting.since - 60_000);
+      const found = findAnswer(newest, waiting);
       if (found) {
         setWaiting(null);
-        await loadRef.current();
+        // Filters off, so the answer is in the list that opens it
+        setProject('all');
+        setSearch('');
+        if (found.sensitive) setRevealed(prev => new Set(prev).add(found.id));
         setOpen(null);
         openReport(found.id);
       }
@@ -190,6 +195,13 @@ export default function ScoutPage() {
     setAskError(null);
     setWaiting(null);
     const since = Date.now();
+    // The reports already there, so an older answer to the same question is never taken for this one
+    let known: string[] = [];
+    try {
+      known = (await apiFetch(`/api/scout/reports${reportsQuery({ limit: PAGE })}`) as ScoutReport[]).map(r => r.id);
+    } catch (e) {
+      console.error(e);
+    }
     try {
       const res: { id: string } = await apiFetch('/api/scout/research', {
         method: 'POST',
@@ -205,7 +217,7 @@ export default function ScoutPage() {
       const detail = e instanceof ApiError ? e.detail : null;
       if (mayStillFinish(status, detail)) {
         setQuestion('');
-        setWaiting({ question: text, since });
+        setWaiting({ question: text, sensitive: privateQuestion, since, known });
       } else {
         setAskError(researchError(status, detail));
       }
@@ -301,14 +313,18 @@ export default function ScoutPage() {
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <button
                       onClick={() => {
-                        if (hidden) setRevealed(prev => new Set(prev).add(r.id));
+                        if (hidden) {
+                          setRevealed(prev => new Set(prev).add(r.id));
+                          if (open !== r.id) openReport(r.id);
+                          return;
+                        }
                         openReport(r.id);
                       }}
                       aria-expanded={expanded}
                       style={{ background: 'none', border: 'none', padding: 0, margin: '0 0 4px', color: hidden ? 'var(--text-muted)' : 'var(--text-primary)', fontSize: '14px', fontWeight: '500', cursor: 'pointer', textAlign: 'left', maxWidth: '100%', overflowWrap: 'anywhere', display: 'block', fontStyle: hidden ? 'italic' : 'normal' }}
-                    >{hidden ? 'Private question' : r.question}</button>
-                    {!expanded && !hidden && (
-                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px', overflowWrap: 'anywhere' }}>{r.answer_preview}</div>
+                    >{hidden ? 'Private question' : (r.question ?? details[r.id]?.question ?? 'Private question')}</button>
+                    {!expanded && !hidden && (r.answer_preview ?? details[r.id]?.answer_preview) && (
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px', overflowWrap: 'anywhere' }}>{r.answer_preview ?? details[r.id]?.answer_preview}</div>
                     )}
                     <div style={{ display: 'flex', gap: '10px', fontSize: '12px', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
                       <span style={{ fontFamily: 'var(--mono)', color: r.project ? 'var(--accent)' : undefined }} title={r.project?.name}>{projectLabel(r.project)}</span>
@@ -319,11 +335,16 @@ export default function ScoutPage() {
                     </div>
                   </div>
                   {r.sensitive && (
-                    <button style={smallButton} onClick={() => setRevealed(prev => {
-                      const next = new Set(prev);
-                      if (next.has(r.id)) next.delete(r.id); else next.add(r.id);
-                      return next;
-                    })}>{hidden ? 'Show' : 'Hide'}</button>
+                    <button style={smallButton} onClick={() => {
+                      if (hidden) {
+                        // Its text comes only with the report itself
+                        setRevealed(prev => new Set(prev).add(r.id));
+                        if (open !== r.id) openReport(r.id);
+                      } else {
+                        setRevealed(prev => { const next = new Set(prev); next.delete(r.id); return next; });
+                        if (open === r.id) setOpen(null);
+                      }
+                    }}>{hidden ? 'Show' : 'Hide'}</button>
                   )}
                 </div>
                 {expanded && !hidden && details[r.id] && <Answer detail={details[r.id]} />}

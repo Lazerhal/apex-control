@@ -79,6 +79,17 @@ async def test_one_report_whole(client, db):
     assert body["source_count"] == len(body["sources"])
 
 
+async def test_a_private_reports_text_stays_out_of_the_list(client, db):
+    report_id = await store(db, question="secret plan", answer="secret answer", sensitive=True)
+    listed = (await client.get("/api/scout/reports")).json()[0]
+    assert listed["sensitive"] is True
+    assert listed["question"] is None and listed["answer_preview"] is None
+    assert "secret" not in (await client.get("/api/scout/reports")).text
+    whole = (await client.get(f"/api/scout/reports/{report_id}")).json()
+    assert (whole["question"], whole["answer"]) == ("secret plan", "secret answer")
+    assert whole["answer_preview"] == "secret answer"
+
+
 async def test_unknown_report_is_404(client):
     assert (await client.get(f"/api/scout/reports/{uuid.uuid4()}")).status_code == 404
     assert (await client.get("/api/scout/reports/not-an-id")).status_code == 422

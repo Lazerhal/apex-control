@@ -20,8 +20,8 @@ const APX = { id: 'p1', apex_id: 'SAAS-001', key: 'APX', name: 'APEX' };
 const empty = () => ({
   period: 'day', since: '2026-12-23T00:00:00Z', until: '2026-12-24T00:00:00Z',
   shipped: { tasks_done: [], tasks_done_count: 0, forge_merged: [], forge_merged_count: 0, commits_7d: null },
-  stuck: { blocked_tasks: [], forge_failed: [], approvals_pending: 0, oldest_pending_approval_at: null,
-    stale_prs: [], ci_failing: [] },
+  stuck: { blocked_tasks: [], blocked_count: 0, forge_failed: [], forge_failed_count: 0, approvals_pending: 0,
+    oldest_pending_approval_at: null, stale_prs: [], stale_pr_count: 0, ci_failing: [] },
   next_up: [],
   money: { model_cost_usd: 0, model_plan_usd: 0, model_calls: 0, model_failures: 0, spend_by_project: [], income: [],
     monthly_cost_usd: 0, monthly_revenue_usd: 0 },
@@ -59,11 +59,14 @@ describe('headline', () => {
     r.shipped.forge_merged = [{ id: 'c' }]; // the list is capped; the count is not
     r.shipped.forge_merged_count = 2;
     r.stuck.blocked_tasks = [{ id: 't' }];
+    r.stuck.blocked_count = 1; // whole counts, not the capped lists
     r.stuck.approvals_pending = 3; // counts as one thing
     r.projects = [{ health: 'attention' }, { health: 'good' }];
     assert.equal(reports.headline(r),
       'In the last week: 1 task done, 2 Forge changes merged, 2 things stuck, 1 project needs attention.');
     assert.equal(reports.stuckCount(r), 2);
+    r.stuck.blocked_count = 25; // past the list's cap
+    assert.equal(reports.stuckCount(r), 26);
     assert.deepEqual(reports.countHealth(r.projects), { good: 1, watch: 0, attention: 1 });
   });
 });

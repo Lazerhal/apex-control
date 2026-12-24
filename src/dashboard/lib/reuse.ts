@@ -173,9 +173,9 @@ export function bodyOf(form: AssetForm): { body: AssetBody } | { error: string }
   };
 }
 
-// The fields an edit changed, so a save never rewrites what the form cannot show: projects
-// that were deleted, or that have no key, stay in Used by, and a source with no key stays,
-// unless that field was edited. Nothing changed: an empty body.
+// The fields an edit changed, so a save never rewrites what the form cannot show: a source
+// with no key stays unless that field was edited. Nothing changed: an empty body. Projects in
+// Used by that have no key, or were deleted, are kept by the API even when Used by is edited.
 export function patchOf(initial: AssetForm, form: AssetForm): { body: Partial<AssetBody> } | { error: string } {
   const next = bodyOf(form);
   if ('error' in next) return next;

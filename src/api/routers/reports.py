@@ -167,7 +167,10 @@ async def _projects_health(db: AsyncSession, projects: list[Project],
 @router.get("", response_model=ReportResponse)
 async def get_report(period: str = Query("day", pattern="^(day|week)$"),
                      db: AsyncSession = Depends(get_db)):
-    """The last day (24 hours) or week (7 days) up to now, and every live project's health."""
+    """The last day (24 hours) or week (7 days) up to now, and every live project's health.
+
+    Shipped, money, activity and intake cover the period. Stuck and next up are how things
+    stand now. Lists are capped at LIST_LIMIT; the *_count fields count them whole."""
     until = datetime.now(timezone.utc)
     since = until - PERIODS[period]
     in_period = lambda column: and_(column >= since, column <= until)  # noqa: E731
@@ -198,14 +201,18 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
             .join(Project, RepoActivity.project_id == Project.id).where(live))
 
     # Stuck: blocked tasks, failed Forge requests, waiting approvals, idle PRs, failing CI
+    # Stuck is how things stand now, whatever the period: a request that failed last week and
+    # was never queued again is still failed
+    blocked_query = (select(Task, Project).join(Project, Task.project_id == Project.id)
+                     .where(live, _open_task(), _blocked_task()))
+    blocked_count = await db.scalar(select(func.count()).select_from(blocked_query.subquery()))
     blocked = [_task(t, p) for t, p in (await db.execute(
-        select(Task, Project).join(Project, Task.project_id == Project.id)
-        .where(live, _open_task(), _blocked_task())
-        .order_by(_rank(Task.priority, PRIORITY_ORDER), Task.created_at, Task.id)
+        blocked_query.order_by(_rank(Task.priority, PRIORITY_ORDER), Task.created_at, Task.id)
         .limit(LIST_LIMIT))).all()]
+    failed_query = changes.where(live, ChangeRequest.status == "failed")
+    failed_count = await db.scalar(select(func.count()).select_from(failed_query.subquery()))
     failed = [_change(c, p) for c, p in (await db.execute(
-        changes.where(live, ChangeRequest.status == "failed", finished_in)
-        .order_by(ChangeRequest.finished_at.desc().nulls_last(), ChangeRequest.id)
+        failed_query.order_by(ChangeRequest.finished_at.desc().nulls_last(), ChangeRequest.id)
         .limit(LIST_LIMIT))).all()]
     pending = (await db.execute(
         select(func.count(), func.min(ApprovalRequest.created_at))
@@ -310,8 +317,10 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         shipped=ReportShipped(tasks_done=tasks_done, tasks_done_count=tasks_done_count or 0,
                               forge_merged=merged, forge_merged_count=merged_count or 0,
                               commits_7d=commits_7d),
-        stuck=ReportStuck(blocked_tasks=blocked, forge_failed=failed,
+        stuck=ReportStuck(blocked_tasks=blocked, blocked_count=blocked_count or 0,
+                          forge_failed=failed, forge_failed_count=failed_count or 0,
                           approvals_pending=pending[0], oldest_pending_approval_at=pending[1],
-                          stale_prs=stale_prs[:LIST_LIMIT], ci_failing=ci_failing),
+                          stale_prs=stale_prs[:LIST_LIMIT], stale_pr_count=len(stale_prs),
+                          ci_failing=ci_failing),
         next_up=next_up, money=money, activity=activity, intake=intake, machine=machine,
         projects=await _projects_health(db, projects, until))

@@ -108,12 +108,16 @@ def _project(row: Project | None) -> TaskBoardProject | None:
     return TaskBoardProject(id=row.id, apex_id=row.apex_id, key=row.key, name=row.name)
 
 
-def _item(report: ScoutReport, project: Project | None) -> dict:
-    return dict(id=report.id, created_at=report.created_at, question=report.question,
+def _item(report: ScoutReport, project: Project | None, whole: bool = False) -> dict:
+    """The list leaves a sensitive report's question and answer out: only the report itself,
+    asked for one at a time, shows them."""
+    hidden = report.sensitive and not whole
+    return dict(id=report.id, created_at=report.created_at,
+                question=None if hidden else report.question,
                 project=_project(project), sensitive=report.sensitive,
                 provider_used=report.provider_used, model=report.model,
-                answer_preview=_preview(report.answer),
-                source_count=len(report.sources) if isinstance(report.sources, list) else 0,
+                answer_preview=None if hidden else _preview(report.answer),
+                source_count=len(_sources(report.sources)),
                 fallback_reason=report.fallback_reason, requested_by=report.requested_by,
                 latency_ms=report.latency_ms)
 
@@ -141,5 +145,5 @@ async def get_report(report_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     if row is None:
         raise HTTPException(status_code=404, detail="Report not found")
     report, project = row
-    return ScoutReportDetail(**_item(report, project), answer=report.answer,
+    return ScoutReportDetail(**_item(report, project, whole=True), answer=report.answer,
                              sources=_sources(report.sources))

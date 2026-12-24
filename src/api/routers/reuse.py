@@ -156,7 +156,12 @@ async def update_asset(asset_id: uuid.UUID, data: ReuseAssetUpdate,
         source = (await _by_keys(db, [data.source_project]))[0] if data.source_project else None
         asset.source_project_id = source.id if source else None
     if "used_by" in sent:
-        asset.used_by_projects = [p.id for p in await _by_keys(db, data.used_by)]
+        named = [p.id for p in await _by_keys(db, data.used_by)]
+        # Projects in the list that no key can name (keyless or deleted) are kept
+        current = await _live_projects(db, asset.used_by_projects or [])
+        unnamed = [i for i in (asset.used_by_projects or [])
+                   if i not in current or not current[i].key]
+        asset.used_by_projects = named + [i for i in unnamed if i not in named]
     await db.commit()
     await db.refresh(asset)
     await emit("reuse.asset.updated", "api", module="oracle", project_id=asset.source_project_id,

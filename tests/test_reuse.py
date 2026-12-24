@@ -97,6 +97,24 @@ async def test_deleted_projects_drop_out(client):
     assert ggd and item
 
 
+async def test_editing_used_by_keeps_projects_no_key_can_name(client, db):
+    apx = await new_project(client, "apex", "APX")
+    ggd = await new_project(client, "games", "GGD")
+    keyless = await new_project(client, "no key", None)
+    item = await add(client, used_by=["APX", "GGD"])
+    await db.execute("update reusable_assets set used_by_projects = used_by_projects || $1::uuid",
+                     uuid.UUID(keyless["id"]))
+    assert (await client.delete(f"/api/projects/{ggd['id']}")).status_code == 200
+    res = await client.patch(f"/api/reuse/{item['id']}", json={"used_by": []})
+    assert res.status_code == 200
+    body = res.json()
+    # APX was named and taken out; GGD (deleted) and the keyless project cannot be named, so stay
+    assert [p["name"] for p in body["used_by"]] == ["no key"] and body["used_by_gone"] == 1
+    stored = await db.fetchval("select used_by_projects from reusable_assets")
+    assert set(map(str, stored)) == {ggd["id"], keyless["id"]}
+    assert apx
+
+
 async def test_delete(client, db):
     item = await add(client)
     res = await client.delete(f"/api/reuse/{item['id']}")

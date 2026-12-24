@@ -290,7 +290,9 @@ class ReuseAssetCreate(ReuseAssetFields):
     tags: list[ReuseTag] = Field(default_factory=list, max_length=REUSE_MAX_TAGS)
 
 class ReuseAssetUpdate(ReuseAssetFields):
-    """Only the fields sent change; name, type, description, used_by and tags cannot be null."""
+    """Only the fields sent change; name, type, description, used_by and tags cannot be null.
+    used_by names projects by key: projects without a key, and deleted ones, already in the
+    list stay in it, since no key can name them."""
 
 class ReuseAssetItem(BaseModel):
     id: uuid.UUID
@@ -388,11 +390,15 @@ class ReportMachine(BaseModel):
     open_alerts: int
 
 class ReportStuck(BaseModel):
+    """How things stand now, whatever the period. Lists are capped; the counts are whole."""
     blocked_tasks: list[ReportTask]
-    forge_failed: list[ReportChange]
+    blocked_count: int
+    forge_failed: list[ReportChange]  # still failed: not queued again since
+    forge_failed_count: int
     approvals_pending: int
     oldest_pending_approval_at: Optional[datetime]
     stale_prs: list[ReportPullRequest]
+    stale_pr_count: int
     ci_failing: list[TaskBoardProject]
 
 class ReportShipped(BaseModel):
@@ -633,23 +639,27 @@ class ScoutResearchResponse(BaseModel):
     offline: bool
 
 class ScoutReportItem(BaseModel):
-    """One stored Scout report on the Scout page's list: the answer cut to a preview."""
+    """One stored Scout report on the Scout page's list: the answer cut to a preview. A
+    sensitive report's question and preview are left out (null) of the list; only the report
+    itself (ScoutReportDetail) holds them."""
     id: uuid.UUID
     created_at: datetime
-    question: str
+    question: Optional[str]
     project: Optional[TaskBoardProject]
     # True: asked as private, answered offline by the local model alone
     sensitive: bool
     provider_used: str
     model: str
-    answer_preview: str
+    answer_preview: Optional[str]
     source_count: int
     fallback_reason: Optional[str]
     requested_by: str
     latency_ms: Optional[int]
 
 class ScoutReportDetail(ScoutReportItem):
-    """One stored Scout report whole. Sources the page cannot link to are left out."""
+    """One stored Scout report whole. A source the page cannot link to has no url."""
+    question: str
+    answer_preview: str
     answer: str
     sources: list[ScoutSource]
 

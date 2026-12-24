@@ -62,6 +62,37 @@ describe('filterReports', () => {
   });
 });
 
+describe('findAnswer', () => {
+  const since = Date.parse('2026-12-24T10:00:00Z');
+  const waiting = { question: 'Q?', sensitive: false, since, known: ['old'] };
+  const at = (seconds) => new Date(since + seconds * 1000).toISOString();
+
+  test('takes a new report of the same question, never one listed before it was asked', () => {
+    const list = [report({ id: 'old', question: 'Q?', created_at: at(1) }),
+      report({ id: 'other', question: 'Other?', created_at: at(30) }),
+      report({ id: 'new', question: 'Q?', created_at: at(40) })];
+    assert.equal(scout.findAnswer(list, waiting).id, 'new');
+    assert.equal(scout.findAnswer(list.slice(0, 2), waiting), null);
+  });
+
+  test('allows a few seconds of clock skew, not a minute', () => {
+    assert.equal(scout.findAnswer([report({ id: 'n', question: 'Q?', created_at: at(-3) })], waiting).id, 'n');
+    assert.equal(scout.findAnswer([report({ id: 'n', question: 'Q?', created_at: at(-50) })], waiting), null);
+  });
+
+  test('a private question is matched as the new private report, its text not being listed', () => {
+    const priv = { ...waiting, sensitive: true };
+    const list = [report({ id: 'p', question: null, answer_preview: null, sensitive: true, created_at: at(20) })];
+    assert.equal(scout.findAnswer(list, priv).id, 'p');
+    assert.equal(scout.findAnswer(list, waiting), null);
+  });
+
+  test('a private report is never found by searching', () => {
+    const list = [report({ id: 'p', question: null, answer_preview: null, sensitive: true })];
+    assert.deepEqual(scout.filterReports(list, 'anything'), []);
+  });
+});
+
 describe('labels', () => {
   test('provider in words', () => {
     assert.equal(scout.providerLabel(report()), 'web + Nemotron');

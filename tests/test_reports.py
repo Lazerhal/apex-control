@@ -82,6 +82,7 @@ async def test_shipped_and_stuck(client, db):
     await change(db, apx, 1, "merged")
     await change(db, apx, 2, "failed", error="tests failed")
     await change(db, apx, 3, "merged", hours=24 * 3)
+    await change(db, apx, 4, "failed", hours=24 * 10, error="old failure")
     old = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
     await repo(db, apx, ci="failure", prs=[
         {"number": 7, "title": "old pr", "draft": False, "updated_at": old},
@@ -96,7 +97,10 @@ async def test_shipped_and_stuck(client, db):
     assert day["shipped"]["forge_merged"][0]["text"] == "make it better"
     stuck = day["stuck"]
     assert [t["title"] for t in stuck["blocked_tasks"]] == ["blocked one", "waits on another"]
-    assert [(c["key"], c["error"]) for c in stuck["forge_failed"]] == [("APX-2", "tests failed")]
+    # Stuck is how things stand now: a request that failed long ago and stays failed counts
+    assert [(c["key"], c["error"]) for c in stuck["forge_failed"]] == [
+        ("APX-2", "tests failed"), ("APX-4", "old failure")]
+    assert (stuck["forge_failed_count"], stuck["blocked_count"], stuck["stale_pr_count"]) == (2, 2, 1)
     assert [p["number"] for p in stuck["stale_prs"]] == [7]
     assert stuck["stale_prs"][0]["url"] == "https://github.com/o/r/pull/7"
     assert [p["key"] for p in stuck["ci_failing"]] == ["APX"]

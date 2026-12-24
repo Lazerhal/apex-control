@@ -12,12 +12,12 @@ export type ScoutProject = {
 export type ScoutReport = {
   id: string;
   created_at: string;
-  question: string;
+  question: string | null; // null for a private report: only the report itself holds it
   project: ScoutProject | null;
   sensitive: boolean; // asked as private: answered offline by the local model alone
   provider_used: string;
   model: string;
-  answer_preview: string;
+  answer_preview: string | null; // null for a private report
   source_count: number;
   fallback_reason: string | null;
   requested_by: string;
@@ -27,6 +27,8 @@ export type ScoutReport = {
 export type ScoutSource = { title: string; url: string }; // url '': not a link
 
 export type ScoutReportDetail = ScoutReport & {
+  question: string;
+  answer_preview: string;
   answer: string;
   sources: ScoutSource[];
 };
@@ -57,15 +59,32 @@ export function projectLabel(project: ScoutProject | null): string {
   return project ? project.key || project.apex_id : 'no project';
 }
 
-// Words to find in the question or the answer's preview; a private question is searched too,
-// since only its text on screen is hidden
+// Words to find in the question or the answer's preview. A private report's text is not in
+// the list, so a search never finds it
 export function filterReports(reports: ScoutReport[], search: string): ScoutReport[] {
   const words = search.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return reports;
   return reports.filter(r => {
-    const text = `${r.question} ${r.answer_preview}`.toLowerCase();
+    const text = `${r.question ?? ''} ${r.answer_preview ?? ''}`.toLowerCase();
     return words.every(w => text.includes(w));
   });
+}
+
+// What the page knows of a question it sent and lost the answer to: when, the reports already
+// listed then, and the question as sent
+export type Waiting = { question: string; sensitive: boolean; since: number; known: string[] };
+
+// How far the API's clock may run behind the browser's
+export const CLOCK_SKEW_MS = 5_000;
+
+// The stored report that answers it: new since it was sent, and the same question. A private
+// report's question is not in the list, so a new private report is taken as the one.
+export function findAnswer(reports: ScoutReport[], waiting: Waiting): ScoutReport | null {
+  return reports.find(r =>
+    !waiting.known.includes(r.id)
+    && Date.parse(r.created_at) >= waiting.since - CLOCK_SKEW_MS
+    && r.sensitive === waiting.sensitive
+    && (r.sensitive || r.question === waiting.question)) ?? null;
 }
 
 // The parts of an answer, with each [n] that names a source made a reference to it, so the page

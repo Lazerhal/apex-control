@@ -66,12 +66,16 @@ export type Report = {
     forge_merged_count: number;
     commits_7d: number | null;
   };
+  // How things stand now, whatever the period; lists capped at LIST_LIMIT, counts whole
   stuck: {
     blocked_tasks: ReportTask[];
+    blocked_count: number;
     forge_failed: ReportChange[];
+    forge_failed_count: number;
     approvals_pending: number;
     oldest_pending_approval_at: string | null;
     stale_prs: ReportPullRequest[];
+    stale_pr_count: number;
     ci_failing: ReportProject[];
   };
   next_up: ReportTask[];
@@ -114,7 +118,7 @@ function plural(n: number, one: string, many = `${one}s`): string {
 // How many things are stuck, counted once each
 export function stuckCount(report: Report): number {
   const s = report.stuck;
-  return s.blocked_tasks.length + s.forge_failed.length + s.stale_prs.length
+  return s.blocked_count + s.forge_failed_count + s.stale_pr_count
     + s.ci_failing.length + (s.approvals_pending > 0 ? 1 : 0);
 }
 

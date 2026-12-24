@@ -170,8 +170,14 @@ export default function ReusePage() {
     } catch (e) {
       console.error(e);
       const status = e instanceof ApiError ? e.status : null;
-      setFormError(saveError(status, e instanceof ApiError ? e.detail : null));
-      if (status === 404) setEditing(null);
+      const message = saveError(status, e instanceof ApiError ? e.detail : null);
+      if (status === 404) {
+        // The form closes, so the message goes where the page shows it
+        setActionError(message);
+        setEditing(null);
+      } else {
+        setFormError(message);
+      }
     }
     setSaving(false);
     await load();

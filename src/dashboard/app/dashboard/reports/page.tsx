@@ -14,6 +14,7 @@ import {
   headline,
   money,
   projectLabel,
+  stuckCount,
   safeLink,
   usd,
 } from '@/lib/reports';
@@ -178,9 +179,7 @@ export default function ReportsPage() {
               <Capped shown={r.shipped.tasks_done.length} />
             </Section>
 
-            <Section title="Stuck" empty={
-              r.stuck.blocked_tasks.length + r.stuck.forge_failed.length + r.stuck.stale_prs.length
-                + r.stuck.ci_failing.length === 0 && r.stuck.approvals_pending === 0 && 'Nothing stuck.'}>
+            <Section title="Stuck now" empty={stuckCount(r) === 0 && 'Nothing stuck.'}>
               {r.stuck.approvals_pending > 0 && (
                 <Row>
                   <button onClick={() => router.push('/dashboard/approvals')} style={{ background: 'none', border: 'none', padding: 0, color: 'var(--accent)', fontSize: '13px', cursor: 'pointer' }}>
@@ -210,6 +209,13 @@ export default function ReportsPage() {
                 </Row>
               ))}
               {r.stuck.blocked_tasks.map(t => <TaskRow key={t.id} task={t} />)}
+              {(r.stuck.blocked_count > r.stuck.blocked_tasks.length
+                || r.stuck.forge_failed_count > r.stuck.forge_failed.length
+                || r.stuck.stale_pr_count > r.stuck.stale_prs.length) && (
+                <Muted>
+                  Showing the first {LIST_LIMIT} of each: {r.stuck.blocked_count} blocked tasks, {r.stuck.forge_failed_count} failed Forge requests, {r.stuck.stale_pr_count} idle PRs in all.
+                </Muted>
+              )}
             </Section>
 
             <Section title="Next up" empty={r.next_up.length === 0 && 'No critical or high tasks open.'}>
