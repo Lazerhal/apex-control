@@ -135,7 +135,11 @@ async def test_key_is_unique_among_live_projects(client, project, db):
 # ── apex_id clashes ───────────────────────────────────────────────
 
 def _ids_in_turn(monkeypatch, *ids):
-    """Has generate_apex_id hand out these ids in order, and returns how many it gave."""
+    """Has generate_apex_id hand out these ids in order, and returns how many it gave.
+
+    The fresh ids end in Z, which the real generator (hex digits) never makes, so the
+    fixture's random id can never match one of them.
+    """
     from src.api.routers import projects
     given = iter(ids)
     calls = []
@@ -144,10 +148,10 @@ def _ids_in_turn(monkeypatch, *ids):
 
 
 async def test_a_taken_apex_id_is_drawn_again(client, project, db, monkeypatch):
-    calls = _ids_in_turn(monkeypatch, project["apex_id"], project["apex_id"], "APEX-SAAS-202612-B0B0")
+    calls = _ids_in_turn(monkeypatch, project["apex_id"], project["apex_id"], "APEX-SAAS-202612-ZZZ1")
     res = await client.post("/api/projects", json={"name": "second", "type": "saas", "key": "SEC"})
     assert res.status_code == 201, res.text
-    assert res.json()["apex_id"] == "APEX-SAAS-202612-B0B0" and len(calls) == 3
+    assert res.json()["apex_id"] == "APEX-SAAS-202612-ZZZ1" and len(calls) == 3
     assert await db.fetchval("select count(*) from projects") == 2
     assert await db.fetchval("select count(*) from doc_sync_states") == 2
     assert (await client.get(f"/api/projects/apex/{project['apex_id']}")).json()["name"] == "demo"
@@ -155,14 +159,14 @@ async def test_a_taken_apex_id_is_drawn_again(client, project, db, monkeypatch):
 
 async def test_a_deleted_projects_apex_id_is_not_reused(client, project, monkeypatch):
     await client.delete(f"/api/projects/{project['id']}")
-    _ids_in_turn(monkeypatch, project["apex_id"], "APEX-SAAS-202612-C0C0")
+    _ids_in_turn(monkeypatch, project["apex_id"], "APEX-SAAS-202612-ZZZ2")
     res = await client.post("/api/projects", json={"name": "second", "type": "saas"})
-    assert res.status_code == 201 and res.json()["apex_id"] == "APEX-SAAS-202612-C0C0"
+    assert res.status_code == 201 and res.json()["apex_id"] == "APEX-SAAS-202612-ZZZ2"
 
 
 async def test_a_taken_key_is_still_a_409_after_an_apex_id_clash(client, project, db, monkeypatch):
     await client.patch(f"/api/projects/{project['id']}", json={"key": "APX"})
-    _ids_in_turn(monkeypatch, project["apex_id"], "APEX-SAAS-202612-D0D0")
+    _ids_in_turn(monkeypatch, project["apex_id"], "APEX-SAAS-202612-ZZZ3")
     res = await client.post("/api/projects", json={"name": "two", "type": "saas", "key": "APX"})
     assert res.status_code == 409 and "APX" in res.json()["detail"]
     assert await db.fetchval("select count(*) from projects") == 1
