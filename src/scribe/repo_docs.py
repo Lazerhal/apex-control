@@ -1,0 +1,326 @@
+"""Brings the documents kept in a project's repo into APEX, by hand, in ~/repos/apex-control:
+
+    .venv/bin/python -m src.scribe.repo_docs check ~/repos/voltforge       # reads the files only
+    .venv/bin/python -m src.scribe.repo_docs diff VLF ~/repos/voltforge    # what an import takes in
+    .venv/bin/python -m src.scribe.repo_docs import VLF ~/repos/voltforge  # takes it in
+
+The repo has the same files as Scribe's folder (docs/project-overview.md and the others, in the
+format of APEX_MARKDOWN_SCHEMA.md); APEX.md is never read back. Nothing is written to the repo.
+
+An import only adds: a field APEX has no value for, a row APEX doesn't have, and a handoff newer
+than APEX's last one. What APEX already has stays, and is listed; --replace takes the file's value
+for those too. Rows the files leave out are kept, and the project's identity (its ID, type, stage
+and dates) is never changed from a file. A file whose ID is another project's is refused, and so is
+a set of files with anything doubtful in it: then nothing is imported. Section and field names are
+printed, never what is written in them.
+"""
+import asyncio
+import sys
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+from sqlalchemy import select
+
+from src.db.models import DocSyncState, Project
+from src.db.session import AsyncSessionLocal
+from src.events import emit
+from src.scribe.markdown import parse, write
+from src.scribe.schema import FILES, is_missing, load
+from src.scribe.store import TABLES, Store, zone
+from src.scribe.sync import (
+    IN_SYNC, Changes, _apply, check, compare, read_files, sync_project,
+)
+from src.scribe.validate import as_day, validate
+
+USAGE = ("Usage: python -m src.scribe.repo_docs check PATH | diff KEY PATH | "
+         "import KEY PATH [--replace]")
+IDENTITY = "project-identity"
+MANAGED = ("recommendations", "doc-sync-status")
+
+
+# ── The repo's files ──────────────────────────────────────────────
+
+def read_repo(path: Path) -> tuple[dict[str, str], list[str]]:
+    """The repo's documents: ({path: text}, why some can't be read). APEX.md is left out."""
+    if not (path / "docs").is_dir():
+        return {}, [f"{path} has no docs folder"]
+    files, unreadable = read_files(path)
+    files.pop("APEX.md", None)
+    problems = list(unreadable.values())
+    if not files and not problems:
+        problems.append("docs/ has none of the files APEX knows (docs/project-overview.md and the others)")
+    return files, problems
+
+
+@dataclass
+class Checked:
+    apex_id: str | None
+    project_type: str | None
+    stage: str | None
+    score: int | None = None
+    missing: dict[str, list[str]] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)   # the files can't be imported
+    warnings: list[str] = field(default_factory=list)
+
+
+def check_files(files: dict[str, str], today: date) -> Checked:
+    """The files on their own, as Scribe would read them."""
+    parsed = parse(files)
+    identity = parsed.data.get(IDENTITY) or {}
+    checked = Checked(parsed.apex_id, identity.get("type"), identity.get("stage"),
+                      problems=list(parsed.problems))
+    if not parsed.apex_id:
+        checked.problems.append("no file names the project's apex_id")
+    sections = load()
+    if checked.project_type not in sections[IDENTITY].fields["type"].values:
+        checked.problems.append("docs/project-overview.md doesn't give a project type APEX knows")
+        return checked
+    if checked.stage not in sections[IDENTITY].fields["stage"].values:
+        checked.problems.append("docs/project-overview.md doesn't give a stage APEX knows")
+        return checked
+    checked.problems += [f"{sections[n].title} is not for a {checked.project_type} project"
+                         for n in parsed.data if not sections[n].applies(checked.project_type)]
+    report = validate(parsed.data, checked.project_type, checked.stage, today)
+    checked.score, checked.missing = report.score, report.missing
+    for problem in report.problems:
+        (checked.warnings if problem.severity == "warning" else checked.problems).append(str(problem))
+    return checked
+
+
+# ── What an import takes in ───────────────────────────────────────
+
+@dataclass
+class Plan:
+    changes: Changes                                   # what an import stores
+    added: list[str] = field(default_factory=list)     # in words, for the owner
+    kept: list[str] = field(default_factory=list)      # APEX has its own; --replace takes the file's
+    identity: list[str] = field(default_factory=list)  # differs, and stays as APEX has it
+    problems: list[str] = field(default_factory=list)  # nothing can be imported
+
+    @property
+    def empty(self) -> bool:
+        return not self.changes
+
+
+def _from_file(new: dict, now: dict) -> dict:
+    """The file's data as an import takes it: a field marked missing clears nothing, and the rows
+    APEX has that the file leaves out stay."""
+    new = {name: {f: v for f, v in values.items() if not is_missing(v)} for name, values in new.items()}
+    for name, table in TABLES.items():
+        rows, theirs = new.get(name, {}).get(table.field), (now.get(name) or {}).get(table.field)
+        if not isinstance(rows, list) or not isinstance(theirs, list):
+            continue
+        keys = {row.get(table.key) for row in rows if isinstance(row, dict)}
+        new[name][table.field] = rows + [row for row in theirs if row.get(table.key) not in keys]
+    return new
+
+
+def _title(section: str, name: str | None = None) -> str:
+    spec = load()[section]
+    return f"{spec.title}, {spec.fields[name].title}" if name else spec.title
+
+
+async def plan_import(store: Store, files: dict[str, str], apex_id: str, project_type: str,
+                      stage: str, today: date, replace: bool = False) -> Plan:
+    parsed = parse(files)
+    plan = Plan(Changes(), problems=list(parsed.problems))
+    if parsed.apex_id != apex_id:
+        plan.problems.append(f"the files are for {parsed.apex_id or 'no project'}, "
+                             f"and this project is {apex_id}")
+    if wrong := [n for n in parsed.data if not load()[n].applies(project_type)]:
+        plan.problems += [f"{_title(n)} is not for a {project_type} project" for n in wrong]
+    if plan.problems:
+        return plan
+    now = parse(write(store.data, project_type, stage)).data
+    new = {n: v for n, v in parsed.data.items() if n not in (IDENTITY, *MANAGED)}
+    plan.identity = [_title(IDENTITY, f) for f, v in (parsed.data.get(IDENTITY) or {}).items()
+                     if f in (now.get(IDENTITY) or {}) and v != now[IDENTITY][f]]
+    # APEX's documents as they are count as what was there before: nothing is a clash
+    found = compare(now, _from_file(new, now), now, today.isoformat())
+    if found.problems:
+        plan.problems = found.problems
+        return plan
+    taken = plan.changes
+    for (section, name), value in found.fields.items():
+        if replace or is_missing((now.get(section) or {}).get(name)):
+            taken.fields[section, name] = value
+            plan.added.append(_title(section, name))
+        else:
+            plan.kept.append(_title(section, name))
+    for section, index, values in found.rows:
+        row = now[section][TABLES[section].field][index]
+        where = f"{_title(section)}, {row.get(TABLES[section].key)}"
+        if replace:
+            taken.rows.append((section, index, values))
+            plan.added.append(f"{where} (changed)")
+        else:
+            plan.kept.append(where)
+    for section, row in found.new_rows:
+        table = TABLES[section]
+        if table.prefix and row.get(table.key) and await store.has_id(section, row[table.key]):
+            plan.problems.append(f"{_title(section)}: {row[table.key]} is used by a row that APEX "
+                                 "keeps out of the files. Leave the ID empty to get the next one")
+            continue
+        taken.new_rows.append((section, row))
+        plan.added.append(f"{_title(section)}, new row {row.get(table.key) or ''}".rstrip())
+    if found.handoff:
+        theirs = as_day(found.handoff.get("last_session_date"))
+        ours = as_day((now.get("handoff") or {}).get("last_session_date"))
+        if replace or ours is None or (theirs and theirs > ours):
+            taken.handoff = found.handoff
+            plan.added.append(f"{_title('handoff')} of {theirs or today}")
+        else:
+            plan.kept.append(f"{_title('handoff')} (APEX's is as new or newer)")
+    check(taken, project_type, stage, now, today)
+    if taken.problems:
+        plan.problems += taken.problems
+        plan.changes = Changes()
+    return plan
+
+
+async def _project(session, key: str, lock: bool = False) -> Project | None:
+    query = select(Project).where(Project.key == key.upper(), Project.deleted_at.is_(None))
+    return await session.scalar(query.with_for_update(key_share=True) if lock else query)
+
+
+async def diff(key: str, files: dict[str, str], replace: bool = False) -> tuple[Plan | None, str]:
+    """(the plan, the project's ID). Saves nothing. None: there is no such project."""
+    today = datetime.now(zone()).date()
+    async with AsyncSessionLocal() as session:
+        project = await _project(session, key)
+        if project is None:
+            return None, ""
+        store = await Store(session, project).load()
+        return await plan_import(store, files, project.apex_id, project.type, project.stage,
+                                 today, replace), project.apex_id
+
+
+@dataclass
+class Imported:
+    plan: Plan | None
+    sync_status: str | None = None
+    details: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
+    refused: str | None = None
+
+
+async def import_files(key: str, files: dict[str, str], replace: bool = False) -> Imported:
+    """Syncs first, so that nothing waiting in Scribe's folder is lost, then stores the plan and
+    syncs again to write the files."""
+    async with AsyncSessionLocal() as session:
+        project = await _project(session, key)
+    if project is None:
+        return Imported(None, refused=f"there is no project {key.upper()}")
+    first = await sync_project(project.id)
+    if first is None:
+        return Imported(None, refused=f"there is no project {key.upper()}")
+    if first.status != IN_SYNC:
+        return Imported(None, first.status, first.details,
+                        refused="Scribe's folder isn't in sync: sort that out first")
+    today = datetime.now(zone()).date()
+    async with AsyncSessionLocal() as session:
+        # Locked, as a sync locks it: the scheduled sync waits
+        project = await _project(session, key, lock=True)
+        if project is None:
+            return Imported(None, refused=f"there is no project {key.upper()}")
+        store = await Store(session, project).load()
+        plan = await plan_import(store, files, project.apex_id, project.type, project.stage,
+                                 today, replace)
+        if plan.problems:
+            return Imported(plan, refused="the files can't be imported")
+        if plan.empty:
+            return Imported(plan, first.status)
+        await _apply(store, plan.changes, today)
+        project.updated_at = datetime.now(zone())
+        await session.commit()
+        project_id, apex_id = project.id, project.apex_id
+    done = await sync_project(project_id)
+    await emit("docs.imported", "scribe", module="scribe", project_id=project_id,
+               payload={"apex_id": apex_id, "changes": len(plan.added)})
+    if done is None:
+        return Imported(plan, refused="the project was deleted during the import")
+    return Imported(plan, done.status, done.details, done.written)
+
+
+# ── By hand ───────────────────────────────────────────────────────
+
+def _listed(title: str, lines: list[str]) -> list[str]:
+    return [f"{title}:", *(f"  - {line}" for line in lines)] if lines else []
+
+
+def _plan_lines(plan: Plan) -> list[str]:
+    lines = (_listed("Would take in" if plan.problems else "Takes in", plan.added)
+             + _listed("APEX has its own (kept; --replace takes the file's)", plan.kept)
+             + _listed("Identity differs (APEX's stays)", plan.identity)
+             + _listed("Can't be imported", plan.problems))
+    return lines or ["Nothing to take in: APEX has all of it."]
+
+
+def _say(lines: list[str]) -> None:
+    print("\n".join(lines))
+
+
+def run_check(path: Path) -> int:
+    files, problems = read_repo(path)
+    if not files:
+        _say(problems)
+        return 1
+    checked = check_files(files, datetime.now(zone()).date())
+    _say([f"{checked.apex_id or 'no apex_id'}: {checked.project_type or '?'}, "
+          f"{checked.stage or '?'}, {len(files)} files"
+          + (f", score {checked.score}" if checked.score is not None else ""),
+          *_listed("Missing", [f"{_title(s)}: " + ", ".join(load()[s].fields[f].title for f in fs)
+                               for s, fs in checked.missing.items()]),
+          *_listed("Problems", problems + checked.problems),
+          *_listed("Warnings", checked.warnings)])
+    return 1 if problems or checked.problems else 0
+
+
+async def run_diff(key: str, path: Path, replace: bool) -> int:
+    files, problems = read_repo(path)
+    if problems:
+        _say(problems)
+        return 1
+    plan, apex_id = await diff(key, files, replace)
+    if plan is None:
+        print(f"There is no project {key.upper()}")
+        return 1
+    _say([f"{key.upper()} ({apex_id}) from {path}", *_plan_lines(plan)])
+    return 1 if plan.problems else 0
+
+
+async def run_import(key: str, path: Path, replace: bool) -> int:
+    files, problems = read_repo(path)
+    if problems:
+        _say(problems)
+        return 1
+    result = await import_files(key, files, replace)
+    lines = [f"{key.upper()} from {path}"]
+    if result.plan:
+        lines += _plan_lines(result.plan)
+    if result.refused:
+        lines.append(f"Nothing was imported: {result.refused}.")
+    else:
+        lines.append(f"Scribe's folder: {result.sync_status}"
+                     + (f", wrote {', '.join(result.written)}" if result.written else ""))
+    lines += _listed("Sync details", result.details)
+    _say(lines)
+    return 1 if result.refused or result.sync_status != IN_SYNC else 0
+
+
+def main(argv: list[str]) -> int:
+    replace = "--replace" in argv
+    args = [a for a in argv if a != "--replace"]
+    if args[:1] == ["check"] and len(args) == 2 and not replace:
+        return run_check(Path(args[1]).expanduser())
+    if args[:1] in (["diff"], ["import"]) and len(args) == 3:
+        key, path = args[1], Path(args[2]).expanduser()
+        runner = run_diff if args[0] == "diff" else run_import
+        return asyncio.run(runner(key, path, replace))
+    print(USAGE)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
