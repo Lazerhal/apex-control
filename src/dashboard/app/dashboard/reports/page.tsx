@@ -76,8 +76,9 @@ function TaskRow({ task, when }: { task: ReportTask; when?: string | null }) {
   );
 }
 
-function Capped({ shown }: { shown: number }) {
-  return shown >= LIST_LIMIT ? <Muted>The {LIST_LIMIT} newest are shown.</Muted> : null;
+// Said under a list the API cut to LIST_LIMIT, from the whole count it gave
+function Capped({ shown, total, what }: { shown: number; total: number; what: string }) {
+  return total > shown ? <div><Muted>The {shown} newest of {total} {what} are shown.</Muted></div> : null;
 }
 
 const smallButton = {
@@ -175,8 +176,9 @@ export default function ReportsPage() {
                   <Muted>{ago(c.finished_at)}</Muted>
                 </Row>
               ))}
+              <Capped shown={r.shipped.forge_merged.length} total={r.shipped.forge_merged_count} what="Forge merges" />
               {r.shipped.tasks_done.map(t => <TaskRow key={t.id} task={t} when={t.completed_at} />)}
-              <Capped shown={r.shipped.tasks_done.length} />
+              <Capped shown={r.shipped.tasks_done.length} total={r.shipped.tasks_done_count} what="tasks done" />
             </Section>
 
             <Section title="Stuck now" empty={stuckCount(r) === 0 && 'Nothing stuck.'}>

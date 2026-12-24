@@ -8,9 +8,9 @@ import {
   type ScoutReport,
   type ScoutReportDetail,
   type Waiting,
+  answerCandidates,
   answerParts,
   filterReports,
-  findAnswer,
   mayStillFinish,
   projectLabel,
   providerLabel,
@@ -153,38 +153,57 @@ export default function ScoutPage() {
     }
   };
 
+  // Shows one report from a list of every project's newest reports, open: the filters on
+  // screen may hide it, so they are cleared, and a load still in flight is dropped
+  const showReport = (list: ScoutReport[], id: string, sensitive: boolean) => {
+    latestLoad.current += 1;
+    setProject('all');
+    setSearch('');
+    setLimit(PAGE);
+    setReports(list);
+    setLoadError(null);
+    if (sensitive) setRevealed(prev => new Set(prev).add(id));
+    setOpen(null);
+    openReport(id);
+  };
+
+  const newestReports = (): Promise<ScoutReport[]> =>
+    apiFetch(`/api/scout/reports${reportsQuery({ limit: PAGE })}`);
+
   // While a lost answer may still be stored, look for it now and then
-  const loadRef = useRef(load);
-  useEffect(() => { loadRef.current = load; }, [load]);
   useEffect(() => {
     if (!waiting) return;
+    let checking = false;
     const timer = setInterval(async () => {
+      if (checking) return;
       if (Date.now() - waiting.since > POLL_FOR_MS) {
         setWaiting(null);
         setAskError('Scout has not stored an answer yet. It may have failed; try asking again.');
         return;
       }
-      // The newest reports of every project: the filters on screen may hide the one asked
-      let newest: ScoutReport[] = [];
+      checking = true;
       try {
-        newest = await apiFetch(`/api/scout/reports${reportsQuery({ limit: PAGE })}`);
+        const newest = await newestReports();
+        for (const candidate of answerCandidates(newest, waiting)) {
+          if (candidate.sensitive) {
+            // Its question is only in the report itself: another private question asked
+            // meanwhile is never taken for this one
+            const detail: ScoutReportDetail = await apiFetch(reportPath(candidate.id));
+            if (detail.question !== waiting.question) continue;
+            setDetails(prev => ({ ...prev, [detail.id]: detail }));
+          }
+          setWaiting(null);
+          showReport(newest, candidate.id, candidate.sensitive);
+          break;
+        }
       } catch (e) {
         console.error(e);
-        return;
-      }
-      const found = findAnswer(newest, waiting);
-      if (found) {
-        setWaiting(null);
-        // Filters off, so the answer is in the list that opens it
-        setProject('all');
-        setSearch('');
-        if (found.sensitive) setRevealed(prev => new Set(prev).add(found.id));
-        setOpen(null);
-        openReport(found.id);
+      } finally {
+        checking = false;
       }
     }, POLL_MS);
     return () => clearInterval(timer);
-    // openReport reads state; the poll only needs the waiting question
+    // showReport and openReport read state; the poll only needs the waiting question
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waiting]);
 
@@ -198,7 +217,7 @@ export default function ScoutPage() {
     // The reports already there, so an older answer to the same question is never taken for this one
     let known: string[] = [];
     try {
-      known = (await apiFetch(`/api/scout/reports${reportsQuery({ limit: PAGE })}`) as ScoutReport[]).map(r => r.id);
+      known = (await newestReports()).map(r => r.id);
     } catch (e) {
       console.error(e);
     }
@@ -208,9 +227,13 @@ export default function ScoutPage() {
         body: JSON.stringify({ question: text, project: askProject || null, sensitive: privateQuestion }),
       });
       setQuestion('');
-      await load();
-      setOpen(null);
-      openReport(res.id);
+      let newest: ScoutReport[] = [];
+      try {
+        newest = await newestReports();
+      } catch (e) {
+        console.error(e);
+      }
+      showReport(newest.length ? newest : reports, res.id, privateQuestion);
     } catch (e) {
       console.error(e);
       const status = e instanceof ApiError ? e.status : null;

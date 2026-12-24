@@ -77,14 +77,15 @@ export type Waiting = { question: string; sensitive: boolean; since: number; kno
 // How far the API's clock may run behind the browser's
 export const CLOCK_SKEW_MS = 5_000;
 
-// The stored report that answers it: new since it was sent, and the same question. A private
-// report's question is not in the list, so a new private report is taken as the one.
-export function findAnswer(reports: ScoutReport[], waiting: Waiting): ScoutReport | null {
-  return reports.find(r =>
+// The stored reports that may answer it, newest first: new since it was sent, as private as it
+// was, and the same question. A private report's question is not in the list, so each new
+// private report is a candidate, and the page checks its question in the report itself.
+export function answerCandidates(reports: ScoutReport[], waiting: Waiting): ScoutReport[] {
+  return reports.filter(r =>
     !waiting.known.includes(r.id)
     && Date.parse(r.created_at) >= waiting.since - CLOCK_SKEW_MS
     && r.sensitive === waiting.sensitive
-    && (r.sensitive || r.question === waiting.question)) ?? null;
+    && (r.sensitive || r.question === waiting.question));
 }
 
 // The parts of an answer, with each [n] that names a source made a reference to it, so the page
