@@ -159,6 +159,7 @@ export default function ScoutPage() {
     if (details[id]) return;
     try {
       const detail: ScoutReportDetail = await apiFetch(reportPath(id));
+      if (token !== detailRequest.current) return;
       setDetails(prev => ({ ...prev, [id]: detail }));
     } catch (e) {
       console.error(e);
