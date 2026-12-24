@@ -146,22 +146,23 @@ export default function ScoutPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  // The report whose detail was asked for last: an answer to an earlier request, even an
-  // error, never shows over it
-  const wantedDetail = useRef<string | null>(null);
-  const openReport = async (id: string) => {
-    if (open === id) { setOpen(null); wantedDetail.current = null; setDetailError(null); return; }
+  // A token for the newest detail request: closing or hiding a report, or opening another,
+  // makes every earlier request's answer, even an error, change nothing on screen
+  const detailRequest = useRef(0);
+  const closeReport = () => { detailRequest.current += 1; setOpen(null); setDetailError(null); };
+  // again: open it even when it is the one already open (showReport after a new answer)
+  const openReport = async (id: string, again = false) => {
+    if (open === id && !again) { closeReport(); return; }
+    const token = ++detailRequest.current;
     setOpen(id);
     setDetailError(null);
-    wantedDetail.current = id;
     if (details[id]) return;
     try {
       const detail: ScoutReportDetail = await apiFetch(reportPath(id));
       setDetails(prev => ({ ...prev, [id]: detail }));
-      if (wantedDetail.current === id) setDetailError(null);
     } catch (e) {
       console.error(e);
-      if (wantedDetail.current !== id) return;
+      if (token !== detailRequest.current) return;
       setDetailError(e instanceof ApiError && e.status === 404 ? 'That report is gone.' : 'Could not load the report.');
     }
   };
@@ -176,8 +177,8 @@ export default function ScoutPage() {
     setReports(list);
     setLoadError(null);
     if (sensitive) setRevealed(prev => new Set(prev).add(id));
-    setOpen(null);
-    openReport(id);
+    closeReport();
+    openReport(id, true);
   };
 
   const newestReports = (): Promise<ScoutReport[]> =>
@@ -416,7 +417,7 @@ export default function ScoutPage() {
                         if (open !== r.id) openReport(r.id);
                       } else {
                         setRevealed(prev => { const next = new Set(prev); next.delete(r.id); return next; });
-                        if (open === r.id) setOpen(null);
+                        if (open === r.id) closeReport();
                       }
                     }}>{hidden ? 'Show' : 'Hide'}</button>
                   )}

@@ -230,8 +230,12 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
             continue
         if gh.ci == "failure":
             ci_failing.append(_ref(p))
+        # Only a read that has succeeded at least once holds data: a project whose first read
+        # failed never hides another project's good read of the same repo
+        if gh.ok_at is None:
+            continue
         repo = (gh.repo or "").lower()
-        if repo not in repo_reads or (gh.ok_at or until) > (repo_reads[repo][0].ok_at or until):
+        if repo not in repo_reads or gh.ok_at > repo_reads[repo][0].ok_at:
             repo_reads[repo] = (gh, p)
     for gh, p in repo_reads.values():
         # The ingestor keeps the newest PRs only: an older idle one may not be among them

@@ -134,7 +134,9 @@ export function headline(report: Report): string {
   const parts = [plural(done, 'task') + ' done'];
   if (merged) parts.push(plural(merged, 'Forge change') + ' merged');
   const stuck = stuckCount(report);
-  parts.push(stuck ? plural(stuck, 'thing') + ' stuck' : 'nothing stuck');
+  // With some repos' PRs not all read, none stuck is only none found
+  parts.push(stuck ? plural(stuck, 'thing') + ' stuck'
+    : report.stuck.stale_prs_partial ? 'nothing stuck found (idle PRs may be missing)' : 'nothing stuck');
   const attention = report.projects.filter(p => p.health === 'attention').length;
   if (attention) parts.push(plural(attention, 'project') + ' need' + (attention === 1 ? 's' : '') + ' attention');
   return `${span}: ${parts.join(', ')}.`;

@@ -50,6 +50,9 @@ describe('matches the API', () => {
 describe('headline', () => {
   test('a quiet day', () => {
     assert.equal(reports.headline(empty()), 'In the last day: 0 tasks done, nothing stuck.');
+    const partial = empty();
+    partial.stuck.stale_prs_partial = true;
+    assert.equal(reports.headline(partial), 'In the last day: 0 tasks done, nothing stuck found (idle PRs may be missing).');
   });
 
   test('a busy week', () => {

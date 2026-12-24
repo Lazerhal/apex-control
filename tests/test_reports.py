@@ -127,6 +127,15 @@ async def test_commits_count_each_repo_once_and_only_the_current_repo(client, db
     assert (week["shipped"]["commits_7d"], week["shipped"]["commits_7d_capped"]) == (3, False)
 
 
+async def test_a_failed_first_read_never_hides_a_good_read_of_the_same_repo(client, db):
+    apx = await new_project(client, "apex", "APX", github_repo="https://github.com/o/r")
+    two = await new_project(client, "same repo", "TWO", github_repo="https://github.com/o/r")
+    await repo(db, apx, commits=3)
+    await repo(db, two, commits=None, error="boom", ok_minutes=None)  # never read yet
+    week = await report(client, "week")
+    assert week["shipped"]["commits_7d"] == 3
+
+
 async def test_a_full_page_of_commits_is_a_lower_bound(client, db):
     apx = await new_project(client, "apex", "APX", github_repo="https://github.com/o/r")
     await repo(db, apx, commits=100)
