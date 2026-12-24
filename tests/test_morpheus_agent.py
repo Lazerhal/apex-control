@@ -202,11 +202,26 @@ def test_two_plans_with_one_name_keep_their_names_whatever_the_order():
         == ["balanced", "balanced_9a1d7f3e"]
 
 
-def test_past_twenty_plans_the_one_in_use_goes_first():
-    plans = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
-    plans[24] = sleep_timers.Plan("Plan 24", 900, 0, active=True)
-    found = dict(sleep_timers.readings(plans))
-    assert found["power.plan.plan_24.sleep_ac_min"] == 15.0
+def test_past_twenty_plans_every_one_that_would_sleep_goes_first_then_the_one_in_use():
+    plans = [sleep_timers.Plan(f"Plan {n}", 0, 0) for n in range(25)]
+    plans[0] = sleep_timers.Plan("Plan 0", 0, 0, active=True)  # in use, never sleeps
+    for n in range(5, 25):
+        plans[n] = sleep_timers.Plan(f"Plan {n}", 600, 0)  # 20 that would sleep
+    sent = {name.split(".")[2] for name, _ in sleep_timers.readings(plans)}
+    assert sent == {f"plan_{n}" for n in range(5, 25)}  # all 20; the one in use has no room
+    assert "aren't sent" not in sleep_timers.problems(plans)
+    plans[5] = sleep_timers.Plan("Plan 5", 0, 0)  # 19 would sleep: the one in use gets the room
+    sent = {name.split(".")[2] for name, _ in sleep_timers.readings(plans)}
+    assert "plan_0" in sent and len(sent) == 20
+
+
+def test_a_made_name_never_takes_another_plan_s_own():
+    plans = [sleep_timers.Plan("Balanced", 0, 0, guid="11111111-0000-4000-8000-000000000000"),
+             sleep_timers.Plan("Balanced", 600, 0, guid="9a1d7f3e-0000-4000-8000-000000000000"),
+             sleep_timers.Plan("Balanced 9a1d7f3e", 0, 0, guid="22222222-0000-4000-8000-000000000000")]
+    made = sleep_timers.names(plans)
+    assert len(set(made)) == 3 and made[2] == "balanced_9a1d7f3e" and made[0] == "balanced"
+    assert made[1].startswith("balanced_9a1d7f3e_")
 
 
 def test_two_plans_with_one_name_stay_two():
@@ -239,15 +254,15 @@ def test_past_twenty_plans_the_ones_that_would_sleep_are_sent_first_and_it_says_
     found = dict(sleep_timers.readings(plans))
     assert len(found) == 2 * sleep_timers.MAX_PLANS
     assert found["power.plan.plan_25.sleep_ac_min"] == 10.0
-    assert "30 power plans" in sleep_timers.too_many(plans)
-    assert "aren't sent" not in sleep_timers.too_many(plans)
-    assert sleep_timers.too_many(plans[:20]) is None and sleep_timers.too_many(None) is None
+    assert "30 power plans" in sleep_timers.problems(plans)
+    assert "aren't sent" not in sleep_timers.problems(plans)
+    assert sleep_timers.problems(plans[:20]) is None and sleep_timers.problems(None) is None
 
 
 def test_more_plans_that_would_sleep_than_are_sent_is_said():
     plans = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
     assert len(sleep_timers.readings(plans)) == 2 * sleep_timers.MAX_PLANS
-    assert "25 would let it sleep, so 5 of those aren't sent" in sleep_timers.too_many(plans)
+    assert "5 of the 25 that would let it sleep aren't sent" in sleep_timers.problems(plans)
 
 
 class FakePowrprof:
@@ -301,9 +316,26 @@ def test_the_plans_are_read_through_powrprof():
     assert [(p.name, p.sleep_ac_s, p.hibernate_ac_s, p.active) for p in plans] == [
         ("Balanced", 0, 0, False), ("Power saver", 1800, None, True)]
     assert plans[0].guid.startswith("00000001-") and plans[1].guid.startswith("00000002-")
-    assert plans.complete and sleep_timers.too_many(plans) is None and fake.freed
+    assert plans.complete and sleep_timers.problems(plans) is None and fake.freed
     # Windows that won't say which plan is in use: read all the same
     assert not any(p.active for p in sleep_timers.read(FakePowrprof([("Balanced", 0, 0)])))
+
+
+def test_one_timer_windows_won_t_give_keeps_none_of_the_others_back():
+    fake = FakePowrprof([("Balanced", 0, 0), ("Power saver", 1800, 0)])
+    real = fake.PowerReadACValueIndex
+
+    def flaky(root, scheme, subgroup, setting, value):
+        if scheme._obj.Data1 == 1 and bytes(setting._obj) == uuid.UUID(
+                sleep_timers.HIBERNATE_AFTER).bytes_le:
+            return 5  # access denied, on Balanced's hibernate timer only
+        return real(root, scheme, subgroup, setting, value)
+    fake.PowerReadACValueIndex = flaky
+    plans = sleep_timers.read(fake)
+    assert dict(sleep_timers.readings(plans)) == {
+        "power.plan.balanced.sleep_ac_min": 0.0, "power.plan.power_saver.sleep_ac_min": 30.0,
+        "power.plan.power_saver.hibernate_ac_min": 0.0}
+    assert "Balanced's hibernate timer" in sleep_timers.problems(plans)
 
 
 def test_a_powrprof_error_is_a_problem_not_a_crash():
@@ -315,16 +347,16 @@ def test_past_the_read_limit_the_list_is_reported_incomplete(monkeypatch):
     monkeypatch.setattr(sleep_timers, "MAX_LISTED", 3)
     plans = sleep_timers.read(FakePowrprof([(f"Plan {n}", 0, 0) for n in range(5)]))
     assert len(plans) == 3 and not plans.complete
-    assert "more than 3 power plans" in sleep_timers.too_many(plans)
+    assert "more than 3 power plans" in sleep_timers.problems(plans)
     exact = sleep_timers.read(FakePowrprof([(f"Plan {n}", 0, 0) for n in range(3)]))
     assert len(exact) == 3 and exact.complete
 
 
 def test_a_list_windows_didn_t_finish_is_said():
     plans = sleep_timers.Plans([sleep_timers.Plan("Balanced", 0, 0)])
-    assert sleep_timers.too_many(plans) is None
+    assert sleep_timers.problems(plans) is None
     plans.complete = False
-    assert "more than 1000 power plans" in sleep_timers.too_many(plans)
+    assert "more than 1000 power plans" in sleep_timers.problems(plans)
 
 
 def test_the_ups_readings_keep_their_room(cfg, monkeypatch):

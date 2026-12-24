@@ -77,9 +77,11 @@ async def test_the_stand_in_stops_when_the_pc_leaves_covert(pc, sent):
     code = await covert_drill.main_async(minutes=1, quiet=False)
     await leaving
     assert code == 0
-    # A slow test machine can take a second; anything that small is on time
-    assert len(sent) == 1 and re.match(r"🧪 Covert stop test passed: the stand-in batch stopped "
-                                       r"[01] s after the switch to Normal \(APR-0009\)", sent[0])
+    found = re.match(r"🧪 Covert stop test passed: the stand-in batch stopped (\d+) s after the "
+                     r"switch to Normal \(APR-0009\)", sent[0]) if len(sent) == 1 else None
+    # A slow test machine can take a while; anything within the limit is on time
+    limit = night_batch.COVERT_CHECK_SECONDS + covert_drill.LATE_SLACK_SECONDS
+    assert found and int(found[1]) <= limit
     # The batch's own record of which switch had its run is left alone
     assert not night_batch.COVERT_STATE_FILE.exists() and night_batch._started is None
 

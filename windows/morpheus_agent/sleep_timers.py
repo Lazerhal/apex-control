@@ -86,21 +86,35 @@ def names(plans: list[Plan]) -> list[str]:
         else:
             for n, i in enumerate(same[1:], start=2):
                 out[i] = f"{base}_{n}"
+    # A made name can match another plan's own ("Balanced 9a1d7f3e"): the made one moves on
+    taken = set(bases)
+    seen: set[str] = set()
+    for i, name in enumerate(out):
+        if name in seen or (name != bases[i] and name in taken - {bases[i]}):
+            n, stem = 2, name
+            while f"{stem}_{n}" in seen or f"{stem}_{n}" in taken:
+                n += 1
+            name = out[i] = f"{stem}_{n}"
+        seen.add(name)
     return out
 
 
+def chosen(plans: list[Plan]) -> list[tuple[str, Plan]]:
+    """The plans sent, with their names: all of them up to MAX_PLANS; past it, every plan that
+    would let the PC sleep first, then the plan in use, then the rest."""
+    named = list(zip(names(plans), plans))
+    if len(named) <= MAX_PLANS:
+        return named
+    return sorted(named, key=lambda x: (not would_sleep(x[1]), not x[1].active))[:MAX_PLANS]
+
+
 def readings(plans: list[Plan] | None) -> list[tuple[str, float]]:
-    """Two readings a plan, in minutes (0 never), named as names() says. A timer the plan
-    doesn't have is left out. Past MAX_PLANS (see too_many), the plan in use goes first, then
-    the plans that would let the PC sleep, so the cut never hides the one that can put it to
-    sleep now."""
+    """Two readings a plan, in minutes (0 never), for the plans chosen() picks. A timer the
+    plan doesn't have, or that Windows wouldn't give, is left out (problems says which)."""
     if not plans:
         return []
-    named = list(zip(names(plans), plans))
-    if len(named) > MAX_PLANS:
-        named = sorted(named, key=lambda x: (not x[1].active, not would_sleep(x[1])))[:MAX_PLANS]
     out = []
-    for name, plan in named:
+    for name, plan in chosen(plans):
         for kind, seconds in (("sleep", plan.sleep_ac_s), ("hibernate", plan.hibernate_ac_s)):
             if (value := minutes(seconds)) is not None:
                 out.append((f"power.plan.{name}.{kind}_ac_min", value))
@@ -108,28 +122,33 @@ def readings(plans: list[Plan] | None) -> list[tuple[str, float]]:
 
 
 class Plans(list):
-    """read()'s answer: the plans, and whether Windows' list was read to its end."""
+    """read()'s answer: the plans, whether Windows' list was read to its end, and the timers
+    Windows wouldn't give."""
     complete = True
 
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.unreadable: list[str] = []
 
-def too_many(plans: list[Plan] | None) -> str | None:
-    """The problem to report when not every plan's timers are read and sent, else None."""
+
+def problems(plans: list[Plan] | None) -> str | None:
+    """What to report when not every plan's timers are read and sent, else None."""
     if not plans:
         return None
-    problems = []
+    found = list(getattr(plans, "unreadable", []))
     if not getattr(plans, "complete", True):
-        problems.append(f"Windows lists more than {MAX_LISTED} power plans and the rest weren't "
-                        f"read, so a plan that lets the PC sleep may be missed")
+        found.append(f"Windows lists more than {MAX_LISTED} power plans and the rest weren't "
+                     f"read, so a plan that lets the PC sleep may be missed")
     if len(plans) > MAX_PLANS:
         sleepy = sum(would_sleep(plan) for plan in plans)
-        problems.append(
-            f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (the one in use "
-            f"first, then every one that would let the PC sleep)"
-            + (f", and {sleepy} would let it sleep, so {sleepy - MAX_PLANS} of those aren't sent"
-               if sleepy > MAX_PLANS else ""))
-    if not problems:
-        return None
-    return "; ".join(problems) + ". Delete the plans you don't use"
+        missed = sleepy - sum(would_sleep(plan) for _, plan in chosen(plans))
+        found.append(
+            f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (every one that "
+            f"would let the PC sleep first, then the one in use)"
+            + (f", and {missed} of the {sleepy} that would let it sleep aren't sent"
+               if missed else "")
+            + ". Delete the plans you don't use")
+    return "; ".join(found) or None
 
 
 # ── Reading them on Windows ───────────────────────────────────────
@@ -202,14 +221,22 @@ def read(powrprof=None) -> list[Plan] | None:
             plans.complete = True
             break
         if index == MAX_LISTED:
-            break  # one more than the limit is there: not read, and reported (too_many)
+            break  # one more than the limit is there: not read, and reported (problems)
         if err != ERROR_SUCCESS:
             raise SleepReadError(f"Windows did not list its power plans (PowerEnumerate error "
                                  f"{err})")
         guid = str(uuid.UUID(bytes_le=bytes(scheme)))
-        plans.append(Plan(_name(powrprof, scheme), _timer(powrprof, scheme, SLEEP_AFTER),
-                          _timer(powrprof, scheme, HIBERNATE_AFTER), guid=guid,
-                          active=guid == active))
+        name = _name(powrprof, scheme)
+        timers = []
+        for kind, setting in (("sleep", SLEEP_AFTER), ("hibernate", HIBERNATE_AFTER)):
+            try:
+                timers.append(_timer(powrprof, scheme, setting))
+            except SleepReadError as e:
+                # One timer Windows won't give never keeps the others back: it is left out
+                # and reported (problems)
+                timers.append(None)
+                plans.unreadable.append(f"{name}'s {kind} timer: {e}")
+        plans.append(Plan(name, *timers, guid=guid, active=guid == active))
     if not plans:
         raise SleepReadError("Windows listed no power plans")
     return plans

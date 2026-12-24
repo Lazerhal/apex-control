@@ -71,7 +71,7 @@ class Agent:
             # The never-sleep guard: every power plan's sleep and hibernate timers
             plans = self.read_sleep()
             timers = sleep_timers.readings(plans)
-            if problem := sleep_timers.too_many(plans):
+            if problem := sleep_timers.problems(plans):
                 problems.append(problem)
         except sleep_timers.SleepReadError as e:
             problems.append(str(e))
