@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import unicodedata
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
@@ -62,6 +63,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/summary <KEY> — last handoff, documents score and open tasks\n"
         "/missing <KEY> — what the project's documents still lack\n"
         "/idea <title> | <description> — log an idea\n"
+        "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
+        "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
+        "/weekly [days] — what happened in the last 7 days\n"
         "/costs — costs and income, last 30 days\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
@@ -1385,6 +1389,243 @@ async def cmd_summary(project: dict, text: str) -> str:
     return "\n".join([*lines, "", *open_task_lines(tasks)])
 
 
+# ── /recommend, /weekly and /build ────────────────────────────────
+
+RECOMMEND_USAGE = ("Usage:\n/recommend — the open findings of every live project, most severe first\n"
+                   "/recommend <KEY> — one project's open findings, e.g. /recommend GGD\n"
+                   "/recommend <ref> <status> — mark a finding: reviewed, accepted, in-progress, "
+                   "done, rejected or new, e.g. /recommend 3fa2c1 accepted")
+FINDING_STATUSES = ("new", "reviewed", "accepted", "rejected", "in-progress", "done")
+FINDINGS_SHOWN = 10
+FINDINGS_SEARCHED = 500  # the API's most in one answer
+NO_FINDINGS_YET = ("Oracle's daily findings engine comes in Stage 5, so until then this list "
+                   "only holds findings added some other way.")
+WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
+                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14")
+WEEKLY_MAX_DAYS = 31
+BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
+               "/build <ref> — draft a build spec for an idea (you approve it first), or show its "
+               "spec once it's ready, e.g. /build 3fa2c1")
+IDEAS_SHOWN = 10
+REF_MIN_CHARS = 4
+SPEC_READY = "spec_ready"
+SCAFFOLD_LATER = ("Scaffolding a repo from the spec (L3, with a confirm code) comes with the idea "
+                  "pipeline in Stage 6.")
+
+
+def short_ref(item_id: str) -> str:
+    """The short reference Austin shows for a finding or an idea: the first 6 characters of its
+    id (src/idea_build.py ref)."""
+    return str(item_id).replace("-", "")[:6]
+
+
+def by_ref(items: list[dict], ref: str, what: str) -> dict:
+    """The one item whose id starts with ref (dashes and case ignored)."""
+    wanted = ref.replace("-", "").lower()
+    if len(wanted) < REF_MIN_CHARS or not re.fullmatch(r"[0-9a-f]+", wanted):
+        raise ApiProblem(f"{one_line(ref, 40)} is not a {what} ref: use the 6 characters shown "
+                         f"in the list (at least {REF_MIN_CHARS}).")
+    found = [item for item in items if str(item["id"]).replace("-", "").startswith(wanted)]
+    if not found:
+        raise ApiProblem(f"No {what} {wanted}.")
+    if len(found) > 1:
+        raise ApiProblem(f"More than one {what} starts with {wanted}: give more of its id.")
+    return found[0]
+
+
+def finding_lines(findings: list[dict], title: str) -> list[str]:
+    if not findings:
+        return [f"{title}: none.", NO_FINDINGS_YET]
+    more = "+" if len(findings) >= FINDINGS_SEARCHED else ""
+    # The API sends them most severe first already; sorted here too, so the order never depends
+    # on it (stable: newest first within a severity, as the API has them)
+    rank = {name: n for n, name in enumerate(("critical", "high", "medium", "low"))}
+    findings = sorted(findings, key=lambda f: rank.get(f["severity"], len(rank)))
+    lines = [f"{title} ({len(findings)}{more}):"]
+    for f in findings[:FINDINGS_SHOWN]:
+        key = f["project"].get("key") or one_line(f["project"].get("name"), 30)
+        lines.append(f"\n{short_ref(f['id'])} [{f['severity']}, {f['status'] or 'new'}] {key}: "
+                     f"{one_line(f['title'])}")
+        if f.get("suggested_action"):
+            lines.append(f"Do: {one_line(f['suggested_action'], 200)}")
+    if len(findings) > FINDINGS_SHOWN:
+        lines.append(f"\n… and {len(findings) - FINDINGS_SHOWN} more on the Findings page")
+    lines.append("\nMark one: /recommend <ref> accepted (or reviewed, in-progress, done, rejected)")
+    return lines
+
+
+@owner_only
+async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Oracle's findings (L1: APEX recommends, Hunter acts). Marking one only records what he
+    decided; APEX does nothing with it."""
+    message = update.effective_message
+    words = (message.text or "").split()
+    try:
+        if len(words) == 1:
+            findings = await api_json("GET", "/api/findings", "fetch the findings",
+                                      params={"limit": FINDINGS_SEARCHED})
+            reply = "\n".join(finding_lines(findings, "Open findings"))
+        elif len(words) == 2:
+            key = words[1].upper()
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key):
+                raise ApiProblem(RECOMMEND_USAGE)
+            project = await find_project(key)
+            findings = await api_json("GET", "/api/findings", "fetch the findings",
+                                      params={"project": key, "limit": FINDINGS_SEARCHED})
+            reply = "\n".join(finding_lines(findings, f"Open findings for {project['name']}"))
+        elif len(words) == 3:
+            status = words[2].lower().replace("_", "-")
+            if status not in FINDING_STATUSES:
+                raise ApiProblem(RECOMMEND_USAGE)
+            if is_edit(update):
+                raise ApiProblem(NOT_DECIDED_ON_EDIT)
+            wanted = words[1].replace("-", "").lower()
+            if re.fullmatch(r"[0-9a-f]{32}", wanted):
+                # A full id, e.g. from the Findings page: marked directly, however many there are
+                finding_id = str(uuid.UUID(wanted))
+            else:
+                findings = await api_json("GET", "/api/findings", "fetch the findings",
+                                          params={"include_closed": "true",
+                                                  "limit": FINDINGS_SEARCHED})
+                if len(findings) >= FINDINGS_SEARCHED:
+                    raise ApiProblem(f"There are {FINDINGS_SEARCHED}+ findings, so a short ref may "
+                                     "match the wrong one: mark it on the Findings page, or send "
+                                     "its full id (/recommend <id> <status>).")
+                finding_id = by_ref(findings, words[1], "finding")["id"]
+            done = await api_json("PATCH", f"/api/findings/{finding_id}", "mark the finding",
+                                  json={"status": status})
+            reply = f"{short_ref(done['id'])} marked {done['status']}: {one_line(done['title'])}"
+        else:
+            reply = RECOMMEND_USAGE
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
+def plural(n: int, word: str, many: str | None = None) -> str:
+    return f"{n} {word if n == 1 else many or word + 's'}"
+
+
+def weekly_project_line(p: dict) -> str:
+    parts = [f"{p[name]} {one if p[name] == 1 else many}" for name, one, many in (
+        ("tasks_done", "task done", "tasks done"), ("tasks_added", "task added", "tasks added"),
+        ("notes", "note", "notes"), ("handoffs", "handoff", "handoffs"),
+        ("findings_new", "new finding", "new findings")) if p[name]]
+    forge = [f"{p[name]} {word}" for name, word in (
+        ("changes_opened", "opened"), ("changes_merged", "merged"), ("changes_failed", "failed"))
+        if p[name]]
+    if forge:
+        parts.append("Forge " + ", ".join(forge))
+    name = one_line(p["name"], 40) + (f" ({p['key']})" if p["key"] else "")
+    return f"{name}: " + ", ".join(parts)
+
+
+def weekly_reply(week: dict) -> str:
+    zone = local_zone()
+    since = datetime.fromisoformat(week["since"]).astimezone(zone)
+    until = datetime.fromisoformat(week["until"]).astimezone(zone)
+    lines = [f"Last {plural(week['days'], 'day')} ({since.strftime('%b')} {since.day} – "
+             f"{until.strftime('%b')} {until.day})"]
+    if week["projects"]:
+        for p in week["projects"]:
+            lines.append("\n" + weekly_project_line(p))
+            lines += [f"✓ {t['apex_task_id'] or '-'} {one_line(t['title'], 80)}"
+                      for t in p["tasks_done_titles"]]
+            if p["tasks_done"] > len(p["tasks_done_titles"]):
+                lines.append(f"… and {p['tasks_done'] - len(p['tasks_done_titles'])} more done")
+    else:
+        lines.append("\nNothing changed in any project.")
+    a = week["approvals"]
+    lines += ["", f"Ideas logged: {week['ideas_logged']}",
+              f"Approvals: {a['approved']} approved by you, {a['automatic']} automatic, "
+              f"{a['rejected']} rejected, {a['expired']} expired",
+              f"Model calls: {week['model_calls']} ({week['model_calls_failed']} failed), "
+              f"${week['model_cost_usd']:.2f} spent"
+              + (f", ${week['model_plan_usd']:.2f} list price on a plan"
+                 if week.get("model_plan_usd") else "")]
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    words = (message.text or "").split()
+    if len(words) > 2 or (len(words) == 2 and not (
+            re.fullmatch(r"[0-9]{1,2}", words[1]) and 1 <= int(words[1]) <= WEEKLY_MAX_DAYS)):
+        await message.reply_text(WEEKLY_USAGE)
+        return
+    days = int(words[1]) if len(words) == 2 else 7
+    try:
+        reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week",
+                                            params={"days": days}))
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
+def idea_list(ideas: list[dict]) -> str:
+    if not ideas:
+        return "No ideas yet. Log one with /idea <title> | <description>"
+    lines = [f"Ideas ({len(ideas)}), newest first:"]
+    for idea in ideas[:IDEAS_SHOWN]:
+        score = f", {idea['score_total']}/100" if idea.get("score_total") is not None else ""
+        lines.append(f"{short_ref(idea['id'])} [{idea['status']}{score}] {one_line(idea['title'])}")
+    if len(ideas) > IDEAS_SHOWN:
+        lines.append(f"… and {len(ideas) - IDEAS_SHOWN} more on the Ideas page")
+    lines.append("\n/build <ref> drafts a build spec for one (you approve it first)")
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The idea pipeline's first step: a build spec (idea.to_spec, L2), see src/idea_build.py."""
+    message = update.effective_message
+    words = (message.text or "").split()
+    try:
+        if len(words) > 2:
+            raise ApiProblem(BUILD_USAGE)
+        ideas = await api_json("GET", "/api/ideas", "fetch the ideas")
+        if len(words) == 1:
+            reply = idea_list(ideas)
+        else:
+            idea = by_ref(ideas, words[1], "idea")
+            ref = short_ref(idea["id"])
+            if idea["status"] == SPEC_READY:
+                # The list leaves the spec out: it can be long
+                idea = await api_json("GET", f"/api/ideas/{idea['id']}", "fetch the idea")
+            if idea["status"] == SPEC_READY and idea.get("structured_description"):
+                reply = (f"Build spec for {one_line(idea['title'])} ({ref})\n\n"
+                         f"{idea['structured_description'].strip()}\n\n{SCAFFOLD_LATER}")
+            elif is_edit(update):
+                reply = NOT_ADDED_AGAIN
+            else:
+                # Austin's own key, when set, files it as Hunter's own request
+                filed = await api_json("POST", f"/api/ideas/{idea['id']}/build",
+                                       "ask for the spec",
+                                       owner=bool(settings.apex_owner_bot_key))
+                if filed["level"] == "L1":
+                    reply = (f"{filed['key']} filed, but idea.to_spec is at L1 (suggest only) "
+                             "after a failure or a correction, so APEX won't draft the spec. "
+                             "/promote idea.to_spec moves it back to L2; then /build again.")
+                elif filed["status"] == "approved":
+                    reply = (f"{filed['key']} approved automatically ({filed['level']}): the local "
+                             f"model drafts the spec for {one_line(idea['title'])}, and I tell "
+                             "you when it's ready.")
+                else:
+                    how = (f"/approve {filed['key']}, then /confirm {filed['key']} <code> within "
+                           "60 seconds" if filed["level"] == "L3" else f"/approve {filed['key']}")
+                    reply = (f"{filed['key']} filed ({filed['level']}): draft a build spec for "
+                             f"{one_line(idea['title'])}.\nApprove it with {how}; "
+                             "the local model on this PC then drafts it, and I tell you when "
+                             "it's ready.")
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
 # ── Scout ─────────────────────────────────────────────────────────
 
 SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
@@ -2361,6 +2602,9 @@ COMMANDS = {
     "task": (cmd_task, True),
     "missing": (cmd_missing, True),
     "summary": (cmd_summary, True),
+    "recommend": (cmd_recommend, True),
+    "weekly": (cmd_weekly, True),
+    "build": (cmd_build, True),
     "approvals": (cmd_approvals, True),
     "approve": (cmd_approve, True),
     "reject": (cmd_reject, True),
