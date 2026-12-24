@@ -94,6 +94,8 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  // The period whose newest load failed: no longer loading, though its report is not in
+  const [failedPeriod, setFailedPeriod] = useState<string | null>(null);
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
@@ -102,12 +104,14 @@ export default function ReportsPage() {
         if (id !== latestLoad.current) return;
         setReport(body);
         setLoadError(null);
+        setFailedPeriod(null);
         setLoading(false);
       },
       (e: unknown) => {
         if (id !== latestLoad.current) return;
         console.error(e);
-        setLoadError('Could not load the report.');
+        setLoadError(`Could not load the report for the last ${period}.`);
+        setFailedPeriod(period);
         setLoading(false);
       },
     );
@@ -144,7 +148,7 @@ export default function ReportsPage() {
 
       {stale && r && (
         <p role="status" style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
-          Loading the last {period}... The report below is still the last {r.period}.
+          {failedPeriod === period ? '' : `Loading the last ${period}... `}The report below is still the last {r.period}.
         </p>
       )}
       {r && (

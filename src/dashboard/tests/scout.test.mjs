@@ -64,7 +64,7 @@ describe('filterReports', () => {
 
 describe('answerCandidates', () => {
   const since = Date.parse('2026-12-24T10:00:00Z');
-  const waiting = { question: 'Q?', sensitive: false, since, known: ['old'] };
+  const waiting = { question: 'Q?', sensitive: false, since, known: ['old'], requestedBy: 'hunter' };
   const at = (seconds) => new Date(since + seconds * 1000).toISOString();
 
   test('takes a new report of the same question, never one listed before it was asked', () => {
@@ -86,6 +86,18 @@ describe('answerCandidates', () => {
       report({ id: 'p2', question: null, answer_preview: null, sensitive: true, created_at: at(30) })];
     assert.deepEqual(scout.answerCandidates(list, priv).map(r => r.id), ['p1', 'p2']);
     assert.deepEqual(scout.answerCandidates(list, waiting), []);
+  });
+
+  test('a report someone else asked never counts', () => {
+    const list = [report({ id: 'bot', question: 'Q?', created_at: at(10), requested_by: 'telegram-bot' })];
+    assert.deepEqual(scout.answerCandidates(list, waiting), []);
+    assert.equal(scout.answerCandidates(list, { ...waiting, requestedBy: null }).length, 1);
+  });
+
+  test('without the earlier list, only a report stored after the question counts', () => {
+    const blind = { ...waiting, known: null };
+    assert.deepEqual(scout.answerCandidates([report({ id: 'a', question: 'Q?', created_at: at(-1) })], blind), []);
+    assert.equal(scout.answerCandidates([report({ id: 'b', question: 'Q?', created_at: at(1) })], blind).length, 1);
   });
 
   test('a private report is never found by searching', () => {

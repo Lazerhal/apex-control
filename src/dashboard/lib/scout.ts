@@ -71,8 +71,15 @@ export function filterReports(reports: ScoutReport[], search: string): ScoutRepo
 }
 
 // What the page knows of a question it sent and lost the answer to: when, the reports already
-// listed then, and the question as sent
-export type Waiting = { question: string; sensitive: boolean; since: number; known: string[] };
+// listed then (null: the list could not be read), who asked (the signed-in user, null if not
+// known) and the question as sent
+export type Waiting = {
+  question: string;
+  sensitive: boolean;
+  since: number;
+  known: string[] | null;
+  requestedBy: string | null;
+};
 
 // How far the API's clock may run behind the browser's. Generous: a report that was listed
 // before the question went out is already left out by its id
@@ -81,10 +88,14 @@ export const CLOCK_SKEW_MS = 120_000;
 // The stored reports that may answer it, newest first: new since it was sent, as private as it
 // was, and the same question. A private report's question is not in the list, so each new
 // private report is a candidate, and the page checks its question in the report itself.
+// Reports someone else asked (Austin in Telegram signs in as its own user) never count. Without
+// the list of reports from before the question, only one stored after it was sent does.
 export function answerCandidates(reports: ScoutReport[], waiting: Waiting): ScoutReport[] {
+  const earliest = waiting.known ? waiting.since - CLOCK_SKEW_MS : waiting.since;
   return reports.filter(r =>
-    !waiting.known.includes(r.id)
-    && Date.parse(r.created_at) >= waiting.since - CLOCK_SKEW_MS
+    !(waiting.known ?? []).includes(r.id)
+    && Date.parse(r.created_at) >= earliest
+    && (waiting.requestedBy === null || r.requested_by === waiting.requestedBy)
     && r.sensitive === waiting.sensitive
     && (r.sensitive || r.question === waiting.question));
 }

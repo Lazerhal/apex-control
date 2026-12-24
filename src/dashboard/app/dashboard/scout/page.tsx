@@ -109,6 +109,12 @@ export default function ScoutPage() {
   const [askError, setAskError] = useState<string | null>(null);
   const [waiting, setWaiting] = useState<Waiting | null>(null);
 
+  // Who is signed in: Scout stores it as who asked, so a lost answer is matched to it
+  const [me, setMe] = useState<string | null>(null);
+  useEffect(() => {
+    api.me().then((m: { username?: string }) => setMe(m.username ?? null)).catch(console.error);
+  }, []);
+
   useEffect(() => {
     api.getProjects().then((list: { key: string | null; name: string }[]) =>
       setProjects(list.filter(p => p.key).map(p => ({ key: p.key as string, name: p.name }))
@@ -215,7 +221,7 @@ export default function ScoutPage() {
     setWaiting(null);
     const since = Date.now();
     // The reports already there, so an older answer to the same question is never taken for this one
-    let known: string[] = [];
+    let known: string[] | null = null;
     try {
       known = (await newestReports()).map(r => r.id);
     } catch (e) {
@@ -250,7 +256,7 @@ export default function ScoutPage() {
       const detail = e instanceof ApiError ? e.detail : null;
       if (mayStillFinish(status, detail)) {
         setQuestion('');
-        setWaiting({ question: text, sensitive: privateQuestion, since, known });
+        setWaiting({ question: text, sensitive: privateQuestion, since, known, requestedBy: me });
       } else {
         setAskError(researchError(status, detail));
       }
