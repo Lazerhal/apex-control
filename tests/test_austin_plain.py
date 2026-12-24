@@ -242,15 +242,21 @@ async def austin(monkeypatch, app, client):
         app.dependency_overrides.pop(dependency, None)
 
 
-def message(text=None, memo=None):
+_ids = iter(range(1000, 10**6))
+
+
+def message(text=None, memo=None, message_id=None):
+    """A message from the owner. Ids go up as in a real chat, the bot's replies included."""
     replies = []
 
     async def reply(answer, **options):
         replies.append(answer)
+        return SimpleNamespace(message_id=next(_ids))
 
     async def send_action(action):
         pass
-    msg = SimpleNamespace(text=text, reply_text=reply, voice=memo, audio=None)
+    msg = SimpleNamespace(text=text, reply_text=reply, voice=memo, audio=None,
+                          message_id=next(_ids) if message_id is None else message_id)
     return SimpleNamespace(effective_user=SimpleNamespace(id=1), message=msg, effective_message=msg,
                            effective_chat=SimpleNamespace(id=1, type="private",
                                                           send_action=send_action)), replies
@@ -260,8 +266,8 @@ def context():
     return SimpleNamespace(args=[], bot=SimpleNamespace(username="austin_bot"))
 
 
-async def say(austin, text):
-    update, replies = message(text)
+async def say(austin, text, message_id=None):
+    update, replies = message(text, message_id=message_id)
     await austin.bot.chat_message(update, context())
     return replies
 
@@ -295,6 +301,42 @@ async def test_no_does_nothing(austin, client):
     await say(austin, "add a task to APX: one")
     assert await say(austin, "no") == ["OK, nothing done."]
     assert await tasks(client) == [] and austin.hermes.asked == []
+
+
+@pytest.mark.parametrize("word", ["ok", "sure", "y", "confirm", "yes please"])
+async def test_only_yes_confirms(austin, client, word):
+    await say(austin, "add a task to APX: one")
+    assert await say(austin, word) == [f"Hermes: {word}"]
+    await say(austin, "yes")
+    assert await tasks(client) == []
+
+
+async def test_a_yes_sent_before_the_question_never_answers_it(austin, client):
+    early = next(_ids)  # typed while the question was still being worked out
+    await say(austin, "add a task to APX: one")
+    replies = await say(austin, "yes", message_id=early)
+    assert replies == [austin.bot.EARLY_YES_REPLY] and await tasks(client) == []
+    await say(austin, "yes")  # the question is still open
+    assert await tasks(client) == ["one"]
+
+
+async def test_a_command_drops_the_waiting_request(austin, client):
+    await say(austin, "add a task to APX: one")
+    update, _ = message("\u200b/status")  # a pasted one too
+    update.update_id = 7
+    await austin.bot.log_update(update, context())  # the handler that runs before every command
+    assert austin.bot.pending is None
+    assert await say(austin, "yes") == ["Hermes: yes"] and await tasks(client) == []
+
+
+async def test_only_the_owners_own_command_drops_it(austin):
+    await say(austin, "add a task to APX: one")
+    for user, chat, text in ((2, 1, "/status"), (1, -5, "/status"), (1, 1, "not a command")):
+        update, _ = message(text)
+        update.effective_user = SimpleNamespace(id=user)
+        update.effective_chat = SimpleNamespace(id=chat, type="private" if chat == 1 else "group")
+        await austin.bot.drop_pending_on_command(update, context())
+        assert austin.bot.pending is not None
 
 
 async def test_another_message_drops_the_waiting_request(austin, client):

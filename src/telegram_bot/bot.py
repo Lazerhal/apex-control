@@ -1547,10 +1547,11 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # handled the same way. A spoken "yes" never confirms anything: only a typed one does.
 
 PENDING_SECONDS = 300
-YES_WORDS = frozenset({"yes", "y", "yep", "yeah", "yes please", "do it", "go ahead", "ok", "okay",
-                       "sure", "confirm"})
-NO_WORDS = frozenset({"no", "n", "nope", "cancel", "don't", "dont", "stop", "never mind",
-                      "nevermind"})
+# Only the words the question names: "ok" or "sure" must never run /shutdown
+YES_WORDS = frozenset({"yes"})
+NO_WORDS = frozenset({"no"})
+EARLY_YES_REPLY = ("That came before my question, so I did nothing. The question is still open: "
+                   "send yes to do it, or no.")
 PENDING_REPLY = "I read that as:\n{command}\n\nSend yes to do it, or no."
 UNDERSTAND_TIMEOUT_SECONDS = 150
 VOICE_TIMEOUT_SECONDS = 700  # the API's worst case: the GPU wait, loading the model, the memo
@@ -1559,10 +1560,11 @@ HEARD_CHARS = 1000
 
 
 class Pending:
-    """The one command waiting for the owner's yes."""
+    """The one command waiting for the owner's yes. asked_in: the id of the message that asked,
+    so only a yes sent after it counts (message ids in a chat only go up)."""
 
-    def __init__(self, command: str, asked_at: float):
-        self.command, self.asked_at = command, asked_at
+    def __init__(self, command: str, asked_at: float, asked_in: int):
+        self.command, self.asked_at, self.asked_in = command, asked_at, asked_in
 
 
 pending: Pending | None = None
@@ -1596,6 +1598,13 @@ async def answer_pending(update: Update, text: str) -> tuple[bool, str | None]:
     word = " ".join(text.lower().strip(" .!").split())
     if word not in YES_WORDS | NO_WORDS:
         return False, None
+    sent_in = getattr(update.effective_message, "message_id", None)
+    if not isinstance(sent_in, int) or sent_in <= waiting.asked_in:
+        # Sent before the question (it waited while the question was worked out): it answers
+        # an older one, never this one. The question stays open
+        pending = waiting
+        await update.effective_message.reply_text(EARLY_YES_REPLY)
+        return True, None
     if _monotonic() - waiting.asked_at > PENDING_SECONDS:
         await update.effective_message.reply_text(
             f"That was more than {PENDING_SECONDS // 60} minutes ago, so I did nothing. "
@@ -1661,8 +1670,15 @@ async def handle_plain(update: Update, text: str) -> str | None:
         await message.reply_text(f"→ {found.command}")
         return found.command
     elif found.kind == plain.ASK:
-        pending = Pending(found.command, _monotonic())
-        await message.reply_text(PENDING_REPLY.format(command=found.command))
+        # Armed only once the question is out, with its id: a yes sent before it never counts
+        asked = await message.reply_text(PENDING_REPLY.format(command=found.command))
+        asked_in = getattr(asked, "message_id", None)
+        if not isinstance(asked_in, int):
+            asked_in = getattr(message, "message_id", None)
+        if isinstance(asked_in, int):
+            pending = Pending(found.command, _monotonic(), asked_in)
+        else:
+            logger.warning("Plain language: no message id to tie a yes to, nothing waits for one")
     else:  # REFUSE or UNCLEAR
         await message.reply_text(found.reply)
     return None
@@ -2069,20 +2085,27 @@ async def brief_attention_lines(now: datetime) -> list[str]:
     return ["Needs attention:", *(lines or ["Nothing that APEX can see"])]
 
 
+FORGE_ENDED = ("merged", "failed", "rejected", "cancelled")
+FORGE_PAGE = 100  # the API's list gives at most 500; one status rarely has this many
+
+
 async def brief_forge_lines(now: datetime) -> list[str]:
-    """Forge's change requests that are still open, and the ones that ended in the last day."""
+    """Forge's change requests that are still open, and the ones that ended in the last day.
+    Read one status at a time, so old closed requests never crowd out the open ones."""
     async def read():
         since = now.astimezone(timezone.utc) - timedelta(days=1)
-        found = await api_json("GET", "/api/change-requests", "fetch Forge's requests",
-                               params={"limit": 100})
-        shown = []
-        for cr in found:
-            ended = _at(cr.get("finished_at") or cr.get("updated_at"))
-            if cr["status"] in FORGE_OPEN or (ended and ended >= since):
-                shown.append(cr)
-        if not shown:
+        shown, full = [], False
+        for status in (*FORGE_OPEN, *FORGE_ENDED):
+            found = await api_json("GET", "/api/change-requests", "fetch Forge's requests",
+                                   params={"status": status, "limit": FORGE_PAGE})
+            full = full or len(found) >= FORGE_PAGE
+            for cr in found:
+                ended = _at(cr.get("finished_at") or cr.get("updated_at"))
+                if status in FORGE_OPEN or (ended and ended >= since):
+                    shown.append(cr)
+        if not shown and not full:
             return ["Forge: nothing open, nothing finished since yesterday"]
-        lines = [f"Forge ({len(shown)}):"]
+        lines = [f"Forge ({len(shown)}{'+' if full else ''}):"]
         for cr in shown[:BRIEF_FORGE_SHOWN]:
             line = f"{cr['key']} {FORGE_WORDS.get(cr['status'], cr['status'])}"
             if cr.get("pr_number"):
@@ -2090,6 +2113,8 @@ async def brief_forge_lines(now: datetime) -> list[str]:
             lines.append(f"{line}: {one_line(cr['text'], 80)}")
         if len(shown) > BRIEF_FORGE_SHOWN:
             lines.append(f"… and {len(shown) - BRIEF_FORGE_SHOWN} more: /forge status")
+        if full:
+            lines.append("There may be more: the dashboard's Forge page lists them all")
         return lines
     return await _brief_part("Forge requests", read)
 
@@ -2284,9 +2309,26 @@ def first_word_for_log(text: str | None) -> str | None:
     return ascii(prefix[:LOGGED_WORD_CHARS] + (words[0][:LOGGED_WORD_CHARS] if words else ""))
 
 
+async def drop_pending_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A command from the owner, typed or pasted, drops a request waiting for a yes, like any
+    other message: an old yes must never run something after the owner moved on. log_update
+    calls it for every update, before the commands (group -1); it replies to nothing."""
+    global pending
+    user, chat, message = update.effective_user, update.effective_chat, update.message
+    if pending is None or message is None or not user or user.id != OWNER_ID:
+        return
+    if not chat or chat.id != OWNER_ID or chat.type != "private":
+        return
+    _, text = split_invisible_prefix(message.text or "")
+    if text.startswith("/"):
+        pending = None
+
+
 async def log_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Logs every update that reaches the bot, from anyone: its id, the chat type, whether the
-    sender is the owner, and only the first word of its text. Replies to nothing."""
+    sender is the owner, and only the first word of its text. Replies to nothing. An owner's
+    command first drops a plain-language request waiting for a yes."""
+    await drop_pending_on_command(update, context)
     user, chat, message = update.effective_user, update.effective_chat, update.effective_message
     logger.info("Update %s: chat_type=%s owner=%s first_word=%s", update.update_id,
                 chat.type if chat else None, bool(user and user.id == OWNER_ID),

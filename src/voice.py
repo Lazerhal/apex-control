@@ -16,6 +16,7 @@ voice memo gets a reply that says so. The model itself (VOICE_MODEL) is download
 Hugging Face by faster-whisper the first time it is used, then read from its cache.
 """
 import asyncio
+import contextlib
 import gc
 import io
 import logging
@@ -33,7 +34,9 @@ logger = logging.getLogger(__name__)
 MAX_BYTES = 20 * 1024 * 1024
 MAX_SECONDS = 300           # the longest memo taken (Austin checks Telegram's duration first)
 GPU_WAIT_SECONDS = 90       # how long a memo waits for its turn on the GPU before the processor
-TRANSCRIBE_SECONDS = 600    # for one memo, loading the model included
+# How long a memo waits for the one before it. The work itself has no time limit: a thread can't
+# be stopped, so the GPU and the turn are held until faster-whisper is done (MAX_SECONDS bounds it)
+QUEUE_SECONDS = 600
 MAX_WORDS_CHARS = 4000      # the words handed back: more than any 5-minute memo
 
 
@@ -113,13 +116,17 @@ class Transcriber:
                        cost_usd=Decimal(0), status="failed", error="cut off")
         started = time.monotonic()
         try:
-            async with asyncio.timeout(TRANSCRIBE_SECONDS), self.turn:
+            try:
+                async with asyncio.timeout(QUEUE_SECONDS):
+                    await self.turn.acquire()
+            except TimeoutError:
+                raise VoiceError("Still working on an earlier memo: try again in a minute") from None
+            try:
                 heard = await self._on_a_device(data)
+            finally:
+                self.turn.release()
             run.status, run.error = "ok", None
             return heard
-        except TimeoutError:
-            run.error = "took too long"
-            raise VoiceError("Working out the memo's words took too long") from None
         except VoiceError as e:
             run.error = str(e)[:200]
             raise
@@ -155,4 +162,13 @@ class Transcriber:
             raise VoiceError(f"Could not work out the memo's words ({type(e).__name__})") from None
 
     async def _run(self, device: str, data: bytes) -> Heard:
-        return await asyncio.to_thread(self.run, data, self.model, device, self.language or None)
+        """Waits for the thread to finish even when the caller gives up (the client left, a
+        timeout): until then the model may hold card memory, so the GPU and the turn stay held."""
+        work = asyncio.ensure_future(
+            asyncio.to_thread(self.run, data, self.model, device, self.language or None))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            with contextlib.suppress(BaseException):
+                await work
+            raise

@@ -330,6 +330,8 @@ def canned(monkeypatch, bot, answers: dict):
     async def api_json(method, path, what, owner=False, **kwargs):
         asked.append((path, kwargs.get("params")))
         answer = answers[path]
+        if callable(answer):
+            answer = answer(kwargs.get("params") or {})
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -382,30 +384,44 @@ def cr(key, status, text="Add a footer", updated="2026-12-09T12:00:00Z", finishe
             "finished_at": finished, "pr_number": pr_number}
 
 
+def by_status(requests):
+    """The API's answer to ?status=...: only that status's requests."""
+    return lambda params: [r for r in requests if r["status"] == params["status"]]
+
+
 async def test_forge_lists_what_is_open_and_what_ended_since_yesterday(bot, monkeypatch):
-    canned(monkeypatch, bot, {"/api/change-requests": [
+    asked = canned(monkeypatch, bot, {"/api/change-requests": by_status([
         cr("APX-9", "review", "Dark mode\nfor the dashboard", pr_number=93),
         cr("GGD-2", "building"),
         cr("APX-8", "merged", finished="2026-12-09T03:00:00Z"),
         cr("APX-7", "failed", finished="2026-12-07T03:00:00Z"),  # two days ago: left out
-    ]})
+    ])})
     assert await bot.brief_forge_lines(NOW) == [
         "Forge (3):",
-        "APX-9 waiting for your review, PR #93: Dark mode for the dashboard",
         "GGD-2 building: Add a footer",
+        "APX-9 waiting for your review, PR #93: Dark mode for the dashboard",
         "APX-8 merged: Add a footer"]
+    # One status at a time: old closed requests never crowd the open ones out of a page
+    assert [p["status"] for _, p in asked] == [*bot.FORGE_OPEN, *bot.FORGE_ENDED]
 
 
 async def test_forge_with_nothing_is_one_line_and_many_are_cut(bot, monkeypatch):
-    canned(monkeypatch, bot, {"/api/change-requests": [
-        cr("APX-1", "cancelled", finished="2026-12-01T00:00:00Z")]})
+    canned(monkeypatch, bot, {"/api/change-requests": by_status([
+        cr("APX-1", "cancelled", finished="2026-12-01T00:00:00Z")])})
     assert await bot.brief_forge_lines(NOW) == [
         "Forge: nothing open, nothing finished since yesterday"]
-    canned(monkeypatch, bot, {"/api/change-requests": [
-        cr(f"APX-{n}", "queued") for n in range(10)]})
+    canned(monkeypatch, bot, {"/api/change-requests": by_status([
+        cr(f"APX-{n}", "queued") for n in range(10)])})
     lines = await bot.brief_forge_lines(NOW)
     assert lines[0] == "Forge (10):" and len(lines) == 1 + bot.BRIEF_FORGE_SHOWN + 1
     assert lines[-1] == "… and 2 more: /forge status"
+
+
+async def test_a_full_page_says_there_may_be_more(bot, monkeypatch):
+    old = [cr(f"APX-{n}", "merged", finished="2026-11-01T00:00:00Z") for n in range(bot.FORGE_PAGE)]
+    canned(monkeypatch, bot, {"/api/change-requests": by_status(old)})
+    assert await bot.brief_forge_lines(NOW) == [
+        "Forge (0+):", "There may be more: the dashboard's Forge page lists them all"]
 
 
 async def test_open_pull_requests_by_project(bot, monkeypatch):

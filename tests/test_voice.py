@@ -239,3 +239,26 @@ async def test_understand_validation(client, body):
 def test_the_understander_is_the_local_model_for_someone_waiting():
     model = router.get_understander()
     assert (model.name, model.spec.on_this_pc, model.gpu_kind) == ("local", True, gpu_broker.INTERACTIVE)
+
+
+async def test_a_memo_given_up_on_keeps_the_gpu_until_its_thread_is_done():
+    import threading
+    started, release = threading.Event(), threading.Event()
+
+    def slow(data, model, device, language):
+        started.set()
+        release.wait(5)
+        return voice.Heard(text="late", device=device, seconds=1, language=None)
+    gpu = broker()
+    t = transcriber(slow, gpu=gpu)
+    task = asyncio.create_task(t.transcribe(b"x"))
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.1)
+    # The thread can't be stopped: the turn and the GPU job are still held, so no second model loads
+    assert t.turn.locked() and [j["name"] for j in gpu.status()["running"]] == ["voice memo"]
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not t.turn.locked() and gpu.status()["running"] == []
