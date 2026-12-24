@@ -38,7 +38,9 @@ logger = logging.getLogger(__name__)
 MAX_BYTES = 20 * 1024 * 1024
 MAX_SECONDS = 300           # the longest memo taken (Austin checks Telegram's duration first)
 GPU_WAIT_SECONDS = 90       # how long a memo waits for its turn on the GPU before the processor
-QUEUE_SECONDS = 600         # how long a memo waits for the one before it
+# How long a memo waits for the one before it to be worked out: its worst case, on the card
+# and then on the processor after a GPU wait (fetching the weights waits apart, see below)
+QUEUE_SECONDS = 2 * 600 + 90 + 60
 DOWNLOAD_SECONDS = 1800     # fetching the weights the first time (about 1.6 GB)
 TRANSCRIBE_SECONDS = 600    # loading the model and working out a memo of MAX_SECONDS
 ROOT = Path(__file__).resolve().parent.parent
@@ -127,6 +129,7 @@ class Transcriber:
         self.run, self.worker, self.step_seconds = run, tuple(worker), step_seconds
         self.path: str | None = None  # the weights' folder, once fetched
         self.turn = asyncio.Lock()  # one memo at a time: each loads the whole model
+        self.fetching = asyncio.Lock()  # one download of the weights, which later memos wait for
 
     async def transcribe(self, data: bytes) -> Heard:
         if not data:
@@ -141,14 +144,15 @@ class Transcriber:
                        cost_usd=Decimal(0), status="failed", error="cut off")
         started = time.monotonic()
         try:
+            path = await self._weights()
             try:
                 # asyncio.Lock never takes the lock for a waiter that was cancelled
                 async with asyncio.timeout(QUEUE_SECONDS):
                     await self.turn.acquire()
             except TimeoutError:
-                raise VoiceError("Still working on an earlier memo: try again in a minute") from None
+                raise VoiceError("Still working on an earlier memo: try again in a few "
+                                 "minutes") from None
             try:
-                path = await self._weights()
                 heard = await self._on_a_device(data, path)
             finally:
                 self.turn.release()
@@ -165,7 +169,11 @@ class Transcriber:
         """The weights' folder, fetched outside any GPU turn: a slow download never holds the card."""
         if self.run is not None:
             return self.model
-        if self.path is None:
+        if self.path is not None:
+            return self.path
+        async with self.fetching:  # a memo sent during the first download waits for it
+            if self.path is not None:
+                return self.path
             try:
                 answer = await _worker((*self.worker, "download", self.model), None, DOWNLOAD_SECONDS)
             except _StepFailed as e:

@@ -336,6 +336,16 @@ async def test_weights_that_cannot_be_fetched_are_one_message(tmp_path):
         await with_worker(command).transcribe(b"memo")
 
 
+async def test_a_memo_during_the_first_download_waits_for_it(tmp_path):
+    count = tmp_path / "downloads"
+    command = worker(tmp_path, download=(
+        f'open({str(count)!r}, "a").write("x"); time.sleep(0.5); print(json.dumps({{"path": "p"}}))'))
+    t = with_worker(command)
+    first, second = await asyncio.gather(t.transcribe(b"one"), t.transcribe(b"two"))
+    assert (first.text, second.text) == ("heard one on cuda", "heard two on cuda")
+    assert count.read_text() == "x"  # fetched once
+
+
 def test_the_real_worker_answers_its_usage_without_faster_whisper():
     import subprocess
     out = subprocess.run([*voice.WORKER, "nonsense"], cwd=voice.ROOT, capture_output=True,

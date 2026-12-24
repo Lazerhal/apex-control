@@ -1556,9 +1556,9 @@ EARLY_YES_REPLY = ("That came before my question, so I did nothing. The question
                    "send yes to do it, or no.")
 PENDING_REPLY = "I read that as:\n{command}\n\nSend yes to do it, or no."
 UNDERSTAND_TIMEOUT_SECONDS = 150
-# The API's worst case: an earlier memo, fetching the model the first time, the GPU wait, then the
+# The API's worst case: fetching the model the first time, an earlier memo, the GPU wait, then the
 # memo on the card and again on the processor (src/voice.py)
-VOICE_TIMEOUT_SECONDS = 3800
+VOICE_TIMEOUT_SECONDS = 4600
 VOICE_MAX_SECONDS = 300
 HEARD_CHARS = 4000  # all the worker gives back (src/voice_worker.py): what is shown is what is used
 

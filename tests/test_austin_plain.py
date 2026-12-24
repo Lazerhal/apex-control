@@ -48,6 +48,8 @@ def understood(text, commands=COMMANDS):
     ("what's missing in GGD", "/missing GGD"),
     ("show tasks for apx", "/task APX"),
     ("APX notes", "/note APX"),
+    ("look up my inbox", "/inbox"),
+    ("find out what's on my calendar", "/today"),
 ])
 def test_requests_that_only_read_run_at_once(text, command):
     assert understood(text) == Understood(RUN, command)
@@ -105,7 +107,7 @@ def test_a_missing_or_unknown_project_is_asked_back(text, start):
 @pytest.mark.parametrize("text", [
     "What is 2+2?", "tell me a joke", "what do you think about the plan?", "thanks", "yes", "hi",
     "approve the plan", "forge ahead with the plan", "/task APX typed", "", "   ", "go on",
-    "carry on",
+    "carry on", "restart", "reboot", "shut down", "turn off", "power off",
 ])
 def test_everything_else_is_for_hermes(text):
     assert understood(text) is None
@@ -118,8 +120,9 @@ def test_only_commands_the_bot_has_are_used():
 
 
 def test_a_project_named_like_a_rule_word_keeps_the_rules():
-    aliases = plain.aliases_for([{"key": "STA", "name": "Status"}, {"key": "NTE", "name": "Notes"}])
-    assert "status" not in aliases and "notes" not in aliases
+    aliases = plain.aliases_for([{"key": "STA", "name": "Status"}, {"key": "NTE", "name": "Notes"},
+                                 {"key": "THE", "name": "The"}, {"key": "FOR", "name": "For"}])
+    assert not {"status", "notes", "the", "for"} & aliases.keys()
     keys = frozenset({"STA", "NTE"})
     assert plain.understand("status", keys, COMMANDS, aliases) == Understood(RUN, "/status")
 

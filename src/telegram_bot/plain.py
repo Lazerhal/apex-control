@@ -39,7 +39,15 @@ RESERVED = frozenset(
        "computer", "conversation", "research", "privately", "offline", "yes", "no", "please",
        "austin", "hermes", "normal", "quiet", "covert", "high", "performance", "gaming",
        "today", "tomorrow", "weekly", "review", "summary", "missing", "docs", "documents",
-       "recommendations", "status", "brief", "briefing", "inbox", "help", "change", "requests"})
+       "recommendations", "status", "brief", "briefing", "inbox", "help", "change", "requests",
+       # The small words the rules are made of
+       "the", "for", "and", "add", "off", "turn", "make", "put", "set", "show", "list", "what",
+       "how", "this", "that", "with", "into", "from", "about", "my", "new", "create", "log",
+       "save", "write", "take", "jot", "record", "switch", "go", "open", "tell", "give", "send",
+       "check", "any", "all", "under", "task", "idea", "note", "mode", "says", "saying",
+       "restart", "reboot", "shut", "down", "power", "pause", "resume", "search", "look", "find",
+       "out", "have", "ask", "get", "me", "you", "can", "could", "would", "will", "want",
+       "need", "like", "let", "lets", "hey", "hi", "okay", "ok", "so"})
 MODES = {"normal": "normal", "quiet": "quiet", "quiet build": "quiet", "covert": "covert",
          "covert sleep": "covert", "high": "high", "high performance": "high",
          "performance": "high"}
@@ -175,10 +183,12 @@ _MODE = re.compile(
     r"performance)(?:\s+mode)?|(?P<mode2>normal|quiet(?:\s+build)?|covert(?:\s+sleep)?|"
     r"high(?:\s+performance)?|performance)\s+mode(?:\s+(?:now|please))?",
     re.IGNORECASE)
+# The machine is always named: a bare "restart" or "shut down" may be about anything
+_PC = r"(?:the|my)\s+(?:pc|computer|machine)"
 _POWER = [
-    (r"(?:shut\s*down|power\s+(?:off|down)|turn\s+off)(?:\s+(?:the|my)\s+(?:pc|computer|machine))?"
-     r"|shut\s+(?:the|my)\s+(?:pc|computer|machine)\s+(?:down|off)", "shutdown"),
-    (r"(?:restart|reboot)(?:\s+(?:the|my)\s+(?:pc|computer|machine))?", "reboot"),
+    (r"(?:shut\s*down|power\s+(?:off|down)|turn\s+off)\s+" + _PC
+     + r"|shut\s+" + _PC + r"\s+(?:down|off)", "shutdown"),
+    (r"(?:restart|reboot)\s+" + _PC, "reboot"),
 ]
 _PAUSE = re.compile(r"pause(?:\s+(?:apex|everything|all\s+work|the\s+builds?|builds?|forge))?"
                     r"(?:\s*(?:[:,\-–—]\s*|\s+because\s+|\s+for\s+)(?P<rest>.+))?", re.IGNORECASE)
@@ -300,6 +310,9 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             return Understood(ASK, "/idea " + _idea_text(rest))
     if m := _SCOUT.fullmatch(said):
         rest = m.group("rest").strip()
+        # "Look up my inbox" is the inbox, not web research
+        if rest and (inner := _reads(tidy(rest), keys)):
+            return inner
         if rest:
             private = "private " if (m.group("private") or m.group("private2")) else ""
             return Understood(ASK, f"/scout {private}{rest}")
