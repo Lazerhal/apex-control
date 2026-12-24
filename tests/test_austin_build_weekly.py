@@ -416,3 +416,11 @@ async def test_a_spec_request_is_filed_only_through_build(client):
         "type": "idea.to_spec", "title": "t", "description": "d", "requested_by": "x",
         "proposed_action": {"idea_id": str(uuid.uuid4())}})
     assert res.status_code == 422 and "/build" in res.json()["detail"]
+
+
+async def test_weekly_counts_requests_past_their_expiry_as_expired(client, db):
+    from tests.test_approvals import file
+    req = await file(client, "test.demo", expires_in_minutes=5)
+    await db.execute("update approval_requests set expires_at = now() - interval '1 minute' "
+                     "where number = $1", req["number"])
+    assert (await client.get("/api/weekly")).json()["approvals"]["expired"] == 1

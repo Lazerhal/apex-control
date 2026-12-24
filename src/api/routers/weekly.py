@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.db.models import (
     ApprovalRequest, ChangeRequest, Handoff, Idea, ModelRun, Note, Project, Recommendation, Task,
 )
+from src import approval_rules
 from src.db.session import get_db
 from src.model_log import ON_A_PLAN
 
@@ -118,6 +119,13 @@ async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
         name = "automatic" if state == "approved" and decided_by == "auto" else state
         if name in approvals:
             approvals[name] += n
+    # Still waiting past their expiry: expired, though no sweep has marked them yet (this route
+    # writes nothing, so it doesn't sweep)
+    unswept = await db.execute(
+        select(func.count(ApprovalRequest.id))
+        .where(ApprovalRequest.status.in_(tuple(approval_rules.OPEN)),
+               ApprovalRequest.expires_at >= since, ApprovalRequest.expires_at <= until))
+    approvals["expired"] += unswept.scalar() or 0
     on_plan = ModelRun.routing_class == ON_A_PLAN
     calls = (await db.execute(
         select(func.count(ModelRun.id), func.count(ModelRun.id).filter(ModelRun.status != "ok"),
