@@ -52,6 +52,7 @@ MODES = {"normal": "normal", "quiet": "quiet", "quiet build": "quiet", "covert":
          "covert sleep": "covert", "high": "high", "high performance": "high",
          "performance": "high"}
 MAX_GPU_HOURS = 24
+IDEA_TITLE_CHARS = 120  # IdeaCreate.title
 TYPED_ONLY_REPLY = ("Decisions on approval requests are only taken as typed commands, so a "
                     "misheard number never decides the wrong one. Send /{name} yourself.")
 
@@ -236,6 +237,8 @@ def aliases_for(projects: list[dict]) -> dict[str, str]:
     words split ("Gear Game Daily"), and its key spelled letter by letter ("A P X", "A.P.X.").
     A name two projects share is left out."""
     seen: dict[str, set[str]] = {}
+    # A name that is also some project's key stays that key: "APX" never means another project
+    all_keys = {str(p["key"]).upper() for p in projects if p.get("key")}
     for project in projects:
         key = project.get("key")
         if not key:
@@ -249,7 +252,7 @@ def aliases_for(projects: list[dict]) -> dict[str, str]:
         for name in names:
             # A name that is one of the rules' own words ("Status", "Notes") would change
             # what every request with that word means: it stays a name, never a key
-            if len(name) >= 3 and name.upper() != key and name.lower() not in RESERVED:
+            if len(name) >= 3 and name.upper() not in all_keys and name.lower() not in RESERVED:
                 seen.setdefault(name.lower(), set()).add(key)
     return {name: next(iter(found)) for name, found in seen.items() if len(found) == 1}
 
@@ -370,7 +373,10 @@ def _idea_text(rest: str) -> str:
     first = re.match(r"(.{8,120}?[.!?])\s+(.+)", rest)
     if first:
         return f"{first.group(1).rstrip('.')} | {first.group(2)}"
-    return rest
+    # One sentence: it is the title (cut to the 120 an idea's title takes) and the description
+    title = rest if len(rest) <= IDEA_TITLE_CHARS else (
+        rest[:IDEA_TITLE_CHARS].rsplit(" ", 1)[0] or rest[:IDEA_TITLE_CHARS])
+    return f"{title.rstrip('.')} | {rest}"
 
 
 def looks_like_request(text: str, keys: frozenset[str], aliases: dict[str, str] | None = None) -> bool:
@@ -436,7 +442,9 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
                 return None
             return Understood(ASK, f"/gpu {level} {int(words[1])}")
         return Understood(ASK, f"/gpu {level}")
-    if name in ("idea", "scout", "build"):
+    if name == "idea":
+        return Understood(ASK, "/idea " + _idea_text(" ".join(args))) if args else None
+    if name in ("scout", "build"):
         return Understood(ASK, command) if args else None
     # pause [reason], resume, shutdown, reboot, new
     if name in ("resume", "new") and args:

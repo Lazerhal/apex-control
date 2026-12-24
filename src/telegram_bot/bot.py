@@ -1928,7 +1928,10 @@ async def ask_first(message, command: str, needs_key: bool = False, question: st
     """Shows the question, then arms the waiting request with the question's own id: an answer
     sent before it never counts."""
     global pending
-    asked = await message.reply_text(question or PENDING_REPLY.format(command=command))
+    asked = None
+    # Shown whole, in as many pieces as Telegram needs; an answer counts after the last one
+    for piece in split_message(question or PENDING_REPLY.format(command=command)):
+        asked = await message.reply_text(piece)
     asked_in = getattr(asked, "message_id", None)
     if not isinstance(asked_in, int):
         asked_in = getattr(message, "message_id", None)

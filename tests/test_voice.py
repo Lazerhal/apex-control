@@ -416,6 +416,33 @@ def test_a_memo_with_no_length_in_its_container_is_timed_by_its_packets(monkeypa
     assert voice_worker.length(b"OggS") is None
 
 
+async def test_a_memo_nobody_waits_for_is_stopped(monkeypatch):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            stopped.set()
+
+    class Gone:
+        def __init__(self):
+            self.asked = 0
+
+        async def is_disconnected(self):
+            self.asked += 1
+            return started.is_set()
+    monkeypatch.setattr(router, "DISCONNECT_CHECK_SECONDS", 0.01)
+    with pytest.raises(router.HTTPException) as caught:
+        await router._unless_gone(Gone(), slow())
+    assert caught.value.status_code == 499 and stopped.is_set()
+
+    async def quick():
+        return "words"
+    assert await router._unless_gone(Gone(), quick()) == "words"
+
+
 def test_the_real_worker_answers_its_usage_without_faster_whisper():
     import subprocess
     out = subprocess.run([*voice.WORKER, "nonsense"], cwd=voice.ROOT, capture_output=True,

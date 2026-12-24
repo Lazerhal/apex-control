@@ -65,7 +65,8 @@ def test_requests_that_only_read_run_at_once(text, command):
     ("note for DCL: the cutlist export is slow", "/note DCL the cutlist export is slow"),
     ("new idea: a quote tracker for the shop. It reads emails and drafts quotes.",
      "/idea a quote tracker for the shop | It reads emails and drafts quotes"),
-    ("I have an idea for a coolant calculator", "/idea a coolant calculator"),
+    ("I have an idea for a coolant calculator",
+     "/idea a coolant calculator | a coolant calculator"),
     ("have Forge add dark mode on APX", "/forge APX add dark mode"),
     ("forge APX: add a footer", "/forge APX add a footer"),
     ("research the best CNC coolant", "/scout the best CNC coolant"),
@@ -127,6 +128,21 @@ def test_a_project_named_like_a_rule_word_keeps_the_rules():
     assert plain.understand("status", keys, COMMANDS, aliases) == Understood(RUN, "/status")
 
 
+def test_a_name_that_is_another_projects_key_stays_that_key():
+    aliases = plain.aliases_for([{"key": "APX", "name": "APEX Control"}, {"key": "GGD", "name": "APX"}])
+    assert "apx" not in aliases
+    keys = frozenset({"APX", "GGD"})
+    assert plain.understand("show tasks for APX", keys, COMMANDS, aliases) == Understood(RUN, "/task APX")
+    assert plain.key_answer("APX", keys, aliases) == "APX"
+
+
+def test_a_long_idea_title_is_cut_to_what_an_idea_takes():
+    words = "word " * 40
+    command = plain.check_command("/idea " + words, KEYS, COMMANDS).command
+    title, description = command.removeprefix("/idea ").split(" | ")
+    assert len(title) <= plain.IDEA_TITLE_CHARS and description == words.strip()
+
+
 def test_other_names_for_a_project():
     assert ALIASES["gear game daily"] == ALIASES["geargame daily"] == "GGD"
     assert ALIASES["a p x"] == ALIASES["a.p.x."] == "APX"
@@ -161,6 +177,8 @@ def test_what_is_worth_asking_the_local_model(text, looks):
     ("/approve A-1", Understood(REFUSE, reply=plain.TYPED_ONLY_REPLY.format(name="approve"))),
     ("/Shutdown", Understood(ASK, "/shutdown")),
     ("/PAUSE deploying", Understood(ASK, "/pause deploying")),
+    ("/idea a coolant calculator", Understood(ASK, "/idea a coolant calculator | a coolant calculator")),
+    ("/idea Quotes | drafts them", Understood(ASK, "/idea Quotes | drafts them")),
 ])
 def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
     assert plain.check_command(command, KEYS, COMMANDS) == expected
@@ -503,6 +521,21 @@ async def test_new_from_plain_words_does_not_wait_on_itself(austin):
 async def test_off_sends_everything_to_hermes(austin, monkeypatch):
     monkeypatch.setattr(austin.bot.settings, "plain_language", False)
     assert await say(austin, "show tasks for APX") == ["Hermes: show tasks for APX"]
+
+
+async def test_a_long_request_is_shown_whole_in_pieces(austin, db):
+    words = " ".join(["spindle"] * 510)  # over 4,096 characters once the question is added
+    replies = await say(austin, f"add a note to APX: {words}")
+    assert len(replies) == 2 and all(len(r) <= austin.bot.TELEGRAM_MAX_CHARS for r in replies)
+    assert " ".join(replies).count("spindle") == 510 and replies[-1].endswith("or no.")
+    await say(austin, "yes")
+    assert await db.fetchval("select content from notes") == words
+
+
+async def test_a_one_sentence_idea_is_saved(austin, db):
+    await say(austin, "I have an idea for a coolant calculator")
+    await say(austin, "yes")
+    assert await db.fetchval("select title from ideas") == "a coolant calculator"
 
 
 async def test_the_local_model_reads_what_the_rules_did_not(austin, client, db):

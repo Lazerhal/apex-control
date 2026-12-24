@@ -5,6 +5,8 @@ Both stay on this PC. POST /api/austin/transcribe takes a voice memo's bytes and
 when Austin's own rules (src/telegram_bot/plain.py) found none. Neither stores what was said: only
 model_runs rows (hermes.transcribe, austin.understand) and events without the words.
 """
+import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -68,6 +70,29 @@ async def _record(kind: str, user: dict, started: float, status: str = "ok", **p
                latency_ms=int((time.monotonic() - started) * 1000))
 
 
+DISCONNECT_CHECK_SECONDS = 1.0
+
+
+async def _unless_gone(request: Request, work):
+    """The work's result, or the work cancelled once the caller has gone: the server does not
+    cancel a request on its own, and a memo nobody waits for would keep the GPU until it ends.
+    Cancelling runs the transcriber's own clean-up (the worker killed, the card let go)."""
+    task = asyncio.ensure_future(work)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=DISCONNECT_CHECK_SECONDS)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                logger.info("Transcription: the caller went away, stopping the memo")
+                raise HTTPException(status_code=499, detail="The caller went away")
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 @router.post("/transcribe", response_model=TranscribeResponse)
 async def transcribe(request: Request, user: dict = Depends(get_current_user_or_bot),
                      transcriber: voice.Transcriber = Depends(get_transcriber)):
@@ -83,7 +108,7 @@ async def transcribe(request: Request, user: dict = Depends(get_current_user_or_
         if len(data) > voice.MAX_BYTES:
             raise HTTPException(status_code=413, detail="The memo is too big")
     try:
-        heard = await transcriber.transcribe(bytes(data))
+        heard = await _unless_gone(request, transcriber.transcribe(bytes(data)))
     except voice.VoiceError as e:
         await _record("hermes.transcribe.failed", user, started, "error", error=str(e)[:500])
         raise HTTPException(status_code=502, detail=str(e))
