@@ -36,7 +36,25 @@ def download(model: str) -> str:
         return download_model(model)
 
 
+def length(data: bytes) -> float | None:
+    """The memo's length in seconds, from its container, without decoding it."""
+    import av
+    with av.open(io.BytesIO(data), mode="r") as container:
+        if container.duration:
+            return container.duration / 1_000_000  # av.time_base
+        stream = next(iter(container.streams.audio), None)
+        if stream is not None and stream.duration and stream.time_base:
+            return float(stream.duration * stream.time_base)
+    return None
+
+
 def transcribe(data: bytes, path: str, device: str, language: str | None) -> dict:
+    # Refused before anything is decoded or loaded: a long or unknown length could run for minutes
+    seconds = length(data)
+    if seconds is None:
+        raise Refused("Couldn't tell how long the memo is")
+    if seconds > MAX_SECONDS + 5:
+        raise Refused(f"The memo is longer than {MAX_SECONDS // 60} minutes")
     from faster_whisper import WhisperModel
     compute = "int8_float16" if device == "cuda" else "int8"
     model = WhisperModel(path, device=device, compute_type=compute, local_files_only=True)

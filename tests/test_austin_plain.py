@@ -631,6 +631,7 @@ async def test_a_memo_that_is_chat_goes_to_hermes(austin):
 
 async def test_memo_problems_are_told(austin):
     assert (await memo(austin, FakeMemo(duration=301)))[0].startswith("That memo is longer than 5")
+    assert (await memo(austin, FakeMemo(duration=None)))[0].startswith("I couldn't tell how long")
     assert austin.heard == []
     sent = FakeMemo(error=RuntimeError("telegram"))
     assert await memo(austin, sent) == ["Could not download the memo from Telegram. Try again."]
@@ -656,7 +657,11 @@ async def test_voice_memos_reach_the_handler(monkeypatch):
     for kind, taken in (("message", True), ("edited_message", False)):
         update = Update.de_json({"update_id": 1, kind: sent}, Bot("123456:" + "a" * 35))
         assert bool(handler.check_update(update)) is taken
-    # A text message is not a memo
+    # An audio file (a forwarded track) is not a memo, and neither is a text message
+    track = {**sent, "audio": {"file_id": "f", "file_unique_id": "u", "duration": 3}}
+    del track["voice"]
+    assert not handler.check_update(Update.de_json({"update_id": 3, "message": track},
+                                                   Bot("123456:" + "a" * 35)))
     text = {**sent, "text": "hi"}
     del text["voice"]
     assert not handler.check_update(Update.de_json({"update_id": 2, "message": text},

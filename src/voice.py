@@ -178,9 +178,10 @@ class Transcriber:
                 answer = await _worker((*self.worker, "download", self.model), None, DOWNLOAD_SECONDS)
             except _StepFailed as e:
                 logger.error("Voice memo: the model could not be fetched (%s)", e)
-                raise VoiceError(f"Could not get the voice model {self.model} ({e})") from None
+                # Not the model's name: VOICE_MODEL can be a folder, and this is shown and stored
+                raise VoiceError(f"Could not get the voice model ({e})") from None
             if not isinstance(answer.get("path"), str):
-                raise VoiceError(f"Could not get the voice model {self.model}")
+                raise VoiceError("Could not get the voice model (an unexpected answer)")
             self.path = answer["path"]
         return self.path
 

@@ -135,7 +135,9 @@ by its key. `PLAIN_LANGUAGE_MODEL=false` keeps it to the rules;
 
 ### Voice memos
 
-Send Austin a voice memo (up to 5 minutes) and it replies with what it heard ("Heard: ..."), then
+Send Austin a voice memo (up to 5 minutes; an audio file or a forwarded track is not a memo and is
+ignored; a memo whose length can't be read is refused before it is opened) and it replies with
+what it heard ("Heard: ..."), then
 handles the words like a typed message: a request as above, anything else to Hermes. A spoken
 "yes" never confirms anything: only a typed one does. The words are worked out on this PC by
 faster-whisper (`POST /api/austin/transcribe`, `src/voice.py`); nothing is sent to an outside

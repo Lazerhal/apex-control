@@ -332,7 +332,7 @@ async def test_a_worker_failure_everywhere_names_only_its_type(tmp_path):
 
 async def test_weights_that_cannot_be_fetched_are_one_message(tmp_path):
     command = worker(tmp_path, download='print("not json"); sys.exit(1)')
-    with pytest.raises(voice.VoiceError, match="Could not get the voice model turbo"):
+    with pytest.raises(voice.VoiceError, match=r"^Could not get the voice model \("):
         await with_worker(command).transcribe(b"memo")
 
 

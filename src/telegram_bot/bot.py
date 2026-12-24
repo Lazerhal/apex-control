@@ -1774,10 +1774,14 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message would be (but a spoken yes confirms nothing)."""
     global pending
     message = update.effective_message
-    memo = message.voice or message.audio
+    memo = message.voice  # voice memos only: a forwarded track or audio file is not a request
     if memo is None:
         return
-    if (memo.duration or 0) > VOICE_MAX_SECONDS:
+    if not isinstance(memo.duration, int):
+        await message.reply_text("I couldn't tell how long that memo is, so I didn't open it. "
+                                 "Try recording it again, or type it.")
+        return
+    if memo.duration > VOICE_MAX_SECONDS:
         await message.reply_text(f"That memo is longer than {VOICE_MAX_SECONDS // 60} minutes. "
                                  "Send a shorter one, or type it.")
         return
@@ -2508,7 +2512,7 @@ def build_app() -> Application:
     # Only new messages: correcting a typo in an old one must not ask it again
     app.add_handler(MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE, chat_message,
                                    block=False))
-    app.add_handler(MessageHandler((filters.VOICE | filters.AUDIO) & filters.UpdateType.MESSAGE,
+    app.add_handler(MessageHandler(filters.VOICE & filters.UpdateType.MESSAGE,
                                    voice_message, block=False))
     return app
 
