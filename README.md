@@ -400,7 +400,8 @@ To prove the stop on the real PC: switch to Covert (`/mode covert`, approved), r
 and switch away (`/mode normal`, approved). It runs a stand-in for the batch's work (it only
 waits: no model, GPU, PR comment or draft) under the same watch a real run has, and says here and
 through Austin how many seconds after the switch away it stopped: it passes within 45 seconds
-(one 30-second look plus a read). It leaves the batch's record of which switch had its run alone,
+(one 30-second look plus a read), timed from the first switch away after the switch to
+Covert. It leaves the batch's record of which switch had its run alone,
 so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
 
 ## Project documents (Scribe)

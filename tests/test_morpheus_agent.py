@@ -209,9 +209,33 @@ def test_a_plan_name_always_makes_a_name_part_apex_takes():
     assert names[2] == "power.plan.plan.sleep_ac_min"  # nothing left of the name
 
 
-def test_at_most_twenty_plans_are_sent():
+@pytest.mark.parametrize("seconds, minutes", [
+    (None, None), (0, 0.0), (1, 0.1), (2, 0.1), (3, 0.1), (60, 1.0), (90, 1.5), (1800, 30.0)])
+def test_only_never_is_sent_as_0(seconds, minutes):
+    """A timer of a second or two is still a timer: it never rounds down to Never."""
+    assert sleep_timers.minutes(seconds) == minutes
+
+
+def test_past_twenty_plans_the_ones_that_would_sleep_are_sent_first_and_it_says_so():
     plans = [sleep_timers.Plan(f"Plan {n}", 0, 0) for n in range(30)]
-    assert len(sleep_timers.readings(plans)) == 2 * sleep_timers.MAX_PLANS
+    plans[25] = sleep_timers.Plan("Plan 25", 600, 0)
+    found = dict(sleep_timers.readings(plans))
+    assert len(found) == 2 * sleep_timers.MAX_PLANS
+    assert found["power.plan.plan_25.sleep_ac_min"] == 10.0
+    assert "30 power plans" in sleep_timers.too_many(plans)
+    assert sleep_timers.too_many(plans[:20]) is None and sleep_timers.too_many(None) is None
+
+
+def test_the_ups_readings_keep_their_room(cfg, monkeypatch):
+    import windows.morpheus_agent.agent as agent_module
+    monkeypatch.setattr(agent_module, "MAX_READINGS", 10)
+    cfg = replace(cfg, ups=True)
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_memory=lambda: 52.4,
+                  read_ups=lambda: power.UpsState(True, 80.0, 12.5), read_sleep=lambda: PLANS)
+    found, _ = agent.readings()
+    assert len(found) == 10
+    assert [name for name, _ in found[-3:]] == ["ups.on_battery", "ups.charge_pct",
+                                                "ups.runtime_min"]
 
 
 def test_sleep_timers_are_not_read_off_windows():

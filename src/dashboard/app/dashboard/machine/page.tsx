@@ -164,7 +164,7 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
   }
 
   return (
-    <Section title="Mode" note={<>The PC&apos;s power plan, display, fans and lights, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. A mode&apos;s fans and lights run once a Fan Control config and an OpenRGB profile named after it are in Morpheus&apos;s settings.</>}>
+    <Section title="Mode" note={<>The PC&apos;s power plan, display, fans and lights, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. A mode&apos;s fans and lights run once a Fan Control config and an OpenRGB profile named after its key (normal, quiet_build, covert_sleep for Covert, high_performance) are in Morpheus&apos;s settings.</>}>
       {!state ? <Empty>{error ?? 'Loading...'}</Empty> : (
         <>
           {/* A later load that failed: the last state stays, marked as possibly old */}

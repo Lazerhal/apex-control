@@ -68,12 +68,15 @@ class Agent:
             problems.append(str(e))
         try:
             # The never-sleep guard: every power plan's sleep and hibernate timers
-            found += sleep_timers.readings(self.read_sleep())
+            plans = self.read_sleep()
+            found += sleep_timers.readings(plans)
+            if problem := sleep_timers.too_many(plans):
+                problems.append(problem)
         except sleep_timers.SleepReadError as e:
             problems.append(str(e))
-        if self.cfg.ups:
-            found += power.readings(self.read_ups())
-        return found[:MAX_READINGS], problems
+        # The UPS's readings keep their room: anything cut is cut from the others
+        ups = power.readings(self.read_ups()) if self.cfg.ups else []
+        return found[:MAX_READINGS - len(ups)] + ups, problems
 
     def _say(self, part: str, problems: list[str]) -> None:
         """A problem goes in the log once, not every round; its end is logged too. The readings

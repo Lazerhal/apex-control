@@ -444,12 +444,12 @@ async def covert_now() -> tuple[dict | None, bool]:
     return None, False
 
 
-async def left_covert(known: bool = True) -> bool:
+async def left_covert(known: bool = True, reads: list | None = None) -> bool:
     """True once the PC is no longer in Covert mode. A mode that can't be read is no reason to
     stop: it looks again next time. Started with the mode unknown (no read worked as the run
     began), the first read that works decides: in Covert, the switch is noted and watched from
     then on; not in Covert, it returns False and the run goes on unwatched, as a 1:30 run
-    outside Covert does."""
+    outside Covert does. reads, if given, gets each read that worked (the stay, or None)."""
     while True:
         await asyncio.sleep(COVERT_CHECK_SECONDS)
         try:
@@ -458,6 +458,8 @@ async def left_covert(known: bool = True) -> bool:
             logger.warning("Could not read the machine mode (%s): the overnight batch goes on",
                            type(e).__name__)
             continue
+        if reads is not None:
+            reads.append(stay)
         if not known:
             if stay is None:
                 return False
@@ -467,12 +469,12 @@ async def left_covert(known: bool = True) -> bool:
             return True
 
 
-async def until_left_covert(job, known: bool = True) -> bool:
+async def until_left_covert(job, known: bool = True, reads: list | None = None) -> bool:
     """Runs job (a coroutine) to its end, unless the PC leaves Covert mode first: then the job is
     stopped where it is. True when it was stopped that way. known=False: whether the PC is in
-    Covert is not known yet (left_covert)."""
+    Covert is not known yet (left_covert). reads: as left_covert's (the Covert stop test)."""
     task = asyncio.ensure_future(job)
-    watch = asyncio.ensure_future(left_covert(known))
+    watch = asyncio.ensure_future(left_covert(known, reads))
     try:
         await asyncio.wait({task, watch}, return_when=asyncio.FIRST_COMPLETED)
         if not task.done() and watch.result() is False:

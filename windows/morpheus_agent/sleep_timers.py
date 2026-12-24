@@ -32,7 +32,8 @@ ERROR_SUCCESS = 0
 ERROR_FILE_NOT_FOUND = 2  # a setting the plan doesn't have (e.g. hibernate where it's off)
 ERROR_MORE_DATA = 234
 ERROR_NO_MORE_ITEMS = 259
-MAX_PLANS = 20  # two readings each, well inside what APEX takes in one request
+MAX_PLANS = 20  # sent: two readings each, well inside what APEX takes in one request
+MAX_LISTED = 1000  # read: Windows' list is read to its end, this only stops a runaway
 MAX_NAME_PART = 40  # so a sensor name stays inside APEX's 100 characters
 
 
@@ -55,27 +56,50 @@ def part(name: str) -> str:
 
 
 def minutes(seconds: int | None) -> float | None:
-    return None if seconds is None else round(seconds / 60, 1)
+    """Seconds as minutes to one decimal. 0 is kept for Never alone: a timer of a few seconds
+    is still a timer, so it is at least 0.1."""
+    if seconds is None:
+        return None
+    return 0.0 if seconds <= 0 else max(0.1, round(seconds / 60, 1))
+
+
+def would_sleep(plan: Plan) -> bool:
+    return any(s is not None and s > 0 for s in (plan.sleep_ac_s, plan.hibernate_ac_s))
 
 
 def readings(plans: list[Plan] | None) -> list[tuple[str, float]]:
     """Two readings a plan, in minutes (0 never). Two plans whose names make the same part are
     told apart by _2, _3... in the order Windows lists them. A timer the plan doesn't have is
-    left out."""
+    left out. Past MAX_PLANS (see too_many), the plans that would let the PC sleep go first, so
+    the cut never hides one from the alerts."""
     if not plans:
         return []
-    out, seen = [], set()
-    for plan in plans[:MAX_PLANS]:
+    named, seen = [], set()
+    for plan in plans:
         base = name = part(plan.name)
         n = 1
         while name in seen:
             n += 1
             name = f"{base}_{n}"
         seen.add(name)
+        named.append((name, plan))
+    if len(named) > MAX_PLANS:
+        named = ([x for x in named if would_sleep(x[1])]
+                 + [x for x in named if not would_sleep(x[1])])[:MAX_PLANS]
+    out = []
+    for name, plan in named:
         for kind, seconds in (("sleep", plan.sleep_ac_s), ("hibernate", plan.hibernate_ac_s)):
             if (value := minutes(seconds)) is not None:
                 out.append((f"power.plan.{name}.{kind}_ac_min", value))
     return out
+
+
+def too_many(plans: list[Plan] | None) -> str | None:
+    """The problem to report when not every plan's timers can be sent, else None."""
+    if not plans or len(plans) <= MAX_PLANS:
+        return None
+    return (f"Windows has {len(plans)} power plans; only {MAX_PLANS} are sent (every one that "
+            f"would let the PC sleep first), so delete the plans you don't use")
 
 
 # ── Reading them on Windows ───────────────────────────────────────
@@ -121,7 +145,7 @@ def read() -> list[Plan] | None:
         return None
     powrprof = ctypes.windll.powrprof  # type: ignore[attr-defined]
     plans = []
-    for index in range(MAX_PLANS):
+    for index in range(MAX_LISTED):
         scheme = _Guid()
         size = ctypes.c_ulong(ctypes.sizeof(_Guid))
         err = powrprof.PowerEnumerate(None, None, None, ACCESS_SCHEME, index,

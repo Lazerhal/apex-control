@@ -27,6 +27,7 @@ class Pc:
 
     def __init__(self):
         self.covert, self.error = True, None
+        self.covert_at = now() - timedelta(minutes=5)
         self.away = {"mode": "normal", "label": "Normal", "key": "APR-0009", "status": "approved",
                      "at": now()}
 
@@ -34,9 +35,10 @@ class Pc:
         if self.error:
             raise self.error
         return {"mode": "covert_sleep", "label": "Covert", "key": "APR-0008", "status": "approved",
-                "at": now() - timedelta(minutes=5)} if self.covert else None
+                "at": self.covert_at} if self.covert else None
 
-    async def switched_to(self):
+    async def switched_away(self, since):
+        assert since == self.covert_at  # timed from the switch to Covert the test began in
         return self.away
 
 
@@ -44,7 +46,7 @@ class Pc:
 def pc(monkeypatch):
     fake = Pc()
     monkeypatch.setattr(night_batch, "covert_stay", fake.covert_stay)
-    monkeypatch.setattr(covert_drill, "switched_to", fake.switched_to)
+    monkeypatch.setattr(covert_drill, "switched_away", fake.switched_away)
     return fake
 
 
@@ -116,14 +118,28 @@ async def test_quiet_sends_nothing(pc, sent):
     assert sent == []
 
 
-async def test_a_switch_away_whose_time_can_t_be_read_still_passes(pc, sent, monkeypatch):
-    async def broken():
+async def test_a_stop_whose_switch_away_can_t_be_timed_is_not_a_pass(pc, sent, monkeypatch):
+    async def broken(since):
         raise RuntimeError("database down")
-    monkeypatch.setattr(covert_drill, "switched_to", broken)
+    monkeypatch.setattr(covert_drill, "switched_away", broken)
     leaving = asyncio.ensure_future(leave_soon(pc))
     result = await covert_drill.drill(minutes=1)
     await leaving
-    assert result.ok and "couldn't be read" in result.text
+    assert (result.ok, result.code, result.ran) == (False, 2, True)
+    assert "can't say it stopped in time" in result.text
+
+
+async def test_a_watch_that_never_reads_the_mode_says_so(pc, sent, monkeypatch):
+    first = await pc.covert_stay()
+    calls = iter([first])
+
+    async def covert_stay():  # works as the test begins, never again
+        if (stay := next(calls, None)) is not None:
+            return stay
+        raise RuntimeError("database down")
+    monkeypatch.setattr(night_batch, "covert_stay", covert_stay)
+    result = await covert_drill.drill(minutes=0.002)
+    assert (result.code, result.ran) == (2, True) and "couldn't be read at all" in result.text
 
 
 def test_minutes_are_checked():
@@ -133,13 +149,22 @@ def test_minutes_are_checked():
         covert_drill.main(["--minutes", "500"])
 
 
-async def test_switched_to_reads_the_last_mode(agent):  # noqa: F811 (the fixture)
+async def test_the_stop_is_timed_from_the_first_switch_away(agent):  # noqa: F811 (the fixture)
+    """A second switch before the stop (back to Covert and out again, or Normal twice) never
+    makes a late stop look on time: the first one after the switch to Covert counts."""
     from src.db.session import AsyncSessionLocal
     from src.machine import modes, morpheus
-    assert await covert_drill.switched_to() is None
-    async with AsyncSessionLocal() as session:
-        req = await morpheus.request_mode(session, modes.MODES["normal"], requested_by="test",
-                                          scheduled=True)
-    current = await covert_drill.switched_to()
-    assert (current["label"], current["key"]) == ("Normal", morpheus.rules.key(req.number))
-    assert now() - current["at"] < timedelta(minutes=1)
+
+    async def switch(name):
+        async with AsyncSessionLocal() as session:
+            return await morpheus.request_mode(session, modes.MODES[name], requested_by="test",
+                                               scheduled=True)
+    await switch("normal")  # before the switch to Covert: never counts
+    await switch("covert_sleep")
+    since = (await night_batch.covert_stay())["at"]
+    assert await covert_drill.switched_away(since) is None
+    first = await switch("quiet_build")
+    await switch("covert_sleep")
+    await switch("normal")
+    away = await covert_drill.switched_away(since)
+    assert (away["label"], away["key"]) == ("Quiet Build", morpheus.rules.key(first.number))

@@ -19,7 +19,8 @@ runs for this switch if NIGHT_BATCH_ENABLED is true (and then stops on the same 
 its own Austin report). Nothing on the PC is changed: the mode switches are Hunter's.
 
 Exit status: 0 the stand-in stopped in time; 1 it didn't (not in Covert to begin with, still in
-Covert at the end, or stopped late); 2 the mode can't be read.
+Covert at the end, or stopped late); 2 the mode can't be read, so the test can't tell (also when
+the stop came but the time of the switch away can't be read).
 """
 import argparse
 import asyncio
@@ -44,16 +45,23 @@ class Result:
     ran: bool = True  # the stand-in ran: only then does Austin hear of it
 
 
-async def switched_to() -> dict | None:
-    """The mode the PC was last switched to with success (label, key, at), or None."""
+async def switched_away(since: datetime) -> dict | None:
+    """The first switch away from Covert done with success after since (label, key, at), or
+    None. The first one, so a second switch before the stop can't make a late stop look on
+    time."""
     from src.db.session import AsyncSessionLocal
     from src.machine import morpheus
     async with AsyncSessionLocal() as db:
-        return (await morpheus.last_mode(db))["current"]
+        return await morpheus.first_switch_away(db, night_batch.COVERT, since)
+
+
+def utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 async def drill(minutes: float = DEFAULT_MINUTES) -> Result:
     """The test itself. Prints what to do and what it sees."""
+    began = datetime.now(timezone.utc)
     stay, known = await night_batch.covert_now()
     if not known:
         return Result(False, "Could not read the machine mode, so the test didn't start.", 2,
@@ -61,6 +69,7 @@ async def drill(minutes: float = DEFAULT_MINUTES) -> Result:
     if stay is None:
         return Result(False, "The PC isn't in Covert mode. Switch to it first (/mode covert, "
                              "then approve it), and run this again.", 1, ran=False)
+    since = utc(stay["at"]) if stay.get("at") else began
     limit = night_batch.COVERT_CHECK_SECONDS + LATE_SLACK_SECONDS
     print(f"In Covert since its switch {stay['key']}. A stand-in batch is running: it only "
           f"waits (no model, GPU or PR comments). Switch away now (/mode normal, then approve "
@@ -75,26 +84,32 @@ async def drill(minutes: float = DEFAULT_MINUTES) -> Result:
             stopped.set()
             raise
 
-    left = await night_batch.until_left_covert(stand_in())
+    reads: list = []  # each read of the mode during the watch that worked
+    left = await night_batch.until_left_covert(stand_in(), reads=reads)
     at = datetime.now(timezone.utc)
     if not left:
+        if not reads:
+            return Result(False, f"The machine mode couldn't be read at all during the "
+                                 f"{minutes:g} minutes, so the test can't tell whether the "
+                                 f"stop works.", 2)
         return Result(False, f"Still in Covert after {minutes:g} minutes, so nothing was "
                              f"stopped. Run it again and switch away sooner.", 1)
     if not stopped.is_set():
         return Result(False, "The PC left Covert but the stand-in batch was not stopped: "
                              "stop-on-leave failed.", 1)
     try:
-        now_in = await switched_to()
-    except Exception as e:  # the stop itself is proven; only its timing can't be read
-        now_in = None
-        logging.getLogger(__name__).warning("Could not read the mode switched to (%s)",
+        away = await switched_away(since)
+    except Exception as e:
+        away = None
+        logging.getLogger(__name__).warning("Could not read the switch away (%s)",
                                             type(e).__name__)
-    if not now_in or not now_in.get("at"):
-        return Result(True, "Covert stop test passed: the stand-in batch stopped once the PC "
-                            "left Covert (when the switch away was done couldn't be read).", 0)
-    switch_at = now_in["at"] if now_in["at"].tzinfo else now_in["at"].replace(tzinfo=timezone.utc)
-    after = max(0, round((at - switch_at).total_seconds()))
-    where = f"the switch to {now_in['label']} ({now_in['key']})"
+    if not away or not away.get("at"):
+        # The stop happened, but without its time it can't be called on time
+        return Result(False, "Covert stop test: the stand-in batch stopped once the PC left "
+                             "Covert, but when the switch away was done couldn't be read, so "
+                             "the test can't say it stopped in time. Run it again.", 2)
+    after = max(0, round((at - utc(away["at"])).total_seconds()))
+    where = f"the switch to {away['label']} ({away['key']})"
     if after > limit:
         return Result(False, f"Covert stop test: the stand-in batch stopped {after} s after "
                              f"{where}, later than the {limit} s it should take.", 1)
