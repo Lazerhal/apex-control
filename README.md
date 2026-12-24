@@ -145,6 +145,9 @@ note - Add a note: /note KEY text, or /note KEY for the last ones
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
+build - Ideas, or a build spec for one: /build, or /build ref
+recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
+weekly - What happened in the last 7 days: /weekly, or /weekly days
 costs - Costs and income, last 30 days
 forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
 approvals - What is waiting for your yes or no
@@ -176,6 +179,27 @@ For debugging, the bot logs every update it receives at INFO: the update id, the
 whether the sender is the owner, and only the first word of the text (invisible characters in
 front of it are shown as escapes such as `​`), never the rest. A first word can still be
 a secret if someone sends a lone word, so do not paste secrets into the chat.
+
+### /recommend, /weekly and /build
+
+- `/recommend` lists the open findings of every live project (`GET /api/findings`), most severe
+  first, each with a 6-character ref; `/recommend KEY` lists one project's. `/recommend ref status`
+  marks one (reviewed, accepted, in-progress, done, rejected or new), as the Findings page does.
+  Findings are L1: APEX only suggests, and marking one records what you decided. Oracle's daily
+  findings engine comes in Stage 5; until then the list holds only findings added some other way.
+- `/weekly` (or `/weekly 14`, 1 to 31 days) counts what happened, from `GET /api/weekly`: per live
+  project the tasks finished (with their titles) and added, notes, handoffs, Forge change requests
+  opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
+  model calls with their cost. Nothing is written and no model is asked.
+- `/build` lists the ideas with their refs. `/build ref` files an `idea.to_spec` request (L2,
+  `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
+  a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
+  short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
+  `/build ref` then shows the spec. While the GPU is held (`/gpu`) it waits. A spec the model
+  gives none for (an error, a timeout, an empty answer) is tried again in the next rounds, 12 tries
+  at most, then the request ends as failed without counting against `idea.to_spec`; so does one
+  whose idea was deleted or moved on meanwhile. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
+  pipeline in Stage 6.
 
 ## Approvals
 
@@ -411,7 +435,7 @@ Austin then tells the owner what was done and what failed. Each question is logg
 as `local.review` or `night.doc_draft`.
 
 It is also Covert mode's night shift. The `covert-batch` job looks every minute: once the PC has
-switched to Covert Sleep (`/mode covert`, or the Machine page), it starts the batch, once for that
+switched to Covert (`/mode covert`, or the Machine page), it starts the batch, once for that
 switch, and only within 12 hours of it. A run that starts while the PC is in Covert, at 1:30 or
 from the switch, looks every 30 seconds and stops when the PC leaves Covert (any other mode
 switched to with success). What it was doing is left for the next night, and Austin's report says
@@ -422,6 +446,17 @@ night's 1:30 run is skipped. A run held by the GPU, stopped by leaving Covert, c
 failed part leaves the rest to 1:30. One run at a time: one that would start while another runs waits for it and
 ends with its result. `NIGHT_BATCH_COVERT=false` turns the tie to Covert off (the 1:30 run stays).
 Nothing runs while `/pause` is on or `NIGHT_BATCH_ENABLED` is false.
+
+To prove the stop on the real PC: switch to Covert (`/mode covert`, approved), run
+
+    .venv/bin/python -m src.covert_drill              # waits up to 15 minutes; --minutes 5, --quiet
+
+and switch away (`/mode normal`, approved). It runs a stand-in for the batch's work (it only
+waits: no model, GPU, PR comment or draft) under the same watch a real run has, and says here and
+through Austin how many seconds after the switch away it stopped: it passes within 45 seconds
+(one 30-second look plus a read), timed from the first switch away after the switch to
+Covert. It leaves the batch's record of which switch had its run alone,
+so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
 
 ## Project documents (Scribe)
 
@@ -521,7 +556,9 @@ the machine.
 - **From Windows**: CPU, board and drive temperatures, the fans, the GPU hot spot and Windows' own
   CPU use come from LibreHardwareMonitor through the Windows agent (Morpheus,
   `windows/morpheus_agent`); Windows' memory use comes from Windows itself, since
-  LibreHardwareMonitor's RAM readings stay off. The agent sends them to
+  LibreHardwareMonitor's RAM readings stay off. Each power plan's sleep and hibernate timers on
+  wall power (the never-sleep guard, `power.plan.<plan>.sleep_ac_min` and `.hibernate_ac_min`,
+  0 meaning never) come from Windows' own power settings. The agent sends them to
   `POST /api/machine/readings`; the names it uses are in `src/machine/windows.py`. While it isn't
   running, the Machine page shows the Windows source as not connected.
 
@@ -559,6 +596,16 @@ under the clear level, which is a little lower:
 | WSL memory | `mem.used_pct` | 95% | 85% | 5 |
 | PC memory (Windows) | `host.mem.used_pct` | 95% | 85% | 5 |
 | Disk space | `disk.*.used_pct` | 90% | 85% | 3 |
+| Plan sleep timer (Windows) | `power.plan.*.sleep_ac_min` | 0 min (Never) | 0 min | 2 |
+| Plan hibernate timer (Windows) | `power.plan.*.hibernate_ac_min` | 0 min (Never) | 0 min | 2 |
+| Never-sleep guard can't see (Windows) | `power.guard.unseen` | 0 | 0 | 2 |
+
+The last two are the never-sleep guard: the build node must never sleep or hibernate on wall
+power, so every power plan Windows has is watched, not only the one in use, since the modes switch
+plans. Their message says which plan, and to set its timer to Never in Power Options; the display
+turning off is fine and isn't watched. The third says when the guard itself is blind: timers
+Windows wouldn't give, sleep-enabled plans past the 20 sent, or a round whose read failed. Battery timers aren't watched: on the UPS's battery the
+UPS-safe shutdown flow decides.
 
 Austin sends one message when an alert starts and one when it is over. Telling the owner is the
 master plan's `sentinel.monitor` action (L4), so each message is filed as an approval request of

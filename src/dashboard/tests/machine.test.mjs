@@ -26,7 +26,7 @@ const windowsPy = py('machine/windows.py');
 // The alert rules as GET /api/machine/rules gives them (rules_summary in alerts.py)
 const unitOf = sensor => {
   const last = sensor.split('.').pop();
-  for (const [end, unit] of [['_pct', '%'], ['_c', '°C'], ['_mb', 'MB'], ['_gb', 'GB'], ['_w', 'W'], ['_rpm', 'rpm']]) {
+  for (const [end, unit] of [['_pct', '%'], ['_c', '°C'], ['_mb', 'MB'], ['_gb', 'GB'], ['_w', 'W'], ['_rpm', 'rpm'], ['_min', 'min']]) {
     if (last.endsWith(end) || last === end.slice(1)) return unit;
   }
   return '';
@@ -86,13 +86,29 @@ describe('sensor names', () => {
   test('has a place for every sensor the Windows agent will send', () => {
     const block = windowsPy.match(/^EXPECTED = \{([\s\S]*?)^\}/m);
     assert.ok(block, 'EXPECTED not found in src/machine/windows.py');
-    const names = [...block[1].matchAll(/^\s+"([^"]+)":/gm)].map(x => x[1].replace('<name>', 'cpu_fan_1').replace('<letter>', 'c'));
+    const names = [...block[1].matchAll(/^\s+"([^"]+)":/gm)].map(x => x[1].replace('<name>', 'cpu_fan_1').replace('<letter>', 'c').replace('<plan>', 'power_saver'));
     assert.ok(names.length >= 5);
     for (const name of names) assert.notEqual(m.describeSensor(name).group, 'other', name);
     assert.deepEqual(m.describeSensor('fan.cpu_fan_1.rpm'), { group: 'fans', label: 'cpu fan 1' });
     assert.deepEqual(m.describeSensor('drive.c.temp_c'), { group: 'temps', label: 'Drive C' });
     assert.equal(m.describeSensor('gpu0.fan.rpm').label, 'GPU 0 fan speed');
     assert.deepEqual(m.describeSensor('ups.charge_pct'), { group: 'ups', label: 'Battery charge' });
+    assert.deepEqual(m.describeSensor('power.plan.power_saver.sleep_ac_min'), { group: 'sleep', label: 'power saver: sleep after' });
+    assert.deepEqual(m.describeSensor('power.plan.balanced_2.hibernate_ac_min'), { group: 'sleep', label: 'balanced 2: hibernate after' });
+  });
+  test('shows a sleep timer at 0 as Never', () => {
+    assert.equal(m.fmtReading('power.plan.balanced.sleep_ac_min', 0, 'min'), 'Never');
+    assert.equal(m.fmtReading('power.plan.balanced.sleep_ac_min', 30, 'min'), '30 min');
+    assert.equal(m.fmtReading('power.plan.balanced.hibernate_ac_min', 0, 'min'), 'Never');
+    assert.equal(m.fmtReading('ups.runtime_min', 0, 'min'), '0 min');
+    assert.equal(m.fmtReading('cpu.temp_c', 0, '°C'), '0°C');
+    // A rule's pattern reads the same, so its limit shows as Never too
+    assert.equal(m.fmtReading('power.plan.*.sleep_ac_min', 0, 'min'), 'Never');
+    assert.deepEqual(m.describeSensor('power.guard.unseen'), { group: 'sleep', label: "Timers the guard can't see" });
+    const rule = { id: 'plan_sleep', sensors: 'power.plan.*.sleep_ac_min', label: 'Power plan {}', over: 0, clear: 0, minutes: 2, severity: 'warning', unit: 'min' };
+    assert.equal(m.levelOf(0, rule), 'ok');
+    assert.equal(m.levelOf(15, rule), 'over');
+    assert.equal(m.ruleName(rule, 'power.plan.power_saver.sleep_ac_min'), 'Power plan power saver');
   });
   test('keeps anything else as it came', () => {
     assert.deepEqual(m.describeSensor('psu.out_w'), { group: 'other', label: 'psu.out_w' });

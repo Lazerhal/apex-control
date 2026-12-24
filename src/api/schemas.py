@@ -521,6 +521,18 @@ class IdeaResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class IdeaDetail(IdeaResponse):
+    """One idea with its build spec, drafted after /build (src/idea_build.py), once there is one.
+    Kept off the list: a spec can be 20,000 characters."""
+    structured_description: Optional[str] = None
+
+class IdeaBuildFiled(BaseModel):
+    """The spec request /build filed for an idea (idea.to_spec), and the idea's short ref."""
+    key: str
+    level: str
+    status: str
+    idea_ref: str
+
 class EventCreate(RequestModel):
     kind: str = Field(min_length=1, max_length=50)
     source: str = Field(min_length=1, max_length=30)

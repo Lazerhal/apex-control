@@ -56,6 +56,11 @@ class GpuHeldError(ProviderError):
     """A hold on the GPU (/gpu) kept a call that was made with gpu_stop_on_hold."""
 
 
+class GpuBusyError(ProviderError):
+    """The call got no turn on the GPU in its wait (other work, or a hold): the model was never
+    asked."""
+
+
 def _clean(answer) -> str:
     if not isinstance(answer, str):
         raise ProviderError("the reply held no answer")
@@ -133,7 +138,7 @@ class RoutedModel:
             except gpu_broker.GpuHeldNow as e:
                 raise GpuHeldError(str(e)) from None
             except gpu_broker.GpuUnavailable as e:
-                raise ProviderError(str(e)) from None
+                raise GpuBusyError(str(e)) from None
             run.status, run.error = "ok", None
             return answer
         except ProviderError as e:

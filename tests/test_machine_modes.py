@@ -59,7 +59,7 @@ async def carry_out():
 def test_the_four_modes_use_only_the_agent_s_own_actions():
     from windows.morpheus_agent.actions import ALLOWED
     assert [m.label for m in modes.MODES.values()] == [
-        "Normal", "Quiet Build", "Covert Sleep", "High Performance"]
+        "Normal", "Quiet Build", "Covert", "High Performance"]
     for mode in modes.MODES.values():
         steps = mode.steps()
         assert [s["action"] for s in steps[:2]] == ["power_plan", "display_timeout"]

@@ -193,7 +193,7 @@ function words(part: string): string {
   return part.replace(/_/g, ' ');
 }
 
-export type SensorGroup = 'gpu' | 'cpu' | 'memory' | 'disks' | 'temps' | 'fans' | 'ups' | 'other';
+export type SensorGroup = 'gpu' | 'cpu' | 'memory' | 'disks' | 'temps' | 'fans' | 'ups' | 'sleep' | 'other';
 
 export const GROUP_LABELS: Record<SensorGroup, string> = {
   gpu: 'GPU',
@@ -203,10 +203,11 @@ export const GROUP_LABELS: Record<SensorGroup, string> = {
   temps: 'Temperatures',
   fans: 'Fans',
   ups: 'UPS',
+  sleep: 'Sleep timers on wall power',
   other: 'Other readings',
 };
 
-export const GROUP_ORDER: SensorGroup[] = ['gpu', 'cpu', 'memory', 'disks', 'temps', 'fans', 'ups', 'other'];
+export const GROUP_ORDER: SensorGroup[] = ['gpu', 'cpu', 'memory', 'disks', 'temps', 'fans', 'ups', 'sleep', 'other'];
 
 // What a GPU's own readings are called (gpu0.<this>)
 const GPU_PARTS: Record<string, string> = {
@@ -253,6 +254,10 @@ export function describeSensor(sensor: string): { group: SensorGroup; label: str
   if (m) return { group: 'fans', label: words(m[1]) };
   m = sensor.match(/^drive\.(.+)\.temp_c$/);
   if (m) return { group: 'temps', label: `Drive ${m[1].toUpperCase()}` };
+  // The never-sleep guard: each power plan's timers on wall power (sleep_timers.py on Windows)
+  m = sensor.match(/^power\.plan\.(.+)\.(sleep|hibernate)_ac_min$/);
+  if (m) return { group: 'sleep', label: `${words(m[1])}: ${m[2] === 'sleep' ? 'sleep' : 'hibernate'} after` };
+  if (sensor === 'power.guard.unseen') return { group: 'sleep', label: "Timers the guard can't see" };
   return { group: 'other', label: sensor };
 }
 
@@ -322,6 +327,17 @@ export function groupReadings(readings: MachineReading[]): { group: SensorGroup;
 }
 
 // ── Values ────────────────────────────────────────────────────────
+
+// True for a sleep or hibernate timer, where 0 means the plan never does it
+export function isSleepTimer(sensor: string): boolean {
+  return /^power\.plan\..+\.(sleep|hibernate)_ac_min$/.test(sensor);
+}
+
+// A reading's value on the page: a sleep timer at 0 is "Never", anything else as fmtValue writes it
+export function fmtReading(sensor: string, value: number | null | undefined, unit: string): string {
+  if (value === 0 && isSleepTimer(sensor)) return 'Never';
+  return fmtValue(value, unit);
+}
 
 // A value as Austin's alerts write it (fmt in src/machine/alerts.py): 61.5°C, 97%, 980 rpm
 export function fmtValue(value: number | null | undefined, unit: string): string {

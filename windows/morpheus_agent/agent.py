@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import lhm, memory, power, presence
+from . import lhm, memory, power, presence, sleep_timers
 from .actions import Runner
 from .apex import Apex, ApexError
 from .config import Config
@@ -40,13 +40,14 @@ def setup_logging(cfg: Config) -> None:
 class Agent:
     def __init__(self, cfg: Config, apex: Apex | None = None, runner: Runner | None = None,
                  read_tree=None, read_ups=power.read, running=presence.running_programs,
-                 read_memory=memory.read):
+                 read_memory=memory.read, read_sleep=sleep_timers.read):
         self.cfg = cfg
         self.apex = apex or Apex(cfg.apex_url, cfg.key)
         self.runner = runner or Runner(cfg)
         self.read_tree = read_tree or (lambda: lhm.fetch(cfg.lhm_url))
         self.read_ups = read_ups
         self.read_memory = read_memory
+        self.read_sleep = read_sleep
         self.running = running
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
@@ -65,9 +66,36 @@ class Agent:
             found += memory.readings(self.read_memory())
         except memory.MemoryReadError as e:
             problems.append(str(e))
-        if self.cfg.ups:
-            found += power.readings(self.read_ups())
-        return found[:MAX_READINGS], problems
+        timers: list[tuple[str, float]] = []
+        try:
+            # The never-sleep guard: every power plan's sleep and hibernate timers, and how many
+            # it can't watch (0 when it sees them all)
+            plans = self.read_sleep()
+            if plans is not None:
+                timers = [(sleep_timers.GUARD_SENSOR, sleep_timers.unseen(plans))] \
+                    + sleep_timers.readings(plans)
+            if problem := sleep_timers.problems(plans):
+                problems.append(problem)
+        except Exception as e:  # whatever went wrong, the other readings still go
+            problems.append(str(e) if isinstance(e, sleep_timers.SleepReadError)
+                            else f"The power plans' timers couldn't be read ({type(e).__name__}: {e})")
+            timers = [(sleep_timers.GUARD_SENSOR, 1.0)]  # blind this round: APEX alerts
+        # The timers and the UPS's readings keep their room (at most 2 * MAX_PLANS + 4): anything
+        # cut is cut from the sensors, and said
+        ups = power.readings(self.read_ups()) if self.cfg.ups else []
+        keep = max(0, MAX_READINGS - len(ups))  # only short if MAX_READINGS were tiny
+        if len(timers) > keep and keep:
+            # Timers cut to fit are timers the guard can't see: counted, and said
+            cut = len(timers) - keep
+            timers = [(timers[0][0], timers[0][1] + cut)] + timers[1:keep]
+            problems.append(f"{cut} power plan timer readings left out: at most "
+                            f"{MAX_READINGS} go in one round")
+        timers = timers[:keep]
+        room = max(0, MAX_READINGS - len(timers) - len(ups))
+        if len(found) > room:
+            problems.append(f"{len(found) - room} sensor readings left out: at most "
+                            f"{MAX_READINGS} go in one round")
+        return found[:room] + timers + ups, problems
 
     def _say(self, part: str, problems: list[str]) -> None:
         """A problem goes in the log once, not every round; its end is logged too. The readings
