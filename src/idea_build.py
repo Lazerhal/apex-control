@@ -209,7 +209,7 @@ async def _busy(session_factory, request_id, name: str, idea_id, why: str) -> st
         if busy < MAX_BUSY_ROUNDS:
             req.proposed_action = {**(req.proposed_action or {}), "busy": busy}
             await db.commit()
-            return "held"
+            return "busy"  # the round goes on: the next request may get a turn
         await _end(db, req, "failed",
                    f"{name}: no spec drafted for the idea {ref(idea_id)}: the GPU had no turn "
                    f"for it in {MAX_BUSY_ROUNDS} rounds ({why}). /build {ref(idea_id)} asks again.",

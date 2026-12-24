@@ -1605,8 +1605,10 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              f"model drafts the spec for {one_line(idea['title'])}, and I tell "
                              "you when it's ready.")
                 else:
+                    how = (f"/approve {filed['key']}, then /confirm {filed['key']} <code> within "
+                           "60 seconds" if filed["level"] == "L3" else f"/approve {filed['key']}")
                     reply = (f"{filed['key']} filed ({filed['level']}): draft a build spec for "
-                             f"{one_line(idea['title'])}.\nApprove it with /approve {filed['key']}; "
+                             f"{one_line(idea['title'])}.\nApprove it with {how}; "
                              "the local model on this PC then drafts it, and I tell you when "
                              "it's ready.")
     except ApiProblem as e:

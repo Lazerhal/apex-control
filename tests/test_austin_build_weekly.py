@@ -323,6 +323,14 @@ async def test_only_hunter_s_own_spec_request_is_approved_at_once(bot, idea, cli
     assert (res.status_code, res.json()["status"]) == (201, "approved")
 
 
+
+async def test_build_names_the_confirm_step_at_l3(bot, idea, db):
+    await db.execute("insert into action_levels (type, level, clean_runs) values "
+                     "('idea.to_spec', 'L3', 0)")
+    reply = await send(bot, f"/build {ref(idea['id'])}")
+    assert " filed (L3)" in reply and "then /confirm A-" in reply
+
+
 @pytest.mark.parametrize("answer, fail", [("\x00 \n", None), ("", None), (None, ""),
                                           ("I can't help with that.", None),
                                           ("## Problem\nOnly one section.", None)])
