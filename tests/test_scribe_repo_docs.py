@@ -353,7 +353,8 @@ async def test_a_missing_cell_clears_nothing_with_replace(repo, client):
 
 async def test_a_row_without_an_id_is_imported_once(repo):
     await repo.copy()
-    header = next(line for line in repo.read("docs/tasks.md").splitlines() if line.startswith("| ID |"))
+    header = ("| ID | Title | Description | Priority | Type | Estimated effort | Assigned to | "
+              "Blocked by | Added date | Completed date |")
     text = repo.read("docs/tasks.md").split("## Task backlog")[0]
     (repo.repo / "docs/tasks.md").write_text(
         text + "## Task backlog\n\n### Tasks\n\n" + header + "\n"
