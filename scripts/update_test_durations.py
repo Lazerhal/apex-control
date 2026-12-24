@@ -3,6 +3,9 @@
     python -m pytest --junitxml=junit.xml            # a full run, sharded or not
     python scripts/update_test_durations.py junit.xml [more.xml ...]
 
+Every CI run keeps each shard's report as the artifact api-shard-N (junit-N.xml), so the
+four reports from one run on GitHub are a full run.
+
 Each file's time is the sum of its tests' times, rounded to a tenth of a second. Files that
 no longer exist drop out; files the reports don't mention keep their old time.
 """
