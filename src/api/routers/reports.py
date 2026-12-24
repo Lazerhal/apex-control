@@ -23,6 +23,7 @@ from src.db.models import (
     ModelRun, Project, Recommendation, RepoActivity, ScoutReport, Task,
 )
 from src.db.session import get_db
+from src.model_log import ON_A_PLAN
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -184,8 +185,10 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         done.order_by(Task.completed_at.desc(), Task.id).limit(LIST_LIMIT))).all()]
     changes = select(ChangeRequest, Project).join(Project, ChangeRequest.project_id == Project.id)
     finished_in = in_period(func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at))
+    merged_query = changes.where(live, ChangeRequest.status == "merged", finished_in)
+    merged_count = await db.scalar(select(func.count()).select_from(merged_query.subquery()))
     merged = [_change(c, p) for c, p in (await db.execute(
-        changes.where(live, ChangeRequest.status == "merged", finished_in)
+        merged_query
         .order_by(ChangeRequest.finished_at.desc().nulls_last(), ChangeRequest.id)
         .limit(LIST_LIMIT))).all()]
     commits_7d = None
@@ -235,13 +238,18 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         .limit(NEXT_UP_LIMIT))).all()]
 
     # Money: model calls and Ledger income in the period
+    # A run on a plan (a subscription) stores its list price, not money spent: kept apart
+    on_plan = ModelRun.routing_class == ON_A_PLAN
     spend_rows = (await db.execute(
-        select(ModelRun.project_id, func.coalesce(func.sum(ModelRun.cost_usd), 0),
+        select(ModelRun.project_id,
+               func.coalesce(func.sum(ModelRun.cost_usd).filter(~on_plan), 0),
+               func.coalesce(func.sum(ModelRun.cost_usd).filter(on_plan), 0),
                func.count(), func.count().filter(ModelRun.status == "failed"))
         .where(in_period(ModelRun.created_at)).group_by(ModelRun.project_id))).all()
-    spend, model_cost, model_calls, model_failures = [], 0.0, 0, 0
-    for project_id, cost, calls, failures in spend_rows:
+    spend, model_cost, plan_value, model_calls, model_failures = [], 0.0, 0.0, 0, 0
+    for project_id, cost, plan_cost, calls, failures in spend_rows:
         model_cost += float(cost)
+        plan_value += float(plan_cost)
         model_calls += calls
         model_failures += failures
         p = by_id.get(project_id)
@@ -261,7 +269,8 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
                   .where(in_period(IncomeRecord.occurred_at))
                   .group_by(IncomeRecord.currency).order_by(IncomeRecord.currency))).all()]
     money = ReportMoney(
-        model_cost_usd=round(model_cost, 6), model_calls=model_calls,
+        model_cost_usd=round(model_cost, 6), model_plan_usd=round(plan_value, 6),
+        model_calls=model_calls,
         model_failures=model_failures, spend_by_project=spend, income=income,
         monthly_cost_usd=float(sum((p.monthly_cost_usd or 0) for p in projects)),
         monthly_revenue_usd=float(sum((p.monthly_revenue_usd or 0) for p in projects)))
@@ -299,7 +308,8 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     return ReportResponse(
         period=period, since=since, until=until,
         shipped=ReportShipped(tasks_done=tasks_done, tasks_done_count=tasks_done_count or 0,
-                              forge_merged=merged, commits_7d=commits_7d),
+                              forge_merged=merged, forge_merged_count=merged_count or 0,
+                              commits_7d=commits_7d),
         stuck=ReportStuck(blocked_tasks=blocked, forge_failed=failed,
                           approvals_pending=pending[0], oldest_pending_approval_at=pending[1],
                           stale_prs=stale_prs[:LIST_LIMIT], ci_failing=ci_failing),

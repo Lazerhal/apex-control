@@ -15,6 +15,7 @@ import {
   emptyForm,
   filterAssets,
   formOf,
+  patchOf,
   projectLabel,
   projectOptions,
   saveError,
@@ -126,6 +127,8 @@ export default function ReusePage() {
   const [open, setOpen] = useState<string | null>(null);
   // null: no form; 'new': adding; otherwise the id being edited
   const [editing, setEditing] = useState<string | null>(null);
+  // The entry as the form opened with it: a save sends only what changed since
+  const [editBase, setEditBase] = useState<AssetForm | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
@@ -152,12 +155,13 @@ export default function ReusePage() {
   useEffect(() => { load(); }, [load]);
 
   const save = async (form: AssetForm) => {
-    const result = bodyOf(form);
+    const isNew = editing === 'new';
+    const result = isNew || !editBase ? bodyOf(form) : patchOf(editBase, form);
     if ('error' in result) { setFormError(result.error); return; }
+    if (!isNew && Object.keys(result.body).length === 0) { setEditing(null); return; }
     setSaving(true);
     setFormError(null);
     try {
-      const isNew = editing === 'new';
       await apiFetch(assetPath(isNew ? undefined : editing ?? undefined), {
         method: isNew ? 'POST' : 'PATCH',
         body: JSON.stringify(result.body),
@@ -277,7 +281,7 @@ export default function ReusePage() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {shown.map(a => {
             if (editing === a.id) {
-              return <AssetEditor key={a.id} initial={formOf(a)} saving={saving} error={formError} onSave={save} onCancel={() => setEditing(null)} />;
+              return <AssetEditor key={a.id} initial={editBase ?? formOf(a)} saving={saving} error={formError} onSave={save} onCancel={() => setEditing(null)} />;
             }
             const expanded = open === a.id;
             const working = busy.has(a.id);
@@ -307,7 +311,7 @@ export default function ReusePage() {
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                    <button style={smallButton} disabled={working || saving} onClick={() => { setEditing(a.id); setFormError(null); }}>Edit</button>
+                    <button style={smallButton} disabled={working || saving} onClick={() => { setEditing(a.id); setEditBase(formOf(a)); setFormError(null); }}>Edit</button>
                     <button style={{ ...smallButton, cursor: working ? 'wait' : 'pointer' }} disabled={working} onClick={() => remove(a)}>Delete</button>
                   </div>
                 </div>

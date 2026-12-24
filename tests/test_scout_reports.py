@@ -74,7 +74,9 @@ async def test_one_report_whole(client, db):
     assert body["answer"] == "Full [1] and [2]." and body["sensitive"] is True
     # A source the page cannot link to keeps its number, as text with no link
     assert body["sources"] == [{"title": "One", "url": "https://one.example/"},
-                               {"title": "javascript:alert(1)", "url": ""}]
+                               {"title": "javascript:alert(1)", "url": ""},
+                               {"title": "", "url": ""}]
+    assert body["source_count"] == len(body["sources"])
 
 
 async def test_unknown_report_is_404(client):

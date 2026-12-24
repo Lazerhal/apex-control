@@ -360,7 +360,9 @@ class ReportIncome(BaseModel):
     refunds: int
 
 class ReportMoney(BaseModel):
+    # Paid calls only. Runs on a plan (a subscription) store a list price, counted apart
     model_cost_usd: float
+    model_plan_usd: float
     model_calls: int
     model_failures: int
     spend_by_project: list[ReportSpend]
@@ -397,6 +399,7 @@ class ReportShipped(BaseModel):
     tasks_done: list[ReportTask]
     tasks_done_count: int
     forge_merged: list[ReportChange]
+    forge_merged_count: int
     # Commits on default branches in the last 7 days, from the GitHub ingestor; week only
     commits_7d: Optional[int]
 

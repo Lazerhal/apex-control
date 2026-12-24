@@ -89,14 +89,12 @@ def _preview(answer: str) -> str:
 
 
 def _sources(stored) -> list[ScoutSource]:
-    """The stored sources the page can link to, in the order the answer numbers them.
-
-    A source that is not an http(s) address keeps its place as plain text, so [n] in the
+    """Every stored source, in the order the answer numbers them. One that is not an http(s)
+    address, or not in the shape Scout writes, keeps its place without a link, so [n] in the
     answer still points at the right entry."""
     sources = []
     for item in stored if isinstance(stored, list) else []:
-        if not isinstance(item, dict):
-            continue
+        item = item if isinstance(item, dict) else {}
         url = item.get("url") if isinstance(item.get("url"), str) else ""
         title = item.get("title") if isinstance(item.get("title"), str) else ""
         sources.append(ScoutSource(title=title or url, url=web_link(url) or ""))

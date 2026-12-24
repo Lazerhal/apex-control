@@ -63,6 +63,7 @@ export type Report = {
     tasks_done: ReportTask[];
     tasks_done_count: number;
     forge_merged: ReportChange[];
+    forge_merged_count: number;
     commits_7d: number | null;
   };
   stuck: {
@@ -75,7 +76,8 @@ export type Report = {
   };
   next_up: ReportTask[];
   money: {
-    model_cost_usd: number;
+    model_cost_usd: number; // paid calls only
+    model_plan_usd: number; // list price of runs on a plan, not money spent
     model_calls: number;
     model_failures: number;
     spend_by_project: { project: ReportProject | null; cost_usd: number; calls: number }[];
@@ -120,7 +122,7 @@ export function stuckCount(report: Report): number {
 export function headline(report: Report): string {
   const span = report.period === 'day' ? 'In the last day' : 'In the last week';
   const done = report.shipped.tasks_done_count;
-  const merged = report.shipped.forge_merged.length;
+  const merged = report.shipped.forge_merged_count;
   const parts = [plural(done, 'task') + ' done'];
   if (merged) parts.push(plural(merged, 'Forge change') + ' merged');
   const stuck = stuckCount(report);

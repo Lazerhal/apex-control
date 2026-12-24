@@ -19,11 +19,11 @@ const APX = { id: 'p1', apex_id: 'SAAS-001', key: 'APX', name: 'APEX' };
 
 const empty = () => ({
   period: 'day', since: '2026-12-23T00:00:00Z', until: '2026-12-24T00:00:00Z',
-  shipped: { tasks_done: [], tasks_done_count: 0, forge_merged: [], commits_7d: null },
+  shipped: { tasks_done: [], tasks_done_count: 0, forge_merged: [], forge_merged_count: 0, commits_7d: null },
   stuck: { blocked_tasks: [], forge_failed: [], approvals_pending: 0, oldest_pending_approval_at: null,
     stale_prs: [], ci_failing: [] },
   next_up: [],
-  money: { model_cost_usd: 0, model_calls: 0, model_failures: 0, spend_by_project: [], income: [],
+  money: { model_cost_usd: 0, model_plan_usd: 0, model_calls: 0, model_failures: 0, spend_by_project: [], income: [],
     monthly_cost_usd: 0, monthly_revenue_usd: 0 },
   activity: { events: 0, errors: 0, by_module: {} },
   intake: { ideas: 0, findings: 0, scout_reports: 0, approvals_requested: 0 },
@@ -56,7 +56,8 @@ describe('headline', () => {
     const r = empty();
     r.period = 'week';
     r.shipped.tasks_done_count = 1;
-    r.shipped.forge_merged = [{ id: 'c' }, { id: 'd' }];
+    r.shipped.forge_merged = [{ id: 'c' }]; // the list is capped; the count is not
+    r.shipped.forge_merged_count = 2;
     r.stuck.blocked_tasks = [{ id: 't' }];
     r.stuck.approvals_pending = 3; // counts as one thing
     r.projects = [{ health: 'attention' }, { health: 'good' }];

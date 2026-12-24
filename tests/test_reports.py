@@ -56,7 +56,7 @@ async def test_an_empty_apex(client):
     body = await report(client)
     assert body["period"] == "day" and body["projects"] == []
     assert body["shipped"] == {"tasks_done": [], "tasks_done_count": 0, "forge_merged": [],
-                               "commits_7d": None}
+                               "forge_merged_count": 0, "commits_7d": None}
     assert body["money"]["model_calls"] == 0 and body["money"]["income"] == []
     since = datetime.fromisoformat(body["since"])
     until = datetime.fromisoformat(body["until"])
@@ -106,20 +106,22 @@ async def test_shipped_and_stuck(client, db):
     week = await report(client, "week")
     assert week["shipped"]["tasks_done_count"] == 2
     assert [c["key"] for c in week["shipped"]["forge_merged"]] == ["APX-1", "APX-3"]
+    assert week["shipped"]["forge_merged_count"] == 2
     assert week["shipped"]["commits_7d"] == 3
 
 
 async def test_money_activity_and_intake(client, db):
     apx = await new_project(client, "apex", "APX", monthly_cost_usd=20)
     ggd = await new_project(client, "games", "GGD", monthly_revenue_usd=5)
-    for project, cost, status, age in [(apx, 0.5, "ok", "1 hour"), (apx, 0.25, "failed", "2 hours"),
-                                       (ggd, 1.0, "ok", "3 hours"), (None, 0.1, "ok", "1 hour"),
-                                       (apx, 9.0, "ok", "3 days")]:
+    for project, cost, status, age, routing in [
+            (apx, 0.5, "ok", "1 hour", "2"), (apx, 0.25, "failed", "2 hours", "2"),
+            (ggd, 1.0, "ok", "3 hours", "2"), (None, 0.1, "ok", "1 hour", "2"),
+            (apx, 9.0, "ok", "3 days", "2"), (apx, 4.0, "ok", "1 hour", "plan")]:
         await db.execute(
             "insert into model_runs (id, project_id, task_type, model, provider, routing_class, "
-            "cost_usd, status, created_at) values (gen_random_uuid(), $1, 't', 'm', 'p', 'cheap', "
+            "cost_usd, status, created_at) values (gen_random_uuid(), $1, 't', 'm', 'p', $4, "
             f"$2, $3, now() - interval '{age}')",
-            uuid.UUID(project["id"]) if project else None, cost, status)
+            uuid.UUID(project["id"]) if project else None, cost, status, routing)
     for n, (kind, amount, fee) in enumerate([("sale", 1000, 59), ("sale", 500, 30), ("refund", -500, 0)]):
         await db.execute(
             "insert into income_records (source, account, external_id, kind, project_id, occurred_at, "
@@ -130,8 +132,10 @@ async def test_money_activity_and_intake(client, db):
 
     body = await report(client)
     money = body["money"]
-    assert money["model_calls"] == 4 and money["model_failures"] == 1
+    # The run on a plan counts as a call, but its list price is not money spent
+    assert money["model_calls"] == 5 and money["model_failures"] == 1
     assert money["model_cost_usd"] == pytest.approx(1.85)
+    assert money["model_plan_usd"] == pytest.approx(4.0)
     assert [(s["project"]["key"] if s["project"] else None, s["cost_usd"]) for s in money["spend_by_project"]] == [
         ("GGD", 1.0), ("APX", 0.75), (None, 0.1)]
     assert money["income"] == [{"currency": "usd", "gross_minor": 1000, "net_minor": 911,

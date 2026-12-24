@@ -162,10 +162,18 @@ export default function ScoutPage() {
         setAskError('Scout has not stored an answer yet. It may have failed; try asking again.');
         return;
       }
-      const data = await loadRef.current();
-      const found = data?.find(r => r.question === waiting.question && Date.parse(r.created_at) >= waiting.since - 60_000);
+      // The newest reports of every project: the filters on screen may hide the one asked
+      let newest: ScoutReport[] = [];
+      try {
+        newest = await apiFetch(`/api/scout/reports${reportsQuery({ limit: PAGE })}`);
+      } catch (e) {
+        console.error(e);
+        return;
+      }
+      const found = newest.find(r => r.question === waiting.question && Date.parse(r.created_at) >= waiting.since - 60_000);
       if (found) {
         setWaiting(null);
+        await loadRef.current();
         setOpen(null);
         openReport(found.id);
       }

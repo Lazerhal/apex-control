@@ -100,6 +100,17 @@ describe('the form', () => {
     }
   });
 
+  test('an edit sends only what changed', () => {
+    const base = reuse.formOf(asset({ source_project: { ...APX, key: null }, used_by: [GGD] }));
+    assert.equal(base.source_project, ''); // a source with no key cannot be shown by key
+    assert.deepEqual(reuse.patchOf(base, base), { body: {} });
+    assert.deepEqual(reuse.patchOf(base, { ...base, name: 'Auth kit' }), { body: { name: 'Auth kit' } });
+    assert.deepEqual(reuse.patchOf(base, { ...base, used_by: 'ggd, APX' }), { body: { used_by: ['GGD', 'APX'] } });
+    assert.deepEqual(reuse.patchOf(base, { ...base, tags: 'AUTH' }), { body: {} }); // same tag, cleaned
+    assert.deepEqual(reuse.patchOf(base, { ...base, quality_score: '2' }), { body: { quality_score: 2 } });
+    assert.ok('error' in reuse.patchOf(base, { ...base, name: '' }));
+  });
+
   test('paths and errors', () => {
     assert.equal(reuse.assetPath(), '/api/reuse');
     assert.equal(reuse.assetPath('a/1'), '/api/reuse/a%2F1');

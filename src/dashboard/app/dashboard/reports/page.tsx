@@ -115,8 +115,10 @@ export default function ReportsPage() {
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
 
-  // A report for the other period stays on screen until the new one arrives
   const r = report;
+  // Just after a switch, the other period's report is still the one held: shown dimmed and
+  // marked, never as if it were the period picked
+  const stale = r !== null && r.period !== period;
   const health = r ? countHealth(r.projects) : { good: 0, watch: 0, attention: 0 };
 
   return (
@@ -138,8 +140,13 @@ export default function ReportsPage() {
         </div>
       )}
 
+      {stale && r && (
+        <p role="status" style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
+          Loading the last {period}... The report below is still the last {r.period}.
+        </p>
+      )}
       {r && (
-        <>
+        <div style={{ opacity: stale ? 0.5 : 1 }}>
           <p style={{ fontSize: '15px', margin: '0 0 6px' }}>{headline(r)}</p>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 20px' }}>
             Worked out just now from what APEX stores.{r.period === 'week'
@@ -148,7 +155,7 @@ export default function ReportsPage() {
 
           <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
             <Stat label="Tasks done" value={r.shipped.tasks_done_count} color="#10B981" />
-            <Stat label="Forge merged" value={r.shipped.forge_merged.length} />
+            <Stat label="Forge merged" value={r.shipped.forge_merged_count} />
             {r.shipped.commits_7d !== null && <Stat label="Commits (7 days)" value={r.shipped.commits_7d} />}
             <Stat label="Model spend" value={usd(r.money.model_cost_usd)} />
             <Stat label="Needs attention" value={health.attention} color={HEALTH_COLORS.attention} />
@@ -195,7 +202,9 @@ export default function ReportsPage() {
               {r.stuck.stale_prs.map(pr => (
                 <Row key={`${pr.project.id}-${pr.number}`}>
                   <Key project={pr.project} />
-                  <a href={pr.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontFamily: 'var(--mono)', fontSize: '12px' }}>#{pr.number}</a>
+                  {safeLink(pr.url)
+                    ? <a href={safeLink(pr.url) as string} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontFamily: 'var(--mono)', fontSize: '12px' }}>#{pr.number}</a>
+                    : <span style={{ fontFamily: 'var(--mono)', fontSize: '12px' }}>#{pr.number}</span>}
                   <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{pr.title}</span>
                   <Muted>untouched {ago(pr.updated_at)}</Muted>
                 </Row>
@@ -208,6 +217,9 @@ export default function ReportsPage() {
             </Section>
 
             <Section title="Money">
+              {r.money.model_plan_usd > 0 && (
+                <Row><span style={{ flex: 1 }}>On plans (list price, not paid)</span><span style={{ fontFamily: 'var(--mono)', color: 'var(--text-muted)' }}>{usd(r.money.model_plan_usd)}</span></Row>
+              )}
               <Row><span style={{ flex: 1 }}>Model calls</span><span style={{ fontFamily: 'var(--mono)' }}>{r.money.model_calls}{r.money.model_failures ? ` (${r.money.model_failures} failed)` : ''}</span></Row>
               {r.money.spend_by_project.slice(0, 6).map(s => (
                 <Row key={s.project?.id ?? 'none'}>
@@ -276,7 +288,7 @@ export default function ReportsPage() {
               ))}
             </div>
           )}
-        </>
+        </div>
       )}
     </div>
   );

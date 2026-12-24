@@ -173,6 +173,23 @@ export function bodyOf(form: AssetForm): { body: AssetBody } | { error: string }
   };
 }
 
+// The fields an edit changed, so a save never rewrites what the form cannot show: projects
+// that were deleted, or that have no key, stay in Used by, and a source with no key stays,
+// unless that field was edited. Nothing changed: an empty body.
+export function patchOf(initial: AssetForm, form: AssetForm): { body: Partial<AssetBody> } | { error: string } {
+  const next = bodyOf(form);
+  if ('error' in next) return next;
+  const before = bodyOf(initial);
+  if ('error' in before) return next; // what was stored cannot be compared: send it all
+  const body: Partial<AssetBody> = {};
+  for (const key of Object.keys(next.body) as (keyof AssetBody)[]) {
+    if (JSON.stringify(next.body[key]) !== JSON.stringify(before.body[key])) {
+      (body as Record<string, unknown>)[key] = next.body[key];
+    }
+  }
+  return { body };
+}
+
 export function assetPath(id?: string): string {
   return id ? `/api/reuse/${encodeURIComponent(id)}` : '/api/reuse';
 }
