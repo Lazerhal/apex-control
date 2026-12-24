@@ -19,9 +19,9 @@ const APX = { id: 'p1', apex_id: 'SAAS-001', key: 'APX', name: 'APEX' };
 
 const empty = () => ({
   period: 'day', since: '2026-12-23T00:00:00Z', until: '2026-12-24T00:00:00Z',
-  shipped: { tasks_done: [], tasks_done_count: 0, forge_merged: [], forge_merged_count: 0, commits_7d: null },
+  shipped: { tasks_done: [], tasks_done_count: 0, forge_merged: [], forge_merged_count: 0, commits_7d: null, commits_7d_capped: false },
   stuck: { blocked_tasks: [], blocked_count: 0, forge_failed: [], forge_failed_count: 0, approvals_pending: 0,
-    oldest_pending_approval_at: null, stale_prs: [], stale_pr_count: 0, ci_failing: [] },
+    oldest_pending_approval_at: null, stale_prs: [], stale_pr_count: 0, stale_prs_partial: false, ci_failing: [] },
   next_up: [],
   money: { model_cost_usd: 0, model_plan_usd: 0, model_calls: 0, model_failures: 0, spend_by_project: [], income: [],
     monthly_cost_usd: 0, monthly_revenue_usd: 0 },
@@ -80,6 +80,15 @@ describe('formatting', () => {
     assert.equal(reports.usd(NaN), '$0');
     assert.equal(reports.money(91100, 'usd'), '911.00 USD');
     assert.equal(reports.money(500, 'jpy'), '500 JPY');
+    assert.equal(reports.money(500, 'XOF'), '500 XOF');
+  });
+
+  test('zero-decimal currencies match the ledger', () => {
+    const rules = readFileSync(fileURLToPath(new URL('../../ledger/rules.py', import.meta.url)), 'utf8');
+    const block = rules.match(/ZERO_DECIMAL = frozenset\(\{([^}]*)\}\)/);
+    assert.ok(block, 'ZERO_DECIMAL not found in src/ledger/rules.py');
+    const ledger = [...block[1].matchAll(/"([a-z]{3})"/g)].map(m => m[1]).sort();
+    assert.deepEqual([...reports.ZERO_DECIMAL].sort(), ledger);
   });
 
   test('labels, times and links', () => {

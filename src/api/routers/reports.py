@@ -8,11 +8,12 @@ own words on top; until then this is the review's data.
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.approval_rules import OPEN as APPROVAL_OPEN
 from src.api.routers.integrations import github_status
+from src.github_ingest import COMMITS_PAGE
 from src.api.schemas import (
     FINDING_CLOSED_STATUSES, REPORT_PERIODS, ProjectHealth, ReportActivity, ReportChange,
     ReportIncome, ReportIntake, ReportMachine, ReportMoney, ReportPullRequest, ReportResponse,
@@ -105,6 +106,8 @@ def project_health(*, stage: str, completeness: int, doc_sync: str | None,
         watch.append("GitHub has not been read for a while")
     if stage in BUSY_STAGES and last_commit_at is not None and now - last_commit_at > QUIET_AFTER:
         watch.append(f"no commit for {(now - last_commit_at).days} days")
+    elif stage in BUSY_STAGES and last_commit_at is None and github in ("ok", "stale"):
+        watch.append("no commit seen on its default branch")
     if cost_flag and cost_flag != "healthy":
         watch.append(f"costs flagged {cost_flag}")
     level = "attention" if attention else "watch" if watch else "good"
@@ -174,6 +177,8 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     until = datetime.now(timezone.utc)
     since = until - PERIODS[period]
     in_period = lambda column: and_(column >= since, column <= until)  # noqa: E731
+    # Every query below reads one snapshot, so each list agrees with its count
+    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
 
     projects = (await db.execute(
         select(Project).where(Project.deleted_at.is_(None))
@@ -194,11 +199,6 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         merged_query
         .order_by(ChangeRequest.finished_at.desc().nulls_last(), ChangeRequest.id)
         .limit(LIST_LIMIT))).all()]
-    commits_7d = None
-    if period == "week":
-        commits_7d = await db.scalar(
-            select(func.coalesce(func.sum(RepoActivity.commits_7d), 0))
-            .join(Project, RepoActivity.project_id == Project.id).where(live))
 
     # Stuck: blocked tasks, failed Forge requests, waiting approvals, idle PRs, failing CI
     # Stuck is how things stand now, whatever the period: a request that failed last week and
@@ -218,7 +218,10 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         select(func.count(), func.min(ApprovalRequest.created_at))
         .where(ApprovalRequest.status.in_(sorted(APPROVAL_OPEN))))).one()
     by_id = {p.id: p for p in projects}
-    stale_prs, ci_failing = [], []
+    stale_prs, ci_failing, stale_prs_partial = [], [], False
+    # One read per repo, the newest: two projects may share a repo, and a read of a project's
+    # previous repo (github_status: waiting) does not count
+    repo_reads: dict[str, tuple] = {}
     for row in (await db.execute(select(RepoActivity).where(
             RepoActivity.project_id.in_(list(by_id))))).scalars() if by_id else []:
         p = by_id[row.project_id]
@@ -227,12 +230,25 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
             continue
         if gh.ci == "failure":
             ci_failing.append(_ref(p))
+        repo = (gh.repo or "").lower()
+        if repo not in repo_reads or (gh.ok_at or until) > (repo_reads[repo][0].ok_at or until):
+            repo_reads[repo] = (gh, p)
+    for gh, p in repo_reads.values():
+        # The ingestor keeps the newest PRs only: an older idle one may not be among them
+        if gh.open_pr_count_capped or (gh.open_pr_count or 0) > len(gh.open_prs):
+            stale_prs_partial = True
         for pr in gh.open_prs:
             if pr.draft or pr.updated_at is None or until - pr.updated_at < STALE_PR_AFTER:
                 continue
             stale_prs.append(ReportPullRequest(number=pr.number, title=pr.title,
                                                updated_at=pr.updated_at, url=pr.url,
                                                project=_ref(p)))
+    commits_7d, commits_7d_capped = None, False
+    if period == "week":
+        counts = [gh.commits_7d for gh, _ in repo_reads.values() if gh.commits_7d is not None]
+        commits_7d = sum(counts)
+        # A repo read stops at one page of commits: past it the sum is at least this many
+        commits_7d_capped = any(n >= COMMITS_PAGE for n in counts)
     stale_prs.sort(key=lambda pr: pr.updated_at)
     order = {p.id: n for n, p in enumerate(projects)}
     ci_failing.sort(key=lambda ref: order[ref.id])
@@ -316,11 +332,12 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         period=period, since=since, until=until,
         shipped=ReportShipped(tasks_done=tasks_done, tasks_done_count=tasks_done_count or 0,
                               forge_merged=merged, forge_merged_count=merged_count or 0,
-                              commits_7d=commits_7d),
+                              commits_7d=commits_7d, commits_7d_capped=commits_7d_capped),
         stuck=ReportStuck(blocked_tasks=blocked, blocked_count=blocked_count or 0,
                           forge_failed=failed, forge_failed_count=failed_count or 0,
                           approvals_pending=pending[0], oldest_pending_approval_at=pending[1],
                           stale_prs=stale_prs[:LIST_LIMIT], stale_pr_count=len(stale_prs),
+                          stale_prs_partial=stale_prs_partial,
                           ci_failing=ci_failing),
         next_up=next_up, money=money, activity=activity, intake=intake, machine=machine,
         projects=await _projects_health(db, projects, until))

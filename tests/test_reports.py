@@ -35,15 +35,15 @@ async def change(db, project, number, status, hours=1, error=None):
 
 
 async def repo(db, project, ci="success", prs=(), commits=3, error=None, ok_minutes=5,
-               last_commit_days=0):
+               last_commit_days=0, name="o/r", open_count=None):
     await db.execute(
         """insert into repo_activity (id, project_id, repo, ci_state, open_pr_count, open_prs,
                commits_7d, checked_at, ok_at, error, last_commit_sha, last_commit_at)
-           values (gen_random_uuid(), $1, 'o/r', $2, $3, $4::jsonb, $5, now(),
+           values (gen_random_uuid(), $1, $9, $2, $3, $4::jsonb, $5, now(),
                    now() - make_interval(mins => $6), $7, 'abc123',
                    now() - make_interval(days => $8))""",
-        uuid.UUID(project["id"]), ci, len(prs), json.dumps(list(prs)), commits, ok_minutes,
-        error, last_commit_days)
+        uuid.UUID(project["id"]), ci, len(prs) if open_count is None else open_count,
+        json.dumps(list(prs)), commits, ok_minutes, error, last_commit_days, name)
 
 
 async def report(client, period="day"):
@@ -56,7 +56,8 @@ async def test_an_empty_apex(client):
     body = await report(client)
     assert body["period"] == "day" and body["projects"] == []
     assert body["shipped"] == {"tasks_done": [], "tasks_done_count": 0, "forge_merged": [],
-                               "forge_merged_count": 0, "commits_7d": None}
+                               "forge_merged_count": 0, "commits_7d": None,
+                               "commits_7d_capped": False}
     assert body["money"]["model_calls"] == 0 and body["money"]["income"] == []
     since = datetime.fromisoformat(body["since"])
     until = datetime.fromisoformat(body["until"])
@@ -101,6 +102,7 @@ async def test_shipped_and_stuck(client, db):
     assert [(c["key"], c["error"]) for c in stuck["forge_failed"]] == [
         ("APX-2", "tests failed"), ("APX-4", "old failure")]
     assert (stuck["forge_failed_count"], stuck["blocked_count"], stuck["stale_pr_count"]) == (2, 2, 1)
+    assert stuck["stale_prs_partial"] is False
     assert [p["number"] for p in stuck["stale_prs"]] == [7]
     assert stuck["stale_prs"][0]["url"] == "https://github.com/o/r/pull/7"
     assert [p["key"] for p in stuck["ci_failing"]] == ["APX"]
@@ -112,6 +114,33 @@ async def test_shipped_and_stuck(client, db):
     assert [c["key"] for c in week["shipped"]["forge_merged"]] == ["APX-1", "APX-3"]
     assert week["shipped"]["forge_merged_count"] == 2
     assert week["shipped"]["commits_7d"] == 3
+
+
+async def test_commits_count_each_repo_once_and_only_the_current_repo(client, db):
+    apx = await new_project(client, "apex", "APX", github_repo="https://github.com/o/r")
+    two = await new_project(client, "same repo", "TWO", github_repo="https://github.com/o/r")
+    moved = await new_project(client, "moved", "MOV", github_repo="https://github.com/o/new")
+    await repo(db, apx, commits=3)
+    await repo(db, two, commits=3)
+    await repo(db, moved, commits=50, name="o/old")  # read before the project's repo changed
+    week = await report(client, "week")
+    assert (week["shipped"]["commits_7d"], week["shipped"]["commits_7d_capped"]) == (3, False)
+
+
+async def test_a_full_page_of_commits_is_a_lower_bound(client, db):
+    apx = await new_project(client, "apex", "APX", github_repo="https://github.com/o/r")
+    await repo(db, apx, commits=100)
+    week = await report(client, "week")
+    assert (week["shipped"]["commits_7d"], week["shipped"]["commits_7d_capped"]) == (100, True)
+
+
+async def test_stale_prs_say_when_github_was_read_only_in_part(client, db):
+    apx = await new_project(client, "apex", "APX", github_repo="https://github.com/o/r")
+    fresh = datetime.now(timezone.utc).isoformat()
+    await repo(db, apx, prs=[{"number": 1, "title": "t", "draft": False, "updated_at": fresh}],
+               open_count=150)
+    stuck = (await report(client))["stuck"]
+    assert (stuck["stale_pr_count"], stuck["stale_prs_partial"]) == (0, True)
 
 
 async def test_money_activity_and_intake(client, db):
@@ -195,6 +224,9 @@ def test_health_rules():
     assert project_health(**{**base, "last_commit_at": now - timedelta(days=45)}) == (
         "watch", ["no commit for 45 days"])
     assert project_health(**{**base, "cost_flag": "inefficient"}) == ("watch", ["costs flagged inefficient"])
+    assert project_health(**{**base, "last_commit_at": None}) == (
+        "watch", ["no commit seen on its default branch"])
+    assert project_health(**{**base, "last_commit_at": None, "github": None}) == ("good", [])
     level, reasons = project_health(**{**base, "ci": "failure", "critical_tasks": 1})
     assert level == "attention" and reasons == ["CI is failing on the default branch",
                                                 "1 critical task open"]

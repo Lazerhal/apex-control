@@ -215,7 +215,7 @@ export default function ReusePage() {
           </p>
         </div>
         <button onClick={() => load()} style={smallButton}>Refresh</button>
-        <button onClick={() => { setEditing('new'); setFormError(null); }} style={primaryButton} disabled={editing === 'new'}>Add entry</button>
+        <button onClick={() => { setEditing('new'); setFormError(null); }} style={primaryButton} disabled={editing === 'new' || saving}>Add entry</button>
       </div>
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>

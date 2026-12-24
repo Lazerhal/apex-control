@@ -162,7 +162,7 @@ export default function ReportsPage() {
           <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
             <Stat label="Tasks done" value={r.shipped.tasks_done_count} color="#10B981" />
             <Stat label="Forge merged" value={r.shipped.forge_merged_count} />
-            {r.shipped.commits_7d !== null && <Stat label="Commits (7 days)" value={r.shipped.commits_7d} />}
+            {r.shipped.commits_7d !== null && <Stat label="Commits (7 days)" value={`${r.shipped.commits_7d}${r.shipped.commits_7d_capped ? '+' : ''}`} />}
             <Stat label="Model spend" value={usd(r.money.model_cost_usd)} />
             <Stat label="Needs attention" value={health.attention} color={HEALTH_COLORS.attention} />
             <Stat label="Watch" value={health.watch} color={HEALTH_COLORS.watch} />
@@ -185,7 +185,7 @@ export default function ReportsPage() {
               <Capped shown={r.shipped.tasks_done.length} total={r.shipped.tasks_done_count} what="tasks done" />
             </Section>
 
-            <Section title="Stuck now" empty={stuckCount(r) === 0 && 'Nothing stuck.'}>
+            <Section title="Stuck now" empty={stuckCount(r) === 0 && !r.stuck.stale_prs_partial && 'Nothing stuck.'}>
               {r.stuck.approvals_pending > 0 && (
                 <Row>
                   <button onClick={() => router.push('/dashboard/approvals')} style={{ background: 'none', border: 'none', padding: 0, color: 'var(--accent)', fontSize: '13px', cursor: 'pointer' }}>
@@ -221,6 +221,9 @@ export default function ReportsPage() {
                 <Muted>
                   Showing the first {LIST_LIMIT} of each: {r.stuck.blocked_count} blocked tasks, {r.stuck.forge_failed_count} failed Forge requests, {r.stuck.stale_pr_count} idle PRs in all.
                 </Muted>
+              )}
+              {r.stuck.stale_prs_partial && (
+                <Muted>Some repos have more open PRs than APEX reads, so idle PRs may be missing here.</Muted>
               )}
             </Section>
 
@@ -293,7 +296,7 @@ export default function ReportsPage() {
                     <span>{h.open_findings} open finding{h.open_findings === 1 ? '' : 's'}</span>
                     {h.github && <span>GitHub {h.github}{h.ci ? `, CI ${h.ci}` : ''}{h.open_prs !== null ? `, ${h.open_prs} open PR${h.open_prs === 1 ? '' : 's'}` : ''}</span>}
                     {h.last_commit_at && <span>last commit {ago(h.last_commit_at)}</span>}
-                    {h.doc_sync && <span>docs {h.doc_sync.replace('_', ' ')}</span>}
+                    {h.doc_sync && <span>docs {h.doc_sync.replaceAll('_', ' ')}</span>}
                     <span>{usd(h.monthly_cost_usd)}/mo cost · {usd(h.monthly_revenue_usd)}/mo revenue</span>
                   </div>
                 </div>

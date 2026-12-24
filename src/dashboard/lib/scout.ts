@@ -85,15 +85,18 @@ export type Waiting = {
 // before the question went out is already left out by its id
 export const CLOCK_SKEW_MS = 120_000;
 
-// The stored reports that may answer it, newest first: new since it was sent, as private as it
-// was, and the same question. A private report's question is not in the list, so each new
-// private report is a candidate, and the page checks its question in the report itself.
-// Reports someone else asked (Austin in Telegram signs in as its own user) never count. Without
-// the list of reports from before the question, only one stored after it was sent does.
+// The stored reports that may answer it, newest first: not on the list of reports from before
+// the question, as private as it was, and the same question. A private report's question is not
+// in the list, so each new private report is a candidate, and the page checks its question in
+// the report itself. Reports someone else asked (Austin in Telegram signs in as its own user)
+// never count. Without that earlier list nothing counts: the browser's clock alone cannot tell
+// an older answer to the same question from this one.
 export function answerCandidates(reports: ScoutReport[], waiting: Waiting): ScoutReport[] {
-  const earliest = waiting.known ? waiting.since - CLOCK_SKEW_MS : waiting.since;
+  const known = waiting.known;
+  if (known === null) return [];
+  const earliest = waiting.since - CLOCK_SKEW_MS;
   return reports.filter(r =>
-    !(waiting.known ?? []).includes(r.id)
+    !known.includes(r.id)
     && Date.parse(r.created_at) >= earliest
     && r.requested_by === waiting.requestedBy
     && r.sensitive === waiting.sensitive

@@ -112,6 +112,10 @@ describe('the form', () => {
     assert.deepEqual(reuse.patchOf(base, { ...base, tags: 'AUTH' }), { body: {} }); // same tag, cleaned
     assert.deepEqual(reuse.patchOf(base, { ...base, quality_score: '2' }), { body: { quality_score: 2 } });
     assert.ok('error' in reuse.patchOf(base, { ...base, name: '' }));
+    // A stored value the form would refuse is left alone while another field is edited
+    const odd = { ...base, tags: 'x'.repeat(41) };
+    assert.deepEqual(reuse.patchOf(odd, { ...odd, quality_score: '4' }), { body: { quality_score: 4 } });
+    assert.ok('error' in reuse.patchOf(odd, { ...odd, tags: 'y'.repeat(41) }));
   });
 
   test('paths and errors', () => {

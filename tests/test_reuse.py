@@ -58,6 +58,7 @@ async def test_unknown_project_keys_are_named(client):
     {"name": "x", "type": "code", "description": "d", "quality_score": 6},
     {"name": "x", "type": "code", "description": "d", "quality_score": 0},
     {"name": "x", "type": "code", "description": "d", "tags": ["t" * 41]},
+    {"name": "x", "type": "code", "description": "d", "tags": ["auth,jwt"]},
     {"name": "x", "type": "code", "description": "d", "tags": [str(n) for n in range(21)]},
     {"name": "x", "type": "code", "description": "d", "extra": 1},
     {"name": "x\x00", "type": "code", "description": "d"},

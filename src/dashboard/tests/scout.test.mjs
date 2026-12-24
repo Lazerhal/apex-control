@@ -94,10 +94,10 @@ describe('answerCandidates', () => {
     assert.equal(scout.answerCandidates(list, { ...waiting, requestedBy: 'telegram-bot' }).length, 1);
   });
 
-  test('without the earlier list, only a report stored after the question counts', () => {
+  test('without the earlier list, nothing is taken for the answer', () => {
     const blind = { ...waiting, known: null };
     assert.deepEqual(scout.answerCandidates([report({ id: 'a', question: 'Q?', created_at: at(-1) })], blind), []);
-    assert.equal(scout.answerCandidates([report({ id: 'b', question: 'Q?', created_at: at(1) })], blind).length, 1);
+    assert.deepEqual(scout.answerCandidates([report({ id: 'b', question: 'Q?', created_at: at(1) })], blind), []);
   });
 
   test('a whole report goes on the list in the list\'s shape', () => {

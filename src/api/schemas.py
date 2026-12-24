@@ -244,7 +244,8 @@ def _clean_tags(value):
             seen.append(tag)
     return seen
 
-ReuseTag = Annotated[str, Field(max_length=40)]
+# A tag is one word or phrase: no comma, which the page uses between tags
+ReuseTag = Annotated[str, Field(max_length=40, pattern=r"^[^,]*$")]
 
 class ReuseAssetFields(RequestModel):
     """What the Reuse page may set on a registry entry. Projects are named by key."""
@@ -399,6 +400,9 @@ class ReportStuck(BaseModel):
     oldest_pending_approval_at: Optional[datetime]
     stale_prs: list[ReportPullRequest]
     stale_pr_count: int
+    # True: some repo has more open PRs than the GitHub ingestor keeps, so an older idle PR may
+    # not be counted
+    stale_prs_partial: bool
     ci_failing: list[TaskBoardProject]
 
 class ReportShipped(BaseModel):
@@ -406,8 +410,10 @@ class ReportShipped(BaseModel):
     tasks_done_count: int
     forge_merged: list[ReportChange]
     forge_merged_count: int
-    # Commits on default branches in the last 7 days, from the GitHub ingestor; week only
+    # Commits on default branches in the last 7 days, from the GitHub ingestor, each repo once;
+    # week only. capped: a repo had a full page of commits, so the sum is a lower bound
     commits_7d: Optional[int]
+    commits_7d_capped: bool
 
 class ProjectHealth(BaseModel):
     project: TaskBoardProject

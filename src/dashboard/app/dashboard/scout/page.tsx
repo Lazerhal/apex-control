@@ -146,16 +146,22 @@ export default function ScoutPage() {
 
   useEffect(() => { load(); }, [load]);
 
+  // The report whose detail was asked for last: an answer to an earlier request, even an
+  // error, never shows over it
+  const wantedDetail = useRef<string | null>(null);
   const openReport = async (id: string) => {
-    if (open === id) { setOpen(null); return; }
+    if (open === id) { setOpen(null); wantedDetail.current = null; setDetailError(null); return; }
     setOpen(id);
     setDetailError(null);
+    wantedDetail.current = id;
     if (details[id]) return;
     try {
       const detail: ScoutReportDetail = await apiFetch(reportPath(id));
       setDetails(prev => ({ ...prev, [id]: detail }));
+      if (wantedDetail.current === id) setDetailError(null);
     } catch (e) {
       console.error(e);
+      if (wantedDetail.current !== id) return;
       setDetailError(e instanceof ApiError && e.status === 404 ? 'That report is gone.' : 'Could not load the report.');
     }
   };
@@ -184,9 +190,12 @@ export default function ScoutPage() {
     // Set when this wait is over (answered, timed out, or replaced by a new question): a check
     // still in flight then changes nothing
     let cancelled = false;
-    const timer = setInterval(async () => {
+    // The wait runs from when it starts, not from when the question went out: the request may
+    // have taken minutes to fail
+    const started = Date.now();
+    const check = async () => {
       if (checking || cancelled) return;
-      if (Date.now() - waiting.since > POLL_FOR_MS) {
+      if (Date.now() - started > POLL_FOR_MS) {
         setWaiting(null);
         setAskError('Scout has not stored an answer yet. It may have failed; try asking again.');
         return;
@@ -213,7 +222,9 @@ export default function ScoutPage() {
       } finally {
         checking = false;
       }
-    }, POLL_MS);
+    };
+    check();
+    const timer = setInterval(check, POLL_MS);
     return () => { cancelled = true; clearInterval(timer); };
     // showReport and openReport read state; the poll only needs the waiting question
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -255,7 +266,11 @@ export default function ScoutPage() {
           console.error(e);
         }
       }
-      showReport(newest, res.id, privateQuestion);
+      if (newest.some(r => r.id === res.id)) {
+        showReport(newest, res.id, privateQuestion);
+      } else {
+        setAskError('Scout stored the answer, but this page could not load it. Refresh the list to see it.');
+      }
     } catch (e) {
       console.error(e);
       const status = e instanceof ApiError ? e.status : null;
@@ -269,7 +284,9 @@ export default function ScoutPage() {
           console.error(meError);
         }
       }
-      if (mayStillFinish(status, detail) && asker !== null) {
+      // Without the reports from before the question, or who asked, a stored answer cannot be
+      // told apart from an older one, so the page does not wait for it
+      if (mayStillFinish(status, detail) && asker !== null && known !== null) {
         setQuestion('');
         setWaiting({ question: text, sensitive: privateQuestion, since, known, requestedBy: asker });
       } else if (mayStillFinish(status, detail)) {
@@ -357,7 +374,7 @@ export default function ScoutPage() {
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
           {reports.length === 0 && project === 'all'
             ? <>No Scout reports yet.<br />Ask a question above, or send /scout in Telegram.</>
-            : 'No reports match.'}
+            : search.trim() ? 'No loaded reports match. Search covers only the reports loaded on this page.' : 'No reports match.'}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>

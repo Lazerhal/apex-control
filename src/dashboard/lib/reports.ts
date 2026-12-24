@@ -65,6 +65,8 @@ export type Report = {
     forge_merged: ReportChange[];
     forge_merged_count: number;
     commits_7d: number | null;
+    // True when a repo's read hit its page size, so commits_7d is a lower bound
+    commits_7d_capped: boolean;
   };
   // How things stand now, whatever the period; lists capped at LIST_LIMIT, counts whole
   stuck: {
@@ -76,6 +78,8 @@ export type Report = {
     oldest_pending_approval_at: string | null;
     stale_prs: ReportPullRequest[];
     stale_pr_count: number;
+    // True when some repo had more open PRs than were read, so stale PRs may be missing
+    stale_prs_partial: boolean;
     ci_failing: ReportProject[];
   };
   next_up: ReportTask[];
@@ -144,7 +148,11 @@ export function usd(amount: number): string {
 }
 
 // Minor units in their currency, for the currencies Ledger sees (two decimals; yen has none)
-const ZERO_DECIMAL = new Set(['jpy', 'krw', 'vnd', 'clp', 'isk', 'ugx']);
+// Same list as ZERO_DECIMAL in src/ledger/rules.py (Stripe's zero-decimal currencies)
+export const ZERO_DECIMAL = new Set([
+  'bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'ugx', 'vnd', 'vuv',
+  'xaf', 'xof', 'xpf',
+]);
 export function money(minor: number, currency: string): string {
   const code = currency.toUpperCase();
   if (ZERO_DECIMAL.has(currency.toLowerCase())) return `${minor} ${code}`;

@@ -141,34 +141,44 @@ export type AssetBody = {
   last_validated: string | null;
 };
 
+type FormField = Exclude<keyof AssetForm, 'source_fixed'>;
+const FORM_FIELDS: FormField[] = ['name', 'type', 'description', 'source_project', 'repo_path',
+  'used_by', 'tags', 'quality_score', 'last_validated'];
+
 // The request body from the form, or the first problem with it. The API checks the same and
-// more; this only spares a round trip for the plain mistakes.
-export function bodyOf(form: AssetForm): { body: AssetBody } | { error: string } {
+// more; this only spares a round trip for the plain mistakes. With `only`, fields outside it
+// are not checked (an edit leaves them out of what it sends)
+export function bodyOf(form: AssetForm, only?: Set<FormField>): { body: AssetBody } | { error: string } {
+  const check = (field: FormField) => !only || only.has(field);
   const name = form.name.trim();
   const description = form.description.trim();
-  if (!name) return { error: 'Give it a name.' };
-  if (name.length > 100) return { error: 'Keep the name to 100 characters.' };
-  if (!TYPES.includes(form.type)) return { error: 'Pick a type.' };
-  if (!description) return { error: 'Say what it is and what it does.' };
+  if (check('name') && !name) return { error: 'Give it a name.' };
+  if (check('name') && name.length > 100) return { error: 'Keep the name to 100 characters.' };
+  if (check('type') && !TYPES.includes(form.type)) return { error: 'Pick a type.' };
+  if (check('description') && !description) return { error: 'Say what it is and what it does.' };
   const usedBy = splitKeys(form.used_by);
-  const bad = usedBy.filter(k => !/^[A-Z]{2,5}$/.test(k));
+  const bad = check('used_by') ? usedBy.filter(k => !/^[A-Z]{2,5}$/.test(k)) : [];
   const typed = form.source_project.trim();
   // The keyless source the form was opened with, still there: kept as it is
   const keepSource = form.source_fixed !== '' && typed === form.source_fixed;
   const source = keepSource ? '' : typed.toUpperCase();
-  if (source && !/^[A-Z]{2,5}$/.test(source)) bad.unshift(source);
+  if (check('source_project') && source && !/^[A-Z]{2,5}$/.test(source)) bad.unshift(source);
   if (bad.length) return { error: `Not a project key: ${bad.join(', ')}` };
-  if (usedBy.length > MAX_USED_BY) return { error: `At most ${MAX_USED_BY} projects.` };
+  if (check('used_by') && usedBy.length > MAX_USED_BY) return { error: `At most ${MAX_USED_BY} projects.` };
   const tags = splitTags(form.tags);
-  if (tags.length > MAX_TAGS) return { error: `At most ${MAX_TAGS} tags.` };
-  if (tags.some(t => t.length > 40)) return { error: 'Keep each tag to 40 characters.' };
+  if (check('tags') && tags.length > MAX_TAGS) return { error: `At most ${MAX_TAGS} tags.` };
+  if (check('tags') && tags.some(t => t.length > 40)) return { error: 'Keep each tag to 40 characters.' };
   let quality: number | null = null;
   if (form.quality_score.trim()) {
     quality = Number(form.quality_score);
-    if (!Number.isInteger(quality) || quality < 1 || quality > 5) return { error: 'Quality is 1 to 5.' };
+    if (check('quality_score') && (!Number.isInteger(quality) || quality < 1 || quality > 5)) {
+      return { error: 'Quality is 1 to 5.' };
+    }
   }
   const validated = form.last_validated.trim();
-  if (validated && !/^\d{4}-\d{2}-\d{2}$/.test(validated)) return { error: 'Last checked is a date.' };
+  if (check('last_validated') && validated && !/^\d{4}-\d{2}-\d{2}$/.test(validated)) {
+    return { error: 'Last checked is a date.' };
+  }
   return {
     body: {
       name, type: form.type, description,
@@ -181,16 +191,20 @@ export function bodyOf(form: AssetForm): { body: AssetBody } | { error: string }
 }
 
 // The fields an edit changed, so a save never rewrites what the form cannot show: a source
-// with no key stays unless that field was edited. Nothing changed: an empty body. Projects in
-// Used by that have no key, or were deleted, are kept by the API even when Used by is edited.
+// with no key stays unless that field was edited. Each field is compared on its own, as typed
+// and as cleaned, so a stored value the form would not accept is left alone until it is edited.
+// Nothing changed: an empty body. Projects in Used by that have no key, or were deleted, are
+// kept by the API even when Used by is edited.
 export function patchOf(initial: AssetForm, form: AssetForm): { body: Partial<AssetBody> } | { error: string } {
-  const next = bodyOf(form);
+  const edited = new Set(FORM_FIELDS.filter(field => form[field] !== initial[field]));
+  const next = bodyOf(form, edited);
   if ('error' in next) return next;
-  const before = bodyOf(initial);
-  if ('error' in before) return next; // what was stored cannot be compared: send it all
+  const before = bodyOf(initial, new Set());
+  if ('error' in before) return { body: {} }; // not reached: nothing is checked
   const body: Partial<AssetBody> = {};
-  const keys = new Set([...Object.keys(next.body), ...Object.keys(before.body)]) as Set<keyof AssetBody>;
-  for (const key of keys) {
+  for (const field of edited) {
+    const key = field as keyof AssetBody;
+    if (!(key in next.body)) continue; // the keyless source, kept
     if (JSON.stringify(next.body[key]) !== JSON.stringify(before.body[key])) {
       (body as Record<string, unknown>)[key] = next.body[key];
     }
