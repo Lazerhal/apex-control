@@ -200,12 +200,22 @@ async def _idea(db: AsyncSession, idea_id, lock: bool = False) -> Idea | None:
     return (await db.execute(query.with_for_update() if lock else query)).scalar_one_or_none()
 
 
+def _count(req: ApprovalRequest, name: str) -> int:
+    """A counter kept in the request's proposed_action. One that isn't a whole number (edited by
+    hand) reads as used up, so that request ends rather than failing the whole round."""
+    value = (req.proposed_action or {}).get(name) or 0
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 10 ** 6
+
+
 async def _busy(session_factory, request_id, name: str, idea_id, why: str) -> str:
     async with session_factory() as db:
         req = await _locked(db, request_id)
         if req is None:
             return "done meanwhile"
-        busy = int((req.proposed_action or {}).get("busy") or 0) + 1
+        busy = _count(req, "busy") + 1
         if busy < MAX_BUSY_ROUNDS:
             req.proposed_action = {**(req.proposed_action or {}), "busy": busy}
             await db.commit()
@@ -263,7 +273,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             await db.rollback()
             return "paused"
         if problem:
-            tries = int((req.proposed_action or {}).get("tries") or 0) + 1
+            tries = _count(req, "tries") + 1
             if tries < MAX_TRIES:
                 req.proposed_action = {**(req.proposed_action or {}), "tries": tries}
                 await db.commit()

@@ -432,3 +432,11 @@ async def test_weekly_counts_requests_past_their_expiry_as_expired(client, db):
     await db.execute("update approval_requests set expires_at = now() - interval '1 minute' "
                      "where number = $1", req["number"])
     assert (await client.get("/api/weekly")).json()["approvals"]["expired"] == 1
+
+
+async def test_a_bad_try_counter_ends_that_request_only(bot, idea, client, db, told):
+    await approved_build(bot, client, idea)
+    await db.execute("""update approval_requests
+                        set proposed_action = proposed_action || '{"tries": "x"}'""")
+    await idea_build.draft_specs(sessions(), FakeModel(fail="local timed out"))
+    assert await db.fetchval("select outcome from approval_requests") == "failed"
