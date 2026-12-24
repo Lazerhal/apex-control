@@ -95,6 +95,8 @@ async def test_unknown_report_is_404(client):
     assert (await client.get("/api/scout/reports/not-an-id")).status_code == 422
 
 
-@pytest.mark.parametrize("path", ["/api/scout/reports", f"/api/scout/reports/{uuid.uuid4()}"])
+# A fixed id: test ids must be the same in every process, or CI shards cannot match them
+@pytest.mark.parametrize("path", ["/api/scout/reports",
+                                  "/api/scout/reports/00000000-0000-4000-8000-000000000001"])
 async def test_needs_auth(anon, path):
     assert (await anon.get(path)).status_code == 401
