@@ -1,9 +1,11 @@
 """The Integrations page: each live project's connected services and its GitHub repo. Read only.
 
 Services come from the project's docs (docs/integrations.md, the services table). The GitHub part
-is what Sentinel's GitHub ingestor (src/github_ingest.py) last read into repo_activity.
+is what Sentinel's GitHub ingestor (src/github_ingest.py) last read into repo_activity. The feeds
+are what the service ingestors (src/service_ingest) last read into service_reads (Railway, Render,
+Supabase, Search Console), and how Ledger's income reads went (Stripe, Gumroad: src/ledger).
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends
@@ -11,12 +13,15 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.schemas import (
-    GithubCommit, GithubIngestInfo, GithubPullRequest, GithubStatus, IntegrationProject,
-    IntegrationProjectRef, IntegrationService, IntegrationsResponse)
+    FeedFact, FeedStatus, GithubCommit, GithubIngestInfo, GithubPullRequest, GithubStatus,
+    IntegrationProject, IntegrationProjectRef, IntegrationService, IntegrationsResponse,
+    ServiceIngestInfo)
 from src.config import get_settings
-from src.db.models import Project, RepoActivity, Service
+from src.db.models import IncomeRecord, IncomeSource, Project, RepoActivity, Service, ServiceRead
 from src.db.session import get_db
 from src.github_ingest import CI_STATES, COMMITS_PAGE, INTERVAL_MINUTES, STALE_AFTER, repo_name
+from src.service_ingest import run as service_ingest
+from src.service_ingest.base import HEALTH
 
 router = APIRouter(prefix="/api/integrations", tags=["integrations"])
 
@@ -86,6 +91,143 @@ def github_status(project: Project, row: RepoActivity | None, now: datetime) -> 
         checked_at=row.checked_at, ok_at=row.ok_at, error=row.error)
 
 
+# Ledger reads every hour (the ledger-income job): past this with no good read, it is stale
+LEDGER_STALE_AFTER = timedelta(hours=3)
+INCOME_DAYS = 30
+SOURCE_NAMES = {**service_ingest.SOURCES, "stripe": "Stripe", "gumroad": "Gumroad"}
+FEED_ORDER = list(SOURCE_NAMES)
+
+
+def _https(url) -> str | None:
+    link = web_link(url)
+    return link if link and link.startswith("https://") else None
+
+
+def _fact(item) -> FeedFact | None:
+    """One stored fact, or None if it is not in the shape the ingestors write."""
+    if not isinstance(item, dict) or not isinstance(item.get("label"), str) \
+            or not isinstance(item.get("value"), str):
+        return None
+    at = item.get("at")
+    try:
+        at = datetime.fromisoformat(at) if isinstance(at, str) else None
+    except ValueError:
+        at = None
+    return FeedFact(label=item["label"][:60], value=item["value"][:300], url=_https(item.get("url")),
+                    at=at)
+
+
+def feed_from_row(row: ServiceRead, now: datetime) -> FeedStatus:
+    if row.ok_at is None:
+        state = "error" if row.error else "waiting"
+    elif row.error:
+        state = "error"
+    elif now - row.ok_at > service_ingest.stale_after(row.source):
+        state = "stale"
+    else:
+        state = "ok"
+    return FeedStatus(
+        source=row.source, source_name=SOURCE_NAMES.get(row.source, row.source),
+        target=row.target, name=row.name, state=state,
+        health=row.health if row.health in HEALTH else "unknown", status=row.status,
+        url=_https(row.url), facts=[f for item in (row.facts or []) if (f := _fact(item))],
+        note=row.note, checked_at=row.checked_at, ok_at=row.ok_at, error=row.error)
+
+
+def income_fact(income) -> FeedFact:
+    figures = income.figures()
+    value = f"${figures.net_usd:,.2f} net from {figures.sales} sale{'' if figures.sales == 1 else 's'}"
+    if figures.other_currency:
+        value += f", and {figures.other_currency} in other currencies (not added up)"
+    return FeedFact(label=f"Last {INCOME_DAYS} days", value=value)
+
+
+def ledger_feed(source: str, account: str, state: IncomeSource | None, income, now: datetime,
+                configured: bool) -> FeedStatus:
+    """How Ledger's reads of one Stripe key or the Gumroad token went, with the project's income
+    from it. Ledger keeps a note on a read that went well in last_error too: that read's
+    last_ok_at is its last_run_at."""
+    name = "Gumroad" if source == "gumroad" else f"Stripe ({account})"
+    if state is None or state.last_run_at is None:
+        feed_state, error, note = "waiting", None, None
+    elif state.last_ok_at is None or state.last_ok_at < state.last_run_at:
+        feed_state, error, note = "error", state.last_error, None
+    elif now - state.last_ok_at > LEDGER_STALE_AFTER:
+        feed_state, error, note = "stale", None, state.last_error
+    else:
+        feed_state, error, note = "ok", None, state.last_error
+    if not configured:
+        note = "Its key is no longer set: what it read still counts." + (f" {note}" if note else "")
+    return FeedStatus(
+        source=source, source_name=SOURCE_NAMES[source], target=account, name=name,
+        state=feed_state, health="good" if feed_state == "ok" else "unknown",
+        status="income read" if state and state.last_ok_at else None,
+        facts=[income_fact(income)], note=note,
+        checked_at=state.last_run_at if state else None,
+        ok_at=state.last_ok_at if state else None, error=error)
+
+
+async def all_feeds(db: AsyncSession, projects: list[Project], now: datetime) -> dict:
+    """{project id: [FeedStatus]}: the service ingestors' rows, the targets set up but not read
+    yet, and each project's Stripe and Gumroad from Ledger."""
+    from src.api.routers.costs import Income
+    from src.ledger.sync import accounts
+
+    by_key = {p.key: p.id for p in projects if p.key}
+    ids = [p.id for p in projects]
+    feeds: dict = {}
+    seen = set()
+    if ids:
+        for row in (await db.execute(select(ServiceRead).where(
+                ServiceRead.project_id.in_(ids), ServiceRead.source.in_(list(service_ingest.SOURCES)))
+                .order_by(ServiceRead.source, ServiceRead.target))).scalars():
+            feeds.setdefault(row.project_id, []).append(feed_from_row(row, now))
+            seen.add((row.project_id, row.source, row.target))
+    for target in service_ingest.targets():
+        pid = by_key.get(target.project_key)
+        if pid is not None and (pid, target.source, target.target) not in seen:
+            seen.add((pid, target.source, target.target))
+            feeds.setdefault(pid, []).append(FeedStatus(
+                source=target.source, source_name=SOURCE_NAMES[target.source],
+                target=target.target, state="waiting"))
+    # Ledger: income of the last INCOME_DAYS by project and source
+    since = now - timedelta(days=INCOME_DAYS)
+    usd = (IncomeRecord.currency == "usd").label("usd")
+    income: dict = {}
+    if ids:
+        for row in (await db.execute(
+                select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.kind, usd,
+                       func.count().label("n"),
+                       func.count().filter(IncomeRecord.partly_refunded).label("partly"),
+                       func.coalesce(func.sum(IncomeRecord.amount_minor), 0).label("amount"),
+                       func.coalesce(func.sum(IncomeRecord.fee_minor), 0).label("fee"),
+                       func.coalesce(func.sum(IncomeRecord.net_minor), 0).label("net"))
+                .where(IncomeRecord.occurred_at >= since, IncomeRecord.project_id.in_(ids))
+                .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.kind,
+                          usd))).all():
+            income.setdefault((row.project_id, row.source), Income()).add(row)
+    states = {(s.source, s.account): s for s in (await db.execute(select(IncomeSource))).scalars()}
+    settings = get_settings()
+    stripe_keys = {a.account for a in accounts(settings) if a.source == "stripe"}
+    gumroad_on = any(a.source == "gumroad" for a in accounts(settings))
+    gumroad_projects = set(settings.ledger_gumroad_product_map.values())
+    for project in projects:
+        key = project.key
+        stripe_state = states.get(("stripe", key)) if key else None
+        if key and (key in stripe_keys or stripe_state is not None):
+            feeds.setdefault(project.id, []).append(ledger_feed(
+                "stripe", key, stripe_state, income.get((project.id, "stripe"), Income()), now,
+                configured=key in stripe_keys))
+        has_gumroad = (project.id, "gumroad") in income
+        if (key and key in gumroad_projects) or has_gumroad:
+            feeds.setdefault(project.id, []).append(ledger_feed(
+                "gumroad", "gumroad", states.get(("gumroad", "gumroad")),
+                income.get((project.id, "gumroad"), Income()), now, configured=gumroad_on))
+    for items in feeds.values():
+        items.sort(key=lambda f: (FEED_ORDER.index(f.source), f.target))
+    return feeds
+
+
 @router.get("", response_model=IntegrationsResponse)
 async def list_integrations(db: AsyncSession = Depends(get_db)):
     """Every live project, by key (projects without one last), with its services and GitHub."""
@@ -104,10 +246,16 @@ async def list_integrations(db: AsyncSession = Depends(get_db)):
                 id=s.id, name=s.name, purpose=s.purpose, tier=s.tier, status=s.status,
                 criticality=s.criticality, dashboard_url=web_link(s.dashboard_url)))
     last = await db.scalar(select(func.max(RepoActivity.checked_at)))
+    feeds = await all_feeds(db, projects, now)
+    settings = get_settings()
     return IntegrationsResponse(
-        github_ingest=GithubIngestInfo(enabled=get_settings().github_ingest,
+        github_ingest=GithubIngestInfo(enabled=settings.github_ingest,
                                        interval_minutes=INTERVAL_MINUTES, last_checked_at=last),
+        service_ingest=ServiceIngestInfo(
+            enabled=settings.service_ingest, interval_minutes=service_ingest.INTERVAL_MINUTES,
+            last_checked_at=await db.scalar(select(func.max(ServiceRead.checked_at))),
+            sources=service_ingest.configured_sources(settings)),
         projects=[IntegrationProject(
             project=IntegrationProjectRef(id=p.id, apex_id=p.apex_id, key=p.key, name=p.name),
             github=github_status(p, rows.get(p.id), now),
-            services=services.get(p.id, [])) for p in projects])
+            services=services.get(p.id, []), feeds=feeds.get(p.id, [])) for p in projects])

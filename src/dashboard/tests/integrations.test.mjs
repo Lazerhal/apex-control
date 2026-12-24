@@ -111,7 +111,7 @@ describe('counts and filters', () => {
   ];
 
   test('countIntegrations', () => {
-    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, needLook: 3, openPrs: 4, openPrsCapped: false, services: 3 });
+    assert.deepEqual(m.countIntegrations(all), { projects: 5, connected: 2, problems: 2, failingCi: 1, needLook: 3, openPrs: 4, openPrsCapped: false, services: 3, feeds: 0, feedsNeedLook: 0 });
     // Two projects on one repo: its PRs count once
     const shared = [project('APX', { open_pr_count: 3, repo: 'Lazerhal/apex-control' }), project('VLF', { open_pr_count: 3, repo: 'lazerhal/APEX-control' })];
     assert.equal(m.countIntegrations(shared).openPrs, 3);
@@ -143,8 +143,8 @@ describe('counts and filters', () => {
     const both = [project('GGD', { state: 'error', ci: 'failure' })];
     assert.equal(m.countIntegrations(both).needLook, 1);
     // partial CI: the check runs not read may have failed
-    assert.equal(m.needsLook({ state: 'ok', ci: 'partial' }), true);
-    assert.equal(m.needsLook({ state: 'ok', ci: 'unknown' }), false);
+    assert.equal(m.githubNeedsLook({ state: 'ok', ci: 'partial' }), true);
+    assert.equal(m.githubNeedsLook({ state: 'ok', ci: 'unknown' }), false);
     assert.equal(m.filterProjects(both, 'problems').length, 1);
   });
 
@@ -186,5 +186,66 @@ describe('small helpers', () => {
     assert.equal(m.ago(new Date(now - 5 * 60_000).toISOString(), now), '5 min ago');
     assert.equal(m.ago(new Date(now - 3 * 3600_000).toISOString(), now), '3 h ago');
     assert.equal(m.ago(new Date(now - 49 * 3600_000).toISOString(), now), '2 d ago');
+  });
+});
+
+const feed = (extra = {}) => ({
+  source: 'render', source_name: 'Render', target: 'srv-abc', name: 'project-planner-api',
+  state: 'ok', health: 'good', status: 'live', url: null, facts: [], note: null,
+  checked_at: null, ok_at: null, error: null, ...extra,
+});
+
+describe('feeds', () => {
+  test('the same sources, states and healths as the schema and the ingestors', () => {
+    const schema = py('api/schemas.py');
+    const block = schema.slice(schema.indexOf('class FeedStatus'));
+    const literal = name => block.match(new RegExp(`${name}: Literal\\[([^\\]]+)\\]`))[1]
+      .split(',').map(s => s.trim().replace(/"/g, ''));
+    assert.deepEqual(literal('source'), [...m.FEED_SOURCES]);
+    assert.deepEqual([...literal('state')].sort(), [...m.FEED_STATES].sort());
+    assert.deepEqual([...literal('health')].sort(), [...m.FEED_HEALTHS].sort());
+    const health = py('service_ingest/base.py').match(/HEALTH = \(([^)]+)\)/)[1]
+      .split(',').map(s => s.trim().replace(/"/g, '')).filter(Boolean);
+    assert.deepEqual([...health].sort(), [...m.FEED_HEALTHS].sort());
+    for (const s of m.FEED_STATES) assert.ok(m.FEED_STATE_LABELS[s], s);
+    for (const h of m.FEED_HEALTHS) assert.ok(m.HEALTH_LABELS[h] && m.HEALTH_COLORS[h], h);
+  });
+
+  test('need a look: a failed or stale read, or a service down or warning', () => {
+    assert.equal(m.feedNeedsLook(feed()), false);
+    assert.equal(m.feedNeedsLook(feed({ state: 'waiting' })), false);
+    assert.equal(m.feedNeedsLook(feed({ state: 'error' })), true);
+    assert.equal(m.feedNeedsLook(feed({ state: 'stale' })), true);
+    assert.equal(m.feedNeedsLook(feed({ health: 'bad' })), true);
+    assert.equal(m.feedNeedsLook(feed({ health: 'warn' })), true);
+    assert.equal(m.feedNeedsLook(feed({ health: 'unknown' })), false);
+  });
+
+  test('a project with a down service needs a look, and feeds are counted', () => {
+    const down = { ...project('DCL'), feeds: [feed({ health: 'bad' }), feed({ target: 'srv-x' })] };
+    const fine = { ...project('GGD'), feeds: [feed()] };
+    const old = project('APX'); // an older API: no feeds
+    const c = m.countIntegrations([down, fine, old]);
+    assert.deepEqual([c.feeds, c.feedsNeedLook, c.needLook], [3, 1, 1]);
+    assert.deepEqual(m.filterProjects([down, fine, old], 'problems').map(p => p.project.key), ['DCL']);
+  });
+
+  test('search finds feeds by source, name and target', () => {
+    const p = { ...project('DCL'), feeds: [feed({ source: 'supabase', source_name: 'Supabase', name: 'DIY Cutlist', target: 'gzdc' })] };
+    for (const word of ['supabase', 'cutlist', 'gzdc']) {
+      assert.equal(m.filterProjects([p, project('GGD')], 'all', word).length, 1, word);
+    }
+  });
+
+  test('colours, titles and notes', () => {
+    assert.equal(m.feedColor(feed()), m.HEALTH_COLORS.good);
+    assert.equal(m.feedColor(feed({ state: 'error', health: 'good' })), m.HEALTH_COLORS.bad);
+    assert.equal(m.feedColor(feed({ state: 'waiting' })), m.HEALTH_COLORS.unknown);
+    assert.equal(m.feedTitle(feed()), 'Render: project-planner-api');
+    assert.equal(m.feedTitle(feed({ name: null })), 'Render: srv-abc');
+    assert.equal(m.feedNote(feed({ state: 'error', error: 'Render answered 500' }), true), 'Last read failed: Render answered 500');
+    assert.match(m.feedNote(feed({ state: 'waiting' }), false), /SERVICE_INGEST=false/);
+    assert.match(m.feedNote(feed({ state: 'waiting', source: 'stripe' }), false), /Ledger/);
+    assert.equal(m.feedNote(feed({ note: 'paused' }), true), 'paused');
   });
 });

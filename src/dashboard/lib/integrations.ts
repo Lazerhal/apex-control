@@ -1,7 +1,8 @@
 // The Integrations page's data and the pure helpers it uses (tested in tests/integrations.test.mjs).
 // The data is GET /api/integrations (src/api/routers/integrations.py): each live project's
-// services from its docs, and its GitHub repo as Sentinel's GitHub ingestor last read it
-// (src/github_ingest.py).
+// services from its docs, its GitHub repo as Sentinel's GitHub ingestor last read it
+// (src/github_ingest.py), and its feeds: Railway, Render, Supabase and Search Console as the
+// service ingestors last read them (src/service_ingest), and Stripe and Gumroad from Ledger.
 
 export type IntegrationProjectRef = { id: string; apex_id: string; key: string | null; name: string };
 
@@ -55,16 +56,99 @@ export type IntegrationService = {
   dashboard_url: string | null;
 };
 
+// The same lists as FeedStatus in src/api/schemas.py (checked in the tests)
+export const FEED_SOURCES = ['railway', 'render', 'supabase', 'search_console', 'stripe', 'gumroad'] as const;
+export type FeedSource = typeof FEED_SOURCES[number];
+export const FEED_STATES = ['waiting', 'ok', 'stale', 'error'] as const;
+export type FeedState = typeof FEED_STATES[number];
+export const FEED_HEALTHS = ['good', 'warn', 'bad', 'unknown'] as const;
+export type FeedHealth = typeof FEED_HEALTHS[number];
+
+export type FeedFact = { label: string; value: string; url: string | null; at: string | null };
+
+export type FeedStatus = {
+  source: FeedSource;
+  source_name: string;
+  target: string;
+  name: string | null;
+  state: FeedState;
+  health: FeedHealth;
+  status: string | null;
+  url: string | null;
+  facts: FeedFact[];
+  note: string | null;
+  checked_at: string | null;
+  ok_at: string | null;
+  error: string | null;
+};
+
 export type IntegrationProject = {
   project: IntegrationProjectRef;
   github: GithubStatus;
   services: IntegrationService[];
+  feeds?: FeedStatus[]; // older APIs send none
 };
 
 export type IntegrationsData = {
   github_ingest: { enabled: boolean; interval_minutes: number; last_checked_at: string | null };
+  service_ingest?: { enabled: boolean; interval_minutes: number; last_checked_at: string | null; sources: string[] };
   projects: IntegrationProject[];
 };
+
+export const FEED_STATE_LABELS: Record<FeedState, string> = {
+  ok: 'Read',
+  error: 'Read failed',
+  stale: 'Not read lately',
+  waiting: 'Not read yet',
+};
+
+export const HEALTH_LABELS: Record<FeedHealth, string> = {
+  good: 'Healthy',
+  warn: 'Needs a look',
+  bad: 'Down',
+  unknown: 'No health',
+};
+
+export const HEALTH_COLORS: Record<FeedHealth, string> = {
+  good: '#10B981',
+  warn: '#F59E0B',
+  bad: '#EF4444',
+  unknown: '#6B7280',
+};
+
+// The colour of a feed's dot: its read's trouble first (a failed or stale read), then its health
+export function feedColor(feed: Pick<FeedStatus, 'state' | 'health'>): string {
+  if (feed.state === 'error') return HEALTH_COLORS.bad;
+  if (feed.state === 'stale') return HEALTH_COLORS.warn;
+  if (feed.state === 'waiting') return HEALTH_COLORS.unknown;
+  return HEALTH_COLORS[feed.health] ?? HEALTH_COLORS.unknown;
+}
+
+// A failed or stale read, or a service that is down or needs a look. Not read yet is not trouble
+export function feedNeedsLook(feed: Pick<FeedStatus, 'state' | 'health'>): boolean {
+  return feed.state === 'error' || feed.state === 'stale'
+    || (feed.state === 'ok' && (feed.health === 'bad' || feed.health === 'warn'));
+}
+
+// The line a feed shows under its name when there is something to say
+export function feedNote(feed: FeedStatus, ingestOn: boolean): string | null {
+  switch (feed.state) {
+    case 'waiting':
+      if (feed.source === 'stripe' || feed.source === 'gumroad') return 'Not read yet: Ledger reads it every hour.';
+      return ingestOn ? 'Not read yet: the service ingestors read it on their next run.' : 'Not read: the service ingestors are off (SERVICE_INGEST=false).';
+    case 'stale':
+      return 'No good read for a while: the job may not be running.';
+    case 'error':
+      return feed.error ? `Last read failed: ${feed.error}` : 'Last read failed.';
+    default:
+      return feed.note;
+  }
+}
+
+// "Railway: web", "Supabase: DIY Cutlist", or the target when there is no name
+export function feedTitle(feed: Pick<FeedStatus, 'source_name' | 'name' | 'target'>): string {
+  return `${feed.source_name}: ${feed.name || feed.target}`;
+}
 
 export const STATE_LABELS: Record<GithubState, string> = {
   ok: 'Connected',
@@ -156,22 +240,29 @@ export type IntegrationCounts = {
   openPrs: number;
   openPrsCapped: boolean; // some project has more than were counted: openPrs is "at least"
   services: number;
+  feeds: number; // Railway, Render, Supabase, Search Console, Stripe and Gumroad parts
+  feedsNeedLook: number;
 };
 
-// A failed or stale read, or failing CI on the default branch
-export function needsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
+// A failed or stale GitHub read, or failing CI on the default branch
+export function githubNeedsLook(github: Pick<GithubStatus, 'state' | 'ci'>): boolean {
   // partial: the check runs not read may have failed
   return github.state === 'error' || github.state === 'stale' || github.ci === 'failure' || github.ci === 'partial';
 }
 
 // When a row's count was read, for comparing rows; no time or a bad one is the oldest
+// The project's GitHub, or any of its feeds, needs a look
+export function needsLook(project: Pick<IntegrationProject, 'github' | 'feeds'>): boolean {
+  return githubNeedsLook(project.github) || (project.feeds ?? []).some(feedNeedsLook);
+}
+
 function readAt(okAt: string | null | undefined): number {
   const at = okAt ? Date.parse(okAt) : NaN;
   return Number.isNaN(at) ? -Infinity : at;
 }
 
 export function countIntegrations(projects: IntegrationProject[]): IntegrationCounts {
-  const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, openPrsCapped: false, services: 0 };
+  const counts: IntegrationCounts = { projects: projects.length, connected: 0, problems: 0, failingCi: 0, needLook: 0, openPrs: 0, openPrsCapped: false, services: 0, feeds: 0, feedsNeedLook: 0 };
   // Two projects can share a repo: its PRs count once. Their rows can differ (one read later),
   // so each repo keeps the count of its newest good read (ok_at), with that read's capped flag,
   // whatever the order; one read at the same time keeps the larger. One not read adds nothing.
@@ -181,7 +272,10 @@ export function countIntegrations(projects: IntegrationProject[]): IntegrationCo
     if (g.state === 'ok') counts.connected += 1;
     if (g.state === 'error' || g.state === 'stale') counts.problems += 1;
     if (g.ci === 'failure') counts.failingCi += 1;
-    if (needsLook(g)) counts.needLook += 1;
+    if (needsLook(p)) counts.needLook += 1;
+    const feeds = p.feeds ?? [];
+    counts.feeds += feeds.length;
+    counts.feedsNeedLook += feeds.filter(feedNeedsLook).length;
     if (g.open_pr_count !== null && g.open_pr_count !== undefined) {
       const key = g.repo ? `repo:${g.repo.toLowerCase()}` : `project:${p.project.id}`;
       const prev = repoPrs.get(key);
@@ -245,10 +339,11 @@ export type IntegrationFilter = 'all' | 'problems' | 'connected';
 export function filterProjects(projects: IntegrationProject[], filter: IntegrationFilter, search = ''): IntegrationProject[] {
   const words = search.toLowerCase().split(/\s+/).filter(Boolean);
   return projects.filter(p => {
-    if (filter === 'problems' && !needsLook(p.github)) return false;
+    if (filter === 'problems' && !needsLook(p)) return false;
     if (filter === 'connected' && p.github.state !== 'ok') return false;
     if (words.length) {
-      const text = [p.project.name, projectLabel(p.project), p.github.repo ?? '', ...p.services.map(s => s.name)]
+      const text = [p.project.name, projectLabel(p.project), p.github.repo ?? '', ...p.services.map(s => s.name),
+        ...(p.feeds ?? []).flatMap(f => [f.source_name, f.name ?? '', f.target])]
         .join(' ').toLowerCase();
       if (!words.every(w => text.includes(w))) return false;
     }

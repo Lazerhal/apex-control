@@ -424,7 +424,9 @@ def test_the_script_saves_the_login_and_names_account_and_scopes(script, tmp_pat
     flow = FakeFlow.returning(creds())
     monkeypatch.setattr(script, "InstalledAppFlow", flow)
     assert script.main(client, token) == 0
-    assert flow.calls[0] == ("from_client_secrets_file", str(client), SCOPES)
+    # Search Console read is asked for too, but Calendar and Gmail don't need it
+    assert flow.calls[0] == ("from_client_secrets_file", str(client),
+                             SCOPES + google.OPTIONAL_SCOPES)
     run = flow.calls[1][1]
     assert (run["host"], run["port"], run["prompt"]) == ("localhost", 8765, "consent")
     assert mode(token) == 0o600
@@ -434,7 +436,22 @@ def test_the_script_saves_the_login_and_names_account_and_scopes(script, tmp_pat
     for scope in SCOPES:
         assert f"  - {scope}" in out
     assert "7 days" in out and "scripts/google_auth.py" in out
+    assert f"Not granted (Calendar and Gmail still work): {google.SEARCH_CONSOLE_SCOPE}" in out
     assert no_secrets(out)
+
+
+def test_the_script_says_nothing_when_search_console_is_granted(script, tmp_path, monkeypatch,
+                                                                 capsys):
+    client, token = tmp_path / "google-client.json", tmp_path / "google-token.json"
+    client.write_text("{}")
+    every = SCOPES + google.OPTIONAL_SCOPES
+    monkeypatch.setattr(script, "InstalledAppFlow",
+                        FakeFlow.returning(creds(scopes=every, granted=every)))
+    assert script.main(client, token) == 0
+    out = capsys.readouterr().out
+    assert "Not granted" not in out and f"  - {google.SEARCH_CONSOLE_SCOPE}" in out
+    # A login with it still loads for Calendar and Gmail
+    assert set(google.load_credentials(token).scopes) == set(every)
 
 
 def test_the_script_saves_nothing_if_a_scope_was_not_granted(script, tmp_path, monkeypatch, capsys):

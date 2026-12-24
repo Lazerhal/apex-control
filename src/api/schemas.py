@@ -1260,10 +1260,39 @@ class IntegrationService(BaseModel):
     # Only an http(s) address, else None
     dashboard_url: Optional[str]
 
+class FeedFact(BaseModel):
+    label: str
+    value: str
+    url: Optional[str] = None  # only https
+    at: Optional[datetime] = None
+
+class FeedStatus(BaseModel):
+    """One part of a project as a service ingestor (src/service_ingest) or Ledger last read it.
+
+    state: waiting (set up, not read yet), ok, stale (no good read for a while) or error (the
+    last read failed; the data shown is the last good one). health is the service's own state:
+    good, warn (deploying, a failed deploy with an older one live), bad (down, suspended,
+    paused) or unknown."""
+    source: Literal["railway", "render", "supabase", "search_console", "stripe", "gumroad"]
+    source_name: str
+    target: str
+    name: Optional[str] = None
+    state: Literal["waiting", "ok", "stale", "error"]
+    health: Literal["good", "warn", "bad", "unknown"] = "unknown"
+    status: Optional[str] = None
+    url: Optional[str] = None
+    facts: list[FeedFact] = []
+    note: Optional[str] = None
+    checked_at: Optional[datetime] = None
+    ok_at: Optional[datetime] = None
+    error: Optional[str] = None
+
 class IntegrationProject(BaseModel):
     project: IntegrationProjectRef
     github: GithubStatus
     services: list[IntegrationService]
+    # Railway, Render, Supabase, Search Console, Stripe and Gumroad, in that order
+    feeds: list[FeedStatus] = []
 
 class GithubIngestInfo(BaseModel):
     enabled: bool
@@ -1271,6 +1300,15 @@ class GithubIngestInfo(BaseModel):
     # The newest read of any repo
     last_checked_at: Optional[datetime]
 
+class ServiceIngestInfo(BaseModel):
+    enabled: bool
+    interval_minutes: int
+    # The newest read of any target
+    last_checked_at: Optional[datetime]
+    # The sources with something set up to read, as in FeedStatus.source
+    sources: list[str]
+
 class IntegrationsResponse(BaseModel):
     github_ingest: GithubIngestInfo
+    service_ingest: ServiceIngestInfo
     projects: list[IntegrationProject]

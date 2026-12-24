@@ -1,4 +1,4 @@
-"""Google Calendar and Gmail, read-only.
+"""Google Calendar and Gmail (and Search Console, for src/service_ingest), read-only.
 
 The login comes from scripts/google_auth.py, which saves it to ~/.config/apex/google-token.json.
 These helpers only read: no sending, no editing. The Google client libraries are synchronous;
@@ -21,6 +21,10 @@ from googleapiclient.discovery import build
 
 SCOPES = ("https://www.googleapis.com/auth/calendar.readonly",
           "https://www.googleapis.com/auth/gmail.readonly")
+# Asked for too, but not needed by Calendar and Gmail: a login without it still works for them,
+# and the Search Console ingestor (src/service_ingest/search_console.py) says to sign in again
+SEARCH_CONSOLE_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
+OPTIONAL_SCOPES = (SEARCH_CONSOLE_SCOPE,)
 CONFIG_DIR = Path.home() / ".config" / "apex"
 CLIENT_FILE = CONFIG_DIR / "google-client.json"
 TOKEN_FILE = CONFIG_DIR / "google-token.json"

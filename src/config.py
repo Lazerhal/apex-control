@@ -126,6 +126,28 @@ class Settings(BaseSettings):
     # Sentinel's GitHub ingestor (src/github_ingest.py): every 30 minutes, commits, open PRs and
     # CI of each project's repo, read with the gh login of the user APEX runs as. false: none
     github_ingest: bool = True
+    # Sentinel's service ingestors (src/service_ingest): every 30 minutes, the hosting and database
+    # status of each project's Railway, Render and Supabase parts, and every 6 hours its Search
+    # Console clicks. Read only. Each one reads nothing until its own settings below are set.
+    # false: none of them run
+    service_ingest: bool = True
+    # Railway: each service as KEY=projectId/environmentId/serviceId, comma separated (a key may
+    # come more than once), and each project key's Railway project token (Railway's narrowest:
+    # one environment of one project) as KEY=token pairs. Empty: Railway is not read
+    railway_services: str = ""
+    railway_tokens: str = ""
+    # Render: each service as KEY=srv-... pairs, comma separated (a key may come more than once),
+    # and the API key (Render has no read-only keys). Empty: Render is not read
+    render_services: str = ""
+    render_api_key: str = ""
+    # Supabase: each project as KEY=ref pairs, and a scoped access token (sbp_...) with only
+    # Project admin: Read on those projects. Empty: Supabase is not read
+    supabase_projects: str = ""
+    supabase_access_token: str = ""
+    # Search Console: each site as KEY=site pairs, comma separated, the site written as Search
+    # Console writes it (sc-domain:example.com or https://example.com/). Read with the Google
+    # login of scripts/google_auth.py. Empty: Search Console is not read
+    search_console_sites: str = ""
     # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
@@ -342,6 +364,40 @@ class Settings(BaseSettings):
                 raise ValueError(f"LEDGER_GUMROAD_PRODUCTS has {product} twice")
             seen.add(product)
         return value
+
+    @field_validator("railway_services", "render_services", "supabase_projects",
+                     "search_console_sites", "railway_tokens")
+    @classmethod
+    def ingest_pairs_are_named(cls, value: str, info) -> str:
+        # The messages name the setting and the project key, never a token
+        from src.service_ingest.targets import check_pairs
+        return check_pairs(info.field_name, value)
+
+    @field_validator("render_api_key")
+    @classmethod
+    def render_key_is_a_key(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"rnd_[A-Za-z0-9]{10,200}", value):
+            raise ValueError("RENDER_API_KEY must be a Render API key (rnd_...)")
+        return value
+
+    @field_validator("supabase_access_token")
+    @classmethod
+    def supabase_token_is_a_token(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"sbp_[A-Za-z0-9]{20,200}", value):
+            raise ValueError("SUPABASE_ACCESS_TOKEN must be a Supabase access token (sbp_...)")
+        return value
+
+    @model_validator(mode="after")
+    def railway_tokens_for_every_service(self):
+        from src.service_ingest.targets import pairs
+        keys = {key for key, _ in pairs(self.railway_services)}
+        tokens = {key for key, _ in pairs(self.railway_tokens)}
+        if missing := sorted(keys - tokens):
+            raise ValueError("RAILWAY_TOKENS has no token for " + ", ".join(missing)
+                             + " (each project key in RAILWAY_SERVICES needs its project token)")
+        return self
 
     @property
     def ledger_stripe_accounts(self) -> dict[str, str]:

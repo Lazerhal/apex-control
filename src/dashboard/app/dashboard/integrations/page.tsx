@@ -6,6 +6,9 @@ import {
   CI_COLORS,
   ciLabel,
   type CiState,
+  type FeedStatus,
+  FEED_STATE_LABELS,
+  HEALTH_LABELS,
   type IntegrationFilter,
   type IntegrationProject,
   type IntegrationsData,
@@ -14,6 +17,9 @@ import {
   ago,
   commitsLabel,
   countIntegrations,
+  feedColor,
+  feedNote,
+  feedTitle,
   filterProjects,
   githubNote,
   projectLabel,
@@ -122,6 +128,45 @@ function GithubPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: bo
   );
 }
 
+function Feed({ feed, ingestOn }: { feed: FeedStatus; ingestOn: boolean }) {
+  const color = feedColor(feed);
+  const note = feedNote(feed, ingestOn);
+  return (
+    <div style={{ fontSize: '12px', minWidth: 0 }}>
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+        <span aria-hidden style={{ width: '8px', height: '8px', borderRadius: '50%', background: color, flexShrink: 0 }} />
+        <span style={{ fontWeight: '500', color: 'var(--text-primary)' }}><Link href={feed.url}>{feedTitle(feed)}</Link></span>
+        {feed.state === 'ok'
+          ? <Badge label={HEALTH_LABELS[feed.health]} color={color} />
+          : <Badge label={FEED_STATE_LABELS[feed.state]} color={color} />}
+        {feed.status && <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{feed.status}</span>}
+        {feed.ok_at && <span style={{ color: 'var(--text-muted)' }}>read {ago(feed.ok_at)}</span>}
+      </div>
+      {note && <div style={{ color: feed.state === 'error' ? '#EF4444' : 'var(--text-muted)', marginTop: '2px', overflowWrap: 'anywhere' }}>{note}</div>}
+      {feed.facts.map((f, i) => (
+        <div key={i} style={{ color: 'var(--text-secondary)', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span style={{ color: 'var(--text-muted)' }}>{f.label}: </span>
+          <Link href={f.url}>{f.value}</Link>
+          {f.at && <span style={{ color: 'var(--text-muted)' }}> · {ago(f.at)}</span>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function FeedsPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: boolean }) {
+  const feeds = item.feeds ?? [];
+  if (feeds.length === 0) return null;
+  return (
+    <div style={{ flex: '1 1 100%', minWidth: 0 }}>
+      <div style={label}>Hosting, data and income</div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '10px' }}>
+        {feeds.map(f => <Feed key={`${f.source}:${f.target}`} feed={f} ingestOn={ingestOn} />)}
+      </div>
+    </div>
+  );
+}
+
 function ServicesPart({ item }: { item: IntegrationProject }) {
   return (
     <div style={{ flex: '1 1 260px', minWidth: 0 }}>
@@ -183,6 +228,7 @@ export default function IntegrationsPage() {
   const counts = countIntegrations(projects);
   const shown = filterProjects(projects, filter, search);
   const ingest = data?.github_ingest;
+  const services = data?.service_ingest;
 
   return (
     <div>
@@ -190,7 +236,7 @@ export default function IntegrationsPage() {
         <div style={{ flex: 1 }}>
           <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Integrations</h1>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
-            Each project&apos;s connected services, and its GitHub repo: commits, open PRs and CI
+            Each project&apos;s connected services, its GitHub repo (commits, open PRs and CI), and its hosting, database, search and income as last read
           </p>
         </div>
         <button onClick={() => load()} style={smallButton}>Refresh</button>
@@ -210,11 +256,18 @@ export default function IntegrationsPage() {
             <Stat label="Need a look" value={counts.needLook} color={counts.needLook ? '#EF4444' : undefined} />
             <Stat label="Open PRs" value={counts.openPrsCapped ? `${counts.openPrs}+` : counts.openPrs} />
             <Stat label="Services" value={counts.services} />
+            <Stat label="Parts read" value={counts.feeds} color={counts.feedsNeedLook ? '#F59E0B' : undefined} />
           </div>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 16px' }}>
             {ingest?.enabled
               ? `The GitHub ingestor reads every ${ingest.interval_minutes} minutes${ingest.last_checked_at ? `; last run ${ago(ingest.last_checked_at)}` : '; it has not run yet'}.`
               : 'The GitHub ingestor is off (GITHUB_INGEST=false).'}
+            {' '}
+            {services && (services.enabled
+              ? (services.sources.length
+                ? `The service ingestors read every ${services.interval_minutes} minutes${services.last_checked_at ? `; last run ${ago(services.last_checked_at)}` : '; they have not run yet'}.`
+                : 'No Railway, Render, Supabase or Search Console is set up to read yet (README: Service ingestors).')
+              : 'The service ingestors are off (SERVICE_INGEST=false).')}
           </p>
 
           <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -248,6 +301,7 @@ export default function IntegrationsPage() {
                   <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
                     <GithubPart item={item} ingestOn={!!ingest?.enabled} />
                     <ServicesPart item={item} />
+                    <FeedsPart item={item} ingestOn={!!services?.enabled} />
                   </div>
                 </div>
               ))}

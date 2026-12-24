@@ -85,7 +85,9 @@ their own words later; the page is the review's data until then.
 ## Google (Calendar and Gmail, read-only)
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes
-`calendar.readonly` and `gmail.readonly` only. `list_events(days=7)` returns the primary
+`calendar.readonly` and `gmail.readonly` only. The login script also asks for
+`webmasters.readonly` for the Search Console ingestor (Service ingestors); Calendar and Gmail
+work without it. `list_events(days=7)` returns the primary
 calendar's upcoming events. `list_recent_emails(n=10)` returns the newest inbox emails, with
 subject, from, date and snippet only, never the body. Nothing sends or edits. The helpers are
 synchronous; from async code, call them with `asyncio.to_thread`.
@@ -904,6 +906,40 @@ services from its docs (`docs/integrations.md`: name, status, tier, criticality,
 dashboard link when it is an http(s) address) and its GitHub part: connected, read failed (with
 why), not read lately (no good read in 90 minutes), not read yet, not a GitHub repo, or no repo;
 the newest commit, commits in 7 days, CI, and the open PRs with their CI.
+
+## Service ingestors
+
+Sentinel's service ingestors (`src/service_ingest`, the `service-ingest` job) run every 30
+minutes and read what each project's hosting, database and search look like now, for the
+Integrations page. Each source reads nothing until its own settings are set in `.env`; the
+values name a project by its key (`GGD`, `DCL`), and a key may come more than once (two Render
+services). Everything is read-only: GET requests only, plus Railway's GraphQL query and Search
+Console's `searchanalytics.query`, which read. Keys go only in a request header to the service's
+own address: no proxy, no redirects followed, never in a log, an error or the page.
+
+| Source | What it reads | Settings | Key to make |
+|---|---|---|---|
+| Railway | The service's last 10 deployments: the live one, the newest one, its commit and its `*.up.railway.app` address | `RAILWAY_SERVICES=GGD=projectId/environmentId/serviceId`, `RAILWAY_TOKENS=GGD=token` | A project token (Project settings, Tokens) for the production environment: Railway's narrowest kind, one environment of one project. Railway has no read-only token |
+| Render | The service (suspended or not, its address) and its last 10 deploys | `RENDER_SERVICES=DCL=srv-...` (one per service), `RENDER_API_KEY=rnd_...` | An API key (Account settings, API keys). Render's keys reach the whole account and have no read-only kind |
+| Supabase | The project's status (healthy, paused, coming up), Postgres version and region, and the health of db, auth, rest and storage | `SUPABASE_PROJECTS=DCL=ref`, `SUPABASE_ACCESS_TOKEN=sbp_...` | A scoped access token (Account, Access tokens): start from No access, give Project admin: Read on the one project, nothing else |
+| Search Console | Clicks, impressions, click rate and average position for the 7 days ending 3 days ago (Google's data lags), the change on the 7 days before, and the top 3 queries. Every 6 hours | `SEARCH_CONSOLE_SITES=GGD=sc-domain:example.com` (or `https://example.com/` for a URL-prefix property) | None: the Google login from `scripts/google_auth.py`, which now also asks for `webmasters.readonly`. Turn on the Google Search Console API in the Google Cloud project first, then run the script again |
+
+Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
+project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not
+read: its API needs Metricool's Advanced plan.
+
+Health, for the page's colour: good (running as it should), needs a look (a deploy failed but an
+older one still serves, or the first deploy is still building), down (the running deploy
+crashed, nothing recent is live, the service is suspended, the Supabase project is paused or a
+service is unhealthy), or unknown. A target that can't be read keeps its last good read, with
+the error; a target taken out of the settings loses its row on the next run. A part with no good
+read for 90 minutes (Search Console: 6 hours more) shows as not read lately. The job fails, so
+the supervisor says so, only when every target it tried failed. `SERVICE_INGEST=false` turns it
+off. To read once without waiting:
+
+```sh
+.venv/bin/python -m src.service_ingest
+```
 
 ## Grok review
 
