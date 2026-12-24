@@ -646,16 +646,17 @@ the format above), as VoltForge's does. `src/scribe/repo_docs.py` brings them in
 An import only adds: a field APEX has no value for, a task, decision, risk or other row APEX doesn't
 have, and a handoff newer than APEX's last one. What APEX already has stays and is listed;
 `--replace` takes the file's value for those too. `*Missing*` in a file clears nothing, rows the
-file leaves out stay, and the identity (ID, type, stage, dates) never changes from a file. The files
-must name the project's own `apex_id`, nothing in them may be wrong or look like a secret, and
-Scribe's folder must be in sync first, or nothing is imported. It never writes to the repo, and it
+file leaves out stay, and the identity (ID, type, stage, dates) never changes from a file. Files
+that name no `apex_id` count as the project the command names; files that name another project's,
+anything in them that is wrong or looks like a secret, or a Scribe folder that isn't in sync stop
+the import, and nothing is taken in. It never writes to the repo, and it
 prints section and field names, never what is in them. The event `docs.imported` says how many
 changes were taken in.
 
 Only this format is read. A repo whose documents are in another shape (a README, notes) needs them
-written into these files first; starting from the project's files in Scribe's folder
-(`~/.local/state/apex/docs/<KEY>/`) gives the right `apex_id`. That is how GearGame Daily and DIY
-Cut List are onboarded: `check`, then `diff`, then `import`.
+written into these files first. GearGame Daily (`huntfishdaily`) and DIY Cut List
+(`project-planner`) have theirs in `docs/` with no `apex_id`, so they import as GGD and DCL:
+`check`, then `diff`, then `import`.
 
 Every night at 23:40, `src/scribe/handoff.py` writes a handoff for each project in development or live
 that something happened in since its last one: merged pull requests and commits (read from the checkout

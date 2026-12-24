@@ -10,7 +10,8 @@ format of APEX_MARKDOWN_SCHEMA.md); APEX.md is never read back. Nothing is writt
 An import only adds: a field APEX has no value for, a row APEX doesn't have, and a handoff newer
 than APEX's last one. What APEX already has stays, and is listed; --replace takes the file's value
 for those too. Rows the files leave out are kept, and the project's identity (its ID, type, stage
-and dates) is never changed from a file. A file whose ID is another project's is refused, and so is
+and dates) is never changed from a file. Files that name no apex_id are taken as the project the
+command names; a file whose ID is another project's is refused, and so is
 a set of files with anything doubtful in it: then nothing is imported. Section and field names are
 printed, never what is written in them.
 """
@@ -153,9 +154,9 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
                       stage: str, today: date, replace: bool = False) -> Plan:
     parsed = parse(files)
     plan = Plan(Changes(), problems=list(parsed.problems))
-    if parsed.apex_id != apex_id:
-        plan.problems.append(f"the files are for {parsed.apex_id or 'no project'}, "
-                             f"and this project is {apex_id}")
+    # Files that name no project are taken as the one the command names, as a sync takes them
+    if parsed.apex_id not in (None, apex_id):
+        plan.problems.append(f"the files are for {parsed.apex_id}, and this project is {apex_id}")
     if wrong := [n for n in parsed.data if not load()[n].applies(project_type)]:
         plan.problems += [f"{_title(n)} is not for a {project_type} project" for n in wrong]
     # Every value in the files, also those an import would leave out: one wrong value or secret
@@ -168,7 +169,7 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
     now = parse(write(store.data, project_type, stage)).data
     new = {n: v for n, v in parsed.data.items() if n not in (IDENTITY, *MANAGED)}
     plan.identity = [_title(IDENTITY, f) for f, v in (parsed.data.get(IDENTITY) or {}).items()
-                     if f in (now.get(IDENTITY) or {}) and v != now[IDENTITY][f]]
+                     if f in (now.get(IDENTITY) or {}) and not is_missing(v) and v != now[IDENTITY][f]]
     # APEX's documents as they are count as what was there before: nothing is a clash
     found = compare(now, _from_file(new, now), now, today.isoformat())
     if found.problems:

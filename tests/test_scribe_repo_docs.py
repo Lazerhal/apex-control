@@ -294,3 +294,16 @@ async def test_a_secret_in_a_value_apex_keeps_stops_the_import(repo):
     assert any("short_description" in p for p in result.plan.problems)
     assert not any("sk-ant" in p for p in result.plan.problems)
     assert (await repo.project_now())["goal"] is None
+
+
+async def test_files_without_an_id_are_taken_as_the_named_project(repo):
+    await repo.copy()
+    for path in repo.repo.rglob("*.md"):
+        path.write_text(path.read_text().replace(f"apex_id: {repo.project['apex_id']}", "apex_id: null")
+                        .replace(f"| Apex ID | {repo.project['apex_id']} |", f"| Apex ID | {MISSING} |"))
+    repo.edit("docs/project-overview.md", f"### Goal\n\n{MISSING}", "### Goal\n\nSell it")
+    plan, _ = await repo_docs.diff("VLF", repo.files())
+    assert plan.problems == [] and plan.identity == [] and plan.added == ["Project summary, Goal"]
+    result = await repo_docs.import_files("VLF", repo.files())
+    assert result.refused is None
+    assert (await repo.project_now())["goal"] == "Sell it"
