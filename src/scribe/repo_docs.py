@@ -31,7 +31,7 @@ from src.scribe.store import TABLES, Store, zone
 from src.scribe.sync import (
     IN_SYNC, Changes, _apply, check, compare, read_files, sync_project,
 )
-from src.scribe.validate import as_day, validate
+from src.scribe.validate import SECRET, as_day, validate
 
 USAGE = ("Usage: python -m src.scribe.repo_docs check PATH | diff KEY PATH | "
          "import KEY PATH [--replace]")
@@ -73,11 +73,18 @@ def check_files(files: dict[str, str], today: date) -> Checked:
     if not parsed.apex_id:
         checked.problems.append("no file names the project's apex_id")
     sections = load()
+    known = True
     if checked.project_type not in sections[IDENTITY].fields["type"].values:
         checked.problems.append("docs/project-overview.md doesn't give a project type APEX knows")
-        return checked
+        known = False
     if checked.stage not in sections[IDENTITY].fields["stage"].values:
         checked.problems.append("docs/project-overview.md doesn't give a stage APEX knows")
+        known = False
+    if not known:
+        # Without them there is no score, but a wrong value or a secret elsewhere is still said
+        report = validate(parsed.data, "infrastructure", "idea", today)
+        checked.problems += [str(p) for p in report.problems if p.severity != "warning"
+                             and not (p.section == IDENTITY and p.field in ("type", "stage"))]
         return checked
     checked.problems += [f"{sections[n].title} is not for a {checked.project_type} project"
                          for n in parsed.data if not sections[n].applies(checked.project_type)]
@@ -130,6 +137,10 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
                              f"and this project is {apex_id}")
     if wrong := [n for n in parsed.data if not load()[n].applies(project_type)]:
         plan.problems += [f"{_title(n)} is not for a {project_type} project" for n in wrong]
+    # Every value in the files, also those an import would leave out: one wrong value or secret
+    # anywhere and nothing is taken in. The rules about the whole project are not about the files
+    plan.problems += [str(p) for p in validate(parsed.data, project_type, stage, today).problems
+                      if p.severity == "error" or p.message == SECRET]
     if plan.problems:
         return plan
     now = parse(write(store.data, project_type, stage)).data

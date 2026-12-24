@@ -107,6 +107,13 @@ def test_a_wrong_value_and_a_secret_are_problems(tmp_path):
         "| --- | --- |\n| Type | product-tool |\n| Stage | someday |\n")
     files, _ = repo_docs.read_repo(tmp_path)
     assert "doesn't give a stage" in repo_docs.check_files(files, datetime.now(zone()).date()).problems[0]
+    # A secret is still found when the stage isn't known
+    (tmp_path / "docs" / "project-overview.md").write_text(
+        (tmp_path / "docs" / "project-overview.md").read_text()
+        + "\n## Project summary\n\n### Status note\n\nkey: sk-ant-abcdefghijklmnopqrstuvwx1234\n")
+    files, _ = repo_docs.read_repo(tmp_path)
+    problems = repo_docs.check_files(files, datetime.now(zone()).date()).problems
+    assert len(problems) == 2 and "status_note" in problems[1]
     (tmp_path / "docs" / "project-overview.md").write_text(
         "---\napex_id: APEX-PROD-202606-001\n---\n\n## Project identity\n\n| Field | Value |\n"
         "| --- | --- |\n| Type | product-tool |\n| Stage | planning |\n\n## Project summary\n\n"
@@ -248,6 +255,11 @@ async def test_a_newer_handoff_is_taken_and_an_older_one_kept(repo):
     (repo.repo / "docs/handoff.md").write_text(head + handoff(today - timedelta(days=2), "Older"))
     plan, _ = await repo_docs.diff("VLF", repo.files())
     assert plan.kept == ["Handoff (APEX's is as new or newer)"]
+    # Newer than the one APEX has now
+    (repo.repo / "docs/handoff.md").write_text(head + handoff(today, "Wrote more docs"))
+    result = await repo_docs.import_files("VLF", repo.files())
+    assert result.refused is None and result.plan.added == [f"Handoff of {today}"]
+    assert [r["what_was_done"] for r in await repo.rows("handoffs")] == ["Wrote docs", "Wrote more docs"]
 
 
 async def test_no_such_project(repo):
@@ -270,3 +282,15 @@ async def test_missing_in_the_file_clears_nothing(repo, client):
     await repo_docs.import_files("VLF", repo.files(), replace=True)
     assert (await repo.project_now())["goal"] == "Sell it"
     assert [t["title"] for t in await repo.rows("tasks")] == ["First"]
+
+
+async def test_a_secret_in_a_value_apex_keeps_stops_the_import(repo):
+    await repo.copy()
+    repo.edit("docs/project-overview.md", f"### Goal\n\n{MISSING}", "### Goal\n\nSell it")
+    repo.edit("docs/project-overview.md", "Electrical calculators",
+              "Calculators, key: sk-ant-abcdefghijklmnopqrstuvwx1234")
+    result = await repo_docs.import_files("VLF", repo.files())
+    assert result.refused == "the files can't be imported"
+    assert any("short_description" in p for p in result.plan.problems)
+    assert not any("sk-ant" in p for p in result.plan.problems)
+    assert (await repo.project_now())["goal"] is None
