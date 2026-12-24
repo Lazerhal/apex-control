@@ -1,5 +1,5 @@
 """The overnight batch as Covert mode's night shift (src/night_batch.py): it starts when the PC
-switches to Covert Sleep, once for each switch, and a run going in Covert stops when it leaves."""
+switches to Covert, once for each switch, and a run going in Covert stops when it leaves."""
 import asyncio
 import dataclasses
 from datetime import datetime, timedelta, timezone
@@ -52,7 +52,7 @@ class Mode:
             await asyncio.sleep(self.delay)  # a slow database
         if self.error:
             raise self.error
-        return {"mode": "covert_sleep", "label": "Covert Sleep", "key": self.key,
+        return {"mode": "covert_sleep", "label": "Covert", "key": self.key,
                 "status": "approved", "at": self.at} if self.covert else None
 
 

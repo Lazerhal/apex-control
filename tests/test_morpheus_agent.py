@@ -1,6 +1,7 @@
 """The Windows agent (windows/morpheus_agent), tested on Linux: its settings, what it reads from
 LibreHardwareMonitor and the UPS, its allowlist, its server and its rounds. Nothing here needs
 Windows: the commands, OpenRGB and APEX are stand-ins."""
+import ctypes
 import io
 import json
 import logging
@@ -12,12 +13,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
 
-from windows.morpheus_agent import actions, apex, config, lhm, memory, power, presence
+from windows.morpheus_agent import actions, apex, config, lhm, memory, power, presence, sleep_timers
 from windows.morpheus_agent.__main__ import main
 from windows.morpheus_agent.agent import Agent
 from windows.morpheus_agent.server import allowed_client, make_server
@@ -169,9 +171,276 @@ def test_every_reading_is_a_name_apex_takes():
     from src.machine.windows import readings_from
     from datetime import datetime, timezone
     items = lhm.readings(NEW_TREE) + power.readings(power.UpsState(True, 80.0, 12.5)) \
-        + memory.readings(47.3)
+        + memory.readings(47.3) + sleep_timers.readings(PLANS)
     assert all(valid_name(name) and not OWN_SENSORS.match(name) for name, _ in items)
     assert len(readings_from(items, None, datetime.now(timezone.utc))) == len(items)
+
+
+# ── The never-sleep guard: every power plan's timers ──────────────
+
+PLANS = [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("Power saver", 1800, None),
+         sleep_timers.Plan("High performance", 0, 10800),
+         sleep_timers.Plan("Ultimate Performance (APEX build)", 90, 0)]
+
+
+def test_every_plan_s_sleep_and_hibernate_timers_are_sent_in_minutes():
+    assert sleep_timers.readings(PLANS) == [
+        ("power.plan.balanced.sleep_ac_min", 0.0), ("power.plan.balanced.hibernate_ac_min", 0.0),
+        # A timer the plan doesn't have (hibernate off) is left out, not sent as never
+        ("power.plan.power_saver.sleep_ac_min", 30.0),
+        ("power.plan.high_performance.sleep_ac_min", 0.0),
+        ("power.plan.high_performance.hibernate_ac_min", 180.0),
+        ("power.plan.ultimate_performance_apex_build.sleep_ac_min", 1.5),
+        ("power.plan.ultimate_performance_apex_build.hibernate_ac_min", 0.0)]
+
+
+def test_two_plans_with_one_name_keep_their_names_whatever_the_order():
+    """Windows' order is not the plans' own: a name goes by the plan's id."""
+    a = sleep_timers.Plan("Balanced", 0, 0, guid="381b4222-f694-41f0-9685-ff5bb260df2e")
+    b = sleep_timers.Plan("Balanced", 600, 0, guid="9a1d7f3e-0000-4000-8000-000000000001")
+    assert sleep_timers.names([a, b]) == sleep_timers.names([b, a])[::-1] \
+        == ["balanced", "balanced_9a1d7f3e"]
+
+
+def test_past_twenty_plans_every_one_that_would_sleep_goes_first_then_the_one_in_use():
+    plans = [sleep_timers.Plan(f"Plan {n}", 0, 0) for n in range(25)]
+    plans[0] = sleep_timers.Plan("Plan 0", 0, 0, active=True)  # in use, never sleeps
+    for n in range(5, 25):
+        plans[n] = sleep_timers.Plan(f"Plan {n}", 600, 0)  # 20 that would sleep
+    sent = {name.split(".")[2] for name, _ in sleep_timers.readings(plans)}
+    assert sent == {f"plan_{n}" for n in range(5, 25)}  # all 20; the one in use has no room
+    assert "aren't sent" not in sleep_timers.problems(plans)
+    plans[5] = sleep_timers.Plan("Plan 5", 0, 0)  # 19 would sleep: the one in use gets the room
+    sent = {name.split(".")[2] for name, _ in sleep_timers.readings(plans)}
+    assert "plan_0" in sent and len(sent) == 20
+
+
+def test_a_plan_with_no_sleep_setting_is_unseen_but_no_hibernate_setting_is_fine():
+    plans = [sleep_timers.Plan("Balanced", 0, None), sleep_timers.Plan("Odd", None, 0)]
+    assert sleep_timers.unseen(plans) == 1.0
+    assert "1 power plans gave no sleep timer setting" in sleep_timers.problems(plans)
+    # A sleep timer Windows wouldn't give counts once, not twice
+    read = sleep_timers.Plans([sleep_timers.Plan("Odd", None, 0)])
+    read.unreadable = [("sleep", "Odd's sleep timer: error 5")]
+    assert sleep_timers.unseen(read) == 1.0
+
+
+def test_timers_cut_to_fit_count_as_unseen(cfg, monkeypatch):
+    import windows.morpheus_agent.agent as agent_module
+    monkeypatch.setattr(agent_module, "MAX_READINGS", 6)
+    cfg = replace(cfg, ups=True)
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_memory=lambda: 52.4,
+                  read_ups=lambda: power.UpsState(True, 80.0, 12.5), read_sleep=lambda: PLANS)
+    found, problems = agent.readings()
+    assert len(found) == 6 and dict(found)["power.guard.unseen"] == 5.0  # 8 timer rows, 3 kept
+    assert any("5 power plan timer readings left out" in p for p in problems)
+
+
+def test_a_name_with_no_latin_letters_takes_the_start_of_its_id():
+    plans = [sleep_timers.Plan("省电", 600, 0, guid="a1b2c3d4-0000-4000-8000-000000000000"),
+             sleep_timers.Plan("高性能", 0, 0, guid="e5f6a7b8-0000-4000-8000-000000000000")]
+    assert sleep_timers.names(plans) == ["plan_a1b2c3d4", "plan_e5f6a7b8"]
+
+
+def test_the_guard_says_how_many_timers_it_can_t_see():
+    assert sleep_timers.unseen(PLANS) == 0.0 and sleep_timers.unseen(None) == 0.0
+    plans = sleep_timers.Plans(PLANS)
+    plans.unreadable = [("hibernate", "Balanced's hibernate timer: error 5")]
+    plans.complete = False
+    assert sleep_timers.unseen(plans) == 2.0
+    many = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
+    assert sleep_timers.unseen(many) == 5.0
+
+
+def test_a_round_whose_timer_read_breaks_sends_the_rest_and_says_the_guard_is_blind(cfg):
+    def broken():
+        raise OSError("powrprof.dll not found")
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_ups=lambda: None,
+                  read_memory=lambda: 52.4, read_sleep=broken)
+    found, problems = agent.readings()
+    got = dict(found)
+    assert got["power.guard.unseen"] == 1.0 and got["host.mem.used_pct"] == 52.4
+    assert "cpu.temp_c" in got and "OSError: powrprof.dll not found" in problems[0]
+
+
+def test_a_made_name_never_takes_another_plan_s_own():
+    plans = [sleep_timers.Plan("Balanced", 0, 0, guid="11111111-0000-4000-8000-000000000000"),
+             sleep_timers.Plan("Balanced", 600, 0, guid="9a1d7f3e-0000-4000-8000-000000000000"),
+             sleep_timers.Plan("Balanced 9a1d7f3e", 0, 0, guid="22222222-0000-4000-8000-000000000000")]
+    made = sleep_timers.names(plans)
+    assert len(set(made)) == 3 and made[2] == "balanced_9a1d7f3e" and made[0] == "balanced"
+    assert made[1].startswith("balanced_9a1d7f3e_")
+
+
+def test_two_plans_with_one_name_stay_two():
+    plans = [sleep_timers.Plan("Balanced", 0, 0), sleep_timers.Plan("balanced", 600, 0),
+             sleep_timers.Plan("Balanced!", 0, 0)]
+    names = [name for name, _ in sleep_timers.readings(plans)]
+    assert names[::2] == ["power.plan.balanced.sleep_ac_min", "power.plan.balanced_2.sleep_ac_min",
+                          "power.plan.balanced_3.sleep_ac_min"]
+
+
+def test_a_plan_name_always_makes_a_name_part_apex_takes():
+    from src.machine.sensors import valid_name
+    plans = [sleep_timers.Plan("Économie d'énergie", 0, 0), sleep_timers.Plan("省电", 0, 0),
+             sleep_timers.Plan("x" * 300, 60, 0), sleep_timers.Plan("2 Gaming", 0, 0)]
+    names = [name for name, _ in sleep_timers.readings(plans)]
+    assert all(valid_name(name) for name in names), names
+    assert names[2] == "power.plan.plan.sleep_ac_min"  # nothing left of the name
+
+
+@pytest.mark.parametrize("seconds, minutes", [
+    (None, None), (0, 0.0), (1, 0.1), (2, 0.1), (3, 0.1), (60, 1.0), (90, 1.5), (1800, 30.0)])
+def test_only_never_is_sent_as_0(seconds, minutes):
+    """A timer of a second or two is still a timer: it never rounds down to Never."""
+    assert sleep_timers.minutes(seconds) == minutes
+
+
+def test_past_twenty_plans_the_ones_that_would_sleep_are_sent_first_and_it_says_so():
+    plans = [sleep_timers.Plan(f"Plan {n}", 0, 0) for n in range(30)]
+    plans[25] = sleep_timers.Plan("Plan 25", 600, 0)
+    found = dict(sleep_timers.readings(plans))
+    assert len(found) == 2 * sleep_timers.MAX_PLANS
+    assert found["power.plan.plan_25.sleep_ac_min"] == 10.0
+    assert "30 power plans" in sleep_timers.problems(plans)
+    assert "aren't sent" not in sleep_timers.problems(plans)
+    assert sleep_timers.problems(plans[:20]) is None and sleep_timers.problems(None) is None
+
+
+def test_more_plans_that_would_sleep_than_are_sent_is_said():
+    plans = [sleep_timers.Plan(f"Plan {n}", 600, 0) for n in range(25)]
+    assert len(sleep_timers.readings(plans)) == 2 * sleep_timers.MAX_PLANS
+    assert "5 of the 25 that would let it sleep aren't sent" in sleep_timers.problems(plans)
+
+
+class FakePowrprof:
+    """powrprof's three read calls over a list of (name, sleep s, hibernate s or None)."""
+
+    def __init__(self, plans, end=True, active=None):
+        self.plans, self.end, self.active = plans, end, active  # active: its 1-based place
+        self.by_guid, self.freed = {}, False
+
+    def PowerEnumerate(self, root, scheme, subgroup, access, index, buffer, size):
+        assert access == sleep_timers.ACCESS_SCHEME
+        if index >= len(self.plans):
+            return sleep_timers.ERROR_NO_MORE_ITEMS if self.end else 5
+        guid = buffer._obj
+        guid.Data1 = index + 1
+        self.by_guid[index + 1] = self.plans[index]
+        return sleep_timers.ERROR_SUCCESS
+
+    def PowerReadFriendlyName(self, root, scheme, subgroup, setting, buffer, size):
+        name = (self.by_guid[scheme._obj.Data1][0] + "\x00").encode("utf-16-le")
+        if buffer is None:
+            size._obj.value = len(name)
+            return sleep_timers.ERROR_MORE_DATA
+        ctypes.memmove(buffer, name, len(name))
+        return sleep_timers.ERROR_SUCCESS
+
+    def PowerGetActiveScheme(self, root, out):
+        if not self.active:
+            return 2
+        self._active = sleep_timers._Guid()
+        self._active.Data1 = self.active
+        out._obj.contents = self._active
+        return sleep_timers.ERROR_SUCCESS
+
+    def LocalFree(self, pointer):
+        self.freed = True
+
+    def PowerReadACValueIndex(self, root, scheme, subgroup, setting, value):
+        _, sleep, hibernate = self.by_guid[scheme._obj.Data1]
+        which = sleep if bytes(setting._obj) == uuid.UUID(sleep_timers.SLEEP_AFTER).bytes_le \
+            else hibernate
+        if which is None:
+            return sleep_timers.ERROR_FILE_NOT_FOUND
+        value._obj.value = which
+        return sleep_timers.ERROR_SUCCESS
+
+
+def test_the_plans_are_read_through_powrprof():
+    fake = FakePowrprof([("Balanced", 0, 0), ("Power saver", 1800, None)], active=2)
+    plans = sleep_timers.read(fake)
+    assert [(p.name, p.sleep_ac_s, p.hibernate_ac_s, p.active) for p in plans] == [
+        ("Balanced", 0, 0, False), ("Power saver", 1800, None, True)]
+    assert plans[0].guid.startswith("00000001-") and plans[1].guid.startswith("00000002-")
+    assert plans.complete and sleep_timers.problems(plans) is None and fake.freed
+    # Windows that won't say which plan is in use: read all the same
+    assert not any(p.active for p in sleep_timers.read(FakePowrprof([("Balanced", 0, 0)])))
+
+
+def test_one_timer_windows_won_t_give_keeps_none_of_the_others_back():
+    fake = FakePowrprof([("Balanced", 0, 0), ("Power saver", 1800, 0)])
+    real = fake.PowerReadACValueIndex
+
+    def flaky(root, scheme, subgroup, setting, value):
+        if scheme._obj.Data1 == 1 and bytes(setting._obj) == uuid.UUID(
+                sleep_timers.HIBERNATE_AFTER).bytes_le:
+            return 5  # access denied, on Balanced's hibernate timer only
+        return real(root, scheme, subgroup, setting, value)
+    fake.PowerReadACValueIndex = flaky
+    plans = sleep_timers.read(fake)
+    assert dict(sleep_timers.readings(plans)) == {
+        "power.plan.balanced.sleep_ac_min": 0.0, "power.plan.power_saver.sleep_ac_min": 30.0,
+        "power.plan.power_saver.hibernate_ac_min": 0.0}
+    assert "Balanced's hibernate timer" in sleep_timers.problems(plans)
+
+
+def test_a_powrprof_error_is_a_problem_not_a_crash():
+    with pytest.raises(sleep_timers.SleepReadError, match="PowerEnumerate error 5"):
+        sleep_timers.read(FakePowrprof([("Balanced", 0, 0)], end=False))
+
+
+def test_past_the_read_limit_the_list_is_reported_incomplete(monkeypatch):
+    monkeypatch.setattr(sleep_timers, "MAX_LISTED", 3)
+    plans = sleep_timers.read(FakePowrprof([(f"Plan {n}", 0, 0) for n in range(5)]))
+    assert len(plans) == 3 and not plans.complete
+    assert "more than 3 power plans" in sleep_timers.problems(plans)
+    exact = sleep_timers.read(FakePowrprof([(f"Plan {n}", 0, 0) for n in range(3)]))
+    assert len(exact) == 3 and exact.complete
+
+
+def test_a_list_windows_didn_t_finish_is_said():
+    plans = sleep_timers.Plans([sleep_timers.Plan("Balanced", 0, 0)])
+    assert sleep_timers.problems(plans) is None
+    plans.complete = False
+    assert "more than 1000 power plans" in sleep_timers.problems(plans)
+
+
+def test_the_ups_readings_keep_their_room(cfg, monkeypatch):
+    import windows.morpheus_agent.agent as agent_module
+    monkeypatch.setattr(agent_module, "MAX_READINGS", 10)
+    cfg = replace(cfg, ups=True)
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_memory=lambda: 52.4,
+                  read_ups=lambda: power.UpsState(True, 80.0, 12.5), read_sleep=lambda: PLANS)
+    found, _ = agent.readings()
+    assert len(found) == 10
+    assert [name for name, _ in found[-3:]] == ["ups.on_battery", "ups.charge_pct",
+                                                "ups.runtime_min"]
+
+
+def test_sleep_timers_are_not_read_off_windows():
+    if sys.platform != "win32":
+        assert sleep_timers.read() is None
+    assert sleep_timers.readings(None) == [] and sleep_timers.readings([]) == []
+
+
+def test_a_round_sends_the_sleep_timers_on_their_own(cfg):
+    agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_ups=lambda: None,
+                  read_memory=lambda: 52.4, read_sleep=lambda: PLANS)
+    found, problems = agent.readings()
+    assert dict(found)["power.plan.power_saver.sleep_ac_min"] == 30.0 and problems == []
+    assert dict(found)["power.guard.unseen"] == 0.0
+    assert dict(found)["host.mem.used_pct"] == 52.4 and "cpu.temp_c" in dict(found)
+
+    def broken():
+        raise sleep_timers.SleepReadError("Windows did not list its power plans")
+    agent.read_sleep = broken
+    found, problems = agent.readings()
+    assert not any(name.startswith("power.plan.") for name, _ in found)
+    assert dict(found)["power.guard.unseen"] == 1.0  # blind this round, and APEX hears it
+    assert dict(found)["host.mem.used_pct"] == 52.4
+    assert problems == ["Windows did not list its power plans"]
 
 
 # ── Memory, from Windows itself ───────────────────────────────────

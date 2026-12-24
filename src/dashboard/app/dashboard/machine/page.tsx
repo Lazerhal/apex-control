@@ -34,6 +34,7 @@ import {
   extrasNote,
   fanLightChoices,
   fmtTick,
+  fmtReading,
   fmtValue,
   groupReadings,
   historyQuery,
@@ -163,7 +164,7 @@ function ModeSection({ loadedAt }: { loadedAt: number }) {
   }
 
   return (
-    <Section title="Mode" note={<>The PC&apos;s power plan, display, fans and lights, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. A mode&apos;s fans and lights run once a Fan Control config and an OpenRGB profile named after it are in Morpheus&apos;s settings.</>}>
+    <Section title="Mode" note={<>The PC&apos;s power plan, display, fans and lights, set by the Windows agent (Morpheus). Each switch waits for your OK on the <a href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Approvals page</a> or /approve in Austin; /mode in Austin asks too. A mode&apos;s fans and lights run once a Fan Control config and an OpenRGB profile named after its key (normal, quiet_build, covert_sleep for Covert, high_performance) are in Morpheus&apos;s settings.</>}>
       {!state ? <Empty>{error ?? 'Loading...'}</Empty> : (
         <>
           {/* A later load that failed: the last state stays, marked as possibly old */}
@@ -452,7 +453,7 @@ function ReadingRow({ sensor, value, unit, rules, detail, takenAt, now }: {
         {level !== 'ok' && (
           <span style={{ fontSize: '11px', color: style.color }}>{style.icon} {style.label}</span>
         )}
-        <span style={{ fontFamily: 'var(--mono)', fontWeight: 600 }}>{fmtValue(value, unit)}</span>
+        <span style={{ fontFamily: 'var(--mono)', fontWeight: 600 }}>{fmtReading(sensor, value, unit)}</span>
       </div>
       {detail && <div style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'right', fontFamily: 'var(--mono)' }}>{detail}</div>}
       {pct !== null && (
@@ -765,8 +766,8 @@ export default function MachinePage() {
             <div key={a.id} style={{ fontSize: '13px', color: 'var(--text-primary)', marginTop: '2px' }}>
               {/* An open alert can be back under its limit and still waiting to clear, so it says
                   how long it has been open, not how long it has been over */}
-              {alertTitle(a, rules)}: now <b style={{ fontFamily: 'var(--mono)' }}>{fmtValue(a.value, describeUnit(a.sensor, rules, now))}</b>,
-              limit {fmtValue(a.threshold, describeUnit(a.sensor, rules, now))}, open for {lasted(a.started_at, null, loadedAt)}
+              {alertTitle(a, rules)}: now <b style={{ fontFamily: 'var(--mono)' }}>{fmtReading(a.sensor, a.value, describeUnit(a.sensor, rules, now))}</b>,
+              limit {fmtReading(a.sensor, a.threshold, describeUnit(a.sensor, rules, now))}, open for {lasted(a.started_at, null, loadedAt)}
             </div>
           ))}
         </div>
@@ -880,8 +881,8 @@ export default function MachinePage() {
                         {alertTitle(a, rules)}
                         <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{a.sensor}</div>
                       </td>
-                      <td style={num}>{fmtValue(a.peak, unit)}</td>
-                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtValue(a.threshold, unit)}</td>
+                      <td style={num}>{fmtReading(a.sensor, a.peak, unit)}</td>
+                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtReading(a.sensor, a.threshold, unit)}</td>
                       <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                         {new Date(a.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
                       </td>
@@ -905,8 +906,8 @@ export default function MachinePage() {
                 {rules.map(r => (
                   <tr key={r.id}>
                     <td style={td}>{ruleTitle(r)}<div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{r.sensors}</div></td>
-                    <td style={num}>{fmtValue(r.over, r.unit)}</td>
-                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtValue(r.clear, r.unit)}</td>
+                    <td style={num}>{fmtReading(r.sensors, r.over, r.unit)}</td>
+                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtReading(r.sensors, r.clear, r.unit)}</td>
                     <td style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} minutes in a row</td>
                   </tr>
                 ))}

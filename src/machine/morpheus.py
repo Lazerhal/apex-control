@@ -341,12 +341,7 @@ def _steps(kind: str, proposed: dict) -> list[dict] | None:
 async def last_mode(db: AsyncSession) -> dict[str, Any]:
     """The mode last switched to with success, and a mode request still waiting, if any. A
     single action asked for since (machine.control) can have changed part of it."""
-    # Only one of the four modes by name: a request filed through the generic route can hold
-    # anything under "mode" (a list, a number), and is never one of these
-    mode_requests = select(ApprovalRequest).where(
-        ApprovalRequest.type.in_(KINDS),
-        func.jsonb_typeof(ApprovalRequest.proposed_action["mode"]) == "string",
-        ApprovalRequest.proposed_action["mode"].astext.in_(tuple(MODES)))
+    mode_requests = _mode_requests()
     done = (await db.scalars(mode_requests.where(ApprovalRequest.outcome == "ok")
                              .order_by(ApprovalRequest.outcome_at.desc()).limit(1))).first()
     # An L1 request is only a suggestion: APEX never carries it out, so it waits for nothing
@@ -358,14 +353,35 @@ async def last_mode(db: AsyncSession) -> dict[str, Any]:
         .order_by(ApprovalRequest.responded_at.asc().nulls_last(),
                   ApprovalRequest.created_at.desc()).limit(1))).first()
 
-    def brief(req, at):
-        if req is None:
-            return None
-        name = req.proposed_action.get("mode")
-        return {"mode": name, "label": MODES[name].label if name in MODES else str(name),
-                "key": rules.key(req.number), "status": req.status, "at": at(req)}
-    return {"current": brief(done, lambda r: r.outcome_at),
-            "waiting": brief(waiting, lambda r: r.created_at)}
+    return {"current": _brief(done, lambda r: r.outcome_at),
+            "waiting": _brief(waiting, lambda r: r.created_at)}
+
+
+def _mode_requests():
+    """Requests for one of the four modes by name: a request filed through the generic route can
+    hold anything under "mode" (a list, a number), and is never one of these."""
+    return select(ApprovalRequest).where(
+        ApprovalRequest.type.in_(KINDS),
+        func.jsonb_typeof(ApprovalRequest.proposed_action["mode"]) == "string",
+        ApprovalRequest.proposed_action["mode"].astext.in_(tuple(MODES)))
+
+
+def _brief(req, at):
+    if req is None:
+        return None
+    name = req.proposed_action.get("mode")
+    return {"mode": name, "label": MODES[name].label if name in MODES else str(name),
+            "key": rules.key(req.number), "status": req.status, "at": at(req)}
+
+
+async def first_switch_away(db: AsyncSession, mode: str, since) -> dict[str, Any] | None:
+    """The first switch done with success after since to a mode other than mode (as last_mode's
+    current), or None. The Covert stop test (src/covert_drill.py) times its stop from it."""
+    first = (await db.scalars(_mode_requests().where(
+        ApprovalRequest.outcome == "ok", ApprovalRequest.outcome_at > since,
+        ApprovalRequest.proposed_action["mode"].astext != mode)
+        .order_by(ApprovalRequest.outcome_at.asc()).limit(1))).first()
+    return _brief(first, lambda r: r.outcome_at)
 
 
 @asynccontextmanager

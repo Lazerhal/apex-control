@@ -23,7 +23,7 @@ _SENSOR = re.compile(SENSOR_PATTERN)
 # The end of the name, and the unit it means. A name with none of these has no unit
 UNITS = (
     ("_pct", "%"), ("_c", "°C"), ("_mb", "MB"), ("_gb", "GB"), ("_w", "W"), ("_rpm", "rpm"),
-    ("_mhz", "MHz"), ("_v", "V"),
+    ("_mhz", "MHz"), ("_v", "V"), ("_min", "min"),
 )
 
 # No real reading is this large; anything beyond is a fault in what sent it
