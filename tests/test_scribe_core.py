@@ -1,4 +1,5 @@
 """Scribe's documents as data and as markdown files, and the checks on them."""
+import base64
 import copy
 import random
 import time
@@ -388,6 +389,8 @@ SECRETS = [
     "github_pat_" + LETTERS, "nvapi-" + LETTERS, "xoxb-" + LETTERS, "AIza" + LETTERS + "abc",
     "AKIA" + "ABCDEFGH12345678", "re_" + LETTERS[:9] + "_" + LETTERS, "whsec_" + LETTERS,
     "eyJ" + LETTERS + "." + LETTERS + "." + LETTERS, "1234567890:" + LETTERS + "abc",
+    # A Cloudflare tunnel token: base64 of {"a":...,"t":...,"s":...}, no dots
+    base64.b64encode(('{"a":"' + LETTERS + '","t":"' + LETTERS + '","s":"' + LETTERS + '"}').encode()).decode(),
     "-----BEGIN RSA " + "PRIVATE KEY-----", "postgres://user:" + "hunter22@db.example/x",
     "AWS_SECRET_ACCESS_KEY=" + LETTERS, "JWT_SECRET_KEY: " + LETTERS, "ENCRYPTION_KEY=" + LETTERS,
     "the password: " + LETTERS, '{"api_key": "' + LETTERS + '"}', "xai-" + LETTERS,

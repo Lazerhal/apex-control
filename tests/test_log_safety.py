@@ -108,6 +108,72 @@ def test_other_text_is_left_alone(text):
     assert not BOT_TOKEN.search(text)
 
 
+# ── Cloudflare tunnel tokens and JWTs ─────────────────────────────
+
+def tunnel_token(secret: str = "fakefakefakefakefake~~~???>>>") -> str:
+    """Shaped like a real tunnel token (base64 of {"a","t","s"}), put together here so no
+    scanner takes this file for a leak. The default secret puts / and + into the base64."""
+    import base64
+    import json
+    fields = {"a": "0123456789abcdef0123456789abcdef", "t": "11111111-2222-3333-4444-555555555555",
+              "s": secret}
+    return base64.b64encode(json.dumps(fields, separators=(",", ":")).encode()).decode()
+
+
+TUNNEL = tunnel_token()
+JWT = "eyJhbGciOiJIUzI1NiJ9" + "a" * 20 + ".eyJzdWIiOiIxIn0.c2lnbmF0dXJlc2lnbmF0dXJl"
+
+
+@pytest.mark.parametrize("text,expected", [
+    # What `cloudflared service install <token>` puts in ExecStart, and so in ps and systemctl show
+    (f"/usr/bin/cloudflared --no-autoupdate tunnel run --token {TUNNEL}",
+     "/usr/bin/cloudflared --no-autoupdate tunnel run --token [redacted]"),
+    (f"--token={TUNNEL}", "--token=[redacted]"),
+    (f"cloudflared service install {TUNNEL}", "cloudflared service install [redacted]"),
+    (f"TUNNEL_TOKEN={TUNNEL}", "TUNNEL_TOKEN=[redacted]"),
+    (f"CLOUDFLARE_TUNNEL_TOKEN='{TUNNEL}'", "CLOUDFLARE_TUNNEL_TOKEN=[redacted]"),
+    (f'"token": "{TUNNEL}"', '"token": "[redacted]"'),
+    # Any shape after --token or TUNNEL_TOKEN=
+    ("tunnel run --token abc123", "tunnel run --token [redacted]"),
+    ("TUNNEL_TOKEN = abc123", "TUNNEL_TOKEN = [redacted]"),
+    (f"auth failed for {JWT}, retrying", "auth failed for [redacted], retrying"),
+    (f"GET /verify/{JWT}?next=/", "GET /verify/[redacted]?next=/"),
+    # A short header ({"alg":"HS256"}, 20 characters) and a short payload
+    ("GET /verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln ok", "GET /verify/[redacted] ok"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.", "[redacted]"),
+    (f"https://example.test/auth/{TUNNEL}", "https://example.test/auth/[redacted]"),
+    (f"{TUNNEL} and {BOT}", "[redacted] and 123456789:[redacted]"),
+])
+def test_tunnel_tokens_and_jwts_are_redacted(text, expected):
+    assert redact_tokens(text) == expected
+    assert TUNNEL not in redact_tokens(text) and TUNNEL[8:40] not in redact_tokens(text)
+
+
+@pytest.mark.parametrize("text", [
+    "/usr/bin/cloudflared --no-autoupdate tunnel run --token-file /etc/cloudflared/tunnel.token",
+    "TUNNEL_TOKEN_FILE=/etc/cloudflared/tunnel.token", "--token --other", "eyJ short",
+    # A package-lock hash can hold eyJ inside a longer base64 run
+    "sha512-V7Qr52IhZmdKPVr+Vtw8o+WLsQJYCTd8loIfpDaMRWGUZfBOYEJeyJIkqGIDMZPwPx24pUMfwSxxI8phr/MbOA==",
+])
+def test_tunnel_flags_without_a_token_are_left_alone(text):
+    assert redact_tokens(text) == text
+
+
+def test_the_filter_hides_a_tunnel_token_in_a_log_record():
+    record = make_record("cloudflared exited: %s", (f"tunnel run --token {TUNNEL}",))
+    assert TokenRedactingFilter().filter(record) is True
+    assert record.getMessage() == "cloudflared exited: tunnel run --token [redacted]"
+
+
+def test_the_tunnel_patterns_are_fast_on_long_runs():
+    import time
+    for text in ("eyJ" * 20_000, "A" * 50_000, "--token " * 10_000, "TUNNEL_TOKEN_" * 10_000,
+                 "A_" * 30_000 + "TUNNEL_TOKEN"):
+        start = time.perf_counter()
+        redact_tokens(text)
+        assert time.perf_counter() - start < 0.5
+
+
 def make_record(msg, args=(), exc_info=None, stack_info=None):
     return logging.LogRecord("t", logging.INFO, __file__, 1, msg, args, exc_info, sinfo=stack_info)
 

@@ -24,6 +24,7 @@ SECRETS = re.compile("|".join([
     r"\bAIza[\w-]{30,}", r"\bya29\.[\w-]{20,}",
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", r"\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{10,}",
     r"\beyJ[\w-]{8,500}\.[\w-]{8,4000}\.[\w-]{8,}",                   # a JWT
+    r"\beyJhIjoi[A-Za-z0-9+/]{40,4000}={0,2}",                         # a Cloudflare tunnel token
     r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b",                                # a Telegram bot token
     r"-----BEGIN [A-Z ]*PRIVATE KEY",
     r"\b[a-z][a-z0-9+]{1,20}://[^\s:/@]{0,100}:[^\s:/@<>\[\]{}$*]{3,}@",  # user:password@ in a URL
