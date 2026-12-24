@@ -10,6 +10,7 @@ from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, 
 from src.api.routers import (approvals, change_requests, costs, docs, findings, gpu, hermes,
                              integrations, machine, scout, task_board)
 from src.api.routers import auth as auth_router
+from src.api.routers import weekly
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -92,6 +93,7 @@ app.include_router(approvals.router, dependencies=[Depends(get_current_user_or_b
 app.include_router(approvals.control_router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(machine.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(gpu.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(weekly.router, dependencies=[Depends(get_current_user_or_bot)])
 # The two routes the Windows agent's own key opens too: its readings and its GPU hold
 app.include_router(machine.agent_router, dependencies=[Depends(get_current_user_bot_or_morpheus)])
 app.include_router(gpu.agent_router, dependencies=[Depends(get_current_user_bot_or_morpheus)])
