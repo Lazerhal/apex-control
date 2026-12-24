@@ -2189,14 +2189,15 @@ async def brief_forge_lines(now: datetime) -> list[str]:
         since = now.astimezone(timezone.utc) - timedelta(days=1)
         shown, full = [], False
         for status in (*FORGE_OPEN, *FORGE_ENDED):
+            params = {"status": status, "limit": FORGE_PAGE}
+            if status in FORGE_ENDED:  # the API filters: a request asked long ago still counts
+                params["ended_since"] = since.isoformat()
             found = await api_json("GET", "/api/change-requests", "fetch Forge's requests",
-                                   params={"status": status, "limit": FORGE_PAGE})
+                                   params=params)
             recent = [cr for cr in found if status in FORGE_OPEN or
                       ((ended := _at(cr.get("finished_at") or cr.get("updated_at"))) and ended >= since)]
             shown += recent
-            # A full page may hide more only if its last (oldest) row still counted: a page of
-            # requests that ended long ago hides nothing that belongs in the brief
-            full = full or (len(found) >= FORGE_PAGE and bool(recent) and recent[-1] is found[-1])
+            full = full or len(found) >= FORGE_PAGE
         if not shown and not full:
             return ["Forge: nothing open, nothing finished since yesterday"]
         lines = [f"Forge ({len(shown)}{'+' if full else ''}):"]

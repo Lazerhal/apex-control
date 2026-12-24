@@ -385,8 +385,16 @@ def cr(key, status, text="Add a footer", updated="2026-12-09T12:00:00Z", finishe
 
 
 def by_status(requests):
-    """The API's answer to ?status=...: only that status's requests."""
-    return lambda params: [r for r in requests if r["status"] == params["status"]]
+    """The API's answer to ?status=...: only that status's requests, and with ended_since only
+    those finished since then. Requests come in the order given (the API's newest asked first)."""
+    def answer(params):
+        found = [r for r in requests if r["status"] == params["status"]]
+        if "ended_since" in params:
+            since = datetime.fromisoformat(params["ended_since"])
+            found = [r for r in found if datetime.fromisoformat(
+                (r["finished_at"] or r["updated_at"]).replace("Z", "+00:00")) >= since]
+        return found[:params["limit"]]
+    return answer
 
 
 async def test_forge_lists_what_is_open_and_what_ended_since_yesterday(bot, monkeypatch):
@@ -425,11 +433,14 @@ async def test_a_full_page_says_there_may_be_more(bot, monkeypatch):
     assert lines[-1] == "There may be more: the dashboard's Forge page lists them all"
 
 
-async def test_a_full_page_of_long_ended_requests_hides_nothing(bot, monkeypatch):
-    old = [cr(f"APX-{n}", "merged", finished="2026-11-01T00:00:00Z") for n in range(bot.FORGE_PAGE)]
-    canned(monkeypatch, bot, {"/api/change-requests": by_status(old)})
-    assert await bot.brief_forge_lines(NOW) == [
-        "Forge: nothing open, nothing finished since yesterday"]
+async def test_one_asked_long_ago_and_merged_today_is_not_lost(bot, monkeypatch):
+    # The API lists newest asked first: without its ended_since filter, a request asked before
+    # a full page of others would sit on the next page however recently it finished
+    old = [cr(f"APX-{n}", "merged", finished="2026-11-01T00:00:00Z")
+           for n in range(100, 100 + bot.FORGE_PAGE)]
+    late = cr("APX-1", "merged", finished="2026-12-09T03:00:00Z")
+    canned(monkeypatch, bot, {"/api/change-requests": by_status([*old, late])})
+    assert await bot.brief_forge_lines(NOW) == ["Forge (1):", "APX-1 merged: Add a footer"]
 
 
 async def test_open_pull_requests_by_project(bot, monkeypatch):

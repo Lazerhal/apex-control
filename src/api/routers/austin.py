@@ -123,13 +123,18 @@ def _prompt(data: UnderstandRequest) -> str:
 
 
 def parse_answer(answer: str) -> UnderstandResponse:
-    lines = [line.strip().strip("`") for line in (answer or "").splitlines() if line.strip()]
-    first = lines[0] if lines else ""
-    if first.startswith("/"):
-        return UnderstandResponse(kind="command", command=first[:2_000])
-    if first.upper().startswith("UNCLEAR"):
-        question = first.split(":", 1)[1].strip() if ":" in first else ""
-        return UnderstandResponse(kind="unclear", question=question[:300] or None)
+    """The first line that is an answer: a command, UNCLEAR: or CHAT. Anything the model puts
+    before it, a reasoning block it was told to leave out included, is skipped."""
+    text = re.sub(r"<think>.*?(</think>|$)", "", answer or "", flags=re.S | re.I)
+    for line in text.splitlines():
+        line = line.strip().strip("`").strip()
+        if line.startswith("/"):
+            return UnderstandResponse(kind="command", command=line[:2_000])
+        if line.upper().startswith("UNCLEAR"):
+            question = line.split(":", 1)[1].strip() if ":" in line else ""
+            return UnderstandResponse(kind="unclear", question=question[:300] or None)
+        if line.upper().startswith("CHAT"):
+            break
     return UnderstandResponse(kind="chat")
 
 

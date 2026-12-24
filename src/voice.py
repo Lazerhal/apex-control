@@ -20,6 +20,7 @@ Hugging Face the first time it is used, then read from its cache.
 """
 import asyncio
 import contextlib
+import importlib.util
 import json
 import logging
 import sys
@@ -65,11 +66,12 @@ class Heard:
 
 
 def installed() -> bool:
+    """Whether faster-whisper is there, found without importing it: an import here could fail for
+    reasons of its own (CUDA libraries) that the worker handles by falling back to the processor."""
     try:
-        import faster_whisper  # noqa: F401
-    except ImportError:
+        return importlib.util.find_spec("faster_whisper") is not None
+    except (ImportError, ValueError):
         return False
-    return True
 
 
 async def _room_on_card(broker: gpu_broker.GpuBroker, need_bytes: int) -> bool:

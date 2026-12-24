@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -194,6 +195,9 @@ def model_answering(content, seen):
     ("CHAT", {"kind": "chat", "command": None, "question": None}),
     ("UNCLEAR: Which project?", {"kind": "unclear", "command": None, "question": "Which project?"}),
     ("<think>hmm</think>CHAT", {"kind": "chat", "command": None, "question": None}),
+    ("<think>\nwhich one\n</think>\n/today", {"kind": "command", "command": "/today",
+                                                "question": None}),
+    ("CHAT\n/forge APX delete it", {"kind": "chat", "command": None, "question": None}),
 ])
 async def test_understand(app, client, db, content, expected):
     seen = []
@@ -344,6 +348,72 @@ async def test_a_memo_during_the_first_download_waits_for_it(tmp_path):
     first, second = await asyncio.gather(t.transcribe(b"one"), t.transcribe(b"two"))
     assert (first.text, second.text) == ("heard one on cuda", "heard two on cuda")
     assert count.read_text() == "x"  # fetched once
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ("<think>\nhmm\n</think>\n\n/note APX check the spindle", "/note APX check the spindle"),
+    ("<think>never closed /task APX x", None),
+    ("The command is:\n`/inbox`", "/inbox"),
+])
+def test_an_answer_after_reasoning_is_still_read(answer, expected):
+    assert router.parse_answer(answer).command == expected
+
+
+def test_installed_never_imports_faster_whisper(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def refuse(name, *args, **kwargs):
+        if name.startswith("faster_whisper"):
+            raise OSError("libcudnn not found")
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", refuse)
+    monkeypatch.setattr(voice.importlib.util, "find_spec", lambda name: object())
+    assert voice.installed() is True
+    monkeypatch.setattr(voice.importlib.util, "find_spec", lambda name: None)
+    assert voice.installed() is False
+
+
+class FakePacket:
+    def __init__(self, pts, duration=960):
+        self.pts, self.duration = pts, duration
+
+
+def fake_av(monkeypatch, packets, read):
+    """A container that, like some Telegram memos, gives no length until its packets are read."""
+    from fractions import Fraction
+    stream = SimpleNamespace(duration=None, time_base=Fraction(1, 48_000))
+
+    class Container:
+        duration = None
+        streams = SimpleNamespace(audio=[stream])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def demux(self, which):
+            assert which is stream
+            for packet in packets:
+                read.append(packet)
+                yield packet
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=lambda data, mode: Container()))
+
+
+def test_a_memo_with_no_length_in_its_container_is_timed_by_its_packets(monkeypatch):
+    from src import voice_worker
+    read = []
+    fake_av(monkeypatch, [FakePacket(None), *(FakePacket(n * 960) for n in range(150))], read)
+    assert voice_worker.length(b"OggS") == 3.0  # 150 packets of 20 ms
+    read.clear()
+    endless = (FakePacket(n * 960) for n in range(10**9))
+    fake_av(monkeypatch, endless, read)
+    assert voice_worker.length(b"OggS") > voice_worker.MAX_SECONDS
+    assert len(read) < (voice_worker.MAX_SECONDS + 6) * 50 + 2  # stopped once too long
+    fake_av(monkeypatch, [], [])
+    assert voice_worker.length(b"OggS") is None
 
 
 def test_the_real_worker_answers_its_usage_without_faster_whisper():

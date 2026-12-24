@@ -37,15 +37,25 @@ def download(model: str) -> str:
 
 
 def length(data: bytes) -> float | None:
-    """The memo's length in seconds, from its container, without decoding it."""
+    """The memo's length in seconds, without decoding it: from the container, or else from its
+    packets' times, read only until the memo is known to be too long."""
     import av
     with av.open(io.BytesIO(data), mode="r") as container:
         if container.duration:
             return container.duration / 1_000_000  # av.time_base
         stream = next(iter(container.streams.audio), None)
-        if stream is not None and stream.duration and stream.time_base:
+        if stream is None or not stream.time_base:
+            return None
+        if stream.duration:
             return float(stream.duration * stream.time_base)
-    return None
+        end = None
+        for packet in container.demux(stream):
+            if packet.pts is None:
+                continue
+            end = max(end or 0.0, float((packet.pts + (packet.duration or 0)) * stream.time_base))
+            if end > MAX_SECONDS + 5:
+                break
+        return end
 
 
 def transcribe(data: bytes, path: str, device: str, language: str | None) -> dict:
