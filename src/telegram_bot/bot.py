@@ -1391,6 +1391,7 @@ RECOMMEND_USAGE = ("Usage:\n/recommend — the open findings of every live proje
                    "done, rejected or new, e.g. /recommend 3fa2c1 accepted")
 FINDING_STATUSES = ("new", "reviewed", "accepted", "rejected", "in-progress", "done")
 FINDINGS_SHOWN = 10
+FINDINGS_SEARCHED = 500  # the API's most in one answer
 NO_FINDINGS_YET = ("Oracle's daily findings engine comes in Stage 5, so until then this list "
                    "only holds findings added some other way.")
 WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
@@ -1429,7 +1430,8 @@ def by_ref(items: list[dict], ref: str, what: str) -> dict:
 def finding_lines(findings: list[dict], title: str) -> list[str]:
     if not findings:
         return [f"{title}: none.", NO_FINDINGS_YET]
-    lines = [f"{title} ({len(findings)}):"]
+    more = "+" if len(findings) >= FINDINGS_SEARCHED else ""
+    lines = [f"{title} ({len(findings)}{more}):"]
     for f in findings[:FINDINGS_SHOWN]:
         key = f["project"].get("key") or one_line(f["project"].get("name"), 30)
         lines.append(f"\n{short_ref(f['id'])} [{f['severity']}, {f['status'] or 'new'}] {key}: "
@@ -1451,7 +1453,7 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if len(words) == 1:
             findings = await api_json("GET", "/api/findings", "fetch the findings",
-                                      params={"limit": 500})
+                                      params={"limit": FINDINGS_SEARCHED})
             reply = "\n".join(finding_lines(findings, "Open findings"))
         elif len(words) == 2:
             key = words[1].upper()
@@ -1459,7 +1461,7 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 raise ApiProblem(RECOMMEND_USAGE)
             project = await find_project(key)
             findings = await api_json("GET", "/api/findings", "fetch the findings",
-                                      params={"project": key, "limit": 500})
+                                      params={"project": key, "limit": FINDINGS_SEARCHED})
             reply = "\n".join(finding_lines(findings, f"Open findings for {project['name']}"))
         elif len(words) == 3:
             status = words[2].lower().replace("_", "-")
@@ -1468,8 +1470,15 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if is_edit(update):
                 raise ApiProblem(NOT_DECIDED_ON_EDIT)
             findings = await api_json("GET", "/api/findings", "fetch the findings",
-                                      params={"include_closed": "true", "limit": 500})
-            finding = by_ref(findings, words[1], "finding")
+                                      params={"include_closed": "true",
+                                              "limit": FINDINGS_SEARCHED})
+            try:
+                finding = by_ref(findings, words[1], "finding")
+            except ApiProblem as e:
+                if len(findings) < FINDINGS_SEARCHED or not str(e).startswith("No finding"):
+                    raise
+                raise ApiProblem(f"{e} Only the {FINDINGS_SEARCHED} newest were searched: mark "
+                                 "an older one on the Findings page.") from None
             done = await api_json("PATCH", f"/api/findings/{finding['id']}", "mark the finding",
                                   json={"status": status})
             reply = f"{short_ref(done['id'])} marked {done['status']}: {one_line(done['title'])}"
@@ -1519,7 +1528,9 @@ def weekly_reply(week: dict) -> str:
               f"Approvals: {a['approved']} approved by you, {a['automatic']} automatic, "
               f"{a['rejected']} rejected, {a['expired']} expired",
               f"Model calls: {week['model_calls']} ({week['model_calls_failed']} failed), "
-              f"${week['model_cost_usd']:.2f}"]
+              f"${week['model_cost_usd']:.2f} spent"
+              + (f", ${week['model_plan_usd']:.2f} list price on a plan"
+                 if week.get("model_plan_usd") else "")]
     return "\n".join(lines)
 
 

@@ -165,9 +165,10 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
   short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
-  `/build ref` then shows the spec. A spec the model can't draft (busy, or the GPU held) is tried
-  again each round for 12 hours, then the request ends as failed without counting against
-  `idea.to_spec`. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
+  `/build ref` then shows the spec. While the GPU is held (`/gpu`) it waits. A spec the model
+  gives none for (an error, a timeout, an empty answer) is tried again in the next rounds, 12 tries
+  at most, then the request ends as failed without counting against `idea.to_spec`; so does one
+  whose idea was deleted or moved on meanwhile. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
   pipeline in Stage 6.
 
 ## Approvals

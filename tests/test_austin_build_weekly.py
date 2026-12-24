@@ -1,7 +1,6 @@
 """Austin's /recommend, /weekly and /build, the weekly numbers (GET /api/weekly), and the idea
 specs /build asks for (src/idea_build.py)."""
 import uuid
-from datetime import timedelta
 
 import pytest
 
@@ -169,29 +168,87 @@ async def test_an_approved_spec_is_drafted_kept_and_shown(bot, idea, client, db,
     assert res.status_code == 409 and "spec is ready" in res.json()["detail"]
 
 
-async def test_a_spec_the_model_cannot_draft_waits_then_ends_uncounted(bot, idea, client, db,
-                                                                       told):
+async def approved_build(bot, client, idea) -> str:
     key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
-    await client.post(f"/api/approvals/{key}/approve")
+    assert (await client.post(f"/api/approvals/{key}/approve")).status_code == 200
+    return key
+
+
+async def test_a_spec_the_model_cannot_draft_is_tried_again_then_ends_uncounted(
+        bot, idea, client, db, told):
+    await approved_build(bot, client, idea)
     model = FakeModel(fail="local timed out")
     await idea_build.draft_specs(sessions(), model)
     assert await db.fetchval("select outcome from approval_requests") is None
+    assert await db.fetchval("select proposed_action->>'tries' from approval_requests") == "1"
     assert "being drafted" in (await client.post(f"/api/ideas/{idea['id']}/build")).json()["detail"]
-    await db.execute("update approval_requests set responded_at = now() - $1::interval",
-                     timedelta(hours=idea_build.DRAFT_FOR_HOURS + 1))
-    await idea_build.draft_specs(sessions(), model)
+    for _ in range(idea_build.MAX_TRIES - 1):
+        await idea_build.draft_specs(sessions(), model)
+    assert len(model.calls) == idea_build.MAX_TRIES
     row = await db.fetchrow("select outcome, outcome_by from approval_requests")
     assert row["outcome"] == "failed" and row["outcome_by"].startswith("idea-specs")
-    # Not counted: idea.to_spec keeps its level
-    level = (await client.get("/api/approvals/levels")).json()
-    assert {t["type"]: t["level"] for t in level}.get("idea.to_spec", "L2") == "L2"
-    assert any("no spec drafted" in m for m in told)
+    # Not counted: idea.to_spec keeps its level and record
+    levels = {t["type"]: t for t in (await client.get("/api/approvals/levels")).json()}
+    assert (levels["idea.to_spec"]["level"], levels["idea.to_spec"]["clean_runs"]) == ("L2", 0)
+    assert any("no spec drafted" in m and "12 tries" in m for m in told)
     assert await db.fetchval("select status from ideas") == "new"
+    # Over: no more tries
+    await idea_build.draft_specs(sessions(), model)
+    assert len(model.calls) == idea_build.MAX_TRIES
+
+
+async def test_an_idea_the_model_fails_on_does_not_hold_up_the_next(bot, client, db, told):
+    ideas = []
+    for title in ("First idea", "Second idea"):
+        ideas.append((await client.post("/api/ideas", json={
+            "title": title, "raw_description": title})).json())
+        await approved_build(bot, client, ideas[-1])
+
+    class FailsOnFirst(FakeModel):
+        async def complete(self, system, user, **kwargs):
+            if "First idea" in user:
+                from src.llm import ProviderError
+                raise ProviderError("refused")
+            return await super().complete(system, user, **kwargs)
+    await idea_build.draft_specs(sessions(), FailsOnFirst())
+    rows = dict(await db.fetch("select title, status from ideas"))
+    assert rows == {"First idea": "new", "Second idea": "spec_ready"}
+
+
+async def test_a_held_gpu_stops_the_round_without_counting_a_try(bot, idea, client, db, told):
+    await approved_build(bot, client, idea)
+
+    class Held(FakeModel):
+        async def complete(self, *args, **kwargs):
+            from src.llm import GpuHeldError
+            self.calls.append(args)
+            raise GpuHeldError("gaming")
+    model = Held()
+    for _ in range(idea_build.MAX_TRIES + 1):
+        await idea_build.draft_specs(sessions(), model)
+    assert len(model.calls) == idea_build.MAX_TRIES + 1
+    row = await db.fetchrow("select outcome, proposed_action->>'tries' as tries "
+                            "from approval_requests")
+    assert (row["outcome"], row["tries"]) == (None, None)
+
+
+async def test_an_idea_moved_on_while_the_spec_is_drafted_is_left_as_it_is(bot, idea, client,
+                                                                           db, told):
+    await approved_build(bot, client, idea)
+
+    class MovesIt(FakeModel):
+        async def complete(self, *args, **kwargs):
+            await db.execute("update ideas set status = 'archived'")
+            return await super().complete(*args, **kwargs)
+    await idea_build.draft_specs(sessions(), MovesIt())
+    row = await db.fetchrow("select status, structured_description from ideas")
+    assert tuple(row) == ("archived", None)
+    assert await db.fetchval("select outcome from approval_requests") == "failed"
+    assert any("the idea is archived now" in m for m in told)
 
 
 async def test_no_spec_is_drafted_while_apex_is_paused(bot, idea, client, told):
-    key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
-    await client.post(f"/api/approvals/{key}/approve")
+    await approved_build(bot, client, idea)
     assert (await client.post("/api/control/pause")).status_code == 200
     model = FakeModel()
     await idea_build.draft_specs(sessions(), model)
@@ -199,8 +256,7 @@ async def test_no_spec_is_drafted_while_apex_is_paused(bot, idea, client, told):
 
 
 async def test_a_deleted_idea_ends_its_request(bot, idea, client, db, told):
-    key = (await send(bot, f"/build {ref(idea['id'])}")).split()[0]
-    await client.post(f"/api/approvals/{key}/approve")
+    await approved_build(bot, client, idea)
     await db.execute("update ideas set deleted_at = now()")
     await idea_build.draft_specs(sessions(), FakeModel())
     assert await db.fetchval("select outcome from approval_requests") == "failed"

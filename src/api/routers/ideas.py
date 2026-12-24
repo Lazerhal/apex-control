@@ -55,7 +55,8 @@ async def build_idea(idea_id: uuid.UUID, request: Request,
         owner(request, user)
         automatic, who = True, "hunter"
     except HTTPException:
-        # Anyone else's request waits for Hunter's OK whatever its level
+        # As machine.py's _requester: APEX itself (the bot passing on Hunter's /build) may have
+        # an L4 type approved at once; anyone else's request waits for his OK whatever its level
         automatic, who = user.get("type") == "bot", str(user.get("sub") or "unknown")[:100]
     try:
         req = await idea_build.request_spec(db, idea, requested_by=who, automatic=automatic)

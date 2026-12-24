@@ -17,6 +17,7 @@ from src.db.models import (
     ApprovalRequest, ChangeRequest, Handoff, Idea, ModelRun, Note, Project, Recommendation, Task,
 )
 from src.db.session import get_db
+from src.model_log import ON_A_PLAN
 
 router = APIRouter(prefix="/api/weekly", tags=["weekly"])
 
@@ -54,7 +55,9 @@ class WeeklyResponse(BaseModel):
     approvals: dict[str, int]  # approved (by Hunter), automatic (L4), rejected, expired
     model_calls: int
     model_calls_failed: int
+    # Money spent, as GET /api/costs counts it; calls on a plan store a list price, kept apart
     model_cost_usd: float
+    model_plan_usd: float
 
 
 def _per_project(rows) -> dict:
@@ -115,11 +118,13 @@ async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
         name = "automatic" if state == "approved" and decided_by == "auto" else state
         if name in approvals:
             approvals[name] += n
+    on_plan = ModelRun.routing_class == ON_A_PLAN
     calls = (await db.execute(
         select(func.count(ModelRun.id), func.count(ModelRun.id).filter(ModelRun.status != "ok"),
-               func.coalesce(func.sum(ModelRun.cost_usd), 0))
+               func.coalesce(func.sum(ModelRun.cost_usd).filter(~on_plan), 0),
+               func.coalesce(func.sum(ModelRun.cost_usd).filter(on_plan), 0))
         .where(ModelRun.created_at >= since, ModelRun.created_at <= until))).one()
     return WeeklyResponse(since=since, until=until, days=days, projects=projects,
                           ideas_logged=ideas.scalar() or 0, approvals=approvals,
                           model_calls=calls[0], model_calls_failed=calls[1],
-                          model_cost_usd=float(calls[2]))
+                          model_cost_usd=float(calls[2]), model_plan_usd=float(calls[3]))

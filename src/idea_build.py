@@ -10,15 +10,15 @@ record like every other action type.
 The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
 Stage 6 of the master plan; /build says so for an idea whose spec is ready.
 
-While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume.
-A request whose spec can't be drafted (the model is busy, the GPU held) is tried again each round,
-for DRAFT_FOR_HOURS after its approval; then it ends as failed, not counted against the type (the
-model, not the action, failed), and Austin says so.
+While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume. While
+the GPU is held (/gpu gaming or using) they wait too, and that round stops. A request the model
+gives no spec for (an error, a timeout, an empty answer) is tried again in the next rounds, up to
+MAX_TRIES tries; then it ends as failed, not counted against the type (the model, not the action,
+failed), and Austin says so. An idea deleted, or moved on (NO_NEW_SPEC), before its spec is kept
+ends its request the same way, and the idea is left as it is.
 """
 import logging
 import uuid
-from datetime import timedelta
-
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,9 +38,9 @@ REQUESTED_BY = "austin"
 # Short enough to read in Telegram, long enough for a first spec
 SPEC_TOKENS = 1500
 MAX_SPEC_CHARS = 20_000
-# How long one draft may wait for its turn on the GPU in a round, and how long it is tried at all
+# How long one draft may wait for its turn on the GPU in a round, and how often it is tried
 GPU_WAIT_SECONDS = 60
-DRAFT_FOR_HOURS = 12
+MAX_TRIES = 12
 # Specs drafted in one round: each can take a few minutes on the local model
 PER_ROUND = 2
 
@@ -135,30 +135,45 @@ async def _end(db: AsyncSession, req: ApprovalRequest, outcome: str, why: str,
     await approvals.tell_owner(why)
 
 
+def _gone(idea: Idea | None) -> str | None:
+    """Why no spec is kept for the idea any more, or None if it still wants one."""
+    if idea is None or idea.deleted_at is not None:
+        return "the idea was deleted"
+    if idea.status in NO_NEW_SPEC:
+        return f"the idea is {idea.status} now"
+    return None
+
+
+async def _idea(db: AsyncSession, idea_id, lock: bool = False) -> Idea | None:
+    try:
+        query = select(Idea).where(Idea.id == uuid.UUID(str(idea_id)))
+    except ValueError:
+        return None
+    return (await db.execute(query.with_for_update() if lock else query)).scalar_one_or_none()
+
+
 async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
-    """Drafts one approved request's spec. Returns what happened, for the log."""
-    from src.llm import ProviderError
+    """Drafts one approved request's spec. Returns what happened: drafted, held (the GPU is held:
+    stop the round), later (no spec this time: tried again), or why the request ended."""
+    from src.llm import GpuHeldError, ProviderError
     async with session_factory() as db:
         req = await _locked(db, request_id)
         if req is None:
             return "already done"
         name = rules.key(req.number)
         idea_id = (req.proposed_action or {}).get("idea_id")
-        try:
-            idea = await db.get(Idea, uuid.UUID(str(idea_id)))
-        except ValueError:
-            idea = None
-        if idea is None or idea.deleted_at is not None:
-            await _end(db, req, "failed", f"{name}: no spec drafted, the idea was deleted.",
-                       counts=False)
-            return "idea gone"
+        idea = await _idea(db, idea_id)
+        if why := _gone(idea):
+            await _end(db, req, "failed", f"{name}: no spec drafted, {why}.", counts=False)
+            return why
         title, raw = idea.title, idea.raw_description
-        approved_at = req.responded_at or req.created_at
         await db.commit()  # no lock held while the model works
     try:
         spec = (await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
                                      sensitive=True)).strip()
         problem = None if spec else "the model gave an empty answer"
+    except GpuHeldError:
+        return "held"  # not a try: the GPU is Hunter's for now
     except ProviderError as e:
         spec, problem = "", str(e)
     async with session_factory() as db:
@@ -166,21 +181,21 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         if req is None:
             return "done meanwhile"
         if problem:
-            if approvals.now() - approved_at < timedelta(hours=DRAFT_FOR_HOURS):
-                await db.rollback()
-                logger.info("%s: spec not drafted yet (%s), tried again next round", name, problem)
+            tries = int((req.proposed_action or {}).get("tries") or 0) + 1
+            if tries < MAX_TRIES:
+                req.proposed_action = {**(req.proposed_action or {}), "tries": tries}
+                await db.commit()
+                logger.info("%s: no spec yet (%s), try %s of %s", name, problem, tries, MAX_TRIES)
                 return "later"
             await _end(db, req, "failed",
-                       f"{name}: no spec drafted for the idea {ref(idea_id)} in "
-                       f"{DRAFT_FOR_HOURS} hours ({problem}). /build {ref(idea_id)} asks again.",
-                       counts=False)
+                       f"{name}: no spec drafted for the idea {ref(idea_id)} in {MAX_TRIES} "
+                       f"tries ({problem}). /build {ref(idea_id)} asks again.", counts=False)
             return "gave up"
-        idea = (await db.execute(select(Idea).where(Idea.id == uuid.UUID(str(idea_id)))
-                                 .with_for_update())).scalar_one_or_none()
-        if idea is None or idea.deleted_at is not None:
-            await _end(db, req, "failed", f"{name}: no spec kept, the idea was deleted.",
-                       counts=False)
-            return "idea gone"
+        idea = await _idea(db, idea_id, lock=True)
+        if why := _gone(idea):
+            # Moved on while the model worked: the idea is left as it is
+            await _end(db, req, "failed", f"{name}: no spec kept, {why}.", counts=False)
+            return why
         idea.structured_description = spec[:MAX_SPEC_CHARS]
         idea.status = SPEC_READY
         await approvals.record_outcome(db, req, "ok", "idea-specs")
@@ -205,5 +220,5 @@ async def draft_specs(session_factory=None, model=None) -> None:
     for request_id in due:
         result = await draft_one(request_id, session_factory, model)
         logger.info("Idea spec %s: %s", request_id, result)
-        if result == "later":
-            break  # the model or the GPU isn't free: the others wait for the next round too
+        if result == "held":
+            break  # the GPU is held: the others wait for the next round too
