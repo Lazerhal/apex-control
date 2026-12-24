@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# apex-backup-offsite: runs after each good nightly database backup (apex-backup).
+#
+#   1. Coolify: a dump of Coolify's own database plus its config files (APP_KEY in source/.env,
+#      SSH keys, proxy, services, applications), as one archive per day.
+#   2. That archive goes to F: encrypted (rclone crypt remote apex-local), 14 days kept.
+#   3. Off-site: the newest database dump, the Coolify archive and the newest .env copy go to
+#      Google Drive through the rclone crypt remote apex-offsite, one folder per day, checked
+#      after upload, 14 days kept.
+#
+# Everything that leaves this script is encrypted on this PC first: it refuses to write to a
+# remote that is not a crypt remote. Nothing secret is printed or logged; the status file has
+# only file names, sizes and times. Install and recovery steps: infra/backup/README.md.
+set -Eeuo pipefail
+umask 077
+shopt -s dotglob nullglob  # .env copies start with a dot
+
+SETTINGS=${APEX_BACKUP_SETTINGS:-/etc/apex-backup/settings.env}
+# shellcheck disable=SC1090
+[[ -r $SETTINGS ]] && source "$SETTINGS"
+
+BACKUP_FOLDER=${BACKUP_FOLDER:-/mnt/f/APEX-backups}
+COOLIFY_DATA=${COOLIFY_DATA:-/data/coolify}
+COOLIFY_DB_CONTAINER=${COOLIFY_DB_CONTAINER:-coolify-db}
+COOLIFY_DB_USER=${COOLIFY_DB_USER:-coolify}
+COOLIFY_DB_NAME=${COOLIFY_DB_NAME:-coolify}
+export RCLONE_CONFIG=${RCLONE_CONFIG:-/etc/apex-backup/rclone.conf}
+OFFSITE_REMOTE=${OFFSITE_REMOTE:-apex-offsite}
+LOCAL_REMOTE=${LOCAL_REMOTE:-apex-local}
+LOCAL_KEEP_DAYS=${LOCAL_KEEP_DAYS:-14}
+OFFSITE_KEEP_DAYS=${OFFSITE_KEEP_DAYS:-14}
+OFFSITE_KEEP_AT_LEAST=${OFFSITE_KEEP_AT_LEAST:-3}
+INCLUDE_ENV_COPY=${INCLUDE_ENV_COPY:-1}
+DUMP_MAX_HOURS=${DUMP_MAX_HOURS:-26}
+MAX_FILE_MB=${MAX_FILE_MB:-50}
+MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-2000}
+STATE_DIR=${STATE_DIR:-/var/lib/apex-backup}
+DAY=${BACKUP_DAY:-$(date +%F)}
+# Gentle on Google's limits; a slow night is fine
+RCLONE_FLAGS=(--tpslimit 4 --transfers 2 --checkers 4 --retries 5 --low-level-retries 10)
+
+# What of Coolify's data folder goes in the archive (each only if it exists)
+COOLIFY_PATHS=(source/.env source/docker-compose.yml source/docker-compose.prod.yml
+               source/upgrade.sh ssh proxy services applications databases)
+
+STEP="starting"
+WORK=""
+STATUS="$STATE_DIR/offsite.json"
+
+say() { printf '%s\n' "$*"; }
+
+json_escape() {  # file names and messages only; nothing secret ever goes through here
+    local s=${1//\\/\\\\}
+    s=${s//\"/\\\"}
+    printf '%s' "${s//$'\n'/ }"
+}
+
+write_status() {  # result, message, files json, pruned json
+    mkdir -p "$STATE_DIR"
+    chmod 755 "$STATE_DIR"
+    local tmp="$STATUS.tmp"
+    printf '{"finished": "%s", "day": "%s", "result": "%s", "message": "%s", "files": %s, "pruned": %s}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DAY" "$1" "$(json_escape "$2")" "${3:-[]}" "${4:-[]}" > "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$STATUS"
+}
+
+fail() {
+    say "apex-backup-offsite failed while $STEP: $*" >&2
+    write_status failed "Failed while $STEP: $*"
+    exit 1
+}
+
+on_error() {
+    local code=$?
+    write_status failed "Failed while $STEP (exit $code)"
+    say "apex-backup-offsite failed while $STEP (exit $code)" >&2
+    exit "$code"
+}
+trap on_error ERR
+cleanup() { [[ -n $WORK && -d $WORK ]] && rm -rf -- "$WORK"; return 0; }
+trap cleanup EXIT
+
+file_bytes() { stat -c %s -- "$1"; }
+
+# ── Checks before anything is written ─────────────────────────────
+STEP="checking the setup"
+[[ $EUID -eq 0 || ${APEX_BACKUP_ALLOW_USER:-0} == 1 ]] || fail "run it as root (it reads Coolify's files)"
+[[ $DAY =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || fail "the day is not YYYY-MM-DD"
+[[ -f $RCLONE_CONFIG ]] || fail "$RCLONE_CONFIG is missing (see infra/backup/README.md, Setup)"
+perms=$(stat -c %a -- "$RCLONE_CONFIG")
+[[ $perms =~ ^[0-7]00$ ]] || fail "$RCLONE_CONFIG must be readable by its owner only (chmod 600)"
+
+remote_type() { rclone listremotes --long | awk -v r="$1:" '$1 == r {print $2}'; }
+for remote in "$OFFSITE_REMOTE" "$LOCAL_REMOTE"; do
+    kind=$(remote_type "$remote")
+    [[ -n $kind ]] || fail "the rclone remote $remote is missing (see infra/backup/README.md, Setup)"
+    # Never send or store anything unencrypted
+    [[ $kind == crypt ]] || fail "the rclone remote $remote is $kind, not crypt; nothing was sent"
+done
+[[ -d $BACKUP_FOLDER ]] || fail "$BACKUP_FOLDER is not there (is F: mounted?)"
+[[ -d $COOLIFY_DATA ]] || fail "$COOLIFY_DATA is not there"
+
+mkdir -p "$STATE_DIR"
+chmod 755 "$STATE_DIR"
+WORK=$(mktemp -d "$STATE_DIR/work.XXXXXX")
+mkdir -p "$WORK/coolify/data" "$WORK/upload"
+
+# ── 1. Coolify's database and config files ─────────────────────────
+STEP="dumping Coolify's database"
+docker exec "$COOLIFY_DB_CONTAINER" pg_dump --format=custom --no-acl --no-owner \
+    --username="$COOLIFY_DB_USER" "$COOLIFY_DB_NAME" > "$WORK/coolify/coolify-db.dump"
+[[ $(head -c 5 "$WORK/coolify/coolify-db.dump") == PGDMP ]] || fail "Coolify's database dump is empty or not a dump"
+
+STEP="copying Coolify's config files"
+skipped="$WORK/coolify/SKIPPED-LARGE-FILES.txt"
+: > "$skipped"
+(
+    cd "$COOLIFY_DATA"
+    for path in "${COOLIFY_PATHS[@]}"; do
+        [[ -e $path ]] || continue
+        # Config, not data: files over MAX_FILE_MB (logs, uploads, build output) are listed, not kept
+        find "$path" \( -type f -o -type l \) -size "-$((MAX_FILE_MB * 1024 + 1))k" -print0
+        find "$path" -type f -size "+$((MAX_FILE_MB * 1024))k" -printf '%p %s\n' >> "$skipped"
+    done
+) > "$WORK/coolify/files.list0"
+[[ -s $WORK/coolify/files.list0 ]] || fail "found none of Coolify's config files in $COOLIFY_DATA"
+tar -C "$COOLIFY_DATA" --null -T "$WORK/coolify/files.list0" -cf - | tar -C "$WORK/coolify/data" -xf -
+rm -f "$WORK/coolify/files.list0"
+[[ -f $WORK/coolify/data/source/.env ]] || say "Note: $COOLIFY_DATA/source/.env (APP_KEY) was not found" >&2
+ARCHIVE="coolify-$DAY.tar.gz"
+tar -C "$WORK/coolify" -czf "$WORK/upload/$ARCHIVE" coolify-db.dump data SKIPPED-LARGE-FILES.txt
+rm -rf "$WORK/coolify"
+
+# ── 2. The Coolify archive on F:, encrypted ───────────────────────
+STEP="saving the Coolify archive to F:"
+rclone copyto "$WORK/upload/$ARCHIVE" "$LOCAL_REMOTE:$ARCHIVE"
+rclone delete "$LOCAL_REMOTE:" --min-age "${LOCAL_KEEP_DAYS}d" --include 'coolify-*.tar.gz'
+
+# ── 3. Off-site ───────────────────────────────────────────────────
+STEP="finding the newest database dump"
+newest_file() {  # folder, glob: the newest non-empty file, or nothing
+    local best="" best_time=0 f t
+    for f in "$1"/$2; do
+        [[ -f $f && -s $f ]] || continue
+        t=$(stat -c %Y -- "$f")
+        (( t > best_time )) && { best=$f; best_time=$t; }
+    done
+    printf '%s' "$best"
+}
+DUMP=$(newest_file "$BACKUP_FOLDER" 'apex-*.dump')
+[[ -n $DUMP ]] || fail "there is no database dump in $BACKUP_FOLDER"
+age_hours=$(( ($(date +%s) - $(stat -c %Y -- "$DUMP")) / 3600 ))
+(( age_hours <= DUMP_MAX_HOURS )) || fail "the newest database dump is $age_hours hours old"
+cp -- "$DUMP" "$WORK/upload/"
+if [[ $INCLUDE_ENV_COPY == 1 && -d $BACKUP_FOLDER/env ]]; then
+    ENV_COPY=$(newest_file "$BACKUP_FOLDER/env" '*')
+    [[ -n $ENV_COPY ]] && cp -- "$ENV_COPY" "$WORK/upload/"
+fi
+
+STEP="checking the size"
+( cd "$WORK/upload" && sha256sum -- * > SHA256SUMS )
+total=$(du -sb "$WORK/upload" | cut -f1)
+(( total <= MAX_UPLOAD_MB * 1024 * 1024 )) || fail "the upload would be $(( total / 1024 / 1024 )) MB, over MAX_UPLOAD_MB=$MAX_UPLOAD_MB"
+
+STEP="uploading to Google Drive"
+rclone copy "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
+STEP="checking the upload"
+rclone cryptcheck "${RCLONE_FLAGS[@]}" --one-way "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
+
+STEP="removing old off-site copies"
+pruned=()
+mapfile -t days < <(rclone lsf --dirs-only "$OFFSITE_REMOTE:" | sed 's:/$::' \
+                    | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort -r)
+cutoff=$(date -d "$DAY - $OFFSITE_KEEP_DAYS days" +%F)
+for i in "${!days[@]}"; do
+    (( i < OFFSITE_KEEP_AT_LEAST )) && continue      # the newest few always stay
+    [[ ${days[$i]} < $cutoff ]] || continue
+    rclone purge "$OFFSITE_REMOTE:${days[$i]}"
+    pruned+=("\"${days[$i]}\"")
+done
+
+STEP="writing the status"
+files="["
+for f in "$WORK"/upload/*; do
+    files+="{\"name\": \"$(json_escape "$(basename "$f")")\", \"bytes\": $(file_bytes "$f")}, "
+done
+files="${files%, }]"
+write_status ok "Sent ${total} bytes to $OFFSITE_REMOTE:$DAY" "$files" "[$(IFS=,; echo "${pruned[*]-}")]"
+say "apex-backup-offsite: $DAY done, $total bytes sent, ${#pruned[@]} old day(s) removed"

@@ -641,6 +641,13 @@ notes. No model is involved. The last handoff a person or a session wrote is quo
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
 
+## Backups
+
+The nightly database dump goes to `F:\APEX-backups` at 3:00. After it, `apex-backup-offsite` saves
+Coolify's database and config files to F:, and sends an encrypted copy of the dump, the Coolify
+archive and the newest `.env` copy to Google Drive. `sudo apex-restore-test` proves a day restores.
+Setup, the key and recovery: [infra/backup/README.md](infra/backup/README.md).
+
 ## Supervisor
 
 `src/supervisor.py`, a plain script without AI, runs every 20 minutes and tells the owner through

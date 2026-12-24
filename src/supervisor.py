@@ -14,7 +14,8 @@ a stuck API, bot, dashboard or Forge worker is restarted (src/sentinel.py). It c
   their screens show);
 - no change request is stuck in the queue or in a build;
 - scheduled jobs run, and the last run of each went well;
-- last night's backup worked.
+- last night's backup worked, and its encrypted off-site copy reached Google Drive (once that
+  is installed, infra/backup).
 
 It sends one message when a problem starts, one a day while it lasts, and one when it is over. It
 talks to Telegram itself, with Austin's token, so it also works when the bot, the API or the
@@ -60,9 +61,11 @@ PAGES = {"The API": sentinel.PAGES["apex-api"], "The dashboard": sentinel.PAGES[
 SCREENS = {"apex-forge": "Forge", "apex-rc": "Remote Control"}
 
 BACKUP_FOLDER = Path("/mnt/f/APEX-backups")
+# Written by infra/backup/apex-backup-offsite after each run: only names, sizes and times
+OFFSITE_STATUS = Path("/var/lib/apex-backup/offsite.json")
 # How the names of each check's problems start
 PROBLEMS_OF = {"services": ("service:", "restarts:"), "pages": ("page:",),
-               "screens": ("screen:", "question:"), "backup": ("backup",),
+               "screens": ("screen:", "question:"), "backup": ("backup",), "off-site backup": ("offsite",),
                "requests": ("database", "building:", "queue", "scheduler", "job:")}
 
 STATE_FILE = Path.home() / ".local/state/apex/supervisor.json"
@@ -74,6 +77,7 @@ SENTINEL_LINES_KEPT = 8    # of ~250 characters each, while Telegram does not an
 BACKUP_MAX_HOURS = 26      # it runs every night at 3
 BACKUP_READ_TRIES = 4      # the F: drive's short failures pass within seconds
 BACKUP_READ_WAIT = 5
+OFFSITE_MAX_HOURS = 27     # it starts after the 3:00 dump and may take a while
 QUEUED_MAX_MINUTES = 30    # with nothing building
 BUILDING_MAX_MINUTES = 90  # a build may take 45, plus npm ci, the push and the PR
 HEARTBEAT_MAX_MINUTES = 15  # the scheduler's own heartbeat job runs every 10
@@ -253,13 +257,37 @@ async def check_backup() -> dict[str, str]:
     return {}
 
 
+async def check_offsite() -> dict[str, str]:
+    """The encrypted off-site copy (infra/backup). Says nothing until its unit is installed."""
+    result = await run_command(["systemctl", "show", "-p", "LoadState", "-p", "Result",
+                                "apex-backup-offsite"], cwd="/", timeout=COMMAND_TIMEOUT)
+    shown = dict(line.split("=", 1) for line in result.out.splitlines() if "=" in line)
+    if "LoadState" not in shown:
+        raise RuntimeError("no answer from systemctl")
+    if shown["LoadState"] != "loaded":
+        return {}
+    if shown.get("Result", "success") != "success":
+        return {"offsite": "The last off-site backup failed (apex-backup-offsite)"}
+    try:
+        status = json.loads(await asyncio.to_thread(OFFSITE_STATUS.read_text))
+    except FileNotFoundError:
+        return {"offsite": "There is no off-site backup yet (apex-backup-offsite)"}
+    if status.get("result") != "ok":
+        return {"offsite": "The last off-site backup failed (apex-backup-offsite)"}
+    finished = datetime.fromisoformat(status["finished"].replace("Z", "+00:00"))
+    hours = (datetime.now(timezone.utc) - finished).total_seconds() / 3600
+    if hours > OFFSITE_MAX_HOURS:
+        return {"offsite": f"The newest off-site backup is {hours:.0f} hours old (apex-backup-offsite)"}
+    return {}
+
+
 async def find_problems(previous: dict, database_url: str) -> tuple[dict[str, str], dict]:
     """The problems now, and what the next round needs to compare with."""
     seen = {}
     checks = {"services": check_services(previous, seen), "pages": check_pages(),
               "screens": check_screens(previous, seen),
               "requests": check_requests(database_url, previous, seen),
-              "backup": check_backup()}
+              "backup": check_backup(), "off-site backup": check_offsite()}
     problems, unseen = {}, []
     for name, found in zip(checks, await asyncio.gather(*checks.values(), return_exceptions=True)):
         if isinstance(found, Exception):

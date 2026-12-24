@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# apex-restore-test: proves the off-site backup can be read back. Run with sudo:
+#
+#   sudo apex-restore-test              # the newest day on Google Drive
+#   sudo apex-restore-test 2026-12-24   # a given day
+#   sudo apex-restore-test --keep ...   # leave the scratch database and files for a look
+#
+# It downloads one day from apex-offsite (rclone decrypts it), checks every file against
+# SHA256SUMS, restores the APEX dump into a scratch database (apex_restore_test) in APEX's
+# Postgres container and compares it with the live database: same tables, same Alembic
+# version, rows in every table. Coolify's dump is only checked (pg_restore --list); Coolify
+# itself is never touched. The live database is only read. The result goes to
+# /var/lib/apex-backup/restore-test.json (no data, only counts).
+set -Eeuo pipefail
+umask 077
+
+SETTINGS=${APEX_BACKUP_SETTINGS:-/etc/apex-backup/settings.env}
+# shellcheck disable=SC1090
+[[ -r $SETTINGS ]] && source "$SETTINGS"
+
+export RCLONE_CONFIG=${RCLONE_CONFIG:-/etc/apex-backup/rclone.conf}
+OFFSITE_REMOTE=${OFFSITE_REMOTE:-apex-offsite}
+APEX_DB_CONTAINER=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}
+COOLIFY_DB_CONTAINER=${COOLIFY_DB_CONTAINER:-coolify-db}
+STATE_DIR=${STATE_DIR:-/var/lib/apex-backup}
+SCRATCH=apex_restore_test
+
+KEEP=0
+DAY=""
+for arg in "$@"; do
+    case $arg in
+        --keep) KEEP=1 ;;
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) DAY=$arg ;;
+        *) echo "usage: apex-restore-test [--keep] [YYYY-MM-DD]" >&2; exit 2 ;;
+    esac
+done
+
+WORK=""
+FAILS=()
+WARNINGS=()
+say() { printf '%s\n' "$*"; }
+die() { say "FAIL: $*" >&2; exit 1; }
+cleanup() {
+    if [[ $KEEP == 0 ]]; then
+        [[ -n $WORK && -d $WORK ]] && rm -rf -- "$WORK"
+        [[ ${SCRATCH_MADE:-0} == 1 ]] && in_apex_db dropdb --if-exists "$SCRATCH" >/dev/null 2>&1
+    fi
+    return 0
+}
+trap cleanup EXIT
+
+# Runs a Postgres tool inside APEX's container as the container's own user, so no password
+# is read or passed here. $1 is the tool; the rest are its arguments.
+in_apex_db() {
+    docker exec -i "$APEX_DB_CONTAINER" sh -c 'tool=$1; shift; exec "$tool" -U "$POSTGRES_USER" "$@"' sh "$@"
+}
+live_db() { docker exec "$APEX_DB_CONTAINER" sh -c 'printf %s "$POSTGRES_DB"'; }
+sql() {  # database, query: tab-separated rows
+    in_apex_db psql -X -q -At -F $'\t' -v ON_ERROR_STOP=1 -d "$1" -c "$2"
+}
+
+[[ $EUID -eq 0 || ${APEX_BACKUP_ALLOW_USER:-0} == 1 ]] || die "run it with sudo"
+kind=$(rclone listremotes --long | awk -v r="$OFFSITE_REMOTE:" '$1 == r {print $2}')
+[[ $kind == crypt ]] || die "the rclone remote $OFFSITE_REMOTE is missing or not crypt"
+[[ $(docker inspect -f '{{.State.Running}}' "$APEX_DB_CONTAINER" 2>/dev/null) == true ]] \
+    || die "APEX's Postgres container $APEX_DB_CONTAINER is not running"
+LIVE=${LIVE_DB:-$(live_db)}
+[[ -n $LIVE ]] || die "could not tell the live database's name (set LIVE_DB)"
+[[ $LIVE != "$SCRATCH" ]] || die "the live database is named $SCRATCH; refusing"
+
+if [[ -z $DAY ]]; then
+    DAY=$(rclone lsf --dirs-only "$OFFSITE_REMOTE:" | sed 's:/$::' \
+          | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort | tail -n 1 || true)
+    [[ -n $DAY ]] || die "there is no backup in $OFFSITE_REMOTE"
+fi
+say "Restore test of the off-site backup from $DAY (live database, only read: $LIVE)"
+
+mkdir -p "$STATE_DIR"
+chmod 755 "$STATE_DIR"
+WORK=$(mktemp -d "$STATE_DIR/restore.XXXXXX")
+
+# 1. Download and check every file
+rclone copy "$OFFSITE_REMOTE:$DAY" "$WORK/day" || die "the download from $OFFSITE_REMOTE:$DAY failed"
+[[ -f $WORK/day/SHA256SUMS ]] || die "SHA256SUMS is missing from $DAY"
+( cd "$WORK/day" && sha256sum --quiet -c SHA256SUMS ) || die "a file does not match SHA256SUMS"
+say "ok   downloaded and decrypted $(find "$WORK/day" -type f | wc -l) files, all match SHA256SUMS"
+
+shopt -s nullglob
+dumps=("$WORK"/day/apex-*.dump)
+archives=("$WORK"/day/coolify-*.tar.gz)
+(( ${#dumps[@]} == 1 )) || die "expected one apex-*.dump in $DAY, found ${#dumps[@]}"
+(( ${#archives[@]} == 1 )) || die "expected one coolify-*.tar.gz in $DAY, found ${#archives[@]}"
+DUMP=${dumps[0]}
+ARCHIVE=${archives[0]}
+
+# 2. The APEX database, into a scratch database
+in_apex_db dropdb --if-exists "$SCRATCH" >/dev/null 2>&1  # "does not exist, skipping"
+in_apex_db createdb "$SCRATCH"
+SCRATCH_MADE=1
+if [[ $(head -c 5 "$DUMP") == PGDMP ]]; then
+    in_apex_db pg_restore --no-owner --no-acl --exit-on-error -d "$SCRATCH" < "$DUMP" \
+        || die "pg_restore of $(basename "$DUMP") failed"
+else
+    in_apex_db psql -X -q -v ON_ERROR_STOP=1 -d "$SCRATCH" < "$DUMP" >/dev/null \
+        || die "restoring $(basename "$DUMP") (plain SQL) failed"
+fi
+say "ok   restored $(basename "$DUMP") into $SCRATCH"
+
+COUNTS="select table_name, (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from public.%I', table_name), false, true, '')))[1]::text
+        from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1"
+declare -A live_rows restored_rows
+while IFS=$'\t' read -r name rows; do [[ -n $name ]] && live_rows[$name]=$rows; done < <(sql "$LIVE" "$COUNTS")
+while IFS=$'\t' read -r name rows; do [[ -n $name ]] && restored_rows[$name]=$rows; done < <(sql "$SCRATCH" "$COUNTS")
+
+# Counts are copied into plain numbers first: a table name never reaches an arithmetic expression
+number() { [[ $1 =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf 0; }
+total=0
+for name in "${!live_rows[@]}"; do
+    if [[ -z ${restored_rows[$name]+set} ]]; then
+        FAILS+=("table $name is in the live database but not in the backup")
+        continue
+    fi
+    live_n=$(number "${live_rows[$name]}")
+    restored_n=$(number "${restored_rows[$name]}")
+    if [[ $restored_n == 0 && $live_n != 0 ]]; then
+        WARNINGS+=("table $name is empty in the backup ($live_n rows live)")
+    fi
+done
+for name in "${!restored_rows[@]}"; do
+    restored_n=$(number "${restored_rows[$name]}")
+    total=$(( total + restored_n ))
+    [[ -n ${live_rows[$name]+set} ]] || WARNINGS+=("table $name is in the backup but no longer live")
+done
+(( total > 0 )) || FAILS+=("the restored database has no rows at all")
+
+version_of() { sql "$1" "select version_num from alembic_version" 2>/dev/null | head -n 1 || true; }
+live_version=$(version_of "$LIVE")
+restored_version=$(version_of "$SCRATCH")
+if [[ -z $restored_version ]]; then
+    FAILS+=("the backup has no Alembic version")
+elif [[ $restored_version != "$live_version" ]]; then
+    WARNINGS+=("Alembic version $restored_version in the backup, $live_version live (a deploy since then?)")
+fi
+say "ok   ${#restored_rows[@]} tables, $total rows, Alembic $restored_version (live: ${#live_rows[@]} tables, Alembic $live_version)"
+
+# 3. Coolify: the archive opens, holds APP_KEY's file and a readable database dump
+contents=$(tar -tzf "$ARCHIVE") || die "$(basename "$ARCHIVE") does not open"
+grep -qx 'data/source/.env' <<< "$contents" || FAILS+=("Coolify's source/.env (APP_KEY) is not in the archive")
+grep -qx 'coolify-db.dump' <<< "$contents" || FAILS+=("Coolify's database dump is not in the archive")
+if grep -qx 'coolify-db.dump' <<< "$contents"; then
+    tar -xzf "$ARCHIVE" -C "$WORK" coolify-db.dump
+    if docker exec -i "$COOLIFY_DB_CONTAINER" pg_restore --list < "$WORK/coolify-db.dump" > /dev/null; then
+        say "ok   Coolify's database dump reads (checked only, not restored)"
+    else
+        FAILS+=("Coolify's database dump does not read")
+    fi
+fi
+say "ok   $(basename "$ARCHIVE") holds $(grep -c . <<< "$contents") entries"
+
+for w in "${WARNINGS[@]}"; do say "note $w"; done
+for f in "${FAILS[@]}"; do say "FAIL $f"; done
+result=passed
+(( ${#FAILS[@]} == 0 )) || result=failed
+printf '{"finished": "%s", "day": "%s", "result": "%s", "tables": %d, "rows": %d, "alembic": "%s", "warnings": %d, "failures": %d}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DAY" "$result" "${#restored_rows[@]}" "$total" \
+    "$restored_version" "${#WARNINGS[@]}" "${#FAILS[@]}" > "$STATE_DIR/restore-test.json"
+chmod 644 "$STATE_DIR/restore-test.json"
+if [[ $KEEP == 1 ]]; then
+    say "Kept: database $SCRATCH and $WORK. Remove them with: sudo docker exec $APEX_DB_CONTAINER sh -c 'dropdb -U \"\$POSTGRES_USER\" $SCRATCH' && sudo rm -rf $WORK"
+fi
+if [[ $result == passed ]]; then
+    say "PASSED: the off-site backup from $DAY restores."
+else
+    say "FAILED: see the FAIL lines above."
+    exit 1
+fi
