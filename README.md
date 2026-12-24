@@ -217,8 +217,9 @@ as `TUNNEL_TOKEN` through `EnvironmentFile=/etc/cloudflared/tunnel.env` (one lin
 `TUNNEL_TOKEN=<token>`), which also keeps it out of `ps`, and `systemctl show` does not print an
 environment file's contents. APEX itself never needs the token, so it is not in `.env`.
 
-The token goes only into that file. It is typed in with `read -s`, so it never shows on screen,
-in the shell history or in `ps`, and is never an argument to a command.
+The token goes only into that file. It is typed in with `read -s` and handed to `sudo tee` on its
+input (`<<<`), so it never shows on screen, in the shell history or in `ps`, and is never an
+argument to a command.
 
 1. Check the version (2025.4.0 or later uses `token.conf`) and where cloudflared is (the drop-in
    runs `/usr/bin/cloudflared`; if this says another path, change the drop-in's last line to it):
@@ -237,10 +238,10 @@ in the shell history or in `ps`, and is never an argument to a command.
        sudo mkdir -p /etc/cloudflared
        sudo install -m 600 -o root -g root /dev/null /etc/cloudflared/tunnel.token
        read -rsp 'New tunnel token (paste from Bitwarden; nothing shows): ' TOKEN; echo
-       printf '%s\n' "$TOKEN" | sudo tee /etc/cloudflared/tunnel.token >/dev/null; unset TOKEN
+       sudo tee /etc/cloudflared/tunnel.token >/dev/null <<<"$TOKEN"; unset TOKEN
        sudo install -D -m 644 -o root -g root infra/cloudflared/token.conf \
          /etc/systemd/system/cloudflared.service.d/token.conf
-       sudo sed -i -E 's#--token[=[:space:]]+[^[:space:]]+#--token-file /etc/cloudflared/tunnel.token#' \
+       sudo sed -i -E 's#--token[[:space:]=]+[^[:space:]]+#--token-file /etc/cloudflared/tunnel.token#' \
          "$(systemctl show -p FragmentPath --value cloudflared)"
        sudo systemctl daemon-reload
        sudo systemctl restart cloudflared
@@ -262,7 +263,7 @@ in the shell history or in `ps`, and is never an argument to a command.
 
    The last count should be 1 or more (usually 4), and the dashboard should show the tunnel as
    Healthy. If cloudflared fails with "Failed to read token file" or "Provided Tunnel token is not
-   valid", repeat the two `read`/`printf` lines of step 4 and restart.
+   valid", repeat the `read` and `sudo tee` lines of step 4 and restart.
 6. Old copies of the old token are dead once it is rotated, but worth removing. Each command
    prints a count, never the token:
 
@@ -274,8 +275,11 @@ in the shell history or in `ps`, and is never an argument to a command.
    `sed -i '/^CLOUDFLARE_TUNNEL_TOKEN=/d' ~/repos/apex-control/.env` (APEX does not read it).
 
 Next time, only steps 2 to 5 are needed (the drop-in is already in place): rotate, save to
-Bitwarden, the `sudo -v`, `read` and `printf` lines, then `sudo systemctl restart cloudflared` and
-the checks.
+Bitwarden, the `sudo -v`, `read` and `sudo tee` lines, then `sudo systemctl restart cloudflared`
+and the checks. With the older-cloudflared drop-in, the file is `/etc/cloudflared/tunnel.env`
+and its one line is `TUNNEL_TOKEN=<token>`: write it with
+`sudo tee /etc/cloudflared/tunnel.env >/dev/null <<<"TUNNEL_TOKEN=$TOKEN"` in place of the
+`tunnel.token` line.
 
 ## Telegram commands (BotFather `/setcommands`)
 

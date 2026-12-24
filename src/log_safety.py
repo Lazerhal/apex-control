@@ -21,9 +21,10 @@ import re
 BOT_TOKEN = re.compile(r"(?<!\d)(\d{6,}(?::|%3[Aa]))[A-Za-z0-9_-]{30,}")
 # A Cloudflare tunnel token is base64 of {"a":<account>,"t":<tunnel id>,"s":<secret>}, so it
 # starts eyJ (the base64 of {"); a JWT starts the same way and is matched with its dots, so the
-# whole JWT goes. Not inside a longer base64 run (a package-lock hash can hold "eyJ"), and the
-# lookbehind starts a match only at the start of such a run, so a long run is scanned once.
-TUNNEL_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_-])eyJ[A-Za-z0-9+/_-]{30,}={0,2}(?:\.[A-Za-z0-9+/_=-]+){0,2}")
+# whole JWT goes. Not inside a longer base64 run (a package-lock hash can hold "eyJ"); a / before
+# it still counts as a start, so a JWT in a URL path (/eyJ...) is caught. The lookbehind starts a
+# match only at the start of such a run, so a long run is scanned once.
+TUNNEL_TOKEN = re.compile(r"(?<![A-Za-z0-9+_-])eyJ[A-Za-z0-9+/_-]{30,}={0,2}(?:\.[A-Za-z0-9+/_=-]+){0,2}")
 # The token as a value, whatever its shape: cloudflared --token <x> or --token=<x> (not
 # --token-file, whose value is a path), and TUNNEL_TOKEN=<x> or CLOUDFLARE_TUNNEL_TOKEN=<x>
 # (not TUNNEL_TOKEN_FILE).

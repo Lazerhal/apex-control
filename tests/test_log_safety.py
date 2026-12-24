@@ -137,6 +137,8 @@ JWT = "eyJhbGciOiJIUzI1NiJ9" + "a" * 20 + ".eyJzdWIiOiIxIn0.c2lnbmF0dXJlc2lnbmF0
     ("tunnel run --token abc123", "tunnel run --token [redacted]"),
     ("TUNNEL_TOKEN = abc123", "TUNNEL_TOKEN = [redacted]"),
     (f"auth failed for {JWT}, retrying", "auth failed for [redacted], retrying"),
+    (f"GET /verify/{JWT}?next=/", "GET /verify/[redacted]?next=/"),
+    (f"https://example.test/auth/{TUNNEL}", "https://example.test/auth/[redacted]"),
     (f"{TUNNEL} and {BOT}", "[redacted] and 123456789:[redacted]"),
 ])
 def test_tunnel_tokens_and_jwts_are_redacted(text, expected):
