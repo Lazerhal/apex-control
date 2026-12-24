@@ -163,6 +163,16 @@ async def _tell(text: str) -> None:
         logger.exception("Austin could not be told: %s", text.split("\n")[0])
 
 
+SECTIONS = ("## Problem", "## Who it is for", "## Core features", "## Out of scope",
+            "## Technical approach", "## Open questions", "## First three steps")
+# A refusal or a line of junk is no spec: at least this many of SECTIONS must be there
+MIN_SECTIONS = 4
+
+
+def looks_like_spec(text: str) -> bool:
+    return sum(heading in text for heading in SECTIONS) >= MIN_SECTIONS
+
+
 def storable(text: str) -> str:
     """The text as Postgres can keep it: no NUL, no lone surrogate."""
     return "".join(c for c in text if c != "\x00" and not 0xD800 <= ord(c) <= 0xDFFF).strip()
@@ -188,7 +198,7 @@ async def _idea(db: AsyncSession, idea_id, lock: bool = False) -> Idea | None:
 async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
     """Drafts one approved request's spec. Returns what happened: drafted, held (the GPU is held:
     stop the round), later (no spec this time: tried again), or why the request ended."""
-    from src.llm import GpuHeldError, ProviderError
+    from src.llm import GpuBusyError, GpuHeldError, ProviderError
     async with session_factory() as db:
         req = await _locked(db, request_id)
         if req is None:
@@ -208,9 +218,11 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         answer = await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
                                       sensitive=True)
         spec = storable(answer or "")
-        problem = None if spec else "the model gave an empty answer"
-    except GpuHeldError:
-        return "held"  # not a try: the GPU is Hunter's for now
+        problem = (None if looks_like_spec(spec) else
+                   "the model gave an empty answer" if not spec else
+                   "the answer wasn't a spec (too few of its sections)")
+    except (GpuHeldError, GpuBusyError):
+        return "held"  # not a try: the GPU is Hunter's, or busy with other work, for now
     except ProviderError as e:
         spec, problem = "", str(e) or "the model gave no answer"
     except Exception as e:  # anything else counts as a try too, so it can't repeat for ever
@@ -243,10 +255,13 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         idea.structured_description = spec[:MAX_SPEC_CHARS]
         idea.status = SPEC_READY
         await approvals.record_outcome(db, req, "ok", "idea-specs")
-    await emit("idea.spec_ready", "api", module="core",
-               payload={"idea_id": str(idea_id), "approval": name})
     await _tell(f"Spec ready for the idea {ref(idea_id)}: {title[:100]}\n"
                 f"/build {ref(idea_id)} shows it.")
+    try:
+        await emit("idea.spec_ready", "api", module="core",
+                   payload={"idea_id": str(idea_id), "approval": name})
+    except Exception:
+        logger.exception("%s: the spec is kept, but its event was not recorded", name)
     return "drafted"
 
 

@@ -95,7 +95,7 @@ async def test_weekly_counts_the_last_days(bot, apx, client, db):
     assert "Ideas logged: 1\nApprovals: 0 approved by you, 0 automatic" in reply
     assert "Model calls: 0 (0 failed), $0.00" in reply
     assert (await client.get("/api/weekly", params={"days": 32})).status_code == 422
-    for wrong in ("/weekly 0", "/weekly 32", "/weekly two", "/weekly 7 more"):
+    for wrong in ("/weekly 0", "/weekly 32", "/weekly two", "/weekly 7 more", "/weekly ²"):
         assert (await send(bot, wrong)).startswith("Usage:"), wrong
 
 
@@ -108,8 +108,12 @@ async def test_weekly_counts_findings_only_in_the_window(client, apx, db):
 
 # ── /build ────────────────────────────────────────────────────────
 
+SPEC = ("## Problem\nIt is hard.\n## Who it is for\nThe shop.\n## Core features for a first "
+        "version\n- Quotes\n## Open questions\n- None yet")
+
+
 class FakeModel:
-    def __init__(self, answer="## Problem\nIt is hard.", fail=None):
+    def __init__(self, answer=SPEC, fail=None):
         self.answer, self.fail, self.calls = answer, fail, []
 
     async def complete(self, system, user, *, task_type, sensitive, **kwargs):
@@ -160,7 +164,7 @@ async def test_an_approved_spec_is_drafted_kept_and_shown(bot, idea, client, db,
     (call,) = model.calls
     assert call[1:] == ("idea.spec", True) and "Track machine shop quotes" in call[0]
     row = await db.fetchrow("select status, structured_description from ideas")
-    assert tuple(row) == ("spec_ready", "## Problem\nIt is hard.")
+    assert tuple(row) == ("spec_ready", SPEC)
     assert await db.fetchval("select outcome from approval_requests") == "ok"
     assert any(m.startswith(f"Spec ready for the idea {ref(idea['id'])}") for m in told)
     assert (await client.get("/api/weekly")).json()["approvals"]["approved"] == 1
@@ -319,7 +323,9 @@ async def test_only_hunter_s_own_spec_request_is_approved_at_once(bot, idea, cli
     assert (res.status_code, res.json()["status"]) == (201, "approved")
 
 
-@pytest.mark.parametrize("answer, fail", [("\x00 \n", None), ("", None), (None, "")])
+@pytest.mark.parametrize("answer, fail", [("\x00 \n", None), ("", None), (None, ""),
+                                          ("I can't help with that.", None),
+                                          ("## Problem\nOnly one section.", None)])
 async def test_a_blank_answer_is_a_failed_try(bot, idea, client, db, told, answer, fail):
     await approved_build(bot, client, idea)
     await idea_build.draft_specs(sessions(), FakeModel(answer=answer, fail=fail))
@@ -330,8 +336,9 @@ async def test_a_blank_answer_is_a_failed_try(bot, idea, client, db, told, answe
 
 async def test_a_nul_in_the_spec_is_dropped(bot, idea, client, db, told):
     await approved_build(bot, client, idea)
-    await idea_build.draft_specs(sessions(), FakeModel(answer="## Problem\x00\nHard."))
-    assert await db.fetchval("select structured_description from ideas") == "## Problem\nHard."
+    with_nul = "\x00" + SPEC.replace("\n", "\x00\n", 1)
+    await idea_build.draft_specs(sessions(), FakeModel(answer=with_nul))
+    assert await db.fetchval("select structured_description from ideas") == SPEC
 
 
 async def test_any_draft_error_counts_a_try_and_long_ideas_are_cut(bot, client, db, told):
@@ -372,3 +379,23 @@ async def test_the_idea_list_leaves_the_spec_out(client, idea, db):
     assert "structured_description" not in listed
     one = (await client.get(f"/api/ideas/{idea['id']}")).json()
     assert one["structured_description"] == "long spec"
+
+
+async def test_a_busy_gpu_counts_no_try(bot, idea, client, db, told):
+    await approved_build(bot, client, idea)
+
+    class Busy(FakeModel):
+        async def complete(self, *args, **kwargs):
+            from src.llm import GpuBusyError
+            self.calls.append(args)
+            raise GpuBusyError("no turn on the GPU: waited for the night batch")
+    for _ in range(idea_build.MAX_TRIES + 1):
+        await idea_build.draft_specs(sessions(), Busy())
+    row = await db.fetchrow("select outcome, proposed_action->>'tries' as tries "
+                            "from approval_requests")
+    assert (row["outcome"], row["tries"]) == (None, None)
+
+
+def test_a_spec_needs_most_of_its_sections():
+    assert idea_build.looks_like_spec(SPEC)
+    assert not idea_build.looks_like_spec("## Problem\nNo.\n## Open questions\n- ?")

@@ -1542,7 +1542,7 @@ async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     words = (message.text or "").split()
     if len(words) > 2 or (len(words) == 2 and not (
-            words[1].isdigit() and 1 <= int(words[1]) <= WEEKLY_MAX_DAYS)):
+            re.fullmatch(r"[0-9]{1,2}", words[1]) and 1 <= int(words[1]) <= WEEKLY_MAX_DAYS)):
         await message.reply_text(WEEKLY_USAGE)
         return
     days = int(words[1]) if len(words) == 2 else 7
