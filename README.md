@@ -117,7 +117,12 @@ project can be named by its key, its name ("gear game daily"), or its key spelle
   still needs `/approve` and `/confirm`.
 - **Never from plain words:** `/approve`, `/reject`, `/confirm` and `/promote`. A misheard
   number would decide the wrong request, so Austin asks you to type them.
-- **A part missing** ("add a task: buy coolant"): Austin asks which project.
+- **A part missing** ("add a task: buy coolant"): Austin asks which project, and a reply of just
+  its key (or its name) finishes the request, which then waits for your yes like any other.
+
+Only a typed `yes` or `no` answers (punctuation aside: "Yes," counts), and only one sent after the
+question: a yes that was already on its way while a memo or the local model was worked out does
+not answer the new question. Any command you send drops a request waiting for a yes.
 
 Everything else goes to Hermes, as before. When the rules find nothing but the message starts
 like a request ("jot", "remind", "add", ...) or names a project, Austin first asks the local
@@ -132,14 +137,16 @@ one good command goes to Hermes. `PLAIN_LANGUAGE_MODEL=false` keeps it to the ru
 Send Austin a voice memo (up to 5 minutes) and it replies with what it heard ("Heard: ..."), then
 handles the words like a typed message: a request as above, anything else to Hermes. A spoken
 "yes" never confirms anything: only a typed one does. The words are worked out on this PC by
-faster-whisper in the API's process (`POST /api/austin/transcribe`, `src/voice.py`); nothing is
-sent to an outside service, the audio is read from memory and never written to disk, and the
-words are not stored (a `hermes.transcribe` row in `model_runs`, without them).
+faster-whisper (`POST /api/austin/transcribe`, `src/voice.py`); nothing is sent to an outside
+service, the audio goes to the worker through a pipe and is never written to disk, and the words
+are not stored (a `hermes.transcribe` row in `model_runs`, without them).
 
-The memo waits for its turn with the GPU broker as an interactive job and runs on the card when
-it has `VOICE_GPU_FREE_GB` (2) free next to what Ollama keeps loaded; otherwise, while you are
-gaming (`/gpu gaming`), or if the card fails (no CUDA libraries, out of memory), it runs on the
-processor, which is slower. The model is loaded for each memo and let go after it.
+faster-whisper runs in a process of its own (`src/voice_worker.py`), one per step, so a step that
+hangs is killed (fetching the model: 30 minutes; a memo: 10) and its card memory goes with it.
+The model's weights are fetched first, outside any GPU turn. Then the memo waits for its turn with
+the GPU broker as an interactive job and runs on the card when it has `VOICE_GPU_FREE_GB` (2) free
+next to what Ollama keeps loaded; otherwise, while you are gaming (`/gpu gaming`), or if the card
+fails (no CUDA libraries, out of memory, too slow), it runs on the processor, which is slower.
 
 It needs faster-whisper, which is not in `requirements.txt`:
 

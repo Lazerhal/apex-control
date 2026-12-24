@@ -418,10 +418,18 @@ async def test_forge_with_nothing_is_one_line_and_many_are_cut(bot, monkeypatch)
 
 
 async def test_a_full_page_says_there_may_be_more(bot, monkeypatch):
+    queued = [cr(f"APX-{n}", "queued") for n in range(bot.FORGE_PAGE)]
+    canned(monkeypatch, bot, {"/api/change-requests": by_status(queued)})
+    lines = await bot.brief_forge_lines(NOW)
+    assert lines[0] == f"Forge ({bot.FORGE_PAGE}+):"
+    assert lines[-1] == "There may be more: the dashboard's Forge page lists them all"
+
+
+async def test_a_full_page_of_long_ended_requests_hides_nothing(bot, monkeypatch):
     old = [cr(f"APX-{n}", "merged", finished="2026-11-01T00:00:00Z") for n in range(bot.FORGE_PAGE)]
     canned(monkeypatch, bot, {"/api/change-requests": by_status(old)})
     assert await bot.brief_forge_lines(NOW) == [
-        "Forge (0+):", "There may be more: the dashboard's Forge page lists them all"]
+        "Forge: nothing open, nothing finished since yesterday"]
 
 
 async def test_open_pull_requests_by_project(bot, monkeypatch):

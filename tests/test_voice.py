@@ -1,5 +1,7 @@
 """Voice memos (src/voice.py) and the /api/austin endpoints, with a fake model and a fake GPU."""
 import asyncio
+import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -241,24 +243,101 @@ def test_the_understander_is_the_local_model_for_someone_waiting():
     assert (model.name, model.spec.on_this_pc, model.gpu_kind) == ("local", True, gpu_broker.INTERACTIVE)
 
 
-async def test_a_memo_given_up_on_keeps_the_gpu_until_its_thread_is_done():
-    import threading
-    started, release = threading.Event(), threading.Event()
+# ── The worker process ────────────────────────────────────────────
 
-    def slow(data, model, device, language):
-        started.set()
-        release.wait(5)
-        return voice.Heard(text="late", device=device, seconds=1, language=None)
+import sys  # noqa: E402
+
+FAKE_WORKER = """
+import json, sys, time
+mode = sys.argv[1]
+if mode == "download":
+    {download}
+else:
+    data = sys.stdin.buffer.read()
+    device = sys.argv[3]
+    {transcribe}
+"""
+
+
+def worker(tmp_path, download='print(json.dumps({"path": "/models/" + sys.argv[2]}))',
+           transcribe='print(json.dumps({"text": "heard " + data.decode() + " on " + device, '
+                      '"seconds": 2.0, "language": "en"}))'):
+    script = tmp_path / "fake_worker.py"
+    script.write_text(FAKE_WORKER.format(download=download, transcribe=transcribe))
+    return (sys.executable, str(script))
+
+
+def with_worker(command, gpu=None, device="auto", step_seconds=30):
+    return voice.Transcriber("turbo", device=device, broker=gpu or broker(), worker=command,
+                             step_seconds=step_seconds)
+
+
+async def test_the_worker_fetches_the_weights_then_works_out_the_memo(tmp_path):
+    t = with_worker(worker(tmp_path))
+    heard = await t.transcribe(b"memo")
+    assert (heard.text, heard.device, heard.seconds) == ("heard memo on cuda", "cuda", 2.0)
+    assert t.path == "/models/turbo"
+
+
+async def test_the_weights_are_fetched_before_any_gpu_turn(tmp_path):
     gpu = broker()
-    t = transcriber(slow, gpu=gpu)
-    task = asyncio.create_task(t.transcribe(b"x"))
-    while not started.is_set():
-        await asyncio.sleep(0.01)
+    seen = []
+    command = worker(tmp_path, download='time.sleep(0.5); print(json.dumps({"path": "p"}))')
+    task = asyncio.create_task(with_worker(command, gpu=gpu).transcribe(b"memo"))
+    await asyncio.sleep(0.3)
+    seen.append(gpu.status()["running"])
+    await task
+    assert seen == [[]]  # still downloading: the GPU was not taken
+
+
+async def test_a_worker_that_hangs_is_killed_and_the_processor_tried(tmp_path):
+    command = worker(tmp_path, transcribe=(
+        'time.sleep(60) if device == "cuda" else print(json.dumps({"text": "cpu words", '
+        '"seconds": 1, "language": None}))'))
+    gpu = broker()
+    started = time.monotonic()
+    heard = await with_worker(command, gpu=gpu, step_seconds=1).transcribe(b"memo")
+    assert heard.device == "cpu" and heard.text == "cpu words"
+    assert time.monotonic() - started < 20 and gpu.status()["running"] == []
+
+
+async def test_a_memo_given_up_on_kills_the_worker_and_frees_the_gpu(tmp_path):
+    marker = tmp_path / "alive"
+    command = worker(tmp_path, transcribe=(
+        f'open({str(marker)!r}, "w").write("1"); time.sleep(60)'))
+    gpu = broker()
+    t = with_worker(command, gpu=gpu)
+    task = asyncio.create_task(t.transcribe(b"memo"))
+    while not marker.exists():
+        await asyncio.sleep(0.05)
     task.cancel()
-    await asyncio.sleep(0.1)
-    # The thread can't be stopped: the turn and the GPU job are still held, so no second model loads
-    assert t.turn.locked() and [j["name"] for j in gpu.status()["running"]] == ["voice memo"]
-    release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not t.turn.locked() and gpu.status()["running"] == []
+    assert gpu.status()["running"] == [] and not t.turn.locked()
+
+
+async def test_a_refusal_from_the_worker_is_shown(tmp_path):
+    command = worker(tmp_path, transcribe=(
+        'print(json.dumps({"refused": "The memo is longer than 5 minutes"})); sys.exit(1)'))
+    with pytest.raises(voice.VoiceError, match="longer than 5 minutes"):
+        await with_worker(command).transcribe(b"memo")
+
+
+async def test_a_worker_failure_everywhere_names_only_its_type(tmp_path):
+    command = worker(tmp_path, transcribe='print(json.dumps({"error": "OSError"})); sys.exit(1)')
+    with pytest.raises(voice.VoiceError) as error:
+        await with_worker(command).transcribe(b"memo")
+    assert str(error.value) == "Could not work out the memo's words (OSError)"
+
+
+async def test_weights_that_cannot_be_fetched_are_one_message(tmp_path):
+    command = worker(tmp_path, download='print("not json"); sys.exit(1)')
+    with pytest.raises(voice.VoiceError, match="Could not get the voice model turbo"):
+        await with_worker(command).transcribe(b"memo")
+
+
+def test_the_real_worker_answers_its_usage_without_faster_whisper():
+    import subprocess
+    out = subprocess.run([*voice.WORKER, "nonsense"], cwd=voice.ROOT, capture_output=True,
+                         text=True, timeout=60)
+    assert out.returncode == 2 and json.loads(out.stdout) == {"error": "usage"}

@@ -93,7 +93,7 @@ def test_decisions_on_approvals_are_never_taken_from_plain_words(text):
 
 
 @pytest.mark.parametrize("text,start", [
-    ("add a task: buy coolant", "Which project is the task for? Keys: APX, DCL, GGD."),
+    ("add a task: buy coolant", "Which project is the task for? Send just its key (APX, DCL, GGD)."),
     ("add a note: call the supplier", "Which project is the note for?"),
     ("add a task to XYZ: thing", "There is no project with the key XYZ. Which project"),
 ])
@@ -149,6 +149,8 @@ def test_what_is_worth_asking_the_local_model(text, looks):
     ("/scout best coolant", Understood(ASK, "/scout best coolant")),
     ("/shutdown", Understood(ASK, "/shutdown")),
     ("/approve A-1", Understood(REFUSE, reply=plain.TYPED_ONLY_REPLY.format(name="approve"))),
+    ("/Shutdown", Understood(ASK, "/shutdown")),
+    ("/PAUSE deploying", Understood(ASK, "/pause deploying")),
 ])
 def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
     assert plain.check_command(command, KEYS, COMMANDS) == expected
@@ -303,6 +305,13 @@ async def test_no_does_nothing(austin, client):
     assert await tasks(client) == [] and austin.hermes.asked == []
 
 
+@pytest.mark.parametrize("word", ["Yes,", "yes?", "YES!!"])
+async def test_yes_with_punctuation_confirms(austin, client, word):
+    await say(austin, "add a task to APX: one")
+    await say(austin, word)
+    assert await tasks(client) == ["one"]
+
+
 @pytest.mark.parametrize("word", ["ok", "sure", "y", "confirm", "yes please"])
 async def test_only_yes_confirms(austin, client, word):
     await say(austin, "add a task to APX: one")
@@ -373,8 +382,31 @@ async def test_a_decision_is_never_taken_from_plain_words(austin, client, db):
 
 async def test_a_missing_project_is_asked_back(austin):
     replies = await say(austin, "add a task: buy coolant")
-    assert replies[0].startswith("Which project is the task for? Keys: APX, GGD.")
+    assert replies == ["Which project is the task for? Send just its key (APX, GGD)."]
     assert austin.hermes.asked == [] and austin.model.asked == []
+
+
+@pytest.mark.parametrize("answer", ["APX", "apx.", "apex control"])
+async def test_a_bare_key_answers_which_project(austin, client, answer):
+    await say(austin, "add a task: buy coolant")
+    replies = await say(austin, answer)
+    assert replies == ["I read that as:\n/task APX buy coolant\n\nSend yes to do it, or no."]
+    assert await tasks(client) == []  # still waits for the yes
+    await say(austin, "yes")
+    assert await tasks(client) == ["buy coolant"]
+
+
+async def test_anything_else_after_which_project_is_a_new_message(austin, client):
+    await say(austin, "add a task: buy coolant")
+    assert await say(austin, "What is 2+2?") == ["Hermes: What is 2+2?"]
+    assert (await say(austin, "APX"))[0] == "→ /project APX"  # no longer an answer: the project
+
+
+def test_the_template_keeps_the_owners_words():
+    found = understood("add a task: fix {the} footer")
+    assert found.needs_key == "/task {key} fix (the) footer"
+    assert plain.key_answer("A P X", KEYS, ALIASES) == "APX"
+    assert plain.key_answer("APX please do", KEYS, ALIASES) is None
 
 
 async def test_new_from_plain_words_does_not_wait_on_itself(austin):
@@ -462,6 +494,22 @@ async def test_a_spoken_yes_confirms_nothing(austin, client):
     assert replies == ["Heard: Yes.", "Hermes: Yes."]
     assert await tasks(client) == []
     assert await say(austin, "yes") == ["Hermes: yes"]
+
+
+async def test_a_memo_that_fails_keeps_what_was_waiting(austin, client):
+    await say(austin, "add a task to APX: one")
+    await memo(austin, FakeMemo(error=RuntimeError("telegram")))
+    austin.words = ""
+    await memo(austin, FakeMemo())
+    await say(austin, "yes")
+    assert await tasks(client) == ["one"]
+
+
+async def test_a_spoken_key_answers_which_project(austin, client):
+    await say(austin, "add a note: call the supplier")
+    austin.words = "GearGame Daily."
+    replies = await memo(austin, FakeMemo())
+    assert replies[-1] == "I read that as:\n/note GGD call the supplier\n\nSend yes to do it, or no."
 
 
 async def test_a_memo_that_is_chat_goes_to_hermes(austin):

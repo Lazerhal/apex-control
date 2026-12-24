@@ -1554,17 +1554,27 @@ EARLY_YES_REPLY = ("That came before my question, so I did nothing. The question
                    "send yes to do it, or no.")
 PENDING_REPLY = "I read that as:\n{command}\n\nSend yes to do it, or no."
 UNDERSTAND_TIMEOUT_SECONDS = 150
-VOICE_TIMEOUT_SECONDS = 700  # the API's worst case: the GPU wait, loading the model, the memo
+# The API's worst case: an earlier memo, fetching the model the first time, the GPU wait, then the
+# memo on the card and again on the processor (src/voice.py)
+VOICE_TIMEOUT_SECONDS = 3800
 VOICE_MAX_SECONDS = 300
 HEARD_CHARS = 1000
 
 
 class Pending:
-    """The one command waiting for the owner's yes. asked_in: the id of the message that asked,
-    so only a yes sent after it counts (message ids in a chat only go up)."""
+    """The one request waiting for the owner: a command waiting for a yes, or (needs_key) a
+    command waiting for its project's key, with {key} where it goes. asked_in: the id of the
+    message that asked, so only an answer sent after it counts (message ids in a chat only go
+    up)."""
 
-    def __init__(self, command: str, asked_at: float, asked_in: int):
+    def __init__(self, command: str, asked_at: float, asked_in: int, needs_key: bool = False):
         self.command, self.asked_at, self.asked_in = command, asked_at, asked_in
+        self.needs_key = needs_key
+
+
+def answer_word(text: str) -> str:
+    """The message as one plain word: "Yes!" and "yes," are "yes"."""
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
 
 
 pending: Pending | None = None
@@ -1577,7 +1587,7 @@ def _monotonic() -> float:
 
 async def run_as_typed(update: Update, context: ContextTypes.DEFAULT_TYPE, command: str) -> None:
     """Runs a command through its own handler, exactly as if the owner had typed it."""
-    name = command[1:].split(maxsplit=1)[0]
+    name = command[1:].split(maxsplit=1)[0].lower()
     entry = COMMANDS.get(name)
     if entry is None:
         await update.effective_message.reply_text(f"Austin has no /{name} command.")
@@ -1595,7 +1605,9 @@ async def answer_pending(update: Update, text: str) -> tuple[bool, str | None]:
     waiting, pending = pending, None
     if waiting is None:
         return False, None
-    word = " ".join(text.lower().strip(" .!").split())
+    if waiting.needs_key:
+        return await answer_key(update, text, waiting), None
+    word = answer_word(text)
     if word not in YES_WORDS | NO_WORDS:
         return False, None
     sent_in = getattr(update.effective_message, "message_id", None)
@@ -1614,6 +1626,38 @@ async def answer_pending(update: Update, text: str) -> tuple[bool, str | None]:
         await update.effective_message.reply_text("OK, nothing done.")
         return True, None
     return True, waiting.command
+
+
+def _sent_after(update: Update, waiting: Pending) -> bool:
+    sent_in = getattr(update.effective_message, "message_id", None)
+    return isinstance(sent_in, int) and sent_in > waiting.asked_in
+
+
+async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
+    """Whether the text was a project's key, the answer to "which project?". Then the finished
+    command is asked about like any other (it still waits for a yes)."""
+    if not _sent_after(update, waiting) or _monotonic() - waiting.asked_at > PENDING_SECONDS:
+        return False
+    keys, aliases = await project_names()
+    key = plain.key_answer(text, keys, aliases)
+    if key is None:
+        return False
+    await ask_first(update.effective_message, waiting.command.format(key=key))
+    return True
+
+
+async def ask_first(message, command: str, needs_key: bool = False, question: str = "") -> None:
+    """Shows the question, then arms the waiting request with the question's own id: an answer
+    sent before it never counts."""
+    global pending
+    asked = await message.reply_text(question or PENDING_REPLY.format(command=command))
+    asked_in = getattr(asked, "message_id", None)
+    if not isinstance(asked_in, int):
+        asked_in = getattr(message, "message_id", None)
+    if isinstance(asked_in, int):
+        pending = Pending(command, _monotonic(), asked_in, needs_key)
+    else:
+        logger.warning("Plain language: no message id to tie an answer to, nothing waits for one")
 
 
 async def project_names() -> tuple[frozenset[str], dict[str, str]]:
@@ -1655,7 +1699,6 @@ async def ask_model(text: str, keys: frozenset[str]) -> "plain.Understood | None
 async def handle_plain(update: Update, text: str) -> str | None:
     """A message, typed or spoken, that is not a command: ask, refuse, ask back or Hermes, or the
     command to run now (one that only reads)."""
-    global pending
     message = update.effective_message
     found = None
     if settings.plain_language:
@@ -1670,15 +1713,9 @@ async def handle_plain(update: Update, text: str) -> str | None:
         await message.reply_text(f"→ {found.command}")
         return found.command
     elif found.kind == plain.ASK:
-        # Armed only once the question is out, with its id: a yes sent before it never counts
-        asked = await message.reply_text(PENDING_REPLY.format(command=found.command))
-        asked_in = getattr(asked, "message_id", None)
-        if not isinstance(asked_in, int):
-            asked_in = getattr(message, "message_id", None)
-        if isinstance(asked_in, int):
-            pending = Pending(found.command, _monotonic(), asked_in)
-        else:
-            logger.warning("Plain language: no message id to tie a yes to, nothing waits for one")
+        await ask_first(message, found.command)
+    elif found.needs_key:  # UNCLEAR, only the project missing: a reply of just its key will do
+        await ask_first(message, found.needs_key, needs_key=True, question=found.reply)
     else:  # REFUSE or UNCLEAR
         await message.reply_text(found.reply)
     return None
@@ -1699,7 +1736,6 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     command = None
     async with hermes_turn:
-        pending = None  # a memo is a new request: an older one waiting for a yes is dropped
         typing = asyncio.create_task(show_typing(update.effective_chat))
         try:
             text = await transcribe_memo(message, memo)
@@ -1711,7 +1747,11 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text("I couldn't make out any words in that memo.")
             return
         await message.reply_text(f"Heard: {one_line(text, HEARD_CHARS)}")
-        command = await handle_plain(update, text)
+        # A memo is a new request: whatever waited is dropped, unless the memo is the project's
+        # key that a request asked for. A spoken yes never confirms: only a typed one does
+        waiting, pending = pending, None
+        if waiting is None or not waiting.needs_key or not await answer_key(update, text, waiting):
+            command = await handle_plain(update, text)
     if command:
         await run_as_typed(update, context, command)
 
@@ -2098,11 +2138,12 @@ async def brief_forge_lines(now: datetime) -> list[str]:
         for status in (*FORGE_OPEN, *FORGE_ENDED):
             found = await api_json("GET", "/api/change-requests", "fetch Forge's requests",
                                    params={"status": status, "limit": FORGE_PAGE})
-            full = full or len(found) >= FORGE_PAGE
-            for cr in found:
-                ended = _at(cr.get("finished_at") or cr.get("updated_at"))
-                if status in FORGE_OPEN or (ended and ended >= since):
-                    shown.append(cr)
+            recent = [cr for cr in found if status in FORGE_OPEN or
+                      ((ended := _at(cr.get("finished_at") or cr.get("updated_at"))) and ended >= since)]
+            shown += recent
+            # A full page may hide more only if its last (oldest) row still counted: a page of
+            # requests that ended long ago hides nothing that belongs in the brief
+            full = full or (len(found) >= FORGE_PAGE and bool(recent) and recent[-1] is found[-1])
         if not shown and not full:
             return ["Forge: nothing open, nothing finished since yesterday"]
         lines = [f"Forge ({len(shown)}{'+' if full else ''}):"]

@@ -44,6 +44,9 @@ class Understood:
     kind: str           # RUN, ASK, REFUSE or UNCLEAR
     command: str = ""   # the command as it would be typed, for RUN and ASK
     reply: str = ""     # what to tell the owner, for REFUSE and UNCLEAR
+    # For UNCLEAR when only the project is missing: the command with {key} where it goes, so
+    # a reply that is just the key finishes it (key_answer)
+    needs_key: str = ""
 
 
 # ── Tidying the text ───────────────────────────────────────────────
@@ -272,13 +275,14 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             if key is None:
                 # A word in capitals was meant as a key; any other word may not be one at all
                 if m.group("key").isupper() and len(m.group("key")) <= 6:
-                    return _which_project(command, m.group("key"), keys)
+                    return _which_project(command, m.group("key"), keys, rest)
                 continue
             return Understood(ASK, f"/{command} {key} {rest}")
     # A task or note with no project named at all
     if m := re.fullmatch(r"(?:" + _ADD + r"\s+(?:a\s+|an\s+)?(?:new\s+)?(?P<what>task|note)|new\s+(?P<what2>task))"
                          + _SEP + r"(?P<rest>.+)", said, re.IGNORECASE):
-        return _which_project((m.group("what") or m.group("what2")).lower(), None, keys)
+        rest = m.group("rest").strip(" ,.:;-–—\"'")
+        return _which_project((m.group("what") or m.group("what2")).lower(), None, keys, rest)
     if m := _IDEA.fullmatch(said):
         rest = m.group("rest").strip(" ,.:;-–—\"'")
         if rest:
@@ -313,13 +317,25 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
     return None
 
 
-def _which_project(command: str, said_key: str | None, keys: frozenset[str]) -> Understood:
+def _which_project(command: str, said_key: str | None, keys: frozenset[str],
+                   rest: str = "") -> Understood:
     known = ", ".join(sorted(keys)) or "none yet"
     what = {"task": "task", "note": "note", "forge": "Forge request"}[command]
     start = (f"There is no project with the key {said_key.upper()[:10]}. " if said_key
              else "")
-    return Understood(UNCLEAR, reply=f"{start}Which project is the {what} for? Keys: {known}. "
-                                     f"Say it again with the key, or send /{command} <KEY> ...")
+    if not rest or not keys:
+        return Understood(UNCLEAR, reply=f"{start}Which project is the {what} for? Keys: {known}. "
+                                         f"Say it again with the key, or send /{command} <KEY> ...")
+    return Understood(UNCLEAR, reply=f"{start}Which project is the {what} for? Send just its key "
+                                     f"({known}).",
+                      needs_key=f"/{command} {{key}} {rest.replace('{', '(').replace('}', ')')}")
+
+
+def key_answer(text: str, keys: frozenset[str], aliases: dict[str, str] | None = None) -> str | None:
+    """The project key, if the whole message is one (or another name for one): the answer to
+    "which project?"."""
+    said = tidy(with_keys(text, aliases or {}))
+    return _key_in(said, keys) if said and " " not in said else None
 
 
 def _idea_text(rest: str) -> str:
@@ -355,6 +371,8 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     parts = command.split(maxsplit=2)
     name = parts[0][1:].lower()
+    # The command as the bot has it: /Shutdown is /shutdown
+    command = f"/{name}{command[len(parts[0]):]}"
     if not re.fullmatch(r"[a-z]{2,20}", name) or name not in commands:
         return None
     if name in TYPED_ONLY:
