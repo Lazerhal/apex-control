@@ -10,6 +10,7 @@ import {
   type Waiting,
   answerCandidates,
   answerParts,
+  asListItem,
   filterReports,
   mayStillFinish,
   projectLabel,
@@ -180,8 +181,11 @@ export default function ScoutPage() {
   useEffect(() => {
     if (!waiting) return;
     let checking = false;
+    // Set when this wait is over (answered, timed out, or replaced by a new question): a check
+    // still in flight then changes nothing
+    let cancelled = false;
     const timer = setInterval(async () => {
-      if (checking) return;
+      if (checking || cancelled) return;
       if (Date.now() - waiting.since > POLL_FOR_MS) {
         setWaiting(null);
         setAskError('Scout has not stored an answer yet. It may have failed; try asking again.');
@@ -190,11 +194,13 @@ export default function ScoutPage() {
       checking = true;
       try {
         const newest = await newestReports();
+        if (cancelled) return;
         for (const candidate of answerCandidates(newest, waiting)) {
           if (candidate.sensitive) {
             // Its question is only in the report itself: another private question asked
             // meanwhile is never taken for this one
             const detail: ScoutReportDetail = await apiFetch(reportPath(candidate.id));
+            if (cancelled) return;
             if (detail.question !== waiting.question) continue;
             setDetails(prev => ({ ...prev, [detail.id]: detail }));
           }
@@ -208,7 +214,7 @@ export default function ScoutPage() {
         checking = false;
       }
     }, POLL_MS);
-    return () => clearInterval(timer);
+    return () => { cancelled = true; clearInterval(timer); };
     // showReport and openReport read state; the poll only needs the waiting question
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waiting]);
@@ -244,7 +250,7 @@ export default function ScoutPage() {
         try {
           const detail: ScoutReportDetail = await apiFetch(reportPath(res.id));
           setDetails(prev => ({ ...prev, [detail.id]: detail }));
-          newest = [detail, ...newest];
+          newest = [asListItem(detail), ...newest];
         } catch (e) {
           console.error(e);
         }
@@ -254,9 +260,21 @@ export default function ScoutPage() {
       console.error(e);
       const status = e instanceof ApiError ? e.status : null;
       const detail = e instanceof ApiError ? e.detail : null;
-      if (mayStillFinish(status, detail)) {
+      // Who asked is how Scout's stored report is matched; without it the page does not guess
+      let asker = me;
+      if (asker === null) {
+        try {
+          asker = ((await api.me()) as { username?: string }).username ?? null;
+        } catch (meError) {
+          console.error(meError);
+        }
+      }
+      if (mayStillFinish(status, detail) && asker !== null) {
         setQuestion('');
-        setWaiting({ question: text, sensitive: privateQuestion, since, known, requestedBy: me });
+        setWaiting({ question: text, sensitive: privateQuestion, since, known, requestedBy: asker });
+      } else if (mayStillFinish(status, detail)) {
+        setQuestion('');
+        setAskError('The answer did not reach this page. Scout may still store it: refresh the list in a few minutes.');
       } else {
         setAskError(researchError(status, detail));
       }

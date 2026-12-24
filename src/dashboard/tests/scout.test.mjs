@@ -91,13 +91,25 @@ describe('answerCandidates', () => {
   test('a report someone else asked never counts', () => {
     const list = [report({ id: 'bot', question: 'Q?', created_at: at(10), requested_by: 'telegram-bot' })];
     assert.deepEqual(scout.answerCandidates(list, waiting), []);
-    assert.equal(scout.answerCandidates(list, { ...waiting, requestedBy: null }).length, 1);
+    assert.equal(scout.answerCandidates(list, { ...waiting, requestedBy: 'telegram-bot' }).length, 1);
   });
 
   test('without the earlier list, only a report stored after the question counts', () => {
     const blind = { ...waiting, known: null };
     assert.deepEqual(scout.answerCandidates([report({ id: 'a', question: 'Q?', created_at: at(-1) })], blind), []);
     assert.equal(scout.answerCandidates([report({ id: 'b', question: 'Q?', created_at: at(1) })], blind).length, 1);
+  });
+
+  test('a whole report goes on the list in the list\'s shape', () => {
+    const detail = { ...report({ id: 'p', sensitive: true, question: 'secret', answer_preview: 'secret answer' }),
+      answer: 'secret answer', sources: [] };
+    const row = scout.asListItem(detail);
+    assert.equal(row.question, null);
+    assert.equal(row.answer_preview, null);
+    assert.ok(!('answer' in row) && !('sources' in row));
+    assert.deepEqual(scout.filterReports([row], 'secret'), []);
+    const open = scout.asListItem({ ...report(), answer: 'a', sources: [] });
+    assert.equal(open.question, 'What is SearXNG?');
   });
 
   test('a private report is never found by searching', () => {

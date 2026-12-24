@@ -71,14 +71,14 @@ export function filterReports(reports: ScoutReport[], search: string): ScoutRepo
 }
 
 // What the page knows of a question it sent and lost the answer to: when, the reports already
-// listed then (null: the list could not be read), who asked (the signed-in user, null if not
-// known) and the question as sent
+// listed then (null: the list could not be read), who asked (the signed-in user; the page
+// does not wait for an answer without it) and the question as sent
 export type Waiting = {
   question: string;
   sensitive: boolean;
   since: number;
   known: string[] | null;
-  requestedBy: string | null;
+  requestedBy: string;
 };
 
 // How far the API's clock may run behind the browser's. Generous: a report that was listed
@@ -95,9 +95,17 @@ export function answerCandidates(reports: ScoutReport[], waiting: Waiting): Scou
   return reports.filter(r =>
     !(waiting.known ?? []).includes(r.id)
     && Date.parse(r.created_at) >= earliest
-    && (waiting.requestedBy === null || r.requested_by === waiting.requestedBy)
+    && r.requested_by === waiting.requestedBy
     && r.sensitive === waiting.sensitive
     && (r.sensitive || r.question === waiting.question));
+}
+
+// A whole report as a row of the list, in the list's own shape: a private report's question
+// and preview stay out of the list, as the API leaves them out
+export function asListItem(detail: ScoutReportDetail): ScoutReport {
+  const { answer: _answer, sources: _sources, ...row } = detail;
+  void _answer; void _sources;
+  return row.sensitive ? { ...row, question: null, answer_preview: null } : row;
 }
 
 // The parts of an answer, with each [n] that names a source made a reference to it, so the page
