@@ -20,6 +20,7 @@ import {
   monthlyText,
   diffUses,
   partlySaved,
+  perMonth,
   priceText,
   projectLabel,
   removedAlready,
@@ -288,7 +289,7 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
         </Sub>
       )}
 
-      <Sub title="Every project" note={`A month of vendor and docs costs, with paid model spend and net income over the last ${data.days} days. Open a project for what it depends on. Totals and net are a month: model spend and income are scaled to 30 days.`}>
+      <Sub title="Every project" note={`Every figure is a month: vendor and docs costs as billed, and paid model spend and net income from the last ${data.days} days scaled to 30 days (hover for the window's own figures). Open a project for what it depends on.`}>
         {data.projects.length === 0 ? <Empty>No projects yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
             <table style={table}>
@@ -328,8 +329,8 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
                       </td>
                       <td style={num}>{usd(p.vendors_monthly_usd)}</td>
                       <td style={num}>{usd(p.docs_monthly_usd)}</td>
-                      <td style={num}>{usd(p.model_paid_usd)}</td>
-                      <td style={num}>{p.has_income ? usd(p.income_net_usd) : '—'}</td>
+                      <td style={num} title={`${usd(p.model_paid_usd)} in the last ${data.days} days`}>{usd(perMonth(p.model_paid_usd, data.days))}</td>
+                      <td style={num} title={`${usd(p.income_net_usd)} in the last ${data.days} days`}>{p.has_income ? usd(perMonth(p.income_net_usd, data.days)) : '—'}</td>
                       <td style={{ ...num, color: p.net_usd < 0 ? '#EF4444' : undefined }}>{usd(p.net_usd)}</td>
                     </tr>,
                     isOpen && (

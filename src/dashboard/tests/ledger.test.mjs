@@ -73,6 +73,12 @@ describe('texts', () => {
     assert.equal(ledger.monthlyText(2.5), '$2.50');
   });
 
+  test('a window as a month', () => {
+    assert.equal(ledger.perMonth(45, 90), 15);
+    assert.equal(ledger.perMonth(9, 30), 9);
+    assert.equal(ledger.perMonth(7, 7), 30);
+  });
+
   test('renewals', () => {
     assert.equal(ledger.renewalText(0), 'today');
     assert.equal(ledger.renewalText(1), 'tomorrow');

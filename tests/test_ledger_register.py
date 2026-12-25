@@ -140,11 +140,19 @@ def test_a_planned_vendor_leaves_the_docs_cost_counted_and_listed():
 def test_per_use_docs_costs_are_unknown_not_free():
     dcl = project("DIY Cutlist", "DCL")
     items = {dcl.id: [("OpenAI", None, "per-use"), ("Logo", None, "one-time"),
-                      ("Odd", None, "other")]}
+                      ("Odd", None, "other"), ("GitHub", None, "free"),
+                      ("Hosting", None, "recurring")]}
     reg = run([dcl], [], items=items)
     (pl,) = reg.projects
-    assert pl.unknown == 2 and pl.money == "unknown" and reg.unknown_total == 2
-    assert [g.text.split(":")[0] for g in pl.gaps] == ["OpenAI", "Odd"]
+    assert pl.unknown == 3 and pl.money == "unknown" and reg.unknown_total == 3
+    assert [g.text for g in pl.gaps] == [
+        "OpenAI: DIY Cutlist's docs list it per use, with no monthly figure: add it as a vendor "
+        "with what a month costs",
+        "Odd: DIY Cutlist's docs list it with a type Ledger can't read: add it as a vendor with "
+        "what a month costs",
+        "Hosting: DIY Cutlist's docs list it with no amount: add it as a vendor with what a "
+        "month costs"]
+    items[dcl.id] = items[dcl.id][:3]
     # A vendor of the same name covers it
     openai = vendor("openai", billing="per-use", amount_usd=4, uses=[(dcl, "in-use", None)])
     odd = vendor("Odd", amount_usd=1, uses=[(dcl, "in-use", None)])

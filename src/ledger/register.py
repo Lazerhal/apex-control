@@ -303,16 +303,17 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                 pl.docs_named += 1
             elif month is not None:
                 pl.docs_usd += month
-            elif kind != "one-time":
-                # Per use (or a type the schema doesn't know): no monthly figure to add, so it
-                # is unknown, never 0. A vendor with its name and a typical month settles it
+            elif kind not in ("one-time", "free"):
+                # Per use, a recurring cost with no amount, or a type the schema doesn't know:
+                # no monthly figure to add, so it is unknown, never 0. A vendor with its name and
+                # what a month costs settles it. Free is $0 with or without an amount
                 pl.unknown += 1
                 pl.docs_unknown += 1
-                how = "per use" if kind == "per-use" else "with a type Ledger can't read"
+                how = {"per-use": "per use, with no monthly figure",
+                       "recurring": "with no amount"}.get(kind, "with a type Ledger can't read")
                 pl.gaps.append(Gap(
-                    "docs", f"{item_name}: {p.name}'s docs list it {how}, with no monthly "
-                    "figure: add it as a vendor with what a typical month costs",
-                    project_id=p.id))
+                    "docs", f"{item_name}: {p.name}'s docs list it {how}: add it as a vendor "
+                    "with what a month costs", project_id=p.id))
         for service in services:
             if any(same_name(service.name, n) for n in names):
                 pl.docs_named += 1

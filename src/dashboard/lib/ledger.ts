@@ -140,6 +140,12 @@ export function projectLabel(project: LedgerProject | null): string {
   return project.key || project.apex_id;
 }
 
+// A window's figure as a month, the way the API works out total and net: 30 days' worth
+export const MONTH_DAYS = 30;
+export function perMonth(value: number, days: number): number {
+  return days > 0 ? (value * MONTH_DAYS) / days : value;
+}
+
 // A monthly figure, or "unknown" where nobody has entered one
 export function monthlyText(value: number | null): string {
   return value === null ? 'unknown' : usd(value);
