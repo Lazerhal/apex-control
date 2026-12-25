@@ -171,16 +171,39 @@ STEP="checking the size"
 total=$(du -sb "$WORK/upload" | cut -f1)
 (( total <= MAX_UPLOAD_MB * 1024 * 1024 )) || fail "the upload would be $(( total / 1024 / 1024 )) MB, over MAX_UPLOAD_MB=$MAX_UPLOAD_MB"
 
+# Published in steps, so a usable day is always there: the new set goes to DAY.partial and is
+# checked; then the old DAY (if any) becomes DAY.old, DAY.partial becomes DAY, and DAY.old goes.
+# The restore test only reads folders named like a day.
+has_dir() { grep -qxF "$1/" <<< "$2"; }
+STEP="tidying an earlier unfinished upload"
+rclone mkdir "$OFFSITE_REMOTE:"  # the first run finds no folder on Drive yet
+listing=$(rclone lsf --dirs-only "$OFFSITE_REMOTE:")  # a failed listing fails the run
+if has_dir "$DAY.old" "$listing"; then
+    if has_dir "$DAY" "$listing"; then
+        rclone purge "$OFFSITE_REMOTE:$DAY.old"
+    else  # an earlier run stopped between its two moves: put the old day back first
+        rclone moveto "$OFFSITE_REMOTE:$DAY.old" "$OFFSITE_REMOTE:$DAY"
+        listing+=$'\n'"$DAY/"
+    fi
+fi
+has_dir "$DAY.partial" "$listing" && rclone purge "$OFFSITE_REMOTE:$DAY.partial"
+
 STEP="uploading to Google Drive"
-# sync, not copy: a rerun leaves exactly this set (it deletes the old files only after the
-# new ones arrived, so a failed upload keeps the earlier set)
-rclone sync "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
+rclone copy "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY.partial"
 STEP="checking the upload"
-rclone cryptcheck "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
+rclone cryptcheck "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY.partial"
+STEP="publishing the day"
+if has_dir "$DAY" "$listing"; then
+    rclone moveto "$OFFSITE_REMOTE:$DAY" "$OFFSITE_REMOTE:$DAY.old"
+fi
+rclone moveto "$OFFSITE_REMOTE:$DAY.partial" "$OFFSITE_REMOTE:$DAY"
+if has_dir "$DAY" "$listing"; then
+    rclone purge "$OFFSITE_REMOTE:$DAY.old"
+fi
 
 STEP="removing old off-site copies"
 pruned=()
-listing=$(rclone lsf --dirs-only "$OFFSITE_REMOTE:")  # a failed listing fails the run
+listing=$(rclone lsf --dirs-only "$OFFSITE_REMOTE:")
 mapfile -t days < <(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}/$' <<< "$listing" | sed 's:/$::' | sort -r || true)
 cutoff=$(date -d "$DAY - $OFFSITE_KEEP_DAYS days" +%F)
 for i in "${!days[@]}"; do

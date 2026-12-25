@@ -98,8 +98,8 @@ chmod 755 "$STATE_DIR"
 # One at a time: they share the scratch database. Held until this script ends, cleanup included.
 exec 9> "$STATE_DIR/restore-test.lock"
 if ! flock -n 9; then
-    say "FAIL: another apex-restore-test is running" >&2
-    exit 1
+    # The running one writes its own result when it ends; until then this attempt is the newest
+    die "another apex-restore-test is running"
 fi
 WORK=$(mktemp -d "$STATE_DIR/restore.XXXXXX")
 

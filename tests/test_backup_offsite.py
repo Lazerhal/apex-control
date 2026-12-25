@@ -122,6 +122,8 @@ if command in os.environ.get("FAKE_RCLONE_FAIL", "").split(","):
     sys.exit(f"fake rclone: {command} failed")
 if command == "obscure":
     print("obscured-" + str(abs(hash(sys.stdin.read())))[:12])
+elif command == "mkdir":
+    os.makedirs(where(words[1]), exist_ok=True)
 elif command == "listremotes":
     for name in conf.sections():
         print(f"{name}:" + (" " * 4 + conf[name].get("type", "") if "--long" in options else ""))
@@ -129,7 +131,14 @@ elif command == "copyto":
     os.makedirs(os.path.dirname(where(words[2])), exist_ok=True)
     shutil.copy2(where(words[1]), where(words[2]))
 elif command == "copy":
+    if "copy" in os.environ.get("FAKE_RCLONE_PARTIAL", ""):
+        os.makedirs(where(words[2]), exist_ok=True)
+        first = sorted(os.listdir(where(words[1])))[0]
+        shutil.copy2(os.path.join(where(words[1]), first), os.path.join(where(words[2]), first))
+        sys.exit("fake rclone: the upload broke off")
     shutil.copytree(where(words[1]), where(words[2]), dirs_exist_ok=True)
+elif command == "moveto" and os.path.isdir(where(words[1])):
+    os.rename(where(words[1]), where(words[2]))
 elif command == "sync":
     source, target = where(words[1]), where(words[2])
     shutil.copytree(source, target, dirs_exist_ok=True)
@@ -349,12 +358,36 @@ def test_a_rerun_with_another_dump_leaves_one_dump(box):
     assert box.run(RESTORE).returncode == 0
 
 
+def test_a_broken_upload_keeps_the_earlier_day_whole(box):
+    assert box.run(OFFSITE).returncode == 0
+    before = {p.name: p.read_bytes() for p in (box.drive / DAY).iterdir()}
+    box.dump.write_bytes(b"PGDMP a newer database")
+    done = box.run(OFFSITE, FAKE_RCLONE_PARTIAL="copy")
+    assert done.returncode != 0
+    assert {p.name: p.read_bytes() for p in (box.drive / DAY).iterdir()} == before
+    assert box.status()["result"] == "failed"
+    assert box.run(RESTORE).returncode == 0
+    # The next good run tidies the side folder and publishes the new set
+    assert box.run(OFFSITE).returncode == 0
+    assert (box.drive / DAY / f"apex-{DAY}.dump").read_bytes() == b"PGDMP a newer database"
+    assert sorted(p.name for p in box.drive.iterdir()) == [DAY]
+
+
+def test_a_stop_between_the_two_moves_is_repaired(box):
+    assert box.run(OFFSITE).returncode == 0
+    (box.drive / DAY).rename(box.drive / f"{DAY}.old")  # as if stopped right after the first move
+    assert box.run(OFFSITE).returncode == 0
+    assert sorted(p.name for p in box.drive.iterdir()) == [DAY]
+    assert box.run(RESTORE).returncode == 0
+
+
 def test_a_failed_listing_is_not_a_success(box):
+    assert box.run(OFFSITE).returncode == 0
     done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
     assert done.returncode != 0
     status = box.status()
-    assert status["result"] == "failed" and "removing old off-site copies" in status["message"]
-    assert (box.drive / DAY / "SHA256SUMS").exists()  # the upload itself stays
+    assert status["result"] == "failed" and "tidying an earlier unfinished upload" in status["message"]
+    assert (box.drive / DAY / "SHA256SUMS").exists()  # the earlier day stays
 
 
 def test_a_stop_from_systemd_is_recorded(box):
@@ -537,6 +570,8 @@ def test_restore_test_runs_one_at_a_time(backed_up):
         done = backed_up.run(RESTORE)
         assert done.returncode == 1 and "another apex-restore-test is running" in done.stderr
         assert "createdb" not in backed_up.log.read_text()
+        result = backed_up.status("restore-test.json")
+        assert result["result"] == "failed" and "another apex-restore-test" in result["message"]
     finally:
         holder.kill()
         holder.wait()
@@ -566,6 +601,9 @@ def test_real_rclone_encrypts_everything_that_leaves(tmp_path):
                                                      "remote = fakedrive:APEX-offsite"))
     done = box.run(OFFSITE)
     assert done.returncode == 0, done.stderr
+    again = box.run(OFFSITE)  # a rerun replaces the day through the side folders
+    assert again.returncode == 0, again.stderr
+    assert len([p for p in (drive / "APEX-offsite").iterdir()]) == 1
     stored = [p for p in (drive / "APEX-offsite").rglob("*") if p.is_file()]
     assert len(stored) == 4
     for path in stored:  # names and contents are encrypted

@@ -11,8 +11,9 @@ stays as it is. When it succeeds, systemd starts `apex-backup-offsite` (`OnSucce
 After the upload, `rclone cryptcheck` compares every file with what reached Drive. The supervisor
 reports a failed run, or none for 27 hours, once the unit is installed. Status:
 `/var/lib/apex-backup/offsite.json` (names, sizes, times only). Keep `STATE_DIR` at its default:
-the supervisor reads that path. A rerun on the same day replaces that day's folder with exactly
-the new set of files.
+the supervisor reads that path. Each day is uploaded to a side folder and checked before it
+replaces that day's folder, so a failed upload leaves the earlier copy whole, and a rerun on the
+same day leaves exactly the new set of files.
 
 **How secrets are protected.** Everything is encrypted on this PC before it is written: rclone
 `crypt` (XSalsa20-Poly1305 for contents, file and folder names encrypted too). Google only ever
