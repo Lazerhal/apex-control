@@ -3,8 +3,8 @@ Read only.
 
 It reads what APEX already holds: the costs section of each project's docs (cost_items and
 the project's own monthly figures), its services, model_runs, and the income Ledger reads from
-Stripe and Gumroad (income_records, src/ledger). Shared subscriptions and real bills arrive
-with Ledger later.
+Stripe and Gumroad (income_records, src/ledger). Vendors shared between projects, and each
+project's dependencies and status, are Ledger's register: GET /api/ledger (routers/ledger.py).
 """
 import math
 from collections import defaultdict

@@ -1,4 +1,5 @@
-"""Fixed lists for Ledger's income (src/ledger), kept apart so the database models can use them
+"""Fixed lists for Ledger (src/ledger): its income, and its register of costs, dependencies and
+statuses. Kept apart so the database models can use them
 without loading the readers.
 
 The database enforces them with CHECK constraints: a new name needs a migration too.
@@ -46,3 +47,31 @@ GUMROAD_SYMBOLS = {"$": "usd"}
 ZERO_DECIMAL = frozenset({
     "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "ugx", "vnd", "vuv",
     "xaf", "xof", "xpf"})
+
+
+# ── Costs, dependencies and statuses (the register: src/ledger/register.py) ──
+# The database enforces these with CHECK constraints too: a new name needs a migration.
+
+# What a vendor does for the projects that use it
+VENDOR_CATEGORIES = (
+    "hosting", "database", "payments", "email", "analytics", "monitoring", "ai", "code",
+    "domain", "network", "messaging", "security", "marketing", "self-hosted", "other",
+)
+
+# How a vendor bills: the same words as a cost item's type in the projects' docs. per-use:
+# amount_usd is a typical month. one-time: amount_usd was paid once and is no monthly cost
+BILLING = ("fixed-monthly", "fixed-annual", "per-use", "free", "one-time")
+
+# Where a vendor stands. Only active and cancelling ones are billed now (a cancelling plan runs
+# to the end of what was paid); trial, planned, paused and cancelled ones cost nothing this month
+VENDOR_STATUSES = ("active", "trial", "planned", "paused", "cancelling", "cancelled")
+BILLED_STATUSES = frozenset({"active", "cancelling"})
+
+# How a project uses a vendor: in-use takes a share of its cost, planned does not yet
+DEPENDENCY_STATUSES = ("in-use", "planned")
+
+# How much a project needs a vendor: the same words as the docs' services
+CRITICALITY = ("critical", "important", "optional")
+
+# Who wrote a vendor's row: Hunter (the Costs page or the API), or `python -m src.ledger seed`
+VENDOR_SOURCES = ("hunter", "seed")
