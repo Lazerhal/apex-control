@@ -138,8 +138,11 @@ export function feedNote(feed: FeedStatus, ingestOn: boolean): string | null {
       return ingestOn ? 'Not read yet: the service ingestors read it on their next run.' : 'Not read: the service ingestors are off (SERVICE_INGEST=false).';
     case 'stale':
       return 'No good read for a while: the job may not be running.';
-    case 'error':
-      return feed.error ? `Last read failed: ${feed.error}` : 'Last read failed.';
+    case 'error': {
+      // The note (a Ledger key no longer set, say) still shows after the failure
+      const failed = feed.error ? `Last read failed: ${feed.error}` : 'Last read failed.';
+      return feed.note ? `${failed} ${feed.note}` : failed;
+    }
     default:
       return feed.note;
   }

@@ -96,7 +96,7 @@ async def store(db: AsyncSession, project_id, target: Target, now: datetime,
                 read: ServiceRead | None, error: str | None) -> None:
     """Saves one target's read. A failed one keeps the last good data."""
     if read is not None:
-        values = dict(name=read.name, status=text(read.status, 40),
+        values = dict(name=text(read.name, 100), status=text(read.status, 40),
                       health=read.health if read.health in HEALTH else "unknown",
                       url=read.url if read.url and len(read.url) <= 500 else None,
                       facts=_facts(read), note=text(read.note, 300),

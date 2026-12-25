@@ -471,13 +471,15 @@ async def test_ingest_reads_and_stores_every_target(client, configure):
     await new_project(client, "DIY Cut List", "DCL")
     configure(**ALL)
     handler = fake_services()
-    counts = await ingest(handler)
+    # The page compares with the real clock: a fixed time would read as stale later
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    counts = await ingest(handler, now=now)
     assert counts == {"ok": 3, "failed": 0, "not_due": 0}
     stored = await rows()
     assert set(stored) == {("railway", f"{P}/{E}/{S}"), ("render", RENDER_API), ("supabase", REF)}
     r = stored[("render", RENDER_API)]
     assert (r.status, r.health, r.name, r.error) == ("live", "good", "project-planner-api", None)
-    assert r.ok_at == NOW and r.checked_at == NOW
+    assert r.ok_at == now and r.checked_at == now
     assert r.facts[0] == {"label": "Live", "value": "live ec26245 Merge #3",
                           "at": "2026-12-17T14:22:36+00:00"}
 
@@ -510,6 +512,25 @@ async def test_a_failed_read_keeps_the_last_good_data(client, configure):
     render_feed = feeds[0]
     assert render_feed["state"] == "error" and render_feed["error"] == "Render answered 500"
     assert render_feed["facts"]  # the last good read still shows
+
+
+async def test_a_long_search_console_site_is_stored_cut_to_its_columns(client, configure,
+                                                                        monkeypatch):
+    await new_project(client, "GearGame Daily", "GGD")
+    site = "https://geargamedaily.com/" + "a" * 180
+    configure(search_console_sites=f"GGD={site}")
+
+    async def fake_read(s, today):
+        return ServiceRead(status="Dec 15 to Dec 21", health="good", name=s)
+    monkeypatch.setattr(search_console, "read", fake_read)
+    assert (await ingest(fake_services()))["ok"] == 1
+    row = (await rows())[("search_console", site)]
+    assert len(row.name) == 100 and row.name.endswith("…")
+
+
+def test_a_target_longer_than_its_column_is_refused():
+    with pytest.raises(ValueError):
+        check_pairs("search_console_sites", "GGD=https://" + "a" * 253 + "/" + "b" * 60)
 
 
 async def test_bad_health_is_stored(client, configure):

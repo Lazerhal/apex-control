@@ -46,7 +46,8 @@ def check_pairs(field: str, value: str) -> str:
         if not sep or not re.fullmatch(PROJECT_KEY_PATTERN, key):
             raise ValueError(f"{name} must be KEY=value pairs, comma separated, with each KEY a "
                              "project key such as GGD")
-        if not re.fullmatch(pattern, item):
+        # service_reads.target holds 300 characters
+        if len(item) > 300 or not re.fullmatch(pattern, item):
             what = "token" if field in SECRET else "value"
             raise ValueError(f"{name}: {key}'s {what} must be {shape}")
         if key in keys and not repeat:

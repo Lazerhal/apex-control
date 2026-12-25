@@ -926,7 +926,7 @@ own address: no proxy, no redirects followed, never in a log, an error or the pa
 
 Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
 project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not
-read: its API needs Metricool's Advanced plan.
+read: its API needs Metricool's paid Advanced plan, and APEX stays on its free plan for now.
 
 Health, for the page's colour: good (running as it should), needs a look (a deploy failed but an
 older one still serves, or the first deploy is still building), down (the running deploy

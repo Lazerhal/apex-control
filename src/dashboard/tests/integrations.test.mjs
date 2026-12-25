@@ -247,5 +247,7 @@ describe('feeds', () => {
     assert.match(m.feedNote(feed({ state: 'waiting' }), false), /SERVICE_INGEST=false/);
     assert.match(m.feedNote(feed({ state: 'waiting', source: 'stripe' }), false), /Ledger/);
     assert.equal(m.feedNote(feed({ note: 'paused' }), true), 'paused');
+    assert.equal(m.feedNote(feed({ state: 'error', error: 'Gumroad refused the key (401)', note: 'Its key is no longer set.' }), true),
+      'Last read failed: Gumroad refused the key (401) Its key is no longer set.');
   });
 });
