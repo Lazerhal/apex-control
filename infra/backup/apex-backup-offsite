@@ -34,6 +34,7 @@ INCLUDE_ENV_COPY=${INCLUDE_ENV_COPY:-1}
 DUMP_MAX_HOURS=${DUMP_MAX_HOURS:-26}
 MAX_FILE_MB=${MAX_FILE_MB:-50}
 MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-2000}
+# Keep the default when the supervisor watches it: it reads /var/lib/apex-backup/offsite.json
 STATE_DIR=${STATE_DIR:-/var/lib/apex-backup}
 DAY=${BACKUP_DAY:-$(date +%F)}
 # Gentle on Google's limits; a slow night is fine
@@ -77,7 +78,14 @@ on_error() {
     say "apex-backup-offsite failed while $STEP (exit $code)" >&2
     exit "$code"
 }
+on_signal() {  # systemd's timeout or a stop: ERR does not run then, so say so here
+    write_status failed "Stopped by $1 while $STEP"
+    say "apex-backup-offsite stopped by $1 while $STEP" >&2
+    exit 143
+}
 trap on_error ERR
+trap 'on_signal SIGTERM' TERM
+trap 'on_signal SIGINT' INT
 cleanup() { [[ -n $WORK && -d $WORK ]] && rm -rf -- "$WORK"; return 0; }
 trap cleanup EXIT
 
@@ -164,14 +172,16 @@ total=$(du -sb "$WORK/upload" | cut -f1)
 (( total <= MAX_UPLOAD_MB * 1024 * 1024 )) || fail "the upload would be $(( total / 1024 / 1024 )) MB, over MAX_UPLOAD_MB=$MAX_UPLOAD_MB"
 
 STEP="uploading to Google Drive"
-rclone copy "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
+# sync, not copy: a rerun leaves exactly this set (it deletes the old files only after the
+# new ones arrived, so a failed upload keeps the earlier set)
+rclone sync "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
 STEP="checking the upload"
-rclone cryptcheck "${RCLONE_FLAGS[@]}" --one-way "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
+rclone cryptcheck "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY"
 
 STEP="removing old off-site copies"
 pruned=()
-mapfile -t days < <(rclone lsf --dirs-only "$OFFSITE_REMOTE:" | sed 's:/$::' \
-                    | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort -r)
+listing=$(rclone lsf --dirs-only "$OFFSITE_REMOTE:")  # a failed listing fails the run
+mapfile -t days < <(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}/$' <<< "$listing" | sed 's:/$::' | sort -r || true)
 cutoff=$(date -d "$DAY - $OFFSITE_KEEP_DAYS days" +%F)
 for i in "${!days[@]}"; do
     (( i < OFFSITE_KEEP_AT_LEAST )) && continue      # the newest few always stay

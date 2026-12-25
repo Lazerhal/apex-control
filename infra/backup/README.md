@@ -10,7 +10,9 @@ stays as it is. When it succeeds, systemd starts `apex-backup-offsite` (`OnSucce
 
 After the upload, `rclone cryptcheck` compares every file with what reached Drive. The supervisor
 reports a failed run, or none for 27 hours, once the unit is installed. Status:
-`/var/lib/apex-backup/offsite.json` (names, sizes, times only).
+`/var/lib/apex-backup/offsite.json` (names, sizes, times only). Keep `STATE_DIR` at its default:
+the supervisor reads that path. A rerun on the same day replaces that day's folder with exactly
+the new set of files.
 
 **How secrets are protected.** Everything is encrypted on this PC before it is written: rclone
 `crypt` (XSalsa20-Poly1305 for contents, file and folder names encrypted too). Google only ever
@@ -74,13 +76,16 @@ The `.env` copy goes too, because a rebuild needs it. Leave it out with `INCLUDE
 
     sudo apex-restore-test
 
-It downloads the newest day from Drive, checks every file against `SHA256SUMS`, restores the APEX
-dump into a scratch database `apex_restore_test` in APEX's Postgres container, and compares it with
-the live database (only read): same tables, rows in each, same Alembic version. Coolify's dump is
-only read (`pg_restore --list`); Coolify itself is not touched. The scratch database and the files
-are removed afterwards (`--keep` leaves them). It ends with `PASSED` or `FAILED` and saves the
-result to `/var/lib/apex-backup/restore-test.json`. A "note" line is fine when the live database
-changed since 3:00 (a new migration, rows added to an empty table).
+It downloads the newest day from Drive, checks every file against `SHA256SUMS`, and restores the
+APEX dump into a scratch database `apex_restore_test` in APEX's Postgres container. It then compares
+it with the live database, which it only reads. It fails when a live table is missing from the
+restore, the restore has no rows at all, or it has no Alembic version. It notes, without failing,
+a table that is empty in the restore but not live and an Alembic version that differs. Row counts
+that differ are expected (the live database changed since 3:00) and are not checked one by one.
+Coolify's dump is only read (`pg_restore --list`); Coolify itself is not touched. The scratch
+database and the files are removed afterwards (`--keep` leaves them), and only one restore test
+runs at a time. It ends with `PASSED` or `FAILED` and saves the result of the newest attempt,
+also one that stopped early, to `/var/lib/apex-backup/restore-test.json`.
 
 If APEX's container or database has another name: `sudo APEX_DB_CONTAINER=... LIVE_DB=... apex-restore-test`
 (or put `APEX_DB_CONTAINER=` in `/etc/apex-backup/settings.env`).

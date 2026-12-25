@@ -39,6 +39,8 @@ if args[0] == "-i":
 container, rest = args[0], args[1:]
 if container == "coolify-db":
     if rest[0] == "pg_dump":
+        if state.get("hang_pg_dump"):
+            import time; time.sleep(60)
         if state.get("fail_pg_dump"):
             sys.exit("pg_dump: error")
         sys.stdout.buffer.write(b"PGDMP coolify database")
@@ -78,6 +80,8 @@ elif tool == "psql":
         sys.stdin.read()
         state["dbs"][option("-d")] = state["backup"]; save()
     elif "information_schema.tables" in query:
+        if state.get("fail_counts_of") == option("-d"):
+            sys.exit("ERROR: permission denied")
         for name, rows in sorted(db["tables"].items()):
             print(f"{name}\t{rows}")
     elif "alembic_version" in query:
@@ -114,6 +118,8 @@ def where(spec):
     os.makedirs(base, exist_ok=True)
     return os.path.join(base, path) if path else base
 command = words[0]
+if command in os.environ.get("FAKE_RCLONE_FAIL", "").split(","):
+    sys.exit(f"fake rclone: {command} failed")
 if command == "obscure":
     print("obscured-" + str(abs(hash(sys.stdin.read())))[:12])
 elif command == "listremotes":
@@ -124,6 +130,11 @@ elif command == "copyto":
     shutil.copy2(where(words[1]), where(words[2]))
 elif command == "copy":
     shutil.copytree(where(words[1]), where(words[2]), dirs_exist_ok=True)
+elif command == "sync":
+    source, target = where(words[1]), where(words[2])
+    shutil.copytree(source, target, dirs_exist_ok=True)
+    for name in set(os.listdir(target)) - set(os.listdir(source)):
+        os.remove(os.path.join(target, name))
 elif command == "delete":
     base, cutoff = where(words[1]), time.time() - int(options["--min-age"].rstrip("d")) * 86400
     for name in os.listdir(base):
@@ -139,6 +150,8 @@ elif command == "purge":
     shutil.rmtree(where(words[1]))
 elif command == "cryptcheck":
     local, remote = where(words[1]), where(words[2])
+    if "--one-way" not in options and set(os.listdir(local)) != set(os.listdir(remote)):
+        sys.exit("cryptcheck: the file sets differ")
     for name in os.listdir(local):
         if not filecmp.cmp(os.path.join(local, name), os.path.join(remote, name), shallow=False):
             sys.exit(f"{name}: differs")
@@ -319,6 +332,49 @@ def test_too_big_an_upload_is_not_sent(box):
     assert not (box.drive / DAY).exists()
 
 
+def test_a_rerun_with_another_dump_leaves_one_dump(box):
+    yesterday = box.backups / "apex-2026-12-23.dump"
+    yesterday.write_bytes(b"PGDMP older")
+    box.dump.rename(box.backups / "apex-later.dump")  # only yesterday's is there at first
+    os.utime(yesterday, (time.time() - 3600,) * 2)
+    later = box.backups / "apex-later.dump"
+    os.utime(later, (time.time() - 7200,) * 2)
+    assert box.run(OFFSITE).returncode == 0
+    assert (box.drive / DAY / "apex-2026-12-23.dump").exists()
+    os.utime(later, None)  # now the newest
+    done = box.run(OFFSITE)
+    assert done.returncode == 0, done.stderr
+    dumps = sorted(p.name for p in (box.drive / DAY).glob("apex-*.dump"))
+    assert dumps == ["apex-later.dump"]
+    assert box.run(RESTORE).returncode == 0
+
+
+def test_a_failed_listing_is_not_a_success(box):
+    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
+    assert done.returncode != 0
+    status = box.status()
+    assert status["result"] == "failed" and "removing old off-site copies" in status["message"]
+    assert (box.drive / DAY / "SHA256SUMS").exists()  # the upload itself stays
+
+
+def test_a_stop_from_systemd_is_recorded(box):
+    assert box.run(OFFSITE).returncode == 0
+    assert box.status()["result"] == "ok"
+    box.save({**box.state(), "hang_pg_dump": True})
+    run = subprocess.Popen(["bash", str(OFFSITE)], env=box.env(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+    for _ in range(100):
+        if box.log.exists() and box.log.read_text().count("pg_dump") >= 2:
+            break
+        time.sleep(0.1)
+    run.terminate()
+    _, err = run.communicate(timeout=90)
+    assert run.returncode != 0
+    status = box.status()
+    assert status["result"] == "failed" and "SIGTERM" in status["message"]
+    assert not list(box.state_dir.glob("work.*"))
+
+
 def test_old_days_are_removed_but_the_newest_stay(box):
     box.drive.mkdir(parents=True)
     for day in ("2026-01-01", "2026-01-02", "2026-01-03", "notes"):
@@ -449,6 +505,41 @@ def test_restore_test_needs_the_database_running(backed_up):
     backed_up.save({**backed_up.state(), "running": False})
     done = backed_up.run(RESTORE)
     assert done.returncode == 1 and "is not running" in done.stderr
+
+
+def test_restore_test_records_an_early_failure_after_a_pass(backed_up):
+    assert backed_up.run(RESTORE).returncode == 0
+    assert backed_up.status("restore-test.json")["result"] == "passed"
+    with open(backed_up.drive / DAY / f"coolify-{DAY}.tar.gz", "ab") as archive:
+        archive.write(b"changed")
+    assert backed_up.run(RESTORE).returncode == 1
+    result = backed_up.status("restore-test.json")
+    assert result["result"] == "failed" and "SHA256SUMS" in result["message"]
+
+
+def test_restore_test_fails_when_the_live_counts_fail(backed_up):
+    backed_up.save({**backed_up.state(), "fail_counts_of": "apex"})
+    done = backed_up.run(RESTORE)
+    assert done.returncode == 1 and "could not count the rows of the live database" in done.stderr
+    assert "PASSED" not in done.stdout
+
+
+def test_restore_test_runs_one_at_a_time(backed_up):
+    backed_up.state_dir.mkdir(exist_ok=True)
+    holder = subprocess.Popen(["flock", str(backed_up.state_dir / "restore-test.lock"),
+                               "sleep", "30"])
+    try:
+        for _ in range(50):
+            if subprocess.run(["flock", "-n", str(backed_up.state_dir / "restore-test.lock"),
+                               "true"]).returncode != 0:
+                break
+            time.sleep(0.1)
+        done = backed_up.run(RESTORE)
+        assert done.returncode == 1 and "another apex-restore-test is running" in done.stderr
+        assert "createdb" not in backed_up.log.read_text()
+    finally:
+        holder.kill()
+        holder.wait()
 
 
 def test_restore_test_bad_arguments(box):

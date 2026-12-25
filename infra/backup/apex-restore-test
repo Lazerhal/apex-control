@@ -39,7 +39,25 @@ WORK=""
 FAILS=()
 WARNINGS=()
 say() { printf '%s\n' "$*"; }
-die() { say "FAIL: $*" >&2; exit 1; }
+# The result file always tells of the newest attempt, also one that stopped early
+record() {  # result, message
+    mkdir -p "$STATE_DIR" && chmod 755 "$STATE_DIR" || return 0
+    local m=${2//\\/\\\\}
+    m=${m//\"/\\\"}
+    printf '{"finished": "%s", "day": "%s", "result": "%s", "message": "%s"}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${DAY:-}" "$1" "$m" > "$STATE_DIR/restore-test.json.tmp" \
+        && chmod 644 "$STATE_DIR/restore-test.json.tmp" \
+        && mv -f "$STATE_DIR/restore-test.json.tmp" "$STATE_DIR/restore-test.json"
+}
+die() { say "FAIL: $*" >&2; record failed "$*"; exit 1; }
+on_error() {
+    local code=$?
+    record failed "a command failed (exit $code)"
+    say "FAIL: a command failed (exit $code)" >&2
+    exit "$code"
+}
+trap on_error ERR
+trap 'record failed "stopped by a signal"; exit 143' TERM INT
 cleanup() {
     if [[ $KEEP == 0 ]]; then
         [[ -n $WORK && -d $WORK ]] && rm -rf -- "$WORK"
@@ -77,6 +95,12 @@ say "Restore test of the off-site backup from $DAY (live database, only read: $L
 
 mkdir -p "$STATE_DIR"
 chmod 755 "$STATE_DIR"
+# One at a time: they share the scratch database. Held until this script ends, cleanup included.
+exec 9> "$STATE_DIR/restore-test.lock"
+if ! flock -n 9; then
+    say "FAIL: another apex-restore-test is running" >&2
+    exit 1
+fi
 WORK=$(mktemp -d "$STATE_DIR/restore.XXXXXX")
 
 # 1. Download and check every file
@@ -109,8 +133,10 @@ say "ok   restored $(basename "$DUMP") into $SCRATCH"
 COUNTS="select table_name, (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from public.%I', table_name), false, true, '')))[1]::text
         from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1"
 declare -A live_rows restored_rows
-while IFS=$'\t' read -r name rows; do [[ -n $name ]] && live_rows[$name]=$rows; done < <(sql "$LIVE" "$COUNTS")
-while IFS=$'\t' read -r name rows; do [[ -n $name ]] && restored_rows[$name]=$rows; done < <(sql "$SCRATCH" "$COUNTS")
+live_out=$(sql "$LIVE" "$COUNTS") || die "could not count the rows of the live database $LIVE"
+restored_out=$(sql "$SCRATCH" "$COUNTS") || die "could not count the rows of $SCRATCH"
+while IFS=$'\t' read -r name rows; do [[ -n $name ]] && live_rows[$name]=$rows; done <<< "$live_out"
+while IFS=$'\t' read -r name rows; do [[ -n $name ]] && restored_rows[$name]=$rows; done <<< "$restored_out"
 
 # Counts are copied into plain numbers first: a table name never reaches an arithmetic expression
 number() { [[ $1 =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf 0; }

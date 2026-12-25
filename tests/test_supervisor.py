@@ -479,6 +479,12 @@ async def test_offsite_old(world):
     assert "The newest off-site backup is 40 hours old" in text
 
 
+async def test_offsite_masked_unit_is_a_problem(world):
+    world.offsite = {"LoadState": "masked", "Result": "success"}
+    [text] = await world.round()
+    assert "The off-site backup unit can't run (LoadState=masked)" in text
+
+
 async def test_offsite_installed_but_never_ran(world):
     world.offsite = {"LoadState": "loaded", "Result": "success"}
     [text] = await world.round()

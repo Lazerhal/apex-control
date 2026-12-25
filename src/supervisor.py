@@ -264,8 +264,10 @@ async def check_offsite() -> dict[str, str]:
     shown = dict(line.split("=", 1) for line in result.out.splitlines() if "=" in line)
     if "LoadState" not in shown:
         raise RuntimeError("no answer from systemctl")
-    if shown["LoadState"] != "loaded":
+    if shown["LoadState"] == "not-found":
         return {}
+    if shown["LoadState"] != "loaded":  # masked, or its file has an error
+        return {"offsite": f"The off-site backup unit can't run (LoadState={shown['LoadState']})"}
     if shown.get("Result", "success") != "success":
         return {"offsite": "The last off-site backup failed (apex-backup-offsite)"}
     try:
