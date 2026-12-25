@@ -119,10 +119,16 @@ class Settings(BaseSettings):
     voice_gpu_free_gb: float = Field(2.0, ge=0, le=64)
     # The memo's language as a code (en). Empty: worked out from each memo
     voice_language: str = "en"
-    # Grok reviews of new PR commits, every 15 minutes (src/grok_auto_review.py). At most this many
-    # a day, hand runs included; 0 or GROK_AUTO_REVIEW=false: none
+    # Grok reviews of new PR commits of every repo on Grok's list, every 15 minutes
+    # (src/grok_auto_review.py, src/grok_repos.py). At most this many a day, hand runs included;
+    # 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
-    grok_reviews_per_day: int = Field(20, ge=0)
+    grok_reviews_per_day: int = Field(100, ge=0)
+    # Grok's lessons (src/grok_lessons.py): once a day the grok-learn job reads merged fix PRs and
+    # CodeRabbit's points on merged PRs, and proposes checks for Hunter to approve. At most this
+    # many calls to Grok a day for it, apart from the reviews. false or 0: none
+    grok_learn: bool = True
+    grok_lessons_per_day: int = Field(10, ge=0)
     # Sentinel's GitHub ingestor (src/github_ingest.py): every 30 minutes, commits, open PRs and
     # CI of each project's repo, read with the gh login of the user APEX runs as. false: none
     github_ingest: bool = True

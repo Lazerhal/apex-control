@@ -162,7 +162,21 @@ def fakes(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{fakes.bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
     monkeypatch.setenv("HOME", str(tmp_path))  # never the real Grok in ~/.local/bin
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)  # the repo's copy goes in tmp_path too
-    monkeypatch.setattr(grok_review, "REPO_URL", str(ORIGIN))  # never GitHub
+    fakes.origin = ORIGIN  # never GitHub: where every repo is read from
+    monkeypatch.setattr(grok_review, "repo_url", lambda repo: str(fakes.origin))
+    # Grok's list and lessons, without the database: set fakes.allowed and fakes.lessons
+    fakes.allowed = {grok_review.REPO.lower(): grok_review.Repo(
+        grok_review.REPO, "APX", grok_review.DEFAULT_ABOUT)}
+    fakes.lessons = ([], [])
+
+    async def allowed():
+        return fakes.allowed
+
+    async def lessons(repo):
+        fakes.lessons_asked = repo
+        return fakes.lessons
+    monkeypatch.setattr(grok_review, "allowed_repos", allowed)
+    monkeypatch.setattr(grok_review, "lessons_for", lessons)
     return fakes
 
 
@@ -174,7 +188,7 @@ async def test_posts_one_comment(fakes):
     assert "Not reviewed (generated, or too large): `web/package-lock.json`" in fakes.comment
     # It reads the PR and comments: no other gh command, and only on this repo
     assert {tuple(call[:2]) for call in fakes.gh_calls} == {
-        ("repo", "view"), ("pr", "view"), ("pr", "diff"), ("pr", "comment")}
+        ("pr", "view"), ("pr", "diff"), ("pr", "comment")}
     assert all(grok_review.REPO in call for call in fakes.gh_calls)
 
 
@@ -309,11 +323,14 @@ async def test_worker_prs_are_reviewed(fakes):
     assert fakes.comment
 
 
-async def test_private_repo_never_reaches_grok(fakes):
-    fakes.github(visibility="PRIVATE")
-    with pytest.raises(ReviewError, match="not public"):
+async def test_a_repo_not_on_the_list_never_reaches_grok(fakes):
+    with pytest.raises(ReviewError, match="not on Grok's list"):
+        await grok_review.review(39, repo="Lazerhal/secret-stuff")
+    fakes.allowed = {}
+    with pytest.raises(ReviewError, match="not on Grok's list"):
         await grok_review.review(39)
     assert fakes.seen is None
+    assert not (fakes.folder / "gh.log").exists()  # not even the PR is read
 
 
 async def test_new_commit_while_reading_the_diff(fakes):
@@ -472,7 +489,7 @@ async def test_a_failed_read_is_an_error_not_a_missing_file(fakes):
 
 
 async def test_no_folder_for_the_copy_means_a_diff_only_review(fakes, monkeypatch):
-    monkeypatch.setattr(grok_review, "cache_folder", lambda: Path("/proc/no-such/apex-control.git"))
+    monkeypatch.setattr(grok_review, "cache_folder", lambda repo=None: Path("/proc/no-such/apex-control.git"))
     await grok_review.review(39)
     assert "You only get the diff." in fakes.seen["prompt"]
     assert "which saw only the diff." in fakes.comment
@@ -486,7 +503,7 @@ async def test_a_draft_is_reviewed_by_hand_but_not_automatically(fakes):
 
 
 async def test_without_the_code_the_review_is_of_the_diff_only(fakes, monkeypatch):
-    monkeypatch.setattr(grok_review, "REPO_URL", str(fakes.folder / "nowhere"))
+    fakes.origin = fakes.folder / "nowhere"
     await grok_review.review(39)
     assert "You only get the diff." in fakes.seen["prompt"] and "FILE " not in fakes.seen["prompt"]
     assert len(fakes.calls) == 1  # nothing to check against
@@ -604,7 +621,7 @@ async def test_names_that_are_nowhere_are_said_to_be_missing(fakes):
 async def test_definitions_come_before_uses(fakes):
     origin, commit = make_origin({"a/use.py": "from b import thing\nthing()\n",
                                   "b/__init__.py": "x = 1\n\n\ndef thing():\n    pass\n"}, pr=7)
-    grok_review.REPO_URL = str(origin)  # the fakes fixture puts it back
+    fakes.origin = origin
     code = await grok_review.fetch_code(7, commit)
     point = grok_review.parse_points("- **Minor** (likely) `thing`: x")[0][0]
     found = await grok_review.point_code(code, point, ["a/use.py"])

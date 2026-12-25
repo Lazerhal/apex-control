@@ -11,6 +11,7 @@ from sqlalchemy.sql import func
 import enum
 from src.db.base import Base
 from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES, STATUSES as APPROVAL_STATUSES
+from src.grok_rules import LEARN_KINDS as GROK_LEARN_KINDS, LESSON_KINDS as GROK_LESSON_KINDS, LESSON_SOURCES as GROK_LESSON_SOURCES, LESSON_STATUSES as GROK_LESSON_STATUSES, MAX_ABOUT as GROK_MAX_ABOUT, MAX_LESSON as GROK_MAX_LESSON, REPO_PATTERN as GROK_REPO_PATTERN
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
 from src.ledger.rules import KINDS as INCOME_KINDS, SOURCES as INCOME_SOURCES
 from src.machine.power_rules import EVENT_KINDS as POWER_EVENT_KINDS, EVENT_SOURCES as POWER_EVENT_SOURCES, STAGES as POWER_STAGES, UPS_SOURCES
@@ -663,6 +664,68 @@ class ModelRun(Base):
     __table_args__ = (
         CheckConstraint("status IN ('ok', 'failed')", name="ck_model_runs_status"),
         Index("idx_model_runs_project_provider", "project_id", "provider", "created_at"),
+    )
+
+
+class GrokRepo(Base):
+    """A repo whose PRs Grok may review (src/grok_repos.py). Only Hunter adds one: its code goes
+    to xAI. A repo that is not here, or not enabled, is never sent."""
+    __tablename__ = "grok_repos"
+
+    repo = Column(String(140), primary_key=True)  # owner/name
+    project_key = Column(String(5))  # the project its reviews are logged for, if any
+    # A few words on what the code is, for the review's first line ("a Next.js site")
+    about = Column(String(GROK_MAX_ABOUT))
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    added_by = Column(String(100), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(f"repo ~ '{GROK_REPO_PATTERN}'", name="ck_grok_repos_repo"),
+        CheckConstraint(f"project_key IS NULL OR project_key ~ '{PROJECT_KEY_PATTERN}'",
+                        name="ck_grok_repos_project_key"),
+    )
+
+
+class GrokLesson(Base):
+    """One thing Grok checks for in every review of a repo, learned from a bug that got past an
+    earlier review (src/grok_lessons.py). Only approved lessons go into reviews; Hunter approves
+    each one APEX proposes."""
+    __tablename__ = "grok_lessons"
+
+    id = Column(BigInteger, Identity(), primary_key=True)
+    repo = Column(String(140))  # None: every repo
+    text = Column(String(GROK_MAX_LESSON), nullable=False)
+    kind = Column(String(12), nullable=False, default="check", server_default="check")
+    source = Column(String(12), nullable=False)
+    source_url = Column(String(300))  # the PR or finding it was learned from
+    status = Column(String(10), nullable=False, default="proposed", server_default="proposed")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    decided_at = Column(DateTime(timezone=True))
+    decided_by = Column(String(100))
+
+    __table_args__ = (
+        CheckConstraint(f"status IN {sql_list(GROK_LESSON_STATUSES)}", name="ck_grok_lessons_status"),
+        CheckConstraint(f"source IN {sql_list(GROK_LESSON_SOURCES)}", name="ck_grok_lessons_source"),
+        CheckConstraint(f"kind IN {sql_list(GROK_LESSON_KINDS)}", name="ck_grok_lessons_kind"),
+        CheckConstraint(f"repo IS NULL OR repo ~ '{GROK_REPO_PATTERN}'", name="ck_grok_lessons_repo"),
+        Index("idx_grok_lessons_repo_status", "repo", "status"),
+    )
+
+
+class GrokLearnMark(Base):
+    """A merged PR the learning step has looked at for one kind of lesson, so it is looked at
+    once (src/grok_lessons.py)."""
+    __tablename__ = "grok_learn_marks"
+
+    repo = Column(String(140), primary_key=True)
+    pr_number = Column(Integer, primary_key=True)
+    kind = Column(String(12), primary_key=True)
+    lessons = Column(Integer, nullable=False, default=0, server_default="0")  # how many it gave
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(f"kind IN {sql_list(GROK_LEARN_KINDS)}", name="ck_grok_learn_marks_kind"),
     )
 
 

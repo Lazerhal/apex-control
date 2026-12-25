@@ -314,6 +314,7 @@ mode - Machine mode: /mode, or /mode normal, quiet, covert or high
 shutdown - Shut the PC down: you approve, then confirm a code
 reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
+grok - Grok's repos and lessons: /grok, /grok add owner/name, /grok lessons, /grok ok L-n
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
@@ -484,7 +485,8 @@ conversation until `/new`. That needs `HERMES_API_KEY` in APEX's `.env`, the sam
 
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
 runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
-from the Forge worker, `grok.review` and `grok.review_check` from the Grok review. Rows with the
+from the Forge worker, `grok.review` and `grok.review_check` from the Grok review, `grok.learn`
+from Grok's lessons. Rows with the
 routing class `plan` ran on a subscription: `cost_usd` is then what the run would have cost at list
 price, not money spent, so leave them out when you add up spending. A Claude Code or Grok run that
 was stopped early has no tokens or cost; a Forge Lite one has the tokens up to then.
@@ -907,47 +909,109 @@ the newest commit, commits in 7 days, CI, and the open PRs with their CI.
 
 ## Grok review
 
-    .venv/bin/python -m src.grok_review 39            # review PR #39 and post one comment
-    .venv/bin/python -m src.grok_review 39 --dry-run  # print the comment instead
+    .venv/bin/python -m src.grok_review 39                             # PR #39 of apex-control
+    .venv/bin/python -m src.grok_review 39 --dry-run                   # print the comment instead
+    .venv/bin/python -m src.grok_review 12 --repo Lazerhal/voltforge   # a PR of another repo
 
-A second opinion from Grok Build on an open PR of this repo, run by hand or by the `grok-review`
-job (below). It takes a few minutes (a small PR about 4, at most 40). Grok gets the diff (without
-the npm, yarn, pnpm, Poetry and uv lock files) and the whole of each changed file at the PR's latest
-commit, with line numbers: files over 60 KB, and files that don't fit beside the diff in 300,000
-characters, go as diff only, and the comment names them. It labels each point sure, likely or hunch;
-the comment lists sure and likely first and hunches under "To check". Then a second Grok call gets
-each point with the code it names (the lines it cites, and where each name in backticks is defined
-or used in the repo at that commit) and keeps or drops it; dropped points stay in the comment,
-folded, with the reason. If that call fails, nothing is dropped. The code comes from a copy of the
-public repo in `~/.cache/apex/grok-review` (about 20 MB, made the first time, updated each run);
-if it can't be read, Grok gets the diff only and nothing is checked.
+A second opinion from Grok Build on an open PR of a repo on Grok's list (below), run by hand or by
+the `grok-review` job. It takes a few minutes (a small PR about 4, at most 40). Grok gets the diff
+(without the npm, yarn, pnpm, Poetry and uv lock files) and the whole of each changed file at the
+PR's latest commit, with line numbers: files over 60 KB, and files that don't fit beside the diff in
+300,000 characters, go as diff only, and the comment names them. It labels each point sure, likely
+or hunch; the comment lists sure and likely first and hunches under "To check". Then a second Grok
+call gets each point with the code it names (the lines it cites, and where each name in backticks
+is defined or used in the repo at that commit) and keeps or drops it; dropped points stay in the
+comment, folded, with the reason. If that call fails, nothing is dropped. The code comes from a
+copy of the repo in `~/.cache/apex/grok-review/<owner>/<name>.git` (made the first time with the
+`gh` login as git's credential helper, updated each run); if it can't be read, Grok gets the diff
+only and nothing is checked.
 
 Grok has no tools, files, web access, MCP servers or Claude Code settings, and the run is stopped if
 it starts with any. It never edits, pushes, approves or merges. PRs from forks or by anyone but the
-owner and the worker are refused, and so is any run if the repo is no longer public: only this public
-repo's code goes to Grok. It uses the Grok login and the saved `gh` login (or `GH_CONFIG_DIR`, not
-`GH_TOKEN`) of the user who runs it. Each review is a `grok.review` row in model_runs and its check
-a `grok.review_check` row. Run it from the live folder: only there can it log the runs.
+owner and the worker are refused. It uses the Grok login and the saved `gh` login (or
+`GH_CONFIG_DIR`, not `GH_TOKEN`) of the user who runs it. Each review is a `grok.review` row in
+model_runs and its check a `grok.review_check` row, under the repo's project. Run it from the live
+folder: only there can it read Grok's list and log the runs.
 
 Setup, once: install Grok Build and sign in (`grok login`), turn off training on your data
 (`/privacy` in Grok), and install its sandbox: `sudo apt install bubblewrap`.
 
+### Grok's list of repos
+
+Only a repo on the list (the `grok_repos` table) is reviewed: a repo's code goes to xAI, so only
+Hunter adds one. On Dec 24, 2026 he added the private repos too; the migration puts apex-control
+(APX), voltforge (VLF), huntfishdaily (GGD) and project-planner (DCL) on it. To add another:
+
+    /grok add Lazerhal/newrepo NEW a Next.js site        # in Telegram: repo, project key, about
+    .venv/bin/python -m src.grok_repos add Lazerhal/newrepo --project NEW --about "a Next.js site"
+
+The key and the few words on what the code is are optional: the key files its reviews under that
+project, and the words start Grok's prompt ("You are reviewing a pull request of a Next.js site").
+A repo is added only if GitHub shows it to the API's `gh` login. `/grok remove owner/name` (or
+`python -m src.grok_repos remove`) turns it off and keeps its lessons; `/grok` lists the repos.
+Adding, removing and deciding on lessons need Austin's own key (`APEX_OWNER_BOT_KEY`) or the
+dashboard's owner login, never the shared key. If the list can't be read (no database, as outside
+the live folder), a review takes only apex-control, and only while GitHub says it is public.
+
+### What never goes to Grok
+
+`src/grok_guard.py` checks every text before Grok gets it: the diff, the whole files, the code the
+check step shows and what the learning step sends. A file that may hold secrets by its name (`.env`
+and `.env.*` but not `.env.example`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `.netrc`, credentials
+and service account files, `secrets.*`, anything in a `secrets/` folder, Terraform state and
+variables, and the like) is left out of the diff and never read whole, and the check step never
+shows its lines. So is any file whose diff holds a private key. In everything else, anything
+shaped like a key or token (GitHub, GitLab, Slack, xAI, OpenAI and Anthropic, Stripe, AWS, Google,
+npm, PyPI, Hugging Face, SendGrid and Sentry tokens, JWTs, Telegram bot and Cloudflare tunnel
+tokens, passwords in URLs, Slack and Discord webhooks, and `password = "..."`-style assignments
+that are not placeholders) becomes `[redacted]`. The comment names the files left out and those
+something was hidden in, never what. Only known shapes are caught: secrets still belong in `.env`
+and Bitwarden, never in a repo.
+
+### Grok's lessons
+
+A lesson is one check Grok makes in every review of its repo, learned from a bug that got past an
+earlier review, or a false alarm: something it reported that was wrong (on #95 it called
+`Literal[BILLING]` with a tuple broken, which is valid Python), not to report again. The approved
+lessons of the repo (and those for every repo) go into the review's prompt: the checks as a
+numbered checklist, the false alarms as a list not to repeat, the newest 40 of each at most. The
+comment says how many it used.
+
+The `grok-learn` job (`src/grok_lessons.py`) runs at 5:10 each morning. For each repo on the list it
+reads the PRs merged in the last 21 days by the owner or the worker, each once for each kind:
+
+- a fix PR (fix, bug, hotfix, regression, revert, crash or broken in its title, or a fix/ branch):
+  Grok gets its diff and says what check would have caught the bug in review, or that none would;
+- a PR with both a Grok review and CodeRabbit comments: Grok gets both and names the real bugs
+  CodeRabbit found that it missed, at most 3, each as a check for next time.
+
+What it learns is only proposed. `/grok lessons` lists the proposed ones with their refs;
+`/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. `/grok lesson owner/name <check>`
+(or `all` for every repo) adds your own, used at once; `/grok wrong owner/name <what>` adds a
+false alarm the same way. The same lesson in other words is not
+proposed twice: Grok sees the repo's lessons when it learns. At most `GROK_LESSONS_PER_DAY` (default
+10) calls a day go to learning, as `grok.learn` rows in model_runs, apart from the reviews' limit;
+`GROK_LEARN=false` turns it off. By hand: `python -m src.grok_lessons` (proposed), `all`, `add`, `ok`,
+`no`, `wrong` and `learn`.
+
 ### Automatic Grok reviews
 
 The `grok-review` job (`src/grok_auto_review.py`) runs every 15 minutes in the API and reviews
-every PR that needs it, lowest number first: an open PR by the owner or the worker, not a draft,
-not from a fork, whose latest commit has no "Grok review of …" comment from the owner or the worker
-yet. New reviews start only in the first 8 minutes of a run, so it stays inside the job's 75-minute
-limit even if every step of the last review takes as long as it may; the rest wait for the next
-run. A commit is reviewed once it has been the latest for 10
-minutes, so a quick run of pushes gets one review. A failed review is tried once more on a later
-run, and the PRs after it still get theirs; if it fails again, the job fails and the supervisor
-reports it.
+every PR that needs it, repo by repo, lowest number first: an open PR of a repo on Grok's list by
+the owner or the worker, not a draft, not from a fork, whose latest commit has no "Grok review of …"
+comment from the owner or the worker yet. A repo whose PRs can't be read does not stop the others;
+the job fails at the end and names it, so the supervisor reports it. New reviews start only in the
+first 8 minutes of a run, so it stays inside the job's 75-minute limit even if every step of the
+last review takes as long as it may; the rest wait for the next run. A commit is reviewed once it
+has been the latest for 10 minutes, so a quick run of pushes gets one review. A failed review is
+tried once more on a later run, and the PRs after it still get theirs; if it fails again, the job
+fails and the supervisor reports it.
 
-It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 20; 0 turns
-it off too) caps the reviews a day, counted from model_runs since midnight in `APEX_TIMEZONE`, hand
-runs included: past the cap it waits for the next day, and hand runs still work. Restart the API
-after a change. It needs the API's user to have the Grok and `gh` logins above.
+It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 100; 0
+turns it off too) caps the reviews a day across every repo, counted from model_runs since midnight
+in `APEX_TIMEZONE`, hand runs included: past the cap it waits for the next day, and hand runs still
+work. A value in `.env` wins over the default. Restart the API after a change. It needs the API's
+user to have the Grok and `gh` logins above.
 
 ## Local review
 

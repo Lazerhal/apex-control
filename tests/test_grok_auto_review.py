@@ -9,6 +9,7 @@ from tests.test_grok_review import INIT, SHA, pull
 from tests.test_grok_review import fakes  # noqa: F401 (a fixture)
 
 SETTLE = auto.SETTLE_SECONDS
+APX = gr.REPO.lower()
 
 
 class Clock:
@@ -101,7 +102,7 @@ class FakeReview:
     def __init__(self, clock, takes=0, failing=()):
         self.clock, self.takes, self.failing, self.numbers = clock, takes, set(failing), []
 
-    async def __call__(self, number, settled):
+    async def __call__(self, number, settled, repo=gr.REPO, allowed=None):
         self.numbers.append(number)
         self.clock.now += self.takes
         if number in self.failing:
@@ -135,7 +136,7 @@ async def test_the_count_itself_can_take_a_run_past_its_start_window(fakes, monk
         return 0
     monkeypatch.setattr(auto, "reviews_today", slow_count)
     assert len(await run_twice(clock)) == 1
-    assert fake.numbers == [39] and (40, SHA) not in auto._tries  # no try used up
+    assert fake.numbers == [39] and (APX, 40, SHA) not in auto._tries  # no try used up
 
 
 async def test_a_review_that_was_not_logged_still_counts(fakes, monkeypatch, fresh, db):
@@ -175,7 +176,7 @@ async def test_every_pr_given_up_on_is_named(fakes, monkeypatch):
     monkeypatch.setattr(auto, "review", FakeReview(clock, failing={39, 41}))
     assert await run_twice(clock) == []
     clock.now += SETTLE
-    with pytest.raises(ReviewError, match=r"PR #39 .*; PR #41 "):
+    with pytest.raises(ReviewError, match=r"PR #39 .*; Lazerhal/apex-control PR #41 "):
         await auto.review_new_commits(clock)
 
 
@@ -185,7 +186,7 @@ async def test_a_review_always_cut_off_is_given_up_on(fakes, monkeypatch):
     clock = Clock()
     reviewed = []
 
-    async def cut_off(number, settled):
+    async def cut_off(number, settled, **_):
         if number == 39:
             raise asyncio.CancelledError
         reviewed.append(number)
@@ -206,7 +207,7 @@ async def test_a_pr_given_up_on_is_named_when_a_later_step_fails(fakes, monkeypa
     monkeypatch.setattr(auto, "review", FakeReview(clock, failing={39, 40}))
     assert len(await run_twice(clock)) == 1  # 39's and 40's first tries fail, 41 is reviewed
 
-    async def has_review(number, commit):
+    async def has_review(repo, number, commit):
         if number == 40:
             raise ReviewError("gh: 502")
         return False
@@ -287,7 +288,7 @@ async def test_a_commit_with_nothing_to_review_is_skipped_for_good(fakes):
     fakes.github(open=[listed()], diff="diff --git a/package-lock.json b/package-lock.json\n+x\n")
     clock = Clock()
     assert await run_twice(clock) == []  # not a failure: nothing is raised
-    assert (39, SHA) in auto._reviewed and fakes.seen is None
+    assert (APX, 39, SHA) in auto._reviewed and fakes.seen is None
     calls = len(fakes.gh_calls)
     clock.now += SETTLE
     assert await auto.review_new_commits(clock) == []
@@ -298,18 +299,18 @@ async def test_a_new_commit_starts_over(fakes):
     fakes.github(open=[listed(commit="e" * 40)])
     clock = Clock()
     await auto.review_new_commits(clock)
-    assert set(auto._first_seen) == {(39, "e" * 40)}
+    assert set(auto._first_seen) == {(APX, 39, "e" * 40)}
     fakes.github(open=[listed()])
     clock.now += SETTLE
     assert await auto.review_new_commits(clock) == []  # the new commit has to settle first
-    assert set(auto._first_seen) == {(39, SHA)}
+    assert set(auto._first_seen) == {(APX, 39, SHA)}
 
 
 async def test_two_prs_with_one_commit_each_get_a_review(fakes):
     fakes.github(open=[listed(number=39), listed(number=41)])
     clock = Clock()
     assert len(await run_twice(clock)) == 2  # #41 is not taken for done
-    assert {(39, SHA), (41, SHA)} <= auto._reviewed
+    assert {(APX, 39, SHA), (APX, 41, SHA)} <= auto._reviewed
     assert [call[2] for call in fakes.gh_calls if call[:2] == ["pr", "comment"]] == ["39", "41"]
 
 

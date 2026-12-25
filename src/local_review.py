@@ -110,10 +110,9 @@ def build_comment(found: list[str], commit: str, model: str, parts: Parts) -> st
 async def review(number: int, dry_run: bool = False, model: llm.RoutedModel | None = None) -> str:
     """Reviews the PR and posts the comment. Returns the comment's URL, or with dry_run its text."""
     # The same PRs as the Grok review: open, from this repo's own branches, by its own authors. The
-    # diff stays on this PC, so unlike there the repo need not be public
-    visibility = "PUBLIC"
+    # diff stays on this PC, so unlike there the repo need not be on Grok's list
     pr = await read_pr(number)
-    check_pr(pr, visibility)
+    check_pr(pr)
     parts = parts_of(await gh("pr", "diff", str(number), "-R", REPO))
     # The diff must be the commit the comment names
     if (await read_pr(number))["headRefOid"] != pr["headRefOid"]:
@@ -138,7 +137,7 @@ async def review(number: int, dry_run: bool = False, model: llm.RoutedModel | No
     comment = build_comment(found, pr["headRefOid"], model.model, parts)
     # The PR may be closed by now, or have new commits
     now = await read_pr(number)
-    check_pr(now, visibility)
+    check_pr(now)
     if now["headRefOid"] != pr["headRefOid"]:
         comment += f"\n\nNot reviewed: newer commits, up to {now['headRefOid'][:7]}"
     if dry_run:
