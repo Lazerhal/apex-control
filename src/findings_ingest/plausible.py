@@ -205,8 +205,10 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
         try:
             found.drafts.extend(await read_site(client, base_url, settings.plausible_key,
                                                 project_key, site, today))
-            found.read += 1
         except SourceError as e:
             logger.warning("Findings ingestor: %s", e)
             found.errors.append(str(e))
+            continue
+        found.read += 1
+        found.covered.append((project_key, f"plausible {site} "))
     return found

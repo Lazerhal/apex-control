@@ -1,15 +1,20 @@
 """Reads Sentry: the unresolved issues of each project in SENTRY_PROJECTS that had events in the
 last 24 hours, each as one bug-fix finding.
 
-One GET per Sentry project: /api/0/organizations/{org}/issues/ with project={slug},
-query=is:unresolved, statsPeriod=24h, sort=freq and limit=SENTRY_ISSUES. It needs a token that
-can read issues and events (event:read), and nothing else.
+One GET per Sentry project: /api/0/projects/{org}/{project}/issues/ with
+query="is:unresolved lastSeen:-24h", statsPeriod=24h, sort=freq and limit=SENTRY_ISSUES. That is
+the endpoint that takes the project by its slug with nothing but event:read (Sentry calls it
+deprecated in favour of the organization's issues, which wants the project's numeric id and so
+one more scope to look it up). The token needs event:read and nothing else.
 
-How a finding is ranked (rank() below), from the issue's last 24 hours:
+Events in the last 24 hours come from the issue's 24h stats only. Sentry's userCount is not
+limited to that window, so users count towards the rank only for an issue first seen in the last
+24 hours, when all of them are. How a finding is ranked (rank() below):
 
-- critical: a fatal error (a crash), or at least CRITICAL_EVENTS events or CRITICAL_USERS users
+- critical: a fatal error (a crash), or at least CRITICAL_EVENTS events in 24 hours, or a new
+  issue with at least CRITICAL_USERS users
 - high: Sentry says it is escalating or regressed (came back after it was resolved), or it is new
-  today with at least NEW_EVENTS events, or at least HIGH_EVENTS events or HIGH_USERS users
+  with at least NEW_EVENTS events or HIGH_USERS users, or at least HIGH_EVENTS events in 24 hours
 - medium: any other error, and an unhandled exception at any level
 - low: a handled warning, info or debug message
 """
@@ -27,8 +32,9 @@ from src.findings_ingest.sources import (
 logger = logging.getLogger(__name__)
 
 WINDOW = "24h"
-# The issues read per Sentry project, most events first
-SENTRY_ISSUES = 25
+# The issues read per Sentry project, most events first. A project with this many is "partly
+# read": an open finding whose issue is not among them may still be happening
+SENTRY_ISSUES = 100
 CRITICAL_EVENTS = 1000
 CRITICAL_USERS = 100
 HIGH_EVENTS = 100
@@ -50,27 +56,30 @@ def when(value) -> datetime | None:
 
 
 def events_in_window(issue: dict) -> int | None:
-    """The issue's events in the last 24 hours: the sum of its stats for the window, else the
-    count Sentry gives for the period asked."""
+    """The issue's events in the last 24 hours: the sum of its 24h stats. None when they are
+    missing or not counts: the issue's other counts are not for that window."""
     stats = issue.get("stats")
     points = stats.get(WINDOW) if isinstance(stats, dict) else None
-    if isinstance(points, list) and points:
-        total = 0
-        for point in points:
-            if not isinstance(point, list) or len(point) != 2 or count(point[1]) is None:
-                break
-            total += point[1]
-        else:
-            return total
-    return count(issue.get("count"))
+    if not isinstance(points, list):
+        return None
+    total = 0
+    for point in points:
+        n = count(point[1]) if isinstance(point, list) and len(point) == 2 else None
+        if n is None:
+            return None
+        total += n
+    return total
 
 
 def rank(level: str, events: int, users: int, substatus: str | None, is_new: bool,
          unhandled: bool) -> str:
-    if (level == "fatal" and events) or events >= CRITICAL_EVENTS or users >= CRITICAL_USERS:
+    """users counts only for a new issue: otherwise Sentry's count reaches past the 24 hours."""
+    recent_users = users if is_new else 0
+    if (level == "fatal" and events) or events >= CRITICAL_EVENTS \
+            or recent_users >= CRITICAL_USERS:
         return "critical"
     if substatus in ("escalating", "regressed") or (is_new and events >= NEW_EVENTS) \
-            or events >= HIGH_EVENTS or users >= HIGH_USERS:
+            or events >= HIGH_EVENTS or recent_users >= HIGH_USERS:
         return "high"
     if level in ("fatal", "error") or unhandled:
         return "medium"
@@ -117,7 +126,7 @@ def draft(project_key: str, org: str, slug: str, issue, base_url: str,
     lifetime = issue.get("lifetime") if isinstance(issue.get("lifetime"), dict) else {}
     total = count(lifetime.get("count"))
 
-    who = f" for {plural(users, 'user')}" if users else ""
+    who = f" for {plural(users, 'user')}" if users and is_new else ""
     rationale = (f"Sentry counted {plural(events, 'event')}{who} of this {level} in the last 24 "
                  f"hours ({slug}).")
     if substatus == "regressed":
@@ -134,7 +143,8 @@ def draft(project_key: str, org: str, slug: str, issue, base_url: str,
         events_line += f" ({total:,} in all)"
     signals.append(events_line)
     if users:
-        signals.append(f"Users affected in the last 24 hours: {users:,}")
+        signals.append(f"Users affected: {users:,}"
+                       + (" (all in the last 24 hours)" if is_new else " (Sentry's count, not only today)"))
     if first_seen and last_seen:
         signals.append(f"First seen {first_seen:%Y-%m-%d %H:%M} UTC, "
                        f"last seen {last_seen:%Y-%m-%d %H:%M} UTC")
@@ -142,23 +152,25 @@ def draft(project_key: str, org: str, slug: str, issue, base_url: str,
         signals.append(f"Where: {culprit}")
     signals.append(issue_link(base_url, org, issue_id))
     return Draft(
-        source="sentry", project_key=project_key, ref=f"sentry {org}/{issue_id}",
+        source="sentry", project_key=project_key, ref=f"sentry {org}/{slug}/{issue_id}",
         type="bug-fix", severity=severity,
         title=clean(f"Sentry: {title}", MAX_TITLE),
         rationale=rationale, signals=signals,
         suggested_action=("Open the issue in Sentry, find the cause from its stack trace and "
                           "fix it in a PR. Then resolve it in Sentry and mark this finding done."),
-        expected_benefit=(f"Stops an error that reached {plural(users, 'user')} in a day."
+        expected_benefit=(f"Stops an error that has reached {plural(users, 'user')}."
                           if users else "Stops an error that keeps happening."),
         seen_again_at=last_seen, regressed=substatus == "regressed")
 
 
 async def read_project(client: httpx.AsyncClient, base_url: str, token: str, project_key: str,
-                       org: str, slug: str, now: datetime) -> list[Draft]:
+                       org: str, slug: str, now: datetime) -> tuple[list[Draft], bool]:
+    """The project's findings, and whether every issue it had in the window was read (fewer
+    than SENTRY_ISSUES came back)."""
     name = f"Sentry ({org}/{slug})"
     answer = await call_json(
-        client, name, "GET", f"{base_url}/api/0/organizations/{quote(org)}/issues/", token,
-        params={"project": slug, "query": "is:unresolved", "statsPeriod": WINDOW,
+        client, name, "GET", f"{base_url}/api/0/projects/{quote(org)}/{quote(slug)}/issues/", token,
+        params={"query": f"is:unresolved lastSeen:-{WINDOW}", "statsPeriod": WINDOW,
                 "sort": "freq", "limit": SENTRY_ISSUES},
         statuses={400: "Sentry did not take the query; check the project in SENTRY_PROJECTS",
                   404: "no such organization or project, or the token can't see it"})
@@ -166,10 +178,22 @@ async def read_project(client: httpx.AsyncClient, base_url: str, token: str, pro
         raise SourceError(f"{name}'s answer was not a list of issues")
     drafts = []
     for issue in answer:
-        found = draft(project_key, org, slug, issue, base_url, now)
+        try:
+            found = draft(project_key, org, slug, issue, base_url, now)
+        except (AttributeError, TypeError, KeyError, IndexError, ValueError, OverflowError):
+            # One issue in another shape than Sentry documents: that issue, not the project.
+            # The traceback goes to the log, so a bug here doesn't hide as Sentry's
+            logger.warning("Findings ingestor: %s: an issue in an unexpected shape", name,
+                           exc_info=True)
+            continue
         if found:
             drafts.append(found)
-    return drafts
+    return drafts, len(answer) < SENTRY_ISSUES
+
+
+def scope(org: str, slug: str) -> str:
+    """The start of the ref of every finding of one Sentry project."""
+    return f"sentry {org}/{slug}/"
 
 
 async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
@@ -182,10 +206,14 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
     base_url = settings.sentry_url.rstrip("/")
     for project_key, org, slug in settings.sentry_project_list:
         try:
-            found.drafts.extend(await read_project(client, base_url, settings.sentry_token,
-                                                   project_key, org, slug, now))
-            found.read += 1
+            drafts, whole = await read_project(client, base_url, settings.sentry_token,
+                                               project_key, org, slug, now)
         except SourceError as e:
             logger.warning("Findings ingestor: %s", e)
             found.errors.append(str(e))
+            continue
+        found.drafts.extend(drafts)
+        found.read += 1
+        if whole:
+            found.covered.append((project_key, scope(org, slug)))
     return found

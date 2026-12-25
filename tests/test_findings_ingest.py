@@ -52,7 +52,7 @@ class World:
     def answer(self, request: httpx.Request) -> httpx.Response:
         self.calls.append(request)
         if request.url.host == "sentry.io":
-            slug = request.url.params["project"]
+            slug = request.url.path.split("/")[5]
             status = self.sentry_status.get(slug, 200)
             if status != 200:
                 return httpx.Response(status, json={"detail": "secret detail " + SENTRY_TOKEN})
@@ -93,8 +93,9 @@ async def ingest(session, world, now=NOW, **values):
         return await run.ingest(session, settings(**values), client=client, now=now)
 
 
-SENTRY = {"sentry_token": SENTRY_TOKEN,
-          "sentry_projects": "GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend"}
+SENTRY = {"sentry_token": SENTRY_TOKEN, "sentry_projects": "GGD=hal-builds/geargamedaily"}
+SENTRY_BOTH = {"sentry_token": SENTRY_TOKEN,
+               "sentry_projects": "GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend"}
 PLAUSIBLE = {"plausible_url": "https://plausible.example.com", "plausible_key": PLAUSIBLE_KEY,
              "plausible_sites": "GGD=geargamedaily.com"}
 
@@ -110,13 +111,16 @@ async def findings(session):
 @pytest.mark.parametrize("args, expected", [
     (("fatal", 1, 1, None, False, True), "critical"),
     (("error", 1000, 0, None, False, False), "critical"),
-    (("error", 5, 100, None, False, False), "critical"),
+    (("error", 5, 100, None, True, False), "critical"),
+    # Sentry's user count reaches past the 24 hours: it ranks only a new issue
+    (("error", 5, 100, None, False, False), "medium"),
+    (("error", 5, 20, None, True, False), "high"),
     (("error", 5, 1, "regressed", False, False), "high"),
     (("error", 5, 1, "escalating", False, False), "high"),
     (("error", 10, 1, None, True, False), "high"),
     (("error", 9, 1, None, True, False), "medium"),
     (("error", 100, 0, None, False, False), "high"),
-    (("error", 5, 20, None, False, False), "high"),
+    (("error", 5, 20, None, False, False), "medium"),
     (("error", 5, 2, "ongoing", False, False), "medium"),
     (("warning", 5, 2, None, False, True), "medium"),
     (("warning", 5, 2, None, False, False), "low"),
@@ -128,13 +132,18 @@ def test_sentry_rank(args, expected):
 
 def test_sentry_draft_reads_the_issue_and_builds_its_own_link():
     d = sentry.draft("GGD", "hal-builds", "geargamedaily", issue(), "https://sentry.io", NOW)
-    assert d.ref == "sentry hal-builds/4001" and d.type == "bug-fix" and d.severity == "medium"
+    assert d.ref == "sentry hal-builds/geargamedaily/4001" and d.type == "bug-fix" and d.severity == "medium"
     assert d.title == "Sentry: TypeError: x is undefined"
-    assert "12 events for 3 users" in d.rationale
+    assert "Sentry counted 12 events of this error" in d.rationale  # users are not all today's
+    assert "Users affected: 3 (Sentry's count, not only today)" in d.signals
     assert "Events in the last 24 hours: 12 (120 in all)" in d.signals
     assert "https://hal-builds.sentry.io/issues/4001/" in d.signals
     assert not any("elsewhere.example" in s for s in d.signals)  # never the answer's link
-    assert d.all_signals()[-1] == REF_PREFIX + "sentry hal-builds/4001"
+    assert d.all_signals()[-1] == REF_PREFIX + "sentry hal-builds/geargamedaily/4001"
+    new = sentry.draft("GGD", "hal-builds", "geargamedaily", issue(
+        first_seen="2026-12-24T09:00:00Z"), "https://sentry.io", NOW)
+    assert "12 events for 3 users" in new.rationale
+    assert "Users affected: 3 (all in the last 24 hours)" in new.signals
     # Self-hosted Sentry gets its own address
     d = sentry.draft("GGD", "acme", "web", issue(), "https://sentry.acme.test", NOW)
     assert "https://sentry.acme.test/organizations/acme/issues/4001/" in d.signals
@@ -146,6 +155,17 @@ def test_sentry_draft_skips_quiet_and_odd_issues():
     assert sentry.draft("GGD", "o", "p", quiet, "https://sentry.io", NOW) is None
     assert sentry.draft("GGD", "o", "p", {**issue(), "id": "../1"}, "https://sentry.io", NOW) is None
     assert sentry.draft("GGD", "o", "p", "not an issue", "https://sentry.io", NOW) is None
+    # Without 24h stats there is no count for the window: the issue's own count is not one
+    assert sentry.draft("GGD", "o", "p", {**issue(), "stats": {}}, "https://sentry.io", NOW) is None
+    bad = issue()
+    bad["stats"] = {"24h": [[1, 5], [2, "x"]]}
+    assert sentry.draft("GGD", "o", "p", bad, "https://sentry.io", NOW) is None
+
+
+def test_sentry_counts_sent_as_text_add_up():
+    text = issue()
+    text["stats"] = {"24h": [[1, "7"], [2, "5"]]}
+    assert sentry.events_in_window(text) == 12
 
 
 def test_sentry_draft_says_why_it_is_urgent():
@@ -163,12 +183,38 @@ def test_sentry_draft_says_why_it_is_urgent():
 async def test_sentry_read_asks_for_unresolved_issues_of_the_last_day():
     world = World({"geargamedaily": [issue()]})
     async with world.client() as client:
-        found = await sentry.read(client, settings(**SENTRY), NOW)
+        found = await sentry.read(client, settings(**SENTRY_BOTH), NOW)
     assert found.read == 2 and not found.errors and len(found.drafts) == 1
+    assert found.covered == [("GGD", "sentry hal-builds/geargamedaily/"),
+                             ("DCL", "sentry hal-builds/diycutlist-backend/")]
+
+
+async def test_sentry_odd_issue_is_skipped_not_the_project(monkeypatch):
+    real = sentry.draft
+
+    def draft(key, org, slug, issue, *rest):
+        if issue["id"] == "4002":
+            raise TypeError("an answer in another shape")
+        return real(key, org, slug, issue, *rest)
+    monkeypatch.setattr(sentry, "draft", draft)
+    world = World({"geargamedaily": [issue("4001"), issue("4002")]})
+    async with world.client() as client:
+        found = await sentry.read(client, settings(**SENTRY), NOW)
+    assert [d.ref for d in found.drafts] == ["sentry hal-builds/geargamedaily/4001"]
+    assert not found.errors
+
+
+async def test_sentry_project_with_a_full_page_is_not_read_whole(monkeypatch):
+    monkeypatch.setattr(sentry, "SENTRY_ISSUES", 2)
+    world = World({"geargamedaily": [issue("4001"), issue("4002")]})
+    async with world.client() as client:
+        found = await sentry.read(client, settings(**SENTRY), NOW)
+    assert ("GGD", "sentry hal-builds/geargamedaily/") not in found.covered
     first = world.calls[0]
     assert first.method == "GET"
-    assert first.url.path == "/api/0/organizations/hal-builds/issues/"
-    assert first.url.params["query"] == "is:unresolved"
+    # The project by its slug in the path: the organization's endpoint wants its numeric id
+    assert first.url.path == "/api/0/projects/hal-builds/geargamedaily/issues/"
+    assert first.url.params["query"] == "is:unresolved lastSeen:-24h"
     assert first.url.params["statsPeriod"] == "24h"
     assert first.headers["authorization"] == f"Bearer {SENTRY_TOKEN}"
 
@@ -176,7 +222,7 @@ async def test_sentry_read_asks_for_unresolved_issues_of_the_last_day():
 async def test_sentry_read_failure_is_one_project_and_never_quotes_the_answer():
     world = World({"diycutlist-backend": [issue("5001")]}, sentry_status={"geargamedaily": 404})
     async with world.client() as client:
-        found = await sentry.read(client, settings(**SENTRY), NOW)
+        found = await sentry.read(client, settings(**SENTRY_BOTH), NOW)
     assert found.read == 1 and [d.project_key for d in found.drafts] == ["DCL"]
     [error] = found.errors
     assert "hal-builds/geargamedaily" in error and "404" in error
@@ -297,8 +343,8 @@ async def test_hunters_marks_are_kept(client, session):
     await ingest(session, world, **SENTRY)
     first, second = sorted(await findings(session), key=lambda r: r.title + r.rationale)
     ids = {r.supporting_signals[-1]: r.id for r in (first, second)}
-    rejected = ids[REF_PREFIX + "sentry hal-builds/4001"]
-    accepted = ids[REF_PREFIX + "sentry hal-builds/4002"]
+    rejected = ids[REF_PREFIX + "sentry hal-builds/geargamedaily/4001"]
+    accepted = ids[REF_PREFIX + "sentry hal-builds/geargamedaily/4002"]
     assert (await client.patch(f"/api/findings/{rejected}", json={"status": "rejected"})).status_code == 200
     assert (await client.patch(f"/api/findings/{accepted}", json={"status": "accepted"})).status_code == 200
     world.sentry_issues["geargamedaily"] = [issue("4001", events=5000), issue("4002", events=5000)]
@@ -359,8 +405,9 @@ async def test_plausible_finding_of_an_earlier_week_is_updated_not_doubled(clien
 
 async def test_unknown_project_key_fails_the_run_but_saves_the_rest(client, session):
     await new_project(client, "GearGame Daily", "GGD")
-    world = World({"geargamedaily": [issue("4001")], "diycutlist-backend": [issue("5001")]})
-    counts = await ingest(session, world, **SENTRY)
+    # DCL's Sentry project has no issues today: its missing project is still reported
+    world = World({"geargamedaily": [issue("4001")]})
+    counts = await ingest(session, world, **SENTRY_BOTH)
     assert counts["made"] == 1 and counts["unknown_projects"] == ["DCL"]
     assert counts["errors"] == ["no live project with the key DCL (SENTRY_PROJECTS or "
                                 "PLAUSIBLE_SITES)"]
@@ -377,6 +424,53 @@ async def test_new_finding_is_an_event(client, session):
     assert res.status_code == 200, res.text
     assert any(e["payload"]["source"] == "sentry" and e["module"] == "sentinel"
                for e in res.json())
+
+
+async def test_stopped_error_is_marked_quiet_and_wakes_up_again(client, session):
+    await new_project(client, "GearGame Daily", "GGD")
+    world = World({"geargamedaily": [issue("4001", events=150), issue("4002")]})
+    await ingest(session, world, **SENTRY)
+    # 4001 has stopped: the project was read whole and it is not there
+    world.sentry_issues["geargamedaily"] = [issue("4002")]
+    counts = await ingest(session, world, now=NOW + timedelta(hours=1), **SENTRY)
+    assert counts["quieted"] == 1
+    rows = {r.supporting_signals[-1]: r for r in await findings(session)}
+    stopped = rows[REF_PREFIX + "sentry hal-builds/geargamedaily/4001"]
+    assert stopped.severity == "low" and stopped.status == "new"
+    assert stopped.rationale.startswith("No events in the last 24 hours at the last read")
+    assert "Quiet at the last read (2026-12-24 19:00 UTC)" in stopped.supporting_signals
+    # Marked once, not again each run
+    counts = await ingest(session, world, now=NOW + timedelta(hours=2), **SENTRY)
+    assert counts["quieted"] == 0
+    # It starts again: the draft brings it all back
+    world.sentry_issues["geargamedaily"] = [issue("4001", events=150), issue("4002")]
+    await ingest(session, world, now=NOW + timedelta(hours=3), **SENTRY)
+    rows = {r.supporting_signals[-1]: r for r in await findings(session)}
+    back = rows[REF_PREFIX + "sentry hal-builds/geargamedaily/4001"]
+    assert back.severity == "high" and not any(s.startswith("Quiet") for s in back.supporting_signals)
+
+
+async def test_nothing_is_marked_quiet_when_the_read_failed_or_was_partial(client, session, monkeypatch):
+    await new_project(client, "GearGame Daily", "GGD")
+    world = World({"geargamedaily": [issue("4001"), issue("4002")]})
+    await ingest(session, world, **SENTRY)
+    world.sentry_status["geargamedaily"] = 500
+    assert (await ingest(session, world, **SENTRY))["quieted"] == 0
+    world.sentry_status.clear()
+    monkeypatch.setattr(sentry, "SENTRY_ISSUES", 1)
+    world.sentry_issues["geargamedaily"] = [issue("4002")]
+    assert (await ingest(session, world, **SENTRY))["quieted"] == 0
+
+
+async def test_recovered_traffic_is_marked_quiet(client, session):
+    await new_project(client, "GearGame Daily", "GGD")
+    world = World(weeks={"geargamedaily.com": (week(100), week(200))})
+    await ingest(session, world, **PLAUSIBLE)
+    world.weeks["geargamedaily.com"] = (week(190), week(200))
+    counts = await ingest(session, world, now=NOW + timedelta(hours=1), **PLAUSIBLE)
+    assert counts["quieted"] == 1
+    [row] = await findings(session)
+    assert row.severity == "low" and row.rationale.startswith("Back within the usual range")
 
 
 # ── The job ───────────────────────────────────────────────────────

@@ -24,8 +24,10 @@ def is_set_up(settings) -> bool:
 
 
 async def read_all(settings, client: httpx.AsyncClient | None = None,
-                   now: datetime | None = None) -> tuple[list[Draft], dict, list[str]]:
-    """Every finding both sources give, how many projects and sites each read, and what failed."""
+                   now: datetime | None = None
+                   ) -> tuple[list[Draft], dict, list[str], list[tuple[str, str]]]:
+    """Every finding both sources give, how many projects and sites each read, what failed, and
+    what was read whole (store.save's covered)."""
     now = now or datetime.now(timezone.utc)
     own = client is None
     client = client or httpx.AsyncClient(follow_redirects=False)
@@ -37,14 +39,15 @@ async def read_all(settings, client: httpx.AsyncClient | None = None,
             await client.aclose()
     drafts = [d for read in found.values() for d in read.drafts]
     errors = [e for read in found.values() for e in read.errors]
-    return drafts, {name: read.read for name, read in found.items()}, errors
+    covered = [c for read in found.values() for c in read.covered]
+    return drafts, {name: read.read for name, read in found.items()}, errors, covered
 
 
 async def ingest(db, settings=None, client: httpx.AsyncClient | None = None,
                  now: datetime | None = None) -> dict:
     settings = settings or get_settings()
-    drafts, read, errors = await read_all(settings, client, now)
-    counts = await save(db, drafts, now)
+    drafts, read, errors, covered = await read_all(settings, client, now)
+    counts = await save(db, drafts, now, covered)
     if counts["unknown_projects"]:
         errors.append("no live project with the key " + ", ".join(counts["unknown_projects"])
                       + " (SENTRY_PROJECTS or PLAUSIBLE_SITES)")
@@ -84,7 +87,7 @@ async def _main(argv=None) -> None:
     if not is_set_up(settings):
         return
     if args.dry_run:
-        drafts, read, errors = await read_all(settings)
+        drafts, read, errors, _ = await read_all(settings)
         print(f"Read {read['sentry']} Sentry project(s) and {read['plausible']} Plausible site(s).")
         for d in drafts:
             print(f"  {d.project_key} {d.severity:<8} {d.type:<19} {d.title}")
@@ -97,6 +100,7 @@ async def _main(argv=None) -> None:
         print(f"Read {read['sentry']} Sentry project(s) and {read['plausible']} Plausible site(s): "
               f"{counts['made']} finding(s) made, {counts['updated']} updated, "
               f"{counts['reopened']} reopened, {counts['unchanged']} unchanged, "
+              f"{counts['quieted']} marked quiet, "
               f"{counts['left']} left as Hunter marked them.")
     for error in errors:
         print(f"Failed: {error}")

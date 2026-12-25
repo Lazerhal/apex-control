@@ -52,6 +52,9 @@ class SourceRead:
     drafts: list[Draft] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     read: int = 0  # Sentry projects or Plausible sites read
+    # (project key, ref start) of each Sentry project or Plausible site read whole: an open
+    # finding there with no draft this run has stopped (store.py marks it quiet)
+    covered: list[tuple[str, str]] = field(default_factory=list)
 
 
 class SourceError(Exception):

@@ -9,6 +9,11 @@ The next run finds the finding by it, so each issue (or site, kind and week) has
 - rejected: left alone for good
 - done: left alone, except a Sentry issue that came back after Hunter marked it done (events
   REOPEN_AFTER past that, or Sentry calls it regressed): it is new again, saying so
+
+An open finding of a Sentry project or Plausible site that was read whole this run, with no draft
+for it, has stopped: no events in the last 24 hours (or resolved in Sentry), or traffic back in
+the usual range. It is marked quiet, once: severity low, its rationale and a signal saying so,
+status unchanged. If it starts again, the next draft brings it all up to date.
 """
 import logging
 from collections import defaultdict
@@ -27,6 +32,11 @@ logger = logging.getLogger(__name__)
 REOPEN_AFTER = timedelta(hours=24)
 OPEN = ("new", "reviewed", "accepted", "in-progress")
 CAME_BACK = " It came back after this finding was marked done."
+QUIET_SIGNAL = "Quiet at the last read"
+QUIET_RATIONALE = {
+    "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
+    "plausible": "Back within the usual range at the last read. Before: ",
+}
 
 
 def ref_of(signals) -> str | None:
@@ -59,14 +69,31 @@ def fill(finding: Recommendation, draft: Draft, rationale: str | None = None) ->
     return changed
 
 
-async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None) -> dict:
-    """Makes and updates findings from the drafts, in one commit. Returns the counts: made,
-    updated, reopened, unchanged, left (rejected or done) and unknown_projects (keys with no
-    live project, which get nothing)."""
+def quiet(finding: Recommendation, now: datetime) -> bool:
+    """Marks a finding whose source has stopped. False when it is already marked."""
+    signals = list(finding.supporting_signals or [])
+    if any(isinstance(s, str) and s.startswith(QUIET_SIGNAL) for s in signals):
+        return False
+    source = (ref_of(signals) or "").split(" ", 1)[0]
+    ref = [s for s in signals if isinstance(s, str) and s.startswith(REF_PREFIX)]
+    rest = [s for s in signals if s not in ref]
+    finding.supporting_signals = [*rest, f"{QUIET_SIGNAL} ({now:%Y-%m-%d %H:%M} UTC)", *ref]
+    finding.rationale = QUIET_RATIONALE.get(source, "Stopped at the last read. Before: ") \
+        + (finding.rationale or "")
+    finding.severity = "low"
+    return True
+
+
+async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
+               covered: list[tuple[str, str]] = ()) -> dict:
+    """Makes and updates findings from the drafts, in one commit; covered lists the (project
+    key, ref start) of each source read whole, whose open findings with no draft are marked
+    quiet. Returns the counts: made, updated, reopened, unchanged, quieted, left (rejected or
+    done) and unknown_projects (keys with no live project, which get nothing)."""
     now = now or datetime.now(timezone.utc)
-    counts = {"made": 0, "updated": 0, "reopened": 0, "unchanged": 0, "left": 0}
+    counts = {"made": 0, "updated": 0, "reopened": 0, "unchanged": 0, "quieted": 0, "left": 0}
     unknown: set[str] = set()
-    keys = {d.project_key.upper() for d in drafts}
+    keys = {d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}
     projects = {}
     if keys:
         rows = (await db.execute(select(Project.key, Project.id).where(
@@ -88,7 +115,7 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
                 by_ref.setdefault((finding.project_id, ref), finding)
                 by_project[finding.project_id].append(finding)
 
-    made, reopened, seen = [], [], set()
+    made, reopened, seen, touched = [], [], set(), set()
     for draft in drafts:
         project_id = projects.get(draft.project_key.upper())
         if project_id is None:
@@ -104,10 +131,13 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
                             if (f.status in OPEN or f.status is None)
                             and (ref_of(f.supporting_signals) or "").startswith(draft.family)),
                            None)
+        if finding is not None:
+            touched.add(id(finding))
         if finding is None:
             finding = Recommendation(project_id=project_id, generated_at=now, status="new")
             fill(finding, draft)
             db.add(finding)
+            touched.add(id(finding))
             by_ref[(project_id, draft.ref)] = finding
             by_project[project_id].insert(0, finding)
             made.append((finding, draft))
@@ -128,6 +158,16 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
             counts["updated"] += 1
         else:
             counts["unchanged"] += 1
+
+    for key, start in covered:
+        project_id = projects.get(key.upper())
+        if project_id is None:
+            unknown.add(key)
+        for finding in by_project.get(project_id, []) if project_id else []:
+            if id(finding) in touched or not (finding.status in OPEN or finding.status is None):
+                continue
+            if (ref_of(finding.supporting_signals) or "").startswith(start) and quiet(finding, now):
+                counts["quieted"] += 1
     await db.commit()
 
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):

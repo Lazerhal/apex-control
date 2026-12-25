@@ -914,19 +914,24 @@ Findings page, `/recommend`, the Reports page and `/weekly` already show. It onl
 source stays off, and nothing fails, until its settings are all there; then the other still runs.
 
 **Sentry.** For each `KEY=org/project` in `SENTRY_PROJECTS` (a key may repeat: DCL has a backend
-and a frontend project), one `GET /api/0/organizations/{org}/issues/` with `project`,
-`query=is:unresolved`, `statsPeriod=24h` and `sort=freq`, 25 issues at most. Each unresolved issue
-with events in the last 24 hours is one `bug-fix` finding, ranked from those 24 hours:
+and a frontend project), one `GET /api/0/projects/{org}/{project}/issues/` with
+`query=is:unresolved lastSeen:-24h`, `statsPeriod=24h` and `sort=freq`, 100 issues at most. That
+endpoint takes the project's slug with only `event:read` (Sentry lists it as deprecated beside the
+organization's issues, which wants the project's numeric id). Each issue with events in its 24h
+stats is one `bug-fix` finding. Sentry's user count is not limited to the 24 hours, so it ranks
+only an issue first seen today:
 
 | Severity | When |
 | --- | --- |
-| critical | a fatal error (a crash), or 1,000+ events, or 100+ users |
-| high | Sentry says escalating or regressed, or new today with 10+ events, or 100+ events, or 20+ users |
+| critical | a fatal error (a crash), or 1,000+ events in 24 hours, or a new issue with 100+ users |
+| high | Sentry says escalating or regressed, or new today with 10+ events or 20+ users, or 100+ events in 24 hours |
 | medium | any other error, and an unhandled exception at any level |
 | low | a handled warning, info or debug message |
 
-The finding says how many events and users, the level, Sentry's own status, where it happened,
-and a link to the issue (made from the org and the issue's id, never taken from Sentry's answer).
+The finding says how many events in 24 hours and users (all-time unless the issue is new), the
+level, Sentry's own status, where it happened, and a link to the issue (made from the org and the
+issue's id, never taken from Sentry's answer). An issue in another shape than Sentry documents is
+skipped and logged; the rest of the project is still read.
 
 **Plausible.** For each `KEY=domain` in `PLAUSIBLE_SITES`, Stats API v2 (`POST /api/v2/query` at
 `PLAUSIBLE_URL`; Plausible CE 2.1 or newer) for the last 7 whole days, up to yesterday in
@@ -945,13 +950,17 @@ The finding gives both weeks' visitors, pageviews, bounce rate and visit length,
 top sources (one more query, only when there is a finding).
 
 **One finding each.** A finding's last supporting signal is its source (`Source: sentry
-hal-builds/123`, `Source: plausible geargamedaily.com visitors 2026-W52`), and later runs find it by
+hal-builds/geargamedaily/123`, `Source: plausible geargamedaily.com visitors 2026-W52`), and later runs find it by
 that, so nothing is made twice. An open finding (new, reviewed, accepted, in progress) gets its
 severity and numbers brought up to date, and keeps its status. A rejected one is never touched
 again. A done one stays done, unless it is a Sentry issue still happening 24 hours after it was
 marked done (or one Sentry calls regressed): then it is new again, and says it came back. A
 Plausible finding is kept for its ISO week; a visitors finding still open from an earlier week is
-updated rather than made again. A new or reopened finding is a `finding.created` or
+updated rather than made again. When a Sentry project or Plausible site was read whole (for
+Sentry, fewer than 100 issues came back) and an open finding of it got nothing this run, it has
+stopped (no events in 24 hours or resolved in Sentry, or traffic back in range): it is marked
+quiet once (severity low, "Quiet at the last read" with the time, its rationale says so) and keeps
+its status; if it starts again, the next run brings it all back. A new or reopened finding is a `finding.created` or
 `finding.reopened` event (module sentinel).
 
 **Failures.** A Sentry project or Plausible site that can't be read (wrong name, refused token,
