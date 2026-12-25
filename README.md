@@ -26,7 +26,8 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors and Plausible traffic into findings
-- `src/ledger/` — Ledger: income from Stripe and Gumroad, read only, next to costs
+- `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
+  project's costs, dependencies and status
 
 ## Scout
 
@@ -548,6 +549,55 @@ The keys go into Bitwarden first, then into `.env`, then restart the API. Check 
 ```sh
 .venv/bin/python -m src.ledger check
 .venv/bin/python -m src.ledger sync
+```
+
+## Costs, dependencies and statuses (Ledger)
+
+Ledger's register keeps every vendor, subscription and service the projects depend on once
+(`ledger_vendors`), and which projects use each one (`ledger_dependencies`): what for, how much
+they need it (critical, important, optional), whether they use it now or only plan to, and their
+share of its cost. A vendor no project uses, or the part of one that no project's share takes,
+is shared. `GET /api/ledger` and the Ledger section at the bottom of the Costs page show, for
+every live project:
+
+- **Status:** its stage and status note, and a money status worked out from the figures:
+  values missing, costs nothing, costs but no income yet, pays for itself, or costs more than
+  it earns. The docs' `cost_efficiency_flag` is shown as it is; Oracle sets it later.
+- **Dependencies:** each vendor it uses or plans to, with its share of the monthly cost.
+- **Costs:** its share of the register's vendors a month, its docs' cost items and services
+  that no vendor it uses now covers (matched by name, so nothing is counted twice; a docs
+  figure that differs from the register's, or one for a vendor still planned, is listed to
+  check; a per-use docs cost with no monthly figure is unknown, never 0), paid model spend and
+  net income (US dollars) over the window. On-plan model runs cost nothing extra. Its total
+  and net are a month: the window's model spend and income are scaled to 30 days first, so a
+  90-day window never sets three months of income against one month of costs.
+
+A vendor bills monthly, yearly (a twelfth a month), per use (its amount is a typical month),
+free or once (no monthly cost). Only active and cancelling vendors are billed now; trial,
+planned, paused and cancelled ones count as 0. Shares that were entered are taken as they are,
+and projects with none split what is left evenly; shares over 100% are scaled down and listed.
+
+**Nothing is guessed.** A billing or amount nobody entered stays unknown, the project's money
+status says so, and the section's "To fill in" list names it: an amount, how it bills, a
+renewal or trial-end date (yearly plans and trials), which projects use a vendor, a project
+with nothing recorded or no status note. Renewals in the next 30 days are listed too, and a
+renewal date that has passed asks for the next one.
+
+Vendors are added, changed and removed on the Costs page (`POST /api/ledger/vendors`,
+`PATCH` and `DELETE /api/ledger/vendors/{id}`), and a project's use is set or removed by its key
+(`PUT` and `DELETE /api/ledger/vendors/{id}/projects/{KEY}`). This only records: nothing here
+pays, changes or cancels anything at a vendor. Mark a vendor cancelled to keep its record.
+
+`python -m src.ledger seed` adds the vendors APEX already knows the projects use, from this
+repo and the master plan's stage list (`src/ledger/seed.py`), each with its projects, a note
+saying where it was seen, and no plan, price or date: those are Hunter's to fill in. Only
+open-source software APEX runs itself, Telegram's Bot API, Google Analytics and Search Console
+are set as free; Stripe and Gumroad are per use at $0, since the income Ledger reads is already
+net of their fees. The seed only adds: a vendor already in the register (by name, whatever the
+case) is left as it is, with its projects, and running it again adds nothing.
+
+```sh
+.venv/bin/python -m src.ledger seed
 ```
 
 ## Scheduled jobs

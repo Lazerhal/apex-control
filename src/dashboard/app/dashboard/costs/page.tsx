@@ -1,6 +1,7 @@
 'use client';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
+import LedgerSection from './ledger-section';
 import {
   type Costs,
   type ItemKind,
@@ -418,8 +419,12 @@ export default function CostsPage() {
         {shared.length > 0 && <div style={{ marginBottom: '12px' }}><ModelTable rows={shared} valueLabel="Cost" /></div>}
         {shared.length === 0 && <Empty>No paid model runs without a project in the last {shownDays} days.</Empty>}
         <p style={{ margin: '10px 0 0', fontSize: '12px', color: 'var(--text-muted)' }}>
-          Shared subscriptions and bills arrive with Ledger in Stage 4.
+          Shared subscriptions are in Ledger below: a vendor no project uses, or the part of one no project takes.
         </p>
+      </Section>
+
+      <Section title="Ledger: costs, dependencies and status" note="Every project with what it depends on, what that costs, and what is still unknown.">
+        <LedgerSection days={shownDays} refresh={data.since} />
       </Section>
     </div>
   );
