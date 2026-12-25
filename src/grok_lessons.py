@@ -14,9 +14,11 @@ things not to report again unless the change really has the problem. Lessons com
 - finding: reserved for bug findings (Sentry) Hunter marks done.
 
 What the job learns is only proposed: it goes into reviews once Hunter approves it (/grok ok, or
-`ok` below). Each merged PR is read once for each kind (grok_learn_marks). At most
-GROK_LESSONS_PER_DAY calls to Grok a day go to learning (grok.learn rows in model_runs), apart
-from the reviews' own limit. What goes to Grok passes src/grok_guard.py like a review.
+`ok` below). Each merged PR is read once for each kind (grok_learn_marks); one without both
+reviews yet is looked at again next time. At most GROK_LESSONS_PER_DAY calls to Grok a day go to
+learning (grok.learn rows in model_runs, and in this process the calls that could not be logged),
+apart from the reviews' own limit. One learning run goes at a time across processes (an advisory
+lock). What goes to Grok passes src/grok_guard.py like a review.
 
     .venv/bin/python -m src.grok_lessons                          # proposed lessons
     .venv/bin/python -m src.grok_lessons all                      # every lesson
@@ -40,7 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
 from src.db.models import GrokLearnMark, GrokLesson, ModelRun
-from src.grok_guard import guard
+from src.grok_guard import guard, secret_path, unsafe
 from src.grok_rules import LESSON_KINDS, LESSON_STATUSES, MAX_LESSON, lesson_key, valid_repo
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,11 @@ MAX_COMMENTS_TEXT = 40_000
 MAX_KNOWN = 4_000  # the lessons a repo has already, shown so none is proposed twice
 MAX_FROM_ONE = 3  # lessons from one PR
 CODERABBIT = "coderabbitai[bot]"
+# One learning run at a time, the job's or a hand run's, across processes: a Postgres advisory
+# lock, so two runs never spend the same calls
+LEARN_LOCK = 7_413_902_115
+# Calls that reached Grok but could not be logged, by day, in this process: they count too
+_unlogged: dict[str, int] = {}
 # A merged PR that fixes something: by its title or its branch
 FIX = re.compile(r"(?i)\b(?:fix(?:es|ed)?|bug|bugfix|hotfix|regression|revert|crash|broken)\b"
                  r"|^(?:fix|bugfix|hotfix)[/_-]")
@@ -295,9 +302,16 @@ async def _reviews_of(repo: str, number: int) -> tuple[str, list[str]]:
     grok = [c["body"] for c in await _comments(repo, f"issues/{number}/comments")
             if (c.get("user") or {}).get("login") in AUTHORS
             and str(c.get("body", "")).startswith("### Grok review of ")]
-    rabbit = [str(c.get("body", "")) for c in await _comments(repo, f"pulls/{number}/comments")
-              if (c.get("user") or {}).get("login") == CODERABBIT and c.get("body")]
-    return (grok[-1] if grok else ""), rabbit
+    # Comments on the code, but none on a file that may hold secrets, and none that quotes a key
+    rabbit = [str(c["body"]) for c in await _comments(repo, f"pulls/{number}/comments")
+              if (c.get("user") or {}).get("login") == CODERABBIT and c.get("body")
+              and not secret_path(str(c.get("path") or "")) and not unsafe(str(c["body"]))]
+    # A finding can be only in a review's own body, outside the diff's lines
+    rabbit += [str(r["body"]) for r in await _comments(repo, f"pulls/{number}/reviews")
+               if (r.get("user") or {}).get("login") == CODERABBIT and r.get("body")
+               and not unsafe(str(r["body"]))]
+    review = grok[-1] if grok else ""
+    return ("" if unsafe(review) else review), rabbit
 
 
 async def _ask(prompt: str, project_key: str | None) -> str:
@@ -307,8 +321,13 @@ async def _ask(prompt: str, project_key: str | None) -> str:
     try:
         return await ask_grok(prompt, run=run)
     finally:
-        if run.duration_ms is not None:
-            await log_run(run, one_session, project_key=project_key)
+        if run.duration_ms is not None and not await log_run(run, one_session, project_key=project_key):
+            day = _today()
+            _unlogged[day] = _unlogged.get(day, 0) + 1
+
+
+def _today() -> str:
+    return datetime.now(ZoneInfo(get_settings().apex_timezone)).date().isoformat()
 
 
 async def _mark(session: AsyncSession, repo: str, number: int, kind: str, lessons: int) -> None:
@@ -319,30 +338,45 @@ async def _mark(session: AsyncSession, repo: str, number: int, kind: str, lesson
 async def learn(limit: int | None = None) -> list[GrokLesson]:
     """Reads the merged PRs of every repo on the list and proposes lessons. Returns the new ones.
     limit: the most calls to Grok (default: what is left of GROK_LESSONS_PER_DAY today)."""
-    from src.events import emit
-    from src.grok_repos import enabled_repos
-    from src.grok_review import ReviewError, gh, safe_diff, select_files, one_session
+    from sqlalchemy import text
+    from src.grok_review import one_session
     settings = get_settings()
     if not settings.grok_learn:
         return []
-    async with one_session() as session:
-        repos = list((await enabled_repos(session)).values())
-        left = (settings.grok_lessons_per_day - await learn_calls_today(session)
-                if limit is None else limit)
+    async with one_session() as lock:
+        if not await lock.scalar(text(f"select pg_try_advisory_lock({LEARN_LOCK})")):
+            logger.info("Grok learning: another run is going, so this one does nothing")
+            return []
+        try:
+            return await _learn(limit, settings, lock)
+        finally:
+            await lock.execute(text(f"select pg_advisory_unlock({LEARN_LOCK})"))
+
+
+async def _learn(limit, settings, session) -> list[GrokLesson]:
+    from src.events import emit
+    from src.grok_repos import enabled_repos
+    from src.grok_review import ReviewError, gh, safe_diff, select_files, one_session
+    from src.grok_review import Repo
+    # Plain values: the commit below expires the rows
+    repos = [Repo(row.repo, row.project_key, row.about) for row in (await enabled_repos(session)).values()]
+    left = (settings.grok_lessons_per_day - await learn_calls_today(session)
+            - _unlogged.get(_today(), 0) if limit is None else limit)
+    await session.commit()  # no transaction held open while Grok works; the lock stays
     new: list[GrokLesson] = []
     failed: list[str] = []
-    for repo in sorted(repos, key=lambda row: row.repo):
+    for repo in sorted(repos, key=lambda repo: repo.name):
         if left <= 0:
             break
-        about = repo.about or f"the repo {repo.repo}"
+        about = repo.described
         try:
-            prs = await _merged_prs(repo.repo)
+            prs = await _merged_prs(repo.name)
         except (ReviewError, ValueError) as e:
-            failed.append(f"{repo.repo}: {e}")
+            failed.append(f"{repo.name}: {e}")
             continue
         async with one_session() as session:
             marked = {(row.pr_number, row.kind) for row in (await session.scalars(
-                select(GrokLearnMark).where(GrokLearnMark.repo == repo.repo))).all()}
+                select(GrokLearnMark).where(GrokLearnMark.repo == repo.name))).all()}
         for pr in prs:
             number = pr["number"]
             for kind in ("fix", "coderabbit"):
@@ -352,30 +386,32 @@ async def learn(limit: int | None = None) -> list[GrokLesson]:
                     continue
                 try:
                     async with one_session() as session:
-                        known = await approved_lessons(session, repo.repo)
+                        known = await approved_lessons(session, repo.name)
                     if kind == "fix":
-                        safe = safe_diff(await gh("pr", "diff", str(number), "-R", repo.repo))
+                        safe = safe_diff(await gh("pr", "diff", str(number), "-R", repo.name))
                         diff = select_files(safe.diff, MAX_LEARN_DIFF)[0]
                         prompt = build_fix_prompt(about, str(pr.get("title", "")), diff, known) if diff else ""
                     else:
-                        grok, rabbit = await _reviews_of(repo.repo, number)
+                        grok, rabbit = await _reviews_of(repo.name, number)
                         prompt = build_coderabbit_prompt(about, grok, rabbit, known) if grok and rabbit else ""
                     lessons = []
                     if prompt:
                         left -= 1
                         lessons = parse_lessons(await _ask(prompt, repo.project_key),
                                                 1 if kind == "fix" else MAX_FROM_ONE)
+                    elif kind == "coderabbit":
+                        continue  # not both reviews yet: looked at again next time, no call spent
                 except (ReviewError, ValueError) as e:
-                    failed.append(f"{repo.repo} PR #{number} ({kind}): {e}")
+                    failed.append(f"{repo.name} PR #{number} ({kind}): {e}")
                     continue  # not marked: tried again on a later run
                 async with one_session() as session:
                     added_here = []
                     for text in lessons:
-                        row, added = await add_lesson(session, repo.repo, text, kind, "grok-learn",
+                        row, added = await add_lesson(session, repo.name, text, kind, "grok-learn",
                                                       str(pr.get("url") or "")[:300] or None)
                         if added:
                             added_here.append(row)
-                    await _mark(session, repo.repo, number, kind, len(lessons))
+                    await _mark(session, repo.name, number, kind, len(lessons))
                     for row in added_here:  # each commit expired them; read once more to keep
                         await session.refresh(row)
                     new += added_here

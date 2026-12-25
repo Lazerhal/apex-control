@@ -17,7 +17,8 @@ PRIVATE_KEY = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVA
     "deploy/tls.key", "id_rsa", "home/.ssh/id_ed25519.pub", ".npmrc", ".pypirc", ".netrc",
     "config/credentials.json", "gcp-service-account.json", "client_secret_123.json",
     "secrets.yaml", "config/secrets.json", "secrets/db.txt", ".secrets/token", "infra/prod.tfvars",
-    "terraform.tfstate", ".aws/credentials", ".docker/config.json", '"weird/.env"'])
+    "terraform.tfstate", ".aws/credentials", ".docker/config.json", '"weird/.env"',
+    "secrets/" + "a/" * 151 + "db.txt", "deploy/.ssh/known_hosts"])
 def test_files_that_may_hold_secrets(path):
     assert secret_path(path)
 
@@ -37,18 +38,24 @@ def test_ordinary_files(path):
     "API_KEY=abc123def456ghi789jkl", "export SECRET_TOKEN=Q2xhdWRlMTIzNDU2Nzg5MA",
     "xai-" + "abcdefghijklmnopqrstuvwx", "sk-ant-" + "api03-abcdefghijklmnopqrst",
     "https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXX",
-    "123456789:" + "AAEhBOweik9ai3A-bcdefghijklmnopqrstu"])
+    "123456789:" + "AAEhBOweik9ai3A-bcdefghijklmnopqrstu",
+    'password = "correct horse battery staple"', 'password = "mypass123secret"',
+    'db_password = "test-but-real-0987"', "+API_KEY=abc123def456ghi789jkl",
+    " export SECRET_TOKEN=Q2xhdWRlMTIzNDU2Nzg5MA",
+    "+" + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "x" * 12])
 def test_secrets_are_redacted(text):
     safe, hidden = guarded(text)
     assert hidden and REDACTED in safe
     for piece in (GH_TOKEN, AWS_KEY, STRIPE, GOOGLE, JWT, "hunter2pass", "correct-horse-battery",
-                  "abc123def456ghi789jkl", "Q2xhdWRlMTIzNDU2Nzg5MA"):
+                  "abc123def456ghi789jkl", "Q2xhdWRlMTIzNDU2Nzg5MA", "horse battery", "mypass123",
+                  "test-but-real", "MIIEvQIBADAN"):
         assert piece not in safe
 
 
 @pytest.mark.parametrize("text", [
     "MAX_TOKENS = 100000000", "TOKEN_TTL = timedelta(hours=1)", 'key = os.environ["API_KEY"]',
     'password: "${DB_PASSWORD}"', 'secret = "your_secret_here"', 'token = "<your token>"',
+    'api_key = "{{ api_key }}"', 'password = "changeme"', '+password = "${DB_PASSWORD:-x}"',
     "SECRET_KEY = settings.secret_key", 'detail = "Only the owner may decide"',
     "def check_token(token: str) -> bool:", "API_KEY=", "x = Literal[BILLING]",
     "const apiKey = process.env.API_KEY;", "url = https://example.com/path"])

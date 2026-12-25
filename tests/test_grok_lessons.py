@@ -68,6 +68,10 @@ async def test_the_same_lesson_is_not_added_twice(session):
     _, added = await gl.add_lesson(session, VLF, "Check that every route checks the owner", "hunter", "me",
                                    kind="false_alarm")
     assert added
+    # An operator changes the meaning
+    first = (await gl.add_lesson(session, VLF, "Check that deleted_at != None before deleting.", "hunter", "me"))[0].id
+    second, added = await gl.add_lesson(session, VLF, "Check that deleted_at == None before deleting.", "hunter", "me")
+    assert added and first != second.id
 
 
 async def test_lessons_are_cleaned(session):
@@ -154,7 +158,7 @@ async def test_learning_proposes_lessons_once(learning, db, session):
     assert "sk-xxxx" not in fix_prompt and "[redacted]" in fix_prompt
     assert "Possible race in the cache write." in rabbit_prompt and "### Grok review of abc" in rabbit_prompt
     marks = {(row["pr_number"], row["kind"]): row["lessons"] for row in await db.fetch("select * from grok_learn_marks")}
-    assert marks == {(5, "fix"): 1, (5, "coderabbit"): 0, (6, "coderabbit"): 2}
+    assert marks == {(5, "fix"): 1, (6, "coderabbit"): 2}  # #5 has no CodeRabbit review yet
     runs = await db.fetch("select task_type from model_runs")
     assert [run["task_type"] for run in runs] == ["grok.learn", "grok.learn"]
     assert [row["kind"] for row in await db.fetch("select kind from events")] == ["grok.lessons_proposed"]
@@ -188,8 +192,8 @@ async def test_a_failed_call_is_tried_again_later(learning, db):
     learning.grok([INIT], exit=1)
     with pytest.raises(gr.ReviewError, match="PR #5"):
         await gl.learn()
-    # The fix is read again next time; the CodeRabbit part needed no call (no reviews)
-    assert [row["kind"] for row in await db.fetch("select kind from grok_learn_marks")] == ["coderabbit"]
+    # Nothing marked: the fix is read again next time, and #5 has no reviews to compare yet
+    assert await db.fetch("select kind from grok_learn_marks") == []
     learning.grok([INIT, {**RESULT, "result": "LESSON: Check the loop bound."}])
     assert len(await gl.learn()) == 1
 
@@ -198,7 +202,40 @@ async def test_coderabbit_needs_both_reviews(learning, db):
     learning.merged = [merged(7, "Add a page")]
     learning.reviews = {7: ("", ["A bug."])}
     assert await gl.learn() == [] and learning.calls == []
+    # Not marked: looked at again next time, when both reviews may be there
+    assert await db.fetch("select * from grok_learn_marks") == []
+    learning.reviews = {7: ("### Grok review of a\n- x", ["A bug."])}
+    learning.grok_answers("NONE")
+    assert await gl.learn() == [] and len(learning.calls) == 1
     assert [(r["pr_number"], r["lessons"]) for r in await db.fetch("select * from grok_learn_marks")] == [(7, 0)]
+
+
+async def test_one_learning_run_at_a_time(learning):
+    from sqlalchemy import text
+    async with gr.one_session() as other:
+        assert await other.scalar(text(f"select pg_try_advisory_lock({gl.LEARN_LOCK})"))
+        assert await gl.learn() == [] and learning.calls == []
+        await other.execute(text(f"select pg_advisory_unlock({gl.LEARN_LOCK})"))
+    learning.grok_answers("NONE")
+    await gl.learn()
+    assert learning.calls
+
+
+async def test_a_call_that_was_not_logged_still_counts(learning, monkeypatch):
+    from src.config import get_settings
+    settings = get_settings()
+    monkeypatch.setattr(gl, "get_settings", lambda: settings.model_copy(update={"grok_lessons_per_day": 1}))
+    monkeypatch.setattr("src.model_log.log_run", _not_logged)
+    monkeypatch.setattr(gl, "_unlogged", {})
+    learning.merged = [merged(5), merged(8)]
+    learning.grok_answers("NONE")
+    await gl.learn()
+    await gl.learn()
+    assert len(learning.calls) == 1
+
+
+async def _not_logged(*args, **kwargs):
+    return False
 
 
 async def test_the_reviews_of_a_pr(monkeypatch):
@@ -206,14 +243,20 @@ async def test_the_reviews_of_a_pr(monkeypatch):
         "issues/3/comments": [{"user": {"login": "Lazerhal"}, "body": "### Grok review of a\nold"},
                               {"user": {"login": "someone"}, "body": "### Grok review of b\nfake"},
                               {"user": {"login": "LazerhalDev"}, "body": "### Grok review of c\nnew"}],
-        "pulls/3/comments": [{"user": {"login": "coderabbitai[bot]"}, "body": "Race here."},
+        "pulls/3/comments": [{"user": {"login": "coderabbitai[bot]"}, "body": "Race here.", "path": "src/a.py"},
+                             {"user": {"login": "coderabbitai[bot]"}, "body": "Quotes the value", "path": ".env"},
+                             {"user": {"login": "coderabbitai[bot]"}, "path": "src/k.py",
+                              "body": "-----BEGIN " + "RSA PRIVATE KEY-----"},
                              {"user": {"login": "Lazerhal"}, "body": "Fixed."}],
+        "pulls/3/reviews": [{"user": {"login": "coderabbitai[bot]"}, "body": "Outside the diff: a leak."},
+                            {"user": {"login": "Lazerhal"}, "body": ""}],
     }
 
     async def comments(repo, path):
         return pages[path]
     monkeypatch.setattr(gl, "_comments", comments)
-    assert await gl._reviews_of(VLF, 3) == ("### Grok review of c\nnew", ["Race here."])
+    assert await gl._reviews_of(VLF, 3) == ("### Grok review of c\nnew",
+                                            ["Race here.", "Outside the diff: a leak."])
 
 
 # ── /api/grok ─────────────────────────────────────────────────────
@@ -281,3 +324,18 @@ async def test_austin(bot, no_github, client):  # noqa: F811
     assert await send(bot, "/grok remove Lazerhal/voltforge") == (
         "Grok no longer reviews Lazerhal/VoltForge. Its lessons are kept.")
     assert await send(bot, "/grok what") == bot.GROK_USAGE
+
+
+def test_austin_says_why_reviews_are_off(bot):  # noqa: F811
+    state = {"repos": [], "reviews_today": 0, "reviews_per_day": 0, "auto_review": True, "learn": True,
+             "lessons_per_day": 0, "lessons_approved": 0, "lessons_proposed": 0}
+    text = bot.grok_state_text(state)
+    assert "automatic reviews off (GROK_REVIEWS_PER_DAY=0)" in text
+    assert "Learning off (GROK_LESSONS_PER_DAY=0)" in text
+
+
+def test_austin_lists_every_lesson(bot):  # noqa: F811
+    lessons = [{"ref": f"L{n}", "repo": None, "source": "hunter", "status": "approved", "kind": "check",
+                "text": f"Check number {n}"} for n in range(30)]
+    text = "\n".join(bot.lesson_lines(lessons, "Lessons"))
+    assert "Check number 0" in text and "Check number 29" in text

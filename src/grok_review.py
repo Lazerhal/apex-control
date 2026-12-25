@@ -408,8 +408,22 @@ class Code:
         """The file's text, or None if it is not there, larger than limit (MAX_FILE), not text, or
         may hold secrets (it is never read then). A failed git command is a ReviewError, never
         None, so a broken lookup is not reported as a missing file."""
-        if not path or path.startswith("/") or ".." in path.split("/") or secret_path(path):
-            return None  # not a path inside the repo, or not one Grok may see
+        if secret_path(path):
+            return None  # not one Grok may see
+        text = await self._blob(path, MAX_FILE if limit is None else limit)
+        return None if text is None or unsafe(text) else guard(text)
+
+    async def holds_key(self, path: str) -> bool:
+        """Whether the whole file holds a private key, though its diff may not show the key's
+        first line. A file too large to read is taken for one that does not."""
+        text = await self._blob(path, 10 * MAX_FILE)
+        return text is not None and unsafe(text)
+
+    async def _blob(self, path: str, limit: int) -> str | None:
+        """The file's text as it is, for this class only: None if not there, larger than limit
+        or not text."""
+        if not path or path.startswith("/") or ".." in path.split("/"):
+            return None  # not a path inside the repo
         # One entry, "mode type object size<TAB>path", or nothing if there is no such path
         entries = (await _git(self.folder, "ls-tree", "-z", "-l", self.commit, "--", path)).split("\0")
         entry = next((e for e in entries if e.partition("\t")[2] == path), None)
@@ -418,12 +432,10 @@ class Code:
         fields = entry.partition("\t")[0].split()
         if len(fields) != 4 or fields[1] != "blob" or not fields[3].isdigit():
             return None  # a folder or a submodule
-        if int(fields[3]) > (MAX_FILE if limit is None else limit):
+        if int(fields[3]) > limit:
             return None
         text = await _git(self.folder, "cat-file", "blob", fields[2])
-        if "\0" in text or "\ufffd" in text or unsafe(text):
-            return None
-        return guard(text)
+        return None if "\0" in text or "\ufffd" in text else text
 
     async def lines(self, path: str) -> list[str] | None:
         if path not in self._lines:
@@ -891,7 +903,8 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
                          ("Not sent to Grok (may hold secrets)", secret_files),
                          ("Something that looked like a key or token was hidden from Grok in", hidden_in)):
         if names:
-            shown = ", ".join(f"`{name}`" for name in names[:30])
+            # A file's name can hold a token too
+            shown = ", ".join(f"`{clean(name, 300).replace('`', chr(39))}`" for name in names[:30])
             more = f" and {len(names) - 30} more" if len(names) > 30 else ""
             parts.append(f"{label}: {shown}{more}")
     return "\n\n".join(parts).replace("@", SAFE_AT)
@@ -924,7 +937,19 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
     lessons, false_alarms = await lessons_for(repo)
     try:
         code = await fetch_code(number, commit, repo)
+        # A file holding a private key goes, even where its diff shows only the key's middle
+        keyed = [name for name in changed if await code.holds_key(name)]
+        if keyed:
+            diff = "".join(part for name, part, _ in _diff_parts(diff) if name not in keyed)
+            safe.secret_files += keyed
+            safe.hidden_in = [name for name in safe.hidden_in if name not in keyed]
+            changed = [name for name in changed if name not in keyed]
+            if not diff:
+                raise NothingToReview("There is nothing to review: the diff is empty, generated, "
+                                      "too large or may hold secrets.")
         files, diff_only = await whole_files(code, changed, MAX_DIFF - len(diff))
+    except NothingToReview:
+        raise
     except ReviewError as e:
         # A review of the diff alone is still worth having
         logger.warning("Grok review of PR #%s: only the diff, the code could not be read: %s", number, e)

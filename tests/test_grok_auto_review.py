@@ -212,9 +212,63 @@ async def test_a_pr_given_up_on_is_named_when_a_later_step_fails(fakes, monkeypa
             raise ReviewError("gh: 502")
         return False
     monkeypatch.setattr(auto, "has_review", has_review)
-    clock.now += SETTLE  # 39's last try fails, then reading #40's comments does
-    with pytest.raises(ReviewError, match=r"PR #39 .*then ReviewError: gh: 502"):
+    clock.now += SETTLE  # 39's last try fails, then reading #40's comments does: its last try
+    with pytest.raises(ReviewError, match=r"PR #39 .*; Lazerhal/apex-control PR #40 at \w+: its "
+                                          r"comments could not be read \(gh: 502\)"):
         await auto.review_new_commits(clock)
+
+
+async def test_a_pr_given_up_on_is_named_when_the_count_fails(fakes, monkeypatch):
+    fakes.github(open=[listed(number=n) for n in (39, 40)])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(clock, failing={39, 40}))
+    assert await run_twice(clock) == []
+    calls = []
+
+    async def reviews_today():
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("database gone")
+        return 0
+    monkeypatch.setattr(auto, "reviews_today", reviews_today)
+    clock.now += SETTLE  # 39's last try fails, then counting for #40 does
+    with pytest.raises(ReviewError, match=r"PR #39 .*then OSError: database gone"):
+        await auto.review_new_commits(clock)
+
+
+async def test_a_pr_whose_comments_cannot_be_read_does_not_stop_the_others(fakes, monkeypatch):
+    fakes.allowed["lazerhal/voltforge"] = gr.Repo("Lazerhal/voltforge")
+    fakes.github(open=[listed(number=39)])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(clock))
+
+    async def has_review(repo, number, commit):
+        if repo == gr.REPO:
+            raise ReviewError("gh: 502")
+        return False
+    monkeypatch.setattr(auto, "has_review", has_review)
+    assert await run_twice(clock) == ["https://github.com/x/pull/39#c"]  # voltforge's
+    assert ("lazerhal/voltforge", 39, SHA) in auto._reviewed
+
+
+async def test_what_is_known_of_an_unread_repo_stays(fakes, monkeypatch):
+    fakes.allowed["lazerhal/gone"] = gr.Repo("Lazerhal/gone")
+    fakes.github(open=[listed(number=39)])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(clock))
+    await auto.review_new_commits(clock)
+    first = dict(auto._first_seen)
+    real = auto.open_prs
+
+    async def open_prs(repo):
+        if repo == "Lazerhal/gone":
+            raise ReviewError("gh: 502")
+        return await real(repo)
+    monkeypatch.setattr(auto, "open_prs", open_prs)
+    clock.now += 60
+    with pytest.raises(ReviewError, match="Lazerhal/gone"):
+        await auto.review_new_commits(clock)
+    assert auto._first_seen[("lazerhal/gone", 39, SHA)] == first[("lazerhal/gone", 39, SHA)]
 
 
 def test_the_job_outlasts_the_longest_last_review():

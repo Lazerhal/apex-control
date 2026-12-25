@@ -982,8 +982,12 @@ reads the PRs merged in the last 21 days by the owner or the worker, each once f
 
 - a fix PR (fix, bug, hotfix, regression, revert, crash or broken in its title, or a fix/ branch):
   Grok gets its diff and says what check would have caught the bug in review, or that none would;
-- a PR with both a Grok review and CodeRabbit comments: Grok gets both and names the real bugs
-  CodeRabbit found that it missed, at most 3, each as a check for next time.
+- a PR with both a Grok review and CodeRabbit comments (on the code and in its reviews' own text):
+  Grok gets both and names the real bugs CodeRabbit found that it missed, at most 3, each as a
+  check for next time. A PR without both yet is looked at again on the next run. CodeRabbit's
+  comments on a file that may hold secrets, and any that quotes a private key, are left out.
+
+One learning run goes at a time, the job's or a hand run's (a Postgres advisory lock).
 
 What it learns is only proposed. `/grok lessons` lists the proposed ones with their refs;
 `/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. `/grok lesson owner/name <check>`

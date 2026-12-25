@@ -1074,7 +1074,7 @@ GROK_USAGE = (
     "/grok ok <L-n> or /grok no <L-n> — approve or reject a lesson\n"
     "/grok lesson <owner/name or all> <check> — add your own lesson, used at once\n"
     "/grok wrong <owner/name or all> <what> — something Grok got wrong, not to report again")
-LESSONS_SHOWN = 15
+LESSONS_FETCHED = 200
 
 
 def grok_state_text(state: dict) -> str:
@@ -1083,11 +1083,13 @@ def grok_state_text(state: dict) -> str:
     lines += [f"- {r['repo']}" + (f" ({r['project_key']})" if r["project_key"] else "") for r in on]
     if not on:
         lines.append("- none: /grok add owner/name")
-    auto = "on" if state["auto_review"] else "off (GROK_AUTO_REVIEW=false)"
+    auto = ("off (GROK_AUTO_REVIEW=false)" if not state["auto_review"]
+            else "off (GROK_REVIEWS_PER_DAY=0)" if state["reviews_per_day"] <= 0 else "on")
     lines.append(f"Reviews today: {state['reviews_today']} of {state['reviews_per_day']} "
                  f"(automatic reviews {auto})")
-    learn = (f"on, up to {state['lessons_per_day']} a day" if state["learn"]
-             else "off (GROK_LEARN=false)")
+    learn = ("off (GROK_LEARN=false)" if not state["learn"]
+             else "off (GROK_LESSONS_PER_DAY=0)" if state["lessons_per_day"] <= 0
+             else f"on, up to {state['lessons_per_day']} a day")
     lines.append(f"Lessons: {state['lessons_approved']} in use, {state['lessons_proposed']} "
                  f"waiting for your OK. Learning {learn}.")
     if state["lessons_proposed"]:
@@ -1099,14 +1101,14 @@ def lesson_lines(lessons: list[dict], title: str) -> list[str]:
     if not lessons:
         return [f"{title}: none."]
     lines = [f"{title} ({len(lessons)}):"]
-    for lesson in lessons[:LESSONS_SHOWN]:
+    for lesson in lessons:  # every one fetched: split_message cuts the reply into messages
         where = lesson["repo"] or "every repo"
         status = "" if lesson["status"] == "proposed" else f", {lesson['status']}"
         kind = "false alarm, " if lesson.get("kind") == "false_alarm" else ""
         lines.append(f"{lesson['ref']} [{kind}{where}, from {lesson['source']}{status}] "
                      f"{one_line(lesson['text'], 320)}")
-    if len(lessons) > LESSONS_SHOWN:
-        lines.append(f"… and {len(lessons) - LESSONS_SHOWN} more")
+    if len(lessons) >= LESSONS_FETCHED:
+        lines.append(f"Only the newest {LESSONS_FETCHED}: python -m src.grok_lessons all lists every one.")
     if any(lesson["status"] == "proposed" for lesson in lessons):
         lines.append("Approve one with /grok ok L-n, or reject it with /grok no L-n.")
     return lines
@@ -1125,7 +1127,8 @@ async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply = grok_state_text(await api_json("GET", "/api/grok", "read Grok's state"))
         elif action == "lessons" and len(words) <= 3:
             which = words[2] if len(words) == 3 else ""
-            params = {"status": "all" if which.lower() == "all" else "proposed", "limit": 100}
+            params = {"status": "all" if which.lower() == "all" else "proposed",
+                      "limit": LESSONS_FETCHED}
             if which and which.lower() != "all":
                 params["repo"] = which
             lessons = await api_json("GET", "/api/grok/lessons", "read the lessons", params=params)

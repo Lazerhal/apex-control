@@ -67,22 +67,39 @@ SECRET_SHAPES = re.compile(
 SECRET_NAME = (r"[\w.-]{0,40}(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|private[_-]?key"
                r"|access[_-]?key|auth[_-]?key|client[_-]?secret|credentials?|dsn)[\w.-]{0,40}")
 ASSIGNED = re.compile(
-    # quoted, anywhere: password = "..." or "api_key": "..."
-    rf"(\b{SECRET_NAME}[\"']?[ \t]{{0,20}}(?::|=|=>|:=)[ \t]{{0,20}})([\"'`])([^\"'`\s]{{8,1024}})\2"
-    # unquoted, a whole line as in an env file: API_KEY=abc123..., letters and digits only
-    rf"|(^[ \t]{{0,40}}(?:export[ \t]{{1,10}})?{SECRET_NAME}[ \t]{{0,20}}=[ \t]{{0,20}})"
+    # quoted, anywhere: password = "..." or "api_key": "...", spaces in it too (a pass phrase),
+    # never across a line, so line numbers stay
+    rf"(\b{SECRET_NAME}[\"']?[ \t]{{0,20}}(?::|=|=>|:=)[ \t]{{0,20}})([\"'`])([^\"'`\r\n]{{8,1024}})\2"
+    # unquoted, a whole line as in an env file: API_KEY=abc123..., letters and digits only. In a
+    # diff the line starts with +, - or a space, which stays
+    rf"|(^[+ -]?[ \t]{{0,40}}(?:export[ \t]{{1,10}})?{SECRET_NAME}[ \t]{{0,20}}=[ \t]{{0,20}})"
     r"((?=[A-Za-z0-9_+/=-]{0,1024}[0-9])(?=[A-Za-z0-9_+/=-]{0,1024}[A-Za-z])[A-Za-z0-9_+/=-]{16,1024})[ \t]{0,20}$",
     re.IGNORECASE | re.MULTILINE)
+# Only whole placeholders count, never a prefix: "mypass123" is a password, "${DB_PASSWORD}" is not
 PLACEHOLDER = re.compile(
-    r"(?i)^(?:\$\{?|%\(|\{\{|<|process\.env|os\.environ|env\(|getenv|import\.meta)"
-    r"|^(?:your|my|example|sample|dummy|fake|test|changeme|change[_-]?me|placeholder|replace|xxx+|\*+|\.\.\.)"
-    r"|(?:here|_here|example|placeholder)$")
+    r"(?i)^(?:"
+    r"\$\{?[A-Za-z_][\w.:-]{0,100}\}?"  # $NAME, ${NAME}, ${NAME:-x}
+    r"|\{\{[^{}]{1,200}\}\}|<[^<>]{1,200}>|%\([\w]{1,100}\)s"  # {{ x }}, <your token>, %(x)s
+    r"|(?:process\.env|os\.environ|import\.meta\.env)[\w.\[\]'\"]{0,200}"
+    r"|(?:your|my)[_ -][\w -]{0,80}(?:here|key|token|secret|password)"  # your_secret_here
+    r"|(?:example|sample|dummy|fake|changeme|change[_-]me|placeholder|redacted|none|null|todo)"
+    r"|x{3,}|\*{3,}|\.{3}"
+    r")$")
+
+
+SECRET_FOLDERS = frozenset({"secret", "secrets", ".secret", ".secrets", ".ssh"})
+# A Base64 line as wide as a PEM block's: the body of a private key whose BEGIN line is not in
+# sight (a diff of only its middle lines)
+PEM_LINE = re.compile(r"(?m)^([+ -]?)[A-Za-z0-9+/]{64}$")
 
 
 def secret_path(path: str) -> bool:
     """A file that may hold secrets by its name alone: never sent to Grok in any form."""
-    # The name's end decides, and a cut keeps the patterns quick on a made-up long name
-    return bool(SECRET_PATH.search(path.strip().strip('"')[-300:]))
+    path = path.strip().strip('"')
+    if any(part.lower() in SECRET_FOLDERS for part in path.split("/")[:-1]):
+        return True
+    # The name's end decides the rest, and a cut keeps the patterns quick on a made-up long name
+    return bool(SECRET_PATH.search(path[-300:]))
 
 
 def unsafe(text: str) -> bool:
@@ -101,6 +118,7 @@ def _assigned(match: re.Match) -> str:
 def guard(text: str) -> str:
     """The text with anything shaped like a key or token replaced by [redacted]."""
     text = SECRET_SHAPES.sub(REDACTED, text)
+    text = PEM_LINE.sub(lambda m: m[1] + REDACTED, text)
     return ASSIGNED.sub(_assigned, text)
 
 

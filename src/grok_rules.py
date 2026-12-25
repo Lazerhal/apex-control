@@ -24,5 +24,9 @@ def valid_repo(repo: str) -> bool:
 
 
 def lesson_key(text: str) -> str:
-    """The same lesson in other spacing or case is the same lesson."""
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    """The same lesson in other spacing or case is the same lesson; == and != are not."""
+    text = text.lower()
+    for operator, word in (("!==", " sne "), ("===", " seq "), ("!=", " ne "), ("==", " eq "),
+                           ("<=", " le "), (">=", " ge "), ("<", " lt "), (">", " gt "), ("!", " not ")):
+        text = text.replace(operator, word)
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()

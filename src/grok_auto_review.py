@@ -110,6 +110,7 @@ async def review_new_commits(now=time.monotonic) -> list[str]:
     allowed = await gr.allowed_repos()
     prs: list[dict] = []
     unread: list[str] = []  # repos whose PRs could not be read
+    kept: set[str] = set()  # their names in lower case: what is known of them stays
     for repo in sorted(allowed.values(), key=lambda repo: repo.name.lower()):
         try:
             prs += sorted((pr for pr in await open_prs(repo.name) if wanted(pr)),
@@ -117,11 +118,15 @@ async def review_new_commits(now=time.monotonic) -> list[str]:
         except (ReviewError, ValueError) as e:
             logger.warning("Grok reviews: the PRs of %s could not be read: %s", repo.name, e)
             unread.append(f"{repo.name}: its PRs could not be read ({e})")
+            kept.add(repo.name.lower())
     latest = {_seen(pr) for pr in prs}
     for memory in (_first_seen, _tries):
         for seen in memory.keys() - latest:
-            del memory[seen]
-    _reviewed.intersection_update(latest)
+            if seen[0] not in kept:
+                del memory[seen]
+    for seen in _reviewed - latest:
+        if seen[0] not in kept:
+            _reviewed.discard(seen)
     due = []
     for pr in prs:
         seen = _seen(pr)
@@ -159,7 +164,17 @@ async def _review_one(pr: dict, settings, now, started: float, final: list[str],
     repo, number, commit = pr["repo"], pr["number"], pr["headRefOid"]
     seen = _seen(pr)
     name = f"{repo} PR #{number}"
-    if await has_review(repo, number, commit):
+    try:
+        reviewed = await has_review(repo, number, commit)
+    except ReviewError as e:
+        # Its comments could not be read: a try used up, and the PRs after it still get theirs
+        _tries[seen] = _tries.get(seen, 0) + 1
+        logger.warning("Grok review of %s at %s: its comments could not be read (try %s of %s): %s",
+                       name, commit[:7], _tries[seen], TRIES, e)
+        if _tries[seen] >= TRIES:
+            final.append(f"{name} at {commit[:7]}: its comments could not be read ({e})")
+        return ""
+    if reviewed:
         _reviewed.add(seen)
         return ""
     # A review that reached Grok but could not be logged still counts

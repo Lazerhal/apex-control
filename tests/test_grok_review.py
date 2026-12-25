@@ -704,6 +704,25 @@ async def test_secret_files_never_reach_grok(fakes):
     assert "was hidden from Grok in: `src/client.py`" in fakes.comment
 
 
+async def test_a_file_holding_a_key_goes_even_if_its_diff_shows_only_the_middle(fakes):
+    body = "\n".join("QUJD" * 16 for _ in range(4))
+    key = "-----BEGIN " + f"RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n"
+    origin, commit = make_origin({"src/app.py": APP, "src/keys.py": f"KEY = '''\n{key}'''\n"}, pr=39)
+    fakes.origin = origin
+    fakes.github(pull(headRefOid=commit), diff=DIFF + "diff --git a/src/keys.py b/src/keys.py\n"
+                 "--- a/src/keys.py\n+++ b/src/keys.py\n@@ -3 +3 @@\n-old middle line\n+new middle line\n")
+    await grok_review.review(39)
+    assert "new middle line" not in fakes.seen["prompt"]
+    assert "Not sent to Grok (may hold secrets): `src/keys.py`" in fakes.comment
+
+
+async def test_a_token_in_a_file_name_stays_out_of_the_comment(fakes):
+    name = ".env." + TOKEN
+    fakes.github(diff=DIFF + f"diff --git a/{name} b/{name}\n+A=1\n")
+    await grok_review.review(39)
+    assert TOKEN not in fakes.comment and "`.env.[redacted]`" in fakes.comment
+
+
 async def test_only_secrets_is_nothing_to_review(fakes):
     fakes.github(diff="diff --git a/.env b/.env\n+A=1\n")
     with pytest.raises(grok_review.NothingToReview, match="may hold secrets"):
