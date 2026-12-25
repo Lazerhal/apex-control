@@ -68,10 +68,12 @@ async def read(client: httpx.AsyncClient, token: str, ref: str) -> ServiceRead:
         except IngestError as e:
             if "refused the key" not in str(e):
                 raise
-            answer = None  # the token may read the project but not its health: noted
-        if answer is not None and not isinstance(answer, list):
-            raise IngestError(f"{NAME}'s answer was not readable")
-        health = answer
+            # The token may read the project but not its health: noted, the status still counts
+        else:
+            # Anything but a list (an object, a JSON null) is unreadable, never "not allowed"
+            if not isinstance(answer, list):
+                raise IngestError(f"{NAME}'s answer was not readable")
+            health = answer
     elif project.get("status") is not None:
         health = []  # nothing to read, and nothing missing
     return summarize(project, health, ref)

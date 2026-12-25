@@ -305,13 +305,13 @@ async def test_supabase_paused_project_is_bad_and_health_not_asked():
     assert found.health == "bad" and "paused" in found.note and len(seen) == 1
 
 
-@pytest.mark.parametrize("answer", [{"db": "ok"}, None])
-async def test_supabase_unreadable_health_fails_the_read(answer):
-    async with mock(supabase_handler(health=answer)) as client:
-        if answer is None:  # supabase_handler's default is a good list: send null itself
-            client = httpx.AsyncClient(transport=httpx.MockTransport(
-                lambda r: httpx.Response(200, json=None) if r.url.path.endswith("/health")
-                else httpx.Response(200, json=PROJECT)))
+@pytest.mark.parametrize("body", [b'{"db": "ok"}', b"null", b'"ok"'])
+async def test_supabase_unreadable_health_fails_the_read(body):
+    def handler(request):
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, content=body, headers={"Content-Type": "application/json"})
+        return httpx.Response(200, json=PROJECT)
+    async with mock(handler) as client:
         with pytest.raises(IngestError) as e:
             await supabase.read(client, SUPABASE_TOKEN, REF)
     assert str(e.value) == "Supabase's answer was not readable"
