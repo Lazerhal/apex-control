@@ -2,7 +2,7 @@
 Supabase and Search Console parts
 
 Revision ID: a6d2e9c4b183
-Revises: f2c7d18a4e60
+Revises: 915d82d5f060
 Create Date: 2026-12-24 20:00:00.000000
 
 """
@@ -15,7 +15,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'a6d2e9c4b183'
-down_revision: Union[str, Sequence[str], None] = 'f2c7d18a4e60'
+down_revision: Union[str, Sequence[str], None] = '915d82d5f060'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
