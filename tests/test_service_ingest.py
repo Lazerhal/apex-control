@@ -466,6 +466,20 @@ def test_search_console_refresh_failing_in_build_says_rerun(monkeypatch):
     assert "secret" not in str(e.value)
 
 
+def test_search_console_broken_login_says_rerun(monkeypatch):
+    from google.auth.exceptions import MalformedError
+    from src.integrations import google
+
+    def broken(*a, **k):
+        raise MalformedError("secret words")
+    monkeypatch.setattr(google, "_service", broken)
+    with pytest.raises(IngestError) as e:
+        search_console.read_sync(SITE, date(2026, 12, 24),
+                                 creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
+    assert str(e.value) == ("The Google login could not be used (MalformedError); "
+                            "rerun scripts/google_auth.py")
+
+
 def test_search_console_client_has_a_timeout(monkeypatch):
     from src.integrations import google
     seen = {}

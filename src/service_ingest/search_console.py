@@ -72,7 +72,8 @@ def _query(service, site: str, start: date, end: date, dimensions: list[str] | N
 
 def read_sync(site: str, today: date, creds=None) -> ServiceRead:
     import httplib2
-    from google.auth.exceptions import GoogleAuthError as GoogleLibraryError, RefreshError
+    from google.auth.exceptions import GoogleAuthError as GoogleLibraryError
+    from google.auth.exceptions import RefreshError, TransportError
     from googleapiclient.errors import HttpError
 
     window, before_window = windows(today)
@@ -104,10 +105,14 @@ def read_sync(site: str, today: date, creds=None) -> ServiceRead:
     except RefreshError:
         # A refresh can also fail inside build(), which _execute does not wrap
         raise IngestError(google.EXPIRED) from None
-    except (OSError, httplib2.HttpLib2Error, GoogleLibraryError) as e:
-        # GoogleLibraryError: google-auth's own, a token refresh that could not reach Google
+    except (OSError, httplib2.HttpLib2Error, TransportError) as e:
+        # TransportError: google-auth's, a token refresh that could not reach Google
         # DNS, TLS and connection errors (httplib2's are not OSErrors): its type, never its words
         raise IngestError(f"Could not reach Search Console ({type(e).__name__})") from None
+    except GoogleLibraryError as e:
+        # Any other google-auth error is the login itself, not the network
+        raise IngestError(f"The Google login could not be used ({type(e).__name__}); "
+                          f"{google.RERUN}") from None
     return summarize(site, this, before, top, window)
 
 
