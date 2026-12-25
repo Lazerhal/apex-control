@@ -1,4 +1,5 @@
 """Bringing the documents kept in a project's repo into APEX (src/scribe/repo_docs.py)."""
+import json
 import shutil
 from datetime import datetime, timedelta
 
@@ -151,7 +152,8 @@ async def test_an_import_adds_what_apex_does_not_have(repo, db):
     assert project["short_description"] == "Electrical calculators"
     assert "- Box fill" in (repo.folder / "docs/what-works.md").read_text()
     event = await db.fetchrow("select * from events where kind = 'docs.imported'")
-    assert event["module"] == "scribe" and "Ten sales" not in event["payload"]
+    payload = event["payload"] if isinstance(event["payload"], dict) else json.loads(event["payload"])
+    assert event["module"] == "scribe" and payload == {"apex_id": repo.project["apex_id"], "changes": 2}
     # Again: nothing more to take in
     again = await repo_docs.import_files("VLF", repo.files())
     assert again.plan.added == [] and again.refused is None
@@ -450,3 +452,14 @@ async def test_an_unreadable_apex_md_in_the_folder_stops_the_import(repo, monkey
     result = await repo_docs.import_files("VLF", repo.files())
     assert result.refused == "a file in Scribe's folder changed during the import"
     assert (await repo.project_now())["goal"] is None
+
+
+async def test_files_without_an_id_check_out_with_a_warning(repo, capsys):
+    await repo.copy()
+    for path in repo.repo.rglob("*.md"):
+        path.write_text(path.read_text().replace(f"apex_id: {repo.project['apex_id']}", "apex_id: null")
+                        .replace(f"| Apex ID | {repo.project['apex_id']} |", f"| Apex ID | {MISSING} |"))
+    checked = repo_docs.check_files(repo.files(), datetime.now(zone()).date())
+    assert checked.problems == [] and any("apex_id" in w for w in checked.warnings)
+    assert repo_docs.run_check(repo.repo) == 0
+    assert capsys.readouterr().out.startswith("no apex_id: product-tool")

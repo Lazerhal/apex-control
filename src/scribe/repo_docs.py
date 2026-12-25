@@ -73,7 +73,8 @@ def check_files(files: dict[str, str], today: date) -> Checked:
     checked = Checked(parsed.apex_id, identity.get("type"), identity.get("stage"),
                       problems=list(parsed.problems))
     if not parsed.apex_id:
-        checked.problems.append("no file names the project's apex_id")
+        # Not a problem: an import takes the files as the project its command names
+        checked.warnings.append("no file names the project's apex_id: import them with the project's key")
     sections = load()
     known = True
     if checked.project_type not in sections[IDENTITY].fields["type"].values:
@@ -267,7 +268,9 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
 
 async def _project(session, key: str, lock: bool = False) -> Project | None:
     query = select(Project).where(Project.key == key.upper(), Project.deleted_at.is_(None))
-    return await session.scalar(query.with_for_update(key_share=True) if lock else query)
+    # FOR UPDATE, not a sync's FOR KEY SHARE: key-share locks don't wait for each other, and a sync
+    # must not write the folder between the import's check and its commit
+    return await session.scalar(query.with_for_update() if lock else query)
 
 
 async def diff(key: str, files: dict[str, str], replace: bool = False) -> tuple[Plan | None, str]:
@@ -306,7 +309,7 @@ async def import_files(key: str, files: dict[str, str], replace: bool = False) -
                         refused="Scribe's folder isn't in sync: sort that out first")
     today = datetime.now(zone()).date()
     async with AsyncSessionLocal() as session:
-        # Locked, as a sync locks it: the scheduled sync waits
+        # Locked: a sync, scheduled or through the API, waits until the import is stored
         project = await _project(session, key, lock=True)
         if project is None:
             return Imported(None, refused=f"there is no project {key.upper()}")
