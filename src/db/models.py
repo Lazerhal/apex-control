@@ -14,6 +14,10 @@ from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_O
 from src.grok_rules import LEARN_KINDS as GROK_LEARN_KINDS, LESSON_KINDS as GROK_LESSON_KINDS, LESSON_SOURCES as GROK_LESSON_SOURCES, LESSON_STATUSES as GROK_LESSON_STATUSES, MAX_ABOUT as GROK_MAX_ABOUT, MAX_LESSON as GROK_MAX_LESSON, REPO_PATTERN as GROK_REPO_PATTERN
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
 from src.ledger.rules import KINDS as INCOME_KINDS, SOURCES as INCOME_SOURCES
+from src.ledger.rules import (
+    BILLING as LEDGER_BILLING, CRITICALITY as LEDGER_CRITICALITY,
+    DEPENDENCY_STATUSES as LEDGER_DEPENDENCY_STATUSES, VENDOR_CATEGORIES as LEDGER_CATEGORIES,
+    VENDOR_SOURCES as LEDGER_SOURCES, VENDOR_STATUSES as LEDGER_STATUSES)
 from src.machine.power_rules import EVENT_KINDS as POWER_EVENT_KINDS, EVENT_SOURCES as POWER_EVENT_SOURCES, STAGES as POWER_STAGES, UPS_SOURCES
 from src.machine.sensors import SOURCES as MACHINE_SOURCES
 
@@ -799,6 +803,73 @@ class IncomeSource(Base):
     )
 
 
+class LedgerVendor(Base):
+    """One vendor, subscription or service a project depends on, kept once however many
+    projects use it (src/ledger/register.py). A value nobody knows yet stays null, and the Costs
+    page lists it for Hunter to fill in: Ledger never guesses an amount."""
+    __tablename__ = "ledger_vendors"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String(100), nullable=False)
+    category = Column(String(20), nullable=False, default="other", server_default="other")
+    plan = Column(String(100))  # the vendor's own name for it: Free, Pro, Hobby
+    billing = Column(String(20))  # None: not known yet
+    amount_usd = Column(Numeric(10, 2))  # None: not known yet
+    renews_on = Column(Date)  # next bill, or when a trial ends
+    status = Column(String(20), nullable=False, default="active", server_default="active")
+    notes = Column(Text)
+    source = Column(String(10), nullable=False, default="hunter", server_default="hunter")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    # The database deletes a vendor's dependencies with it (ON DELETE CASCADE)
+    dependencies = relationship("LedgerDependency", back_populates="vendor",
+                                cascade="all, delete-orphan", passive_deletes=True)
+
+    __table_args__ = (
+        CheckConstraint(f"category IN {sql_list(LEDGER_CATEGORIES)}", name="ck_ledger_vendors_category"),
+        CheckConstraint(f"billing IS NULL OR billing IN {sql_list(LEDGER_BILLING)}",
+                        name="ck_ledger_vendors_billing"),
+        CheckConstraint(f"status IN {sql_list(LEDGER_STATUSES)}", name="ck_ledger_vendors_status"),
+        CheckConstraint(f"source IN {sql_list(LEDGER_SOURCES)}", name="ck_ledger_vendors_source"),
+        CheckConstraint("amount_usd IS NULL OR amount_usd >= 0", name="ck_ledger_vendors_amount"),
+        # One row per vendor, whatever its case
+        Index("uq_ledger_vendors_name", func.lower(name), unique=True),
+    )
+
+
+class LedgerDependency(Base):
+    """A project's use of a Ledger vendor: what for, how much it matters, and its share of the
+    cost. share_pct None: an even split of what the shares named leave."""
+    __tablename__ = "ledger_dependencies"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    vendor_id = Column(UUID(as_uuid=True), ForeignKey("ledger_vendors.id", ondelete="CASCADE"),
+                       nullable=False)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"),
+                        nullable=False)
+    purpose = Column(Text)
+    criticality = Column(String(20), nullable=False, default="important",
+                         server_default="important")
+    status = Column(String(20), nullable=False, default="in-use", server_default="in-use")
+    share_pct = Column(Numeric(5, 2))
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    vendor = relationship("LedgerVendor", back_populates="dependencies")
+
+    __table_args__ = (
+        CheckConstraint(f"criticality IN {sql_list(LEDGER_CRITICALITY)}",
+                        name="ck_ledger_dependencies_criticality"),
+        CheckConstraint(f"status IN {sql_list(LEDGER_DEPENDENCY_STATUSES)}",
+                        name="ck_ledger_dependencies_status"),
+        CheckConstraint("share_pct IS NULL OR (share_pct >= 0 AND share_pct <= 100)",
+                        name="ck_ledger_dependencies_share"),
+        UniqueConstraint("vendor_id", "project_id", name="uq_ledger_dependencies_vendor_project"),
+        Index("idx_ledger_dependencies_project", "project_id"),
+    )
+
+
 class ReusableAsset(Base):
     __tablename__ = "reusable_assets"
 
@@ -963,6 +1034,39 @@ class RepoActivity(Base):
     error = Column(Text)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ServiceRead(Base):
+    """What one of Sentinel's service ingestors (src/service_ingest) last read of one part of a
+    project: a Railway or Render service, a Supabase project or a Search Console site. One row
+    per project, source and target. A failed read keeps the last good data and sets error."""
+    __tablename__ = "service_reads"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"),
+                        nullable=False)
+    # One of SOURCES in src/service_ingest/run.py
+    source = Column(String(20), nullable=False)
+    # What was read: a service id, a Supabase ref or a Search Console site, never a key
+    target = Column(String(300), nullable=False)
+    name = Column(String(100))
+    # The service's own word for its state (SUCCESS, live, ACTIVE_HEALTHY), from the last good read
+    status = Column(String(40))
+    # good, warn, bad or unknown (HEALTH in src/service_ingest/base.py)
+    health = Column(String(10))
+    url = Column(String(500))
+    # [{label, value, url, at}] for the page, and a note on what the read left out
+    facts = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    note = Column(String(300))
+    checked_at = Column(DateTime(timezone=True), nullable=False)
+    ok_at = Column(DateTime(timezone=True))
+    error = Column(Text)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "source", "target", name="uq_service_reads_target"),
+    )
 
 
 # ── Project Type Extensions ───────────────────────────────────────

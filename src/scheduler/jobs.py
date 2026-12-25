@@ -89,6 +89,16 @@ async def github_ingest() -> None:
     await run_job()
 
 
+async def service_ingest() -> None:
+    from src.service_ingest.run import run_job
+    await run_job()
+
+
+async def findings_ingest() -> None:
+    from src.findings_ingest.run import run_job
+    await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -189,12 +199,31 @@ JOBS = (
         run=github_ingest, timeout_seconds=20 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
     JobSpec(
+        id="service-ingest", name="Service ingestors",
+        description="Reads each project's Railway and Render deploys, Supabase status and Search "
+                    "Console clicks for the Integrations page. Off when SERVICE_INGEST is false; "
+                    "each source reads nothing until its settings are set.",
+        # INTERVAL_MINUTES in src/service_ingest/run.py. A few calls a target, 20 s each at most
+        trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
+        run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
+    JobSpec(
         id="ledger-income", name="Income",
         description="Reads income from Stripe and Gumroad (read only) for the Costs page and "
                     "/costs. Does nothing until LEDGER_STRIPE_KEYS or LEDGER_GUMROAD_TOKEN is set.",
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A first read of a busy account pages through a year of records
         run=ledger_income, timeout_seconds=900, module="ledger", quiet=True),
+    JobSpec(
+        id="findings-ingest", name="Findings from Sentry and Plausible",
+        description="Turns Sentry errors of the last 24 hours and Plausible's week-on-week "
+                    "traffic into findings (read only). Does nothing until SENTRY_TOKEN with "
+                    "SENTRY_PROJECTS, or PLAUSIBLE_URL with its key and sites, is set; off when "
+                    "FINDINGS_INGEST is false.",
+        # One Sentry call a project and two or three Plausible calls a site, 20 s each at most
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "

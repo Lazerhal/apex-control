@@ -27,6 +27,9 @@ if {name!r} == "systemctl":
             pathlib.Path({state!r}).write_text(json.dumps(state))
         if state.get("restart_slow"):
             sys.exit("Job for " + unit + ".service canceled")
+    elif "apex-backup-offsite" in args:
+        for key, value in state["offsite"].items():
+            print(f"{{key}}={{value}}")
     elif "apex-backup" in args:
         for key, value in state["backup"].items():
             print(f"{{key}}={{value}}")
@@ -53,6 +56,7 @@ class World:
         self.folder = folder
         self.units, self.screens = {}, {"apex-forge": "❯ type here", "apex-rc": "✔ Connected · repos"}
         self.backup = {"Result": "success"}
+        self.offsite = {"LoadState": "not-found", "Result": "success"}  # not installed
         self.dump = folder / "apex-2026-12-18.dump"
         self.dump.write_text("backup")
         self.pages = {}
@@ -66,7 +70,7 @@ class World:
 
     def save(self):
         (self.folder / "world.json").write_text(json.dumps(
-            {"units": self.units, "screens": self.screens, "backup": self.backup,
+            {"units": self.units, "screens": self.screens, "backup": self.backup, "offsite": self.offsite,
              "restart_refused": self.restart_refused, "stays_broken": self.stays_broken,
              "restart_slow": self.restart_slow}))
 
@@ -137,6 +141,7 @@ async def world(tmp_path, monkeypatch, add_job):
     monkeypatch.setattr(supervisor, "RECHECK_SECONDS", 0)
     monkeypatch.setattr(sentinel, "DRILL_FILE", tmp_path / "sentinel-drill.json")
     monkeypatch.setattr(supervisor, "BACKUP_FOLDER", tmp_path)
+    monkeypatch.setattr(supervisor, "OFFSITE_STATUS", tmp_path / "offsite.json")
     real = httpx.AsyncClient
     monkeypatch.setattr(supervisor.httpx, "AsyncClient",
                         lambda **options: real(**{"transport": httpx.MockTransport(world.answer), **options}))
@@ -435,6 +440,70 @@ async def test_no_backup_at_all(world):
     world.dump.unlink()
     [text] = await world.round()
     assert "There is no backup in" in text
+
+
+def offsite_ran(world, hours_ago=1.0, result="ok"):
+    """apex-backup-offsite is installed and wrote its status file."""
+    world.offsite = {"LoadState": "loaded", "Result": "success"}
+    finished = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours_ago * 3600))
+    (world.folder / "offsite.json").write_text(json.dumps(
+        {"finished": finished, "day": "2026-12-24", "result": result, "message": "", "files": [],
+         "pruned": []}))
+
+
+async def test_offsite_not_installed_says_nothing(world):
+    assert await world.round() == []
+
+
+async def test_offsite_installed_and_fresh(world):
+    offsite_ran(world)
+    assert await world.round() == []
+
+
+async def test_offsite_failed(world):
+    offsite_ran(world)
+    world.offsite["Result"] = "exit-code"
+    [text] = await world.round()
+    assert "The last off-site backup failed" in text
+
+
+async def test_offsite_status_says_failed(world):
+    offsite_ran(world, result="failed")
+    [text] = await world.round()
+    assert "The last off-site backup failed" in text
+
+
+async def test_offsite_old(world):
+    offsite_ran(world, hours_ago=40)
+    [text] = await world.round()
+    assert "The newest off-site backup is 40 hours old" in text
+
+
+async def test_offsite_masked_unit_is_a_problem(world):
+    world.offsite = {"LoadState": "masked", "Result": "success"}
+    [text] = await world.round()
+    assert "The off-site backup unit can't run (LoadState=masked)" in text
+
+
+async def test_offsite_installed_but_never_ran(world):
+    world.offsite = {"LoadState": "loaded", "Result": "success"}
+    [text] = await world.round()
+    assert "There is no off-site backup yet" in text
+
+
+async def test_offsite_problem_is_over_once_it_runs(world):
+    offsite_ran(world, hours_ago=40)
+    await world.round()
+    offsite_ran(world)
+    [text] = await world.round()
+    assert "Over now" in text and "off-site" in text
+
+
+async def test_offsite_status_unreadable_is_a_failed_check(world):
+    world.offsite = {"LoadState": "loaded", "Result": "success"}
+    (world.folder / "offsite.json").write_text("{not json")
+    [text] = await world.round()
+    assert "could not check the off-site backup" in text
 
 
 def failing_scandir(monkeypatch, failures):

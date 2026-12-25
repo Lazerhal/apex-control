@@ -1,0 +1,15 @@
+# Started by apex-backup.service when the nightly database dump succeeded (see
+# apex-backup.service.d/offsite.conf). Install: infra/backup/README.md.
+[Unit]
+Description=APEX: Coolify configs and the encrypted off-site copy to Google Drive
+After=apex-backup.service docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/apex-backup-offsite
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+NoNewPrivileges=yes
+TimeoutStartSec=3h

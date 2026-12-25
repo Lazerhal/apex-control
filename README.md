@@ -25,7 +25,9 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
-- `src/ledger/` — Ledger: income from Stripe and Gumroad, read only, next to costs
+- `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors and Plausible traffic into findings
+- `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
+  project's costs, dependencies and status
 
 ## Scout
 
@@ -85,7 +87,9 @@ their own words later; the page is the review's data until then.
 ## Google (Calendar and Gmail, read-only)
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes
-`calendar.readonly` and `gmail.readonly` only. `list_events(days=7)` returns the primary
+`calendar.readonly` and `gmail.readonly` only. The login script also asks for
+`webmasters.readonly` for the Search Console ingestor (Service ingestors); Calendar and Gmail
+work without it. `list_events(days=7)` returns the primary
 calendar's upcoming events. `list_recent_emails(n=10)` returns the newest inbox emails, with
 subject, from, date and snippet only, never the body. Nothing sends or edits. The helpers are
 synchronous; from async code, call them with `asyncio.to_thread`.
@@ -551,6 +555,55 @@ The keys go into Bitwarden first, then into `.env`, then restart the API. Check 
 .venv/bin/python -m src.ledger sync
 ```
 
+## Costs, dependencies and statuses (Ledger)
+
+Ledger's register keeps every vendor, subscription and service the projects depend on once
+(`ledger_vendors`), and which projects use each one (`ledger_dependencies`): what for, how much
+they need it (critical, important, optional), whether they use it now or only plan to, and their
+share of its cost. A vendor no project uses, or the part of one that no project's share takes,
+is shared. `GET /api/ledger` and the Ledger section at the bottom of the Costs page show, for
+every live project:
+
+- **Status:** its stage and status note, and a money status worked out from the figures:
+  values missing, costs nothing, costs but no income yet, pays for itself, or costs more than
+  it earns. The docs' `cost_efficiency_flag` is shown as it is; Oracle sets it later.
+- **Dependencies:** each vendor it uses or plans to, with its share of the monthly cost.
+- **Costs:** its share of the register's vendors a month, its docs' cost items and services
+  that no vendor it uses now covers (matched by name, so nothing is counted twice; a docs
+  figure that differs from the register's, or one for a vendor still planned, is listed to
+  check; a per-use docs cost with no monthly figure is unknown, never 0), paid model spend and
+  net income (US dollars) over the window. On-plan model runs cost nothing extra. Its total
+  and net are a month: the window's model spend and income are scaled to 30 days first, so a
+  90-day window never sets three months of income against one month of costs.
+
+A vendor bills monthly, yearly (a twelfth a month), per use (its amount is a typical month),
+free or once (no monthly cost). Only active and cancelling vendors are billed now; trial,
+planned, paused and cancelled ones count as 0. Shares that were entered are taken as they are,
+and projects with none split what is left evenly; shares over 100% are scaled down and listed.
+
+**Nothing is guessed.** A billing or amount nobody entered stays unknown, the project's money
+status says so, and the section's "To fill in" list names it: an amount, how it bills, a
+renewal or trial-end date (yearly plans and trials), which projects use a vendor, a project
+with nothing recorded or no status note. Renewals in the next 30 days are listed too, and a
+renewal date that has passed asks for the next one.
+
+Vendors are added, changed and removed on the Costs page (`POST /api/ledger/vendors`,
+`PATCH` and `DELETE /api/ledger/vendors/{id}`), and a project's use is set or removed by its key
+(`PUT` and `DELETE /api/ledger/vendors/{id}/projects/{KEY}`). This only records: nothing here
+pays, changes or cancels anything at a vendor. Mark a vendor cancelled to keep its record.
+
+`python -m src.ledger seed` adds the vendors APEX already knows the projects use, from this
+repo and the master plan's stage list (`src/ledger/seed.py`), each with its projects, a note
+saying where it was seen, and no plan, price or date: those are Hunter's to fill in. Only
+open-source software APEX runs itself, Telegram's Bot API, Google Analytics and Search Console
+are set as free; Stripe and Gumroad are per use at $0, since the income Ledger reads is already
+net of their fees. The seed only adds: a vendor already in the register (by name, whatever the
+case) is left as it is, with its projects, and running it again adds nothing.
+
+```sh
+.venv/bin/python -m src.ledger seed
+```
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is
@@ -636,12 +689,44 @@ wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/d
 what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
 is only written, never read.
 
+### Documents kept in a project's repo
+
+A project's repo can keep its own copy of the documents (`APEX.md` and the same `docs/` files, in
+the format above), as VoltForge's does. `src/scribe/repo_docs.py` brings them into APEX by hand:
+
+    .venv/bin/python -m src.scribe.repo_docs check ~/repos/voltforge       # the files only, no database
+    .venv/bin/python -m src.scribe.repo_docs diff VLF ~/repos/voltforge    # what an import takes in, saves nothing
+    .venv/bin/python -m src.scribe.repo_docs import VLF ~/repos/voltforge  # takes it in, then syncs
+
+An import only adds: a field APEX has no value for, a task, decision, risk or other row APEX doesn't
+have, and a handoff newer than APEX's last one. What APEX already has stays and is listed;
+`--replace` takes the file's value for fields and rows too, but never a handoff that isn't newer. `*Missing*` in a file clears nothing, rows the
+file leaves out stay (so a known issue or service whose name was reworded comes in as a new row,
+and the old one is changed or removed in APEX), and the identity (ID, type, stage, dates) never changes from a file. Files
+that name no `apex_id` count as the project the command names; files that name another project's,
+anything in them that is wrong or looks like a secret, or a Scribe folder that isn't in sync stop
+the import, and nothing is taken in. `check` warns, and still passes, when no file names an
+`apex_id`. It never writes to the repo, and it
+prints section and field names, never what is in them. The event `docs.imported` says how many
+changes were taken in.
+
+Only this format is read. A repo whose documents are in another shape (a README, notes) needs them
+written into these files first. GearGame Daily's and DIY Cut List's repos keep theirs in `docs/`
+with no `apex_id`, so they import as GGD and DCL: `check`, then `diff`, then `import`.
+
 Every night at 23:40, `src/scribe/handoff.py` writes a handoff for each project in development or live
 that something happened in since its last one: merged pull requests and commits (read from the checkout
 in `local_path`, without fetching), finished tasks, change requests, decisions, solved issues and
 notes. No model is involved. The last handoff a person or a session wrote is quoted for 30 days. There
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
+
+## Backups
+
+The nightly database dump goes to `F:\APEX-backups` at 3:00. After it, `apex-backup-offsite` saves
+Coolify's database and config files to F:, and sends an encrypted copy of the dump, the Coolify
+archive and the newest `.env` copy to Google Drive. `sudo apex-restore-test` proves a day restores.
+Setup, the key and recovery: [infra/backup/README.md](infra/backup/README.md).
 
 ## Supervisor
 
@@ -906,6 +991,125 @@ services from its docs (`docs/integrations.md`: name, status, tier, criticality,
 dashboard link when it is an http(s) address) and its GitHub part: connected, read failed (with
 why), not read lately (no good read in 90 minutes), not read yet, not a GitHub repo, or no repo;
 the newest commit, commits in 7 days, CI, and the open PRs with their CI.
+
+## Service ingestors
+
+Sentinel's service ingestors (`src/service_ingest`, the `service-ingest` job) run every 30
+minutes and read what each project's hosting, database and search look like now, for the
+Integrations page. Each source reads nothing until its own settings are set in `.env`; the
+values name a project by its key (`GGD`, `DCL`), and a key may come more than once (two Render
+services). Everything is read-only: GET requests only, plus Railway's GraphQL query and Search
+Console's `searchanalytics.query`, which read. Keys go only in a request header to the service's
+own address: no proxy, no redirects followed, never in a log, an error or the page.
+
+| Source | What it reads | Settings | Key to make |
+|---|---|---|---|
+| Railway | The service's last 10 deployments: the live one, the newest one, its commit and its `*.up.railway.app` address | `RAILWAY_SERVICES=GGD=projectId/environmentId/serviceId`, `RAILWAY_TOKENS=GGD=token` | A project token (Project settings, Tokens) for the production environment: Railway's narrowest kind, one environment of one project. Railway has no read-only token |
+| Render | The service (suspended or not, its address) and its last 10 deploys | `RENDER_SERVICES=DCL=srv-...` (one per service), `RENDER_API_KEY=rnd_...` | An API key (Account settings, API keys). Render's keys reach the whole account and have no read-only kind |
+| Supabase | The project's status (healthy, paused, coming up), Postgres version and region, and the health of db, auth, rest and storage | `SUPABASE_PROJECTS=DCL=ref`, `SUPABASE_ACCESS_TOKEN=sbp_...` | A scoped access token (Account, Access tokens): start from No access, give Project admin: Read on the one project, nothing else |
+| Search Console | Clicks, impressions, click rate and average position for the 7 days ending 3 days ago (Google's data lags), the change on the 7 days before, and the top 3 queries. Every 6 hours | `SEARCH_CONSOLE_SITES=GGD=sc-domain:example.com` (or `https://example.com/` for a URL-prefix property) | None: the Google login from `scripts/google_auth.py`, which now also asks for `webmasters.readonly`. Turn on the Google Search Console API in the Google Cloud project first, then run the script again |
+
+Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
+project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not
+read: its API needs Metricool's paid Advanced plan, and APEX stays on its free plan for now.
+
+Health, for the page's colour: good (running as it should), needs a look (a deploy failed but an
+older one still serves, or the first deploy is still building), down (the running deploy
+crashed, nothing recent is live, the service is suspended, the Supabase project is paused or a
+service is unhealthy), or unknown. A target that can't be read keeps its last good read, with
+the error; a target taken out of the settings loses its row on the next run. A part with no good
+read for 90 minutes (Search Console: 6 hours more) shows as not read lately. The job fails, so
+the supervisor says so, only when every target it tried failed. `SERVICE_INGEST=false` turns it
+off. To read once without waiting:
+
+```sh
+.venv/bin/python -m src.service_ingest
+```
+
+## Findings from Sentry and Plausible
+
+Sentinel's findings ingestor (`src/findings_ingest/`, the `findings-ingest` job) runs every hour
+and turns Sentry errors and Plausible traffic into findings: rows of `recommendations`, which the
+Findings page, `/recommend`, the Reports page and `/weekly` already show. It only reads. Each
+source stays off, and nothing fails, until its settings are all there; then the other still runs.
+
+**Sentry.** For each `KEY=org/project` in `SENTRY_PROJECTS` (a key may repeat: DCL has a backend
+and a frontend project), one `GET /api/0/projects/{org}/{project}/issues/` with
+`query=is:unresolved lastSeen:-24h`, `statsPeriod=24h` and `sort=freq`, 100 issues at most. That
+endpoint takes the project's slug with only `event:read` (Sentry lists it as deprecated beside the
+organization's issues, which wants the project's numeric id). Each issue with events in its 24h
+stats is one `bug-fix` finding. Sentry's user count is not limited to the 24 hours, so it ranks
+only an issue first seen today:
+
+| Severity | When |
+| --- | --- |
+| critical | a fatal error (a crash), or 1,000+ events in 24 hours, or a new issue with 100+ users |
+| high | Sentry says escalating or regressed, or new today with 10+ events or 20+ users, or 100+ events in 24 hours |
+| medium | any other error, and an unhandled exception at any level |
+| low | a handled warning, info or debug message |
+
+The finding says how many events in 24 hours and users (all-time unless the issue is new), the
+level, Sentry's own status, where it happened, and a link to the issue (made from the org and the
+issue's id, never taken from Sentry's answer). An issue in another shape than Sentry documents is
+skipped and logged; the rest of the project is still read, but not counted as read whole.
+
+**Plausible.** For each `KEY=domain` in `PLAUSIBLE_SITES`, Stats API v2 (`POST /api/v2/query` at
+`PLAUSIBLE_URL`; Plausible CE 2.1 or newer) for the last 7 whole days, up to yesterday in
+`APEX_TIMEZONE`, and the 7 before them. A site with under 50 visitors the week before gets nothing,
+since small numbers swing. Otherwise:
+
+| Severity | When | Type |
+| --- | --- | --- |
+| critical | visitors at 5% of the week before or less: the script may be gone, or the site down | bug-fix |
+| high | visitors down 40% or more | traffic-opportunity |
+| medium | visitors down 25% or more | traffic-opportunity |
+| medium | bounce rate up 15 points or more | ux-improvement |
+| low | visitors up 50% or more: see what drove it | traffic-opportunity |
+
+The finding gives both weeks' visitors, pageviews, bounce rate and visit length, and this week's
+top sources (one more query, only when there is a finding).
+
+**One finding each.** A finding's last supporting signal is its source (`Source: sentry
+hal-builds/geargamedaily/123`, `Source: plausible geargamedaily.com visitors 2026-W52`), and later runs find it by
+that, so nothing is made twice. An open finding (new, reviewed, accepted, in progress) gets its
+severity and numbers brought up to date, and keeps its status. A rejected one is never touched
+again. A done one stays done, unless it is a Sentry issue still happening 24 hours after it was
+marked done (or one Sentry calls regressed): then it is new again, and says it came back. A
+Plausible finding is kept for its ISO week; a visitors finding still open from an earlier week is
+updated rather than made again. When a Sentry project or Plausible site was read whole (for
+Sentry, fewer than 100 issues came back and every one could be read; for Plausible, the week before
+had 50+ visitors, so the two weeks could be compared) and an open finding of it got nothing this run, it has
+stopped (no events in 24 hours or resolved in Sentry, or traffic back in range): it is marked
+quiet once (severity low, "Quiet at the last read" with the time, its rationale says so) and keeps
+its status; if it starts again, the next run brings it all back. A new or reopened finding is a `finding.created` or
+`finding.reopened` event (module sentinel). One save runs at a time (a Postgres advisory lock,
+so a hand run during the hourly job waits), and it holds the findings it reads until it commits,
+so a status Hunter sets meanwhile waits for it and then stands.
+
+**Failures.** A Sentry project or Plausible site that can't be read (wrong name, refused token,
+down, or for Plausible a count that is not a number) is logged in APEX's own words, never the source's answer; the others are still read and
+saved, then the job fails naming what failed, so the supervisor says so. A key in
+`SENTRY_PROJECTS` or `PLAUSIBLE_SITES` with no live project fails it the same way.
+
+**Settings** (`.env`; tokens go into Bitwarden first):
+
+- `SENTRY_TOKEN`: a Sentry personal token (User settings, Personal Tokens) with only
+  **event:read**; or an internal integration with only Issue & Event: Read. Organization tokens
+  (`sntrys_`) can't read issues.
+- `SENTRY_PROJECTS`: `GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend,DCL=hal-builds/diycutlist-frontend`
+- `SENTRY_URL`: `https://sentry.io` unless Sentry is self-hosted.
+- `PLAUSIBLE_URL`: the Plausible address APEX reaches, e.g. `https://plausible.example.com`.
+- `PLAUSIBLE_KEY`: a Stats API key (Plausible: Account settings, API keys, Stats API).
+- `PLAUSIBLE_SITES`: for example `GGD=geargamedaily.com,DCL=diycutlist.com`, each domain exactly
+  as the site is named in Plausible.
+- `FINDINGS_INGEST=false` turns the whole job off.
+
+To see what it would make without writing anything, then to run it once:
+
+```sh
+.venv/bin/python -m src.findings_ingest --dry-run
+.venv/bin/python -m src.findings_ingest
+```
 
 ## Grok review
 

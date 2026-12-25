@@ -132,6 +132,28 @@ class Settings(BaseSettings):
     # Sentinel's GitHub ingestor (src/github_ingest.py): every 30 minutes, commits, open PRs and
     # CI of each project's repo, read with the gh login of the user APEX runs as. false: none
     github_ingest: bool = True
+    # Sentinel's service ingestors (src/service_ingest): every 30 minutes, the hosting and database
+    # status of each project's Railway, Render and Supabase parts, and every 6 hours its Search
+    # Console clicks. Read only. Each one reads nothing until its own settings below are set.
+    # false: none of them run
+    service_ingest: bool = True
+    # Railway: each service as KEY=projectId/environmentId/serviceId, comma separated (a key may
+    # come more than once), and each project key's Railway project token (Railway's narrowest:
+    # one environment of one project) as KEY=token pairs. Empty: Railway is not read
+    railway_services: str = ""
+    railway_tokens: str = ""
+    # Render: each service as KEY=srv-... pairs, comma separated (a key may come more than once),
+    # and the API key (Render has no read-only keys). Empty: Render is not read
+    render_services: str = ""
+    render_api_key: str = ""
+    # Supabase: each project as KEY=ref pairs, and a scoped access token (sbp_...) with only
+    # Project admin: Read on those projects. Empty: Supabase is not read
+    supabase_projects: str = ""
+    supabase_access_token: str = ""
+    # Search Console: each site as KEY=site pairs, comma separated, the site written as Search
+    # Console writes it (sc-domain:example.com or https://example.com/). Read with the Google
+    # login of scripts/google_auth.py. Empty: Search Console is not read
+    search_console_sites: str = ""
     # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
@@ -183,6 +205,20 @@ class Settings(BaseSettings):
     # Which project each Gumroad product belongs to, as product_id=KEY pairs, comma separated.
     # A product not listed counts as shared income
     ledger_gumroad_products: str = ""
+    # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
+    # traffic into findings, read only. false: none. Each source is off until its settings are set
+    findings_ingest: bool = True
+    # A Sentry token that can read issues and events (event:read) and nothing else
+    sentry_token: str = ""
+    sentry_url: str = "https://sentry.io"
+    # Which Sentry projects each APEX project has, as KEY=org/project pairs, comma separated
+    # (e.g. "GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend"). A key may repeat
+    sentry_projects: str = ""
+    # Plausible (self-hosted on Coolify): its address, a Stats API key, and each project's site
+    # as KEY=domain pairs, comma separated (e.g. "GGD=geargamedaily.com")
+    plausible_url: str = ""
+    plausible_key: str = ""
+    plausible_sites: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -348,6 +384,128 @@ class Settings(BaseSettings):
                 raise ValueError(f"LEDGER_GUMROAD_PRODUCTS has {product} twice")
             seen.add(product)
         return value
+
+    @field_validator("railway_services", "render_services", "supabase_projects",
+                     "search_console_sites", "railway_tokens")
+    @classmethod
+    def ingest_pairs_are_named(cls, value: str, info) -> str:
+        # The messages name the setting and the project key, never a token
+        from src.service_ingest.targets import check_pairs
+        return check_pairs(info.field_name, value)
+
+    @field_validator("render_api_key")
+    @classmethod
+    def render_key_is_a_key(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"rnd_[A-Za-z0-9]{10,200}", value):
+            raise ValueError("RENDER_API_KEY must be a Render API key (rnd_...)")
+        return value
+
+    @field_validator("supabase_access_token")
+    @classmethod
+    def supabase_token_is_a_token(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"sbp_[A-Za-z0-9]{20,200}", value):
+            raise ValueError("SUPABASE_ACCESS_TOKEN must be a Supabase access token (sbp_...)")
+        return value
+
+    @model_validator(mode="after")
+    def railway_tokens_for_every_service(self):
+        from src.service_ingest.targets import pairs
+        keys = {key for key, _ in pairs(self.railway_services)}
+        tokens = {key for key, _ in pairs(self.railway_tokens)}
+        if missing := sorted(keys - tokens):
+            raise ValueError("RAILWAY_TOKENS has no token for " + ", ".join(missing)
+                             + " (each project key in RAILWAY_SERVICES needs its project token)")
+        return self
+
+    @field_validator("sentry_url", "plausible_url")
+    @classmethod
+    def address_is_web(cls, value: str, info) -> str:
+        value = value.strip().rstrip("/")
+        if not value:
+            return value
+        try:
+            parts = urlsplit(value)
+            parts.port  # urlsplit only checks the port when it is read (https://host:bad)
+        except ValueError:
+            parts = None
+        if not parts or parts.scheme not in ("http", "https") or not parts.hostname \
+                or parts.query or parts.fragment or parts.username or parts.password:
+            raise ValueError(f"{info.field_name.upper()} must be an http(s) address with no "
+                             "login, query or fragment and a numeric port if any, e.g. "
+                             "https://plausible.example.com")
+        return value
+
+    @field_validator("sentry_token", "plausible_key")
+    @classmethod
+    def token_is_one_word(cls, value: str, info) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_\-.=+/]{8,500}", value):
+            raise ValueError(f"{info.field_name.upper()} must be one token, with no spaces")
+        return value
+
+    @field_validator("sentry_projects")
+    @classmethod
+    def sentry_projects_are_named(cls, value: str) -> str:
+        seen = set()
+        for pair in value.split(","):
+            if not pair.strip():
+                continue
+            key, _, project = (part.strip() for part in pair.partition("="))
+            org, _, slug = project.partition("/")
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", org) \
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,99}", slug):
+                raise ValueError("SENTRY_PROJECTS must be KEY=org/project pairs, comma separated, "
+                                 "e.g. GGD=hal-builds/geargamedaily")
+            # One Sentry project under two APEX projects would give each issue two findings
+            if (org, slug) in seen:
+                raise ValueError(f"SENTRY_PROJECTS has {org}/{slug} twice")
+            seen.add((org, slug))
+        return value
+
+    @field_validator("plausible_sites")
+    @classmethod
+    def plausible_sites_are_named(cls, value: str) -> str:
+        seen = set()
+        for pair in value.split(","):
+            if not pair.strip():
+                continue
+            key, _, site = (part.strip() for part in pair.partition("="))
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", site):
+                raise ValueError("PLAUSIBLE_SITES must be KEY=domain pairs, comma separated, "
+                                 "e.g. GGD=geargamedaily.com")
+            if site.lower() in seen:
+                raise ValueError(f"PLAUSIBLE_SITES has {site} twice")
+            seen.add(site.lower())
+        return value
+
+    @property
+    def sentry_project_list(self) -> list[tuple[str, str, str]]:
+        """Each APEX project key with one of its Sentry projects: (key, org, project)."""
+        found = []
+        for pair in self.sentry_projects.split(","):
+            if pair.strip():
+                key, _, project = (part.strip() for part in pair.partition("="))
+                org, _, slug = project.partition("/")
+                found.append((key, org, slug))
+        return found
+
+    @property
+    def plausible_site_list(self) -> list[tuple[str, str]]:
+        """Each APEX project key with its Plausible site: (key, domain)."""
+        pairs = (pair.partition("=") for pair in self.plausible_sites.split(",") if pair.strip())
+        return [(key.strip(), site.strip()) for key, _, site in pairs]
+
+    @property
+    def sentry_ready(self) -> bool:
+        return bool(self.sentry_token and self.sentry_url and self.sentry_projects.strip())
+
+    @property
+    def plausible_ready(self) -> bool:
+        return bool(self.plausible_url and self.plausible_key and self.plausible_sites.strip())
 
     @property
     def ledger_stripe_accounts(self) -> dict[str, str]:
