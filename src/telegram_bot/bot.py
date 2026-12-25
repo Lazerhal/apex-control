@@ -88,6 +88,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/reboot [reason] — restart the PC (you approve, then confirm a code)\n"
         "/ups — the UPS, a power outage and the last power events\n"
         "/ups cancel — stop the safe shutdown after a power loss\n"
+        "/grok — the repos Grok reviews and the lessons waiting for your OK; /grok help for more\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/today — today's and tomorrow's calendar events\n"
@@ -1062,6 +1063,121 @@ async def cmd_promote(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await message.reply_text(f"{row['type']} is now {row['level']} ({row['level_name']}). "
                              "A failure or a correction drops it back one level.")
+
+
+GROK_USAGE = (
+    "Usage:\n"
+    "/grok — the repos Grok reviews, today's reviews and the lessons waiting\n"
+    "/grok add <owner/name> [KEY] [about] — Grok reviews that repo too (its code goes to xAI)\n"
+    "/grok remove <owner/name> — Grok stops reviewing it\n"
+    "/grok lessons [owner/name] — lessons waiting for your OK; /grok lessons all for every one\n"
+    "/grok ok <L-n> or /grok no <L-n> — approve or reject a lesson\n"
+    "/grok lesson <owner/name or all> <check> — add your own lesson, used at once\n"
+    "/grok wrong <owner/name or all> <what> — something Grok got wrong, not to report again")
+LESSONS_FETCHED = 200
+
+
+def grok_state_text(state: dict) -> str:
+    on = [r for r in state["repos"] if r["enabled"]]
+    lines = [f"Grok reviews {plural(len(on), 'repo')}:"]
+    lines += [f"- {r['repo']}" + (f" ({r['project_key']})" if r["project_key"] else "") for r in on]
+    if not on:
+        lines.append("- none: /grok add owner/name")
+    auto = ("off (GROK_AUTO_REVIEW=false)" if not state["auto_review"]
+            else "off (GROK_REVIEWS_PER_DAY=0)" if state["reviews_per_day"] <= 0 else "on")
+    lines.append(f"Reviews today: {state['reviews_today']} of {state['reviews_per_day']} "
+                 f"(automatic reviews {auto})")
+    learn = ("off (GROK_LEARN=false)" if not state["learn"]
+             else "off (GROK_LESSONS_PER_DAY=0)" if state["lessons_per_day"] <= 0
+             else f"on, up to {state['lessons_per_day']} a day")
+    lines.append(f"Lessons: {state['lessons_approved']} in use, {state['lessons_proposed']} "
+                 f"waiting for your OK. Learning {learn}.")
+    if state["lessons_proposed"]:
+        lines.append("See them with /grok lessons.")
+    return "\n".join(lines)
+
+
+def lesson_lines(lessons: list[dict], title: str) -> list[str]:
+    if not lessons:
+        return [f"{title}: none."]
+    lines = [f"{title} ({len(lessons)}):"]
+    for lesson in lessons:  # every one fetched: split_message cuts the reply into messages
+        where = lesson["repo"] or "every repo"
+        status = "" if lesson["status"] == "proposed" else f", {lesson['status']}"
+        kind = "false alarm, " if lesson.get("kind") == "false_alarm" else ""
+        lines.append(f"{lesson['ref']} [{kind}{where}, from {lesson['source']}{status}] "
+                     f"{one_line(lesson['text'], 320)}")
+    if len(lessons) >= LESSONS_FETCHED:
+        lines.append(f"Only the newest {LESSONS_FETCHED}: python -m src.grok_lessons all lists every one.")
+    if any(lesson["status"] == "proposed" for lesson in lessons):
+        lines.append("Approve one with /grok ok L-n, or reject it with /grok no L-n.")
+    return lines
+
+
+@owner_only
+async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Grok's repos and lessons. Only Hunter changes them, with Austin's own key: a repo on the
+    list sends its code to xAI."""
+    message = update.effective_message
+    text = message.text or ""
+    words = text.split()
+    action = words[1].lower() if len(words) > 1 else ""
+    try:
+        if not action:
+            reply = grok_state_text(await api_json("GET", "/api/grok", "read Grok's state"))
+        elif action == "lessons" and len(words) <= 3:
+            which = words[2] if len(words) == 3 else ""
+            params = {"status": "all" if which.lower() == "all" else "proposed",
+                      "limit": LESSONS_FETCHED}
+            if which and which.lower() != "all":
+                params["repo"] = which
+            lessons = await api_json("GET", "/api/grok/lessons", "read the lessons", params=params)
+            title = "Lessons" if params["status"] == "all" else "Lessons waiting for your OK"
+            reply = "\n".join(lesson_lines(lessons, title))
+        elif action in ("add", "remove", "ok", "no", "lesson", "wrong") and is_edit(update):
+            reply = NOT_DECIDED_ON_EDIT
+        elif action == "add" and len(words) >= 3:
+            # /grok add owner/name [KEY] [about...]
+            rest = text.split(maxsplit=3)[3:] or [""]
+            key, about = None, rest[0].strip()
+            first = about.split(maxsplit=1)
+            if first and re.fullmatch(PROJECT_KEY_PATTERN, first[0]):
+                key, about = first[0], first[1] if len(first) > 1 else ""
+            row = await api_json("POST", "/api/grok/repos", f"add {one_line(words[2], 60)}",
+                                 owner=True, json={"repo": words[2], "project_key": key,
+                                                   "about": about or None})
+            reply = (f"Grok now reviews {row['repo']}"
+                     + (f" ({row['project_key']})" if row["project_key"] else "")
+                     + ": its new PR commits from the next run on. Its code goes to xAI.")
+        elif action == "remove" and len(words) == 3 and words[2].count("/") == 1:
+            row = await api_json("DELETE", f"/api/grok/repos/{words[2]}",
+                                 f"remove {one_line(words[2], 60)}", owner=True)
+            reply = f"Grok no longer reviews {row['repo']}. Its lessons are kept."
+        elif action in ("ok", "no") and len(words) == 3 and re.fullmatch(r"[Ll]-?\d{1,9}", words[2]):
+            number = words[2].lstrip("Ll-")
+            row = await api_json("PATCH", f"/api/grok/lessons/{number}", "decide on the lesson",
+                                 owner=True,
+                                 json={"status": "approved" if action == "ok" else "rejected"})
+            done = ("approved: Grok checks for it from the next review on" if row["status"] == "approved"
+                    else "rejected: it is not used")
+            reply = f"{row['ref']} {done}.\n{one_line(row['text'], 320)}"
+        elif action in ("lesson", "wrong") and len(words) >= 4:
+            _, _, repo, check = text.split(maxsplit=3)
+            kind = "check" if action == "lesson" else "false_alarm"
+            row = await api_json("POST", "/api/grok/lessons", "add the lesson", owner=True,
+                                 json={"repo": repo, "text": check, "kind": kind})
+            where = row["repo"] or "every repo"
+            what = "in use" if kind == "check" else "noted as a false alarm"
+            reply = f"{row['ref']} {what} for {where}: {one_line(row['text'], 320)}"
+        else:
+            reply = GROK_USAGE
+    except ApiProblem as e:
+        reply = str(e)
+    except (KeyError, TypeError, ValueError):
+        logger.exception("Could not read Grok's state")
+        reply = "Could not read the APEX API's answer."
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
 
 
 class ApprovalWatch:
@@ -2620,6 +2736,7 @@ COMMANDS = {
     "shutdown": (cmd_shutdown, True),
     "reboot": (cmd_reboot, True),
     "ups": (cmd_ups, True),
+    "grok": (cmd_grok, True),
 }
 PASTED_COMMAND_REPLY = ("That looks like a command, but something invisible was in front of the /. "
                         "Try typing the / yourself.")

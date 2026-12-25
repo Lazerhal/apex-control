@@ -162,7 +162,21 @@ def fakes(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{fakes.bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
     monkeypatch.setenv("HOME", str(tmp_path))  # never the real Grok in ~/.local/bin
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)  # the repo's copy goes in tmp_path too
-    monkeypatch.setattr(grok_review, "REPO_URL", str(ORIGIN))  # never GitHub
+    fakes.origin = ORIGIN  # never GitHub: where every repo is read from
+    monkeypatch.setattr(grok_review, "repo_url", lambda repo: str(fakes.origin))
+    # Grok's list and lessons, without the database: set fakes.allowed and fakes.lessons
+    fakes.allowed = {grok_review.REPO.lower(): grok_review.Repo(
+        grok_review.REPO, "APX", grok_review.DEFAULT_ABOUT)}
+    fakes.lessons = ([], [])
+
+    async def allowed():
+        return fakes.allowed
+
+    async def lessons(repo):
+        fakes.lessons_asked = repo
+        return fakes.lessons
+    monkeypatch.setattr(grok_review, "allowed_repos", allowed)
+    monkeypatch.setattr(grok_review, "lessons_for", lessons)
     return fakes
 
 
@@ -174,7 +188,7 @@ async def test_posts_one_comment(fakes):
     assert "Not reviewed (generated, or too large): `web/package-lock.json`" in fakes.comment
     # It reads the PR and comments: no other gh command, and only on this repo
     assert {tuple(call[:2]) for call in fakes.gh_calls} == {
-        ("repo", "view"), ("pr", "view"), ("pr", "diff"), ("pr", "comment")}
+        ("pr", "view"), ("pr", "diff"), ("pr", "comment")}
     assert all(grok_review.REPO in call for call in fakes.gh_calls)
 
 
@@ -309,11 +323,14 @@ async def test_worker_prs_are_reviewed(fakes):
     assert fakes.comment
 
 
-async def test_private_repo_never_reaches_grok(fakes):
-    fakes.github(visibility="PRIVATE")
-    with pytest.raises(ReviewError, match="not public"):
+async def test_a_repo_not_on_the_list_never_reaches_grok(fakes):
+    with pytest.raises(ReviewError, match="not on Grok's list"):
+        await grok_review.review(39, repo="Lazerhal/secret-stuff")
+    fakes.allowed = {}
+    with pytest.raises(ReviewError, match="not on Grok's list"):
         await grok_review.review(39)
     assert fakes.seen is None
+    assert not (fakes.folder / "gh.log").exists()  # not even the PR is read
 
 
 async def test_new_commit_while_reading_the_diff(fakes):
@@ -472,7 +489,7 @@ async def test_a_failed_read_is_an_error_not_a_missing_file(fakes):
 
 
 async def test_no_folder_for_the_copy_means_a_diff_only_review(fakes, monkeypatch):
-    monkeypatch.setattr(grok_review, "cache_folder", lambda: Path("/proc/no-such/apex-control.git"))
+    monkeypatch.setattr(grok_review, "cache_folder", lambda repo=None: Path("/proc/no-such/apex-control.git"))
     await grok_review.review(39)
     assert "You only get the diff." in fakes.seen["prompt"]
     assert "which saw only the diff." in fakes.comment
@@ -486,7 +503,7 @@ async def test_a_draft_is_reviewed_by_hand_but_not_automatically(fakes):
 
 
 async def test_without_the_code_the_review_is_of_the_diff_only(fakes, monkeypatch):
-    monkeypatch.setattr(grok_review, "REPO_URL", str(fakes.folder / "nowhere"))
+    fakes.origin = fakes.folder / "nowhere"
     await grok_review.review(39)
     assert "You only get the diff." in fakes.seen["prompt"] and "FILE " not in fakes.seen["prompt"]
     assert len(fakes.calls) == 1  # nothing to check against
@@ -604,7 +621,7 @@ async def test_names_that_are_nowhere_are_said_to_be_missing(fakes):
 async def test_definitions_come_before_uses(fakes):
     origin, commit = make_origin({"a/use.py": "from b import thing\nthing()\n",
                                   "b/__init__.py": "x = 1\n\n\ndef thing():\n    pass\n"}, pr=7)
-    grok_review.REPO_URL = str(origin)  # the fakes fixture puts it back
+    fakes.origin = origin
     code = await grok_review.fetch_code(7, commit)
     point = grok_review.parse_points("- **Minor** (likely) `thing`: x")[0][0]
     found = await grok_review.point_code(code, point, ["a/use.py"])
@@ -630,3 +647,199 @@ def test_points_are_read():
         ("Major", "sure"), ("Critical", "hunch"), ("Major", "likely")]
     assert points[1].text == HUNCH
     assert rest == "Some words first.\n- a list"
+
+
+# ── Grok's list of repos, secrets and lessons ─────────────────────
+
+ORIGINAL_ALLOWED = grok_review.allowed_repos  # before the fakes fixture replaces it
+TOKEN = "ghp_" + "Z9y8X7w6" * 5
+
+
+async def test_a_private_repo_on_the_list_is_reviewed(fakes):
+    fakes.allowed["lazerhal/voltforge"] = grok_review.Repo("Lazerhal/voltforge", "VLF", "a Next.js site")
+    await grok_review.review(39, repo="lazerhal/VoltForge")  # GitHub's names ignore case
+    assert {call[call.index("-R") + 1] for call in fakes.gh_calls if "-R" in call} == {"Lazerhal/voltforge"}
+    assert "reviewing a pull request of a Next.js site." in fakes.seen["prompt"]
+    assert "Python (FastAPI" not in fakes.seen["prompt"]
+    assert fakes.lessons_asked == "Lazerhal/voltforge"
+    folder = grok_review.cache_folder("Lazerhal/voltforge")
+    assert folder.parts[-2:] == ("lazerhal", "voltforge.git") and (folder / "HEAD").exists()
+
+
+async def test_a_repo_without_words_on_it_is_named(fakes):
+    fakes.allowed["lazerhal/x"] = grok_review.Repo("Lazerhal/x")
+    await grok_review.review(39, repo="Lazerhal/x", dry_run=True)
+    assert "reviewing a pull request of the repo Lazerhal/x." in fakes.seen["prompt"]
+
+
+async def test_the_git_login_comes_from_gh(fakes, monkeypatch):
+    seen = []
+    real = grok_review._git
+
+    async def git_spy(folder, *args):
+        seen.append(args)
+        return await real(folder, *args)
+    monkeypatch.setattr(grok_review, "_git", git_spy)
+    await grok_review.review(39, dry_run=True)
+    for args in seen:
+        if "clone" in args or "fetch" in args:
+            assert args[:4] == grok_review.GIT_LOGIN
+
+
+async def test_secret_files_never_reach_grok(fakes):
+    diff = (DIFF + "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n+DB_PASSWORD=Sup3rS3cretPassw0rd\n"
+            "diff --git a/docs/ok.md b/certs/server.pem\nrename from docs/ok.md\nrename to certs/server.pem\n"
+            "diff --git a/src/keys.py b/src/keys.py\n--- a/src/keys.py\n+++ b/src/keys.py\n@@ -0,0 +1 @@\n"
+            "+-----BEGIN " + "EC PRIVATE KEY-----\n"
+            f"diff --git a/src/client.py b/src/client.py\n--- a/src/client.py\n+++ b/src/client.py\n@@ -0,0 +1 @@\n"
+            f'+TOKEN = "{TOKEN}"\n')
+    fakes.github(diff=diff)
+    await grok_review.review(39)
+    prompt = fakes.seen["prompt"]
+    assert "Sup3rS3cretPassw0rd" not in prompt and TOKEN not in prompt and "PRIVATE KEY" not in prompt
+    assert "FILE .env" not in prompt and "server.pem" not in prompt and "src/keys.py" not in prompt
+    assert 'TOKEN = "[redacted]"' in prompt and "src/app.py" in prompt
+    assert ("Not sent to Grok (may hold secrets): `.env`, `certs/server.pem`, `src/keys.py`"
+            in fakes.comment)
+    assert "was hidden from Grok in: `src/client.py`" in fakes.comment
+
+
+async def test_a_file_holding_a_key_goes_even_if_its_diff_shows_only_the_middle(fakes):
+    body = "\n".join("QUJD" * 16 for _ in range(4))
+    key = "-----BEGIN " + f"RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n"
+    origin, commit = make_origin({"src/app.py": APP, "src/keys.py": f"KEY = '''\n{key}'''\n"}, pr=39)
+    fakes.origin = origin
+    fakes.github(pull(headRefOid=commit), diff=DIFF + "diff --git a/src/keys.py b/src/keys.py\n"
+                 "--- a/src/keys.py\n+++ b/src/keys.py\n@@ -3 +3 @@\n-old middle line\n+new middle line\n")
+    await grok_review.review(39)
+    assert "new middle line" not in fakes.seen["prompt"]
+    assert "Not sent to Grok (may hold secrets): `src/keys.py`" in fakes.comment
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_a_deleted_file_with_a_key_middle_goes(fakes, reachable):
+    middle = "QUJD" * 12  # shorter than a PEM line: not redacted, but like a key's middle
+    fakes.github(diff=DIFF + "diff --git a/old/key.txt b/old/key.txt\ndeleted file mode 100644\n"
+                 f"--- a/old/key.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-{middle}\n-end\n")
+    if not reachable:
+        fakes.origin = fakes.folder / "nowhere"
+    await grok_review.review(39)
+    assert middle not in fakes.seen["prompt"]
+    assert "Not sent to Grok (may hold secrets): `old/key.txt`" in fakes.comment
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_a_deleted_file_with_full_pem_lines_goes(fakes, reachable):
+    # A full PEM line is redacted first; the key check still sees it and the whole file goes,
+    # with the key's short last line
+    line, tail = "QUJD" * 16, "QUJDRA=="
+    fakes.github(diff=DIFF + "diff --git a/old/key.txt b/old/key.txt\ndeleted file mode 100644\n"
+                 f"--- a/old/key.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-{line}\n-{line}\n-{tail}\n")
+    if not reachable:
+        fakes.origin = fakes.folder / "nowhere"
+    await grok_review.review(39)
+    assert line not in fakes.seen["prompt"] and tail not in fakes.seen["prompt"]
+    assert "old/key.txt" not in fakes.seen["prompt"]
+    assert "Not sent to Grok (may hold secrets): `old/key.txt`" in fakes.comment
+
+
+async def test_a_deleted_file_with_a_hash_is_still_reviewed(fakes):
+    sha = "0123456789abcdef" * 4  # a SHA-256 on its own line: a hash, not a key
+    fakes.github(diff=DIFF + "diff --git a/old/sums.txt b/old/sums.txt\ndeleted file mode 100644\n"
+                 f"--- a/old/sums.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-{sha}\n")
+    await grok_review.review(39)
+    assert "old/sums.txt" in fakes.seen["prompt"]
+    assert "may hold secrets" not in fakes.comment
+
+
+async def test_the_check_step_never_shows_a_key(fakes):
+    key = "-----BEGIN " + "PRIVATE KEY-----\n" + ("QUJD" * 16 + "\n") * 2 + "-----END " + "PRIVATE KEY-----\n"
+    origin, commit = make_origin({"src/app.py": APP, "src/keys.py": "SIGNING = '''\n" + key + "'''\n",
+                                  "src/other.py": "# QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\n"
+                                                  "QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\n"}, pr=39)
+    fakes.origin = origin
+    fakes.github(pull(headRefOid=commit))
+    code = await grok_review.fetch_code(39, commit)
+    assert await code.find("SIGNING") == []  # the file holds a key: none of it
+    assert await code.find("PRIVATE") == []
+    hits = await code.find("QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD")
+    assert [(path, line) for path, line, _ in hits] == [("src/other.py", 1)]  # the bare line goes
+
+
+async def test_a_token_in_a_file_name_stays_out_of_the_comment(fakes):
+    name = ".env." + TOKEN
+    fakes.github(diff=DIFF + f"diff --git a/{name} b/{name}\n+A=1\n")
+    await grok_review.review(39)
+    assert TOKEN not in fakes.comment and "`.env.[redacted]`" in fakes.comment
+
+
+async def test_only_secrets_is_nothing_to_review(fakes):
+    fakes.github(diff="diff --git a/.env b/.env\n+A=1\n")
+    with pytest.raises(grok_review.NothingToReview, match="may hold secrets"):
+        await grok_review.review(39)
+    assert fakes.seen is None
+
+
+async def test_the_check_step_never_shows_a_secret(fakes):
+    origin, commit = make_origin({"src/app.py": APP + f'\nGH = "{TOKEN}"\n', ".env": "API_SECRET_NAME=abc\n",
+                                  "src/use.py": "from app import API_SECRET_NAME\n"}, pr=39)
+    fakes.origin = origin
+    fakes.github(pull(headRefOid=commit))
+    code = await grok_review.fetch_code(39, commit)
+    assert await code.read(".env") is None
+    assert TOKEN not in await code.read("src/app.py")
+    point = grok_review.parse_points("- **Major** (hunch) `API_SECRET_NAME` and `src/app.py:9`: x")[0][0]
+    found = await grok_review.point_code(code, point, [])
+    assert ".env" not in found and "abc" not in found and TOKEN not in found
+    assert "src/use.py" in found
+
+
+async def test_lessons_and_false_alarms_go_into_the_review(fakes):
+    fakes.lessons = (["Check that every new route checks the owner @first.", "Look for N+1 queries."],
+                     ["Literal[NAMES] with a tuple NAMES is valid Python."])
+    await grok_review.review(39)
+    prompt = fakes.seen["prompt"]
+    assert "1. Check that every new route checks the owner " + AT + "first." in prompt
+    assert "2. Look for N+1 queries." in prompt
+    assert "were wrong. Don't report them again" in prompt
+    assert "- Literal[NAMES] with a tuple NAMES is valid Python." in prompt
+    assert prompt.index("Look for N+1") < prompt.index("DIFF=====")  # before the data
+    assert "made this repo's 2 learned checks. It was told of 1 earlier false alarm." in fakes.comment
+
+
+def test_only_the_newest_lessons_that_fit(monkeypatch):
+    monkeypatch.setattr(grok_review, "MAX_LESSONS", 3)
+    assert grok_review.pick_lessons(["a", "b", " ", "c", "d"]) == ["b", "c", "d"]
+    monkeypatch.setattr(grok_review, "MAX_LESSONS_TEXT", 20)
+    assert grok_review.pick_lessons(["x" * 8, "y" * 8, "z" * 8]) == ["z" * 8]
+    assert grok_review.lessons_text([], []) == ""
+
+
+async def test_the_list_comes_from_the_database(db, fakes):
+    await db.execute("insert into grok_repos (repo, project_key, about, added_by, enabled) values "
+                     "('Lazerhal/voltforge', 'VLF', 'a site', 't', true), "
+                     "('Lazerhal/old', null, null, 't', false)")
+    allowed = await ORIGINAL_ALLOWED()
+    assert allowed == {"lazerhal/voltforge": grok_review.Repo("Lazerhal/voltforge", "VLF", "a site")}
+
+
+@pytest.mark.parametrize("visibility, repos", [("PUBLIC", [grok_review.REPO]), ("PRIVATE", [])])
+async def test_without_the_list_only_a_public_apex_control(fakes, monkeypatch, visibility, repos):
+    async def broken(session):
+        raise OSError("no database")
+    monkeypatch.setattr("src.grok_repos.enabled_repos", broken)
+    fakes.github(visibility=visibility)
+    assert [repo.name for repo in (await ORIGINAL_ALLOWED()).values()] == repos
+
+
+async def test_lessons_come_from_the_database(db, fakes):
+    await db.execute("insert into grok_lessons (repo, text, kind, source, status) values "
+                     "(null, 'Every repo check', 'check', 'hunter', 'approved'), "
+                     "('Lazerhal/voltforge', 'Voltforge check', 'check', 'fix', 'approved'), "
+                     "('Lazerhal/voltforge', 'Waiting check', 'check', 'fix', 'proposed'), "
+                     "('Lazerhal/other', 'Other check', 'check', 'fix', 'approved'), "
+                     "('Lazerhal/voltforge', 'Not a bug', 'false_alarm', 'hunter', 'approved')")
+    from src.grok_lessons import approved_lessons
+    async with grok_review.one_session() as session:
+        assert await approved_lessons(session, "lazerhal/VOLTFORGE") == ["Every repo check", "Voltforge check"]
+        assert await approved_lessons(session, "Lazerhal/voltforge", "false_alarm") == ["Not a bug"]
