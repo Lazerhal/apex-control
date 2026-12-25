@@ -68,8 +68,9 @@ def totals(answer) -> dict[str, float]:
     found = {}
     for name, value in zip(METRICS, values):
         n = number(value)
-        if n is None and value is None and name in ("bounce_rate", "visit_duration"):
-            n = 0.0  # null with no visits
+        if n is None and value is None and name in ("bounce_rate", "visit_duration") \
+                and found.get("visitors") == 0:
+            n = 0.0  # null with no visits; with visitors a null rate is no rate at all
         if n is None or n < 0:
             # Never read as 0: against last week that would be a false "almost no visitors"
             raise SourceError(f"Plausible's {name} was not a number")

@@ -316,7 +316,9 @@ async def test_plausible_absent_or_failing():
 
 
 @pytest.mark.parametrize("values", [["unavailable", 0, None, None], [None, 0, 0, 0],
-                                    [-5, 0, 0, 0], [100, 200, "x", 0]])
+                                    [-5, 0, 0, 0], [100, 200, "x", 0],
+                                    # A null rate counts as 0 only with no visitors
+                                    [100, 200, None, 60], [100, 200, 40, None]])
 async def test_plausible_numbers_that_are_not_numbers_are_an_error(values):
     world = World(weeks={"geargamedaily.com": (values, week(200))})
     async with world.client() as client:
