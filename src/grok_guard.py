@@ -19,10 +19,11 @@ REDACTED = "[redacted]"
 
 # Examples and templates hold placeholders, not secrets: they go, with any value still redacted
 _EXAMPLE = r"(?:\.(?:example|sample|template|dist|defaults?))"
+EXAMPLE_ENDS = {"example", "sample", "template", "dist", "default", "defaults"}
 SECRET_PATH = re.compile(
     r"(?:^|/)(?:"
     rf"\.env(?!{_EXAMPLE}$)(?:\.[^/]*)?"  # .env, .env.local, .env.production (not .env.example)
-    rf"|[^/]*\.env(?!{_EXAMPLE}$)"  # prod.env
+    rf"|[^/]*\.env(?!{_EXAMPLE}$)"  # prod.env (prod.env.local and .envrc: secret_path)
     r"|[^/]*\.(?:pem|key|p12|pfx|jks|keystore|ppk|asc|gpg|kdbx|tfvars|tfstate(?:\.backup)?)"
     r"|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?"
     r"|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|dockercfg|pgpass|s3cfg)"
@@ -97,6 +98,11 @@ def secret_path(path: str) -> bool:
     """A file that may hold secrets by its name alone: never sent to Grok in any form."""
     path = path.strip().strip('"')
     if any(part.lower() in SECRET_FOLDERS for part in path.split("/")[:-1]):
+        return True
+    # An env file by any name: prod.env.local, staging.env.production, direnv's .envrc. Checked
+    # without a pattern, which would be slow on a made-up name with many ".env" in it
+    parts = path.rsplit("/", 1)[-1].lower().split(".")
+    if ("env" in parts[1:] or "envrc" in parts[1:2]) and parts[-1] not in EXAMPLE_ENDS:
         return True
     # The name's end decides the rest, and a cut keeps the patterns quick on a made-up long name
     return bool(SECRET_PATH.search(path[-300:]))

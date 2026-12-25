@@ -134,6 +134,9 @@ async def review_new_commits(now=time.monotonic) -> list[str]:
         if (now() - first >= SETTLE_SECONDS and seen not in _reviewed
                 and _tries.get(seen, 0) < TRIES):
             due.append(pr)
+    # The longest waiting first, across repos: a busy repo early in the list can't keep the
+    # others waiting for the next run, and the next (sort keeps repo order for a tie)
+    due.sort(key=lambda pr: _first_seen[_seen(pr)])
     urls: list[str] = []
     final: list[str] = list(unread)  # the PRs whose last try failed, and the repos not read
     try:

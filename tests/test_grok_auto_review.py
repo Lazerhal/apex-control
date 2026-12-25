@@ -401,6 +401,32 @@ async def test_every_repo_on_the_list_is_reviewed(fakes, monkeypatch):
     assert set(listed_repos) == {"Lazerhal/apex-control", "Lazerhal/voltforge"}
 
 
+async def test_the_longest_waiting_pr_goes_first_across_repos(fakes, monkeypatch):
+    fakes.allowed["lazerhal/voltforge"] = gr.Repo("Lazerhal/voltforge", "VLF")
+    lists = {"Lazerhal/apex-control": [], "Lazerhal/voltforge": [listed(number=5)]}
+
+    async def open_prs(repo):
+        return [{**pr, "repo": repo} for pr in lists[repo]]
+    monkeypatch.setattr(auto, "open_prs", open_prs)
+    clock = Clock()
+    seen = []
+
+    async def fake(number, settled, repo=gr.REPO, allowed=None):
+        seen.append((repo, number))
+        clock.now += auto.START_WITHIN_SECONDS  # one review a run
+        return f"https://github.com/{repo}/pull/{number}#c"
+    monkeypatch.setattr(auto, "review", fake)
+    assert await auto.review_new_commits(clock) == []  # voltforge's PR is seen first
+    clock.now += 60
+    lists["Lazerhal/apex-control"] = [listed(number=39)]
+    assert await auto.review_new_commits(clock) == []
+    clock.now += SETTLE
+    await auto.review_new_commits(clock)
+    assert seen == [("Lazerhal/voltforge", 5)]  # though apex-control comes first on the list
+    await auto.review_new_commits(clock)
+    assert seen == [("Lazerhal/voltforge", 5), ("Lazerhal/apex-control", 39)]
+
+
 async def test_a_repo_that_cannot_be_read_does_not_stop_the_others(fakes, monkeypatch):
     fakes.allowed["lazerhal/gone"] = gr.Repo("Lazerhal/gone")
     fakes.github(open=[listed(number=39)])

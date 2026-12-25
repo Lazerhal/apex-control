@@ -116,8 +116,9 @@ MAX_POINT = 1_500
 MAX_REASON = 400
 GENERATED = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock")
 SAFE_AT = "\uff20"  # ＠, a full-width @
-# A diff line that could be from the middle of a private key: a long run of Base64 alone
-KEY_BODY = re.compile(r"(?m)^[+ -]?[A-Za-z0-9+/]{40,4096}={0,2}$")
+# A diff line that could be from the middle of a private key: a long run of Base64 alone. Hex
+# alone is a hash (a SHA-1 or SHA-256 on a line of its own), not a key
+KEY_BODY = re.compile(r"(?m)^[+ -]?(?![0-9a-fA-F]{40,4096}$)[A-Za-z0-9+/]{40,4096}={0,2}$")
 # Credentials to hide in a review. Only known formats: scrub() is for logs, and would also hide
 # findings such as `src/auth.py:12` and long test names. All Grok saw is a diff that is public
 CREDENTIALS = re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|xox[abpr]-|xai-|sk-)[\w-]{16,}"
@@ -410,6 +411,7 @@ class Code:
     def __init__(self, folder: Path, commit: str):
         self.folder, self.commit = folder, commit
         self._lines: dict[str, list[str] | None] = {}
+        self._keyed: dict[str, bool | None] = {}  # find(): whether the whole file holds a key
 
     async def read(self, path: str, limit: int | None = None) -> str | None:
         """The file's text, or None if it is not there, larger than limit (MAX_FILE), not text, or
@@ -471,8 +473,13 @@ class Code:
             fields = line.split("\0")
             if len(fields) == 3 and fields[0].startswith(f"{self.commit}:") and fields[1].isdigit():
                 path = fields[0][len(self.commit) + 1:]
-                if not secret_path(path):  # a .env file's lines are never shown
-                    found.append((path, int(fields[1]), guard(fields[2])))
+                if secret_path(path) or unsafe(fields[2]) or KEY_BODY.search(fields[2]):
+                    continue  # a .env file's lines, a key's first line or middle: never shown
+                if path not in self._keyed:
+                    self._keyed[path] = await self.holds_key(path)
+                if self._keyed[path]:
+                    continue  # a file the diff step left out for its key: none of it is shown
+                found.append((path, int(fields[1]), guard(fields[2])))
         return found
 
 

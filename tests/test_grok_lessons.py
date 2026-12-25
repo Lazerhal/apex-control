@@ -176,6 +176,37 @@ async def test_known_lessons_are_shown_so_none_comes_twice(learning, session):
     assert "- Check that every retry loop has a limit." in learning.calls[0]["prompt"]
 
 
+async def test_turned_down_and_waiting_lessons_are_shown_too(learning, session):
+    no, _ = await gl.add_lesson(session, VLF, "Check that every loop logs its progress.", "fix", "grok-learn")
+    no_id = no.id  # before the next commit expires it
+    await gl.add_lesson(session, None, "Check that every file is closed.", "fix", "grok-learn")
+    await gl.decide(session, no_id, "rejected", "me")
+    learning.merged = [merged(5)]
+    learning.grok_answers("NONE")
+    await gl.learn()
+    prompt = learning.calls[0]["prompt"]
+    assert "- Check that every loop logs its progress." in prompt
+    assert "- Check that every file is closed." in prompt and "turned down" in prompt
+
+
+async def test_a_repo_that_could_not_be_read_is_reported_after_saving(learning, monkeypatch, db):
+    learning.merged = [merged(5)]
+    learning.grok_answers("LESSON: Check that every retry loop has a limit.")
+    real = gl._merged_prs
+
+    async def merged_prs(repo):
+        if repo == "Lazerhal/apex-control":
+            raise gr.ReviewError("gh failed")
+        return await real(repo)
+    monkeypatch.setattr(gl, "_merged_prs", merged_prs)
+    await db.execute("insert into grok_repos (repo, project_key, about, added_by) values "
+                     "('Lazerhal/apex-control', 'APX', 'x', 't') on conflict (repo) do update set enabled = true")
+    with pytest.raises(gr.ReviewError, match="1 lessons proposed; then: Lazerhal/apex-control: gh failed"):
+        await gl.learn()
+    assert [row["text"] for row in await db.fetch("select text from grok_lessons where source = 'fix'")] == [
+        "Check that every retry loop has a limit."]
+
+
 async def test_learning_keeps_to_its_daily_limit(learning, monkeypatch):
     from src.config import get_settings
     settings = get_settings()

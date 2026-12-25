@@ -743,6 +743,29 @@ async def test_a_deleted_file_with_full_pem_lines_goes(fakes, reachable):
     assert "Not sent to Grok (may hold secrets): `old/key.txt`" in fakes.comment
 
 
+async def test_a_deleted_file_with_a_hash_is_still_reviewed(fakes):
+    sha = "0123456789abcdef" * 4  # a SHA-256 on its own line: a hash, not a key
+    fakes.github(diff=DIFF + "diff --git a/old/sums.txt b/old/sums.txt\ndeleted file mode 100644\n"
+                 f"--- a/old/sums.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-{sha}\n")
+    await grok_review.review(39)
+    assert "old/sums.txt" in fakes.seen["prompt"]
+    assert "may hold secrets" not in fakes.comment
+
+
+async def test_the_check_step_never_shows_a_key(fakes):
+    key = "-----BEGIN " + "PRIVATE KEY-----\n" + ("QUJD" * 16 + "\n") * 2 + "-----END " + "PRIVATE KEY-----\n"
+    origin, commit = make_origin({"src/app.py": APP, "src/keys.py": "SIGNING = '''\n" + key + "'''\n",
+                                  "src/other.py": "# QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\n"
+                                                  "QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\n"}, pr=39)
+    fakes.origin = origin
+    fakes.github(pull(headRefOid=commit))
+    code = await grok_review.fetch_code(39, commit)
+    assert await code.find("SIGNING") == []  # the file holds a key: none of it
+    assert await code.find("PRIVATE") == []
+    hits = await code.find("QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD")
+    assert [(path, line) for path, line, _ in hits] == [("src/other.py", 1)]  # the bare line goes
+
+
 async def test_a_token_in_a_file_name_stays_out_of_the_comment(fakes):
     name = ".env." + TOKEN
     fakes.github(diff=DIFF + f"diff --git a/{name} b/{name}\n+A=1\n")

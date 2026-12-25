@@ -14,6 +14,7 @@ PRIVATE_KEY = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVA
 
 @pytest.mark.parametrize("path", [
     ".env", "web/.env", ".env.local", "apps/api/.env.production", "prod.env", "certs/server.pem",
+    ".envrc", "web/.envrc", "prod.env.local", "deploy/prod.env.production",
     "deploy/tls.key", "id_rsa", "home/.ssh/id_ed25519.pub", ".npmrc", ".pypirc", ".netrc",
     "config/credentials.json", "gcp-service-account.json", "client_secret_123.json",
     "secrets.yaml", "config/secrets.json", "secrets/db.txt", ".secrets/token", "infra/prod.tfvars",
@@ -26,7 +27,7 @@ def test_files_that_may_hold_secrets(path):
 @pytest.mark.parametrize("path", [
     ".env.example", "web/.env.sample", ".env.template", "src/app.py", "README.md",
     "src/grok_guard.py", "tests/test_secrets_guard.py", "docs/environment.md", "src/keys.py",
-    "package.json", "src/tokenizer.ts"])
+    "package.json", "src/tokenizer.ts", "prod.env.example", "src/environment.py", "src/envrc_docs.md"])
 def test_ordinary_files(path):
     assert not secret_path(path)
 
