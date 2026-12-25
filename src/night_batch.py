@@ -159,7 +159,7 @@ async def review_open_prs(report: Report) -> None:
                               "number,headRefOid,author,isCrossRepository,state"))
     for pr in prs:
         try:
-            check_pr(pr, "PUBLIC")  # the code stays on this PC; the other checks are the same
+            check_pr(pr)  # the code stays on this PC, so the repo need not be on Grok's list
         except ReviewError:
             continue
         number = pr["number"]

@@ -39,6 +39,11 @@ async def grok_reviews() -> None:
     await review_new_commits()
 
 
+async def grok_learning() -> None:
+    from src.grok_lessons import learn
+    await learn()
+
+
 async def sync_documents() -> None:
     from src.scribe.sync import sync_all  # here, so that the list of jobs loads without Scribe
     await sync_all()
@@ -122,6 +127,14 @@ JOBS = (
         # The last review starts within 8 minutes and takes about an hour at most (every step at
         # its limit): at least START_WITHIN_SECONDS + REVIEW_MOST_SECONDS of grok_auto_review
         run=grok_reviews, timeout_seconds=75 * 60, quiet=True),
+    JobSpec(
+        id="grok-learn", name="Grok lessons",
+        description="Grok reads merged fix PRs and CodeRabbit's points it missed, and proposes "
+                    "checks for its future reviews; Hunter approves each one (/grok lessons). At "
+                    "most GROK_LESSONS_PER_DAY calls a day. Off when GROK_LEARN is false.",
+        # Early, when no one is pushing: a call takes a few minutes, 10 calls well under the limit
+        trigger=lambda tz: CronTrigger(hour=5, minute=10, timezone=tz),
+        run=grok_learning, timeout_seconds=90 * 60),
     JobSpec(
         id="scribe-sync", name="Project documents",
         description="Reads in changed documents, writes them out again and scores them.",
