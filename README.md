@@ -634,6 +634,31 @@ wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/d
 what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
 is only written, never read.
 
+### Documents kept in a project's repo
+
+A project's repo can keep its own copy of the documents (`APEX.md` and the same `docs/` files, in
+the format above), as VoltForge's does. `src/scribe/repo_docs.py` brings them into APEX by hand:
+
+    .venv/bin/python -m src.scribe.repo_docs check ~/repos/voltforge       # the files only, no database
+    .venv/bin/python -m src.scribe.repo_docs diff VLF ~/repos/voltforge    # what an import takes in, saves nothing
+    .venv/bin/python -m src.scribe.repo_docs import VLF ~/repos/voltforge  # takes it in, then syncs
+
+An import only adds: a field APEX has no value for, a task, decision, risk or other row APEX doesn't
+have, and a handoff newer than APEX's last one. What APEX already has stays and is listed;
+`--replace` takes the file's value for fields and rows too, but never a handoff that isn't newer. `*Missing*` in a file clears nothing, rows the
+file leaves out stay (so a known issue or service whose name was reworded comes in as a new row,
+and the old one is changed or removed in APEX), and the identity (ID, type, stage, dates) never changes from a file. Files
+that name no `apex_id` count as the project the command names; files that name another project's,
+anything in them that is wrong or looks like a secret, or a Scribe folder that isn't in sync stop
+the import, and nothing is taken in. `check` warns, and still passes, when no file names an
+`apex_id`. It never writes to the repo, and it
+prints section and field names, never what is in them. The event `docs.imported` says how many
+changes were taken in.
+
+Only this format is read. A repo whose documents are in another shape (a README, notes) needs them
+written into these files first. GearGame Daily's and DIY Cut List's repos keep theirs in `docs/`
+with no `apex_id`, so they import as GGD and DCL: `check`, then `diff`, then `import`.
+
 Every night at 23:40, `src/scribe/handoff.py` writes a handoff for each project in development or live
 that something happened in since its last one: merged pull requests and commits (read from the checkout
 in `local_path`, without fetching), finished tasks, change requests, decisions, solved issues and
