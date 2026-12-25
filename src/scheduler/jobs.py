@@ -84,6 +84,11 @@ async def github_ingest() -> None:
     await run_job()
 
 
+async def findings_ingest() -> None:
+    from src.findings_ingest.run import run_job
+    await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -182,6 +187,16 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A first read of a busy account pages through a year of records
         run=ledger_income, timeout_seconds=900, module="ledger", quiet=True),
+    JobSpec(
+        id="findings-ingest", name="Findings from Sentry and Plausible",
+        description="Turns Sentry errors of the last 24 hours and Plausible's week-on-week "
+                    "traffic into findings (read only). Does nothing until SENTRY_TOKEN with "
+                    "SENTRY_PROJECTS, or PLAUSIBLE_URL with its key and sites, is set; off when "
+                    "FINDINGS_INGEST is false.",
+        # One Sentry call a project and two or three Plausible calls a site, 20 s each at most
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "

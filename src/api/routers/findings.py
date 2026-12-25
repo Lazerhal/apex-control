@@ -1,7 +1,8 @@
 """The Findings page: Oracle's recommendations for every live project, and marking them.
 
-Findings live in the recommendations table. Nothing writes them yet (Oracle's daily
-improvement engine comes later), so the list may well be empty.
+Findings live in the recommendations table. Sentinel's findings ingestor (src/findings_ingest)
+writes them from Sentry errors and Plausible traffic once those are set up; Oracle's daily
+improvement engine comes later. Until then the list may well be empty.
 """
 import uuid
 from datetime import datetime, timezone
