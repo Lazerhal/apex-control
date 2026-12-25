@@ -87,6 +87,14 @@ def test_one_railway_token_may_serve_two_keys_and_each_service_needs_one():
     assert "RAILWAY_TOKENS has no token for GGD" in str(e.value)
 
 
+def test_url_prefix_sites_keep_their_path_case():
+    check_pairs("search_console_sites", "GGD=https://example.com/Shop/,DCL=https://example.com/shop/")
+    with pytest.raises(ValueError):  # the same property: only scheme and host ignore case
+        check_pairs("search_console_sites", "GGD=https://Example.com/shop/,DCL=https://example.com/shop/")
+    with pytest.raises(ValueError):
+        check_pairs("search_console_sites", "GGD=sc-domain:example.com,DCL=sc-domain:EXAMPLE.com")
+
+
 def test_pairs_split_at_the_first_equals():
     assert pairs(" A=b=c , ,D=e") == [("A", "b=c"), ("D", "e")]
 
@@ -297,6 +305,18 @@ async def test_supabase_paused_project_is_bad_and_health_not_asked():
     assert found.health == "bad" and "paused" in found.note and len(seen) == 1
 
 
+@pytest.mark.parametrize("answer", [{"db": "ok"}, None])
+async def test_supabase_unreadable_health_fails_the_read(answer):
+    async with mock(supabase_handler(health=answer)) as client:
+        if answer is None:  # supabase_handler's default is a good list: send null itself
+            client = httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json=None) if r.url.path.endswith("/health")
+                else httpx.Response(200, json=PROJECT)))
+        with pytest.raises(IngestError) as e:
+            await supabase.read(client, SUPABASE_TOKEN, REF)
+    assert str(e.value) == "Supabase's answer was not readable"
+
+
 async def test_supabase_health_refused_keeps_the_status():
     async with mock(supabase_handler(health_status=403)) as client:
         found = await supabase.read(client, SUPABASE_TOKEN, REF)
@@ -391,6 +411,23 @@ def test_search_console_http_errors_are_its_own_words(monkeypatch):
         search_console.read_sync(SITE, date(2026, 12, 24),
                                  creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
     assert "can't see this site" in str(e.value) and "secret" not in str(e.value)
+
+
+def test_search_console_unreachable_is_its_own_words(monkeypatch):
+    import httplib2
+    from src.integrations import google
+
+    class Unreachable(FakeSearchConsole):
+        def query(self, siteUrl, body):
+            class Req:
+                def execute(self_inner):
+                    raise httplib2.ServerNotFoundError("Unable to find the server at secret.host")
+            return Req()
+    monkeypatch.setattr(google, "_service", lambda *a: Unreachable([]))
+    with pytest.raises(IngestError) as e:
+        search_console.read_sync(SITE, date(2026, 12, 24),
+                                 creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
+    assert str(e.value) == "Could not reach Search Console (ServerNotFoundError)"
 
 
 def test_calendar_and_gmail_do_not_need_the_search_console_scope():
@@ -533,6 +570,39 @@ def test_a_target_longer_than_its_column_is_refused():
         check_pairs("search_console_sites", "GGD=https://" + "a" * 253 + "/" + "b" * 60)
 
 
+async def test_a_failed_save_does_not_stop_the_run(client, configure, monkeypatch):
+    """A save the database refuses rolls the session back; the run still decides the next
+    target (a Search Console row read before) without loading anything again."""
+    from sqlalchemy.exc import SQLAlchemyError
+    await new_project(client, "DIY Cut List", "DCL")
+    configure(render_services=f"DCL={RENDER_API}", render_api_key=RENDER_KEY,
+              search_console_sites=f"DCL={SITE}")
+
+    async def fake_read(site, today):
+        return ServiceRead(status="Dec 15 to Dec 21", health="good", name=site)
+    monkeypatch.setattr(search_console, "read", fake_read)
+    assert (await ingest(fake_services()))["ok"] == 2
+    real_store = run.store
+
+    async def refusing(db, project_id, target, now, read, error):
+        if target.source == "render":
+            await db.execute(__import__("sqlalchemy").text("select 1"))
+            raise SQLAlchemyError("refused")
+        return await real_store(db, project_id, target, now, read, error)
+    monkeypatch.setattr(run, "store", refusing)
+    counts = await ingest(fake_services(), now=NOW + timedelta(hours=1))
+    assert counts == {"ok": 0, "failed": 1, "not_due": 1}
+
+
+async def test_by_hand_with_nothing_set_up_drops_old_rows(client, configure, capsys):
+    await new_project(client, "DIY Cut List", "DCL")
+    configure(render_services=f"DCL={RENDER_API}", render_api_key=RENDER_KEY)
+    await ingest(fake_services())
+    configure()
+    assert await run._main() == 0
+    assert await rows() == {} and "nothing to read" in capsys.readouterr().out
+
+
 async def test_bad_health_is_stored(client, configure):
     await new_project(client, "DIY Cut List", "DCL")
     configure(**ALL)
@@ -662,3 +732,22 @@ async def test_stripe_and_gumroad_come_from_ledger(client, configure):
     assert gumroad_feed["facts"][0]["value"] == "$0.00 net from 0 sales"
     assert by_key["OTH"]["feeds"] == []
     assert "rk_live_" not in json.dumps(res)
+
+
+async def test_a_partly_refunded_sale_is_said(client, configure):
+    from src.db.models import IncomeRecord, IncomeSource
+    from src.db.session import AsyncSessionLocal
+    vlf = await new_project(client, "VoltForge", "VLF")
+    configure(ledger_gumroad_token="g" * 30, ledger_gumroad_products="prod1=VLF")
+    now = datetime.now(timezone.utc)
+    async with AsyncSessionLocal() as db:
+        db.add_all([
+            IncomeSource(source="gumroad", account="gumroad", last_run_at=now, last_ok_at=now),
+            IncomeRecord(source="gumroad", account="gumroad", external_id="s1", kind="sale",
+                         project_id=vlf["id"], product="prod1", occurred_at=now - timedelta(days=1),
+                         currency="usd", amount_minor=1000, fee_minor=0, net_minor=1000,
+                         partly_refunded=True)])
+        await db.commit()
+    (feed,) = (await client.get("/api/integrations")).json()["projects"][0]["feeds"]
+    assert feed["facts"][0]["value"] == ("$10.00 net from 1 sale (1 partly refunded by an amount "
+                                         "Gumroad does not give, so the net may be lower)")

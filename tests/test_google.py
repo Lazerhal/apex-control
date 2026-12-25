@@ -454,6 +454,21 @@ def test_the_script_says_nothing_when_search_console_is_granted(script, tmp_path
     assert set(google.load_credentials(token).scopes) == set(every)
 
 
+def test_the_script_saves_only_the_scopes_granted(script, tmp_path, monkeypatch, capsys):
+    """Asked for all three, allowed Calendar and Gmail: the saved login must not claim Search
+    Console, so its ingestor says to sign in again instead of blaming the site."""
+    client, token = tmp_path / "google-client.json", tmp_path / "google-token.json"
+    client.write_text("{}")
+    every = SCOPES + google.OPTIONAL_SCOPES
+    monkeypatch.setattr(script, "InstalledAppFlow",
+                        FakeFlow.returning(creds(scopes=every, granted=SCOPES)))
+    assert script.main(client, token) == 0
+    saved = json.loads(token.read_text())
+    assert set(saved["scopes"]) == set(SCOPES) and saved["refresh_token"] == REFRESH
+    assert google.SEARCH_CONSOLE_SCOPE not in set(google.load_credentials(token).scopes)
+    assert no_secrets(capsys.readouterr().out)
+
+
 def test_the_script_saves_nothing_if_a_scope_was_not_granted(script, tmp_path, monkeypatch, capsys):
     client, token = tmp_path / "google-client.json", tmp_path / "google-token.json"
     client.write_text("{}")

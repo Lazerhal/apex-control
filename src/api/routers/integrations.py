@@ -137,6 +137,10 @@ def feed_from_row(row: ServiceRead, now: datetime) -> FeedStatus:
 def income_fact(income) -> FeedFact:
     figures = income.figures()
     value = f"${figures.net_usd:,.2f} net from {figures.sales} sale{'' if figures.sales == 1 else 's'}"
+    if figures.partly_refunded:
+        # Gumroad gives no amount for a partial refund: the sale's whole price is still counted
+        value += (f" ({figures.partly_refunded} partly refunded by an amount Gumroad does not give, "
+                  "so the net may be lower)")
     if figures.other_currency:
         value += f", and {figures.other_currency} in other currencies (not added up)"
     return FeedFact(label=f"Last {INCOME_DAYS} days", value=value)

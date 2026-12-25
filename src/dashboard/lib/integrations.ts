@@ -132,17 +132,17 @@ export function feedNeedsLook(feed: Pick<FeedStatus, 'state' | 'health'>): boole
 
 // The line a feed shows under its name when there is something to say
 export function feedNote(feed: FeedStatus, ingestOn: boolean): string | null {
+  // The note (a Ledger key no longer set, say) follows what the state says
+  const withNote = (said: string) => (feed.note ? `${said} ${feed.note}` : said);
+  const ledger = feed.source === 'stripe' || feed.source === 'gumroad';
   switch (feed.state) {
     case 'waiting':
-      if (feed.source === 'stripe' || feed.source === 'gumroad') return 'Not read yet: Ledger reads it every hour.';
-      return ingestOn ? 'Not read yet: the service ingestors read it on their next run.' : 'Not read: the service ingestors are off (SERVICE_INGEST=false).';
+      if (ledger) return feed.note ? `Not read yet. ${feed.note}` : 'Not read yet: Ledger reads it every hour.';
+      return withNote(ingestOn ? 'Not read yet: the service ingestors read it on their next run.' : 'Not read: the service ingestors are off (SERVICE_INGEST=false).');
     case 'stale':
-      return 'No good read for a while: the job may not be running.';
-    case 'error': {
-      // The note (a Ledger key no longer set, say) still shows after the failure
-      const failed = feed.error ? `Last read failed: ${feed.error}` : 'Last read failed.';
-      return feed.note ? `${failed} ${feed.note}` : failed;
-    }
+      return feed.note ? `Not read lately. ${feed.note}` : 'No good read for a while: the job may not be running.';
+    case 'error':
+      return withNote(feed.error ? `Last read failed: ${feed.error}` : 'Last read failed.');
     default:
       return feed.note;
   }

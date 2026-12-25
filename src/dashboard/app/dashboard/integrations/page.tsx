@@ -256,7 +256,7 @@ export default function IntegrationsPage() {
             <Stat label="Need a look" value={counts.needLook} color={counts.needLook ? '#EF4444' : undefined} />
             <Stat label="Open PRs" value={counts.openPrsCapped ? `${counts.openPrs}+` : counts.openPrs} />
             <Stat label="Services" value={counts.services} />
-            <Stat label="Parts read" value={counts.feeds} color={counts.feedsNeedLook ? '#F59E0B' : undefined} />
+            <Stat label="Parts" value={counts.feeds} color={counts.feedsNeedLook ? '#F59E0B' : undefined} />
           </div>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 16px' }}>
             {ingest?.enabled

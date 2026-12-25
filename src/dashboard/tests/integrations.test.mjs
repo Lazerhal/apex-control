@@ -247,6 +247,12 @@ describe('feeds', () => {
     assert.match(m.feedNote(feed({ state: 'waiting' }), false), /SERVICE_INGEST=false/);
     assert.match(m.feedNote(feed({ state: 'waiting', source: 'stripe' }), false), /Ledger/);
     assert.equal(m.feedNote(feed({ note: 'paused' }), true), 'paused');
+    // A note still shows when the feed waits or is stale (a Ledger key no longer set, say)
+    assert.equal(m.feedNote(feed({ state: 'stale', source: 'gumroad', note: 'Its key is no longer set.' }), true),
+      'Not read lately. Its key is no longer set.');
+    assert.equal(m.feedNote(feed({ state: 'waiting', source: 'gumroad', note: 'Its key is no longer set.' }), true),
+      'Not read yet. Its key is no longer set.');
+    assert.match(m.feedNote(feed({ state: 'stale' }), true), /may not be running/);
     assert.equal(m.feedNote(feed({ state: 'error', error: 'Gumroad refused the key (401)', note: 'Its key is no longer set.' }), true),
       'Last read failed: Gumroad refused the key (401) Its key is no longer set.');
   });

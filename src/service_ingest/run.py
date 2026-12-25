@@ -52,6 +52,14 @@ class Target:
     read: Callable[[httpx.AsyncClient, datetime], Awaitable[ServiceRead]]
 
 
+@dataclass(frozen=True)
+class Due:
+    """What the run needs of a stored row to decide whether its target is due."""
+    checked_at: datetime
+    ok_at: datetime | None
+    error: str | None
+
+
 def stale_after(source: str) -> timedelta:
     return STALE_AFTER + EVERY.get(source, timedelta())
 
@@ -139,8 +147,12 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
     unknown = sorted({t.project_key for t in found if t.project_key not in projects})
     found = [t for t in found if t.project_key in projects]
     await _forget_unlisted(db, {(projects[t.project_key], t.source, t.target) for t in found})
-    stored = {(r.project_id, r.source, r.target): r for r in (await db.execute(
-        select(ServiceReadRow))).scalars()}
+    # Plain values, not ORM rows: a rollback after a failed save expires the rows, and reading
+    # one again would need the database outside the session's await
+    stored = {(pid, source, target): Due(checked_at, ok_at, error) for pid, source, target,
+              checked_at, ok_at, error in (await db.execute(select(
+                  ServiceReadRow.project_id, ServiceReadRow.source, ServiceReadRow.target,
+                  ServiceReadRow.checked_at, ServiceReadRow.ok_at, ServiceReadRow.error))).all()}
     counts = {"ok": 0, "failed": 0, "not_due": 0}
     if unknown:
         counts["unknown_keys"] = unknown
@@ -215,12 +227,14 @@ async def run_job() -> None:
 
 
 async def _main() -> int:
+    from src.db.session import AsyncSessionLocal
     if not targets():
+        async with AsyncSessionLocal() as db:
+            await ingest(db)  # reads nothing, and drops the rows of targets taken out
         print("Service ingestors: nothing to read. Set RAILWAY_SERVICES and RAILWAY_TOKENS, "
               "RENDER_SERVICES and RENDER_API_KEY, SUPABASE_PROJECTS and SUPABASE_ACCESS_TOKEN, "
               "or SEARCH_CONSOLE_SITES in .env (README: Service ingestors).")
         return 0
-    from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         counts = await ingest(db)
     extra = ""

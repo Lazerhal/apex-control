@@ -25,6 +25,17 @@ FORMATS = {
 SECRET = {"railway_tokens"}
 
 
+def same_key(field: str, item: str) -> str:
+    """What makes two values the same target. Ids and domain properties ignore case; a URL-prefix
+    property ignores it only in its scheme and host, since Search Console tells /Shop/ from
+    /shop/."""
+    if field == "search_console_sites" and "://" in item:
+        scheme, _, rest = item.partition("://")
+        host, slash, path = rest.partition("/")
+        return f"{scheme.lower()}://{host.lower()}{slash}{path}"
+    return item.lower()
+
+
 def pairs(value: str | None) -> list[tuple[str, str]]:
     """(key, value) of every pair, as written, in order. Splits at the first "="."""
     found = []
@@ -53,7 +64,7 @@ def check_pairs(field: str, value: str) -> str:
         if key in keys and not repeat:
             raise ValueError(f"{name} has {key} twice")
         # The same service under two projects would show twice and count twice
-        same = item.lower()
+        same = same_key(field, item)
         if same in items and field not in SECRET:  # one token may serve two keys' services
             if items[same] == key:
                 raise ValueError(f"{name} has {key}'s {item} twice")

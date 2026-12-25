@@ -10,12 +10,14 @@ account and the scopes granted. It never prints a token.
 
 The Google app is in Testing mode: a login lasts 7 days. Then run this script again.
 """
+import json
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from google.oauth2.credentials import Credentials  # noqa: E402
 from google_auth_oauthlib.flow import InstalledAppFlow  # noqa: E402
 
 from src.integrations.google import (  # noqa: E402
@@ -51,6 +53,11 @@ def main(client_file: Path = CLIENT_FILE, token_file: Path = TOKEN_FILE) -> int:
     if not creds.refresh_token:
         print("Google sent no refresh token, so nothing was saved. Run the script again.")
         return 1
+    if set(creds.scopes or ()) != granted:
+        # google-auth keeps every scope asked for in scopes and the ones allowed in granted_scopes,
+        # and saves scopes: a Search Console read that was not allowed must not look allowed
+        creds = Credentials.from_authorized_user_info(
+            {**json.loads(creds.to_json()), "scopes": sorted(granted)})
     save_token(creds, token_file)
     if not_granted := sorted(set(OPTIONAL_SCOPES) - granted):
         # Calendar and Gmail work without it; only the Search Console ingestor needs it

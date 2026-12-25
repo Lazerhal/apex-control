@@ -71,6 +71,7 @@ def _query(service, site: str, start: date, end: date, dimensions: list[str] | N
 
 
 def read_sync(site: str, today: date, creds=None) -> ServiceRead:
+    import httplib2
     from googleapiclient.errors import HttpError
 
     window, before_window = windows(today)
@@ -99,7 +100,8 @@ def read_sync(site: str, today: date, creds=None) -> ServiceRead:
         if status == 404:
             raise IngestError("Search Console has no such site") from None
         raise IngestError(f"Search Console answered {status or 'with an error'}") from None
-    except OSError as e:
+    except (OSError, httplib2.HttpLib2Error) as e:
+        # DNS, TLS and connection errors (httplib2's are not OSErrors): its type, never its words
         raise IngestError(f"Could not reach Search Console ({type(e).__name__})") from None
     return summarize(site, this, before, top, window)
 
