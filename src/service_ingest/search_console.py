@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from urllib.parse import quote
 
 from src.integrations import google
-from src.service_ingest.base import Fact, IngestError, ServiceRead, text
+from src.service_ingest.base import TIMEOUT_SECONDS, Fact, IngestError, ServiceRead, text
 
 NAME = "Search Console"
 LAG_DAYS = 3
@@ -72,6 +72,8 @@ def _query(service, site: str, start: date, end: date, dimensions: list[str] | N
 
 def read_sync(site: str, today: date, creds=None) -> ServiceRead:
     import httplib2
+    from google.auth.exceptions import GoogleAuthError as GoogleLibraryError
+    from google.auth.exceptions import RefreshError, TransportError
     from googleapiclient.errors import HttpError
 
     window, before_window = windows(today)
@@ -80,7 +82,7 @@ def read_sync(site: str, today: date, creds=None) -> ServiceRead:
             if google.SEARCH_CONSOLE_SCOPE not in set(login.scopes or ()):
                 raise IngestError("The Google login has no Search Console read: rerun "
                                   "scripts/google_auth.py and allow it")
-            service = google._service("searchconsole", "v1", login)
+            service = google._service("searchconsole", "v1", login, timeout=TIMEOUT_SECONDS)
             this = _totals(_query(service, site, *window))
             before = _totals(_query(service, site, *before_window))
             top = []
@@ -100,9 +102,17 @@ def read_sync(site: str, today: date, creds=None) -> ServiceRead:
         if status == 404:
             raise IngestError("Search Console has no such site") from None
         raise IngestError(f"Search Console answered {status or 'with an error'}") from None
-    except (OSError, httplib2.HttpLib2Error) as e:
+    except RefreshError:
+        # A refresh can also fail inside build(), which _execute does not wrap
+        raise IngestError(google.EXPIRED) from None
+    except (OSError, httplib2.HttpLib2Error, TransportError) as e:
+        # TransportError: google-auth's, a token refresh that could not reach Google
         # DNS, TLS and connection errors (httplib2's are not OSErrors): its type, never its words
         raise IngestError(f"Could not reach Search Console ({type(e).__name__})") from None
+    except GoogleLibraryError as e:
+        # Any other google-auth error is the login itself, not the network
+        raise IngestError(f"The Google login could not be used ({type(e).__name__}); "
+                          f"{google.RERUN}") from None
     return summarize(site, this, before, top, window)
 
 

@@ -94,8 +94,15 @@ def _login(creds: Credentials | None):
             save_token(creds, TOKEN_FILE)
 
 
-def _service(name: str, version: str, creds: Credentials):
-    return build(name, version, credentials=creds, cache_discovery=False)
+def _service(name: str, version: str, creds: Credentials, timeout: float | None = None):
+    """A Google API client. timeout: seconds for each socket wait, so a stuck call fails (the
+    client's own default waits for ever)."""
+    if timeout is None:
+        return build(name, version, credentials=creds, cache_discovery=False)
+    import httplib2
+    from google_auth_httplib2 import AuthorizedHttp
+    return build(name, version, cache_discovery=False,
+                 http=AuthorizedHttp(creds, http=httplib2.Http(timeout=timeout)))
 
 
 def _execute(request) -> dict:

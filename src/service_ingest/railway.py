@@ -4,6 +4,8 @@ One read-only query (deployments, plus the service's name) with a project token,
 Project-Access-Token header. A project token is Railway's narrowest: it reaches one environment
 of one project. Railway has no read-only token, so this module sends nothing but that query.
 """
+import re
+
 import httpx
 
 from src.service_ingest.base import Fact, IngestError, ServiceRead, iso, request_json, short_sha, text
@@ -63,7 +65,9 @@ def summarize(nodes: list[dict], name: str | None, url: str) -> ServiceRead:
         health = "good"
     site = text(latest.get("staticUrl") or (live or {}).get("staticUrl"), 200)
     if site:
-        facts.append(Fact(label="Site", value=site, url=f"https://{site}"))
+        # A link only to Railway's own address for the service; anything else shows as text
+        own = re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+up\.railway\.app", site)
+        facts.append(Fact(label="Site", value=site, url=f"https://{site}" if own else None))
     return ServiceRead(status=status, health=health, name=name, url=url, facts=facts)
 
 
