@@ -365,12 +365,14 @@ class Settings(BaseSettings):
             return value
         try:
             parts = urlsplit(value)
+            parts.port  # urlsplit only checks the port when it is read (https://host:bad)
         except ValueError:
             parts = None
         if not parts or parts.scheme not in ("http", "https") or not parts.hostname \
                 or parts.query or parts.fragment or parts.username or parts.password:
             raise ValueError(f"{info.field_name.upper()} must be an http(s) address with no "
-                             "login, query or fragment, e.g. https://plausible.example.com")
+                             "login, query or fragment and a numeric port if any, e.g. "
+                             "https://plausible.example.com")
         return value
 
     @field_validator("sentry_token", "plausible_key")

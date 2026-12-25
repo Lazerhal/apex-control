@@ -19,7 +19,7 @@ import logging
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Text, func, select
+from sqlalchemy import Text, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import Project, Recommendation
@@ -91,6 +91,9 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     quiet. Returns the counts: made, updated, reopened, unchanged, quieted, left (rejected or
     done) and unknown_projects (keys with no live project, which get nothing)."""
     now = now or datetime.now(timezone.utc)
+    # One save at a time, the hourly job and a hand run alike, until commit: two at once would
+    # both find no finding for a new ref and make it twice
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
     counts = {"made": 0, "updated": 0, "reopened": 0, "unchanged": 0, "quieted": 0, "left": 0}
     unknown: set[str] = set()
     keys = {d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}
@@ -107,7 +110,9 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
             func.array_to_string(Recommendation.supporting_signals, "\n", type_=Text)
             .contains(REF_PREFIX, autoescape=True))
             .order_by(Recommendation.created_at.desc(), Recommendation.id)
-            # The stored status, never one this session read earlier: Hunter may have marked it
+            # Locked until commit, so a mark Hunter makes meanwhile waits and then wins, and one
+            # made before is the status read here (never one this session read earlier)
+            .with_for_update(of=Recommendation)
             .execution_options(populate_existing=True))).scalars().all()
         for finding in existing:
             ref = ref_of(finding.supporting_signals)

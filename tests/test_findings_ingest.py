@@ -149,17 +149,16 @@ def test_sentry_draft_reads_the_issue_and_builds_its_own_link():
     assert "https://sentry.acme.test/organizations/acme/issues/4001/" in d.signals
 
 
-def test_sentry_draft_skips_quiet_and_odd_issues():
+def test_sentry_draft_skips_quiet_issues_and_refuses_odd_ones():
     quiet = issue(events=0)
     quiet["stats"] = {"24h": [[1, 0], [2, 0]]}
     assert sentry.draft("GGD", "o", "p", quiet, "https://sentry.io", NOW) is None
-    assert sentry.draft("GGD", "o", "p", {**issue(), "id": "../1"}, "https://sentry.io", NOW) is None
-    assert sentry.draft("GGD", "o", "p", "not an issue", "https://sentry.io", NOW) is None
-    # Without 24h stats there is no count for the window: the issue's own count is not one
-    assert sentry.draft("GGD", "o", "p", {**issue(), "stats": {}}, "https://sentry.io", NOW) is None
     bad = issue()
     bad["stats"] = {"24h": [[1, 5], [2, "x"]]}
-    assert sentry.draft("GGD", "o", "p", bad, "https://sentry.io", NOW) is None
+    # Without 24h stats there is no count for the window: the issue's own count is not one
+    for odd in ({**issue(), "id": "../1"}, "not an issue", {**issue(), "stats": {}}, bad):
+        with pytest.raises(sentry.Unreadable):
+            sentry.draft("GGD", "o", "p", odd, "https://sentry.io", NOW)
 
 
 def test_sentry_counts_sent_as_text_add_up():
@@ -202,6 +201,16 @@ async def test_sentry_odd_issue_is_skipped_not_the_project(monkeypatch):
         found = await sentry.read(client, settings(**SENTRY), NOW)
     assert [d.ref for d in found.drafts] == ["sentry hal-builds/geargamedaily/4001"]
     assert not found.errors
+
+
+async def test_sentry_project_with_an_unreadable_issue_is_not_read_whole():
+    odd = issue("4002")
+    odd["stats"] = {}
+    world = World({"geargamedaily": [issue("4001"), odd]})
+    async with world.client() as client:
+        found = await sentry.read(client, settings(**SENTRY), NOW)
+    assert [d.ref for d in found.drafts] == ["sentry hal-builds/geargamedaily/4001"]
+    assert found.covered == [] and not found.errors
 
 
 async def test_sentry_project_with_a_full_page_is_not_read_whole(monkeypatch):
@@ -304,6 +313,22 @@ async def test_plausible_absent_or_failing():
         world.plausible_status["geargamedaily.com"] = 401
         found = await plausible.read(client, settings(**PLAUSIBLE), NOW)
     assert found.errors == ["Plausible (geargamedaily.com) refused the token (401)"]
+
+
+@pytest.mark.parametrize("values", [["unavailable", 0, None, None], [None, 0, 0, 0],
+                                    [-5, 0, 0, 0], [100, 200, "x", 0]])
+async def test_plausible_numbers_that_are_not_numbers_are_an_error(values):
+    world = World(weeks={"geargamedaily.com": (values, week(200))})
+    async with world.client() as client:
+        found = await plausible.read(client, settings(**PLAUSIBLE), NOW)
+    assert found.drafts == [] and found.covered == [] and len(found.errors) == 1
+
+
+async def test_plausible_no_visits_reads_null_rates_as_zero():
+    world = World(weeks={"geargamedaily.com": ([0, 0, None, None], week(200))})
+    async with world.client() as client:
+        found = await plausible.read(client, settings(**PLAUSIBLE), NOW)
+    assert [d.severity for d in found.drafts] == ["critical"] and not found.errors
 
 
 async def test_plausible_unreachable():
@@ -473,6 +498,56 @@ async def test_recovered_traffic_is_marked_quiet(client, session):
     assert row.severity == "low" and row.rationale.startswith("Back within the usual range")
 
 
+async def test_outage_that_lasts_is_not_called_recovered(client, session):
+    await new_project(client, "GearGame Daily", "GGD")
+    world = World(weeks={"geargamedaily.com": (week(0), week(200))})
+    await ingest(session, world, **PLAUSIBLE)
+    # A week on, both weeks are empty: nothing to compare, so the finding is left as it is
+    world.weeks["geargamedaily.com"] = (week(0), week(0))
+    counts = await ingest(session, world, now=NOW + timedelta(hours=1), **PLAUSIBLE)
+    assert counts["quieted"] == 0
+    [row] = await findings(session)
+    assert row.severity == "critical"
+
+
+async def test_two_runs_at_once_make_one_finding(client):
+    import asyncio
+    from src.db.session import AsyncSessionLocal
+    await new_project(client, "GearGame Daily", "GGD")
+
+    async def one():
+        async with AsyncSessionLocal() as s:
+            return await ingest(s, World({"geargamedaily": [issue()]}), **SENTRY)
+    first, second = await asyncio.gather(one(), one())
+    assert sorted([first["made"], second["made"]]) == [0, 1]
+    async with AsyncSessionLocal() as s:
+        assert len(await findings(s)) == 1
+
+
+async def test_a_mark_made_during_a_run_is_kept(client, session):
+    """A status Hunter sets while the ingestor holds the rows waits for its commit, then wins."""
+    import asyncio
+    await new_project(client, "GearGame Daily", "GGD")
+    world = World({"geargamedaily": [issue()]})
+    await ingest(session, world, **SENTRY)
+    [row] = await findings(session)
+    await session.commit()
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as holder:
+        # Hold the rows as save() does, then mark the finding from the API meanwhile
+        await holder.execute(select(Recommendation).with_for_update())
+        patch = asyncio.create_task(client.patch(f"/api/findings/{row.id}",
+                                                 json={"status": "rejected"}))
+        await asyncio.sleep(0.3)
+        assert not patch.done()
+        await holder.commit()
+    assert (await patch).status_code == 200
+    world.sentry_issues["geargamedaily"] = [issue(events=5000)]
+    assert (await ingest(session, world, **SENTRY))["left"] == 1
+    [row] = await findings(session)
+    assert row.status == "rejected" and row.severity == "medium"
+
+
 # ── The job ───────────────────────────────────────────────────────
 
 async def test_job_does_nothing_until_set_up(monkeypatch):
@@ -511,6 +586,7 @@ def test_settings_lists():
                                      ("DCL", "hal-builds", "diycutlist-frontend")]
     assert s.plausible_site_list == [("GGD", "geargamedaily.com"), ("DCL", "diycutlist.com")]
     assert s.plausible_url == "https://plausible.example.com"
+    assert settings(plausible_url="http://127.0.0.1:8000").plausible_url == "http://127.0.0.1:8000"
     assert s.sentry_ready and s.plausible_ready
     assert not settings().sentry_ready and not settings().plausible_ready
 
@@ -524,6 +600,8 @@ def test_settings_lists():
     {"plausible_url": "ftp://plausible.example.com"},
     {"plausible_url": "https://user:pw@plausible.example.com"},
     {"sentry_url": "https://sentry.io/?x=1"},
+    {"sentry_url": "https://sentry.example.com:bad"},
+    {"plausible_url": "https://plausible.example.com:99999"},
     {"sentry_token": "two words here"},
 ])
 def test_settings_refuse_bad_values(values):

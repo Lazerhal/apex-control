@@ -931,7 +931,7 @@ only an issue first seen today:
 The finding says how many events in 24 hours and users (all-time unless the issue is new), the
 level, Sentry's own status, where it happened, and a link to the issue (made from the org and the
 issue's id, never taken from Sentry's answer). An issue in another shape than Sentry documents is
-skipped and logged; the rest of the project is still read.
+skipped and logged; the rest of the project is still read, but not counted as read whole.
 
 **Plausible.** For each `KEY=domain` in `PLAUSIBLE_SITES`, Stats API v2 (`POST /api/v2/query` at
 `PLAUSIBLE_URL`; Plausible CE 2.1 or newer) for the last 7 whole days, up to yesterday in
@@ -957,14 +957,17 @@ again. A done one stays done, unless it is a Sentry issue still happening 24 hou
 marked done (or one Sentry calls regressed): then it is new again, and says it came back. A
 Plausible finding is kept for its ISO week; a visitors finding still open from an earlier week is
 updated rather than made again. When a Sentry project or Plausible site was read whole (for
-Sentry, fewer than 100 issues came back) and an open finding of it got nothing this run, it has
+Sentry, fewer than 100 issues came back and every one could be read; for Plausible, the week before
+had 50+ visitors, so the two weeks could be compared) and an open finding of it got nothing this run, it has
 stopped (no events in 24 hours or resolved in Sentry, or traffic back in range): it is marked
 quiet once (severity low, "Quiet at the last read" with the time, its rationale says so) and keeps
 its status; if it starts again, the next run brings it all back. A new or reopened finding is a `finding.created` or
-`finding.reopened` event (module sentinel).
+`finding.reopened` event (module sentinel). One save runs at a time (a Postgres advisory lock,
+so a hand run during the hourly job waits), and it holds the findings it reads until it commits,
+so a status Hunter sets meanwhile waits for it and then stands.
 
 **Failures.** A Sentry project or Plausible site that can't be read (wrong name, refused token,
-down) is logged in APEX's own words, never the source's answer; the others are still read and
+down, or for Plausible a count that is not a number) is logged in APEX's own words, never the source's answer; the others are still read and
 saved, then the job fails naming what failed, so the supervisor says so. A key in
 `SENTRY_PROJECTS` or `PLAUSIBLE_SITES` with no live project fails it the same way.
 

@@ -99,16 +99,22 @@ def plural(n: int, word: str) -> str:
     return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
+class Unreadable(ValueError):
+    """An issue not in the shape Sentry documents: its events can't be told."""
+
+
 def draft(project_key: str, org: str, slug: str, issue, base_url: str,
           now: datetime) -> Draft | None:
-    """The finding for one issue, or None when it had no events in the window or is not in the
-    shape Sentry documents."""
+    """The finding for one issue, or None when it had no events in the window. Raises
+    Unreadable for an issue not in the shape Sentry documents."""
     if not isinstance(issue, dict):
-        return None
+        raise Unreadable("not an object")
     issue_id = issue.get("id")
     if not isinstance(issue_id, str) or not ISSUE_ID.fullmatch(issue_id):
-        return None
+        raise Unreadable("no id")
     events = events_in_window(issue)
+    if events is None:
+        raise Unreadable("no 24h stats")
     if not events:
         return None
     users = count(issue.get("userCount")) or 0
@@ -165,8 +171,8 @@ def draft(project_key: str, org: str, slug: str, issue, base_url: str,
 
 async def read_project(client: httpx.AsyncClient, base_url: str, token: str, project_key: str,
                        org: str, slug: str, now: datetime) -> tuple[list[Draft], bool]:
-    """The project's findings, and whether every issue it had in the window was read (fewer
-    than SENTRY_ISSUES came back)."""
+    """The project's findings, and whether every issue it had in the window was read: fewer
+    than SENTRY_ISSUES came back, and each of them could be read."""
     name = f"Sentry ({org}/{slug})"
     answer = await call_json(
         client, name, "GET", f"{base_url}/api/0/projects/{quote(org)}/{quote(slug)}/issues/", token,
@@ -176,19 +182,26 @@ async def read_project(client: httpx.AsyncClient, base_url: str, token: str, pro
                   404: "no such organization or project, or the token can't see it"})
     if not isinstance(answer, list):
         raise SourceError(f"{name}'s answer was not a list of issues")
-    drafts = []
+    drafts, unreadable = [], 0
     for issue in answer:
         try:
             found = draft(project_key, org, slug, issue, base_url, now)
+        except Unreadable as e:
+            unreadable += 1
+            logger.warning("Findings ingestor: %s: an issue not read (%s)", name, e)
+            continue
         except (AttributeError, TypeError, KeyError, IndexError, ValueError, OverflowError):
             # One issue in another shape than Sentry documents: that issue, not the project.
             # The traceback goes to the log, so a bug here doesn't hide as Sentry's
+            unreadable += 1
             logger.warning("Findings ingestor: %s: an issue in an unexpected shape", name,
                            exc_info=True)
             continue
         if found:
             drafts.append(found)
-    return drafts, len(answer) < SENTRY_ISSUES
+    # An issue that could not be read may be one of the open findings: then nothing here says
+    # the others have stopped
+    return drafts, len(answer) < SENTRY_ISSUES and not unreadable
 
 
 def scope(org: str, slug: str) -> str:

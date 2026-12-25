@@ -65,8 +65,16 @@ def totals(answer) -> dict[str, float]:
     values = rows[0].get("metrics") if isinstance(rows[0], dict) else None
     if not isinstance(values, list) or len(values) != len(METRICS):
         raise SourceError("Plausible's answer was not in the shape expected")
-    # bounce_rate and visit_duration are null with no visits
-    return {name: number(value) or 0.0 for name, value in zip(METRICS, values)}
+    found = {}
+    for name, value in zip(METRICS, values):
+        n = number(value)
+        if n is None and value is None and name in ("bounce_rate", "visit_duration"):
+            n = 0.0  # null with no visits
+        if n is None or n < 0:
+            # Never read as 0: against last week that would be a false "almost no visitors"
+            raise SourceError(f"Plausible's {name} was not a number")
+        found[name] = n
+    return found
 
 
 def percent(change: float) -> str:
@@ -88,7 +96,7 @@ def judge(project_key: str, site: str, today: date, now: dict, before: dict,
           sources: list[str] | None = None) -> list[Draft]:
     """The findings for one site's two weeks. sources: the top sources of this week, as lines."""
     this_week, last_week = weeks(today)
-    if before["visitors"] < MIN_VISITORS:
+    if not has_baseline(before):
         return []
     key = week_key(this_week[1])
     change = (now["visitors"] - before["visitors"]) / before["visitors"]
@@ -176,8 +184,15 @@ async def top_sources(client: httpx.AsyncClient, base_url: str, key: str, site: 
     return [f"Top sources this week: {', '.join(parts)}"] if parts else []
 
 
+def has_baseline(before: dict) -> bool:
+    """Whether the earlier week has enough visitors for the two weeks to say anything. Without
+    it, no finding also means nothing: the site is not "back to normal"."""
+    return before["visitors"] >= MIN_VISITORS
+
+
 async def read_site(client: httpx.AsyncClient, base_url: str, key: str, project_key: str,
-                    site: str, today: date) -> list[Draft]:
+                    site: str, today: date) -> tuple[list[Draft], bool]:
+    """The site's findings, and whether its two weeks could be compared (has_baseline)."""
     this_week, last_week = weeks(today)
     numbers = []
     for span in (this_week, last_week):
@@ -189,7 +204,7 @@ async def read_site(client: httpx.AsyncClient, base_url: str, key: str, project_
         sources = await top_sources(client, base_url, key, site, this_week)
         if sources:
             drafts = judge(project_key, site, today, *numbers, sources=sources)
-    return drafts
+    return drafts, has_baseline(numbers[1])
 
 
 async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
@@ -203,12 +218,14 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
     base_url = settings.plausible_url.rstrip("/")
     for project_key, site in settings.plausible_site_list:
         try:
-            found.drafts.extend(await read_site(client, base_url, settings.plausible_key,
-                                                project_key, site, today))
+            drafts, compared = await read_site(client, base_url, settings.plausible_key,
+                                               project_key, site, today)
         except SourceError as e:
             logger.warning("Findings ingestor: %s", e)
             found.errors.append(str(e))
             continue
+        found.drafts.extend(drafts)
         found.read += 1
-        found.covered.append((project_key, f"plausible {site} "))
+        if compared:
+            found.covered.append((project_key, f"plausible {site} "))
     return found
