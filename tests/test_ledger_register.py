@@ -64,10 +64,10 @@ def vendor(name, *, billing="fixed-monthly", amount_usd=None, status="active", r
 TODAY = date(2026, 12, 24)
 
 
-def run(projects, vendors, items=None, services=None, model_paid=None, income=None):
+def run(projects, vendors, items=None, services=None, model_paid=None, income=None, days=30):
     return build(projects=projects, vendors=vendors, items_by_project=items or {},
                  services_by_project=services or {}, model_paid=model_paid or {},
-                 income_net=income or {}, today=TODAY)
+                 income_net=income or {}, today=TODAY, days=days)
 
 
 def fields(gaps):
@@ -113,7 +113,7 @@ def test_docs_costs_are_added_once_and_a_disagreement_is_listed():
     services = {dcl.id: [SimpleNamespace(name="supabase", monthly_cost_usd=30),
                          SimpleNamespace(name="Vercel", monthly_cost_usd=20),
                          SimpleNamespace(name="Domain", monthly_cost_usd=1)]}
-    items = {dcl.id: [("Domain", 1.0), ("Fonts", None)]}
+    items = {dcl.id: [("Domain", 1.0, "recurring"), ("Fonts", None, "one-time")]}
     reg = run([dcl], [supabase], items=items, services=services, model_paid={dcl.id: 2.5},
               income={dcl.id: (100.0, True)})
     (pl,) = reg.projects
@@ -123,6 +123,51 @@ def test_docs_costs_are_added_once_and_a_disagreement_is_listed():
     (line,) = pl.dependencies
     assert line.docs_monthly_usd == 30 and line.docs_differ
     assert [g.field for g in pl.gaps] == ["docs"]
+
+
+def test_a_planned_vendor_leaves_the_docs_cost_counted_and_listed():
+    ggd = project("GearGame Daily", "GGD")
+    plausible = vendor("Plausible", status="planned", uses=[(ggd, "planned", None)])
+    services = {ggd.id: [SimpleNamespace(name="Plausible", monthly_cost_usd=20)]}
+    reg = run([ggd], [plausible], services=services)
+    (pl,) = reg.projects
+    assert pl.docs_usd == 20 and pl.docs_named == 0 and pl.money == "no-income"
+    assert [g.text for g in pl.gaps if g.field == "docs"] == [
+        "Plausible: GearGame Daily's docs say $20.00 a month, but Ledger has it as planned: "
+        "is it in use now?"]
+
+
+def test_per_use_docs_costs_are_unknown_not_free():
+    dcl = project("DIY Cutlist", "DCL")
+    items = {dcl.id: [("OpenAI", None, "per-use"), ("Logo", None, "one-time"),
+                      ("Odd", None, "other")]}
+    reg = run([dcl], [], items=items)
+    (pl,) = reg.projects
+    assert pl.unknown == 2 and pl.money == "unknown" and reg.unknown_total == 2
+    assert [g.text.split(":")[0] for g in pl.gaps] == ["OpenAI", "Odd"]
+    # A vendor of the same name covers it
+    openai = vendor("openai", billing="per-use", amount_usd=4, uses=[(dcl, "in-use", None)])
+    odd = vendor("Odd", amount_usd=1, uses=[(dcl, "in-use", None)])
+    (pl,) = run([dcl], [openai, odd], items=items).projects
+    assert pl.unknown == 0 and pl.docs_named == 2 and pl.total_usd == 5
+
+
+def test_net_is_a_month_whatever_the_window():
+    vlf = project("VoltForge", "VLF")
+    host = vendor("Host", amount_usd=30, uses=[(vlf, "in-use", None)])
+    reg = run([vlf], [host], model_paid={vlf.id: 9.0}, income={vlf.id: (45.0, True)}, days=90)
+    (pl,) = reg.projects
+    # $45 in 90 days is $15 a month; $9 of models is $3 a month
+    assert pl.income_net_usd == 45 and pl.model_paid_usd == 9
+    assert pl.total_usd == 33 and pl.net_usd == -18 and pl.money == "short"
+
+
+def test_an_unknown_vendor_counts_once_in_the_total():
+    a, b = project("A", "AAA"), project("B", "BBB")
+    v = vendor("Big", uses=[(a, "in-use", 30), (b, "in-use", 30)])  # 40% shared too
+    reg = run([a, b], [v])
+    assert [pl.unknown for pl in reg.projects] == [1, 1] and reg.shared_unknown == 1
+    assert reg.unknown_vendors == 1 and reg.unknown_total == 1
 
 
 def test_costs_more_than_it_earns():

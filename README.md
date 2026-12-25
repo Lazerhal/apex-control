@@ -564,9 +564,12 @@ every live project:
   it earns. The docs' `cost_efficiency_flag` is shown as it is; Oracle sets it later.
 - **Dependencies:** each vendor it uses or plans to, with its share of the monthly cost.
 - **Costs:** its share of the register's vendors a month, its docs' cost items and services
-  that no vendor covers (matched by name, so nothing is counted twice; a docs figure that
-  differs from the register's is listed to check), paid model spend and net income (US
-  dollars) over the window. On-plan model runs cost nothing extra.
+  that no vendor it uses now covers (matched by name, so nothing is counted twice; a docs
+  figure that differs from the register's, or one for a vendor still planned, is listed to
+  check; a per-use docs cost with no monthly figure is unknown, never 0), paid model spend and
+  net income (US dollars) over the window. On-plan model runs cost nothing extra. Its total
+  and net are a month: the window's model spend and income are scaled to 30 days first, so a
+  90-day window never sets three months of income against one month of costs.
 
 A vendor bills monthly, yearly (a twelfth a month), per use (its amount is a typical month),
 free or once (no monthly cost). Only active and cancelling vendors are billed now; trial,

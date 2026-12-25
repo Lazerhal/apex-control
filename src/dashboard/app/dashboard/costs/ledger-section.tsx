@@ -18,11 +18,12 @@ import {
   type VendorForm,
   emptyVendorForm,
   monthlyText,
+  diffUses,
   priceText,
   projectLabel,
+  removedAlready,
   renewalText,
   saveError,
-  useChanges,
   usedByText,
   vendorBodyOf,
   vendorFormOf,
@@ -137,7 +138,8 @@ function VendorEditor({ initial, saving, error, onSave, onCancel }: {
   );
 }
 
-export default function LedgerSection({ days }: { days: number }) {
+// refresh: changes whenever the Costs page reloads (its timer or Refresh), so Ledger reloads too
+export default function LedgerSection({ days, refresh }: { days: number; refresh?: string }) {
   const [data, setData] = useState<Ledger | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -165,7 +167,7 @@ export default function LedgerSection({ days }: { days: number }) {
     );
   }, []);
 
-  useEffect(() => { load(days); }, [load, days]);
+  useEffect(() => { load(days); }, [load, days, refresh]);
 
   const startEdit = (vendor: LedgerVendor | null) => {
     if (!data) return;
@@ -200,10 +202,16 @@ export default function LedgerSection({ days }: { days: number }) {
         if (Object.keys(changed).length) {
           await apiFetch(vendorPath(editing), { method: 'PATCH', body: JSON.stringify(changed) });
         }
-        for (const change of useChanges(vendorUses(data, editing), next.uses)) {
-          await apiFetch(vendorPath(editing, change.key), change.action === 'put'
-            ? { method: 'PUT', body: JSON.stringify(change.body) }
-            : { method: 'DELETE' });
+        for (const change of diffUses(vendorUses(data, editing), next.uses)) {
+          try {
+            await apiFetch(vendorPath(editing, change.key), change.action === 'put'
+              ? { method: 'PUT', body: JSON.stringify(change.body) }
+              : { method: 'DELETE' });
+          } catch (e) {
+            // Taken off already (another window): done, go on with the rest
+            if (e instanceof ApiError && removedAlready(change, e.status, e.detail)) continue;
+            throw e;
+          }
         }
       }
       setEditing(null);
@@ -274,7 +282,7 @@ export default function LedgerSection({ days }: { days: number }) {
         </Sub>
       )}
 
-      <Sub title="Every project" note={`A month of vendor and docs costs, with paid model spend and net income over the last ${data.days} days. Tap a project for what it depends on.`}>
+      <Sub title="Every project" note={`A month of vendor and docs costs, with paid model spend and net income over the last ${data.days} days. Open a project for what it depends on. Totals and net are a month: model spend and income are scaled to 30 days.`}>
         {data.projects.length === 0 ? <Empty>No projects yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
             <table style={table}>
@@ -294,10 +302,18 @@ export default function LedgerSection({ days }: { days: number }) {
                 {data.projects.map(p => {
                   const isOpen = open === p.project.id;
                   return [
-                    <tr key={p.project.id} onClick={() => setOpen(isOpen ? null : p.project.id)} style={{ cursor: 'pointer' }} aria-expanded={isOpen}>
+                    <tr key={p.project.id}>
                       <td style={td}>
-                        <span style={{ fontFamily: 'var(--mono)', color: 'var(--text-secondary)' }}>{projectLabel(p.project)}</span>{' '}
-                        {p.project.name}
+                        <button
+                          onClick={() => setOpen(isOpen ? null : p.project.id)}
+                          aria-expanded={isOpen}
+                          aria-label={`${isOpen ? 'Hide' : 'Show'} what ${p.project.name} depends on`}
+                          style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'inherit', font: 'inherit', textAlign: 'left' }}
+                        >
+                          <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>{isOpen ? '▾' : '▸'} </span>
+                          <span style={{ fontFamily: 'var(--mono)', color: 'var(--text-secondary)' }}>{projectLabel(p.project)}</span>{' '}
+                          {p.project.name}
+                        </button>
                         {p.status.status_note && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{p.status.status_note}</div>}
                       </td>
                       <td style={{ ...td, color: 'var(--text-muted)' }}>{p.status.stage}</td>

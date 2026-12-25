@@ -424,7 +424,7 @@ export default function CostsPage() {
       </Section>
 
       <Section title="Ledger: costs, dependencies and status" note="Every project with what it depends on, what that costs, and what is still unknown.">
-        <LedgerSection days={shownDays} />
+        <LedgerSection days={shownDays} refresh={data.since} />
       </Section>
     </div>
   );

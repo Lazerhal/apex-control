@@ -151,12 +151,12 @@ class LedgerProjectItem(BaseModel):
     vendors_monthly_usd: float
     docs_monthly_usd: float
     docs_covered: int  # docs cost items and services the register covers instead
-    model_paid_usd: float
-    total_monthly_usd: float
-    income_net_usd: float
+    model_paid_usd: float  # in the window
+    total_monthly_usd: float  # a month: vendors, docs, and model spend scaled to 30 days
+    income_net_usd: float  # in the window
     has_income: bool
-    net_usd: float
-    unknown: int
+    net_usd: float  # a month: income scaled to 30 days, less total_monthly_usd
+    unknown: int  # vendors and docs costs with no monthly figure yet
     dependencies: list[LedgerDependencyItem]
     gaps: list[LedgerGapItem]
 
@@ -201,7 +201,7 @@ class LedgerTotals(BaseModel):
     projects_monthly_usd: float  # every project's total, shared part not included
     model_paid_usd: float
     income_net_usd: float
-    unknown: int  # billed vendors whose monthly cost isn't known
+    unknown: int  # billed vendors with no monthly figure, each once, and docs costs with none
     gaps: int
 
 

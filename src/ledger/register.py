@@ -23,6 +23,8 @@ from src.ledger.rules import BILLED_STATUSES
 
 # A renewal this close is listed as coming up
 RENEW_SOON_DAYS = 30
+# What "a month" is when the window's model spend and income are set against monthly costs
+MONTH_DAYS = 30
 # Docs and the register disagree when their monthly figures differ by more than this
 DIFFER_USD = 0.01
 
@@ -134,12 +136,13 @@ class ProjectLedger:
     vendors_usd: float = 0.0  # the project's share of every vendor known
     docs_usd: float = 0.0  # its docs' cost items and services that no vendor covers
     docs_named: int = 0  # cost items and services the register covers instead
-    model_paid_usd: float = 0.0
-    income_net_usd: float = 0.0
+    model_paid_usd: float = 0.0  # in the window
+    income_net_usd: float = 0.0  # in the window
     has_income: bool = False
-    unknown: int = 0  # vendors it uses whose monthly cost isn't known
-    total_usd: float = 0.0
-    net_usd: float = 0.0
+    unknown: int = 0  # vendors and docs costs it has whose monthly cost isn't known
+    docs_unknown: int = 0  # the docs costs among them
+    total_usd: float = 0.0  # a month, model spend scaled from the window
+    net_usd: float = 0.0  # a month: income scaled from the window, less total_usd
     money: str = "nothing"
     gaps: list[Gap] = field(default_factory=list)
 
@@ -157,6 +160,8 @@ class Register:
     projects: list[ProjectLedger]
     shared_usd: float  # the parts of known vendor costs no project takes
     shared_unknown: int  # shared vendors whose cost isn't known
+    unknown_vendors: int  # billed vendors whose cost isn't known, each counted once
+    unknown_total: int  # those vendors, and every project's docs costs with no monthly figure
     renewals: list[Renewal]
     gaps: list[Gap]  # every gap: the projects' first, then the vendors' own
 
@@ -188,12 +193,18 @@ def _docs_monthly(item_monthly, services, name: str) -> float | None:
 
 
 def build(*, projects, vendors, items_by_project, services_by_project, model_paid,
-          income_net, today: date) -> Register:
+          income_net, today: date, days: int = MONTH_DAYS) -> Register:
     """projects: live projects in the order to show them. vendors: every LedgerVendor, with
-    .dependencies loaded. items_by_project: project id to [(cost item name, monthly or None)]
-    for its active cost items (src/api/routers/costs.monthly). services_by_project: project id
-    to its active services. model_paid: project id to paid model spend in the window.
-    income_net: project id to (net USD, any income at all) in the window."""
+    .dependencies loaded. items_by_project: project id to [(cost item name, monthly or None,
+    kind)] for its active cost items (src/api/routers/costs.monthly and item_kind).
+    services_by_project: project id to its active services. model_paid: project id to paid
+    model spend in the window of `days` days. income_net: project id to (net USD, any income at
+    all) in that window.
+
+    Vendor and docs costs are a month; model spend and income are the window's. A project's
+    total and net are a month: the window's model spend and income are scaled to MONTH_DAYS
+    first, so a 90-day window's income is never set against one month's costs."""
+    per_month = MONTH_DAYS / days
     live = {p.id: p for p in projects}
     rows: list[VendorRow] = []
     lines = defaultdict(list)
@@ -255,43 +266,62 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
         mine = sorted(lines.get(p.id, []), key=lambda line: (
             line.dependency.status != "in-use", -(line.monthly_usd or 0),
             line.vendor.name.casefold()))
-        names = [line.vendor.name for line in mine]
+        # Only a vendor the project uses now stands in for its docs' figure: a planned one
+        # costs nothing yet, so the docs' cost still counts (and is listed to check, below)
+        names = [line.vendor.name for line in mine if line.dependency.status == "in-use"]
+        item_pairs = [(name, month) for name, month, _ in items]
         for line in mine:
-            line.docs_monthly_usd = _docs_monthly(items, services, line.vendor.name)
-            if line.dependency.status == "in-use":
-                if line.monthly_usd is None:
-                    if line.vendor.status in BILLED_STATUSES:
-                        pl.unknown += 1
-                else:
-                    pl.vendors_usd += line.monthly_usd
-                    if (line.docs_monthly_usd is not None
-                            and abs(line.docs_monthly_usd - line.monthly_usd) > DIFFER_USD):
-                        line.docs_differ = True
-                        pl.gaps.append(Gap(
-                            "docs", f"{line.vendor.name}: {p.name}'s docs say "
-                            f"${line.docs_monthly_usd:,.2f} a month, Ledger has "
-                            f"${line.monthly_usd:,.2f}: which is right?",
-                            project_id=p.id, vendor_id=line.vendor.id))
+            line.docs_monthly_usd = _docs_monthly(item_pairs, services, line.vendor.name)
+            if line.dependency.status == "planned":
+                if line.docs_monthly_usd:
+                    pl.gaps.append(Gap(
+                        "docs", f"{line.vendor.name}: {p.name}'s docs say "
+                        f"${line.docs_monthly_usd:,.2f} a month, but Ledger has it as planned: "
+                        "is it in use now?", project_id=p.id, vendor_id=line.vendor.id))
+                continue
+            if line.monthly_usd is None:
+                if line.vendor.status in BILLED_STATUSES:
+                    pl.unknown += 1
+            else:
+                pl.vendors_usd += line.monthly_usd
+                if (line.docs_monthly_usd is not None
+                        and abs(line.docs_monthly_usd - line.monthly_usd) > DIFFER_USD):
+                    line.docs_differ = True
+                    pl.gaps.append(Gap(
+                        "docs", f"{line.vendor.name}: {p.name}'s docs say "
+                        f"${line.docs_monthly_usd:,.2f} a month, Ledger has "
+                        f"${line.monthly_usd:,.2f}: which is right?",
+                        project_id=p.id, vendor_id=line.vendor.id))
         pl.dependencies = mine
         # The docs' own costs, less what the register covers (by name), each counted once:
         # a cost item first, a service only when no cost item has its name
-        for item_name, month in items:
+        for item_name, month, kind in items:
             if any(same_name(item_name, n) for n in names):
                 pl.docs_named += 1
             elif month is not None:
                 pl.docs_usd += month
+            elif kind != "one-time":
+                # Per use (or a type the schema doesn't know): no monthly figure to add, so it
+                # is unknown, never 0. A vendor with its name and a typical month settles it
+                pl.unknown += 1
+                pl.docs_unknown += 1
+                how = "per use" if kind == "per-use" else "with a type Ledger can't read"
+                pl.gaps.append(Gap(
+                    "docs", f"{item_name}: {p.name}'s docs list it {how}, with no monthly "
+                    "figure: add it as a vendor with what a typical month costs",
+                    project_id=p.id))
         for service in services:
             if any(same_name(service.name, n) for n in names):
                 pl.docs_named += 1
-            elif not any(same_name(service.name, item_name) for item_name, _ in items):
+            elif not any(same_name(service.name, item_name) for item_name, _, _ in items):
                 pl.docs_usd += amount(service.monthly_cost_usd) or 0.0
         pl.model_paid_usd = round(model_paid.get(p.id, 0.0), 6)
         net, any_income = income_net.get(p.id, (0.0, False))
         pl.income_net_usd, pl.has_income = round(net, 2), any_income
         pl.vendors_usd = round(pl.vendors_usd, 4)
         pl.docs_usd = round(pl.docs_usd, 4)
-        pl.total_usd = round(pl.vendors_usd + pl.docs_usd + pl.model_paid_usd, 4)
-        pl.net_usd = round(pl.income_net_usd - pl.total_usd, 2)
+        pl.total_usd = round(pl.vendors_usd + pl.docs_usd + pl.model_paid_usd * per_month, 4)
+        pl.net_usd = round(pl.income_net_usd * per_month - pl.total_usd, 2)
         pl.money = money_status(pl)
         if not mine and not items and not services:
             pl.gaps.insert(0, Gap("dependencies", f"{p.name}: no vendors or services recorded "
@@ -311,6 +341,10 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
 
     renewals.sort(key=lambda r: (r.renews_on, r.vendor.name.casefold()))
     project_gaps = [g for pl in ledgers for g in pl.gaps if g.vendor_id is None or g.field == "docs"]
+    unknown_vendors = sum(1 for r in rows
+                          if r.monthly_usd is None and r.vendor.status in BILLED_STATUSES)
     return Register(vendors=rows, projects=ledgers, shared_usd=round(shared_usd, 4),
-                    shared_unknown=shared_unknown, renewals=renewals,
+                    shared_unknown=shared_unknown, unknown_vendors=unknown_vendors,
+                    unknown_total=unknown_vendors + sum(pl.docs_unknown for pl in ledgers),
+                    renewals=renewals,
                     gaps=project_gaps + vendor_gaps)

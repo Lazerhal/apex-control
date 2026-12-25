@@ -305,7 +305,7 @@ export type UseChange =
 // What saving an edit does to the vendor's uses: projects added or changed are set (keeping
 // the purpose and criticality they had), projects taken out are removed. Unchanged ones are
 // left alone
-export function useChanges(before: (Use & { purpose: string | null; criticality: string })[], after: Use[]): UseChange[] {
+export function diffUses(before: (Use & { purpose: string | null; criticality: string })[], after: Use[]): UseChange[] {
   const changes: UseChange[] = [];
   for (const use of after) {
     const old = before.find(b => b.key === use.key);
@@ -319,6 +319,13 @@ export function useChanges(before: (Use & { purpose: string | null; criticality:
     if (!after.some(u => u.key === old.key)) changes.push({ action: 'remove', key: old.key });
   }
   return changes;
+}
+
+// A removal the API answers 404 for because the project no longer uses the vendor (another
+// window took it off first) is done already; a 404 for the vendor itself is not
+export const VENDOR_GONE = 'Vendor not found';
+export function removedAlready(change: UseChange, status: number | null, detail: string | null): boolean {
+  return change.action === 'remove' && status === 404 && detail !== null && detail !== VENDOR_GONE;
 }
 
 export function vendorPath(id?: string, key?: string): string {

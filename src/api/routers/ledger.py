@@ -24,7 +24,7 @@ from src.api.ledger_schemas import (
     DependencyUpdate, LedgerDependencyItem, LedgerGapItem, LedgerProjectItem, LedgerProjectStatus,
     LedgerRenewalItem, LedgerResponse, LedgerTotals, LedgerVendorItem, LedgerVendorUse,
     VendorCreate, VendorUpdate)
-from src.api.routers.costs import monthly as item_monthly
+from src.api.routers.costs import item_kind, monthly as item_monthly
 from src.api.schemas import MessageResponse, TaskBoardProject
 from src.db.models import (CostItem, IncomeRecord, LedgerDependency, LedgerVendor, ModelRun,
                            Project, Service)
@@ -90,7 +90,8 @@ def _gap(g, live: dict) -> LedgerGapItem:
 async def get_ledger(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depends(get_db)):
     """Every live project's costs, dependencies and status, every vendor in the register, the
     renewals coming up in the next 30 days, and what is still unknown. Model spend and income
-    are for the last `days` days; vendor and docs figures are a month."""
+    are for the last `days` days; vendor and docs figures are a month, and so are each
+    project's total and net (the window's model spend and income scaled to 30 days)."""
     now = datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     # One snapshot for every query below, as GET /api/costs
@@ -107,7 +108,8 @@ async def get_ledger(days: int = Query(30, ge=1, le=365), db: AsyncSession = Dep
         .order_by(CostItem.name, CostItem.id))
     items_by_project = defaultdict(list)
     for item in items:
-        items_by_project[item.project_id].append((item.name, item_monthly(item)))
+        items_by_project[item.project_id].append(
+            (item.name, item_monthly(item), item_kind(item.type)[0]))
     services = await db.scalars(
         select(Service).join(Project, Service.project_id == Project.id)
         .where(Project.deleted_at.is_(None),
@@ -135,7 +137,7 @@ async def get_ledger(days: int = Query(30, ge=1, le=365), db: AsyncSession = Dep
 
     register = build(projects=projects, vendors=vendors, items_by_project=items_by_project,
                      services_by_project=services_by_project, model_paid=model_paid,
-                     income_net=income_net, today=now.date())
+                     income_net=income_net, today=now.date(), days=days)
     live = {p.id: p for p in projects}
 
     project_items = []
@@ -180,7 +182,7 @@ async def get_ledger(days: int = Query(30, ge=1, le=365), db: AsyncSession = Dep
         projects_monthly_usd=round(projects_total, 2),
         model_paid_usd=round(sum(pl.model_paid_usd for pl in register.projects), 6),
         income_net_usd=round(sum(pl.income_net_usd for pl in register.projects), 2),
-        unknown=sum(pl.unknown for pl in register.projects) + register.shared_unknown,
+        unknown=register.unknown_total,
         gaps=len(register.gaps))
 
     return LedgerResponse(

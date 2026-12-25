@@ -130,14 +130,14 @@ describe('uses', () => {
       { key: 'GGD', share_pct: 70, status: 'in-use', purpose: null, criticality: 'important' },
     ];
     const after = ledger.parseUses('DCL, GGD 50%, VLF planned').uses;
-    assert.deepEqual(ledger.useChanges(before, after), [
+    assert.deepEqual(ledger.diffUses(before, after), [
       { action: 'put', key: 'GGD', body: { purpose: null, criticality: 'important', status: 'in-use', share_pct: 50 } },
       { action: 'put', key: 'VLF', body: { purpose: null, criticality: 'important', status: 'planned', share_pct: null } },
     ]);
-    assert.deepEqual(ledger.useChanges(before, ledger.parseUses('GGD 70%').uses), [
+    assert.deepEqual(ledger.diffUses(before, ledger.parseUses('GGD 70%').uses), [
       { action: 'remove', key: 'DCL' },
     ]);
-    assert.deepEqual(ledger.useChanges(before, ledger.parseUses('DCL, GGD 70%').uses), []);
+    assert.deepEqual(ledger.diffUses(before, ledger.parseUses('DCL, GGD 70%').uses), []);
   });
 });
 
@@ -178,6 +178,16 @@ describe('vendor form', () => {
     assert.equal(form.plan, 'Team');
     assert.equal(form.uses, 'DCL 25%, GGD');
     assert.equal(ledger.vendorFormOf(vendor({ amount_usd: null, billing: null }), { projects: [] }).amount_usd, '');
+  });
+
+  test('a use another window removed counts as removed', () => {
+    const remove = { action: 'remove', key: 'DCL' };
+    const put = { action: 'put', key: 'DCL', body: {} };
+    assert.equal(ledger.removedAlready(remove, 404, 'DCL does not use this vendor'), true);
+    assert.equal(ledger.removedAlready(remove, 404, 'Vendor not found'), false);
+    assert.equal(ledger.removedAlready(remove, 404, null), false);
+    assert.equal(ledger.removedAlready(put, 404, 'DCL does not use this vendor'), false);
+    assert.equal(ledger.removedAlready(remove, 500, 'x'), false);
   });
 
   test('paths and errors', () => {
