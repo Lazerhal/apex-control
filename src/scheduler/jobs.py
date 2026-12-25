@@ -84,6 +84,11 @@ async def github_ingest() -> None:
     await run_job()
 
 
+async def service_ingest() -> None:
+    from src.service_ingest.run import run_job
+    await run_job()
+
+
 async def findings_ingest() -> None:
     from src.findings_ingest.run import run_job
     await run_job()
@@ -179,6 +184,15 @@ JOBS = (
         # INTERVAL_MINUTES in src/github_ingest.py. A few gh calls a repo, 30 s each at most
         trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
         run=github_ingest, timeout_seconds=20 * 60, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
+    JobSpec(
+        id="service-ingest", name="Service ingestors",
+        description="Reads each project's Railway and Render deploys, Supabase status and Search "
+                    "Console clicks for the Integrations page. Off when SERVICE_INGEST is false; "
+                    "each source reads nothing until its settings are set.",
+        # INTERVAL_MINUTES in src/service_ingest/run.py. A few calls a target, 20 s each at most
+        trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
+        run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
     JobSpec(
         id="ledger-income", name="Income",
