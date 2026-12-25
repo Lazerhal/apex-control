@@ -1,6 +1,7 @@
 // The Findings page's data and the pure helpers it uses (tested in tests/findings.test.mjs).
-// Findings are Oracle's recommendations (the recommendations table); nothing writes them
-// until Oracle's daily improvement engine is built, so the page must read well when empty.
+// Findings are Oracle's recommendations (the recommendations table). Sentinel's findings
+// ingestor writes them from Sentry and Plausible (src/findings_ingest) once those are set up,
+// and Oracle's daily improvement engine later, so the page must still read well when empty.
 
 export type FindingProject = {
   id: string;
