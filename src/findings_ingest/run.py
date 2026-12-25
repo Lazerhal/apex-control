@@ -1,0 +1,113 @@
+"""The findings-ingest job and the hand run: read Sentry and Plausible, then save the findings.
+
+A source that is not set up is skipped without a word. One that is set up and fails (a Sentry
+project or a Plausible site that could not be read) still lets everything else be read and
+saved; then the job fails, naming what failed, so the supervisor says so.
+"""
+import argparse
+import asyncio
+import logging
+from datetime import datetime, timezone
+
+import httpx
+
+from src.config import get_settings
+from src.findings_ingest import plausible, sentry
+from src.findings_ingest.sources import Draft, SourceError
+from src.findings_ingest.store import save
+
+logger = logging.getLogger(__name__)
+
+
+def is_set_up(settings) -> bool:
+    return settings.findings_ingest and (settings.sentry_ready or settings.plausible_ready)
+
+
+async def read_all(settings, client: httpx.AsyncClient | None = None,
+                   now: datetime | None = None
+                   ) -> tuple[list[Draft], dict, list[str], list[tuple[str, str]]]:
+    """Every finding both sources give, how many projects and sites each read, what failed, and
+    what was read whole (store.save's covered)."""
+    now = now or datetime.now(timezone.utc)
+    own = client is None
+    client = client or httpx.AsyncClient(follow_redirects=False)
+    try:
+        found = {"sentry": await sentry.read(client, settings, now),
+                 "plausible": await plausible.read(client, settings, now)}
+    finally:
+        if own:
+            await client.aclose()
+    drafts = [d for read in found.values() for d in read.drafts]
+    errors = [e for read in found.values() for e in read.errors]
+    covered = [c for read in found.values() for c in read.covered]
+    return drafts, {name: read.read for name, read in found.items()}, errors, covered
+
+
+async def ingest(db, settings=None, client: httpx.AsyncClient | None = None,
+                 now: datetime | None = None) -> dict:
+    settings = settings or get_settings()
+    drafts, read, errors, covered = await read_all(settings, client, now)
+    counts = await save(db, drafts, now, covered)
+    if counts["unknown_projects"]:
+        errors.append("no live project with the key " + ", ".join(counts["unknown_projects"])
+                      + " (SENTRY_PROJECTS or PLAUSIBLE_SITES)")
+    return {**counts, "read": read, "errors": errors}
+
+
+async def run_job() -> None:
+    settings = get_settings()
+    if not is_set_up(settings):
+        return
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        counts = await ingest(db, settings)
+    if counts["errors"]:
+        raise SourceError("Findings ingestor: " + "; ".join(counts["errors"]))
+    if counts["made"] or counts["reopened"]:
+        logger.info("Findings ingestor: %s", counts)
+
+
+async def _main(argv=None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m src.findings_ingest",
+                                     description="Read Sentry and Plausible into findings once.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="read and print the findings, write nothing")
+    args = parser.parse_args(argv)
+    settings = get_settings()
+    if not settings.findings_ingest:
+        print("FINDINGS_INGEST is false: nothing is read.")
+        return
+    print(f"Sentry: {'on' if settings.sentry_ready else 'off'} "
+          f"({len(settings.sentry_project_list)} project(s) in SENTRY_PROJECTS, "
+          f"token {'set' if settings.sentry_token else 'not set'})")
+    print(f"Plausible: {'on' if settings.plausible_ready else 'off'} "
+          f"({len(settings.plausible_site_list)} site(s) in PLAUSIBLE_SITES, URL "
+          f"{'set' if settings.plausible_url else 'not set'}, key "
+          f"{'set' if settings.plausible_key else 'not set'})")
+    if not is_set_up(settings):
+        return
+    if args.dry_run:
+        drafts, read, errors, _ = await read_all(settings)
+        print(f"Read {read['sentry']} Sentry project(s) and {read['plausible']} Plausible site(s).")
+        for d in drafts:
+            print(f"  {d.project_key} {d.severity:<8} {d.type:<19} {d.title}")
+        print(f"{len(drafts)} finding(s) would be made or updated. Nothing was written.")
+    else:
+        from src.db.session import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            counts = await ingest(db, settings)
+        read, errors = counts["read"], counts["errors"]
+        print(f"Read {read['sentry']} Sentry project(s) and {read['plausible']} Plausible site(s): "
+              f"{counts['made']} finding(s) made, {counts['updated']} updated, "
+              f"{counts['reopened']} reopened, {counts['unchanged']} unchanged, "
+              f"{counts['quieted']} marked quiet, "
+              f"{counts['left']} left as Hunter marked them.")
+    for error in errors:
+        print(f"Failed: {error}")
+    if errors:
+        raise SystemExit(1)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(_main())

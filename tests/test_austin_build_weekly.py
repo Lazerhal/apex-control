@@ -28,7 +28,7 @@ def ref(item_id) -> str:
 # ── /recommend ────────────────────────────────────────────────────
 
 async def test_recommend_lists_open_findings_most_severe_first(bot, apx, client, db):
-    assert (await send(bot, "/recommend")).startswith("Open findings: none.\nOracle's daily")
+    assert (await send(bot, "/recommend")).startswith("Open findings: none.\nFindings come from Sentry")
     ggd = (await client.post("/api/projects", json={"name": "Gear Game", "type": "saas",
                                                     "key": "GGD"})).json()
     # The high one is older: newest first would list the low one first

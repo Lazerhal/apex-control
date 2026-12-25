@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# apex-backup-setup: run once with sudo, after the Google Drive remote "gdrive" exists in
+# /etc/apex-backup/rclone.conf (README, Setup step 2). It adds the two encrypted remotes:
+#   apex-offsite -> gdrive:APEX-offsite            (the off-site copy)
+#   apex-local   -> /mnt/f/APEX-backups/coolify    (the Coolify archive on F:)
+# Both use the same two random passwords, made here and written only to rclone.conf (root, 600).
+# It never prints them and never replaces remotes that exist: new passwords would make the
+# backups already made unreadable.
+set -Eeuo pipefail
+umask 077
+
+export RCLONE_CONFIG=${RCLONE_CONFIG:-/etc/apex-backup/rclone.conf}
+DRIVE_REMOTE=${DRIVE_REMOTE:-gdrive}
+DRIVE_FOLDER=${DRIVE_FOLDER:-APEX-offsite}
+LOCAL_FOLDER=${LOCAL_FOLDER:-/mnt/f/APEX-backups/coolify}
+
+die() { printf 'apex-backup-setup: %s\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 || ${APEX_BACKUP_ALLOW_USER:-0} == 1 ]] || die "run it with sudo"
+[[ -f $RCLONE_CONFIG ]] || die "$RCLONE_CONFIG is missing: do Setup step 2 (the gdrive remote) first"
+chmod 600 "$RCLONE_CONFIG"
+remotes=$(rclone listremotes --long)
+grep -qE "^$DRIVE_REMOTE:[[:space:]]+drive$" <<< "$remotes" || die "no Google Drive remote named $DRIVE_REMOTE"
+for name in apex-offsite apex-local; do
+    if grep -q "^$name:" <<< "$remotes"; then
+        die "$name already exists, so nothing was changed (new passwords would lock out the old backups)"
+    fi
+done
+mkdir -p "$LOCAL_FOLDER"
+
+# 32 random bytes each, obscured by rclone straight from a pipe: never on a command line
+one=$(head -c 32 /dev/urandom | base64 -w0 | rclone obscure -)
+two=$(head -c 32 /dev/urandom | base64 -w0 | rclone obscure -)
+{
+    printf '\n[apex-offsite]\ntype = crypt\nremote = %s:%s\nfilename_encryption = standard\ndirectory_name_encryption = true\npassword = %s\npassword2 = %s\n' \
+        "$DRIVE_REMOTE" "$DRIVE_FOLDER" "$one" "$two"
+    printf '\n[apex-local]\ntype = crypt\nremote = %s\nfilename_encryption = standard\ndirectory_name_encryption = true\npassword = %s\npassword2 = %s\n' \
+        "$LOCAL_FOLDER" "$one" "$two"
+} >> "$RCLONE_CONFIG"
+unset one two
+
+echo "Added apex-offsite and apex-local to $RCLONE_CONFIG."
+echo "Now save the backup key in Bitwarden (README, Setup step 4). Without it the backups can't be read."
