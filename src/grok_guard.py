@@ -10,11 +10,10 @@ step shows it, and what the learning step sends (src/grok_lessons.py).
   key block makes the whole file count as unsafe (unsafe()): it is left out, not redacted.
 
 Only known shapes are caught. That is a second line of defence: secrets belong in .env and
-Bitwarden, never in a repo.
+Bitwarden, never in a repo. Every pattern has bounded repeats, so no text, however it is made, can
+make one slow (the diff, a lesson typed in the API and Grok's answers all come from outside).
 """
 import re
-
-from src.log_safety import redact_tokens
 
 REDACTED = "[redacted]"
 
@@ -54,20 +53,25 @@ SECRET_SHAPES = re.compile(
     r"|dop_v1_[0-9a-f]{40,}"
     r")"
     # A URL with a password in it: keep the scheme and the host
-    r"|(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"
-    r"|https://hooks\.slack\.com/services/[\w/]+"
-    r"|https://discord(?:app)?\.com/api/webhooks/[\w/-]+")
+    r"|(?<=://)[^\s/@:]{1,128}:[^\s/@:]{1,256}(?=@)"
+    r"|https://hooks\.slack\.com/services/[\w/]{1,200}"
+    r"|https://discord(?:app)?\.com/api/webhooks/[\w/-]{1,200}"
+    # As src/log_safety.py hides them in logs, with bounds: a Telegram bot token after its bot id,
+    # a JWT, a Cloudflare tunnel token (base64 of {"a":...})
+    r"|(?<![\d:])\d{6,12}:[A-Za-z0-9_-]{30,64}"
+    r"|(?<![A-Za-z0-9+_-])eyJ(?:[A-Za-z0-9_-]{4,4096}\.[A-Za-z0-9_-]{4,8192}(?:\.[A-Za-z0-9_-]{0,4096})?"
+    r"|[A-Za-z0-9+/_-]{30,8192}={0,2})")
 
 # name = "value" for a name that says it is secret, with a value that is not obviously a
 # placeholder or read from the environment
-SECRET_NAME = (r"[\w.-]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|private[_-]?key"
-               r"|access[_-]?key|auth[_-]?key|client[_-]?secret|credentials?|dsn)[\w.-]*")
+SECRET_NAME = (r"[\w.-]{0,40}(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|private[_-]?key"
+               r"|access[_-]?key|auth[_-]?key|client[_-]?secret|credentials?|dsn)[\w.-]{0,40}")
 ASSIGNED = re.compile(
     # quoted, anywhere: password = "..." or "api_key": "..."
-    rf"(\b{SECRET_NAME}[\"']?\s*(?::|=|=>|:=)\s*)([\"'`])([^\"'`\s]{{8,}})\2"
+    rf"(\b{SECRET_NAME}[\"']?[ \t]{{0,20}}(?::|=|=>|:=)[ \t]{{0,20}})([\"'`])([^\"'`\s]{{8,1024}})\2"
     # unquoted, a whole line as in an env file: API_KEY=abc123..., letters and digits only
-    rf"|(^[ \t]*(?:export[ \t]+)?{SECRET_NAME}[ \t]*=[ \t]*)"
-    r"((?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{16,})[ \t]*$",
+    rf"|(^[ \t]{{0,40}}(?:export[ \t]{{1,10}})?{SECRET_NAME}[ \t]{{0,20}}=[ \t]{{0,20}})"
+    r"((?=[A-Za-z0-9_+/=-]{0,1024}[0-9])(?=[A-Za-z0-9_+/=-]{0,1024}[A-Za-z])[A-Za-z0-9_+/=-]{16,1024})[ \t]{0,20}$",
     re.IGNORECASE | re.MULTILINE)
 PLACEHOLDER = re.compile(
     r"(?i)^(?:\$\{?|%\(|\{\{|<|process\.env|os\.environ|env\(|getenv|import\.meta)"
@@ -77,7 +81,8 @@ PLACEHOLDER = re.compile(
 
 def secret_path(path: str) -> bool:
     """A file that may hold secrets by its name alone: never sent to Grok in any form."""
-    return bool(SECRET_PATH.search(path.strip().strip('"')))
+    # The name's end decides, and a cut keeps the patterns quick on a made-up long name
+    return bool(SECRET_PATH.search(path.strip().strip('"')[-300:]))
 
 
 def unsafe(text: str) -> bool:
@@ -95,7 +100,6 @@ def _assigned(match: re.Match) -> str:
 
 def guard(text: str) -> str:
     """The text with anything shaped like a key or token replaced by [redacted]."""
-    text = redact_tokens(text)
     text = SECRET_SHAPES.sub(REDACTED, text)
     return ASSIGNED.sub(_assigned, text)
 

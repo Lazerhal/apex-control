@@ -57,7 +57,7 @@ CODERABBIT = "coderabbitai[bot]"
 # A merged PR that fixes something: by its title or its branch
 FIX = re.compile(r"(?i)\b(?:fix(?:es|ed)?|bug|bugfix|hotfix|regression|revert|crash|broken)\b"
                  r"|^(?:fix|bugfix|hotfix)[/_-]")
-LESSON_LINE = re.compile(r"(?im)^\W*lesson\s*\d*\s*[:.)-]\s*(.+)$")
+LESSON_LINE = re.compile(r"(?im)^[^\w\n]{0,10}lesson[ \t]{0,5}\d{0,3}[ \t]{0,5}[:.)-][ \t*]{0,10}(.+)$")
 
 FIX_PROMPT = """A merged pull request of {about} fixed something. Its title and diff are below. \
 You have no tools.

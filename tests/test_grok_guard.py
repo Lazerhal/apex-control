@@ -58,3 +58,15 @@ def test_ordinary_code_is_left_alone(text):
 
 def test_a_private_key_makes_the_file_unsafe():
     assert unsafe(f"x\n{PRIVATE_KEY}\n") and not unsafe("BEGIN PUBLIC KEY")
+
+
+@pytest.mark.parametrize("text", [
+    "://" + "!:" * 50_000, "!" * 100_000, "a" * 100_000 + " token", "token" * 20_000 + " = '",
+    "eyJ" + "A" * 100_000, "--token=" * 20_000, "x" * 50_000 + "secret" + " " * 50_000 + "=",
+    "API_KEY=" + "a1" * 50_000])
+def test_made_up_text_cannot_make_it_slow(text):
+    import time
+    started = time.monotonic()
+    guard(text)
+    secret_path(text)
+    assert time.monotonic() - started < 2
