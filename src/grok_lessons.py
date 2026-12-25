@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 LEARN_TASK = "grok.learn"
 LEARN_DAYS = 21  # merged PRs older than this are not read
-PRS_READ = 40  # the newest merged PRs of each repo
+PRS_READ = 200  # at most this many PRs merged in those days, of each repo
 MAX_LEARN_DIFF = 120_000
 MAX_COMMENT = 2_000  # of each CodeRabbit comment
 MAX_COMMENTS_TEXT = 40_000
@@ -279,9 +279,13 @@ async def learn_calls_today(session: AsyncSession) -> int:
 
 async def _merged_prs(repo: str) -> list[dict]:
     from src.grok_review import AUTHORS, gh
-    prs = json.loads(await gh("pr", "list", "-R", repo, "--state", "merged", "--limit", str(PRS_READ),
-                              "--json", "number,title,headRefName,author,isCrossRepository,mergedAt,url"))
     since = _now() - timedelta(days=LEARN_DAYS)
+    # GitHub picks the PRs merged since then, so older merges can't take the places of a fix in
+    # the window (the authors are checked below)
+    query = f"merged:>={since.date().isoformat()}"
+    prs = json.loads(await gh("pr", "list", "-R", repo, "--state", "merged", "--search", query,
+                              "--limit", str(PRS_READ),
+                              "--json", "number,title,headRefName,author,isCrossRepository,mergedAt,url"))
     kept = []
     for pr in prs:
         try:
@@ -370,7 +374,8 @@ async def learn(limit: int | None = None) -> list[GrokLesson]:
 async def _learn(limit, settings) -> list[GrokLesson]:
     from src.events import emit
     from src.grok_repos import enabled_repos
-    from src.grok_review import Repo, ReviewError, gh, safe_diff, select_files, one_session
+    from src.grok_review import (Repo, ReviewError, gh, one_session, safe_diff, select_files,
+                                 without_key_like)
     async with one_session() as session:
         # Plain values, for after this session closes
         repos = [Repo(row.repo, row.project_key, row.about)
@@ -403,7 +408,9 @@ async def _learn(limit, settings) -> list[GrokLesson]:
                         known = await decided_lessons(session, repo.name)
                     if kind == "fix":
                         safe = safe_diff(await gh("pr", "diff", str(number), "-R", repo.name))
-                        diff = select_files(safe.diff, MAX_LEARN_DIFF)[0]
+                        # No copy of the repo here: a file with a line like a key's middle goes,
+                        # as in a review that can't read the file whole
+                        diff = select_files(without_key_like(safe), MAX_LEARN_DIFF)[0]
                         prompt = build_fix_prompt(about, str(pr.get("title", "")), diff, known) if diff else ""
                     else:
                         grok, rabbit = await _reviews_of(repo.name, number)

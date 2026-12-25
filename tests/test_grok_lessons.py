@@ -1,5 +1,7 @@
 """Grok's list of repos and its lessons: storage, the grok-learn job, /api/grok and Austin's /grok.
 The learning step uses the fake grok of test_grok_review: nothing reaches GitHub or xAI."""
+import json
+
 import pytest
 
 from src import grok_lessons as gl
@@ -174,6 +176,34 @@ async def test_known_lessons_are_shown_so_none_comes_twice(learning, session):
     learning.grok_answers("LESSON: check that every retry loop has a limit")
     assert await gl.learn() == []
     assert "- Check that every retry loop has a limit." in learning.calls[0]["prompt"]
+
+
+async def test_a_fix_with_a_key_middle_is_not_sent(learning, db):
+    middle = "QUJD" * 12
+    learning.github(diff="diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n"
+                         "-while True:\n+for _ in range(3):\n"
+                         "diff --git a/old/k.txt b/old/k.txt\ndeleted file mode 100644\n--- a/old/k.txt\n"
+                         f"+++ /dev/null\n@@ -1 +0,0 @@\n-{middle}\n")
+    learning.merged = [merged(5)]
+    learning.grok_answers("NONE")
+    await gl.learn()
+    prompt = learning.calls[0]["prompt"]
+    assert middle not in prompt and "old/k.txt" not in prompt and "range(3)" in prompt
+
+
+async def test_merged_prs_are_picked_by_merge_date(monkeypatch):
+    calls = []
+
+    async def gh(*args):
+        calls.append(args)
+        return json.dumps([{**merged(5), "author": {"login": "Lazerhal"}, "isCrossRepository": False,
+                            "mergedAt": gl._now().isoformat()},
+                           {**merged(6), "author": {"login": "someone"}, "isCrossRepository": False,
+                            "mergedAt": gl._now().isoformat()}])
+    monkeypatch.setattr(gr, "gh", gh)
+    assert [pr["number"] for pr in await gl._merged_prs(VLF)] == [5]
+    since = (gl._now() - gl.timedelta(days=gl.LEARN_DAYS)).date().isoformat()
+    assert calls[0][calls[0].index("--search") + 1] == f"merged:>={since}"
 
 
 async def test_turned_down_and_waiting_lessons_are_shown_too(learning, session):

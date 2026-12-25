@@ -64,6 +64,12 @@ def test_ordinary_code_is_left_alone(text):
     assert guard(text) == text
 
 
+def test_a_hash_is_not_a_key_line():
+    sha = "+" + "0123456789abcdef" * 4  # a SHA-256 added on its own line
+    assert guard(sha) == sha
+    assert guard("+" + "QUJD" * 16) == "+" + REDACTED  # a full PEM line still goes
+
+
 def test_a_private_key_makes_the_file_unsafe():
     assert unsafe(f"x\n{PRIVATE_KEY}\n") and not unsafe("BEGIN PUBLIC KEY")
 

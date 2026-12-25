@@ -91,7 +91,7 @@ PLACEHOLDER = re.compile(
 SECRET_FOLDERS = frozenset({"secret", "secrets", ".secret", ".secrets", ".ssh"})
 # A Base64 line as wide as a PEM block's: the body of a private key whose BEGIN line is not in
 # sight (a diff of only its middle lines)
-PEM_LINE = re.compile(r"(?m)^([+ -]?)[A-Za-z0-9+/]{64}$")
+PEM_LINE = re.compile(r"(?m)^([+ -]?)(?![0-9a-fA-F]{64}$)[A-Za-z0-9+/]{64}$")  # hex alone: a hash
 
 
 def secret_path(path: str) -> bool:

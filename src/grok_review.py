@@ -361,6 +361,12 @@ def safe_diff(diff: str) -> SafeDiff:
     return SafeDiff("".join(kept), secret_files, hidden_in, key_like)
 
 
+def without_key_like(safe: SafeDiff) -> str:
+    """The safe diff without the files that have a line like a key's middle: for a diff whose
+    files can't be read whole to see whether they hold a key."""
+    return "".join(part for name, part, _ in _diff_parts(safe.diff) if name not in safe.key_like)
+
+
 def select_files(diff: str, limit: int = MAX_DIFF) -> tuple[str, list[str]]:
     """The diff without generated files and without files that don't fit, and their names."""
     kept, left_out, size = [], [], 0
