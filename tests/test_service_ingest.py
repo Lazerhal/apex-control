@@ -138,6 +138,10 @@ def test_railway_facts_show_the_live_and_the_latest_deploy():
         ("Site", "web-production.up.railway.app")]
     assert found.facts[0].at == "2026-12-17T14:01:06.757000+00:00"
     assert found.facts[2].url == "https://web-production.up.railway.app"
+    for odd in ("evil.example", "https://web.up.railway.app", "web.up.railway.app/x",
+                "up.railway.app.evil.example"):
+        site = railway.summarize([deployment("SUCCESS", url=odd)], "web", "u").facts[-1]
+        assert site.label == "Site" and site.url is None, odd
     assert railway.summarize([], None, "u").health == "unknown"
 
 
@@ -288,7 +292,8 @@ async def test_supabase_reads_status_and_service_health():
         ("Services", "db ok, auth ok, rest ok, storage ok")]
     assert found.url == f"https://supabase.com/dashboard/project/{REF}"
     assert all(r.method == "GET" for r in seen)
-    assert seen[1].url.params["services"] == "db,auth,rest,storage"
+    # Supabase takes the list as repeated keys
+    assert seen[1].url.params.get_list("services") == ["db", "auth", "rest", "storage"]
 
 
 async def test_supabase_unhealthy_service_is_bad():
@@ -364,7 +369,7 @@ def test_search_console_read(monkeypatch):
         {"rows": [{"keys": ["best trail camera"], "clicks": 30},
                   {"keys": ["fishing\nreel"], "clicks": 10}]},
     ])
-    monkeypatch.setattr(google, "_service", lambda name, version, creds: fake)
+    monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
     found = search_console.read_sync(SITE, date(2026, 12, 24),
                                      creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
     assert found.health == "good" and found.status == "Dec 15 to Dec 21"
@@ -383,7 +388,7 @@ def test_search_console_read(monkeypatch):
 def test_search_console_without_data_or_scope(monkeypatch):
     from src.integrations import google
     fake = FakeSearchConsole([{}, {}])
-    monkeypatch.setattr(google, "_service", lambda *a: fake)
+    monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
     found = search_console.read_sync(SITE, date(2026, 12, 24),
                                      creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
     assert found.health == "unknown" and "no data" in found.note
@@ -406,7 +411,7 @@ def test_search_console_http_errors_are_its_own_words(monkeypatch):
                 def execute(self_inner):
                     raise HttpError(resp, b'{"error": "secret details"}')
             return Req()
-    monkeypatch.setattr(google, "_service", lambda *a: Refusing([]))
+    monkeypatch.setattr(google, "_service", lambda *a, **k: Refusing([]))
     with pytest.raises(IngestError) as e:
         search_console.read_sync(SITE, date(2026, 12, 24),
                                  creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
@@ -423,11 +428,41 @@ def test_search_console_unreachable_is_its_own_words(monkeypatch):
                 def execute(self_inner):
                     raise httplib2.ServerNotFoundError("Unable to find the server at secret.host")
             return Req()
-    monkeypatch.setattr(google, "_service", lambda *a: Unreachable([]))
+    monkeypatch.setattr(google, "_service", lambda *a, **k: Unreachable([]))
     with pytest.raises(IngestError) as e:
         search_console.read_sync(SITE, date(2026, 12, 24),
                                  creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
     assert str(e.value) == "Could not reach Search Console (ServerNotFoundError)"
+
+
+def test_search_console_token_refresh_failing_is_its_own_words(monkeypatch):
+    from google.auth.exceptions import TransportError
+    from src.integrations import google
+
+    class Offline(FakeSearchConsole):
+        def query(self, siteUrl, body):
+            class Req:
+                def execute(self_inner):
+                    raise TransportError("secret.host unreachable")
+            return Req()
+    monkeypatch.setattr(google, "_service", lambda *a, **k: Offline([]))
+    with pytest.raises(IngestError) as e:
+        search_console.read_sync(SITE, date(2026, 12, 24),
+                                 creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
+    assert str(e.value) == "Could not reach Search Console (TransportError)"
+
+
+def test_search_console_client_has_a_timeout(monkeypatch):
+    from src.integrations import google
+    seen = {}
+
+    def fake_build(name, version, **kw):
+        seen.update(kw)
+        return FakeSearchConsole([{}, {}])
+    monkeypatch.setattr(google, "build", fake_build)
+    search_console.read_sync(SITE, date(2026, 12, 24),
+                             creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
+    assert seen["http"].http.timeout == search_console.TIMEOUT_SECONDS
 
 
 def test_calendar_and_gmail_do_not_need_the_search_console_scope():
@@ -686,6 +721,20 @@ async def test_run_job_off(configure, monkeypatch):
     monkeypatch.setattr(run, "ingest", lambda *a, **k: called.append(1))
     await run.run_job()
     assert called == []
+
+
+async def test_any_error_fails_only_its_target(client, configure, monkeypatch):
+    await new_project(client, "DIY Cut List", "DCL")
+    configure(render_services=f"DCL={RENDER_API}", render_api_key=RENDER_KEY,
+              search_console_sites=f"DCL={SITE}")
+
+    async def broken(site, today):
+        raise RuntimeError("secret words")
+    monkeypatch.setattr(search_console, "read", broken)
+    counts = await ingest(fake_services())
+    assert counts["ok"] == 1 and counts["failed"] == 1
+    row = (await rows())[("search_console", SITE)]
+    assert row.error == "Search Console could not be read (RuntimeError)"
 
 
 def test_the_job_is_scheduled():

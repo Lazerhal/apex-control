@@ -188,6 +188,11 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
                 logger.warning("Service ingestors: %s %s: unexpected answer", target.source,
                                target.target, exc_info=True)
                 read, error = None, f"{SOURCES[target.source]}'s answer was not in the shape expected"
+            except Exception as e:  # noqa: BLE001 - one target never stops the others
+                # Its type only: a library's words can quote an answer or an address
+                logger.warning("Service ingestors: %s %s: %s", target.source, target.target,
+                               type(e).__name__)
+                read, error = None, f"{SOURCES[target.source]} could not be read ({type(e).__name__})"
             if error:
                 logger.warning("Service ingestors: %s %s: %s", target.source, target.target, error)
             try:

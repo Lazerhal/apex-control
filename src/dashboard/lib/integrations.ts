@@ -139,8 +139,11 @@ export function feedNote(feed: FeedStatus, ingestOn: boolean): string | null {
     case 'waiting':
       if (ledger) return feed.note ? `Not read yet. ${feed.note}` : 'Not read yet: Ledger reads it every hour.';
       return withNote(ingestOn ? 'Not read yet: the service ingestors read it on their next run.' : 'Not read: the service ingestors are off (SERVICE_INGEST=false).');
-    case 'stale':
-      return feed.note ? `Not read lately. ${feed.note}` : 'No good read for a while: the job may not be running.';
+    case 'stale': {
+      if (feed.note) return `Not read lately. ${feed.note}`;
+      if (ledger) return 'No good read for a while: Ledger\'s hourly read may not be running.';
+      return ingestOn ? 'No good read for a while: the service ingestors may not be running.' : 'Not read lately: the service ingestors are off (SERVICE_INGEST=false).';
+    }
     case 'error':
       return withNote(feed.error ? `Last read failed: ${feed.error}` : 'Last read failed.');
     default:

@@ -252,7 +252,9 @@ describe('feeds', () => {
       'Not read lately. Its key is no longer set.');
     assert.equal(m.feedNote(feed({ state: 'waiting', source: 'gumroad', note: 'Its key is no longer set.' }), true),
       'Not read yet. Its key is no longer set.');
-    assert.match(m.feedNote(feed({ state: 'stale' }), true), /may not be running/);
+    assert.match(m.feedNote(feed({ state: 'stale' }), true), /service ingestors may not be running/);
+    assert.match(m.feedNote(feed({ state: 'stale' }), false), /SERVICE_INGEST=false/);
+    assert.match(m.feedNote(feed({ state: 'stale', source: 'stripe' }), true), /Ledger/);
     assert.equal(m.feedNote(feed({ state: 'error', error: 'Gumroad refused the key (401)', note: 'Its key is no longer set.' }), true),
       'Last read failed: Gumroad refused the key (401) Its key is no longer set.');
   });
