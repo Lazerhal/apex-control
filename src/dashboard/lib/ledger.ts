@@ -333,6 +333,13 @@ export function vendorPath(id?: string, key?: string): string {
   return key ? `${base}/projects/${encodeURIComponent(key)}` : base;
 }
 
+// A save error after some of the edit's calls went through says so: the list below is then
+// what is saved, and the form still holds the rest
+export function partlySaved(message: string, landed: number): string {
+  if (landed <= 0) return message;
+  return `${message} The other changes before it were saved; the list shows what is there now.`;
+}
+
 export function saveError(status: number | null, detail: string | null): string {
   if (status === 404) return 'That vendor is no longer there; the list has been refreshed.';
   if (status === 409) return detail ?? 'A vendor with that name exists.';

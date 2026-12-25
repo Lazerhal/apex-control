@@ -190,6 +190,11 @@ describe('vendor form', () => {
     assert.equal(ledger.removedAlready(remove, 500, 'x'), false);
   });
 
+  test('a save that fails part way says what was saved', () => {
+    assert.equal(ledger.partlySaved('Could not save the vendor.', 0), 'Could not save the vendor.');
+    assert.match(ledger.partlySaved('Could not save the vendor.', 2), /^Could not save the vendor\. The other changes before it were saved/);
+  });
+
   test('paths and errors', () => {
     assert.equal(ledger.vendorPath(), '/api/ledger/vendors');
     assert.equal(ledger.vendorPath('a b'), '/api/ledger/vendors/a%20b');

@@ -177,19 +177,15 @@ def money_status(p: ProjectLedger) -> str:
 
 
 def _docs_monthly(item_monthly, services, name: str) -> float | None:
-    """What a project's docs say a vendor costs a month: its cost items and services with the
-    vendor's name. None when the docs name it nowhere, or give no figure."""
-    found, total = False, 0.0
-    for item_name, month in item_monthly:
-        if same_name(item_name, name):
-            found = True
-            total += month or 0.0
-    if not found:
-        for service in services:
-            if same_name(service.name, name):
-                found = True
-                total += amount(service.monthly_cost_usd) or 0.0
-    return round(total, 4) if found else None
+    """What a project's docs say a vendor costs a month: its cost items with the vendor's name
+    that have a monthly figure, or else its services with that name that have one. None when
+    the docs name it nowhere, or give it no figure (a per-use item is no figure, not $0)."""
+    figures = [month for item_name, month in item_monthly
+               if same_name(item_name, name) and month is not None]
+    if not figures:
+        figures = [value for service in services if same_name(service.name, name)
+                   and (value := amount(service.monthly_cost_usd)) is not None]
+    return round(sum(figures), 4) if figures else None
 
 
 def build(*, projects, vendors, items_by_project, services_by_project, model_paid,
@@ -258,6 +254,7 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                                            f"({v.renews_on.isoformat()}) has passed: what is the "
                                            "next one?", vendor_id=v.id))
 
+    by_vendor_monthly = {r.vendor.id: r.monthly_usd for r in rows}
     ledgers = []
     for p in projects:
         pl = ProjectLedger(project=p)
@@ -284,13 +281,19 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                     pl.unknown += 1
             else:
                 pl.vendors_usd += line.monthly_usd
-                if (line.docs_monthly_usd is not None
-                        and abs(line.docs_monthly_usd - line.monthly_usd) > DIFFER_USD):
+                # The docs may give the project's share or the vendor's whole bill: either
+                # agrees. Only a figure that is neither is listed
+                whole = by_vendor_monthly.get(line.vendor.id)
+                docs = line.docs_monthly_usd
+                if (docs is not None and abs(docs - line.monthly_usd) > DIFFER_USD
+                        and (whole is None or abs(docs - whole) > DIFFER_USD)):
                     line.docs_differ = True
                     pl.gaps.append(Gap(
                         "docs", f"{line.vendor.name}: {p.name}'s docs say "
-                        f"${line.docs_monthly_usd:,.2f} a month, Ledger has "
-                        f"${line.monthly_usd:,.2f}: which is right?",
+                        f"${docs:,.2f} a month, Ledger has ${line.monthly_usd:,.2f} for "
+                        f"{p.name}" + (f" (${whole:,.2f} in all)" if whole is not None
+                                        and abs(whole - line.monthly_usd) > DIFFER_USD
+                                        else "") + ": which is right?",
                         project_id=p.id, vendor_id=line.vendor.id))
         pl.dependencies = mine
         # The docs' own costs, less what the register covers (by name), each counted once:
@@ -314,7 +317,16 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
             if any(same_name(service.name, n) for n in names):
                 pl.docs_named += 1
             elif not any(same_name(service.name, item_name) for item_name, _, _ in items):
-                pl.docs_usd += amount(service.monthly_cost_usd) or 0.0
+                value = amount(service.monthly_cost_usd)
+                if value is not None:
+                    pl.docs_usd += value
+                else:
+                    # No figure in the docs: unknown, never free
+                    pl.unknown += 1
+                    pl.docs_unknown += 1
+                    pl.gaps.append(Gap(
+                        "docs", f"{service.name}: {p.name}'s docs give it no monthly cost: add "
+                        "it as a vendor with what it costs", project_id=p.id))
         pl.model_paid_usd = round(model_paid.get(p.id, 0.0), 6)
         net, any_income = income_net.get(p.id, (0.0, False))
         pl.income_net_usd, pl.has_income = round(net, 2), any_income

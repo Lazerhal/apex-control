@@ -170,6 +170,36 @@ def test_an_unknown_vendor_counts_once_in_the_total():
     assert reg.unknown_vendors == 1 and reg.unknown_total == 1
 
 
+def test_docs_giving_the_whole_bill_or_the_share_agree():
+    ggd, dcl = project("GearGame Daily", "GGD"), project("DIY Cutlist", "DCL")
+    sentry = vendor("Sentry", amount_usd=26, uses=[(ggd, "in-use", None), (dcl, "in-use", None)])
+    services = {ggd.id: [SimpleNamespace(name="Sentry", monthly_cost_usd=26)],  # whole bill
+                dcl.id: [SimpleNamespace(name="Sentry", monthly_cost_usd=13)]}  # its share
+    reg = run([ggd, dcl], [sentry], services=services)
+    assert not any(g.field == "docs" for g in reg.gaps)
+    services[ggd.id][0].monthly_cost_usd = 40
+    reg = run([ggd, dcl], [sentry], services=services)
+    (gap,) = [g for g in reg.gaps if g.field == "docs"]
+    assert gap.text == ("Sentry: GearGame Daily's docs say $40.00 a month, Ledger has $13.00 for "
+                        "GearGame Daily ($26.00 in all): which is right?")
+
+
+def test_docs_with_no_figure_are_unknown_not_zero():
+    dcl = project("DIY Cutlist", "DCL")
+    # A per-use item gives no figure, so the service of the same name is the docs' figure
+    items = {dcl.id: [("Supabase", None, "per-use")]}
+    services = {dcl.id: [SimpleNamespace(name="Supabase", monthly_cost_usd=25),
+                         SimpleNamespace(name="Mailer", monthly_cost_usd=None)]}
+    supabase = vendor("Supabase", amount_usd=25, uses=[(dcl, "in-use", None)])
+    reg = run([dcl], [supabase], items=items, services=services)
+    (pl,) = reg.projects
+    assert pl.dependencies[0].docs_monthly_usd == 25 and not pl.dependencies[0].docs_differ
+    assert pl.unknown == 1 and pl.money == "unknown"
+    assert [g.text for g in pl.gaps] == [
+        "Mailer: DIY Cutlist's docs give it no monthly cost: add it as a vendor with what it "
+        "costs"]
+
+
 def test_costs_more_than_it_earns():
     vlf = project("VoltForge", "VLF")
     gumroad = vendor("Gumroad", billing="per-use", amount_usd=0, uses=[(vlf, "in-use", None)])

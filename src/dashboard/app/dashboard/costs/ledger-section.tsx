@@ -19,6 +19,7 @@ import {
   emptyVendorForm,
   monthlyText,
   diffUses,
+  partlySaved,
   priceText,
   projectLabel,
   removedAlready,
@@ -184,6 +185,9 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
     if ('error' in next) { setFormError(next.error); return; }
     setSaving(true);
     setFormError(null);
+    // An edit is several calls, each saved on its own: count those that went through, so a
+    // failure part way says that the rest of the edit was saved
+    let landed = 0;
     try {
       if (isNew) {
         await apiFetch(vendorPath(), {
@@ -201,12 +205,14 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
         }
         if (Object.keys(changed).length) {
           await apiFetch(vendorPath(editing), { method: 'PATCH', body: JSON.stringify(changed) });
+          landed++;
         }
         for (const change of diffUses(vendorUses(data, editing), next.uses)) {
           try {
             await apiFetch(vendorPath(editing, change.key), change.action === 'put'
               ? { method: 'PUT', body: JSON.stringify(change.body) }
               : { method: 'DELETE' });
+            landed++;
           } catch (e) {
             // Taken off already (another window): done, go on with the rest
             if (e instanceof ApiError && removedAlready(change, e.status, e.detail)) continue;
@@ -218,7 +224,7 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
     } catch (e) {
       console.error(e);
       const status = e instanceof ApiError ? e.status : null;
-      const message = saveError(status, e instanceof ApiError ? e.detail : null);
+      const message = partlySaved(saveError(status, e instanceof ApiError ? e.detail : null), landed);
       if (status === 404) {
         setActionError(message);
         setEditing(null);
