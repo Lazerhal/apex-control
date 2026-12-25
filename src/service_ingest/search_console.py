@@ -72,7 +72,7 @@ def _query(service, site: str, start: date, end: date, dimensions: list[str] | N
 
 def read_sync(site: str, today: date, creds=None) -> ServiceRead:
     import httplib2
-    from google.auth.exceptions import GoogleAuthError as GoogleLibraryError
+    from google.auth.exceptions import GoogleAuthError as GoogleLibraryError, RefreshError
     from googleapiclient.errors import HttpError
 
     window, before_window = windows(today)
@@ -101,6 +101,9 @@ def read_sync(site: str, today: date, creds=None) -> ServiceRead:
         if status == 404:
             raise IngestError("Search Console has no such site") from None
         raise IngestError(f"Search Console answered {status or 'with an error'}") from None
+    except RefreshError:
+        # A refresh can also fail inside build(), which _execute does not wrap
+        raise IngestError(google.EXPIRED) from None
     except (OSError, httplib2.HttpLib2Error, GoogleLibraryError) as e:
         # GoogleLibraryError: google-auth's own, a token refresh that could not reach Google
         # DNS, TLS and connection errors (httplib2's are not OSErrors): its type, never its words

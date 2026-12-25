@@ -64,7 +64,7 @@ async def read(client: httpx.AsyncClient, token: str, ref: str) -> ServiceRead:
         # A paused project has no services to ask about
         try:
             answer = await request_json(client, NAME, "GET", f"{BASE}/{ref}/health", headers,
-                                        params={"services": list(SERVICES)})
+                                        params={"services": ",".join(SERVICES)})
         except IngestError as e:
             if "refused the key" not in str(e):
                 raise

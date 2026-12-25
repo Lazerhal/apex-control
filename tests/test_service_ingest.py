@@ -292,8 +292,8 @@ async def test_supabase_reads_status_and_service_health():
         ("Services", "db ok, auth ok, rest ok, storage ok")]
     assert found.url == f"https://supabase.com/dashboard/project/{REF}"
     assert all(r.method == "GET" for r in seen)
-    # Supabase takes the list as repeated keys
-    assert seen[1].url.params.get_list("services") == ["db", "auth", "rest", "storage"]
+    # One comma-separated value, as Supabase's API reference gives it
+    assert seen[1].url.params.get_list("services") == ["db,auth,rest,storage"]
 
 
 async def test_supabase_unhealthy_service_is_bad():
@@ -450,6 +450,20 @@ def test_search_console_token_refresh_failing_is_its_own_words(monkeypatch):
         search_console.read_sync(SITE, date(2026, 12, 24),
                                  creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
     assert str(e.value) == "Could not reach Search Console (TransportError)"
+
+
+def test_search_console_refresh_failing_in_build_says_rerun(monkeypatch):
+    from google.auth.exceptions import RefreshError
+    from src.integrations import google
+
+    def refusing(*a, **k):
+        raise RefreshError("invalid_grant: secret words")
+    monkeypatch.setattr(google, "_service", refusing)
+    with pytest.raises(IngestError) as e:
+        search_console.read_sync(SITE, date(2026, 12, 24),
+                                 creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
+    assert str(e.value) == google.EXPIRED
+    assert "secret" not in str(e.value)
 
 
 def test_search_console_client_has_a_timeout(monkeypatch):
