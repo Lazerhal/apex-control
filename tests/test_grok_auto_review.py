@@ -327,3 +327,46 @@ async def test_a_pr_made_a_draft_during_the_review_gets_no_comment(fakes):
     clock = Clock()
     assert await run_twice(clock) == []
     assert fakes.seen is not None and fakes.comment is None
+
+
+async def test_every_repo_on_the_list_is_reviewed(fakes, monkeypatch):
+    fakes.allowed["lazerhal/voltforge"] = gr.Repo("Lazerhal/voltforge", "VLF")
+    fakes.github(open=[listed(number=39)])  # the fake gh lists the same PR for each repo
+    clock = Clock()
+    seen = []
+
+    async def fake(number, settled, repo=gr.REPO, allowed=None):
+        assert allowed is fakes.allowed
+        seen.append((repo, number))
+        return f"https://github.com/{repo}/pull/{number}#c"
+    monkeypatch.setattr(auto, "review", fake)
+    assert len(await run_twice(clock)) == 2
+    assert seen == [("Lazerhal/apex-control", 39), ("Lazerhal/voltforge", 39)]
+    assert ("lazerhal/voltforge", 39, SHA) in auto._reviewed
+    listed_repos = [call[call.index("-R") + 1] for call in fakes.gh_calls if call[:2] == ["pr", "list"]]
+    assert set(listed_repos) == {"Lazerhal/apex-control", "Lazerhal/voltforge"}
+
+
+async def test_a_repo_that_cannot_be_read_does_not_stop_the_others(fakes, monkeypatch):
+    fakes.allowed["lazerhal/gone"] = gr.Repo("Lazerhal/gone")
+    fakes.github(open=[listed(number=39)])
+    real = auto.open_prs
+
+    async def open_prs(repo):
+        if repo == "Lazerhal/gone":
+            raise ReviewError("gh pr list failed: HTTP 404")
+        return await real(repo)
+    monkeypatch.setattr(auto, "open_prs", open_prs)
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(clock))
+    with pytest.raises(ReviewError, match="Lazerhal/gone: its PRs could not be read"):
+        await auto.review_new_commits(clock)
+    clock.now += SETTLE
+    with pytest.raises(ReviewError, match="Lazerhal/gone"):
+        await auto.review_new_commits(clock)
+    assert ("lazerhal/apex-control", 39, SHA) in auto._reviewed
+
+
+def test_the_default_limit_is_raised():
+    from src.config import Settings
+    assert Settings.model_fields["grok_reviews_per_day"].default == 100

@@ -172,6 +172,7 @@ async def add_lesson(session: AsyncSession, repo: str | None, text: str, source:
             if status == "approved" and row.status != "approved":
                 row.status, row.decided_at, row.decided_by = "approved", _now(), by[:100]
                 await session.commit()
+                await session.refresh(row)
             return row, False
     row = GrokLesson(repo=repo, text=text, kind=kind, source=source, status=status,
                      source_url=source_url,
@@ -368,12 +369,16 @@ async def learn(limit: int | None = None) -> list[GrokLesson]:
                     failed.append(f"{repo.repo} PR #{number} ({kind}): {e}")
                     continue  # not marked: tried again on a later run
                 async with one_session() as session:
+                    added_here = []
                     for text in lessons:
                         row, added = await add_lesson(session, repo.repo, text, kind, "grok-learn",
                                                       str(pr.get("url") or "")[:300] or None)
                         if added:
-                            new.append(row)
+                            added_here.append(row)
                     await _mark(session, repo.repo, number, kind, len(lessons))
+                    for row in added_here:  # each commit expired them; read once more to keep
+                        await session.refresh(row)
+                    new += added_here
     if new:
         await emit("grok.lessons_proposed", "grok-learn", target=f"{len(new)} lessons",
                    payload={"lessons": [row.id for row in new]})

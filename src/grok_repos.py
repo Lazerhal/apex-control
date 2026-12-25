@@ -66,9 +66,10 @@ async def github_name(repo: str) -> str:
 
 
 async def add_repo(session: AsyncSession, repo: str, by: str, project_key: str | None = None,
-                   about: str | None = None, check=github_name) -> GrokRepo:
+                   about: str | None = None, look_up: bool = True) -> GrokRepo:
     """Adds the repo, or turns it on again. project_key and about replace the old ones only
-    when given. check: how the repo is looked up on GitHub (None: not looked up)."""
+    when given. look_up: first check that GitHub shows it to the gh login, and take its name
+    as GitHub has it."""
     repo = check_name(repo)
     if project_key is not None:
         project_key = project_key.strip().upper() or None
@@ -76,8 +77,8 @@ async def add_repo(session: AsyncSession, repo: str, by: str, project_key: str |
             raise RepoProblem(f"{project_key[:20]} is not a project key (2 to 5 capital letters).")
     if about is not None:
         about = " ".join(about.split())[:MAX_ABOUT] or None
-    if check is not None:
-        repo = await check(repo)
+    if look_up:
+        repo = await github_name(repo)
     row = await find(session, repo)
     if row is None:
         row = GrokRepo(repo=repo, added_by=by[:100], enabled=True)
