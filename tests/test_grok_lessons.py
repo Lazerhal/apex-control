@@ -221,6 +221,27 @@ async def test_one_learning_run_at_a_time(learning):
     assert learning.calls
 
 
+async def test_the_lock_is_held_while_grok_works(learning, monkeypatch):
+    """After the budget check, during the call to Grok, a second run still finds the lock taken."""
+    from sqlalchemy import text
+    seen = []
+    real = gl._ask
+
+    async def ask(prompt, project_key):
+        async with gr.one_session() as other:
+            seen.append(await other.scalar(text(f"select pg_try_advisory_lock({gl.LEARN_LOCK})")))
+        assert await gl.learn() == []  # the second run does nothing
+        return await real(prompt, project_key)
+    monkeypatch.setattr(gl, "_ask", ask)
+    learning.merged = [merged(5)]
+    learning.grok_answers("NONE")
+    await gl.learn()
+    assert seen == [False]
+    async with gr.one_session() as other:  # free again once the run ended
+        assert await other.scalar(text(f"select pg_try_advisory_lock({gl.LEARN_LOCK})"))
+        await other.execute(text(f"select pg_advisory_unlock({gl.LEARN_LOCK})"))
+
+
 async def test_a_call_that_was_not_logged_still_counts(learning, monkeypatch):
     from src.config import get_settings
     settings = get_settings()

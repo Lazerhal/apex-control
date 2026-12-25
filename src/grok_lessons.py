@@ -343,26 +343,30 @@ async def learn(limit: int | None = None) -> list[GrokLesson]:
     settings = get_settings()
     if not settings.grok_learn:
         return []
-    async with one_session() as lock:
+    async with one_session() as holder:
+        # Its own connection, in autocommit so it holds no transaction, kept to the end of the
+        # run: the session-level lock lasts as long as this connection does, and only this
+        # session uses it, so nothing commits it away
+        lock = await holder.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
         if not await lock.scalar(text(f"select pg_try_advisory_lock({LEARN_LOCK})")):
             logger.info("Grok learning: another run is going, so this one does nothing")
             return []
         try:
-            return await _learn(limit, settings, lock)
+            return await _learn(limit, settings)
         finally:
             await lock.execute(text(f"select pg_advisory_unlock({LEARN_LOCK})"))
 
 
-async def _learn(limit, settings, session) -> list[GrokLesson]:
+async def _learn(limit, settings) -> list[GrokLesson]:
     from src.events import emit
     from src.grok_repos import enabled_repos
-    from src.grok_review import ReviewError, gh, safe_diff, select_files, one_session
-    from src.grok_review import Repo
-    # Plain values: the commit below expires the rows
-    repos = [Repo(row.repo, row.project_key, row.about) for row in (await enabled_repos(session)).values()]
-    left = (settings.grok_lessons_per_day - await learn_calls_today(session)
-            - _unlogged.get(_today(), 0) if limit is None else limit)
-    await session.commit()  # no transaction held open while Grok works; the lock stays
+    from src.grok_review import Repo, ReviewError, gh, safe_diff, select_files, one_session
+    async with one_session() as session:
+        # Plain values, for after this session closes
+        repos = [Repo(row.repo, row.project_key, row.about)
+                 for row in (await enabled_repos(session)).values()]
+        left = (settings.grok_lessons_per_day - await learn_calls_today(session)
+                - _unlogged.get(_today(), 0) if limit is None else limit)
     new: list[GrokLesson] = []
     failed: list[str] = []
     for repo in sorted(repos, key=lambda repo: repo.name):

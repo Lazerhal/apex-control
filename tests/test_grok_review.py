@@ -716,6 +716,18 @@ async def test_a_file_holding_a_key_goes_even_if_its_diff_shows_only_the_middle(
     assert "Not sent to Grok (may hold secrets): `src/keys.py`" in fakes.comment
 
 
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_a_deleted_file_with_a_key_middle_goes(fakes, reachable):
+    middle = "QUJD" * 12  # shorter than a PEM line: not redacted, but like a key's middle
+    fakes.github(diff=DIFF + "diff --git a/old/key.txt b/old/key.txt\ndeleted file mode 100644\n"
+                 f"--- a/old/key.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-{middle}\n-end\n")
+    if not reachable:
+        fakes.origin = fakes.folder / "nowhere"
+    await grok_review.review(39)
+    assert middle not in fakes.seen["prompt"]
+    assert "Not sent to Grok (may hold secrets): `old/key.txt`" in fakes.comment
+
+
 async def test_a_token_in_a_file_name_stays_out_of_the_comment(fakes):
     name = ".env." + TOKEN
     fakes.github(diff=DIFF + f"diff --git a/{name} b/{name}\n+A=1\n")

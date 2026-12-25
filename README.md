@@ -960,7 +960,9 @@ check step shows and what the learning step sends. A file that may hold secrets 
 and `.env.*` but not `.env.example`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `.netrc`, credentials
 and service account files, `secrets.*`, anything in a `secrets/` folder, Terraform state and
 variables, and the like) is left out of the diff and never read whole, and the check step never
-shows its lines. So is any file whose diff holds a private key. In everything else, anything
+shows its lines. So is any file that holds a private key, in its diff or anywhere in its whole
+text, and any file that can't be read whole (deleted, too large, a quoted name, or no copy of the
+repo) whose diff has a line of Base64 alone, like a key's middle. In everything else, anything
 shaped like a key or token (GitHub, GitLab, Slack, xAI, OpenAI and Anthropic, Stripe, AWS, Google,
 npm, PyPI, Hugging Face, SendGrid and Sentry tokens, JWTs, Telegram bot and Cloudflare tunnel
 tokens, passwords in URLs, Slack and Discord webhooks, and `password = "..."`-style assignments

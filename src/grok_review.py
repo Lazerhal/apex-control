@@ -116,6 +116,8 @@ MAX_POINT = 1_500
 MAX_REASON = 400
 GENERATED = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock")
 SAFE_AT = "\uff20"  # ＠, a full-width @
+# A diff line that could be from the middle of a private key: a long run of Base64 alone
+KEY_BODY = re.compile(r"(?m)^[+ -]?[A-Za-z0-9+/]{40,4096}={0,2}$")
 # Credentials to hide in a review. Only known formats: scrub() is for logs, and would also hide
 # findings such as `src/auth.py:12` and long test names. All Grok saw is a diff that is public
 CREDENTIALS = re.compile(r"\b(?:gh[pousr]_|github_pat_|glpat-|xox[abpr]-|xai-|sk-)[\w-]{16,}"
@@ -413,11 +415,11 @@ class Code:
         text = await self._blob(path, MAX_FILE if limit is None else limit)
         return None if text is None or unsafe(text) else guard(text)
 
-    async def holds_key(self, path: str) -> bool:
+    async def holds_key(self, path: str) -> bool | None:
         """Whether the whole file holds a private key, though its diff may not show the key's
-        first line. A file too large to read is taken for one that does not."""
+        first line. None: it could not be read (not there, too large or not text)."""
         text = await self._blob(path, 10 * MAX_FILE)
-        return text is not None and unsafe(text)
+        return None if text is None else unsafe(text)
 
     async def _blob(self, path: str, limit: int) -> str | None:
         """The file's text as it is, for this class only: None if not there, larger than limit
@@ -937,8 +939,14 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
     lessons, false_alarms = await lessons_for(repo)
     try:
         code = await fetch_code(number, commit, repo)
-        # A file holding a private key goes, even where its diff shows only the key's middle
-        keyed = [name for name in changed if await code.holds_key(name)]
+        # A file holding a private key goes, even where its diff shows only the key's middle. One
+        # that can't be read whole (deleted, too large, a quoted name) goes if its diff has a
+        # line that could be a key's middle
+        keyed = []
+        for name, part, _ in _diff_parts(diff):
+            holds = await code.holds_key(name) if name in changed else None
+            if holds or (holds is None and KEY_BODY.search(part)):
+                keyed.append(name)
         if keyed:
             diff = "".join(part for name, part, _ in _diff_parts(diff) if name not in keyed)
             safe.secret_files += keyed
@@ -954,6 +962,16 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
         # A review of the diff alone is still worth having
         logger.warning("Grok review of PR #%s: only the diff, the code could not be read: %s", number, e)
         code, files, diff_only = None, [], []
+        # No whole file to check, so any file whose diff has a line like a key's middle goes
+        keyed = [name for name, part, _ in _diff_parts(diff) if KEY_BODY.search(part)]
+        if keyed:
+            diff = "".join(part for name, part, _ in _diff_parts(diff) if name not in keyed)
+            safe.secret_files += keyed
+            safe.hidden_in = [name for name in safe.hidden_in if name not in keyed]
+            changed = [name for name in changed if name not in keyed]
+            if not diff:
+                raise NothingToReview("There is nothing to review: the diff is empty, generated, "
+                                      "too large or may hold secrets.") from None
     # Whole files only if at least one went in: all of them can be too large
     whole = bool(files)
     run = new_run()
