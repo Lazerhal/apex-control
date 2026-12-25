@@ -121,13 +121,11 @@ ARCHIVE=${archives[0]}
 in_apex_db dropdb --if-exists "$SCRATCH" >/dev/null 2>&1  # "does not exist, skipping"
 in_apex_db createdb "$SCRATCH"
 SCRATCH_MADE=1
-if [[ $(head -c 5 "$DUMP") == PGDMP ]]; then
-    in_apex_db pg_restore --no-owner --no-acl --exit-on-error -d "$SCRATCH" < "$DUMP" \
-        || die "pg_restore of $(basename "$DUMP") failed"
-else
-    in_apex_db psql -X -q -v ON_ERROR_STOP=1 -d "$SCRATCH" < "$DUMP" >/dev/null \
-        || die "restoring $(basename "$DUMP") (plain SQL) failed"
-fi
+# Custom-format dumps only: pg_restore writes into the scratch database alone, while plain SQL
+# run as the container's superuser could \connect to the live one
+[[ $(head -c 5 "$DUMP") == PGDMP ]] || die "$(basename "$DUMP") is not a custom-format dump (pg_dump -Fc)"
+in_apex_db pg_restore --no-owner --no-acl --exit-on-error -d "$SCRATCH" < "$DUMP" \
+    || die "pg_restore of $(basename "$DUMP") failed"
 say "ok   restored $(basename "$DUMP") into $SCRATCH"
 
 COUNTS="select table_name, (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from public.%I', table_name), false, true, '')))[1]::text

@@ -381,6 +381,62 @@ def test_a_stop_between_the_two_moves_is_repaired(box):
     assert box.run(RESTORE).returncode == 0
 
 
+def test_an_interrupted_day_is_put_back_on_a_later_day(box):
+    box.drive.mkdir(parents=True)
+    old = box.drive / "2026-12-20.old"  # stopped between its two moves on Dec 20
+    old.mkdir()
+    (old / "SHA256SUMS").write_text("")
+    (box.drive / "2026-12-21.partial").mkdir()  # a broken upload on Dec 21
+    assert box.run(OFFSITE).returncode == 0
+    assert sorted(p.name for p in box.drive.iterdir()) == sorted(["2026-12-20", DAY])
+    assert (box.drive / "2026-12-20" / "SHA256SUMS").exists()
+
+
+def test_a_missing_app_key_fails_the_run(box):
+    (box.coolify / "source" / ".env").unlink()
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "APP_KEY" in box.status()["message"]
+    assert not (box.drive / DAY).exists()
+    assert box.run(OFFSITE, ALLOW_NO_APP_KEY="1").returncode == 0
+
+
+def test_an_empty_app_key_file_fails_the_run(box):
+    (box.coolify / "source" / ".env").write_text("")
+    assert box.run(OFFSITE).returncode == 1
+
+
+def test_linked_config_files_are_kept_as_their_contents(box):
+    real = box.tmp / "elsewhere.env"
+    real.write_text("APP_KEY=base64:linked\n")
+    (box.coolify / "source" / ".env").unlink()
+    (box.coolify / "source" / ".env").symlink_to(real)
+    assert box.run(OFFSITE).returncode == 0
+    with tarfile.open(box.drive / DAY / f"coolify-{DAY}.tar.gz") as archive:
+        member = archive.getmember("data/source/.env")
+        assert member.isfile()
+        assert archive.extractfile(member).read() == b"APP_KEY=base64:linked\n"
+
+
+def test_one_offsite_run_at_a_time(box):
+    assert box.run(OFFSITE).returncode == 0
+    before = (box.state_dir / "offsite.json").read_text()
+    holder = subprocess.Popen(["flock", str(box.state_dir / "offsite.lock"), "sleep", "30"])
+    try:
+        for _ in range(50):
+            if subprocess.run(["flock", "-n", str(box.state_dir / "offsite.lock"),
+                               "true"]).returncode != 0:
+                break
+            time.sleep(0.1)
+        box.log.write_text("")
+        done = box.run(OFFSITE)
+        assert done.returncode == 1 and "another run is going" in done.stderr
+        assert (box.state_dir / "offsite.json").read_text() == before
+        assert "docker" not in box.log.read_text()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
 def test_a_failed_listing_is_not_a_success(box):
     assert box.run(OFFSITE).returncode == 0
     done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
@@ -575,6 +631,17 @@ def test_restore_test_runs_one_at_a_time(backed_up):
     finally:
         holder.kill()
         holder.wait()
+
+
+def test_restore_test_refuses_a_plain_sql_dump(backed_up):
+    folder = backed_up.drive / DAY
+    (folder / f"apex-{DAY}.dump").write_text("\\connect apex\ndrop table projects;\n")
+    sums = subprocess.run(["sha256sum", f"apex-{DAY}.dump", f"coolify-{DAY}.tar.gz", f".env-{DAY}"],
+                          cwd=folder, capture_output=True, text=True).stdout
+    (folder / "SHA256SUMS").write_text(sums)
+    done = backed_up.run(RESTORE)
+    assert done.returncode == 1 and "not a custom-format dump" in done.stderr
+    assert "psql -U apex -X -q -v ON_ERROR_STOP=1 -d apex_restore_test\n" not in backed_up.log.read_text()
 
 
 def test_restore_test_bad_arguments(box):

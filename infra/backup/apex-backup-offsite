@@ -31,6 +31,8 @@ LOCAL_KEEP_DAYS=${LOCAL_KEEP_DAYS:-14}
 OFFSITE_KEEP_DAYS=${OFFSITE_KEEP_DAYS:-14}
 OFFSITE_KEEP_AT_LEAST=${OFFSITE_KEEP_AT_LEAST:-3}
 INCLUDE_ENV_COPY=${INCLUDE_ENV_COPY:-1}
+# Without source/.env (APP_KEY) Coolify's secrets can't be read back, so the run fails; 1 allows it
+ALLOW_NO_APP_KEY=${ALLOW_NO_APP_KEY:-0}
 DUMP_MAX_HOURS=${DUMP_MAX_HOURS:-26}
 MAX_FILE_MB=${MAX_FILE_MB:-50}
 MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-2000}
@@ -111,6 +113,13 @@ done
 
 mkdir -p "$STATE_DIR"
 chmod 755 "$STATE_DIR"
+# One run at a time (the nightly one and a manual start): they publish the same Drive day.
+# A second run leaves the first one's status alone.
+exec 9> "$STATE_DIR/offsite.lock"
+if ! flock -n 9; then
+    say "apex-backup-offsite: another run is going; this one stops" >&2
+    exit 1
+fi
 WORK=$(mktemp -d "$STATE_DIR/work.XXXXXX")
 mkdir -p "$WORK/coolify/data" "$WORK/upload"
 
@@ -128,14 +137,19 @@ skipped="$WORK/coolify/SKIPPED-LARGE-FILES.txt"
     for path in "${COOLIFY_PATHS[@]}"; do
         [[ -e $path ]] || continue
         # Config, not data: files over MAX_FILE_MB (logs, uploads, build output) are listed, not kept
-        find "$path" \( -type f -o -type l \) -size "-$((MAX_FILE_MB * 1024 + 1))k" -print0
-        find "$path" -type f -size "+$((MAX_FILE_MB * 1024))k" -printf '%p %s\n' >> "$skipped"
+        # -L and tar -h: a linked file is kept as its contents, not as a link to nothing
+        find -L "$path" -type f -size "-$((MAX_FILE_MB * 1024 + 1))k" -print0
+        find -L "$path" -type f -size "+$((MAX_FILE_MB * 1024))k" -printf '%p %s\n' >> "$skipped"
     done
 ) > "$WORK/coolify/files.list0"
 [[ -s $WORK/coolify/files.list0 ]] || fail "found none of Coolify's config files in $COOLIFY_DATA"
-tar -C "$COOLIFY_DATA" --null -T "$WORK/coolify/files.list0" -cf - | tar -C "$WORK/coolify/data" -xf -
+tar -C "$COOLIFY_DATA" -h --null -T "$WORK/coolify/files.list0" -cf - | tar -C "$WORK/coolify/data" -xf -
 rm -f "$WORK/coolify/files.list0"
-[[ -f $WORK/coolify/data/source/.env ]] || say "Note: $COOLIFY_DATA/source/.env (APP_KEY) was not found" >&2
+app_key="$WORK/coolify/data/source/.env"
+if [[ ! -f $app_key || -L $app_key || ! -s $app_key ]]; then
+    [[ $ALLOW_NO_APP_KEY == 1 ]] || fail "$COOLIFY_DATA/source/.env (APP_KEY) is missing or empty; without it Coolify's secrets can't be restored (ALLOW_NO_APP_KEY=1 allows it)"
+    say "Note: $COOLIFY_DATA/source/.env (APP_KEY) is missing; going on (ALLOW_NO_APP_KEY=1)" >&2
+fi
 ARCHIVE="coolify-$DAY.tar.gz"
 tar -C "$WORK/coolify" -czf "$WORK/upload/$ARCHIVE" coolify-db.dump data SKIPPED-LARGE-FILES.txt
 rm -rf "$WORK/coolify"
@@ -178,15 +192,18 @@ has_dir() { grep -qxF "$1/" <<< "$2"; }
 STEP="tidying an earlier unfinished upload"
 rclone mkdir "$OFFSITE_REMOTE:"  # the first run finds no folder on Drive yet
 listing=$(rclone lsf --dirs-only "$OFFSITE_REMOTE:")  # a failed listing fails the run
-if has_dir "$DAY.old" "$listing"; then
-    if has_dir "$DAY" "$listing"; then
-        rclone purge "$OFFSITE_REMOTE:$DAY.old"
-    else  # an earlier run stopped between its two moves: put the old day back first
-        rclone moveto "$OFFSITE_REMOTE:$DAY.old" "$OFFSITE_REMOTE:$DAY"
-        listing+=$'\n'"$DAY/"
+# Any day, not only today's: a run stopped between its two moves left DAY.old and no DAY, so the
+# old copy goes back where the restore test finds it; side folders next to a published day go.
+while IFS= read -r entry; do
+    [[ $entry =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})\.(old|partial)/$ ]] || continue
+    day=${BASH_REMATCH[1]}
+    if [[ ${BASH_REMATCH[2]} == old ]] && ! has_dir "$day" "$listing"; then
+        rclone moveto "$OFFSITE_REMOTE:$day.old" "$OFFSITE_REMOTE:$day"
+        listing+=$'\n'"$day/"
+    else
+        rclone purge "$OFFSITE_REMOTE:${entry%/}"
     fi
-fi
-has_dir "$DAY.partial" "$listing" && rclone purge "$OFFSITE_REMOTE:$DAY.partial"
+done < <(sort <<< "$listing")  # .old sorts before .partial
 
 STEP="uploading to Google Drive"
 rclone copy "${RCLONE_FLAGS[@]}" "$WORK/upload" "$OFFSITE_REMOTE:$DAY.partial"

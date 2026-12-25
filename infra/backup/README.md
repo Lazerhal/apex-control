@@ -5,13 +5,13 @@ stays as it is. When it succeeds, systemd starts `apex-backup-offsite` (`OnSucce
 
 | What | Where | Kept |
 | --- | --- | --- |
-| Coolify archive: Coolify's database (`coolify-db`, `pg_dump -Fc`) plus `source/.env` (APP_KEY), `ssh/`, `proxy/`, `services/`, `applications/`, `databases/` from `/data/coolify`. Files over 50 MB are listed in `SKIPPED-LARGE-FILES.txt`, not kept. | `F:\APEX-backups\coolify\`, encrypted | 14 days |
+| Coolify archive: Coolify's database (`coolify-db`, `pg_dump -Fc`) plus `source/.env` (APP_KEY), `ssh/`, `proxy/`, `services/`, `applications/`, `databases/` from `/data/coolify`. Files over 50 MB are listed in `SKIPPED-LARGE-FILES.txt`, not kept. Linked files are kept as their contents. The run fails if `source/.env` is missing or empty (`ALLOW_NO_APP_KEY=1` allows it). | `F:\APEX-backups\coolify\`, encrypted | 14 days |
 | The newest database dump, the Coolify archive, the newest `.env` copy from `F:\APEX-backups\env`, and `SHA256SUMS` | Google Drive, `APEX-offsite/`, one folder per day, encrypted | 14 days (the newest 3 always) |
 
 After the upload, `rclone cryptcheck` compares every file with what reached Drive. The supervisor
 reports a failed run, or none for 27 hours, once the unit is installed. Status:
 `/var/lib/apex-backup/offsite.json` (names, sizes, times only). Keep `STATE_DIR` at its default:
-the supervisor reads that path. Each day is uploaded to a side folder and checked before it
+the supervisor reads that path. Only one run goes at a time. Each day is uploaded to a side folder and checked before it
 replaces that day's folder, so a failed upload leaves the earlier copy whole, and a rerun on the
 same day leaves exactly the new set of files.
 
@@ -78,7 +78,7 @@ The `.env` copy goes too, because a rebuild needs it. Leave it out with `INCLUDE
     sudo apex-restore-test
 
 It downloads the newest day from Drive, checks every file against `SHA256SUMS`, and restores the
-APEX dump into a scratch database `apex_restore_test` in APEX's Postgres container. It then compares
+APEX dump (custom format, `pg_dump -Fc`, as the nightly backup makes it) into a scratch database `apex_restore_test` in APEX's Postgres container. It then compares
 it with the live database, which it only reads. It fails when a live table is missing from the
 restore, the restore has no rows at all, or it has no Alembic version. It notes, without failing,
 a table that is empty in the restore but not live and an Alembic version that differs. Row counts
