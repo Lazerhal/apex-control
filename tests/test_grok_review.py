@@ -728,6 +728,21 @@ async def test_a_deleted_file_with_a_key_middle_goes(fakes, reachable):
     assert "Not sent to Grok (may hold secrets): `old/key.txt`" in fakes.comment
 
 
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_a_deleted_file_with_full_pem_lines_goes(fakes, reachable):
+    # A full PEM line is redacted first; the key check still sees it and the whole file goes,
+    # with the key's short last line
+    line, tail = "QUJD" * 16, "QUJDRA=="
+    fakes.github(diff=DIFF + "diff --git a/old/key.txt b/old/key.txt\ndeleted file mode 100644\n"
+                 f"--- a/old/key.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-{line}\n-{line}\n-{tail}\n")
+    if not reachable:
+        fakes.origin = fakes.folder / "nowhere"
+    await grok_review.review(39)
+    assert line not in fakes.seen["prompt"] and tail not in fakes.seen["prompt"]
+    assert "old/key.txt" not in fakes.seen["prompt"]
+    assert "Not sent to Grok (may hold secrets): `old/key.txt`" in fakes.comment
+
+
 async def test_a_token_in_a_file_name_stays_out_of_the_comment(fakes):
     name = ".env." + TOKEN
     fakes.github(diff=DIFF + f"diff --git a/{name} b/{name}\n+A=1\n")

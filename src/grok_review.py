@@ -43,7 +43,7 @@ import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -338,21 +338,26 @@ class SafeDiff:
     diff: str  # with secrets redacted
     secret_files: list[str]  # left out: they may hold secrets
     hidden_in: list[str]  # files in which something was redacted
+    # files whose diff, before redaction, has a line like a key's middle (KEY_BODY): the
+    # redaction turns a full PEM line into [redacted], so the check can't run on the safe diff
+    key_like: set[str] = field(default_factory=set)
 
 
 def safe_diff(diff: str) -> SafeDiff:
     """The diff without any file that may hold a secret, by its name or because it holds a
     private key, and with anything shaped like a key or token redacted in the rest."""
-    kept, secret_files, hidden_in = [], [], []
+    kept, secret_files, hidden_in, key_like = [], [], [], set()
     for name, part, _ in _diff_parts(diff):
         if any(secret_path(path) for path in [name, *_paths(part)]) or unsafe(part):
             secret_files.append(name)
             continue
+        if KEY_BODY.search(part):
+            key_like.add(name)
         text, hidden = guarded(part)
         if hidden:
             hidden_in.append(name)
         kept.append(text)
-    return SafeDiff("".join(kept), secret_files, hidden_in)
+    return SafeDiff("".join(kept), secret_files, hidden_in, key_like)
 
 
 def select_files(diff: str, limit: int = MAX_DIFF) -> tuple[str, list[str]]:
@@ -945,7 +950,7 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
         keyed = []
         for name, part, _ in _diff_parts(diff):
             holds = await code.holds_key(name) if name in changed else None
-            if holds or (holds is None and KEY_BODY.search(part)):
+            if holds or (holds is None and name in safe.key_like):
                 keyed.append(name)
         if keyed:
             diff = "".join(part for name, part, _ in _diff_parts(diff) if name not in keyed)
@@ -963,7 +968,7 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
         logger.warning("Grok review of PR #%s: only the diff, the code could not be read: %s", number, e)
         code, files, diff_only = None, [], []
         # No whole file to check, so any file whose diff has a line like a key's middle goes
-        keyed = [name for name, part, _ in _diff_parts(diff) if KEY_BODY.search(part)]
+        keyed = [name for name, _, _ in _diff_parts(diff) if name in safe.key_like]
         if keyed:
             diff = "".join(part for name, part, _ in _diff_parts(diff) if name not in keyed)
             safe.secret_files += keyed
