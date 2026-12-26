@@ -541,13 +541,47 @@ class Settings(BaseSettings):
             if values.get("database_url") == "":
                 del values["database_url"]
             return values
-        return init_settings, environment, dotenv_settings, file_secret_settings
+
+        def dotenv():
+            # RAILWAY_TOKENS is taken from .env as written. python-dotenv expands ${NAME}, which
+            # could turn a token into another valid-looking one before its check runs; read
+            # literally, a token with $ in it is refused. Every other setting still expands
+            values = dotenv_settings()
+            if "railway_tokens" in values:
+                literal = _literal_dotenv_value(dotenv_settings, "railway_tokens")
+                if literal is not None:
+                    values["railway_tokens"] = literal
+            return values
+        return init_settings, environment, dotenv, file_secret_settings
 
     class Config:
         env_file = ".env"
         extra = "ignore"  # a line APEX no longer knows, or doesn't know yet, must not stop it
         case_sensitive = False
         hide_input_in_errors = True  # startup errors must not print secrets
+
+def _literal_dotenv_value(source, name: str) -> str | None:
+    """One setting's value in the .env file(s) the dotenv source reads, with no ${NAME} expansion.
+    The last file that sets it wins, as in pydantic-settings. None: no file sets it."""
+    from pathlib import Path
+    from dotenv import dotenv_values
+    files = getattr(source, "env_file", None)
+    if not files:
+        return None
+    if isinstance(files, (str, os.PathLike)):
+        files = [files]
+    found = None
+    for file in files:
+        path = Path(file).expanduser()
+        if not path.is_file():
+            continue
+        values = dotenv_values(path, encoding=getattr(source, "env_file_encoding", None),
+                               interpolate=False)
+        for key, value in values.items():
+            if key.lower() == name and value is not None:
+                found = value
+    return found
+
 
 @lru_cache()
 def get_settings() -> Settings:

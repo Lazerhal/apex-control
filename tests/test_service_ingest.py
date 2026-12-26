@@ -128,6 +128,28 @@ def test_railway_tokens_with_quotes_spaces_or_odd_lengths_are_refused_unquoted(t
     assert NEW_RAILWAY_TOKEN[:20] not in str(e.value)
 
 
+def test_railway_tokens_are_read_from_env_files_as_written(tmp_path, monkeypatch):
+    """python-dotenv expands ${NAME}: a token holding it must be refused, not changed into
+    another valid-looking one, while the other settings still expand."""
+    from src.config import Settings
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("UNSET_NAME", raising=False)
+    env = tmp_path / ".env"
+    changed = "A" * 32 + "${UNSET_NAME}" + "Z" * 8  # expanded, 40 letters: a valid shape
+    env.write_text(f"MODEL_NAME=small\nVOICE_MODEL=${{MODEL_NAME}}\n"
+                   f"RAILWAY_SERVICES=GGD={P}/{E}/{S}\nRAILWAY_TOKENS=GGD={changed}\n")
+    with pytest.raises(ValueError) as e:
+        Settings(_env_file=env)
+    assert "GGD's token must be a Railway project token" in str(e.value)
+    assert "A" * 32 not in str(e.value)
+
+    env.write_text(f"MODEL_NAME=small\nVOICE_MODEL=${{MODEL_NAME}}\n"
+                   f"RAILWAY_SERVICES=GGD={P}/{E}/{S}\nRAILWAY_TOKENS=GGD={NEW_RAILWAY_TOKEN}\n")
+    s = Settings(_env_file=env)
+    assert s.railway_tokens == f"GGD={NEW_RAILWAY_TOKEN}"
+    assert s.voice_model == "small"  # other settings still expand ${NAME}
+
+
 def test_url_prefix_sites_keep_their_path_case():
     check_pairs("search_console_sites", "GGD=https://example.com/Shop/,DCL=https://example.com/shop/")
     with pytest.raises(ValueError):  # the same property: only scheme and host ignore case
