@@ -11,8 +11,9 @@ from src.forge_rules import PROJECT_KEY_PATTERN
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 # A Railway project token. Older ones are UUIDs (36 characters); the ones Railway makes now are
 # longer (50). Either way: 32 to 200 visible ASCII characters, with no space, quote, backtick,
-# backslash or comma (a comma would split the pairs), so it can only ever be one header value
-_RAILWAY_TOKEN = r"[A-Za-z0-9!#$%&()*+./:;<=>?@\[\]^_{|}~-]{32,200}"
+# backslash or comma (a comma would split the pairs), so it can only ever be one header value.
+# No $ either: the .env loader expands ${NAME}, so a token holding one would reach Railway changed
+_RAILWAY_TOKEN = r"[A-Za-z0-9!#%&()*+./:;<=>?@\[\]^_{|}~-]{32,200}"
 # A Search Console property: a domain property, or a URL-prefix one (http(s), a host, a path)
 _SITE = (r"sc-domain:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
          r"|https?://[A-Za-z0-9.-]{1,253}(?::\d{1,5})?/[A-Za-z0-9._~/-]{0,200}")
@@ -22,7 +23,7 @@ _SITE = (r"sc-domain:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 FORMATS = {
     "railway_services": (rf"{_UUID}/{_UUID}/{_UUID}", "projectId/environmentId/serviceId", True),
     "railway_tokens": (_RAILWAY_TOKEN, "a Railway project token: 32 to 200 characters with "
-                       "no spaces, quotes, backslashes or commas", False),
+                       "no spaces, quotes, backslashes, commas or $", False),
     "render_services": (r"srv-[a-z0-9]{10,40}", "a Render service id (srv-...)", True),
     "supabase_projects": (r"[a-z]{20}", "a Supabase project ref (20 letters)", True),
     "search_console_sites": (_SITE, "sc-domain:example.com or https://example.com/", True),

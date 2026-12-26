@@ -113,6 +113,8 @@ def test_railway_takes_old_uuid_tokens_and_current_longer_ones():
     NEW_RAILWAY_TOKEN[:20] + "\\" + NEW_RAILWAY_TOKEN[20:],
     NEW_RAILWAY_TOKEN[:20] + "\r\nX-Evil: 1" + NEW_RAILWAY_TOKEN[20:],
     NEW_RAILWAY_TOKEN[:20] + "é" + NEW_RAILWAY_TOKEN[20:],
+    NEW_RAILWAY_TOKEN[:20] + "${UNSET_NAME}" + NEW_RAILWAY_TOKEN[20:],  # .env would expand it
+    NEW_RAILWAY_TOKEN[:20] + "$" + NEW_RAILWAY_TOKEN[20:],
 ])
 def test_railway_tokens_with_quotes_spaces_or_odd_lengths_are_refused_unquoted(token):
     with pytest.raises(ValueError) as e:
