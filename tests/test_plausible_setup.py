@@ -47,7 +47,8 @@ def test_containers_are_pinned_and_limited():
 
 def test_registration_is_invite_only_and_the_address_is_fixed():
     env = SERVICES["plausible"]["environment"]
-    assert env["BASE_URL"] == "https://plausible.lazerhal.dev"
+    # Only the first start, on this PC, may take another address (README step 3)
+    assert env["BASE_URL"] == "${SETUP_BASE_URL:-https://plausible.lazerhal.dev}"
     assert env["DISABLE_REGISTRATION"] == "invite_only"
     assert env["HTTP_PORT"] == "8000" and "HTTPS_PORT" not in env  # no Let's Encrypt
 
@@ -88,18 +89,81 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def test_forward_passes_bytes_on_as_they_are(tmp_path):
-    """The headers, CF-Connecting-IP among them, reach Plausible unchanged."""
+def forwarder(tmp_path, plausible_port, page_port, idle_ms=None):
+    """forward.mjs, pointed at test ports."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
-    plausible_port, page_port = free_port(), free_port()
     script = (FOLDER / "page" / "forward.mjs").read_text()
-    assert 'net.connect(8000, "plausible")' in script and 'listen(8000, "0.0.0.0")' in script
-    script = script.replace('net.connect(8000, "plausible")',
-                            f'net.connect({plausible_port}, "127.0.0.1")')
+    backend = 'port: 8000, host: "plausible"'
+    assert backend in script and 'listen(8000, "0.0.0.0")' in script
+    assert "IDLE_MS = 120_000" in script and "server.maxConnections = MOST_CONNECTIONS" in script
+    script = script.replace(backend, f'port: {plausible_port}, host: "127.0.0.1"')
     script = script.replace('listen(8000, "0.0.0.0")', f'listen({page_port}, "127.0.0.1")')
+    if idle_ms:
+        script = script.replace("IDLE_MS = 120_000", f"IDLE_MS = {idle_ms}")
     (tmp_path / "forward.mjs").write_text(script)
+    return subprocess.Popen([node, str(tmp_path / "forward.mjs")])
+
+
+def connect(port):
+    for _ in range(50):
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=5)
+        except ConnectionRefusedError:
+            time.sleep(0.1)
+    pytest.fail("the forwarder did not start")
+
+
+def test_forward_closes_a_connection_that_stops_talking(tmp_path):
+    plausible_port, page_port = free_port(), free_port()
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", plausible_port))
+        server.listen()
+        forward = forwarder(tmp_path, plausible_port, page_port, idle_ms=300)
+        try:
+            with connect(page_port) as visitor:
+                started = time.monotonic()
+                assert visitor.recv(1) == b""  # closed by the forwarder, not by the test's timeout
+                assert time.monotonic() - started < 4
+        finally:
+            forward.kill()
+            forward.wait()
+
+
+def test_forward_answers_a_caller_that_closed_its_side(tmp_path):
+    """A caller that sends its request and then half-closes still gets the late answer."""
+    plausible_port, page_port = free_port(), free_port()
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", plausible_port))
+        server.listen()
+
+        def answer():
+            conn, _ = server.accept()
+            with conn:
+                while conn.recv(65536):  # until the caller's end arrives
+                    pass
+                time.sleep(0.3)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        threading.Thread(target=answer, daemon=True).start()
+
+        forward = forwarder(tmp_path, plausible_port, page_port)
+        try:
+            with connect(page_port) as visitor:
+                visitor.sendall(b"GET /js/script.js HTTP/1.1\r\nHost: plausible.lazerhal.dev\r\n\r\n")
+                visitor.shutdown(socket.SHUT_WR)
+                reply = b""
+                while chunk := visitor.recv(65536):
+                    reply += chunk
+        finally:
+            forward.kill()
+            forward.wait()
+    assert reply.endswith(b"ok")
+
+
+def test_forward_passes_bytes_on_as_they_are(tmp_path):
+    """The headers, CF-Connecting-IP among them, reach Plausible unchanged."""
+    plausible_port, page_port = free_port(), free_port()
 
     got = []
     with socket.socket() as server:
@@ -113,19 +177,11 @@ def test_forward_passes_bytes_on_as_they_are(tmp_path):
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
         threading.Thread(target=answer, daemon=True).start()
 
-        forward = subprocess.Popen([node, str(tmp_path / "forward.mjs")])
+        forward = forwarder(tmp_path, plausible_port, page_port)
         try:
             request = (b"POST /api/event HTTP/1.1\r\nHost: plausible.lazerhal.dev\r\n"
                        b"CF-Connecting-IP: 203.0.113.7\r\nContent-Length: 0\r\n\r\n")
-            for _ in range(50):
-                try:
-                    visitor = socket.create_connection(("127.0.0.1", page_port), timeout=5)
-                    break
-                except ConnectionRefusedError:
-                    time.sleep(0.1)
-            else:
-                pytest.fail("the forwarder did not start")
-            with visitor:
+            with connect(page_port) as visitor:
                 visitor.sendall(request)
                 reply = visitor.recv(65536)
         finally:

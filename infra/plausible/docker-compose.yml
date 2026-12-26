@@ -24,7 +24,9 @@ services:
     user: "999:65534"  # the image's own plausible user
     command: ["sh", "-c", "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run"]
     environment:
-      BASE_URL: https://plausible.lazerhal.dev
+      # SETUP_BASE_URL is only for the first start, when the first account is made on this PC
+      # (README step 3), so nobody on the internet can make it first
+      BASE_URL: "${SETUP_BASE_URL:-https://plausible.lazerhal.dev}"
       SECRET_KEY_BASE: "${SECRET_KEY_BASE:?set it in infra/plausible/.env}"
       TOTP_VAULT_KEY: "${TOTP_VAULT_KEY:?set it in infra/plausible/.env}"
       DATABASE_URL: "postgres://plausible:${DB_PASSWORD:?set it in infra/plausible/.env}@db:5432/plausible_db"

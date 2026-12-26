@@ -28,14 +28,31 @@ this PC too.
    cd ~/repos/apex-control/infra/plausible && (umask 077 && nano .env)
    ```
 
-3. Start it. The first start sets up its databases and takes a few minutes:
+3. Start it on this PC only, and make your account before it is on the internet: until the first
+   account exists, anyone who opens the page can make one. `SETUP_BASE_URL` makes Plausible take
+   `127.0.0.1:8130` as its address for this one start. The first start sets up its databases and
+   takes a few minutes:
 
    ```sh
-   cd ~/repos/apex-control/infra/plausible && docker compose up -d --wait && curl -s http://127.0.0.1:8130/api/system/health/ready
+   cd ~/repos/apex-control/infra/plausible && SETUP_BASE_URL=http://127.0.0.1:8130 docker compose up -d --wait && curl -s http://127.0.0.1:8130/api/system/health/ready
    ```
 
-   The last line says `"postgres":"ok"` and `"clickhouse":"ok"`. Docker starts it again after a
-   reboot. Don't sign up at `127.0.0.1:8130`: Plausible only lets you in at its own address (step 5).
+   The last line says `"postgres":"ok"` and `"clickhouse":"ok"`. Then open
+   <http://127.0.0.1:8130/register> in your browser on this PC, and fill in your name, email and a
+   new password (save it in Bitwarden first). After this first account, nobody can sign up unless
+   you invite them (`DISABLE_REGISTRATION=invite_only`). Check that yours is the only account. It
+   must print one line, your email:
+
+   ```sh
+   docker compose exec db psql -U plausible -d plausible_db -tc 'select email from users'
+   ```
+
+   Then start it again with its real address. From now on it only lets you in at
+   <https://plausible.lazerhal.dev>, and Docker starts it again after a reboot:
+
+   ```sh
+   docker compose up -d --wait
+   ```
 
 4. Publish it through the tunnel. In the Cloudflare dashboard: Zero Trust, Networks, Tunnels,
    `apex-build-node`, **Published application routes** (on older pages: Public Hostname), **Add**:
@@ -56,19 +73,9 @@ this PC too.
    curl -s https://plausible.lazerhal.dev/api/system/health/live
    ```
 
-5. Make your account at once, before anyone else can: until the first account exists, anyone who
-   opens the page can make one. Open <https://plausible.lazerhal.dev/register>, fill in your name,
-   email and a new password (save it in Bitwarden first). After this first account, nobody can sign
-   up unless you invite them (`DISABLE_REGISTRATION=invite_only`).
-
-   Then check that yours is the only account. It must print one line, your email:
-
-   ```sh
-   cd ~/repos/apex-control/infra/plausible && docker compose exec db psql -U plausible -d plausible_db -tc 'select email from users'
-   ```
-
-   If it prints another address, someone was faster: `docker compose down -v` deletes everything,
-   and you start again at step 3.
+5. Sign in at <https://plausible.lazerhal.dev> with the account from step 3. Opening
+   <https://plausible.lazerhal.dev/register> in a private window now goes to the login page with
+   "Registration is disabled on this instance".
 
 6. Turn on two-factor sign-in, since the page is public: your name at the top right, **Account
    settings**, **Security**, **Two-Factor Authentication (2FA)**. Save the recovery codes in Bitwarden. Plausible
@@ -121,12 +128,14 @@ it too.
 
 The visits (ClickHouse) and the accounts and sites (Postgres) stay in Docker volumes until you
 delete them. They are not in the nightly backup (`../backup`). `docker compose down -v` deletes all
-of it.
+of it, accounts included: before starting it again, take `plausible.lazerhal.dev` out of the
+tunnel's routes and do steps 3 and 4 again, so the first account is yours again.
 
 ## Why it is set up like this
 
 - Plausible itself and its two databases can't reach the internet. Only `page`, a few lines that
-  pass connections on to Plausible, has a port, and it listens on this PC only. The tunnel reaches
+  pass connections on to Plausible, has a port, and it listens on this PC only. It holds at most
+  500 connections and closes one that has been quiet for 2 minutes. The tunnel reaches
   it there, and so does nothing else from outside. So Plausible sends no email (no invites, no
   password reset, no weekly reports), shows no icons beside traffic sources, and can't run
   **Verify installation**. Counting works without any of that.
