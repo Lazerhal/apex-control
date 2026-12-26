@@ -1,0 +1,38 @@
+<!-- This folder replaces the image's own config.d, so it also says where to listen.
+     Settings for a small setup, from Plausible's own (community-edition v3.2.2, clickhouse/) and
+     https://clickhouse.com/docs/en/operations/tips#using-less-than-16gb-of-ram -->
+<clickhouse>
+    <!-- IPv4 only: Docker's networks here have no IPv6 -->
+    <listen_host>0.0.0.0</listen_host>
+    <logger>
+        <level>warning</level>
+        <console>1</console>
+        <log remove="1"/>
+        <errorlog remove="1"/>
+    </logger>
+
+    <!-- Under the container's 1 GB, with room for the caches below -->
+    <max_server_memory_usage>805306368</max_server_memory_usage>
+    <mark_cache_size>268435456</mark_cache_size>
+
+    <!-- ClickHouse's logs about itself grow without end and Plausible does not read them -->
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <metric_log remove="1"/>
+    <latency_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <session_log remove="1"/>
+    <part_log remove="1"/>
+    <!-- A limit only counts for a table that is made after it was set -->
+    <query_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_log>
+    <error_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </error_log>
+</clickhouse>
