@@ -87,6 +87,69 @@ def test_one_railway_token_may_serve_two_keys_and_each_service_needs_one():
     assert "RAILWAY_TOKENS has no token for GGD" in str(e.value)
 
 
+# A fake token in the shape Railway makes now: 50 characters, not a UUID
+NEW_RAILWAY_TOKEN = "fake" + "Ab3_-" * 8 + "Zz9fak"
+
+
+def test_railway_takes_old_uuid_tokens_and_current_longer_ones():
+    assert len(NEW_RAILWAY_TOKEN) == 50
+    for token in (RAILWAY_TOKEN, NEW_RAILWAY_TOKEN, RAILWAY_TOKEN.upper()):
+        assert check_pairs("railway_tokens", f"GGD={token}") == f"GGD={token}"
+    both = f"GGD={RAILWAY_TOKEN}, APX={NEW_RAILWAY_TOKEN}"
+    assert check_pairs("railway_tokens", both) == both
+    s = settings(railway_services=f"GGD={P}/{E}/{S}", railway_tokens=f"GGD={NEW_RAILWAY_TOKEN}")
+    assert dict(pairs(s.railway_tokens)) == {"GGD": NEW_RAILWAY_TOKEN}
+    assert [(t.project_key, t.source) for t in run.targets(s)] == [("GGD", "railway")]
+
+
+@pytest.mark.parametrize("token", [
+    "fake" + "x" * 23,  # 27 characters: too short to be a token
+    "fake" + "x" * 197,  # 201: too long
+    f'"{NEW_RAILWAY_TOKEN}"',
+    f"'{NEW_RAILWAY_TOKEN}'",
+    f"`{NEW_RAILWAY_TOKEN}`",
+    NEW_RAILWAY_TOKEN[:20] + " " + NEW_RAILWAY_TOKEN[20:],
+    NEW_RAILWAY_TOKEN[:20] + "\t" + NEW_RAILWAY_TOKEN[20:],
+    NEW_RAILWAY_TOKEN[:20] + "\\" + NEW_RAILWAY_TOKEN[20:],
+    NEW_RAILWAY_TOKEN[:20] + "\r\nX-Evil: 1" + NEW_RAILWAY_TOKEN[20:],
+    NEW_RAILWAY_TOKEN[:20] + "é" + NEW_RAILWAY_TOKEN[20:],
+    NEW_RAILWAY_TOKEN[:20] + "${UNSET_NAME}" + NEW_RAILWAY_TOKEN[20:],  # .env would expand it
+    NEW_RAILWAY_TOKEN[:20] + "$" + NEW_RAILWAY_TOKEN[20:],
+])
+def test_railway_tokens_with_quotes_spaces_or_odd_lengths_are_refused_unquoted(token):
+    with pytest.raises(ValueError) as e:
+        check_pairs("railway_tokens", f"GGD={token}")
+    said = str(e.value)
+    assert "GGD's token must be a Railway project token" in said
+    assert "no spaces, quotes" in said
+    assert token not in said and NEW_RAILWAY_TOKEN[:20] not in said
+    with pytest.raises(ValueError) as e:
+        settings(railway_tokens=f"GGD={token}")
+    assert NEW_RAILWAY_TOKEN[:20] not in str(e.value)
+
+
+def test_railway_tokens_are_read_from_env_files_as_written(tmp_path, monkeypatch):
+    """python-dotenv expands ${NAME}: a token holding it must be refused, not changed into
+    another valid-looking one, while the other settings still expand."""
+    from src.config import Settings
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("UNSET_NAME", raising=False)
+    env = tmp_path / ".env"
+    changed = "A" * 32 + "${UNSET_NAME}" + "Z" * 8  # expanded, 40 letters: a valid shape
+    env.write_text(f"MODEL_NAME=small\nVOICE_MODEL=${{MODEL_NAME}}\n"
+                   f"RAILWAY_SERVICES=GGD={P}/{E}/{S}\nRAILWAY_TOKENS=GGD={changed}\n")
+    with pytest.raises(ValueError) as e:
+        Settings(_env_file=env)
+    assert "GGD's token must be a Railway project token" in str(e.value)
+    assert "A" * 32 not in str(e.value)
+
+    env.write_text(f"MODEL_NAME=small\nVOICE_MODEL=${{MODEL_NAME}}\n"
+                   f"RAILWAY_SERVICES=GGD={P}/{E}/{S}\nRAILWAY_TOKENS=GGD={NEW_RAILWAY_TOKEN}\n")
+    s = Settings(_env_file=env)
+    assert s.railway_tokens == f"GGD={NEW_RAILWAY_TOKEN}"
+    assert s.voice_model == "small"  # other settings still expand ${NAME}
+
+
 def test_url_prefix_sites_keep_their_path_case():
     check_pairs("search_console_sites", "GGD=https://example.com/Shop/,DCL=https://example.com/shop/")
     with pytest.raises(ValueError):  # the same property: only scheme and host ignore case
