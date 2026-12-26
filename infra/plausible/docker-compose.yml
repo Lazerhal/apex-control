@@ -1,0 +1,138 @@
+# Plausible Community Edition: visitor counts for geargamedaily.com and diycutlist.com, which
+# APEX's Findings read (PLAUSIBLE_URL, PLAUSIBLE_KEY). Listens on this machine only
+# (127.0.0.1:8130). The Cloudflare tunnel publishes it as https://plausible.lazerhal.dev, because
+# site visitors' browsers must reach its script and /api/event. Start, keys and upgrades: README.md
+name: plausible
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  plausible:
+    <<: *hardening
+    # v3.2.2 of Nov 23, 2026, by digest, so the tag can't be swapped under us. How to check a new
+    # one: README.md
+    image: ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4
+    user: "999:65534"  # the image's own plausible user
+    command: ["sh", "-c", "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run"]
+    environment:
+      BASE_URL: https://plausible.lazerhal.dev
+      SECRET_KEY_BASE: "${SECRET_KEY_BASE:?set it in infra/plausible/.env}"
+      TOTP_VAULT_KEY: "${TOTP_VAULT_KEY:?set it in infra/plausible/.env}"
+      DATABASE_URL: "postgres://plausible:${DB_PASSWORD:?set it in infra/plausible/.env}@db:5432/plausible_db"
+      CLICKHOUSE_DATABASE_URL: "http://plausible:${CLICKHOUSE_PASSWORD:?set it in infra/plausible/.env}@events_db:8123/plausible_events_db"
+      # Only the first account can sign up on its own. After it, only people it invites
+      DISABLE_REGISTRATION: invite_only
+      ENABLE_EMAIL_VERIFICATION: "false"
+      # Plain HTTP inside: Cloudflare does the HTTPS. With 80 and 443 it would ask Let's Encrypt
+      HTTP_PORT: "8000"
+      TMPDIR: /var/lib/plausible/tmp
+    volumes:
+      - data:/var/lib/plausible
+    ulimits:
+      nofile: {soft: 65535, hard: 65535}
+    mem_limit: 1g
+    pids_limit: 300
+    networks: [data, page]  # no way out: only page has one
+    depends_on:
+      db: {condition: service_healthy}
+      events_db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8000/api/system/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  # The only container with a port on this PC, and the only one that could reach the internet
+  page:
+    <<: *hardening
+    # node:24-alpine (24.24.0) of Dec 16, 2026. It runs only page/forward.mjs
+    image: node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+    user: "1000:1000"  # the image's own node user
+    entrypoint: ["node", "/apex/forward.mjs"]
+    command: []
+    init: true
+    ports:
+      - "127.0.0.1:8130:8000"
+    volumes:
+      - ./page:/apex:ro
+    read_only: true
+    mem_limit: 128m
+    pids_limit: 50
+    networks: [edge, page]  # not data: it can only reach plausible
+    depends_on:
+      plausible: {condition: service_healthy}
+
+  # The visits themselves
+  events_db:
+    <<: *hardening
+    # clickhouse-server:24.12-alpine, the version Plausible's own setup (v3.2.2) uses
+    image: clickhouse/clickhouse-server@sha256:cd450891db46cc6ffe313ca2b0fb7dbfb897a6873ca74a724cbe050a2cf62621
+    user: "101:101"
+    environment:
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:?set it in infra/plausible/.env}"
+      # Its users are in clickhouse/users.d: the start script must not make its own
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
+    volumes:
+      - events:/var/lib/clickhouse
+      - ./clickhouse/config.d:/etc/clickhouse-server/config.d:ro
+      - ./clickhouse/users.d:/etc/clickhouse-server/users.d:ro
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    # Kept small: Langfuse's ClickHouse runs on this PC too. config.d/apex.xml keeps it under this
+    mem_limit: 1g
+    # No pids_limit: ClickHouse starts hundreds of threads, and crashes at start when it can't
+    networks: [data]
+    healthcheck:
+      # Not --spider: it hangs up early, and ClickHouse logs an error each time
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 -O /dev/null http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  # Accounts, sites and settings
+  db:
+    <<: *hardening
+    # postgres:16-alpine of Nov 18, 2026, as in infra/litellm and infra/langfuse
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    user: "70:70"
+    environment:
+      POSTGRES_DB: plausible_db
+      POSTGRES_USER: plausible
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?set it in infra/plausible/.env}"
+    volumes:
+      - db:/var/lib/postgresql/data
+    mem_limit: 512m
+    pids_limit: 200
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U plausible -d plausible_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+networks:
+  edge:  # the way out, and the one way in, from this PC's port
+  page:
+    internal: true
+    driver_opts:  # internal alone still lets a container connect to the Docker host
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+volumes:
+  data:
+  events:
+  db:

@@ -214,7 +214,7 @@ class Settings(BaseSettings):
     # Which Sentry projects each APEX project has, as KEY=org/project pairs, comma separated
     # (e.g. "GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend"). A key may repeat
     sentry_projects: str = ""
-    # Plausible (self-hosted on Coolify): its address, a Stats API key, and each project's site
+    # Plausible (self-hosted in infra/plausible): its address, a Stats API key, and each project's site
     # as KEY=domain pairs, comma separated (e.g. "GGD=geargamedaily.com")
     plausible_url: str = ""
     plausible_key: str = ""
