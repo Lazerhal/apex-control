@@ -9,7 +9,7 @@ It listens on `127.0.0.1:8130`. The Cloudflare tunnel publishes it as
 <https://plausible.lazerhal.dev>, and that one is public, **not** behind Cloudflare Access: every
 visitor's browser loads Plausible's script from it (`/js/...`) and sends each page view to it
 (`/api/event`). Access would block those, and the sites would count nothing. Its dashboard is
-behind your password and two-factor sign-in instead (step 6).
+behind your password and two-factor sign-in instead (step 3).
 
 It takes about 1 to 1.5 GB of memory. ClickHouse is held to 1 GB, since Langfuse's ClickHouse runs on
 this PC too.
@@ -47,6 +47,11 @@ this PC too.
    docker compose exec db psql -U plausible -d plausible_db -tc 'select email from users'
    ```
 
+   Turn on two-factor sign-in now, while the page is still on this PC only: your name at the top
+   right, **Account settings**, **Security**, **Two-Factor Authentication (2FA)**. Save the
+   recovery codes in Bitwarden. Plausible sends no email from here, so a lost password can't be
+   reset by mail: keep it in Bitwarden.
+
    Then start it again with its real address. From now on it only lets you in at
    <https://plausible.lazerhal.dev>, and Docker starts it again after a reboot:
 
@@ -73,31 +78,27 @@ this PC too.
    curl -s https://plausible.lazerhal.dev/api/system/health/live
    ```
 
-5. Sign in at <https://plausible.lazerhal.dev> with the account from step 3. Opening
-   <https://plausible.lazerhal.dev/register> in a private window now goes to the login page with
-   "Registration is disabled on this instance".
+5. Sign in at <https://plausible.lazerhal.dev> with the account from step 3, and its two-factor
+   code. Opening <https://plausible.lazerhal.dev/register> in a private window now goes to the
+   login page with "Registration is disabled on this instance".
 
-6. Turn on two-factor sign-in, since the page is public: your name at the top right, **Account
-   settings**, **Security**, **Two-Factor Authentication (2FA)**. Save the recovery codes in Bitwarden. Plausible
-   sends no email from here, so a lost password can't be reset by mail: keep it in Bitwarden.
-
-7. Add the two sites: **Add website**, domain `geargamedaily.com` (no `www`, no `https://`),
+6. Add the two sites: **Add website**, domain `geargamedaily.com` (no `www`, no `https://`),
    time zone **America/Chicago**, then the same for `diycutlist.com`. Each one shows a snippet
    (a `<script>` from `https://plausible.lazerhal.dev/js/...`): it goes into the `<head>` of
    every page of that site, which is a change to that site's own repo. Skip Plausible's **Verify
    installation**: it can't reach the internet from here (see below). Instead open the site in a
    browser and look at the site's dashboard: you show up under **Current visitors** within a minute.
 
-8. Make APEX's key: your name at the top right, **Account settings**, **API keys**, **New API
+7. Make APEX's key: your name at the top right, **Account settings**, **API keys**, **New API
    Key**, name `APEX`, then copy the key. It is shown only once: save it in Bitwarden. It is a Stats API key,
    and can only read the numbers.
 
-9. Give it to APEX: add these three lines to `~/repos/apex-control/.env`, with the key from step 8,
+8. Give it to APEX: add these three lines to `~/repos/apex-control/.env`, with the key from step 7,
    then restart the API:
 
    ```sh
    PLAUSIBLE_URL=https://plausible.lazerhal.dev
-   PLAUSIBLE_KEY=the key from step 8
+   PLAUSIBLE_KEY=the key from step 7
    PLAUSIBLE_SITES=GGD=geargamedaily.com,DCL=diycutlist.com
    ```
 
