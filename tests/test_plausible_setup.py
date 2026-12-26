@@ -124,11 +124,45 @@ def test_forward_closes_a_connection_that_stops_talking(tmp_path):
         try:
             with connect(page_port) as visitor:
                 started = time.monotonic()
-                assert visitor.recv(1) == b""  # closed by the forwarder, not by the test's timeout
-                assert time.monotonic() - started < 4
+                backend, _ = server.accept()  # the forwarder did reach Plausible
+                with backend:
+                    # closed by the forwarder's idle timer: not at once, and not by the test's timeout
+                    assert visitor.recv(1) == b""
+                    waited = time.monotonic() - started
+                    assert 0.25 < waited < 4
+                    assert backend.recv(1) == b""  # Plausible's side is closed too
         finally:
             forward.kill()
             forward.wait()
+
+
+def test_forward_delivers_all_of_a_big_answer_before_closing(tmp_path):
+    """Plausible closes right after a large answer: every byte still reaches the caller."""
+    plausible_port, page_port = free_port(), free_port()
+    body = b"x" * (8 * 1024 * 1024)
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", plausible_port))
+        server.listen()
+
+        def answer():
+            conn, _ = server.accept()
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body)
+            conn.close()
+        threading.Thread(target=answer, daemon=True).start()
+
+        forward = forwarder(tmp_path, plausible_port, page_port)
+        try:
+            with connect(page_port) as visitor:
+                visitor.sendall(b"GET /js/script.js HTTP/1.1\r\nHost: plausible.lazerhal.dev\r\n\r\n")
+                time.sleep(0.5)  # let Plausible finish and close before the caller reads
+                reply = b""
+                while chunk := visitor.recv(1 << 20):
+                    reply += chunk
+        finally:
+            forward.kill()
+            forward.wait()
+    assert reply.endswith(body)
 
 
 def test_forward_answers_a_caller_that_closed_its_side(tmp_path):
