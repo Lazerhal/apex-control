@@ -54,7 +54,6 @@ TASK_TYPE = "scout.grok"
 # fails closed: Scout answers the usual way and the report names the tool
 SEARCH_TOOLS = frozenset({
     "web_search", "x_search", "x_keyword_search", "x_semantic_search", "x_user_search",
-    "x_thread_fetch",
 })
 # Taken away by name: --tools (a list of the allowed ones) and --disable-web-search also turn off
 # X search, so the rest are listed. Above all web_fetch, which would fetch a page from this PC,
@@ -163,7 +162,8 @@ def _url(text: str) -> str | None:
     return text if _public_host(host) else None
 
 
-LINK = re.compile(r"(?i)\bhttps?://[^\s<>\"')\]]+")
+# A bracketed IPv6 host, [2606:4700::1111], is part of the link
+LINK = re.compile(r"(?i)\bhttps?://(?:\[[0-9a-f:.]+\])?[^\s<>\"')\]\[]*")
 LOCAL_LINK = "[a link to a local address, removed]"
 LOCAL_SOURCE = "(a link to a local address, removed)"
 MAX_LOOKUPS = 25  # names looked up for one answer
@@ -177,25 +177,29 @@ def without_local_links(text: str) -> str:
 
 def parse_answer(text: str) -> tuple[str, list[dict]]:
     """The answer, and its sources from the "Sources:" list at its end. A list Grok did not
-    write in that shape stays in the answer, and there are no sources. Links to local addresses
-    are taken out of the answer's text."""
-    text = without_local_links(text)
+    write in that shape stays in the answer, and there are no sources. A source at a local
+    address keeps its number without a link, so [n] still points at the right one, and links to
+    local addresses are taken out of the answer's text."""
     lines = text.strip().splitlines()
     start = next((n for n in range(len(lines) - 1, -1, -1) if SOURCES_LINE.match(lines[n])), None)
     if start is None:
-        return text.strip(), []
+        return without_local_links(text.strip()), []
     sources = []
     for line in lines[start + 1:]:
         if not line.strip():
             continue
         match = SOURCE.match(line)
-        url = _url(match[3]) if match else None
+        if match is None:
+            # not the list it was asked for: nothing is lost
+            return without_local_links(text.strip()), []
+        url = _url(match[3])
         if url is None:
-            return text.strip(), []  # not the list it was asked for: nothing is lost
+            sources.append({"title": LOCAL_SOURCE, "url": ""})
+            continue
         # A markdown link, [title](url), leaves its brackets around the title
         title = re.sub(r"^\[|\]\($", "", match[2].strip(" -–—:|")).strip()
         sources.append({"title": clean(title, 300) or url, "url": url})
-    return "\n".join(lines[:start]).strip(), sources[:MAX_SOURCES]
+    return without_local_links("\n".join(lines[:start]).strip()), sources[:MAX_SOURCES]
 
 
 def _midnight() -> datetime:
@@ -244,8 +248,12 @@ class GrokTier:
 
     async def _looks_public(self, host: str, seen: dict[str, bool]) -> bool:
         if host not in seen:
-            seen[host] = (len(seen) < MAX_LOOKUPS
-                          and await public_address(host, **self._resolve) is not None)
+            try:
+                seen[host] = (len(seen) < MAX_LOOKUPS
+                              and await public_address(host, **self._resolve) is not None)
+            except Exception:  # a lookup that breaks counts as local, never as a failed answer
+                logger.warning("Scout's Grok tier: a source's name could not be looked up")
+                seen[host] = False
         return seen[host]
 
     async def _public(self, answer: str, sources: list[dict]) -> tuple[str, list[dict]]:
@@ -256,7 +264,7 @@ class GrokTier:
         seen: dict[str, bool] = {}
         kept = []
         for source in sources:
-            if await self._looks_public(urlsplit(source["url"]).hostname or "", seen):
+            if source["url"] and await self._looks_public(urlsplit(source["url"]).hostname or "", seen):
                 kept.append(source)
             else:
                 kept.append({"title": LOCAL_SOURCE, "url": ""})

@@ -358,8 +358,14 @@ def test_an_answer_without_a_usable_list_keeps_its_text(text):
     "http://2130706433/", "http://localhost./", "http://[::ffff:127.0.0.1]/",
 ])
 def test_a_source_on_this_pc_or_its_network_is_never_shown(url):
-    answer, sources = parse_answer(f"Text [1].\nSources:\n[1] T - {url}")
-    assert sources == []
+    answer, sources = parse_answer(f"Text [1] [2].\nSources:\n[1] T - {url}\n"
+                                   "[2] Public - https://example.com/p")
+    if url.startswith("ftp:"):
+        assert sources == []  # not the list's shape: the text stays whole
+    else:
+        # The local one keeps its number without a link; the public one is still [2]
+        assert sources == [{"title": scout_grok.LOCAL_SOURCE, "url": ""},
+                           {"title": "Public", "url": "https://example.com/p"}]
 
 
 async def test_a_source_whose_name_points_at_the_network_loses_its_link(no_log):
@@ -388,6 +394,20 @@ def test_local_links_are_taken_out_of_the_answer_text():
     assert "127.0.0.1" not in answer and "0x7f" not in answer
     assert answer.count(scout_grok.LOCAL_LINK) == 2 and "https://example.com/a" in answer
     assert sources == [{"title": "T", "url": "https://example.com/a"}]
+
+
+def test_a_public_ipv6_link_stays_whole():
+    answer, _ = parse_answer("See https://[2606:4700:4700::1111]/dns and http://[::1]:8000/x.")
+    assert "https://[2606:4700:4700::1111]/dns" in answer
+    assert "::1]" not in answer and scout_grok.LOCAL_LINK in answer
+
+
+async def test_a_lookup_that_breaks_counts_as_local(no_log, monkeypatch):
+    async def broken(host, resolver=None):
+        raise RuntimeError("resolver broke")
+    monkeypatch.setattr(scout_grok, "public_address", broken)
+    found = await GrokTier(FakeAsk(), no_count).ask("Q?", sensitive=False)
+    assert [s["url"] for s in found.sources] == ["", ""]
 
 
 def test_at_signs_come_back_in_the_answer():
