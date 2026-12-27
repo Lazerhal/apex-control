@@ -132,13 +132,18 @@ LOCAL_NAMES = re.compile(r"(?i)(?:^|\.)(?:localhost|local|localdomain|internal|i
 
 def _public_host(host: str) -> bool:
     """Whether a source's host is on the public internet, by its name alone: an IP address must
-    be a public one, and a name must have a dot and not be a local one. No lookup is made: the
-    link is only shown, never fetched."""
+    be a public one, and a name must have a dot and not be a local one. A name whose last label
+    is a number (127.1, 0x7f.1, 0177.0.0.1) is an address as a browser reads it, never a public
+    name, so it is refused too. No lookup is made: the link is only shown, never fetched."""
+    host = host.strip("[]").rstrip(".").lower()
     try:
-        return ipaddress.ip_address(host.strip("[]")).is_global
+        return ipaddress.ip_address(host).is_global
     except ValueError:
         pass
-    return "." in host.rstrip(".") and not LOCAL_NAMES.search(host.rstrip("."))
+    labels = host.split(".")
+    if len(labels) < 2 or not all(labels) or re.fullmatch(r"(?:0x[0-9a-f]*|[0-9]+)", labels[-1]):
+        return False
+    return not LOCAL_NAMES.search(host)
 
 
 def _url(text: str) -> str | None:
@@ -157,9 +162,21 @@ def _url(text: str) -> str | None:
     return text if _public_host(host) else None
 
 
+LINK = re.compile(r"(?i)\bhttps?://[^\s<>\"')\]]+")
+LOCAL_LINK = "[a link to a local address, removed]"
+
+
+def without_local_links(text: str) -> str:
+    """The text with every http(s) address that is not on the public internet taken out, so a
+    page can't make Grok put a link to this PC or its network in front of Hunter."""
+    return LINK.sub(lambda m: m[0] if _url(m[0].rstrip(".,;:!?")) else LOCAL_LINK, text)
+
+
 def parse_answer(text: str) -> tuple[str, list[dict]]:
     """The answer, and its sources from the "Sources:" list at its end. A list Grok did not
-    write in that shape stays in the answer, and there are no sources."""
+    write in that shape stays in the answer, and there are no sources. Links to local addresses
+    are taken out of the answer's text."""
+    text = without_local_links(text)
     lines = text.strip().splitlines()
     start = next((n for n in range(len(lines) - 1, -1, -1) if SOURCES_LINE.match(lines[n])), None)
     if start is None:
@@ -242,10 +259,11 @@ class GrokTier:
                 raise GrokUnavailable(f"today's {limit} live questions to Grok are used up"
                                       if limit else "the Grok tier is off (SCOUT_GROK_PER_DAY=0)")
             _in_flight += 1
-        run = new_run(TASK_TYPE)
-        run.project_id = project_id
+        run = None
         used: list[str] = []
         try:
+            run = new_run(TASK_TYPE)
+            run.project_id = project_id
             text = await self._ask(build_prompt(question), timeout=TIMEOUT_SECONDS, run=run,
                                    args=GROK_ARGS, tools=SEARCH_TOOLS, used=used)
         except ReviewError as e:
@@ -258,7 +276,7 @@ class GrokTier:
             raise GrokUnavailable("Grok failed") from None
         finally:
             try:
-                if run.duration_ms is not None and not await _logged(run):
+                if run is not None and run.duration_ms is not None and not await _logged(run):
                     today = _midnight().date()
                     _unlogged[today] = _unlogged.get(today, 0) + 1
             finally:

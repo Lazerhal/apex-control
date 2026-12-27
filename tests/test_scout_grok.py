@@ -321,10 +321,22 @@ def test_an_answer_without_a_usable_list_keeps_its_text(text):
     "http://127.0.0.1:3000/api", "http://localhost/x", "http://10.0.0.5/", "http://[::1]/",
     "http://192.168.1.10/", "http://apex-api/x", "http://dashboard.local/", "http://x.internal/",
     "https://user:pass@example.org/", "ftp://example.org/x",
+    # Addresses as a browser reads them
+    "http://127.1/", "http://127.0.0.1./", "http://0x7f.1/", "http://0177.0.0.1/",
+    "http://2130706433/", "http://localhost./", "http://[::ffff:127.0.0.1]/",
 ])
 def test_a_source_on_this_pc_or_its_network_is_never_shown(url):
     answer, sources = parse_answer(f"Text [1].\nSources:\n[1] T - {url}")
     assert sources == []
+
+
+def test_local_links_are_taken_out_of_the_answer_text():
+    answer, sources = parse_answer(
+        "See http://127.0.0.1:3000/admin and https://example.com/a, also http://0x7f.1/x.\n"
+        "Sources:\n[1] T - https://example.com/a")
+    assert "127.0.0.1" not in answer and "0x7f" not in answer
+    assert answer.count(scout_grok.LOCAL_LINK) == 2 and "https://example.com/a" in answer
+    assert sources == [{"title": "T", "url": "https://example.com/a"}]
 
 
 def test_at_signs_come_back_in_the_answer():
@@ -451,6 +463,15 @@ async def test_the_endpoint_never_sends_a_private_question(client, live_scout, d
     payload = json.loads(await db.fetchval(
         "select payload from events where kind = 'scout.research.completed'"))
     assert payload["live"] is False  # private wins: it was never live
+
+
+async def test_a_local_only_projects_event_is_not_live(client, live_scout, db):
+    res = await client.post("/api/projects", json={"name": "VoltForge", "type": "saas", "key": "VLF"})
+    assert res.status_code == 201
+    await client.post("/api/scout/research", json={"question": "Q?", "live": True, "project": "VLF"})
+    payload = json.loads(await db.fetchval(
+        "select payload from events where kind = 'scout.research.completed'"))
+    assert payload["live"] is False
 
 
 async def test_the_endpoint_never_sends_a_local_only_projects_question(client, live_scout, db):

@@ -18,7 +18,7 @@ from src.config import get_settings
 from src.db.models import Project, ScoutReport
 from src.db.session import get_db
 from src.events import emit
-from src.scout.pipeline import Scout, ScoutError
+from src.scout.pipeline import Scout, ScoutError, may_ask_grok
 
 router = APIRouter(prefix="/api/scout", tags=["scout"])
 logger = logging.getLogger(__name__)
@@ -45,9 +45,9 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
 
     started = time.monotonic()
     # The question itself stays out of events: it may be sensitive
-    # live as it is used: a private question is never live
+    # live as it is used: a private question, or a local-only project's, is never sent to Grok
     details = {"project": data.project, "sensitive": data.sensitive,
-               "live": data.live and not data.sensitive}
+               "live": data.live and may_ask_grok(data.project, data.sensitive) is None}
     async def failed(reason: str):
         await emit("scout.research.failed", "api", module="scout", project_id=project_id,
                    actor=actor[:50], status="error",

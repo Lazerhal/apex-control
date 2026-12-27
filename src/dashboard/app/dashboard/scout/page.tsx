@@ -342,7 +342,7 @@ export default function ScoutPage() {
             {projects.map(p => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
           <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-            <input type="checkbox" checked={privateQuestion} onChange={e => setPrivateQuestion(e.target.checked)} disabled={asking} />
+            <input type="checkbox" checked={privateQuestion} onChange={e => { setPrivateQuestion(e.target.checked); if (e.target.checked) setLiveQuestion(false); }} disabled={asking} />
             Private: no web search, the local model answers offline
           </label>
           <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: privateQuestion ? 'not-allowed' : 'pointer', opacity: privateQuestion ? 0.5 : 1 }}>
