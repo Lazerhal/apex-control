@@ -23,7 +23,8 @@ import {
 
 // How often, and for how long, the list is checked for a report whose answer the browser lost
 const POLL_MS = 15_000;
-const POLL_FOR_MS = 8 * 60_000;
+// A live question may wait on Grok (150 seconds) before the usual research (about 400)
+const POLL_FOR_MS = 10 * 60_000;
 
 type ProjectChoice = { key: string; name: string };
 

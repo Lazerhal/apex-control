@@ -69,9 +69,10 @@ stored report.
     .venv/bin/python -m src.scout.grok "what is new in Grok 5?"         # one question, to check it
 
 A live question goes to Grok Build, which answers with its own live web search and X search, with
-numbered sources (`provider_used: "grok"`). Plain language works too: "search X for ...", "ask Grok
-about ...", "research live ...", "what are people on X saying about ...". On the Scout page, tick
-Live. It runs on the Grok login and sandbox of the Grok review (below) and is logged in model_runs
+numbered sources (`provider_used: "grok"`); a cited link to this PC or a local network is dropped.
+Plain language works too: "search X for ...", "ask Grok about ...", "research live on ...", "what
+are people on X saying about ..." ("privately" or "offline" before or after keeps it offline; "search
+for live music" is ordinary research). On the Scout page, tick Live. It runs on the Grok login and sandbox of the Grok review (below) and is logged in model_runs
 as `scout.grok`.
 
 What goes to Grok, and what never does (the master plan: no private code or business data to

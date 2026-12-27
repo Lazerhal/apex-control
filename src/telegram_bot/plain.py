@@ -183,12 +183,14 @@ _SCOUT = re.compile(
 _SCOUT_LIVE = re.compile(
     r"(?P<private>privately\s+|offline\s+)?"
     r"(?:search\s+(?:on\s+)?(?:x|twitter)\s+(?:for|about)|ask\s+grok(?:\s+about)?|"
-    r"(?:research|look\s+up|search(?:\s+for)?)\s+live(?:\s+on\s+the\s+web)?(?:\s+for)?|"
-    r"live\s+(?:search|research)(?:\s+for|\s+on)?)\s+(?:about\s+)?(?P<rest>.+)",
+    # "live" as the mode, never as the topic: "search for live music" is ordinary research
+    r"(?:research|look\s+up|search)\s+live(?:\s+on\s+the\s+web)?\s+(?:for|about|on)|"
+    r"live\s+(?:search|research)(?:\s+for|\s+on|\s+about)?)\s+(?P<rest>.+?)"
+    r"(?P<private2>\s+privately|\s+offline)?",
     re.IGNORECASE)
 # The whole sentence is the question here
 _ON_X = re.compile(r"what(?:'s|\s+is|\s+are)\s+(?:people\s+)?(?:on\s+)?(?:x|twitter)\s+saying\s+"
-                   r"about\s+.+", re.IGNORECASE)
+                   r"about\s+.+?(?P<private>\s+privately|\s+offline)?", re.IGNORECASE)
 _MODE = re.compile(
     r"(?:switch|change|set|put|move|go|turn)\s+(?:the\s+)?(?:pc|machine|computer|it)?\s*(?:over\s+)?"
     r"(?:in)?to\s+(?P<mode>normal|quiet(?:\s+build)?|covert(?:\s+sleep)?|high(?:\s+performance)?|"
@@ -324,8 +326,11 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             return Understood(ASK, "/idea " + _idea_text(rest))
     if m := _SCOUT_LIVE.fullmatch(said):
         if rest := m.group("rest").strip():
-            return Understood(ASK, f"/scout {'private' if m.group('private') else 'live'} {rest}")
-    if _ON_X.fullmatch(said):
+            private = m.group("private") or m.group("private2")
+            return Understood(ASK, f"/scout {'private' if private else 'live'} {rest}")
+    if m := _ON_X.fullmatch(said):
+        if m.group("private"):
+            return Understood(ASK, f"/scout private {said[:m.start('private')].strip()}")
         return Understood(ASK, f"/scout live {said.strip()}")
     if m := _SCOUT.fullmatch(said):
         rest = m.group("rest").strip()
@@ -334,6 +339,9 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             return inner
         if rest:
             private = "private " if (m.group("private") or m.group("private2")) else ""
+            # /scout reads a first word of "live" as Grok: "live music" stays the topic
+            if not private and re.match(r"live\b", rest, re.IGNORECASE):
+                rest = f"about {rest}"
             return Understood(ASK, f"/scout {private}{rest}")
     if m := _MODE.fullmatch(said):
         word = " ".join((m.group("mode") or m.group("mode2")).lower().split())

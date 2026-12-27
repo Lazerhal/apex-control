@@ -45,7 +45,9 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
 
     started = time.monotonic()
     # The question itself stays out of events: it may be sensitive
-    details = {"project": data.project, "sensitive": data.sensitive, "live": data.live}
+    # live as it is used: a private question is never live
+    details = {"project": data.project, "sensitive": data.sensitive,
+               "live": data.live and not data.sensitive}
     async def failed(reason: str):
         await emit("scout.research.failed", "api", module="scout", project_id=project_id,
                    actor=actor[:50], status="error",

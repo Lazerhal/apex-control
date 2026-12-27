@@ -26,6 +26,7 @@ why.
 """
 import argparse
 import asyncio
+import ipaddress
 import logging
 import re
 import secrets
@@ -124,16 +125,36 @@ def build_prompt(question: str) -> str:
                          question=guard(question[:MAX_QUESTION])).replace("@", SAFE_AT)
 
 
+# Names that are never on the public internet
+LOCAL_NAMES = re.compile(r"(?i)(?:^|\.)(?:localhost|local|localdomain|internal|intranet|lan|home|"
+                         r"corp|home\.arpa|test|invalid|example)$")
+
+
+def _public_host(host: str) -> bool:
+    """Whether a source's host is on the public internet, by its name alone: an IP address must
+    be a public one, and a name must have a dot and not be a local one. No lookup is made: the
+    link is only shown, never fetched."""
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_global
+    except ValueError:
+        pass
+    return "." in host.rstrip(".") and not LOCAL_NAMES.search(host.rstrip("."))
+
+
 def _url(text: str) -> str | None:
-    """An http(s) address Scout may show, or None."""
+    """An http(s) address on the public internet that Scout may show, or None. A link to this PC
+    or its network (the dashboard, LiteLLM) is never shown, whatever a page made Grok cite."""
     text = text.replace(SAFE_AT, "@").strip()
     if len(text) > MAX_URL or any(ch.isspace() for ch in text):
         return None
     try:
         parts = urlsplit(text)
+        host = parts.hostname
     except ValueError:
         return None
-    return text if parts.scheme in ("http", "https") and parts.hostname else None
+    if parts.scheme not in ("http", "https") or not host or parts.username or parts.password:
+        return None
+    return text if _public_host(host) else None
 
 
 def parse_answer(text: str) -> tuple[str, list[dict]]:
@@ -175,6 +196,15 @@ _unlogged: dict = {}
 # Questions on their way to Grok now: two at once can't both take the day's last one
 _in_flight = 0
 _counting = asyncio.Lock()
+
+
+async def _logged(run: ModelRun) -> bool:
+    """log_run(), which never raises; if it ever did, the run still counts as unlogged."""
+    try:
+        return await log_run(run)
+    except Exception:
+        logger.exception("Scout's Grok tier: the run could not be logged")
+        return False
 
 
 def _unlogged_today() -> int:
@@ -222,9 +252,13 @@ class GrokTier:
             # Grok's own output stays in the log: the reason shown is a sentence of ours
             logger.warning("Scout's Grok tier failed: %s", e)
             raise GrokUnavailable(_reason(str(e))) from None
+        except Exception:
+            # Anything else is a bug here, not a reason to fail the question: it falls back
+            logger.exception("Scout's Grok tier failed unexpectedly")
+            raise GrokUnavailable("Grok failed") from None
         finally:
             try:
-                if run.duration_ms is not None and not await log_run(run):
+                if run.duration_ms is not None and not await _logged(run):
                     today = _midnight().date()
                     _unlogged[today] = _unlogged.get(today, 0) + 1
             finally:

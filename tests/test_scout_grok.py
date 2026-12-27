@@ -248,6 +248,27 @@ async def test_failures_are_told_in_scouts_words(no_log, error, reason):
     assert len(no_log) == 1 and no_log[0].task_type == TASK_TYPE  # it reached Grok: it counts
 
 
+async def test_any_other_failure_falls_back(no_log):
+    async def broken(prompt, **kwargs):
+        raise RuntimeError("a bug")
+    with pytest.raises(GrokUnavailable, match="^Grok failed$"):
+        await GrokTier(broken, no_count).ask("Q?", sensitive=False)
+
+
+async def test_a_log_that_raises_still_counts(monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_per_day", 1)
+    monkeypatch.setattr(scout_grok, "_unlogged", {})
+
+    async def raises(run, *args, **kwargs):
+        raise OSError("database gone")
+    monkeypatch.setattr(scout_grok, "log_run", raises)
+    ask = FakeAsk()
+    assert (await GrokTier(ask, no_count).ask("Q?", sensitive=False)).answer
+    with pytest.raises(GrokUnavailable, match="used up"):
+        await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+
+
 async def test_an_unlogged_question_still_counts(monkeypatch):
     from src.config import get_settings
     monkeypatch.setattr(get_settings(), "scout_grok_per_day", 1)
@@ -278,11 +299,11 @@ async def test_runs_are_logged_and_counted(db):
 
 def test_sources_are_read_from_the_list():
     answer, sources = parse_answer(
-        "Text [1] [2].\n\n**Sources:**\n1. Title one: https://a.example/x\n"
-        "[2] <https://b.example/y>\n[3] [A post](https://x.com/a/status/2)\n")
+        "Text [1] [2].\n\n**Sources:**\n1. Title one: https://a.example.com/x\n"
+        "[2] <https://b.example.com/y>\n[3] [A post](https://x.com/a/status/2)\n")
     assert answer == "Text [1] [2]."
-    assert sources == [{"title": "Title one", "url": "https://a.example/x"},
-                       {"title": "https://b.example/y", "url": "https://b.example/y"},
+    assert sources == [{"title": "Title one", "url": "https://a.example.com/x"},
+                       {"title": "https://b.example.com/y", "url": "https://b.example.com/y"},
                        {"title": "A post", "url": "https://x.com/a/status/2"}]
 
 
@@ -294,6 +315,16 @@ def test_sources_are_read_from_the_list():
 def test_an_answer_without_a_usable_list_keeps_its_text(text):
     answer, sources = parse_answer(text)
     assert answer == text.strip() and sources == []
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:3000/api", "http://localhost/x", "http://10.0.0.5/", "http://[::1]/",
+    "http://192.168.1.10/", "http://apex-api/x", "http://dashboard.local/", "http://x.internal/",
+    "https://user:pass@example.org/", "ftp://example.org/x",
+])
+def test_a_source_on_this_pc_or_its_network_is_never_shown(url):
+    answer, sources = parse_answer(f"Text [1].\nSources:\n[1] T - {url}")
+    assert sources == []
 
 
 def test_at_signs_come_back_in_the_answer():
@@ -417,6 +448,9 @@ async def test_the_endpoint_never_sends_a_private_question(client, live_scout, d
     assert res.status_code == 200, res.text
     assert live_scout.grok.calls == [] and live_scout.web.requests == []
     assert res.json()["offline"] is True
+    payload = json.loads(await db.fetchval(
+        "select payload from events where kind = 'scout.research.completed'"))
+    assert payload["live"] is False  # private wins: it was never live
 
 
 async def test_the_endpoint_never_sends_a_local_only_projects_question(client, live_scout, db):
