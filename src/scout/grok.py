@@ -44,6 +44,7 @@ from src.db.models import ModelRun
 from src.grok_guard import guard
 from src.grok_review import SAFE_AT, ReviewError, ask_grok, clean, new_run
 from src.model_log import log_run
+from src.scout.web import public_address
 
 logger = logging.getLogger(__name__)
 
@@ -234,8 +235,20 @@ def _unlogged_today() -> int:
 class GrokTier:
     """The Grok tier as the pipeline uses it. Tests give it a fake ask."""
 
-    def __init__(self, ask=None, count=None):
+    def __init__(self, ask=None, count=None, resolver=None):
+        """ask, count and resolver are for tests."""
         self._ask, self._count = ask or ask_grok, count or asked_today
+        self._resolve = {"resolver": resolver} if resolver else {}
+
+    async def _public(self, sources: list[dict]) -> list[dict]:
+        """The sources whose host is on the public internet when it is looked up too, as Scout's
+        own page fetches check it: a public-looking name can point at this PC or its network."""
+        kept = []
+        for source in sources:
+            host = urlsplit(source["url"]).hostname or ""
+            if await public_address(host, **self._resolve):
+                kept.append(source)
+        return kept
 
     async def ask(self, question: str, *, sensitive: bool,
                   project_id: uuid.UUID | None = None) -> Answer:
@@ -284,7 +297,7 @@ class GrokTier:
         answer, sources = parse_answer(clean(text, MAX_ANSWER))
         if not answer:
             raise GrokUnavailable("Grok's answer was empty")
-        return Answer(answer, sources, run.model, used)
+        return Answer(answer, await self._public(sources), run.model, used)
 
 
 def _reason(error: str) -> str:

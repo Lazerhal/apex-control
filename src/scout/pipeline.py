@@ -130,6 +130,9 @@ class Scout:
                     found = await self.grok.ask(question, sensitive=False, project_id=project_id)
                 except GrokUnavailable as e:
                     earlier.append(f"grok: {e}")
+                    # The usual research gets its whole time after Grok's: the replies wait for
+                    # both (Telegram's SCOUT_LIVE_TIMEOUT_SECONDS, the Scout page's 10 minutes)
+                    started = time.monotonic()
                 else:
                     return Report(answer=clean(found.answer)[:MAX_ANSWER_CHARS],
                                   sources=found.sources, provider_used="grok", model=found.model)

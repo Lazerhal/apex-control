@@ -51,6 +51,21 @@ def make(grok=None, **models):
     return Scout(SEARXNG, fakes, transport=web.transport, resolver=public_dns, grok=grok), grok, fakes, web
 
 
+async def public_dns(host):
+    """Every source name is public here unless named: no test looks a name up for real."""
+    return {"intranet.example.com": ["10.0.0.5"]}.get(host, ["93.184.216.34"])
+
+
+@pytest.fixture(autouse=True)
+def no_real_lookups(monkeypatch):
+    from src.scout import web
+    real = web.public_address
+
+    async def public_address(host, resolver=None):
+        return await real(host, resolver=public_dns)
+    monkeypatch.setattr(scout_grok, "public_address", public_address)
+
+
 # ── The pipeline: who may reach Grok ──────────────────────────────
 
 async def test_a_live_question_goes_to_grok_alone():
@@ -107,6 +122,23 @@ async def test_grok_unavailable_falls_back_to_the_usual_research():
     assert report.fallback_reason == "grok: Grok is not installed on this PC"
     # NVIDIA's log says why the earlier tier gave no answer
     assert models["nvidia"].about[0]["fallback_reason"] == "grok: Grok is not installed on this PC"
+
+
+async def test_the_usual_research_gets_its_whole_time_after_grok(monkeypatch):
+    from src.scout import pipeline
+    from src.llm import ProviderError
+    clock = [1000.0]
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: clock[0])
+
+    class SlowGrok(FakeGrok):
+        async def ask(self, question, **kwargs):
+            clock[0] += 150  # Grok used its whole time, then failed
+            return await super().ask(question, **kwargs)
+    scout, grok, models, web = make(SlowGrok("Grok took longer than 150 seconds"),
+                                    nvidia_error=ProviderError("429"))
+    report = await scout.research("Q?", live=True)
+    assert report.provider_used == "local"
+    assert models["local"].about[0]["gpu_wait"] == pipeline.RESEARCH_SECONDS
 
 
 async def test_every_tier_failing_names_grok_too():
@@ -328,6 +360,13 @@ def test_an_answer_without_a_usable_list_keeps_its_text(text):
 def test_a_source_on_this_pc_or_its_network_is_never_shown(url):
     answer, sources = parse_answer(f"Text [1].\nSources:\n[1] T - {url}")
     assert sources == []
+
+
+async def test_a_source_whose_name_points_at_the_network_is_dropped(no_log):
+    text = ("Text [1] [2].\nSources:\n[1] Inside - https://intranet.example.com/a\n"
+            "[2] Outside - https://example.com/b")
+    found = await GrokTier(FakeAsk(text), no_count).ask("Q?", sensitive=False)
+    assert found.sources == [{"title": "Outside", "url": "https://example.com/b"}]
 
 
 def test_local_links_are_taken_out_of_the_answer_text():
