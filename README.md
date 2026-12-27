@@ -1098,7 +1098,8 @@ saved, then the job fails naming what failed, so the supervisor says so. A key i
   (`sntrys_`) can't read issues.
 - `SENTRY_PROJECTS`: `GGD=hal-builds/geargamedaily,DCL=hal-builds/diycutlist-backend,DCL=hal-builds/diycutlist-frontend`
 - `SENTRY_URL`: `https://sentry.io` unless Sentry is self-hosted.
-- `PLAUSIBLE_URL`: the Plausible address APEX reaches, e.g. `https://plausible.example.com`.
+- `PLAUSIBLE_URL`: the Plausible address APEX reaches: `https://plausible.lazerhal.dev`, the one in
+  `infra/plausible` (its README has the setup, the sites and the key).
 - `PLAUSIBLE_KEY`: a Stats API key (Plausible: Account settings, API keys, Stats API).
 - `PLAUSIBLE_SITES`: for example `GGD=geargamedaily.com,DCL=diycutlist.com`, each domain exactly
   as the site is named in Plausible.

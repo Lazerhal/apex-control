@@ -1,0 +1,31 @@
+<!-- Who may connect, and how much each query may use. This folder replaces the image's users.d -->
+<clickhouse>
+    <profiles>
+        <!-- Plausible's own low-resource profile (community-edition v3.2.2) -->
+        <default>
+            <max_threads>1</max_threads>
+            <max_block_size>8192</max_block_size>
+            <max_download_threads>1</max_download_threads>
+            <input_format_parallel_parsing>0</input_format_parallel_parsing>
+            <output_format_parallel_formatting>0</output_format_parallel_formatting>
+        </default>
+    </profiles>
+
+    <users>
+        <!-- The built-in user has no password: from inside its own container only -->
+        <default>
+            <networks replace="replace">
+                <ip>127.0.0.1</ip>
+            </networks>
+        </default>
+        <!-- Plausible's user, with the password from .env -->
+        <plausible>
+            <password from_env="CLICKHOUSE_PASSWORD"/>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+        </plausible>
+    </users>
+</clickhouse>
