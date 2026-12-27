@@ -228,6 +228,12 @@ REQUEST_WORDS = re.compile(
     re.IGNORECASE)
 
 
+def _topic(rest: str) -> str:
+    """The question as /scout must read it: /scout takes a first word of "private" or "live" as
+    its mode, so "live music" or "private equity" as the topic gets "about" in front."""
+    return f"about {rest}" if re.match(r"(?:live|private)\b", rest, re.IGNORECASE) else rest
+
+
 def _whole(pattern: str, text: str):
     return re.fullmatch(pattern, text, re.IGNORECASE)
 
@@ -327,7 +333,7 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
     if m := _SCOUT_LIVE.fullmatch(said):
         if rest := m.group("rest").strip():
             private = m.group("private") or m.group("private2")
-            return Understood(ASK, f"/scout {'private' if private else 'live'} {rest}")
+            return Understood(ASK, f"/scout {'private' if private else 'live'} {_topic(rest)}")
     if m := _ON_X.fullmatch(said):
         if m.group("private"):
             return Understood(ASK, f"/scout private {said[:m.start('private')].strip()}")
@@ -339,10 +345,7 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             return inner
         if rest:
             private = "private " if (m.group("private") or m.group("private2")) else ""
-            # /scout reads a first word of "live" as Grok: "live music" stays the topic
-            if not private and re.match(r"live\b", rest, re.IGNORECASE):
-                rest = f"about {rest}"
-            return Understood(ASK, f"/scout {private}{rest}")
+            return Understood(ASK, f"/scout {private}{_topic(rest)}")
     if m := _MODE.fullmatch(said):
         word = " ".join((m.group("mode") or m.group("mode2")).lower().split())
         return Understood(ASK, f"/mode {MODES[word]}")

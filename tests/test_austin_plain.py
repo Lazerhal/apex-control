@@ -78,6 +78,10 @@ def test_requests_that_only_read_run_at_once(text, command):
     # "live" as a topic is ordinary research
     ("search for live music in Austin", "/scout about live music in Austin"),
     ("research live music venues", "/scout about live music venues"),
+    ("research private equity firms", "/scout about private equity firms"),
+    ("search X for private equity", "/scout live about private equity"),
+    ("privately research live music venues", "/scout private about live music venues"),
+    ("ask Grok about live music offline", "/scout private about live music"),
     ("what are people on X saying about Tormach?",
      "/scout live what are people on X saying about Tormach"),
     # Private wins: never to Grok
