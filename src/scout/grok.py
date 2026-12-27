@@ -165,6 +165,8 @@ def _url(text: str) -> str | None:
 
 LINK = re.compile(r"(?i)\bhttps?://[^\s<>\"')\]]+")
 LOCAL_LINK = "[a link to a local address, removed]"
+LOCAL_SOURCE = "(a link to a local address, removed)"
+MAX_LOOKUPS = 25  # names looked up for one answer
 
 
 def without_local_links(text: str) -> str:
@@ -240,15 +242,34 @@ class GrokTier:
         self._ask, self._count = ask or ask_grok, count or asked_today
         self._resolve = {"resolver": resolver} if resolver else {}
 
-    async def _public(self, sources: list[dict]) -> list[dict]:
-        """The sources whose host is on the public internet when it is looked up too, as Scout's
-        own page fetches check it: a public-looking name can point at this PC or its network."""
+    async def _looks_public(self, host: str, seen: dict[str, bool]) -> bool:
+        if host not in seen:
+            seen[host] = (len(seen) < MAX_LOOKUPS
+                          and await public_address(host, **self._resolve) is not None)
+        return seen[host]
+
+    async def _public(self, answer: str, sources: list[dict]) -> tuple[str, list[dict]]:
+        """The answer and sources with every host looked up, as Scout's own page fetches check
+        it: a public-looking name can point at this PC or its network. A source that fails keeps
+        its place without a link, so [n] in the answer still points at the right one; a link in
+        the text that fails is taken out. Past MAX_LOOKUPS names, the rest count as local."""
+        seen: dict[str, bool] = {}
         kept = []
         for source in sources:
-            host = urlsplit(source["url"]).hostname or ""
-            if await public_address(host, **self._resolve):
+            if await self._looks_public(urlsplit(source["url"]).hostname or "", seen):
                 kept.append(source)
-        return kept
+            else:
+                kept.append({"title": LOCAL_SOURCE, "url": ""})
+        parts, last = [], 0
+        for match in LINK.finditer(answer):
+            try:
+                host = urlsplit(match[0].rstrip(".,;:!?")).hostname or ""
+            except ValueError:
+                host = ""
+            if not await self._looks_public(host, seen):
+                parts += [answer[last:match.start()], LOCAL_LINK]
+                last = match.end()
+        return "".join(parts) + answer[last:], kept
 
     async def ask(self, question: str, *, sensitive: bool,
                   project_id: uuid.UUID | None = None) -> Answer:
@@ -297,7 +318,8 @@ class GrokTier:
         answer, sources = parse_answer(clean(text, MAX_ANSWER))
         if not answer:
             raise GrokUnavailable("Grok's answer was empty")
-        return Answer(answer, await self._public(sources), run.model, used)
+        answer, sources = await self._public(answer, sources)
+        return Answer(answer, sources, run.model, used)
 
 
 def _reason(error: str) -> str:

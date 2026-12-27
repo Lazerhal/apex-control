@@ -1788,7 +1788,8 @@ def scout_reply(result: dict, live: bool = False) -> str:
     sources = (result.get("sources") or [])[:SCOUT_MAX_SOURCES]
     if sources:
         lines.append("\nSources:")
-        lines += [f"[{n}] {s.get('title') or s['url']}\n{s['url']}"
+        # A source without a link (a local address Scout took out) keeps its number
+        lines += [f"[{n}] {s.get('title') or s.get('url')}" + (f"\n{s['url']}" if s.get("url") else "")
                   for n, s in enumerate(sources, 1)]
     lines.append(f"\n(answered by {result.get('provider_used', 'unknown')})")
     return "\n".join(lines)

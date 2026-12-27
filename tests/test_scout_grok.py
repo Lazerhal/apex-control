@@ -362,11 +362,23 @@ def test_a_source_on_this_pc_or_its_network_is_never_shown(url):
     assert sources == []
 
 
-async def test_a_source_whose_name_points_at_the_network_is_dropped(no_log):
-    text = ("Text [1] [2].\nSources:\n[1] Inside - https://intranet.example.com/a\n"
+async def test_a_source_whose_name_points_at_the_network_loses_its_link(no_log):
+    text = ("Text [1] [2], see https://intranet.example.com/x and https://example.com/b.\n"
+            "Sources:\n[1] Inside - https://intranet.example.com/a\n"
             "[2] Outside - https://example.com/b")
     found = await GrokTier(FakeAsk(text), no_count).ask("Q?", sensitive=False)
-    assert found.sources == [{"title": "Outside", "url": "https://example.com/b"}]
+    # [2] still points at the second source
+    assert found.sources == [{"title": scout_grok.LOCAL_SOURCE, "url": ""},
+                             {"title": "Outside", "url": "https://example.com/b"}]
+    assert "intranet" not in found.answer and scout_grok.LOCAL_LINK in found.answer
+    assert "https://example.com/b" in found.answer
+
+
+async def test_a_local_sources_place_shows_without_a_link_in_telegram():
+    from src.telegram_bot import bot
+    text = bot.scout_reply({"answer": "A [1] [2]", "provider_used": "grok", "sources": [
+        {"title": scout_grok.LOCAL_SOURCE, "url": ""}, {"title": "T", "url": "https://example.com/b"}]})
+    assert f"[1] {scout_grok.LOCAL_SOURCE}" in text and "[2] T\nhttps://example.com/b" in text
 
 
 def test_local_links_are_taken_out_of_the_answer_text():
