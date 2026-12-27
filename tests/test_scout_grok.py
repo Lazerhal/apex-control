@@ -589,7 +589,7 @@ async def test_telegram(monkeypatch, text, live, sensitive, question):
     monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
     update, replies = message(text)
     await bot.cmd_scout(update, None)
-    assert sent == [{"question": question, "sensitive": sensitive, "live": live}]
+    assert sent == [{"question": question, "sensitive": sensitive, **({"live": True} if live else {})}]
     if live:
         assert replies[0].startswith("Asking Grok") and bot.SCOUT_GROK_MARK in replies[-1]
 

@@ -166,7 +166,7 @@ def _url(text: str) -> str | None:
 LINK = re.compile(r"(?i)\bhttps?://(?:\[[0-9a-f:.]+\])?[^\s<>\"')\]\[]*")
 LOCAL_LINK = "[a link to a local address, removed]"
 LOCAL_SOURCE = "(a link to a local address, removed)"
-MAX_LOOKUPS = 25  # names looked up for one answer
+MAX_LOOKUPS = 60  # names looked up for one answer: far more than an answer cites
 
 
 def without_local_links(text: str) -> str:

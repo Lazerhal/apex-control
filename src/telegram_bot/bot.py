@@ -1754,8 +1754,9 @@ SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
 SCOUT_GROK_MARK = "Answered by Grok, with live web and X search."
 # Longer than the API's own worst case: search, pages, NVIDIA, then the local model
 SCOUT_TIMEOUT_SECONDS = 400
-# A live question may first wait on Grok (src/scout/grok.py: TIMEOUT_SECONDS)
-SCOUT_LIVE_TIMEOUT_SECONDS = SCOUT_TIMEOUT_SECONDS + 160
+# A live question may first wait on Grok (src/scout/grok.py: TIMEOUT_SECONDS, 150), and the
+# usual research then gets its whole time again: a wide margin over both
+SCOUT_LIVE_TIMEOUT_SECONDS = SCOUT_TIMEOUT_SECONDS + 250
 SCOUT_MAX_SOURCES = 5
 TELEGRAM_MAX_CHARS = 4096
 
@@ -1822,8 +1823,10 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/scout/research", headers=_api_headers(),
+                                    # "live" only when asked, so an API not yet
+                                    # restarted with it still takes every other /scout
                                     json={"question": question, "sensitive": sensitive,
-                                          "live": live},
+                                          **({"live": True} if live else {})},
                                     timeout=SCOUT_LIVE_TIMEOUT_SECONDS if live
                                     else SCOUT_TIMEOUT_SECONDS)
     except Exception as e:
