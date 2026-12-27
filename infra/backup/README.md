@@ -53,10 +53,12 @@ The `.env` copy goes too, because a rebuild needs it. Leave it out with `INCLUDE
 
         sudo apex-backup-setup
 
-4. Save the key in Bitwarden: show it, copy all of it into a Secure Note named "APEX backup key",
-   then clear the screen.
+4. Save the key in Bitwarden. Show the `apex-offsite` section straight from the file (rclone's
+   `config show` hides the passwords as `*** ENCRYPTED ***` on this version), check that both the
+   `password` and `password2` lines hold a long string, not stars, then copy all seven lines into
+   a Secure Note named "APEX backup key" and clear the screen.
 
-        sudo rclone --config /etc/apex-backup/rclone.conf config show apex-offsite
+        sudo grep -A6 '^\[apex-offsite\]' /etc/apex-backup/rclone.conf
         clear
 
 5. Run it once by hand (it needs a dump from the last 26 hours, so after a nightly backup) and
