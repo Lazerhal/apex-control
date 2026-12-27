@@ -106,6 +106,8 @@ export default function ScoutPage() {
   const [question, setQuestion] = useState('');
   const [askProject, setAskProject] = useState('');
   const [privateQuestion, setPrivateQuestion] = useState(false);
+  // Grok first, with live web and X search. Private wins: a private question never goes to Grok
+  const [liveQuestion, setLiveQuestion] = useState(false);
   const [asking, setAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
   const [waiting, setWaiting] = useState<Waiting | null>(null);
@@ -249,7 +251,10 @@ export default function ScoutPage() {
     try {
       const res: { id: string } = await apiFetch('/api/scout/research', {
         method: 'POST',
-        body: JSON.stringify({ question: text, project: askProject || null, sensitive: privateQuestion }),
+        body: JSON.stringify({
+          question: text, project: askProject || null, sensitive: privateQuestion,
+          live: liveQuestion && !privateQuestion,
+        }),
       });
       setQuestion('');
       let newest: ScoutReport[] = reports;
@@ -338,6 +343,10 @@ export default function ScoutPage() {
           <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
             <input type="checkbox" checked={privateQuestion} onChange={e => setPrivateQuestion(e.target.checked)} disabled={asking} />
             Private: no web search, the local model answers offline
+          </label>
+          <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: privateQuestion ? 'not-allowed' : 'pointer', opacity: privateQuestion ? 0.5 : 1 }}>
+            <input type="checkbox" checked={liveQuestion && !privateQuestion} onChange={e => setLiveQuestion(e.target.checked)} disabled={asking || privateQuestion} />
+            Live: Grok searches the web and X (only the question goes to Grok)
           </label>
           <button
             onClick={ask}

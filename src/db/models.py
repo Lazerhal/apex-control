@@ -996,7 +996,8 @@ class ScoutReport(Base):
     latency_ms = Column(Integer)
 
     __table_args__ = (
-        CheckConstraint("provider_used IN ('nvidia', 'local')", name="ck_scout_reports_provider"),
+        CheckConstraint("provider_used IN ('nvidia', 'local', 'grok')",
+                        name="ck_scout_reports_provider"),
         Index("idx_scout_reports_created", "created_at"),
     )
 

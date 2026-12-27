@@ -750,29 +750,60 @@ def grok_env(home: Path) -> dict[str, str]:
     return {**env, **GROK_ENV, "HOME": str(home), "GROK_HOME": own}
 
 
-async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun) -> str:
+def _tool_name(value) -> str:
+    """A tool's name as Grok reported it, safe to put in a message: letters, digits, _ . - only."""
+    return re.sub(r"[^\w.-]", "?", value[:40]) if isinstance(value, str) else "?"
+
+
+async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
+                       tools: frozenset[str] = frozenset(), used: list[str] | None = None) -> str:
     """Grok's answer, from its event stream. Raises, so Grok is stopped, unless the first event
-    says it has no tools. Fills in the run's model, tokens and cost."""
+    says it has no tools (or, with tools, none but those) and no MCP servers. Fills in the run's
+    model, tokens and cost.
+
+    tools: the only tools Grok may report and call (Scout's live search, src/scout/grok.py). Empty
+    for a review: any tool at all stops it. A call of one of them is noted in used; its result is
+    let through only after that call."""
     try:
         first = await asyncio.wait_for(_next_event(proc), START_TIMEOUT)
     except TimeoutError:
         raise ReviewError(f"Grok did not start within {START_TIMEOUT:g} seconds.") from None
     if first is None:
         raise ReviewError("Grok did not start.")
+    reported = first.get("tools")
     # Anything missing or unknown counts as having tools
     if (first.get("type") != "system" or first.get("subtype") != "init"
-            or first.get("tools") != [] or first.get("mcp_servers") != []):
+            or first.get("mcp_servers") != [] or not isinstance(reported, list)
+            or (not tools and reported != [])):
         raise ReviewError("Grok did not report that it has no tools and no MCP servers, so it was "
                           "stopped. A new version of Grok may have changed its options.")
+    others = [name for name in reported if not isinstance(name, str) or name not in tools]
+    if others:
+        raise ReviewError("Grok reported tools it may not have ("
+                          + ", ".join(_tool_name(name) for name in others[:5])
+                          + "), so it was stopped. A new version of Grok may have changed them.")
     if isinstance(first.get("model"), str):
         run.model = first["model"][:100] or run.model
+    calls: set[str] = set()  # the ids of the allowed tool calls made so far
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
         message = event.get("message")
         blocks = message.get("content") if isinstance(message, dict) else None
-        if any("tool" in str(block.get("type")) for block in blocks or [] if isinstance(block, dict)):
-            raise ReviewError("Grok used a tool although it reported none, so it was stopped.")
+        for block in blocks if isinstance(blocks, list) else []:
+            if not isinstance(block, dict) or "tool" not in str(block.get("type")):
+                continue
+            name, ref = block.get("name"), block.get("tool_use_id")
+            if tools and name is None and isinstance(ref, str) and ref in calls:
+                continue  # the result of an allowed call
+            if not tools or not isinstance(name, str) or name not in tools:
+                what = "a tool although it reported none" if not tools else (
+                    f"the tool {_tool_name(name)}, which it may not use")
+                raise ReviewError(f"Grok used {what}, so it was stopped.")
+            if isinstance(block.get("id"), str):
+                calls.add(block["id"])
+            if used is not None:
+                used.append(name)
     result = event or {}
     for name, value in reported_usage(result).items():
         setattr(run, name, value)
@@ -820,8 +851,13 @@ def new_run(task_type: str = "grok.review") -> ModelRun:
                     data_sensitivity="low", status="failed", error="cut off")
 
 
-async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT, run: ModelRun | None = None) -> str:
-    """Grok's answer. run gets what is logged about it; its duration stays None if Grok never ran."""
+async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT, run: ModelRun | None = None,
+                   args: tuple[str, ...] = GROK_ARGS, tools: frozenset[str] = frozenset(),
+                   used: list[str] | None = None) -> str:
+    """Grok's answer. run gets what is logged about it; its duration stays None if Grok never ran.
+    args, tools and used are for Scout's live search (src/scout/grok.py): its own options, the
+    only tools Grok may have, and the list the calls of them are noted in. A review keeps the
+    defaults: no tools at all."""
     run = new_run() if run is None else run
     # Grok's installer uses ~/.local/bin, which is on PATH in a login shell only
     grok = shutil.which("grok") or shutil.which("grok", path=str(Path.home() / ".local/bin"))
@@ -837,7 +873,7 @@ async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT, run: ModelRun | N
         prompt_file.write_text(guard(prompt), encoding="utf-8")
         try:
             proc = await asyncio.create_subprocess_exec(
-                grok, "--prompt-file", str(prompt_file), *GROK_ARGS,
+                grok, "--prompt-file", str(prompt_file), *args,
                 cwd=work, env=grok_env(home), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=LINE_LIMIT)
@@ -847,7 +883,7 @@ async def ask_grok(prompt: str, timeout: float = GROK_TIMEOUT, run: ModelRun | N
         # Read alongside, or a full pipe would block Grok
         errors = asyncio.create_task(proc.stderr.read())
         try:
-            answer = await asyncio.wait_for(_read_review(proc, run), timeout)
+            answer = await asyncio.wait_for(_read_review(proc, run, tools, used), timeout)
             run.status, run.error = "ok", None
             return answer
         except (TimeoutError, ReviewError) as e:

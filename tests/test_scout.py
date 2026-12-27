@@ -335,7 +335,7 @@ async def test_unexpected_errors_are_a_500_and_an_event(client, app, db):
     from src.api.routers.scout import get_scout
 
     class Broken:
-        async def research(self, *args):
+        async def research(self, *args, **kwargs):
             raise RuntimeError("bug")
     app.dependency_overrides[get_scout] = lambda: Broken()
     res = await client.post("/api/scout/research", json={"question": "Q?"})

@@ -2,6 +2,11 @@
 
 A sensitive question is answered offline instead: no search, no pages, only the local model
 answering from what it knows.
+
+A live question (/scout live) goes to Grok first, with its own web and X search
+(src/scout/grok.py), and only the question goes. Never a sensitive one, never one of a local-only
+project: may_ask_grok() decides, and it is the only way in. If Grok is off or gives no answer,
+the question gets the usual research, and the report says why.
 """
 import re
 import time
@@ -10,6 +15,7 @@ from dataclasses import dataclass
 
 from src.gpu_broker import INTERACTIVE
 from src.llm import ProviderError, RoutedModel
+from src.scout.grok import GrokTier, GrokUnavailable
 from src.scout.web import SearchError, clean, fetch_pages, search
 
 # Projects whose questions are summarized only by this machine's model (private, paid products).
@@ -54,6 +60,17 @@ class Report:
     fallback_reason: str | None = None  # why an earlier provider gave no answer
 
 
+def may_ask_grok(project_key: str | None, sensitive: bool) -> str | None:
+    """None if a live question may go to Grok, an outside model; else why not. The master plan:
+    no private data to outside models. So never a private question, and never one of a project
+    whose questions only this PC's model may read."""
+    if sensitive:
+        return "a private question never goes to Grok"
+    if (project_key or "").upper() in LOCAL_ONLY_KEYS:
+        return f"questions of {project_key.upper()} never go to Grok"
+    return None
+
+
 def _fenced(text: str) -> str:
     """Page text that cannot open or close a page block of its own."""
     return re.sub(r"(?i)<(/?)page", r"<\1 page", text)
@@ -76,10 +93,12 @@ def provider_deadline(provider) -> float:
 
 
 class Scout:
-    def __init__(self, searxng_url: str, providers: dict, transport=None, resolver=None):
-        """providers maps "nvidia" and "local" to a RoutedModel. transport and resolver are for
-        tests."""
+    def __init__(self, searxng_url: str, providers: dict, transport=None, resolver=None,
+                 grok: GrokTier | None = None):
+        """providers maps "nvidia" and "local" to a RoutedModel. transport, resolver and grok are
+        for tests."""
         self.searxng_url, self.providers = searxng_url, providers
+        self.grok = grok or GrokTier()
         self.transport = transport
         self.fetch_options = {"resolver": resolver} if resolver else {}
 
@@ -92,31 +111,50 @@ class Scout:
                                  gpu_wait=LOCAL_GPU_WAIT_SECONDS)})
 
     async def research(self, question: str, project_key: str | None = None,
-                       sensitive: bool = False, project_id: uuid.UUID | None = None) -> Report:
-        """project_id is only for the log of model calls."""
+                       sensitive: bool = False, project_id: uuid.UUID | None = None,
+                       live: bool = False) -> Report:
+        """project_id is only for the log of model calls. live: Grok first (a private question
+        is still answered offline: private wins)."""
         started = time.monotonic()
         if sensitive:
             # Offline: the question goes nowhere but the local model
             return await self._answer(OFFLINE_SYSTEM_PROMPT, f"Question: {question}", pages=[],
                                       private=True, offline=True, project_id=project_id,
                                       started=started)
+        earlier = []  # why Grok gave no answer
+        if live:
+            if (refused := may_ask_grok(project_key, sensitive)) is not None:
+                earlier.append(f"grok: {refused}")
+            else:
+                try:
+                    found = await self.grok.ask(question, sensitive=False, project_id=project_id)
+                except GrokUnavailable as e:
+                    earlier.append(f"grok: {e}")
+                else:
+                    return Report(answer=clean(found.answer)[:MAX_ANSWER_CHARS],
+                                  sources=found.sources, provider_used="grok", model=found.model)
+        def failed(reason: str) -> ScoutError:
+            return ScoutError("; ".join([*earlier, reason]))
         try:
             results = await search(self.searxng_url, question, self.transport)
         except SearchError as e:
-            raise ScoutError(str(e)) from None
+            raise failed(str(e)) from None
         if not results:
-            raise ScoutError("the search found nothing")
+            raise failed("the search found nothing")
         pages = await fetch_pages(results, self.transport, **self.fetch_options)
         if not pages:
-            raise ScoutError("none of the search results could be read")
+            raise failed("none of the search results could be read")
         return await self._answer(SYSTEM_PROMPT, prompt(question, pages), pages,
                                   private=(project_key or "").upper() in LOCAL_ONLY_KEYS,
-                                  offline=False, project_id=project_id, started=started)
+                                  offline=False, project_id=project_id, started=started,
+                                  earlier=earlier)
 
     async def _answer(self, system: str, user: str, pages, private: bool, offline: bool,
-                      project_id: uuid.UUID | None, started: float) -> Report:
-        """Private questions go only to the local model, never to NVIDIA."""
-        errors = []
+                      project_id: uuid.UUID | None, started: float,
+                      earlier: list[str] = ()) -> Report:
+        """Private questions go only to the local model, never to NVIDIA. earlier: why a tier
+        before these gave no answer."""
+        errors = list(earlier)
         for name in ["local"] if private else ["nvidia", "local"]:
             provider = self.providers[name]
             # The local model's wait for the GPU: what the research's time still allows

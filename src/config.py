@@ -87,6 +87,11 @@ class Settings(BaseSettings):
     # The key to Hermes (infra/hermes), the same as in its own .env. Without it, Austin can't ask it
     hermes_api_key: str = ""
     scout_searxng_url: str = "http://127.0.0.1:8890"
+    # Scout's Grok tier (src/scout/grok.py): /scout live asks Grok Build, with its web and X
+    # search, on the Grok login of the user the API runs as. At most this many a day; false or 0:
+    # live questions get the usual web search
+    scout_grok: bool = True
+    scout_grok_per_day: int = Field(20, ge=0)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing

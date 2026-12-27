@@ -45,7 +45,7 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
 
     started = time.monotonic()
     # The question itself stays out of events: it may be sensitive
-    details = {"project": data.project, "sensitive": data.sensitive}
+    details = {"project": data.project, "sensitive": data.sensitive, "live": data.live}
     async def failed(reason: str):
         await emit("scout.research.failed", "api", module="scout", project_id=project_id,
                    actor=actor[:50], status="error",
@@ -53,7 +53,8 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
                    payload={**details, "error": reason[:500]})
 
     try:
-        report = await scout.research(data.question, data.project, data.sensitive, project_id)
+        report = await scout.research(data.question, data.project, data.sensitive, project_id,
+                                      live=data.live)
         latency_ms = int((time.monotonic() - started) * 1000)
         row = ScoutReport(question=data.question, project_id=project_id,
                           sensitive=data.sensitive, provider_used=report.provider_used,
@@ -76,7 +77,8 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
                         "model": report.model, "offline": report.offline,
                         "sources": len(report.sources), "fallback_reason": report.fallback_reason})
     return ScoutResearchResponse(id=row.id, answer=row.answer, sources=row.sources,
-                                 provider_used=row.provider_used, offline=report.offline)
+                                 provider_used=row.provider_used, offline=report.offline,
+                                 fallback_reason=report.fallback_reason)
 
 
 # How much of an answer the Scout page's list shows

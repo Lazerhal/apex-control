@@ -178,6 +178,17 @@ _SCOUT = re.compile(
     r"(?:(?P<private>privately\s+|offline\s+)?(?:research|look\s+up|search\s+(?:the\s+web\s+)?for|"
     r"find\s+out|scout)(?P<private2>\s+privately|\s+offline)?)\s+(?:about\s+)?(?P<rest>.+)",
     re.IGNORECASE)
+# Live research through Grok (src/scout/grok.py), with its web and X search. "privately" or
+# "offline" wins: such a question is answered offline and never goes to Grok
+_SCOUT_LIVE = re.compile(
+    r"(?P<private>privately\s+|offline\s+)?"
+    r"(?:search\s+(?:on\s+)?(?:x|twitter)\s+(?:for|about)|ask\s+grok(?:\s+about)?|"
+    r"(?:research|look\s+up|search(?:\s+for)?)\s+live(?:\s+on\s+the\s+web)?(?:\s+for)?|"
+    r"live\s+(?:search|research)(?:\s+for|\s+on)?)\s+(?:about\s+)?(?P<rest>.+)",
+    re.IGNORECASE)
+# The whole sentence is the question here
+_ON_X = re.compile(r"what(?:'s|\s+is|\s+are)\s+(?:people\s+)?(?:on\s+)?(?:x|twitter)\s+saying\s+"
+                   r"about\s+.+", re.IGNORECASE)
 _MODE = re.compile(
     r"(?:switch|change|set|put|move|go|turn)\s+(?:the\s+)?(?:pc|machine|computer|it)?\s*(?:over\s+)?"
     r"(?:in)?to\s+(?P<mode>normal|quiet(?:\s+build)?|covert(?:\s+sleep)?|high(?:\s+performance)?|"
@@ -311,6 +322,11 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
         rest = m.group("rest").strip(" ,.:;-–—\"'")
         if rest:
             return Understood(ASK, "/idea " + _idea_text(rest))
+    if m := _SCOUT_LIVE.fullmatch(said):
+        if rest := m.group("rest").strip():
+            return Understood(ASK, f"/scout {'private' if m.group('private') else 'live'} {rest}")
+    if _ON_X.fullmatch(said):
+        return Understood(ASK, f"/scout live {said.strip()}")
     if m := _SCOUT.fullmatch(said):
         rest = m.group("rest").strip()
         # "Look up my inbox" is the inbox, not web research

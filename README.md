@@ -31,10 +31,10 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 
 ## Scout
 
-`POST /api/scout/research` with `{"question", "project"?, "sensitive"?}` searches SearXNG
+`POST /api/scout/research` with `{"question", "project"?, "sensitive"?, "live"?}` searches SearXNG
 (`infra/searxng` on `127.0.0.1:8890`, see its README), reads the top 5 pages (text only, at most
 2 MB each, public addresses only), and has a model answer with numbered sources. It returns
-`{id, answer, sources, provider_used, offline}`, stores the report in `scout_reports`, and records
+`{id, answer, sources, provider_used, offline, fallback_reason}`, stores the report in `scout_reports`, and records
 `scout.research.completed` or `scout.research.failed` events (module `scout`, without the
 question). Same auth as the other endpoints.
 
@@ -45,13 +45,15 @@ Models, both through the model router (below): `nvidia` (Nemotron, hosted by NVI
   from what it knows, with no sources, and the reply says so (`offline: true`).
 - Projects VLF and BAT still search the web, but only `local` summarizes: never `nvidia`.
 - Anything else tries `nvidia` first and falls back to `local` on an error or rate limit.
+- `live: true` asks Grok first (the Grok tier, below), then falls back to the above.
 
 Scout needs `LITELLM_APEX_KEY` in APEX's `.env`. `SCOUT_SEARXNG_URL` is optional.
 
 Page text is untrusted data. The model gets no tools, and its answer is only stored and shown.
 
-In Telegram, Austin takes `/scout <question>` and `/scout private <question>` (offline, marked
-"Offline answer, no sources") and replies with the answer and up to 5 source links, split into
+In Telegram, Austin takes `/scout <question>`, `/scout private <question>` (offline, marked
+"Offline answer, no sources") and `/scout live <question>` (the Grok tier; "private" among the first
+words wins, in either order) and replies with the answer and up to 5 source links, split into
 several messages when long.
 
 The dashboard's Scout page lists the stored reports (`GET /api/scout/reports?project=&limit=`,
@@ -60,6 +62,45 @@ numbered as the answer cites them and only http(s) ones linked) and asks new que
 same `POST /api/scout/research`. A private question is hidden on the page until shown. Research can
 outlast the tunnel's wait; the page then says so and checks the list every 15 seconds for the
 stored report.
+
+### Scout's Grok tier (live web and X)
+
+    /scout live what are people on X saying about the Tormach 1100MX?   # in Telegram
+    .venv/bin/python -m src.scout.grok "what is new in Grok 5?"         # one question, to check it
+
+A live question goes to Grok Build, which answers with its own live web search and X search, with
+numbered sources (`provider_used: "grok"`). Plain language works too: "search X for ...", "ask Grok
+about ...", "research live ...", "what are people on X saying about ...". On the Scout page, tick
+Live. It runs on the Grok login and sandbox of the Grok review (below) and is logged in model_runs
+as `scout.grok`.
+
+What goes to Grok, and what never does (the master plan: no private code or business data to
+outside models):
+
+- Only the question, in Scout's own fixed prompt: no pages, files, project data or memory. Anything
+  shaped like a key or token in it becomes `[redacted]` (`src/grok_guard.py`), and every @ becomes
+  ＠, since Grok would attach the file an @path names (Grok is told that ＠ is an X handle's @).
+- Never a private question: `/scout private`, `sensitive: true` and "privately ..." are answered
+  offline by the local model even when also asked live. `may_ask_grok()` in `src/scout/pipeline.py`
+  is the only way to Grok, and the tier itself refuses a private question as well.
+- Never a question of VLF or BAT (the local-only projects): they get the usual research, summarized
+  on this PC, and the report says why.
+- Grok keeps only its search tools (`SEARCH_TOOLS` in `src/scout/grok.py`). Every tool that reads
+  files, runs commands or fetches a page from this PC (`web_fetch` above all, which could reach the
+  dashboard or LiteLLM on this network) is taken away by name. If Grok starts with any other tool,
+  any MCP server, or calls a tool it didn't report, it is stopped.
+
+`SCOUT_GROK=false` turns the tier off; `SCOUT_GROK_PER_DAY` (default 20; 0 turns it off too) caps
+live questions a day, counted from model_runs since midnight in `APEX_TIMEZONE`, apart from the
+reviews' limit. Off, past the cap, or when Grok fails (not installed, signed out, more than 150
+seconds, a tool it may not have), the question gets the usual web research and the reply starts
+"Grok was not used (why)". Restart the API after a change in `.env`.
+
+First run on the PC: `.venv/bin/python -m src.scout.grok "a public question"` from the live
+folder, as the user the API runs as. It prints the answer, the sources and the tools Grok used.
+If it says Grok started with or called a tool it may not have, that is a tool name this version of
+Grok uses: the name is in the message, and it goes in `SEARCH_TOOLS` only if it is a search on
+xAI's side.
 
 ## Reuse registry and the Reuse page
 

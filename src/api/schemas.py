@@ -637,6 +637,9 @@ class ScoutResearchRequest(RequestModel):
     project: Optional[ProjectKeyRef] = None
     # True answers offline: no web search, only the local model, no sources
     sensitive: bool = False
+    # True asks Grok first, with its live web and X search (src/scout/grok.py). Only the question
+    # goes; never with sensitive (which wins) or for a local-only project
+    live: bool = False
 
     @field_validator("question")
     @classmethod
@@ -656,6 +659,8 @@ class ScoutResearchResponse(BaseModel):
     provider_used: str
     # True: answered from the local model's own knowledge, with no search and no sources
     offline: bool
+    # Why an earlier tier gave no answer (Grok for a live question, NVIDIA), in Scout's own words
+    fallback_reason: Optional[str] = None
 
 class ScoutReportItem(BaseModel):
     """One stored Scout report on the Scout page's list: the answer cut to a preview. A

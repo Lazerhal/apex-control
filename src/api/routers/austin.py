@@ -135,7 +135,8 @@ Commands:
 lack), /task KEY (list its tasks), /task KEY <title> (add a task), /note KEY (list notes),
 /note KEY <text> (add a note), /idea <title> | <description>, /costs, /today (calendar),
 /inbox (email), /approvals, /brief (morning brief now), /forge status, /forge KEY <change to make
-in code>, /scout <question> (web research), /scout private <question> (offline), /mode (show),
+in code>, /scout <question> (web research), /scout private <question> (offline),
+/scout live <question> (live web and X search through Grok), /mode (show),
 /mode normal|quiet|covert|high, /pause [reason], /resume, /gpu, /gpu gaming [hours],
 /gpu using [hours], /gpu clear, /shutdown, /reboot, /ups, /new (new conversation)"""
 
