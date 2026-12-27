@@ -228,6 +228,15 @@ REQUEST_WORDS = re.compile(
     re.IGNORECASE)
 
 
+_PRIVATE_WORD = re.compile(r"(?i)\b(?:privately|offline)\b")
+
+
+def _without_private_words(text: str) -> str:
+    """The question without its "privately" or "offline", and the commas or brackets around it."""
+    text = re.sub(r"(?i)[\s,;:(\[-]*\b(?:privately|offline)\b[)\]]*", " ", text)
+    return " ".join(text.split()).strip(" ,;:")
+
+
 def _topic(rest: str) -> str:
     """The question as /scout must read it: /scout takes a first word of "private" or "live" as
     its mode, so "live music" or "private equity" as the topic gets "about" in front."""
@@ -331,12 +340,13 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
         if rest:
             return Understood(ASK, "/idea " + _idea_text(rest))
     if m := _SCOUT_LIVE.fullmatch(said):
-        if rest := m.group("rest").strip():
-            private = m.group("private") or m.group("private2")
+        # "privately" or "offline" anywhere keeps it on this PC: never to Grok
+        private = bool(m.group("private") or m.group("private2") or _PRIVATE_WORD.search(said))
+        if rest := _without_private_words(m.group("rest")) if private else m.group("rest").strip():
             return Understood(ASK, f"/scout {'private' if private else 'live'} {_topic(rest)}")
     if m := _ON_X.fullmatch(said):
-        if m.group("private"):
-            return Understood(ASK, f"/scout private {said[:m.start('private')].strip()}")
+        if m.group("private") or _PRIVATE_WORD.search(said):
+            return Understood(ASK, f"/scout private {_without_private_words(said)}")
         return Understood(ASK, f"/scout live {said.strip()}")
     if m := _SCOUT.fullmatch(said):
         rest = m.group("rest").strip()
