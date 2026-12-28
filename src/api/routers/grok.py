@@ -19,7 +19,7 @@ from src.config import get_settings
 from src.db.models import GrokLesson
 from src.db.session import get_db
 from src.grok_auto_review import reviews_today_in
-from src.grok_rules import LESSON_STATUSES, MAX_ABOUT, MAX_DECIDED, MAX_LESSON
+from src.grok_rules import LESSON_STATUSES, MAX_ABOUT, MAX_DECIDED, MAX_LESSON, MAX_LESSON_ID
 
 router = APIRouter(prefix="/api/grok", tags=["grok"])
 
@@ -66,7 +66,7 @@ class Decision(BaseModel):
 
 class Decisions(Decision):
     # Each a lesson's id, as the database's integer column holds it
-    ids: list[Annotated[int, Field(ge=1, le=2**31 - 1)]] = Field(min_length=1, max_length=MAX_DECIDED)
+    ids: list[Annotated[int, Field(ge=1, le=MAX_LESSON_ID)]] = Field(min_length=1, max_length=MAX_DECIDED)
 
 
 class DecidedOut(BaseModel):

@@ -829,12 +829,19 @@ def test_every_approved_lesson_goes_by_default():
     assert "250. Check 249" in text and "1. Check 0 " in text and "- Not a bug" in text
 
 
-def test_the_limits_come_from_the_settings(monkeypatch):
+def test_the_limits_come_from_the_settings(monkeypatch, caplog):
     from src.config import Settings
     settings = Settings(**SETTINGS_BASE, grok_review_lessons=5, grok_review_lessons_chars=1_000)
     monkeypatch.setattr(grok_review, "get_settings", lambda: settings)
     assert grok_review.lesson_limits() == (5, 1_000)
     assert len(grok_review.pick_lessons([f"Check {n}" for n in range(9)])) == 5
+
+    def invalid():
+        Settings(**SETTINGS_BASE, grok_review_lessons=5_000)
+    monkeypatch.setattr(grok_review, "get_settings", invalid)
+    with caplog.at_level("WARNING", logger=grok_review.logger.name):
+        assert grok_review.lesson_limits() == (grok_review.MAX_LESSONS, grok_review.MAX_LESSONS_TEXT)
+    assert "not valid (grok_review_lessons)" in caplog.text and "5000" not in caplog.text
 
     def broken():
         raise RuntimeError("no settings")
@@ -874,6 +881,10 @@ def test_the_comment_says_when_lessons_were_left_out():
                                         false_alarms=1, lessons_had=5, false_alarms_had=2)
     assert "3 learned checks, the newest of 5 approved (GROK_REVIEW_LESSONS" in comment
     assert "1 earlier false alarm, the newest of 2." in comment
+    comment = grok_review.build_comment("No problems found.", "a" * 40, [], lessons_had=4,
+                                        false_alarms_had=1)  # GROK_REVIEW_LESSONS=0
+    assert "made none of this repo's 4 approved learned checks (GROK_REVIEW_LESSONS" in comment
+    assert "told of none of the 1 earlier false alarm." in comment
     comment = grok_review.build_comment("No problems found.", "a" * 40, [], lessons=3, lessons_had=3)
     assert "3 learned checks. " in comment and "newest of" not in comment
 

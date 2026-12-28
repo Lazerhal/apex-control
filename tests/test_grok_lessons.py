@@ -4,6 +4,7 @@ import json
 import re
 from contextlib import asynccontextmanager
 
+import httpx
 import pytest
 
 from src import grok_lessons as gl
@@ -138,6 +139,7 @@ async def test_decide_many(session):
     (["L5", "to", "L7", "L6", "L1"], [5, 6, 7, 1]),
     (["L5", "-", "L6"], [5, 6]),
     (["L1-L100"], list(range(1, 101))),
+    (["L2147483647"], [2_147_483_647]),
 ])
 def test_lesson_numbers(words, ids):
     assert lesson_ids(words) == ids
@@ -148,7 +150,8 @@ def test_lesson_numbers(words, ids):
     (["L2", "x"], "'x' is not a lesson number"),
     (["L2", "to"], "'to' is not a lesson number"),
     (["L2-L5-L7"], "not a lesson number"),
-    (["L1234567890"], "not a lesson number"),
+    (["L12345678901"], "not a lesson number"),
+    (["L2147483648"], "There is no lesson L2147483648"),
     (["L1-L101"], "At most 100 lessons at once: L1 to L101 is 101"),
     (["L1-L60", "L61-L120"], "At most 100 lessons at once"),
     (["L0"], "no lesson L0"),
@@ -515,10 +518,26 @@ async def test_austin(bot, no_github, client):  # noqa: F811
     reply = await send(bot, "/grok ok L2 nope")
     assert reply.startswith("'nope' is not a lesson number") and "/grok ok L2-L9" in reply
     assert "At most 100 lessons" in await send(bot, "/grok ok L1-L1000")
+    assert await send(bot, "/grok ok L2147483647") == "No such lesson: L2147483647."
     assert "Edited messages" in await send(bot, "/grok remove Lazerhal/voltforge", edited=True)
     assert await send(bot, "/grok remove Lazerhal/voltforge") == (
         "Grok no longer reviews Lazerhal/VoltForge. Its lessons are kept.")
     assert await send(bot, "/grok what") == bot.GROK_USAGE
+
+
+async def test_a_lost_decision_says_sending_again_is_safe(bot, monkeypatch):  # noqa: F811
+    class Down:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *args, **kwargs):
+            raise OSError("timed out")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: Down())
+    reply = await send(bot, "/grok ok L2 L3")
+    assert reply == "Could not reach the APEX API." + bot.DECIDE_AGAIN and "/approvals" not in reply
 
 
 def test_a_big_decision_lists_numbers_only(bot):  # noqa: F811

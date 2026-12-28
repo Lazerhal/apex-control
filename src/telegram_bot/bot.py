@@ -1078,6 +1078,8 @@ GROK_USAGE = (
     "/grok lesson <owner/name or all> <check> — add your own lesson, used at once\n"
     "/grok wrong <owner/name or all> <what> — something Grok got wrong, not to report again")
 LESSONS_FETCHED = 200
+# A decision sent twice changes nothing more: a lesson that has it is left as it was
+DECIDE_AGAIN = " Sending it again is safe; /grok lessons all shows what each lesson is now."
 DECIDED_SHOWN = 10  # a decision on more lessons lists their numbers, not their words
 GROK_DECIDE_USAGE = (f"Approve with /grok ok L2, several with /grok ok L2 L3 L5 or a range with "
                      f"/grok ok L2-L9 (at most {MAX_DECIDED} at once). Reject the same way with /grok no.")
@@ -1198,7 +1200,7 @@ async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply = f"{e}\n{GROK_DECIDE_USAGE}"
             else:
                 results = await api_json("POST", "/api/grok/lessons/decide", "decide on the lessons",
-                                         owner=True,
+                                         owner=True, check_first=DECIDE_AGAIN,
                                          json={"ids": ids,
                                                "status": "approved" if action == "ok" else "rejected"})
                 reply = decided_text(results, "approved" if action == "ok" else "rejected")
@@ -1349,7 +1351,8 @@ class ApiProblem(Exception):
     """The API did not do what was asked; the text is for the owner."""
 
 
-async def api_json(method: str, path: str, what: str, owner: bool = False, **kwargs):
+async def api_json(method: str, path: str, what: str, owner: bool = False,
+                   check_first: str | None = None, **kwargs):
     """The API's answer as data. `what` says in the error what did not work: "add the note".
     owner: the call passes on a message from the owner (an approval decision), so it says who
     sent it; only owner_only handlers may set it."""
@@ -1360,9 +1363,11 @@ async def api_json(method: str, path: str, what: str, owner: bool = False, **kwa
                          "Use the dashboard, or add the key and restart the API and the bot.")
     headers = ({"X-Bot-Auth": settings.apex_owner_bot_key, "X-Telegram-User": str(OWNER_ID)}
                if owner else _api_headers())
-    # It may have been stored all the same
-    check_first = ("" if method != "POST" else " Check /approvals before sending it again." if owner
-                   else " Check whether it was added before sending it again.")
+    # It may have been stored all the same. check_first: what to say instead, for a POST
+    # that is safe to send again or is checked some other way
+    if check_first is None:
+        check_first = ("" if method != "POST" else " Check /approvals before sending it again." if owner
+                       else " Check whether it was added before sending it again.")
     try:
         async with httpx.AsyncClient() as client:
             res = await client.request(method, f"{API_URL}{path}", headers=headers,

@@ -34,8 +34,9 @@ def lesson_key(text: str) -> str:
 
 # /grok ok and /grok no, and the command line's ok and no, take this many lessons at most at once
 MAX_DECIDED = 100
-LESSON_REF = re.compile(r"[Ll]?-?(\d{1,9})")
-LESSON_RANGE = re.compile(r"[Ll]?-?(\d{1,9})(?:-|–|\.\.)[Ll]?-?(\d{1,9})")
+LESSON_REF = re.compile(r"[Ll]?-?(\d{1,10})")
+LESSON_RANGE = re.compile(r"[Ll]?-?(\d{1,10})(?:-|–|\.\.)[Ll]?-?(\d{1,10})")
+MAX_LESSON_ID = 2**31 - 1  # the database's integer id
 
 
 class LessonRefProblem(ValueError):
@@ -52,6 +53,8 @@ def lesson_ids(words: list[str]) -> list[int]:
 
     def take(first: int, last: int) -> None:
         low, high = min(first, last), max(first, last)
+        if high > MAX_LESSON_ID:
+            raise LessonRefProblem(f"There is no lesson L{high}.")
         if high - low + 1 > MAX_DECIDED:
             raise LessonRefProblem(f"At most {MAX_DECIDED} lessons at once: L{low} to L{high} "
                                    f"is {high - low + 1}.")

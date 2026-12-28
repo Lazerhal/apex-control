@@ -48,6 +48,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -551,6 +552,11 @@ def lesson_limits() -> tuple[int, int]:
     try:
         settings = get_settings()
         return settings.grok_review_lessons, settings.grok_review_lessons_chars
+    except ValidationError as e:  # a setting out of its bounds: say which, never its value
+        fields = ", ".join(sorted({str(error["loc"][0]) for error in e.errors() if error.get("loc")}))
+        logger.warning("APEX's settings are not valid (%s): Grok's lessons use the default limits",
+                       fields or "unknown")
+        return MAX_LESSONS, MAX_LESSONS_TEXT
     except Exception as e:  # no settings here: the defaults
         logger.debug("Grok's lesson limits: the defaults (%s)", type(e).__name__)
         return MAX_LESSONS, MAX_LESSONS_TEXT
@@ -947,10 +953,17 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
         note += f" It also made this repo's {lessons} learned check{'s' if lessons > 1 else ''}"
         note += (f", the newest of {lessons_had} approved (GROK_REVIEW_LESSONS and "
                  f"GROK_REVIEW_LESSONS_CHARS)." if lessons_had > lessons else ".")
+    elif lessons_had:
+        note += (f" It made none of this repo's {lessons_had} approved learned "
+                 f"check{'s' if lessons_had > 1 else ''} (GROK_REVIEW_LESSONS and "
+                 f"GROK_REVIEW_LESSONS_CHARS).")
     if false_alarms:
         note += (f" It was told of {false_alarms} earlier false alarm"
                  f"{'s' if false_alarms > 1 else ''}")
         note += f", the newest of {false_alarms_had}." if false_alarms_had > false_alarms else "."
+    elif false_alarms_had:
+        note += (f" It was told of none of the {false_alarms_had} earlier false alarm"
+                 f"{'s' if false_alarms_had > 1 else ''}.")
     parts = [f"### Grok review of {commit[:7]}",
              f"_Automated second opinion from Grok Build, which saw {saw}.{note} It can be wrong, "
              "and does not approve or block anything._"]
