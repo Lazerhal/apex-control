@@ -285,7 +285,7 @@ describe('checkProblem', () => {
 
   test('a check that did not finish warns above the list', () => {
     for (const result of ['failed', 'missed', 'interrupted']) {
-      assert.match(problem({ last_result: result }), /New or changed findings may be missing below\.$/);
+      assert.match(problem({ last_result: result }), /findings may be missing/);
     }
     assert.match(problem({ last_result: 'failed' }), /^The last check failed 2:20 PM/);
   });

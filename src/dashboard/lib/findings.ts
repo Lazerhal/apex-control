@@ -297,8 +297,12 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
 
 // The line to show above a list of findings when the latest check did not finish, so findings
 // that may be missing or out of date never read as up to date. null when the check is fine.
+// While a run is going the scheduler holds only "running", not how the one before went: a run
+// takes seconds, and if it fails the warning is back once it ends.
 export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
   if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
   if (!['failed', 'missed', 'interrupted'].includes(check.last_result ?? '')) return null;
-  return `${checkLines(check, now, timeZone)[0]} New or changed findings may be missing below.`;
+  const line = checkLines(check, now, timeZone)[0];
+  // A failed run's line already says findings may be missing
+  return check.last_result === 'failed' ? line : `${line} New or changed findings may be missing.`;
 }
