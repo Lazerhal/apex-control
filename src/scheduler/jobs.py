@@ -111,6 +111,11 @@ async def ledger_income() -> None:
     raise_if_failed(await sync_all())
 
 
+async def claude_tokens() -> None:
+    from src.ledger.claude_tokens import run_job
+    await run_job()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -214,6 +219,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A first read of a busy account pages through a year of records
         run=ledger_income, timeout_seconds=900, module="ledger", quiet=True),
+    JobSpec(
+        id="claude-tokens", name="Claude Code tokens",
+        description="Reads what Claude Code's session logs gained since the last run: tokens per "
+                    "project, session and day for the Costs page and /costs (never the prompts "
+                    "or code). Off when CLAUDE_USAGE_LOGS is off.",
+        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
+        # The first run reads every log there is
+        run=claude_tokens, timeout_seconds=900, module="ledger", quiet=True),
     JobSpec(
         id="findings-ingest", name="Findings from Sentry and Plausible",
         description="Turns Sentry errors of the last 24 hours and Plausible's week-on-week "

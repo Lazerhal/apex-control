@@ -221,6 +221,15 @@ class Settings(BaseSettings):
     # Which project each Gumroad product belongs to, as product_id=KEY pairs, comma separated.
     # A product not listed counts as shared income
     ledger_gumroad_products: str = ""
+    # Claude Code's token use (src/ledger/claude_tokens.py), from two sources. Its session logs:
+    # the folders they are in, comma separated. Empty: ~/.claude/projects,
+    # ~/.config/claude/projects and CLAUDE_CONFIG_DIR's projects folder, those that exist.
+    # "off": the logs are not read
+    claude_usage_logs: str = ""
+    # Its OpenTelemetry metrics: the key every Claude Code launch on this PC sends them with
+    # (OTEL_EXPORTER_OTLP_HEADERS), a key of its own. It opens only the metrics route. Empty:
+    # the route is off and nothing is taken in
+    apex_claude_otel_key: str = ""
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True
@@ -247,7 +256,8 @@ class Settings(BaseSettings):
             raise ValueError(f"JWT_SECRET_KEY must be set to at least {MIN_SECRET_LENGTH} characters")
         return value
 
-    @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key")
+    @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key",
+                     "apex_claude_otel_key")
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
@@ -281,6 +291,17 @@ class Settings(BaseSettings):
                   if name != "apex_morpheus_key"}
         if key and key in others:
             raise ValueError("APEX_MORPHEUS_KEY must be a new key of its own, not another setting's")
+        return self
+
+    @model_validator(mode="after")
+    def claude_otel_key_is_its_own(self):
+        """Every Claude Code launch holds this key, so it must open nothing else."""
+        key = self.apex_claude_otel_key.strip()
+        others = {str(getattr(self, name)).strip() for name in type(self).model_fields
+                  if name != "apex_claude_otel_key"}
+        if key and key in others:
+            raise ValueError("APEX_CLAUDE_OTEL_KEY must be a new key of its own, not another "
+                             "setting's")
         return self
 
     @field_validator("morpheus_url")

@@ -14,6 +14,7 @@ from src.approval_rules import LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_O
 from src.grok_rules import LEARN_KINDS as GROK_LEARN_KINDS, LESSON_KINDS as GROK_LESSON_KINDS, LESSON_SOURCES as GROK_LESSON_SOURCES, LESSON_STATUSES as GROK_LESSON_STATUSES, MAX_ABOUT as GROK_MAX_ABOUT, MAX_LESSON as GROK_MAX_LESSON, REPO_PATTERN as GROK_REPO_PATTERN
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN, sql_list
 from src.ledger.rules import KINDS as INCOME_KINDS, SOURCES as INCOME_SOURCES
+from src.ledger.rules import CLAUDE_ORIGINS, CLAUDE_TOKEN_KINDS
 from src.ledger.rules import (
     BILLING as LEDGER_BILLING, CRITICALITY as LEDGER_CRITICALITY,
     DEPENDENCY_STATUSES as LEDGER_DEPENDENCY_STATUSES, VENDOR_CATEGORIES as LEDGER_CATEGORIES,
@@ -800,6 +801,75 @@ class IncomeSource(Base):
 
     __table_args__ = (
         CheckConstraint(f"source IN {sql_list(INCOME_SOURCES)}", name="ck_income_sources_source"),
+    )
+
+
+class ClaudeLogFile(Base):
+    """How far Ledger has read one of Claude Code's session log files (src/ledger/claude_tokens.py),
+    so each run reads only what was added since."""
+    __tablename__ = "claude_log_files"
+
+    path = Column(Text, primary_key=True)
+    inode = Column(BigInteger, nullable=False)
+    # Bytes read, through the last whole line
+    read_to = Column(BigInteger, nullable=False)
+    scanned_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ClaudeLogMessage(Base):
+    """One answer from the API in a Claude Code session log: its model and tokens, never what was
+    asked or answered. A response written on several lines is one row (its key)."""
+    __tablename__ = "claude_log_messages"
+
+    id = Column(BigInteger, Identity(), primary_key=True)
+    # The message's id and the request's id, as ccusage tells copies of one answer apart
+    key = Column(String(250), nullable=False, unique=True)
+    session_id = Column(String(100), nullable=False)
+    # None: a folder no live project's checkout holds
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    origin = Column(String(10), nullable=False)
+    # How Claude Code was started, as its log says (cli, sdk-cli, ...)
+    entrypoint = Column(String(20))
+    model = Column(String(100), nullable=False)
+    at = Column(DateTime(timezone=True), nullable=False)
+    input_tokens = Column(BigInteger, nullable=False, server_default="0")
+    output_tokens = Column(BigInteger, nullable=False, server_default="0")
+    cache_read_tokens = Column(BigInteger, nullable=False, server_default="0")
+    cache_creation_tokens = Column(BigInteger, nullable=False, server_default="0")
+
+    __table_args__ = (
+        CheckConstraint(f"origin IN {sql_list(CLAUDE_ORIGINS)}", name="ck_claude_log_messages_origin"),
+        Index("idx_claude_log_messages_at", "at"),
+        Index("idx_claude_log_messages_session", "session_id"),
+    )
+
+
+class ClaudeOtelPoint(Base):
+    """Tokens Claude Code reported over OpenTelemetry for one interval (claude_code.token.usage),
+    for one session, model and kind of token. Only these numbers are kept."""
+    __tablename__ = "claude_otel_points"
+
+    id = Column(BigInteger, Identity(), primary_key=True)
+    session_id = Column(String(100), nullable=False)  # "" when the launch sends none
+    model = Column(String(100), nullable=False)
+    kind = Column(String(15), nullable=False)
+    # What the launch said it is, if it said (OTEL_RESOURCE_ATTRIBUTES apex.origin, apex.project)
+    origin = Column(String(20))
+    project_key = Column(String(5))
+    start_ns = Column(BigInteger, nullable=False)
+    time_ns = Column(BigInteger, nullable=False)
+    at = Column(DateTime(timezone=True), nullable=False)
+    # Tokens in this interval. For a cumulative series, its own total minus the one before
+    tokens = Column(BigInteger, nullable=False)
+    # A cumulative series' total as sent; None for a delta point
+    total = Column(BigInteger)
+    received_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(f"kind IN {sql_list(CLAUDE_TOKEN_KINDS)}", name="ck_claude_otel_points_kind"),
+        UniqueConstraint("session_id", "model", "kind", "start_ns", "time_ns",
+                         name="uq_claude_otel_points_point"),
+        Index("idx_claude_otel_points_at", "at"),
     )
 
 

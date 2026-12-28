@@ -3,9 +3,11 @@
     .venv/bin/python -m src.ledger check   # reads the last 7 days of each account, saves nothing
     .venv/bin/python -m src.ledger sync    # what the hourly job does, now
     .venv/bin/python -m src.ledger seed    # adds the vendors APEX knows to the register
+    .venv/bin/python -m src.ledger tokens  # reads Claude Code's session logs now, as the job does
 
 check and sync only read from Stripe and Gumroad, and neither prints a key. seed only adds to
-the register (src/ledger/seed.py) and calls nothing outside APEX.
+the register (src/ledger/seed.py) and calls nothing outside APEX. tokens reads only the token
+counts in Claude Code's logs on this PC (src/ledger/claude_tokens.py) and prints only counts.
 """
 import asyncio
 import sys
@@ -16,7 +18,7 @@ from src.ledger.read import ReadError
 from src.ledger.sync import accounts, new_client, note, sync_all
 
 CHECK_DAYS = 7
-USAGE = "Usage: python -m src.ledger check | sync | seed"
+USAGE = "Usage: python -m src.ledger check | sync | seed | tokens"
 
 
 async def check() -> int:
@@ -72,7 +74,22 @@ async def seed_register() -> int:
     return 0
 
 
-COMMANDS = {"check": check, "sync": sync, "seed": seed_register}
+async def tokens() -> int:
+    from src.ledger.claude_tokens import scan  # only here: the others never read the logs
+    result = await scan()
+    if not result.folders:
+        print("No Claude Code log folder: none of the usual ones exists, or CLAUDE_USAGE_LOGS "
+              "is off. Set CLAUDE_USAGE_LOGS to the folder (e.g. /home/<user>/.claude/projects)")
+        return 1
+    print("Read from: " + ", ".join(result.folders))
+    print(f"{result.files} log files, {result.files_read} with something new, "
+          f"{result.answers} answers read")
+    for error in result.errors:
+        print(f"Problem: {error}")
+    return 1 if result.errors else 0
+
+
+COMMANDS = {"check": check, "sync": sync, "seed": seed_register, "tokens": tokens}
 
 
 def main(argv: list[str]) -> int:

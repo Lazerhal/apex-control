@@ -75,3 +75,10 @@ CRITICALITY = ("critical", "important", "optional")
 
 # Who wrote a vendor's row: Hunter (the Costs page or the API), or `python -m src.ledger seed`
 VENDOR_SOURCES = ("hunter", "seed")
+
+# Claude Code's token use (src/ledger/claude_tokens.py). Which run a session log belongs to, by
+# its folder: the Forge worker's worktrees, interactive Forge worktrees, or anything else
+# (Hunter's own sessions, Remote Control and Duet; their entrypoint tells those apart)
+CLAUDE_ORIGINS = ("worker", "forge", "other")
+# The kinds of tokens, as both sources count them: input is what was not read from the cache
+CLAUDE_TOKEN_KINDS = ("input", "output", "cache_read", "cache_creation")

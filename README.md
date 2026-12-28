@@ -648,6 +648,63 @@ case) is left as it is, with its projects, and running it again adds nothing.
 .venv/bin/python -m src.ledger seed
 ```
 
+## Claude Code tokens (Ledger)
+
+Ledger counts the tokens (input, output, cache read, cache write) of every Claude Code run on the
+build node: Forge, the Forge worker, Remote Control, Duet and Hunter's own sessions. They show per
+project, kind of run, day, model and session on the Costs page (next to the model spend) and in
+`/costs`, from `GET /api/costs/claude-code?days=30`. Token counts only: never the prompts, the
+answers or the code.
+
+Two sources, read on this PC, each checking the other; either keeps working if the other breaks:
+
+- **Session logs** (`src/ledger/claude_tokens.py`): Claude Code writes a JSONL log per session
+  under `~/.claude/projects/` (subagents' logs too). The `claude-tokens` job reads what they
+  gained every 15 minutes, the way ccusage does, and keeps only each answer's ids, session,
+  model, time and token counts. An answer written on several lines, or copied into a resumed
+  session's log, counts once. They also cover sessions from before this was built: the first run
+  reads every log there is. `CLAUDE_USAGE_LOGS` names the folders, comma separated (empty: the
+  usual places that exist; `off`: not read). The scheduler runs in the API process, so the
+  usual places are the API user's home.
+- **Live metrics** (`src/ledger/claude_otel.py`): Claude Code's own OpenTelemetry metrics, sent
+  by every launch to `POST /api/claude-otel/v1/metrics` on this PC (OTLP over HTTP, JSON) with
+  `APEX_CLAUDE_OTEL_KEY` as a bearer key, a key of its own that opens only this route. Only
+  `claude_code.token.usage` is kept (session, model, kind of token, how many, when); every other
+  metric and attribute is dropped. Without the key set, no request matches it and nothing is taken in.
+
+A session's project is the live project whose checkout (`local_path`) it ran in, or whose key
+names its Forge worktree (`~/forge-worktrees/worker/APX-12`), or whose checkout a git worktree
+elsewhere belongs to. Its kind of run is `worker` (the Forge worker's worktrees), `forge`
+(interactive Forge worktrees) or `other`, with Claude Code's entrypoint beside it. A launch can
+label its own live metrics with `OTEL_RESOURCE_ATTRIBUTES=apex.origin=<name>,apex.project=<KEY>`;
+the Forge worker does (`apex.origin=worker`). The two sources are compared session by session:
+one that differs by more than 5% (and 5,000 tokens) is marked. Live runs a little higher,
+since Claude Code's small background calls are in its metrics but not its logs.
+
+By hand:
+
+```sh
+.venv/bin/python -m src.ledger tokens   # reads the logs now, as the job does; prints only counts
+```
+
+To send the live metrics, every Claude Code launch on the build node needs these in the `env`
+block of `~/.claude/settings.json` (the Forge worker reads that file too), with the key also in
+`.env` as `APEX_CLAUDE_OTEL_KEY`:
+
+```json
+"env": {
+  "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+  "OTEL_METRICS_EXPORTER": "otlp",
+  "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
+  "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:8001/api/claude-otel/v1/metrics",
+  "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer <APEX_CLAUDE_OTEL_KEY>",
+  "OTEL_METRIC_EXPORT_INTERVAL": "60000"
+}
+```
+
+Leave `OTEL_LOGS_EXPORTER`, `OTEL_LOG_USER_PROMPTS` and `OTEL_RESOURCE_ATTRIBUTES` out of it:
+APEX takes no logs or prompts, and a launch's own labels must not be overwritten.
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is
