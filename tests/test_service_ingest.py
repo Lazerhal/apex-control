@@ -589,8 +589,16 @@ def totals(users, sessions, views, rate):
             "rows": [{"metricValues": [{"value": str(v)} for v in (users, sessions, views, rate)]}]}
 
 
-def top(*rows):
-    return {"rows": [{"dimensionValues": [{"value": name}], "metricValues": [{"value": str(n)}]}
+def no_rows():
+    """A GA4 totals report for days with no data: its headers, no rows."""
+    return {"metricHeaders": [{"name": m, "type": "TYPE_INTEGER"} for m in ga4.TOTALS],
+            "kind": "analyticsData#runReport"}
+
+
+def top(metric, *rows):
+    return {"dimensionHeaders": [{"name": "pagePath"}],
+            "metricHeaders": [{"name": metric, "type": "TYPE_INTEGER"}],
+            "rows": [{"dimensionValues": [{"value": name}], "metricValues": [{"value": str(n)}]}
                      for name, n in rows]}
 
 
@@ -602,8 +610,8 @@ def every_scope():
 def test_ga4_read(monkeypatch):
     from src.integrations import google
     fake = FakeGA4([totals(240, 300, 900, 0.5432), totals(200, 300, 1000, 0.5),
-                    top(("/", 400), ("/reviews/trail-cameras\n", 120)),
-                    top(("Organic Search", 180), ("Direct", 90))])
+                    top("screenPageViews", ("/", 400), ("/reviews/trail-cameras\n", 120)),
+                    top("sessions", ("Organic Search", 180), ("Direct", 90))])
     seen = {}
 
     def fake_service(name, version, login, timeout=None):
@@ -631,9 +639,8 @@ def test_ga4_read(monkeypatch):
 
 def test_ga4_with_no_visits_needs_a_look_and_asks_nothing_more(monkeypatch):
     from src.integrations import google
-    for answer in ({"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rowCount": 0},
-                   totals(0, 0, 0, 0)):
-        fake = FakeGA4([answer, {}])
+    for answer in (no_rows(), {**no_rows(), "rows": []}, totals(0, 0, 0, 0)):
+        fake = FakeGA4([answer, no_rows()])
         monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
         found = ga4.read_sync(PROPERTY, creds=every_scope())
         assert found.health == "warn" and "no visits" in found.note
@@ -642,23 +649,27 @@ def test_ga4_with_no_visits_needs_a_look_and_asks_nothing_more(monkeypatch):
 
 def test_ga4_without_a_week_before_shows_no_change(monkeypatch):
     from src.integrations import google
-    fake = FakeGA4([totals(10, 12, 30, 0.4), {}, top(), top()])
+    fake = FakeGA4([totals(10, 12, 30, 0.4), no_rows(), top("screenPageViews"),
+                    top("sessions")])
     monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
     found = ga4.read_sync(PROPERTY, creds=every_scope())
     assert [f.value for f in found.facts] == ["10", "12", "30", "40.0%"]
 
 
-@pytest.mark.parametrize("answer", [{}, {"rowCount": 0}, {"metricHeaders": [], "rows": []}])
+@pytest.mark.parametrize("answer", [no_rows(), {**no_rows(), "rows": [], "rowCount": 0}])
 def test_ga4_totals_of_a_report_with_no_row_are_no_data(answer):
     assert ga4._totals(answer) is None
 
 
 @pytest.mark.parametrize("answer", [
+    # Grok's points on 2902533 and 040eef8: only a report of the metrics asked for is a week
+    # with no data
+    {}, {"rowCount": 0}, {"metricHeaders": "bad"}, {"metricHeaders": [], "rows": []},
     {"metricHeaders": [{"name": "activeUsers"}], "rows": [{"metricValues": [{"value": "1"}]}]},
     {"metricHeaders": [{"name": m} for m in ga4.TOTALS],
      "rows": [{"metricValues": [{"value": "x"}] * 4}]},
     {"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rows": ["nope"]},
-    {"rows": "nope"}, [], None,
+    {"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rows": "nope"}, [], None,
 ])
 def test_ga4_totals_in_another_shape_fail_the_read(answer):
     with pytest.raises(IngestError) as e:
@@ -666,10 +677,35 @@ def test_ga4_totals_in_another_shape_fail_the_read(answer):
     assert str(e.value) == "GA4's answer was not in the shape expected"
 
 
-def test_ga4_garbled_answer_is_not_taken_for_a_week_with_no_visits(monkeypatch):
-    """Grok's point on 2902533: the read fails, so the job keeps the last good numbers."""
+def test_ga4_top_reads_rows_and_an_empty_report():
+    assert ga4._top(top("sessions", ("Direct", 5), ("", 2)), "sessions") == [("Direct", 5)]
+    assert ga4._top(top("sessions"), "sessions") == []
+    assert ga4._top({**top("sessions"), "rows": None}, "sessions") == []
+
+
+@pytest.mark.parametrize("answer", [
+    {}, {"rows": []}, top("screenPageViews", ("/", 1)),
+    {**top("sessions"), "rows": "nope"}, {**top("sessions"), "rows": ["nope"]},
+    {**top("sessions"), "rows": [{"dimensionValues": [{"value": "Direct"}],
+                                  "metricValues": [{"value": "x"}]}]},
+    [], None,
+])
+def test_ga4_top_in_another_shape_fails_the_read(answer):
+    """Grok's point on 040eef8: a garbled top pages or channels report keeps the last good read."""
+    with pytest.raises(IngestError):
+        ga4._top(answer, "sessions")
+
+
+@pytest.mark.parametrize("answers", [
+    [{"rows": [{"metricValues": "x"}], "metricHeaders": []}],
+    [{}],
+    [totals(10, 12, 30, 0.4), no_rows(), {"rows": "x"}],
+])
+def test_ga4_garbled_answer_is_not_taken_for_a_week_with_no_visits(monkeypatch, answers):
+    """Grok's points on 2902533 and 040eef8: the read fails, so the job keeps the last good
+    numbers."""
     from src.integrations import google
-    fake = FakeGA4([{"rows": [{"metricValues": "x"}], "metricHeaders": []}])
+    fake = FakeGA4(answers)
     monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
     with pytest.raises(IngestError):
         ga4.read_sync(PROPERTY, creds=every_scope())
