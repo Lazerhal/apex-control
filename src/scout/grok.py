@@ -79,9 +79,9 @@ MAX_ANSWER = 20_000
 # Every source Grok lists is kept, in its numbering, so [n] in the answer always has its source
 MAX_SOURCES = 30
 MAX_URL = 2_000
-# Grok's whole text is read before the answer is cut to MAX_ANSWER: the sources are at its end,
-# and a list cut short would be no list at all. Room for MAX_SOURCES lines of a title and a URL
-MAX_TEXT = MAX_ANSWER + MAX_SOURCES * (MAX_URL + 400)
+# Grok's text is read whole, up to this, before the answer is cut to MAX_ANSWER: the sources are
+# at its end, and a list cut short would be no list at all. Far more than any answer with its list
+MAX_TEXT = 200_000
 
 PROMPT = """You are Scout, a research assistant with live web search and X (Twitter) search. \
 Answer the question below with what you find now: search the web, and search X when the \

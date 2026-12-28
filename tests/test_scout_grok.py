@@ -521,6 +521,12 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
     [INIT, {"type": "assistant", "message": {"content": [
         {"type": "server_tool_use", "tool_use_id": "s3", "name": "web_search"}]}},
      {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "s3"}]}}, RESULT],
+    # A typed result first, then a plain tool_result and the call for the same search
+    [INIT, {"type": "user", "message": {"content": [
+        {"type": "x_search_tool_result", "tool_use_id": "s4", "content": []},
+        {"type": "tool_result", "tool_use_id": "s4"}]}},
+     {"type": "assistant", "message": {"content": [
+         {"type": "server_tool_use", "id": "s4", "name": "x_search"}]}}, RESULT],
 ])
 async def test_search_results_go_through(program, events):
     program.events(*events)
@@ -690,8 +696,8 @@ def test_build_prompt_cuts_a_long_question():
 
 async def test_a_long_answer_keeps_all_thirty_sources(no_log):
     # The sources are at the end of Grok's text: the answer is cut, never the list
-    body = "word " * (scout_grok.MAX_ANSWER // 5 + 500)
-    lines = "\n".join(f"[{n}] A rather long source title number {n} - "
+    body = "word " * (scout_grok.MAX_ANSWER // 2)
+    lines = "\n".join(f"[{n}] {'A rather long source title ' * 20}{n} - "
                       f"https://news.example.com/{n}/{'a' * 1_500}" for n in range(1, 31))
     found = await GrokTier(FakeAsk(f"{body}[30].\n\nSources:\n{lines}\n"), no_count).ask(
         "Q?", sensitive=False)

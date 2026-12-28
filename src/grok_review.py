@@ -805,6 +805,7 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
     if isinstance(first.get("model"), str):
         run.model = first["model"][:100] or run.model
     calls: set[str] = set()  # the ids of the allowed tool calls made so far
+    counted: set[str] = set()  # the ids already noted in used, by their call or their result
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
@@ -815,21 +816,29 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                 continue
             name, ref = block.get("name"), block.get("tool_use_id")
             if tools and name is None and _allowed_result(block, tools, calls):
-                # The result of an allowed call. A search shown only by its result counts as used
-                kind, ref = str(block.get("type")), block.get("tool_use_id")
-                if used is not None and kind != "tool_result" and ref not in calls:
-                    used.append(kind.removesuffix("_tool_result"))
+                # The result of an allowed call. A typed one names its allowed tool, so its id
+                # counts as an allowed call (a plain tool_result for it may follow), and a search
+                # shown only by its result counts as used, once
+                kind = str(block.get("type"))
+                if kind != "tool_result":
+                    if isinstance(ref, str):
+                        calls.add(ref)
+                    if used is not None and not (isinstance(ref, str) and ref in counted):
+                        used.append(kind.removesuffix("_tool_result"))
+                    if isinstance(ref, str):
+                        counted.add(ref)
                 continue
             if not tools or not isinstance(name, str) or name not in tools:
                 what = "a tool although it reported none" if not tools else (
                     f"the tool {_tool_name(name)}, which it may not use" if name is not None
                     else f"a tool event with no name ({_shape(block)}), which it may not use")
                 raise ReviewError(f"Grok used {what}, so it was stopped.")
-            for key in ("id", "tool_use_id"):
-                if isinstance(block.get(key), str):
-                    calls.add(block[key])
-            if used is not None:
+            ids = {block[key] for key in ("id", "tool_use_id") if isinstance(block.get(key), str)}
+            calls |= ids
+            # Not again when its result came first and was counted
+            if used is not None and not ids & counted:
                 used.append(name)
+            counted |= ids
     result = event or {}
     for name, value in reported_usage(result).items():
         setattr(run, name, value)
