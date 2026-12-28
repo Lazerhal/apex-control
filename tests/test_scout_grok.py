@@ -983,6 +983,19 @@ async def test_the_shortest_timeout_still_asks_grok(no_log, clock, monkeypatch):
     assert ask.timeouts == [59.5]
 
 
+async def test_a_first_try_with_much_less_than_a_start_is_refused(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 60)
+
+    async def count():
+        clock.now += 20  # 40 left: well short of a start's wait
+        return 0
+    ask = SlowThenFast(clock, slow=0)
+    with pytest.raises(GrokUnavailable, match="^Grok took longer than 20 seconds$"):
+        await GrokTier(ask, count).ask("Q?", sensitive=False)
+    assert ask.timeouts == []
+
+
 @pytest.mark.parametrize("text, kept", [
     ("A [11]is true.", "A is true."),
     ("[docs](https://example.com/items/[11]) and [11](https://example.com)",

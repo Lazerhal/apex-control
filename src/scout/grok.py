@@ -128,6 +128,9 @@ OUT_OF_TIME = "Grok took longer than"
 # tries; this only stops a loop if a try returned at once (600 seconds in tries of 60 is 10)
 MIN_TRY = START_TIMEOUT
 MAX_TRIES = 10
+# The first try may start a little short of MIN_TRY: the moment taken to read the day's count
+# must not refuse the shortest allowed SCOUT_GROK_TIMEOUT (60). Much less still refuses it
+FIRST_TRY = MIN_TRY - 10
 
 
 class GrokUnavailable(Exception):
@@ -326,7 +329,7 @@ class GrokTier:
     async def _admit(self, deadline: float, first: bool) -> float:
         """Room for one more run today, and its seconds: what is left before deadline, at most
         try_seconds(). Counts it as in flight. Raises _UsedUp past the day's limit, and _NoTime if
-        too little time is left (the first try starts with any; another needs MIN_TRY)."""
+        too little time is left (the first try needs FIRST_TRY, another MIN_TRY)."""
         limit = get_settings().scout_grok_per_day
         global _in_flight
         async with _counting:
@@ -342,7 +345,7 @@ class GrokTier:
                 raise _UsedUp(f"today's {limit} live questions to Grok are used up")
             # The time left after the count was read: a slow count can't stretch the question
             seconds = min(try_seconds(), deadline - time.monotonic())
-            if seconds < (MIN_TRY if not first else 1):
+            if seconds < (FIRST_TRY if first else MIN_TRY):
                 raise _NoTime()
             _in_flight += 1  # nothing awaited after this, so a cancel can't leave it counted
             return seconds
