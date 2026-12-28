@@ -23,8 +23,8 @@ from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Projec
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
 from src.forge_worker import lite
-from src.forge_worker.runner import (ClaudeRun, CommandResult, redact, redact_command, run_claude,
-                                     run_command, scrub)
+from src.forge_worker.runner import (ClaudeRun, CommandResult, child_env, redact, redact_command,
+                                     run_claude, run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
 from src.model_log import ON_A_PLAN, log_run
 
@@ -556,7 +556,7 @@ class Worker:
                 await run_claude(self.claude_args(run_rules), prompt, str(job.worktree),
                                  self.settings.timeout_minutes * 60,
                                  watch=lambda: self.wait_until_not_building(job),
-                                 gh_config=self.no_login, run=run)
+                                 run=run, env=self.claude_env(job))
             finally:  # also when the worker is stopping
                 await self.log_model_run(job, run, started, provider="anthropic",
                                          model=run.model or self.settings.claude_model or "claude",
@@ -1014,6 +1014,17 @@ class Worker:
                                  f"origin/{job.base_branch}", cwd=local)
         job.worktree_made = problem is None
         return problem
+
+    def claude_env(self, job) -> dict[str, str]:
+        """Claude Code's environment: child_env() with gh logged out, and the labels its
+        OpenTelemetry metrics carry, so Ledger's live token counts know the run (whether the
+        metrics are sent at all is set in Claude Code's own settings, not here)."""
+        env = child_env(gh_config=self.no_login)
+        labels = ["apex.origin=worker"]
+        if re.fullmatch(r"[A-Z]{2,5}", job.project_key or ""):
+            labels.append(f"apex.project={job.project_key}")
+        env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(labels)
+        return env
 
     def claude_args(self, rules_file: Path) -> list[str]:
         s = self.settings

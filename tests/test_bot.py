@@ -59,7 +59,9 @@ async def test_every_api_command_authenticates(monkeypatch, app, command, args):
                              effective_chat=SimpleNamespace(id=1, type="private"),
                              effective_message=SimpleNamespace(reply_text=reply))
     await getattr(bot, command)(update, SimpleNamespace(args=args))
-    assert len(statuses) == 1 and statuses[0] in (200, 201), (statuses, replies)
+    # /costs asks twice: the costs, then Claude Code's tokens
+    assert len(statuses) == (2 if command == "cmd_costs" else 1), (statuses, replies)
+    assert all(s in (200, 201) for s in statuses), (statuses, replies)
 
 
 def test_bot_refuses_to_run_without_the_internal_key(monkeypatch):

@@ -242,6 +242,46 @@ def costs_text(body: dict) -> str:
     return "\n".join(lines)
 
 
+def token_count(n) -> str:
+    """12.3M, 450k, 980."""
+    n = int(n or 0)
+    for size, unit in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
+        if n >= size:
+            return f"{n / size:.1f}".rstrip("0").rstrip(".") + unit
+    return str(n)
+
+
+def tokens_text(body: dict) -> str:
+    """/costs' Claude Code part: its tokens from the session logs and the live metrics, then the
+    projects that used the most."""
+    days, totals = body["days"], body["totals"]
+    logs, live = totals["logs"], totals["live"]
+    lines = [f"\nClaude Code tokens, last {days} days"]
+    if not (logs["total"] or live["total"]):
+        lines.append("  none counted yet" + (
+            "" if body["logs_state"]["on"] or body["live_state"]["on"]
+            else ": the session logs and the live metrics are both off"))
+        return "\n".join(lines)
+
+    def kinds(t: dict) -> str:
+        return (f"{token_count(t['total'])} ({token_count(t['input'])} in, "
+                f"{token_count(t['output'])} out, {token_count(t['cache_read'])} cache read, "
+                f"{token_count(t['cache_creation'])} cache write)")
+    lines.append(f"  From the logs: {kinds(logs)}" if logs["total"] else "  From the logs: none")
+    lines.append(f"  Live: {kinds(live)}" if live["total"] else "  Live: none")
+    for row in body["projects"][:5]:
+        label = (row["project"]["key"] or row["project"]["apex_id"]) if row["project"] \
+            else "no project"
+        size = max(row["logs"]["total"], row["live"]["total"])
+        lines.append(f"  {label}: {token_count(size)} in {row['sessions']} "
+                     f"{'session' if row['sessions'] == 1 else 'sessions'}")
+    check = body["check"]
+    if check["differ"]:
+        lines.append(f"  {check['differ']} {'session differs' if check['differ'] == 1 else 'sessions differ'} "
+                     "between the two sources (Costs page)")
+    return "\n".join(lines)
+
+
 @owner_only
 async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -251,6 +291,16 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except (KeyError, TypeError, ValueError):
         logger.exception("Could not read the costs")
         reply = "Could not read the APEX API's answer."
+    else:
+        # Its own call: the costs still go out if this part can't be read
+        try:
+            reply += "\n" + tokens_text(await api_json(
+                "GET", f"/api/costs/claude-code?days={COSTS_DAYS}", "read Claude Code tokens"))
+        except ApiProblem as e:
+            reply += f"\n\nClaude Code tokens: {e}"
+        except (KeyError, TypeError, ValueError):
+            logger.exception("Could not read the Claude Code tokens")
+            reply += "\n\nClaude Code tokens: could not read the APEX API's answer."
     # Many projects can make it longer than one Telegram message
     for piece in split_message(reply):
         await update.effective_message.reply_text(piece)
