@@ -362,7 +362,7 @@ mode - Machine mode: /mode, or /mode normal, quiet, covert or high
 shutdown - Shut the PC down: you approve, then confirm a code
 reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
-grok - Grok's repos and lessons: /grok, /grok add owner/name, /grok lessons, /grok ok L-n
+grok - Grok's repos and lessons: /grok, /grok add owner/name, /grok lessons, /grok ok L-n or L2-L9
 scout - Research a question: /scout question, or /scout private question
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
@@ -1225,8 +1225,11 @@ A lesson is one check Grok makes in every review of its repo, learned from a bug
 earlier review, or a false alarm: something it reported that was wrong (on #95 it called
 `Literal[BILLING]` with a tuple broken, which is valid Python), not to report again. The approved
 lessons of the repo (and those for every repo) go into the review's prompt: the checks as a
-numbered checklist, the false alarms as a list not to repeat, the newest 40 of each at most. The
-comment says how many it used.
+numbered checklist, the false alarms as a list not to repeat. Of each kind the newest
+`GROK_REVIEW_LESSONS` (default 300) go, in at most `GROK_REVIEW_LESSONS_CHARS` characters (default
+80,000). A lesson is at most 300 characters, so every approved lesson goes until a kind has about
+250. The upper bounds (1,000 and 150,000) keep the prompt inside Grok's context window even with the
+largest diff. The comment says how many it used, and of how many when some were left out.
 
 The `grok-learn` job (`src/grok_lessons.py`) runs at 5:10 each morning. For each repo on the list it
 reads the PRs merged in the last 21 days by the owner or the worker, each once for each kind:
@@ -1241,13 +1244,16 @@ reads the PRs merged in the last 21 days by the owner or the worker, each once f
 One learning run goes at a time, the job's or a hand run's (a Postgres advisory lock).
 
 What it learns is only proposed. `/grok lessons` lists the proposed ones with their refs;
-`/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. `/grok lesson owner/name <check>`
+`/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. Several go at once, at most
+100: `/grok ok L12 L14 L20`, a range `/grok ok L20-L25` (or `L20 to L25`), or both; commas work
+too. The reply says for each one whether it was approved or rejected now, already had that
+decision (left as it was), or is no lesson at all. `/grok lesson owner/name <check>`
 (or `all` for every repo) adds your own, used at once; `/grok wrong owner/name <what>` adds a
 false alarm the same way. The same lesson in other words is not
 proposed twice: Grok sees the repo's lessons when it learns. At most `GROK_LESSONS_PER_DAY` (default
 10) calls a day go to learning, as `grok.learn` rows in model_runs, apart from the reviews' limit;
 `GROK_LEARN=false` turns it off. By hand: `python -m src.grok_lessons` (proposed), `all`, `add`, `ok`,
-`no`, `wrong` and `learn`.
+`no` (both take several numbers and ranges, like `ok L12 L20-L25`), `wrong` and `learn`.
 
 ### Automatic Grok reviews
 

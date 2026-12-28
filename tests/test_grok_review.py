@@ -807,12 +807,86 @@ async def test_lessons_and_false_alarms_go_into_the_review(fakes):
     assert "made this repo's 2 learned checks. It was told of 1 earlier false alarm." in fakes.comment
 
 
+SETTINGS_BASE = {"database_url": "postgresql://x", "apex_session_secret": "s",
+                 "jwt_secret_key": "j" * 40, "_env_file": None}
+
+
 def test_only_the_newest_lessons_that_fit(monkeypatch):
-    monkeypatch.setattr(grok_review, "MAX_LESSONS", 3)
-    assert grok_review.pick_lessons(["a", "b", " ", "c", "d"]) == ["b", "c", "d"]
-    monkeypatch.setattr(grok_review, "MAX_LESSONS_TEXT", 20)
-    assert grok_review.pick_lessons(["x" * 8, "y" * 8, "z" * 8]) == ["z" * 8]
+    assert grok_review.pick_lessons(["a", "b", " ", "c", "d"], (3, 1_000)) == ["b", "c", "d"]
+    assert grok_review.pick_lessons(["x" * 8, "y" * 8, "z" * 8], (3, 20)) == ["z" * 8]
+    assert grok_review.pick_lessons(["a", "b"], (0, 1_000)) == []
+    monkeypatch.setattr(grok_review, "lesson_limits", lambda: (2, 1_000))
+    assert grok_review.pick_lessons(["a", "b", "c"]) == ["b", "c"]
     assert grok_review.lessons_text([], []) == ""
+
+
+def test_every_approved_lesson_goes_by_default():
+    # 49 lessons waited on Dec 28, 2026: with the defaults each one goes, the longest included
+    checks = [f"Check {n} " + "x" * 290 for n in range(250)]
+    assert grok_review.lesson_limits() == (300, 80_000)
+    assert grok_review.pick_lessons(checks) == checks
+    text = grok_review.lessons_text(checks, ["Not a bug, really not a bug."])
+    assert "250. Check 249" in text and "1. Check 0 " in text and "- Not a bug" in text
+
+
+def test_the_limits_come_from_the_settings(monkeypatch, caplog):
+    from src.config import Settings
+    settings = Settings(**SETTINGS_BASE, grok_review_lessons=5, grok_review_lessons_chars=1_000)
+    monkeypatch.setattr(grok_review, "get_settings", lambda: settings)
+    assert grok_review.lesson_limits() == (5, 1_000)
+    assert len(grok_review.pick_lessons([f"Check {n}" for n in range(9)])) == 5
+
+    def invalid():
+        Settings(**SETTINGS_BASE, grok_review_lessons=5_000)
+    monkeypatch.setattr(grok_review, "get_settings", invalid)
+    with caplog.at_level("WARNING", logger=grok_review.logger.name):
+        assert grok_review.lesson_limits() == (grok_review.MAX_LESSONS, grok_review.MAX_LESSONS_TEXT)
+    assert "not valid (grok_review_lessons)" in caplog.text and "5000" not in caplog.text
+
+    def broken():
+        raise RuntimeError("no settings")
+    monkeypatch.setattr(grok_review, "get_settings", broken)
+    assert grok_review.lesson_limits() == (grok_review.MAX_LESSONS, grok_review.MAX_LESSONS_TEXT)
+
+
+@pytest.mark.parametrize("values", [{"grok_review_lessons": 1_001}, {"grok_review_lessons": -1},
+                                    {"grok_review_lessons_chars": 150_001},
+                                    {"grok_review_lessons_chars": 999}])
+def test_the_limits_have_a_backstop(values):
+    from pydantic import ValidationError
+    from src.config import Settings
+    with pytest.raises(ValidationError):
+        Settings(**SETTINGS_BASE, **values)
+
+
+def test_the_largest_prompt_still_fits_grok_context(monkeypatch):
+    # The biggest diff and files (MAX_DIFF together) and both kinds of lesson at the top limits
+    # the settings allow, in the real prompt: at 3 characters a token it stays under 215,000
+    # tokens, leaving room in Grok's 256,000 for the review it writes
+    from src.config import Settings
+    top = Settings(**SETTINGS_BASE, grok_review_lessons=1_000, grok_review_lessons_chars=150_000)
+    monkeypatch.setattr(grok_review, "lesson_limits",
+                        lambda: (top.grok_review_lessons, top.grok_review_lessons_chars))
+    diff = ("+" + "x" * 99 + "\n") * (grok_review.MAX_DIFF // 200)
+    files = [("big.py", "y" * (grok_review.MAX_DIFF - len(diff)))]
+    lessons = [f"Check {n} " + "z" * 290 for n in range(1_000)]
+    prompt = grok_review.build_review_prompt(diff, files, whole=True, lessons=lessons,
+                                             false_alarms=lessons)
+    assert len(prompt) <= 645_000
+    assert "Check 999 " in prompt and "Check 0 " not in prompt  # the newest kept, the rest cut
+
+
+def test_the_comment_says_when_lessons_were_left_out():
+    comment = grok_review.build_comment("No problems found.", "a" * 40, [], lessons=3,
+                                        false_alarms=1, lessons_had=5, false_alarms_had=2)
+    assert "3 learned checks, the newest of 5 approved (GROK_REVIEW_LESSONS" in comment
+    assert "1 earlier false alarm, the newest of 2." in comment
+    comment = grok_review.build_comment("No problems found.", "a" * 40, [], lessons_had=4,
+                                        false_alarms_had=1)  # GROK_REVIEW_LESSONS=0
+    assert "made none of this repo's 4 approved learned checks (GROK_REVIEW_LESSONS" in comment
+    assert "told of none of the 1 earlier false alarm." in comment
+    comment = grok_review.build_comment("No problems found.", "a" * 40, [], lessons=3, lessons_had=3)
+    assert "3 learned checks. " in comment and "newest of" not in comment
 
 
 async def test_the_list_comes_from_the_database(db, fakes):

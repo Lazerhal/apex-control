@@ -5,6 +5,7 @@ dashboard's owner login): a repo on the list sends its code to xAI, and a lesson
 review of its repo.
 """
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -18,7 +19,7 @@ from src.config import get_settings
 from src.db.models import GrokLesson
 from src.db.session import get_db
 from src.grok_auto_review import reviews_today_in
-from src.grok_rules import LESSON_STATUSES, MAX_ABOUT, MAX_LESSON
+from src.grok_rules import LESSON_STATUSES, MAX_ABOUT, MAX_DECIDED, MAX_LESSON, MAX_LESSON_ID
 
 router = APIRouter(prefix="/api/grok", tags=["grok"])
 
@@ -61,6 +62,20 @@ class LessonIn(BaseModel):
 
 class Decision(BaseModel):
     status: str = Field(pattern="^(approved|rejected)$")
+
+
+class Decisions(Decision):
+    # Each a lesson's id, as the database's integer column holds it
+    ids: list[Annotated[int, Field(ge=1, le=MAX_LESSON_ID)]] = Field(min_length=1, max_length=MAX_DECIDED)
+
+
+class DecidedOut(BaseModel):
+    id: int
+    ref: str
+    # approved or rejected: changed now. already: it had that decision. missing: no such lesson
+    result: str
+    was: str | None
+    lesson: LessonOut | None
 
 
 class GrokState(BaseModel):
@@ -159,3 +174,17 @@ async def decide_lesson(lesson_id: int, data: Decision, request: Request,
     except grok_lessons.LessonProblem as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
     return _lesson(row)
+
+
+@router.post("/lessons/decide", response_model=list[DecidedOut])
+async def decide_lessons(data: Decisions, request: Request, db: AsyncSession = Depends(get_db),
+                         user: dict = Depends(get_current_user_or_bot)):
+    """Approve or reject several lessons at once (Austin's /grok ok L2 L3 L5): what each became,
+    in the order given."""
+    actor, _ = owner(request, user)
+    try:
+        results = await grok_lessons.decide_many(db, data.ids, data.status, actor)
+    except grok_lessons.LessonProblem as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
+    return [DecidedOut(id=one.lesson_id, ref=f"L{one.lesson_id}", result=one.result, was=one.was,
+                       lesson=_lesson(one.row) if one.row is not None else None) for one in results]
