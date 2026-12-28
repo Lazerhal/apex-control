@@ -767,9 +767,11 @@ def _allowed_result(block: dict, tools: frozenset[str], calls: set[str]) -> bool
     calls, or its type names an allowed tool, as web_search_tool_result does. A result only
     reports what a call already did; any call itself must name an allowed tool."""
     ref, kind = block.get("tool_use_id"), str(block.get("type"))
+    if kind != "tool_result" and not kind.endswith("_tool_result"):
+        return False  # a nameless call is never a result, whatever id it carries
     if isinstance(ref, str) and ref in calls:
         return True
-    return kind.endswith("_tool_result") and kind.removesuffix("_tool_result") in tools
+    return kind.removesuffix("_tool_result") in tools
 
 
 async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,

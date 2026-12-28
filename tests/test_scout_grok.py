@@ -487,6 +487,11 @@ async def test_with_the_program(program):
     # A result with no allowed call before it
     ([INIT, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "zz"}]}},
       RESULT], "Grok sent a tool event Scout does not know: type tool_result, keys tool_use_id, type"),
+    # A nameless call that reuses an allowed call's id is still a call, not a result
+    ([INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s1", "name": "x_search"},
+        {"type": "tool_use", "tool_use_id": "s1"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know: type tool_use"),
     # A result that names a tool Grok may not use
     ([INIT, {"type": "user", "message": {"content": [{"type": "web_fetch_tool_result",
                                                      "tool_use_id": "zz"}]}}, RESULT],
