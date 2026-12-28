@@ -25,8 +25,8 @@ LOCAL_ONLY_KEYS = frozenset({"VLF", "BAT"})
 CITATION = re.compile(r"(?:[ \t]|(?<![\w)]))\[(\d{1,3})\](?!\()")
 # What a citation's removal leaves alone: a markdown link whole, its address too, and a
 # reference link's definition, [11]: https://...
-LINK_SPAN = re.compile(r"\[[^\]\n]*\]\((?:[^()\n]|\([^()\n]*\))*\)|^[ \t]*\[\d{1,3}\]:.*$",
-                       re.MULTILINE)  # an address may hold one level of parentheses: a_(v1)
+LINK_START = re.compile(r"\[[^\]\n]*\]\(")
+DEFINITION = re.compile(r"^[ \t]*\[\d{1,3}\]:.*$", re.MULTILINE)
 REFERENCE = re.compile(r"^[ \t]*\[(\d{1,3})\]:", re.MULTILINE)
 MAX_ANSWER_CHARS = 20_000
 # How long the local model's call waits for the GPU at least. It may wait for what is left of the
@@ -74,10 +74,31 @@ def without_dead_citations(answer: str, count: int) -> str:
         after = match.string[match.end():match.end() + 1]
         return " " if match[0][:1] in " \t" and after.isalnum() else ""
     parts, last = [], 0
-    for span in LINK_SPAN.finditer(answer):
-        parts += [CITATION.sub(keep, answer[last:span.start()]), span[0]]
-        last = span.end()
+    for start, end in _kept_spans(answer):
+        parts += [CITATION.sub(keep, answer[last:start]), answer[start:end]]
+        last = end
     return "".join(parts) + CITATION.sub(keep, answer[last:])
+
+
+def _kept_spans(text: str) -> list[tuple[int, int]]:
+    """Where citation removal doesn't look, in order: each markdown link whole, its address's
+    parentheses balanced however deep (a_(v(1))), and each reference definition line."""
+    spans = [m.span() for m in DEFINITION.finditer(text)]
+    for match in LINK_START.finditer(text):
+        depth, at = 1, match.end()
+        while at < len(text) and depth and text[at] != "\n":
+            depth += {"(": 1, ")": -1}.get(text[at], 0)
+            at += 1
+        if not depth:
+            spans.append((match.start(), at))
+    spans.sort()
+    kept: list[tuple[int, int]] = []
+    for start, end in spans:  # a span inside one kept already adds nothing
+        if kept and start < kept[-1][1]:
+            kept[-1] = (kept[-1][0], max(end, kept[-1][1]))
+        else:
+            kept.append((start, end))
+    return kept
 
 
 def usable(before: str, after: str) -> bool:

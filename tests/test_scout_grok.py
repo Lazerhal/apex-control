@@ -1001,6 +1001,10 @@ async def test_a_first_try_with_much_less_than_a_start_is_refused(no_log, clock,
     ("[docs](https://example.com/items/[11]) and [11](https://example.com)",
      "[docs](https://example.com/items/[11]) and [11](https://example.com)"),
     ("[docs](https://example.com/a_(v1)/[11]) [11].", "[docs](https://example.com/a_(v1)/[11])."),
+    ("[docs](https://example.com/a_(v(1))/[11]) [11].",
+     "[docs](https://example.com/a_(v(1))/[11])."),
+    # An unclosed link is no link: its dead number goes
+    ("[docs](https://example.com/[11] and more", "[docs](https://example.com/ and more"),
     ("See [release][11].\n\n[11]: https://example.com/release",
      "See [release][11].\n\n[11]: https://example.com/release"),
 ])
