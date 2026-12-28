@@ -274,3 +274,27 @@ describe('checkLines', () => {
     assert.equal(second, 'It reads Sentry (3 projects, errors in the last 24 hours).');
   });
 });
+
+describe('checkProblem', () => {
+  const NOW = Date.UTC(2026, 11, 28, 21, 0);
+  const base = {
+    enabled: true, last_run: new Date(Date.UTC(2026, 11, 28, 20, 20)).toISOString(), last_result: 'ok',
+    next_run: null, sentry: { on: true, count: 3 }, plausible: { on: false, count: 0 },
+  };
+  const problem = (extra) => findings.checkProblem(extra === null ? null : { ...base, ...extra }, NOW, 'America/Chicago');
+
+  test('a check that did not finish warns above the list', () => {
+    for (const result of ['failed', 'missed', 'interrupted']) {
+      assert.match(problem({ last_result: result }), /New or changed findings may be missing below\.$/);
+    }
+    assert.match(problem({ last_result: 'failed' }), /^The last check failed 2:20 PM/);
+  });
+
+  test('a good, running or unknown check, or one that is off, says nothing', () => {
+    for (const extra of [{}, { last_result: 'running' }, { last_result: null }, { enabled: false, last_result: 'failed' },
+      { sentry: { on: false, count: 0 }, last_result: 'failed' }]) {
+      assert.equal(problem(extra), null);
+    }
+    assert.equal(problem(null), null);
+  });
+});

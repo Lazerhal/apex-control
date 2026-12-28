@@ -294,3 +294,11 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
   if (next) first += ` Next check ${next}.`;
   return [first, `It reads ${sources.join(' and ')}.`];
 }
+
+// The line to show above a list of findings when the latest check did not finish, so findings
+// that may be missing or out of date never read as up to date. null when the check is fine.
+export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
+  if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
+  if (!['failed', 'missed', 'interrupted'].includes(check.last_result ?? '')) return null;
+  return `${checkLines(check, now, timeZone)[0]} New or changed findings may be missing below.`;
+}
