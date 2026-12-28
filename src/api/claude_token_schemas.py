@@ -90,4 +90,7 @@ class ClaudeTokensResponse(BaseModel):
     models: list[ModelTokens]
     sessions: list[SessionTokens]  # the largest ones, at most MAX_SESSIONS
     session_count: int
+    # Live tokens sent with no session id: in the totals, projects, kinds of run, days and models,
+    # but in no session, since several launches can share their labels
+    live_unnamed: int
     check: SourceCheck

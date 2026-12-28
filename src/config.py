@@ -226,6 +226,9 @@ class Settings(BaseSettings):
     # ~/.config/claude/projects and CLAUDE_CONFIG_DIR's projects folder, those that exist.
     # "off": the logs are not read
     claude_usage_logs: str = ""
+    # Where the Forge worker makes its worktrees, as its FORGE_WORKTREE_ROOT: a session there is
+    # the worker's. Empty: ~/forge-worktrees/worker, the worker's default
+    claude_usage_worker_root: str = ""
     # Its OpenTelemetry metrics: the key every Claude Code launch on this PC sends them with
     # (OTEL_EXPORTER_OTLP_HEADERS), a key of its own. It opens only the metrics route. Empty:
     # the route is off and nothing is taken in

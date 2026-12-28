@@ -38,6 +38,8 @@ CHECK_TOKENS = 5000
 MAX_BODY = 4 * 1024 * 1024
 MAX_UNZIPPED = 16 * 1024 * 1024
 FIELDS = ("input", "output", "cache_read", "cache_creation")
+# How the report keys live points sent with no session id (a session id never has a colon)
+UNNAMED = "unnamed:"
 
 
 # ── Taking in the metrics ─────────────────────────────────────────
@@ -132,12 +134,12 @@ class Pair:
 
 
 class Session(Pair):
-    __slots__ = ("project_id", "project_key", "origin", "log_origin", "entrypoint", "models",
-                 "first_at", "last_at")
+    __slots__ = ("project_id", "origin", "log_origin", "entrypoint", "models", "first_at",
+                 "last_at")
 
     def __init__(self):
         super().__init__()
-        self.project_id = self.project_key = self.origin = self.log_origin = None
+        self.project_id = self.origin = self.log_origin = None
         self.entrypoint = None
         self.models = set()
         self.first_at = self.last_at = None
@@ -176,11 +178,11 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
     p = ClaudeOtelPoint
     live_day = func.date(func.timezone(tz, p.at)).label("day")
     live_rows = (await db.execute(
-        select(p.session_id, p.origin, p.project_key, p.model, p.kind, live_day,
+        select(p.session_id, p.origin, p.project_id, p.model, p.kind, live_day,
                func.sum(p.tokens).label("tokens"),
                func.min(p.at).label("first"), func.max(p.at).label("last"))
         .where(p.at >= since)
-        .group_by(p.session_id, p.origin, p.project_key, p.model, p.kind, live_day))).all()
+        .group_by(p.session_id, p.origin, p.project_id, p.model, p.kind, live_day))).all()
 
     sessions: dict[str, Session] = defaultdict(Session)
     by_day, by_model = defaultdict(Pair), defaultdict(Pair)
@@ -197,13 +199,17 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
         by_day[row.day].logs.add(**values)
         by_model[row.model].logs.add(**values)
         totals.logs.add(**values)
+    unnamed = 0
     for row in live_rows:
         values = {row.kind: row.tokens}
-        # Points with no session id are one "session" each per launch label: still counted
-        s = sessions[row.session_id or f"live:{row.origin or ''}:{row.project_key or ''}"]
+        # Points with no session id: their tokens count wherever their labels put them, but
+        # they are no session of their own (several launches can share one label)
+        if not row.session_id:
+            unnamed += int(row.tokens or 0)
+        s = sessions[row.session_id or f"{UNNAMED}{row.origin or ''}:{row.project_id or ''}"]
         s.live.add(**values)
         s.origin = s.origin or row.origin
-        s.project_key = s.project_key or row.project_key
+        s.project_id = s.project_id or row.project_id
         s.models.add(row.model)
         s.seen(row.first, row.last)
         by_day[row.day].live.add(**values)
@@ -211,23 +217,17 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
         totals.live.add(**values)
 
     # A live session seen in the logs before this window still gets its project from them
-    unplaced = [sid for sid, s in sessions.items() if s.logs.total == 0 and not sid.startswith("live:")]
+    unplaced = [sid for sid, s in sessions.items()
+                if s.logs.total == 0 and not sid.startswith(UNNAMED)]
     if unplaced:
         for row in (await db.execute(
                 select(m.session_id, m.project_id, m.origin, m.entrypoint)
                 .where(m.session_id.in_(unplaced)).distinct(m.session_id)
                 .order_by(m.session_id, m.at.desc()))).all():
             s = sessions[row.session_id]
-            s.project_id, s.log_origin, s.entrypoint = row.project_id, row.origin, row.entrypoint
+            s.project_id = row.project_id or s.project_id
+            s.log_origin, s.entrypoint = row.origin, row.entrypoint
 
-    keys = {s.project_key for s in sessions.values() if s.project_key and not s.project_id}
-    if keys:
-        for pid, key in (await db.execute(
-                select(Project.id, Project.key).where(Project.key.in_(keys),
-                                                      Project.deleted_at.is_(None)))).all():
-            for s in sessions.values():
-                if s.project_key == key and not s.project_id:
-                    s.project_id = pid
     ids = {s.project_id for s in sessions.values() if s.project_id}
     projects = {pr.id: pr for pr in await db.scalars(select(Project).where(Project.id.in_(ids)))} \
         if ids else {}
@@ -235,14 +235,17 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
     by_project, by_origin = defaultdict(Pair), defaultdict(Pair)
     project_sessions, origin_sessions = defaultdict(int), defaultdict(int)
     check = SourceCheck(both=0, logs_only=0, live_only=0, differ=0)
-    for s in sessions.values():
+    for sid, s in sessions.items():
         pid = s.project_id if s.project_id in projects else None
         origin = s.origin or s.log_origin or "other"
+        named = not sid.startswith(UNNAMED)
         for target, counter, key in ((by_project, project_sessions, pid),
                                      (by_origin, origin_sessions, origin)):
             target[key].logs.add(**{n: getattr(s.logs, n) for n in FIELDS})
             target[key].live.add(**{n: getattr(s.live, n) for n in FIELDS})
-            counter[key] += 1
+            counter[key] += named
+        if not named:
+            continue
         agree = s.agree()
         if agree is None:
             if s.logs.total:
@@ -256,7 +259,8 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
     def project_ref(pid):
         return ref(projects[pid]) if pid in projects else None
 
-    largest = sorted(sessions.items(), key=lambda item: (-item[1].size, item[0]))[:MAX_SESSIONS]
+    named_sessions = [(sid, s) for sid, s in sessions.items() if not sid.startswith(UNNAMED)]
+    largest = sorted(named_sessions, key=lambda item: (-item[1].size, item[0]))[:MAX_SESSIONS]
     files, last_scan = (await db.execute(
         select(func.count(), func.max(ClaudeLogFile.scanned_at)))).one()
     newest_log = await db.scalar(select(func.max(m.at)))
@@ -283,8 +287,8 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
         models=sorted((ModelTokens(model=name, **pair.out()) for name, pair in by_model.items()),
                       key=lambda r: (-max(r.logs.total, r.live.total), r.model)),
         sessions=[SessionTokens(
-            session=sid[:8] if not sid.startswith("live:") else "unnamed",
+            session=sid[:8],
             project=project_ref(s.project_id), origin=s.origin or s.log_origin or "other",
             entrypoint=s.entrypoint, models=sorted(s.models), first_at=s.first_at,
             last_at=s.last_at, agree=s.agree(), **s.out()) for sid, s in largest],
-        session_count=len(sessions), check=check)
+        session_count=len(named_sessions), live_unnamed=unnamed, check=check)

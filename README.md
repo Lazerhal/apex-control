@@ -674,8 +674,11 @@ Two sources, read on this PC, each checking the other; either keeps working if t
 
 A session's project is the live project whose checkout (`local_path`) it ran in, or whose key
 names its Forge worktree (`~/forge-worktrees/worker/APX-12`), or whose checkout a git worktree
-elsewhere belongs to. Its kind of run is `worker` (the Forge worker's worktrees), `forge`
-(interactive Forge worktrees) or `other`, with Claude Code's entrypoint beside it. A launch can
+elsewhere belongs to (the nearest `.git` file above the session's folder). Its kind of run is
+`worker` (the Forge worker's worktrees: `CLAUDE_USAGE_WORKER_ROOT`, set it if the worker's
+`FORGE_WORKTREE_ROOT` is not the default), `forge` (interactive Forge worktrees) or `other`, with
+Claude Code's entrypoint beside it. A live point keeps the project its `apex.project` key named
+when it came in. Live points sent with no session id count in every total but in no session. A launch can
 label its own live metrics with `OTEL_RESOURCE_ATTRIBUTES=apex.origin=<name>,apex.project=<KEY>`;
 the Forge worker does (`apex.origin=worker`). The two sources are compared session by session:
 one that differs by more than 5% (and 5,000 tokens) is marked. Live runs a little higher,

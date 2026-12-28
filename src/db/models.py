@@ -856,6 +856,9 @@ class ClaudeOtelPoint(Base):
     # What the launch said it is, if it said (OTEL_RESOURCE_ATTRIBUTES apex.origin, apex.project)
     origin = Column(String(20))
     project_key = Column(String(5))
+    # The live project that had project_key when the point came in: a key used again later by
+    # another project does not take these tokens with it
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
     start_ns = Column(BigInteger, nullable=False)
     time_ns = Column(BigInteger, nullable=False)
     at = Column(DateTime(timezone=True), nullable=False)

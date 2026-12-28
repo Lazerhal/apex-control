@@ -35,6 +35,7 @@ export type ClaudeTokens = {
     agree: boolean | null;
   })[];
   session_count: number;
+  live_unnamed: number; // live tokens with no session id: counted, but in no session
   check: { both: number; logs_only: number; live_only: number; differ: number };
 };
 

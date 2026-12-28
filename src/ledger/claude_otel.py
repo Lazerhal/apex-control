@@ -15,10 +15,10 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
-from src.db.models import ClaudeOtelPoint
+from src.db.models import ClaudeOtelPoint, Project
 
 METRIC = "claude_code.token.usage"
 SERVICE = "claude-code"
@@ -131,7 +131,7 @@ def points_of(body) -> tuple[list[Point], int]:
                 data = metric.get("sum")
                 if not isinstance(data, dict):
                     continue
-                temporality = TEMPORALITY.get(data.get("aggregationTemporality"))
+                temporality = TEMPORALITY.get(scalar(data.get("aggregationTemporality")))
                 given = data.get("dataPoints")
                 for point in given if isinstance(given, list) else ():
                     if len(found) + refused >= MAX_POINTS:
@@ -144,11 +144,16 @@ def points_of(body) -> tuple[list[Point], int]:
     return found, refused
 
 
+def scalar(value) -> int | str | None:
+    """A value fit to look up in a dict: a list or an object sent in its place is not."""
+    return value if isinstance(value, (int, str)) and not isinstance(value, bool) else None
+
+
 def point_of(point, temporality, origin, project_key) -> Point | None:
     if not isinstance(point, dict) or temporality is None:
         return None
     own = attributes(point.get("attributes"))
-    kind = KINDS.get(own.get("type"))
+    kind = KINDS.get(scalar(own.get("type")))
     model = text_value(own.get("model"))
     start, end, value = nanos(point.get("startTimeUnixNano")), nanos(point.get("timeUnixNano")), \
         number(point)
@@ -164,32 +169,50 @@ def at_of(ns: int) -> datetime:
     return datetime.fromtimestamp(ns / 1e9, timezone.utc)
 
 
+def since(total: int, before: int | None) -> int:
+    """A cumulative total's tokens since the one before it. A total that fell is a series that
+    started again: all of it is new."""
+    return total if before is None or total < before else total - before
+
+
 async def store(db, points: list[Point]) -> int:
     """Saves the points and commits. Returns how many were new. Cumulative totals become the
-    tokens since the series' point before; a point older than the newest one stored for its
-    series adds nothing."""
+    tokens since the series' point before; a point that arrives late, between two stored ones,
+    takes its share from the point after it, so each interval keeps its own tokens whatever the
+    order they came in. Each point gets the live project its launch's key names now."""
     if not points:
         return 0
     await db.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": LOCK_ID})
+    keys = {p.project_key for p in points if p.project_key}
+    projects = dict((await db.execute(
+        select(Project.key, Project.id).where(Project.key.in_(keys), Project.deleted_at.is_(None))
+    )).all()) if keys else {}
     new = 0
     for p in sorted(points, key=lambda p: p.time_ns):
         tokens, total = p.value, None
         if p.cumulative:
             total = p.value
-            last = (await db.execute(
-                select(ClaudeOtelPoint.time_ns, ClaudeOtelPoint.total)
-                .where(ClaudeOtelPoint.session_id == p.session_id, ClaudeOtelPoint.model == p.model,
-                       ClaudeOtelPoint.kind == p.kind, ClaudeOtelPoint.start_ns == p.start_ns,
-                       ClaudeOtelPoint.total.is_not(None))
-                .order_by(ClaudeOtelPoint.time_ns.desc()).limit(1))).first()
-            if last is not None:
-                if p.time_ns <= last.time_ns:
-                    continue  # sent again, or an older total arriving late
-                # A total that fell is a series that started again
-                tokens = total - last.total if total >= last.total else total
+            series = (ClaudeOtelPoint.session_id == p.session_id, ClaudeOtelPoint.model == p.model,
+                      ClaudeOtelPoint.kind == p.kind, ClaudeOtelPoint.start_ns == p.start_ns,
+                      ClaudeOtelPoint.total.is_not(None))
+            if await db.scalar(select(ClaudeOtelPoint.id).where(
+                    *series, ClaudeOtelPoint.time_ns == p.time_ns)) is not None:
+                continue  # sent again
+            before = await db.scalar(
+                select(ClaudeOtelPoint.total).where(*series, ClaudeOtelPoint.time_ns < p.time_ns)
+                .order_by(ClaudeOtelPoint.time_ns.desc()).limit(1))
+            after = (await db.execute(
+                select(ClaudeOtelPoint.id, ClaudeOtelPoint.total)
+                .where(*series, ClaudeOtelPoint.time_ns > p.time_ns)
+                .order_by(ClaudeOtelPoint.time_ns).limit(1))).first()
+            tokens = since(total, before)
+            if after is not None:
+                await db.execute(update(ClaudeOtelPoint).where(ClaudeOtelPoint.id == after.id)
+                                 .values(tokens=since(after.total, total)))
         stmt = insert(ClaudeOtelPoint).values(
             session_id=p.session_id, model=p.model, kind=p.kind, origin=p.origin,
-            project_key=p.project_key, start_ns=p.start_ns, time_ns=p.time_ns, at=at_of(p.time_ns),
+            project_key=p.project_key, project_id=projects.get(p.project_key),
+            start_ns=p.start_ns, time_ns=p.time_ns, at=at_of(p.time_ns),
             tokens=tokens, total=total).on_conflict_do_nothing(
             constraint="uq_claude_otel_points_point").returning(ClaudeOtelPoint.id)
         if (await db.execute(stmt)).first() is not None:

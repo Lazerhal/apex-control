@@ -15,6 +15,7 @@ file is read from where the last run stopped; a file that shrank or was replaced
 from the start. An answer read twice, or found in two files (a resumed session), counts once.
 """
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -159,10 +160,15 @@ class FileRead:
     answers: dict[str, Answer] = field(default_factory=dict)
 
 
-def log_files(dirs: list[Path]) -> Iterator[Path]:
-    """Every *.jsonl file under the folders, subagents' included. Symlinks are not followed."""
+def log_files(dirs: list[Path], failed: list[str] | None = None) -> Iterator[Path]:
+    """Every *.jsonl file under the folders, subagents' included. Symlinks are not followed. A
+    folder that could not be listed goes into failed, and the walk goes on without it."""
+    def note(error: OSError) -> None:
+        if failed is not None:
+            failed.append(os.path.normpath(error.filename) if error.filename else str(error))
+
     for top in dirs:
-        for folder, subfolders, files in os.walk(top, followlinks=False):
+        for folder, subfolders, files in os.walk(top, followlinks=False, onerror=note):
             subfolders.sort()
             for name in sorted(files):
                 if name.endswith(".jsonl"):
@@ -173,11 +179,16 @@ def log_files(dirs: list[Path]) -> Iterator[Path]:
 
 def read_file(path: Path, inode: int | None, read_to: int) -> FileRead | None:
     """What was added to the file since read_to (all of it if it was replaced or shrank), up to
-    its last whole line. None if it is unchanged or not a file. Runs in a thread."""
+    its last whole line. None if it is unchanged, gone or not a file (a symlink now). Any other
+    error, such as no permission, is raised. Runs in a thread."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:  # it became a symlink since it was listed
+            return None
+        raise
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -213,19 +224,26 @@ def read_file(path: Path, inode: int | None, read_to: int) -> FileRead | None:
 class Projects:
     """Which live project a session's folder belongs to, and which kind of run it was."""
 
-    def __init__(self, projects: list[tuple[object, str | None, str | None]]):
+    def __init__(self, projects: list[tuple[object, str | None, str | None]],
+                 worker_root: str | None = None):
         # (id, key, local_path): the longest checkout first, so a nested one wins
         self.paths = sorted(
             ((os.path.normpath(os.path.expanduser(path)), pid) for pid, _, path in projects if path),
             key=lambda p: -len(p[0]))
         self.keys = {key.upper(): pid for pid, key, _ in projects if key}
+        self.worker_root = worker_root if worker_root is not None else worker_root_setting()
         self.cache: dict[str, object | None] = {}
 
     def by_path(self, cwd: str):
         for path, pid in self.paths:
-            if cwd == path or cwd.startswith(path.rstrip("/") + "/"):
+            if under(cwd, path):
                 return pid
         return None
+
+    def by_name(self, name: str | None):
+        """A worktree named after its change request, like APX-12."""
+        found = WORKTREE_NAME.match(name) if name else None
+        return self.keys.get(found.group(1).upper()) if found else None
 
     def project(self, cwd: str | None):
         if not cwd or not cwd.startswith("/"):
@@ -239,26 +257,70 @@ class Projects:
         found = self.by_path(cwd)
         if found:
             return found
+        if under(cwd, self.worker_root):
+            found = self.by_name(Path(os.path.relpath(cwd, self.worker_root)).parts[0])
+            if found:
+                return found
         parts = Path(cwd).parts
         if WORKTREES in parts:
             rest = parts[parts.index(WORKTREES) + 1:]
             if rest and rest[0] == "worker":
                 rest = rest[1:]
-            name = WORKTREE_NAME.match(rest[0]) if rest else None
-            if name and name.group(1).upper() in self.keys:
-                return self.keys[name.group(1).upper()]
-        # A git worktree elsewhere: its .git file names the checkout it belongs to
+            found = self.by_name(rest[0] if rest else None)
+            if found:
+                return found
+        # A git worktree elsewhere: the .git file at its top names the checkout it belongs to
+        checkout = worktree_checkout(cwd)
+        return self.by_path(checkout) if checkout else None
+
+
+MAX_GIT_DEPTH = 30  # folders looked up from a session's folder for the worktree's .git file
+GITDIR = re.compile(r"gitdir:\s*(\S+)/\.git/worktrees/[^/\s]+\s*$")
+
+
+def worktree_checkout(cwd: str) -> str | None:
+    """The main checkout of the git worktree that cwd is in, from the nearest .git above it, or
+    None. Only a .git file is read (at most 1,000 bytes), never followed if it is a symlink."""
+    folder = Path(cwd)
+    for _ in range(MAX_GIT_DEPTH):
+        path = folder / ".git"
         try:
-            with open(Path(cwd) / ".git", encoding="utf-8") as f:
-                text = f.read(1000)
-        except (OSError, UnicodeDecodeError):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            if path.is_dir() and not path.is_symlink():
+                return None
+            fd = None
+        if fd is not None:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return None  # a main checkout's .git folder: by_path has had its chance
+            with os.fdopen(fd, "rb") as f:
+                text = f.read(1000).decode("utf-8", "replace")
+            found = GITDIR.match(text)
+            return os.path.normpath(found.group(1)) if found else None
+        if folder.parent == folder:
             return None
-        gitdir = re.match(r"gitdir:\s*(\S+)/\.git/worktrees/[^/\s]+\s*$", text)
-        return self.by_path(os.path.normpath(gitdir.group(1))) if gitdir else None
+        folder = folder.parent
+    return None
 
 
-def origin_of(cwd: str | None) -> str:
-    parts = Path(cwd).parts if cwd else ()
+def under(path: str, folder: str | None) -> bool:
+    return bool(folder) and (path == folder or path.startswith(folder.rstrip("/") + "/"))
+
+
+def worker_root_setting() -> str:
+    """The Forge worker's worktree folder, as CLAUDE_USAGE_WORKER_ROOT gives it (the worker's own
+    FORGE_WORKTREE_ROOT is in its own settings, which the API doesn't read)."""
+    root = get_settings().claude_usage_worker_root.strip() or "~/forge-worktrees/worker"
+    return os.path.normpath(os.path.expanduser(root))
+
+
+def origin_of(cwd: str | None, worker_root: str | None = None) -> str:
+    if not cwd:
+        return "other"
+    if under(os.path.normpath(cwd), worker_root if worker_root is not None else worker_root_setting()):
+        return "worker"
+    parts = Path(cwd).parts
     if WORKTREES not in parts:
         return "other"
     rest = parts[parts.index(WORKTREES) + 1:]
@@ -282,13 +344,19 @@ async def scan(session_factory=None) -> ScanResult:
     dirs = log_dirs()
     result = ScanResult(folders=[str(d) for d in dirs])
     # Folders named in CLAUDE_USAGE_LOGS must be there; the usual ones are only looked for
-    result.errors += [f"{d} is not a folder" for d in dirs if not d.is_dir()]
+    missing = [d for d in dirs if not d.is_dir()]
+    result.errors += [f"{d} is not a folder" for d in missing]
     async with session_factory() as db:
         known = {row.path: row for row in await db.scalars(select(ClaudeLogFile))}
         projects = Projects([tuple(r) for r in (await db.execute(
             select(Project.id, Project.key, Project.local_path)
             .where(Project.deleted_at.is_(None)))).all()])
-    paths = await asyncio.to_thread(lambda: list(log_files(dirs)))
+    failed: list[str] = []
+    paths = await asyncio.to_thread(
+        lambda: list(log_files([d for d in dirs if d not in missing], failed)))
+    result.errors += [f"could not list {folder}" for folder in failed]
+    # A folder that is gone for now keeps its files' places too
+    failed += [os.path.normpath(d) for d in missing]
     result.files = len(paths)
     for path in paths:
         state = known.get(str(path))
@@ -308,8 +376,10 @@ async def scan(session_factory=None) -> ScanResult:
             logger.error("Could not save Claude Code tokens from %s (%s)", path.name,
                          type(e).__name__)
             result.errors.append(f"{path.name}: could not save ({type(e).__name__})")
-    # Files that are gone: their answers stay, only where-to-read-from goes
-    gone = set(known) - {str(p) for p in paths}
+    # Files that are gone: their answers stay, only where-to-read-from goes. One in a folder
+    # that could not be listed this time may still be there: it keeps its place
+    gone = {path for path in set(known) - {str(p) for p in paths}
+            if not any(under(path, folder) for folder in failed)}
     if gone:
         async with session_factory() as db:
             await db.execute(delete(ClaudeLogFile).where(ClaudeLogFile.path.in_(gone)))
@@ -320,7 +390,7 @@ async def scan(session_factory=None) -> ScanResult:
 async def save(read: FileRead, projects: Projects, session_factory) -> None:
     """The file's answers and how far it was read, in one transaction."""
     rows = [dict(key=a.key, session_id=a.session_id, project_id=projects.project(a.cwd),
-                 origin=origin_of(a.cwd), entrypoint=a.entrypoint, model=a.model, at=a.at,
+                 origin=origin_of(a.cwd, projects.worker_root), entrypoint=a.entrypoint, model=a.model, at=a.at,
                  input_tokens=a.input, output_tokens=a.output, cache_read_tokens=a.cache_read,
                  cache_creation_tokens=a.cache_creation)
             for a in read.answers.values()]

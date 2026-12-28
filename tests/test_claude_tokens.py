@@ -201,12 +201,61 @@ def test_symlinked_logs_are_not_followed(tmp_path):
 
 def test_a_git_worktree_elsewhere_belongs_to_its_checkout(tmp_path):
     repo, tree = tmp_path / "repos" / "voltforge", tmp_path / "somewhere" / "tree"
-    tree.mkdir(parents=True)
+    (tree / "src" / "deep").mkdir(parents=True)
     (tree / ".git").write_text(f"gitdir: {repo}/.git/worktrees/tree\n")
     projects = claude_tokens.Projects([("vlf", "VLF", str(repo)), ("apx", "APX", None)])
     assert projects.project(str(tree)) == "vlf"
+    assert projects.project(str(tree / "src" / "deep")) == "vlf"  # from a folder inside it
     assert projects.project(str(tmp_path / "nowhere")) is None
     assert projects.project("relative/path") is None
+    # A main checkout's own .git folder ends the search
+    (tmp_path / "plain" / ".git").mkdir(parents=True)
+    assert claude_tokens.worktree_checkout(str(tmp_path / "plain")) is None
+
+
+def test_the_worker_s_own_worktree_folder_counts_as_the_worker(tmp_path, monkeypatch):
+    setting(monkeypatch, "claude_usage_worker_root", str(tmp_path / "trees"))
+    projects = claude_tokens.Projects([("apx", "APX", None)])
+    cwd = str(tmp_path / "trees" / "APX-3" / "src")
+    assert projects.project(cwd) == "apx"
+    assert claude_tokens.origin_of(cwd) == "worker"
+    assert claude_tokens.origin_of(str(tmp_path / "elsewhere")) == "other"
+    # The default worker folder still counts
+    assert claude_tokens.origin_of("/home/h/forge-worktrees/worker/APX-1") == "worker"
+
+
+async def test_a_folder_that_cannot_be_listed_is_reported_and_keeps_its_files(
+        client, db, logs, monkeypatch):
+    write_log(logs / "locked" / "s1.jsonl", answer("s1", "msg_1"))
+    write_log(logs / "open" / "s2.jsonl", answer("s2", "msg_2", req="r2"))
+    await claude_tokens.scan()
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.normpath(path) == str(logs / "locked"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    result = await claude_tokens.scan()
+    assert result.errors == [f"could not list {logs / 'locked'}"]
+    # Its file's place is kept, so nothing is read twice once it can be listed again
+    assert await db.fetchval("select count(*) from claude_log_files") == 2
+
+
+async def test_a_file_that_cannot_be_opened_is_reported(client, db, logs, monkeypatch):
+    path = logs / "f" / "s1.jsonl"
+    write_log(path, answer("s1", "msg_1"))
+    real = os.open
+
+    def opener(name, *args, **kwargs):
+        if str(name) == str(path):
+            raise PermissionError(13, "Permission denied", str(name))
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(os, "open", opener)
+    result = await claude_tokens.scan()
+    assert result.errors == ["s1.jsonl: PermissionError"]
+    with pytest.raises(claude_tokens.ScanFailed):
+        await claude_tokens.run_job()
 
 
 # ── Taking in the live metrics ────────────────────────────────────
@@ -291,7 +340,50 @@ async def test_a_cumulative_series_counts_what_each_total_added(anon, db, otel_o
         assert (await send(anon, otel_body([otel_point("s1", "output", total, start, end)],
                                            temporality=2))).status_code == 200
     rows = await db.fetch("select tokens, total from claude_otel_points order by time_ns")
-    assert [(r["tokens"], r["total"]) for r in rows] == [(100, 100), (150, 250), (40, 40)]
+    # The late 180 takes its 80 from the 250 after it: each interval keeps its own tokens
+    assert [(r["tokens"], r["total"]) for r in rows] == [(100, 100), (80, 180), (70, 250), (40, 40)]
+    # Sent again: nothing changes
+    await send(anon, otel_body([otel_point("s1", "output", 180, start, t - 90_000_000_000)],
+                               temporality=2))
+    assert await db.fetchval("select sum(tokens) from claude_otel_points") == 290
+
+
+async def test_list_values_where_names_belong_are_refused_not_an_error(anon, db, otel_on):
+    t = now_ns()
+    body = otel_body([otel_point("s1", "input", 10, t - 1, t)], temporality=[])
+    res = await send(anon, body)
+    assert res.status_code == 200 and res.json()["partialSuccess"]["rejectedDataPoints"] == "1"
+    odd = otel_point("s1", "input", 10, t - 1, t)
+    odd["attributes"][0]["value"] = {"stringValue": ["input"]}
+    res = await send(anon, otel_body([odd]))
+    assert res.status_code == 200 and res.json()["partialSuccess"]["rejectedDataPoints"] == "1"
+    assert await db.fetchval("select count(*) from claude_otel_points") == 0
+
+
+async def test_live_points_keep_the_project_their_key_had(client, anon, db, otel_on):
+    old = await new_project(client, "VoltForge", "VLF")
+    t = now_ns()
+    labels = [{"key": "apex.project", "value": {"stringValue": "VLF"}}]
+    await send(anon, otel_body([otel_point("s1", "output", 8, t - 10, t)], resource=labels))
+    assert (await client.delete(f"/api/projects/{old['id']}")).status_code in (200, 204)
+    await new_project(client, "Another VLF", "VLF")
+    body = await report(client)
+    [row] = body["projects"]
+    assert row["project"]["id"] == old["id"] and row["project"]["deleted"] is True
+
+
+async def test_points_with_no_session_id_count_but_make_no_session(client, anon, db, otel_on):
+    t = now_ns()
+    nameless = otel_point("", "output", 30, t - 10, t)
+    other = otel_point("", "output", 12, t - 20, t - 10)
+    await send(anon, otel_body([nameless, other]))
+    await send(anon, otel_body([otel_point("s1", "output", 5, t - 10, t)]))
+    body = await report(client)
+    assert body["totals"]["live"]["total"] == 47 and body["live_unnamed"] == 42
+    assert body["session_count"] == 1 and [s["session"] for s in body["sessions"]] == ["s1"]
+    assert body["check"] == {"both": 0, "logs_only": 0, "live_only": 1, "differ": 0}
+    [row] = body["projects"]
+    assert row["sessions"] == 1 and row["live"]["total"] == 47
 
 
 def test_times_as_strings_numbers_or_long_bits():

@@ -93,8 +93,14 @@ export default function ClaudeTokensSection({ days, refresh }: { days: number; r
 
   useEffect(() => { load(days); }, [load, days, refresh]);
 
-  if (loadError && !data) return <Empty>{loadError}</Empty>;
-  if (!data) return <Empty>Loading Claude Code&apos;s tokens...</Empty>;
+  // A report for another window is never shown under this one's heading
+  const current = data && data.days === days ? data : null;
+  if (loadError && !current) return <Empty>{loadError}</Empty>;
+  if (!current) return <Empty>Loading Claude Code&apos;s tokens...</Empty>;
+  return <Report data={current} loadError={loadError} />;
+}
+
+function Report({ data, loadError }: { data: ClaudeTokens; loadError: string | null }) {
 
   const notes = sourceNotes(data);
   const t = data.totals;
@@ -136,6 +142,7 @@ export default function ClaudeTokensSection({ days, refresh }: { days: number; r
             </table>
             <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '8px 0 0' }}>
               {checkText(data.check)} Live also counts Claude Code&apos;s small background calls, so it can run a little higher.
+              {data.live_unnamed > 0 && ` ${tokenCount(data.live_unnamed)} live tokens came with no session id: they count above, but in no session.`}
             </p>
           </div>
 
