@@ -42,6 +42,10 @@ PROMPTS = "upgrade_prompt_shown"
 CLICKS = "upgrade_clicked"
 CHECKOUTS = "checkout_started"
 EVENTS = (PAGEVIEW, PLANS, PROMPTS, CLICKS, CHECKOUTS)
+# PostHog may hold a query up to 30 seconds in its queue and then run it for up to 10, so the
+# shared 20-second wait would fail a query that was about to answer. Two projects at this wait
+# still fit well inside the findings job's 10 minutes
+QUERY_TIMEOUT_SECONDS = 60
 
 MIN_PAGEVIEWS = 50
 MIN_PLANS = 10
@@ -85,6 +89,11 @@ def tallies(answer) -> tuple[dict[str, int], dict[str, int]]:
     read as 0, that would be a false "almost nothing happened"."""
     if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
         raise SourceError("PostHog's answer was not in the shape expected")
+    # A query PostHog has not finished comes back with a status that is not complete. Its
+    # results, if any, are not the counts: read as 0 they would be a false collapse
+    status = answer.get("query_status")
+    if status is not None and not (isinstance(status, dict) and status.get("complete") is True):
+        raise SourceError("PostHog had not finished the query")
     found = {"now": dict.fromkeys(EVENTS, 0), "before": dict.fromkeys(EVENTS, 0)}
     for row in answer["results"]:
         if not isinstance(row, list) or len(row) != 3:
@@ -211,9 +220,14 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
         f"{base_url}/api/projects/{project_id}/query/", key,
         body={"query": {"kind": "HogQLQuery",
                         "query": hogql(bounds(this_week, zone), bounds(last_week, zone))},
+              # blocking: PostHog answers once the query has run, or from its cache when
+              # that is fresh. It is PostHog's default, set here so the answer is never a
+              # status to poll
+              "refresh": "blocking",
               "name": "APEX findings"},
         statuses={400: "PostHog did not take the query",
-                  404: "no such project; check the id in POSTHOG_PROJECTS"})
+                  404: "no such project; check the id in POSTHOG_PROJECTS"},
+        timeout=QUERY_TIMEOUT_SECONDS)
     now, before = tallies(answer)
     whole = has_baseline(before) and not collapsed(now, before)
     return judge(project_key, project_id, today, now, before), whole

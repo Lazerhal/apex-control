@@ -94,17 +94,18 @@ def number(value) -> float | None:
 
 async def call_json(client: httpx.AsyncClient, name: str, method: str, url: str, token: str,
                     params: dict | None = None, body: dict | None = None,
-                    statuses: dict[int, str] | None = None):
+                    statuses: dict[int, str] | None = None,
+                    timeout: float = TIMEOUT_SECONDS):
     """One call with the token as a bearer token, and its answer as JSON. Raises SourceError, in
     words that never quote the answer or the token. statuses gives the words for answers the
-    caller knows (Sentry's 404 means the project is wrong)."""
+    caller knows (Sentry's 404 means the project is wrong). timeout is in seconds."""
     try:
         res = await client.request(method, url, params=params, json=body,
-                                   timeout=TIMEOUT_SECONDS,
+                                   timeout=timeout,
                                    headers={"Authorization": f"Bearer {token}",
                                             "Accept": "application/json"})
     except httpx.TimeoutException:
-        raise SourceError(f"{name} did not answer in {TIMEOUT_SECONDS} seconds") from None
+        raise SourceError(f"{name} did not answer in {timeout:g} seconds") from None
     except httpx.HTTPError as e:
         logger.warning("Could not reach %s: %s", name, type(e).__name__)
         raise SourceError(f"Could not reach {name}") from None

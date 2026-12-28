@@ -96,6 +96,9 @@ def test_tallies_read_both_weeks_and_missing_events_as_zero():
     {"results": [["now", "$pageview", -1]]}, {"results": [["now", "$pageview", 1.5]]},
     {"results": [["now", "$pageview", None]]}, {"results": [["now", "$pageview", True]]},
     {"results": ["now $pageview 1"]},
+    # A query PostHog has not finished: its empty results are not counts of 0
+    {"results": [], "query_status": {"complete": False}},
+    {"results": [], "query_status": {}}, {"results": [], "query_status": "running"},
 ])
 def test_tallies_refuse_another_shape(answer):
     with pytest.raises(SourceError):
@@ -157,6 +160,23 @@ async def test_read_sends_one_read_only_query_with_the_key():
     body = json.loads(call.content)
     assert body["query"]["kind"] == "HogQLQuery"
     assert body["query"]["query"].startswith("SELECT ")
+    # Run before answering, never a status to poll, and given longer than the shared 20 seconds
+    assert body["refresh"] == "blocking"
+    assert posthog.QUERY_TIMEOUT_SECONDS == 60
+
+
+def test_a_finished_query_status_is_read():
+    answer = {"results": [["now", "$pageview", 5]], "query_status": {"complete": True}}
+    assert posthog.tallies(answer)[0][posthog.PAGEVIEW] == 5
+
+
+async def test_a_slow_query_names_its_wait():
+    def slow(request):
+        assert request.extensions["timeout"]["read"] == 60
+        raise httpx.ReadTimeout("slow")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow)) as client:
+        found = await posthog.read(client, settings(**POSTHOG), NOW)
+    assert found.errors == ["PostHog (project 123456) did not answer in 60 seconds"]
 
 
 async def test_a_project_without_a_baseline_is_read_but_not_covered():
