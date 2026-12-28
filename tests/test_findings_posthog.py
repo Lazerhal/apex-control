@@ -164,6 +164,17 @@ async def test_a_project_without_a_baseline_is_read_but_not_covered():
     async with world.client() as client:
         found = await posthog.read(client, settings(**POSTHOG), NOW)
     assert found.read == 1 and found.drafts == [] and found.covered == []
+    assert found.keys == ["DCL"]
+
+
+async def test_a_collapse_is_not_a_full_read():
+    # Page views all but gone: only the critical finding, and the project is not covered, so
+    # its other open findings aren't marked quiet as back in range
+    world = World({"123456": (week(3, 0), week(200, 40))})
+    async with world.client() as client:
+        found = await posthog.read(client, settings(**POSTHOG), NOW)
+    assert [d.ref for d in found.drafts] == ["posthog 123456 pageviews 2026-W52"]
+    assert found.covered == [] and found.keys == ["DCL"]
 
 
 async def test_absent_or_failing():
@@ -236,8 +247,27 @@ async def test_posthog_findings_are_saved_once_and_marked_quiet_when_they_stop(c
     assert row.rationale.startswith("Back within the usual range at the last read.")
 
 
-async def test_a_posthog_key_with_no_live_project_fails_the_job(session):
-    world = World({"123456": (week(5), week(200))})
+async def test_an_outage_keeps_the_other_findings_open(client, session):
+    res = await client.post("/api/projects", json={"name": "DIY Cut List", "type": "saas",
+                                                   "key": "DCL"})
+    assert res.status_code == 201, res.text
+    world = World({"123456": (week(190, 20), week(200, 40))})
+    async with world.client() as c:
+        await run.ingest(session, settings(**POSTHOG), client=c, now=NOW)
+        # The site goes down: plans fall with it, and their finding is not called recovered
+        world.weeks["123456"] = (week(3, 0), week(200, 40))
+        counts = await run.ingest(session, settings(**POSTHOG), client=c,
+                                  now=NOW + timedelta(hours=1))
+    assert counts["made"] == 1 and counts["quieted"] == 0
+    rows = {r.supporting_signals[-1].split(" ")[3]: r for r in await findings(session)}
+    assert rows["plans"].severity == "high"
+    assert rows["pageviews"].severity == "critical"
+
+
+@pytest.mark.parametrize("weeks", [(week(5), week(200)), (week(10), week(10))])
+async def test_a_posthog_key_with_no_live_project_fails_the_job(session, weeks):
+    # With a finding, and with none (no baseline): either way the key is reported
+    world = World({"123456": weeks})
     async with world.client() as c:
         counts = await run.ingest(session, settings(**POSTHOG), client=c, now=NOW)
     assert counts["made"] == 0

@@ -55,6 +55,9 @@ class SourceRead:
     # (project key, ref start) of each Sentry project or Plausible site read whole: an open
     # finding there with no draft this run has stopped (store.py marks it quiet)
     covered: list[tuple[str, str]] = field(default_factory=list)
+    # The project key of each project or site read, whole or not: one with no live project is
+    # reported even when it gave no finding (store.py)
+    keys: list[str] = field(default_factory=list)
 
 
 class SourceError(Exception):

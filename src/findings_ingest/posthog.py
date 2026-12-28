@@ -122,6 +122,11 @@ def has_baseline(before: dict[str, int]) -> bool:
     return before[PAGEVIEW] >= MIN_PAGEVIEWS
 
 
+def collapsed(now: dict[str, int], before: dict[str, int]) -> bool:
+    """Page views all but gone: the site or its PostHog key, not the funnel."""
+    return now[PAGEVIEW] <= before[PAGEVIEW] * NEAR_ZERO
+
+
 def judge(project_key: str, project_id: str, today: date, now: dict, before: dict) -> list[Draft]:
     """The findings for one PostHog project's two weeks."""
     this_week, last_week = weeks(today)
@@ -140,7 +145,7 @@ def judge(project_key: str, project_id: str, today: date, now: dict, before: dic
             suggested_action=action, expected_benefit=benefit))
         logger.debug("PostHog %s: %s (%s)", project_id, kind, severity)
 
-    if now[PAGEVIEW] <= before[PAGEVIEW] * NEAR_ZERO:
+    if collapsed(now, before):
         add("pageviews", "bug-fix", "critical",
             f"{project_key}: PostHog saw almost no page views this week",
             f"PostHog counted {now[PAGEVIEW]:,} page views in the last 7 days, against "
@@ -197,7 +202,9 @@ def judge(project_key: str, project_id: str, today: date, now: dict, before: dic
 
 async def read_project(client: httpx.AsyncClient, base_url: str, key: str, project_key: str,
                        project_id: str, today: date, zone: ZoneInfo) -> tuple[list[Draft], bool]:
-    """The project's findings, and whether its two weeks could be compared (has_baseline)."""
+    """The project's findings, and whether its two weeks were compared in full: with a baseline,
+    and page views not all but gone. When they are, plans and checkouts fell with the site and
+    say nothing, so their open findings must not be marked quiet as back in range."""
     this_week, last_week = weeks(today)
     answer = await call_json(
         client, f"PostHog (project {project_id})", "POST",
@@ -208,7 +215,8 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
         statuses={400: "PostHog did not take the query",
                   404: "no such project; check the id in POSTHOG_PROJECTS"})
     now, before = tallies(answer)
-    return judge(project_key, project_id, today, now, before), has_baseline(before)
+    whole = has_baseline(before) and not collapsed(now, before)
+    return judge(project_key, project_id, today, now, before), whole
 
 
 async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
@@ -231,6 +239,7 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
             continue
         found.drafts.extend(drafts)
         found.read += 1
+        found.keys.append(project_key)
         if compared:
             found.covered.append((project_key, f"posthog {project_id} "))
     return found

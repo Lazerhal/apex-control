@@ -21,7 +21,8 @@ PLAUSIBLE_KEY = "p" * 40
 
 def settings(**values) -> Settings:
     base = {"sentry_token": "", "sentry_projects": "", "plausible_url": "", "plausible_key": "",
-            "plausible_sites": "", "apex_timezone": "America/Chicago"}
+            "plausible_sites": "", "posthog_key": "", "posthog_projects": "",
+            "apex_timezone": "America/Chicago"}
     return Settings(**{**base, **values})
 
 
