@@ -25,7 +25,8 @@ LOCAL_ONLY_KEYS = frozenset({"VLF", "BAT"})
 CITATION = re.compile(r"(?:[ \t]|(?<![\w)]))\[(\d{1,3})\](?!\()")
 # What a citation's removal leaves alone: a markdown link whole, its address too, and a
 # reference link's definition, [11]: https://...
-LINK_SPAN = re.compile(r"\[[^\]\n]*\]\([^)\n]*\)|^[ \t]*\[\d{1,3}\]:.*$", re.MULTILINE)
+LINK_SPAN = re.compile(r"\[[^\]\n]*\]\((?:[^()\n]|\([^()\n]*\))*\)|^[ \t]*\[\d{1,3}\]:.*$",
+                       re.MULTILINE)  # an address may hold one level of parentheses: a_(v1)
 REFERENCE = re.compile(r"^[ \t]*\[(\d{1,3})\]:", re.MULTILINE)
 MAX_ANSWER_CHARS = 20_000
 # How long the local model's call waits for the GPU at least. It may wait for what is left of the

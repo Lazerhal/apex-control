@@ -987,6 +987,7 @@ async def test_the_shortest_timeout_still_asks_grok(no_log, clock, monkeypatch):
     ("A [11]is true.", "A is true."),
     ("[docs](https://example.com/items/[11]) and [11](https://example.com)",
      "[docs](https://example.com/items/[11]) and [11](https://example.com)"),
+    ("[docs](https://example.com/a_(v1)/[11]) [11].", "[docs](https://example.com/a_(v1)/[11])."),
     ("See [release][11].\n\n[11]: https://example.com/release",
      "See [release][11].\n\n[11]: https://example.com/release"),
 ])
@@ -1012,3 +1013,22 @@ async def test_punctuation_only_falls_back_too():
     scout, grok, models, web = make(Citing())
     report = await scout.research("Q?", live=True)
     assert report.provider_used != "grok"
+
+
+async def test_the_wait_for_the_count_lock_ends_at_the_deadline(no_log, monkeypatch):
+    ask = FakeAsk()
+    monkeypatch.setattr(scout_grok, "timeout_seconds", lambda: 0.05)
+    await scout_grok._counting.acquire()  # another question holds the lock
+    try:
+        with pytest.raises(GrokUnavailable, match="^Grok took longer than 0 seconds$"):
+            await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    finally:
+        scout_grok._counting.release()
+    assert ask.calls == [] and scout_grok._in_flight == 0
+
+
+async def test_a_count_that_times_out_itself_keeps_its_reason(no_log):
+    async def broken():
+        raise TimeoutError("the database did not answer")
+    with pytest.raises(GrokUnavailable, match="^today's Grok count could not be read$"):
+        await GrokTier(FakeAsk(), broken).ask("Q?", sensitive=False)

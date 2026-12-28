@@ -323,22 +323,16 @@ class GrokTier:
                 last = match.end()
         return "".join(parts) + answer[last:], kept
 
-    async def _try(self, question: str, deadline: float, project_id: uuid.UUID | None,
-                   first: bool = True) -> tuple[str, ModelRun, list[str]]:
-        """One run of Grok, of try_seconds() at most and ending by deadline: its text, its run and
-        the tools it used. Each try is a run, so each counts toward the day's limit. Raises
-        _OutOfTime if the time ran out, and _NoTime if too little was left to start: reading the
-        count is bounded by deadline too. The first try starts with whatever time is left, so
-        SCOUT_GROK_TIMEOUT=60 still asks Grok; another needs MIN_TRY."""
+    async def _admit(self, deadline: float, first: bool) -> float:
+        """Room for one more run today, and its seconds: what is left before deadline, at most
+        try_seconds(). Counts it as in flight. Raises _UsedUp past the day's limit, and _NoTime if
+        too little time is left (the first try starts with any; another needs MIN_TRY)."""
         limit = get_settings().scout_grok_per_day
         global _in_flight
         async with _counting:
             try:
-                asked = await asyncio.wait_for(self._count(), deadline - time.monotonic())
-                asked += _unlogged_today() + _in_flight
-            except TimeoutError:
-                raise _NoTime() from None
-            except Exception as e:
+                asked = await self._count() + _unlogged_today() + _in_flight
+            except Exception as e:  # its own TimeoutError too: the deadline's is a cancel here
                 logger.warning("Scout's Grok tier: today's count could not be read (%s)",
                                type(e).__name__)
                 raise GrokUnavailable("today's Grok count could not be read") from None
@@ -350,7 +344,22 @@ class GrokTier:
             seconds = min(try_seconds(), deadline - time.monotonic())
             if seconds < (MIN_TRY if not first else 1):
                 raise _NoTime()
-            _in_flight += 1
+            _in_flight += 1  # nothing awaited after this, so a cancel can't leave it counted
+            return seconds
+
+    async def _try(self, question: str, deadline: float, project_id: uuid.UUID | None,
+                   first: bool = True) -> tuple[str, ModelRun, list[str]]:
+        """One run of Grok, of try_seconds() at most and ending by deadline: its text, its run and
+        the tools it used. Each try is a run, so each counts toward the day's limit. Raises
+        _OutOfTime if the time ran out, and _NoTime if too little was left to start (_admit): the
+        wait for the count is bounded by deadline too."""
+        global _in_flight
+        try:
+            # Waiting for the lock and reading the count both end at the deadline
+            seconds = await asyncio.wait_for(self._admit(deadline, first),
+                                             max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            raise _NoTime() from None
         run = None
         used: list[str] = []
         try:
