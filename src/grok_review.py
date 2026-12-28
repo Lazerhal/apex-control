@@ -763,15 +763,16 @@ def _shape(block: dict) -> str:
 
 
 def _allowed_result(block: dict, tools: frozenset[str], calls: set[str]) -> bool:
-    """A nameless block that is the result of an allowed call: its tool_use_id is one of those
-    calls, or its type names an allowed tool, as web_search_tool_result does. A result only
+    """A nameless block that is the result of an allowed call: a plain tool_result whose
+    tool_use_id is one of those calls, or a typed result whose type names an allowed tool, as
+    web_search_tool_result does. A result only
     reports what a call already did; any call itself must name an allowed tool."""
     ref, kind = block.get("tool_use_id"), str(block.get("type"))
-    if kind != "tool_result" and not kind.endswith("_tool_result"):
-        return False  # a nameless call is never a result, whatever id it carries
-    if isinstance(ref, str) and ref in calls:
-        return True
-    return kind.removesuffix("_tool_result") in tools
+    if kind == "tool_result":
+        return isinstance(ref, str) and ref in calls
+    # A typed result must name an allowed tool, whatever id it carries; a nameless call is never
+    # a result
+    return kind.endswith("_tool_result") and kind.removesuffix("_tool_result") in tools
 
 
 async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
@@ -814,7 +815,11 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                 continue
             name, ref = block.get("name"), block.get("tool_use_id")
             if tools and name is None and _allowed_result(block, tools, calls):
-                continue  # the result of an allowed call
+                # The result of an allowed call. A search shown only by its result counts as used
+                kind, ref = str(block.get("type")), block.get("tool_use_id")
+                if used is not None and kind != "tool_result" and ref not in calls:
+                    used.append(kind.removesuffix("_tool_result"))
+                continue
             if not tools or not isinstance(name, str) or name not in tools:
                 what = "a tool although it reported none" if not tools else (
                     f"the tool {_tool_name(name)}, which it may not use" if name is not None

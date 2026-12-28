@@ -492,10 +492,14 @@ async def test_with_the_program(program):
         {"type": "server_tool_use", "id": "s1", "name": "x_search"},
         {"type": "tool_use", "tool_use_id": "s1"}]}}, RESULT],
      "Grok sent a tool event Scout does not know: type tool_use"),
-    # A result that names a tool Grok may not use
+    # A result that names a tool Grok may not use, also when it reuses an allowed call's id
     ([INIT, {"type": "user", "message": {"content": [{"type": "web_fetch_tool_result",
                                                      "tool_use_id": "zz"}]}}, RESULT],
      "Grok sent a tool event Scout does not know"),
+    ([INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s1", "name": "x_search"},
+        {"type": "web_fetch_tool_result", "tool_use_id": "s1"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know: type web_fetch_tool_result"),
     ([INIT, {**RESULT, "subtype": "error_max_turns"}], "Grok stopped without an answer"),
 ])
 async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, reason):
@@ -522,6 +526,8 @@ async def test_search_results_go_through(program, events):
     program.events(*events)
     found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
     assert found.answer.startswith("Posts on X say")
+    # Each search counts once, whether its call, its result or both were shown
+    assert len(found.tools_used) == 1 and set(found.tools_used) <= SEARCH_TOOLS
 
 
 async def test_every_cited_source_is_kept(no_log):
