@@ -122,6 +122,7 @@ describe('labels', () => {
   test('provider in words', () => {
     assert.equal(scout.providerLabel(report()), 'web + Nemotron');
     assert.equal(scout.providerLabel(report({ provider_used: 'local' })), 'web + local model');
+    assert.equal(scout.providerLabel(report({ provider_used: 'grok' })), 'live web and X, Grok');
     assert.equal(scout.providerLabel(report({ provider_used: 'local', sensitive: true })), 'offline, local model');
   });
 

@@ -178,6 +178,19 @@ _SCOUT = re.compile(
     r"(?:(?P<private>privately\s+|offline\s+)?(?:research|look\s+up|search\s+(?:the\s+web\s+)?for|"
     r"find\s+out|scout)(?P<private2>\s+privately|\s+offline)?)\s+(?:about\s+)?(?P<rest>.+)",
     re.IGNORECASE)
+# Live research through Grok (src/scout/grok.py), with its web and X search. "privately" or
+# "offline" wins: such a question is answered offline and never goes to Grok
+_SCOUT_LIVE = re.compile(
+    r"(?P<private>privately\s+|offline\s+)?"
+    r"(?:search\s+(?:on\s+)?(?:x|twitter)\s+(?:for|about)|ask\s+grok(?:\s+about)?|"
+    # "live" as the mode, never as the topic: "search for live music" is ordinary research
+    r"(?:research|look\s+up|search)\s+live(?:\s+on\s+the\s+web)?\s+(?:for|about|on)|"
+    r"live\s+(?:search|research)(?:\s+for|\s+on|\s+about)?)\s+(?P<rest>.+?)"
+    r"(?P<private2>\s+privately|\s+offline)?",
+    re.IGNORECASE)
+# The whole sentence is the question here
+_ON_X = re.compile(r"what(?:'s|\s+is|\s+are)\s+(?:people\s+)?(?:on\s+)?(?:x|twitter)\s+saying\s+"
+                   r"about\s+.+?(?P<private>\s+privately|\s+offline)?", re.IGNORECASE)
 _MODE = re.compile(
     r"(?:switch|change|set|put|move|go|turn)\s+(?:the\s+)?(?:pc|machine|computer|it)?\s*(?:over\s+)?"
     r"(?:in)?to\s+(?P<mode>normal|quiet(?:\s+build)?|covert(?:\s+sleep)?|high(?:\s+performance)?|"
@@ -213,6 +226,21 @@ REQUEST_WORDS = re.compile(
     r"change|set|turn|shut|restart|reboot|power|pause|resume|research|look\s+up|search|scout|"
     r"forge|build)\b",
     re.IGNORECASE)
+
+
+_PRIVATE_WORD = re.compile(r"(?i)\b(?:privately|offline)\b")
+
+
+def _without_private_words(text: str) -> str:
+    """The question without its "privately" or "offline", and the commas or brackets around it."""
+    text = re.sub(r"(?i)[\s,;:(\[-]*\b(?:privately|offline)\b[)\]]*", " ", text)
+    return " ".join(text.split()).strip(" ,;:")
+
+
+def _topic(rest: str) -> str:
+    """The question as /scout must read it: /scout takes a first word of "private" or "live" as
+    its mode, so "live music" or "private equity" as the topic gets "about" in front."""
+    return f"about {rest}" if re.match(r"(?:live|private)\b", rest, re.IGNORECASE) else rest
 
 
 def _whole(pattern: str, text: str):
@@ -311,6 +339,15 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
         rest = m.group("rest").strip(" ,.:;-–—\"'")
         if rest:
             return Understood(ASK, "/idea " + _idea_text(rest))
+    if m := _SCOUT_LIVE.fullmatch(said):
+        # "privately" or "offline" anywhere keeps it on this PC: never to Grok
+        private = bool(m.group("private") or m.group("private2") or _PRIVATE_WORD.search(said))
+        if rest := _without_private_words(m.group("rest")) if private else m.group("rest").strip():
+            return Understood(ASK, f"/scout {'private' if private else 'live'} {_topic(rest)}")
+    if m := _ON_X.fullmatch(said):
+        if m.group("private") or _PRIVATE_WORD.search(said):
+            return Understood(ASK, f"/scout private {_without_private_words(said)}")
+        return Understood(ASK, f"/scout live {said.strip()}")
     if m := _SCOUT.fullmatch(said):
         rest = m.group("rest").strip()
         # "Look up my inbox" is the inbox, not web research
@@ -318,7 +355,7 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             return inner
         if rest:
             private = "private " if (m.group("private") or m.group("private2")) else ""
-            return Understood(ASK, f"/scout {private}{rest}")
+            return Understood(ASK, f"/scout {private}{_topic(rest)}")
     if m := _MODE.fullmatch(said):
         word = " ".join((m.group("mode") or m.group("mode2")).lower().split())
         return Understood(ASK, f"/mode {MODES[word]}")

@@ -91,6 +91,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/grok — the repos Grok reviews and the lessons waiting for your OK; /grok help for more\n"
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
+        "/scout live <question> — Grok, with live web and X search\n"
         "/today — today's and tomorrow's calendar events\n"
         "/inbox — the 10 newest emails (read-only)\n"
         "/brief — the morning brief now\n"
@@ -1746,10 +1747,16 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
                "/scout private <question> — offline: the local model only, no search\n"
-               "(a first word of \"private\" always means offline)")
+               "/scout live <question> — Grok, with live web and X search (only the question "
+               "goes to Grok)\n"
+               "(\"private\" among the first words always means offline)")
 SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
+SCOUT_GROK_MARK = "Answered by Grok, with live web and X search."
 # Longer than the API's own worst case: search, pages, NVIDIA, then the local model
 SCOUT_TIMEOUT_SECONDS = 400
+# A live question may first wait on Grok (src/scout/grok.py: TIMEOUT_SECONDS, 150), and the
+# usual research then gets its whole time again: a wide margin over both
+SCOUT_LIVE_TIMEOUT_SECONDS = SCOUT_TIMEOUT_SECONDS + 250
 SCOUT_MAX_SOURCES = 5
 TELEGRAM_MAX_CHARS = 4096
 
@@ -1769,13 +1776,21 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
     return pieces
 
 
-def scout_reply(result: dict) -> str:
+def scout_reply(result: dict, live: bool = False) -> str:
     lines = [SCOUT_OFFLINE_MARK + "\n"] if result.get("offline") else []
+    if result.get("provider_used") == "grok":
+        lines.append(SCOUT_GROK_MARK + "\n")
+    elif live:
+        # Asked live, answered the usual way: say why, in Scout's own words
+        why = str(result.get("fallback_reason") or "").split("; ")[0].removeprefix("grok: ")
+        lines.append(f"Grok was not used ({why[:200] or 'no reason given'}), so this is the "
+                     "usual web search.\n")
     lines.append(result.get("answer", "").strip())
     sources = (result.get("sources") or [])[:SCOUT_MAX_SOURCES]
     if sources:
         lines.append("\nSources:")
-        lines += [f"[{n}] {s.get('title') or s['url']}\n{s['url']}"
+        # A source without a link (a local address Scout took out) keeps its number
+        lines += [f"[{n}] {s.get('title') or s.get('url')}" + (f"\n{s['url']}" if s.get("url") else "")
                   for n, s in enumerate(sources, 1)]
     lines.append(f"\n(answered by {result.get('provider_used', 'unknown')})")
     return "\n".join(lines)
@@ -1787,22 +1802,33 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     parts = (message.text or "").split(maxsplit=1)
     question = parts[1].strip() if len(parts) == 2 else ""
-    # "private" as the first word, followed by any space or a line break (or ":" / ","), means
-    # offline. Splitting on spaces alone would send "private\n<question>" to the web.
-    words = question.split(maxsplit=1)
-    sensitive = bool(words) and words[0].rstrip(":,").lower() == "private"
-    if sensitive:
+    # "private" or "live" as the first words, each followed by any space or a line break (or ":"
+    # / ","). Splitting on spaces alone would send "private\n<question>" to the web. "private"
+    # wins: "/scout live private ..." and "/scout private live ..." are both offline
+    sensitive = live = False
+    for _ in range(2):
+        words = question.split(maxsplit=1)
+        word = words[0].rstrip(":,").lower() if words else ""
+        if word not in ("private", "live"):
+            break
+        sensitive, live = sensitive or word == "private", live or word == "live"
         question = words[1].strip() if len(words) == 2 else ""
+    live = live and not sensitive
     if not question:
         await message.reply_text(SCOUT_USAGE)
         return
     await message.reply_text("Answering offline with the local model..." if sensitive
+                             else "Asking Grok, with live web and X search..." if live
                              else "Researching...")
     try:
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/scout/research", headers=_api_headers(),
-                                    json={"question": question, "sensitive": sensitive},
-                                    timeout=SCOUT_TIMEOUT_SECONDS)
+                                    # "live" only when asked, so an API not yet
+                                    # restarted with it still takes every other /scout
+                                    json={"question": question, "sensitive": sensitive,
+                                          **({"live": True} if live else {})},
+                                    timeout=SCOUT_LIVE_TIMEOUT_SECONDS if live
+                                    else SCOUT_TIMEOUT_SECONDS)
     except Exception as e:
         logger.error("Scout request error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
@@ -1811,7 +1837,7 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(f"Scout failed ({res.status_code}): {_detail(res)}".strip())
         return
     # Plain text, no Markdown: the answer is built from web pages
-    for piece in split_message(scout_reply(res.json())):
+    for piece in split_message(scout_reply(res.json(), live)):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 

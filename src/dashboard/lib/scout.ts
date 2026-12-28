@@ -52,6 +52,7 @@ export function reportPath(id: string): string {
 // Where an answer came from, in words
 export function providerLabel(report: Pick<ScoutReport, 'provider_used' | 'sensitive'>): string {
   if (report.sensitive) return 'offline, local model';
+  if (report.provider_used === 'grok') return 'live web and X, Grok';
   return report.provider_used === 'nvidia' ? 'web + Nemotron' : 'web + local model';
 }
 

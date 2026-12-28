@@ -18,7 +18,7 @@ from src.config import get_settings
 from src.db.models import Project, ScoutReport
 from src.db.session import get_db
 from src.events import emit
-from src.scout.pipeline import Scout, ScoutError
+from src.scout.pipeline import Scout, ScoutError, may_ask_grok
 
 router = APIRouter(prefix="/api/scout", tags=["scout"])
 logger = logging.getLogger(__name__)
@@ -45,7 +45,9 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
 
     started = time.monotonic()
     # The question itself stays out of events: it may be sensitive
-    details = {"project": data.project, "sensitive": data.sensitive}
+    # live as it is used: a private question, or a local-only project's, is never sent to Grok
+    details = {"project": data.project, "sensitive": data.sensitive,
+               "live": data.live and may_ask_grok(data.project, data.sensitive) is None}
     async def failed(reason: str):
         await emit("scout.research.failed", "api", module="scout", project_id=project_id,
                    actor=actor[:50], status="error",
@@ -53,7 +55,8 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
                    payload={**details, "error": reason[:500]})
 
     try:
-        report = await scout.research(data.question, data.project, data.sensitive, project_id)
+        report = await scout.research(data.question, data.project, data.sensitive, project_id,
+                                      live=data.live)
         latency_ms = int((time.monotonic() - started) * 1000)
         row = ScoutReport(question=data.question, project_id=project_id,
                           sensitive=data.sensitive, provider_used=report.provider_used,
@@ -76,7 +79,8 @@ async def research(data: ScoutResearchRequest, db: AsyncSession = Depends(get_db
                         "model": report.model, "offline": report.offline,
                         "sources": len(report.sources), "fallback_reason": report.fallback_reason})
     return ScoutResearchResponse(id=row.id, answer=row.answer, sources=row.sources,
-                                 provider_used=row.provider_used, offline=report.offline)
+                                 provider_used=row.provider_used, offline=report.offline,
+                                 fallback_reason=report.fallback_reason)
 
 
 # How much of an answer the Scout page's list shows
