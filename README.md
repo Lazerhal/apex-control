@@ -94,7 +94,11 @@ outside models):
 `SCOUT_GROK=false` turns the tier off; `SCOUT_GROK_PER_DAY` (default 20; 0 turns it off too) caps
 live questions a day, counted from model_runs since midnight in `APEX_TIMEZONE`, apart from the
 reviews' limit. `SCOUT_GROK_TIMEOUT` (default 240, 60 to 600) is how many seconds Grok may take
-for one question; X questions run many searches. Off, past the cap, or when Grok fails (not
+for one question in all; X questions run many searches. One try gets `SCOUT_GROK_TRY_TIMEOUT`
+(default 90, 60 to 600): a slow try is stopped and the question asked again, while at least 60
+seconds are left, since the same question often answers in under a minute the second time. Each
+try counts toward `SCOUT_GROK_PER_DAY`. A citation number past the sources kept is taken out of
+the answer, so none points to nothing. Off, past the cap, or when Grok fails (not
 installed, signed out, past that time, a tool it may not have), the question gets the usual web research and the reply starts
 "Grok was not used (why)". Restart the API and the bot (`apex-api` and `apex-bot`) after a
 change in `.env`: the bot waits for Grok's time too.
