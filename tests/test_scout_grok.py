@@ -546,13 +546,14 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
     # The call, its result with its id, then an id-less result of the same search
     [INIT, {"type": "assistant", "message": {"content": [
         {"type": "server_tool_use", "id": "s8", "name": "web_search"},
-        {"type": "web_search_tool_result", "tool_use_id": "s8", "content": []}]}}, RESULT],
+        {"type": "web_search_tool_result", "tool_use_id": "s8", "content": []},
+        {"type": "web_search_tool_result", "content": []}]}}, RESULT],
 ])
 async def test_search_results_go_through(program, events):
     program.events(*events)
     found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
     assert found.answer.startswith("Posts on X say")
-    # Each search counts once, whether its call, its result or both were shown
+    # Each tool is listed once, whether its call, its result or both were shown
     assert len(found.tools_used) == 1 and set(found.tools_used) <= SEARCH_TOOLS
 
 
@@ -742,12 +743,15 @@ def test_the_grok_timeout_is_at_least_the_start_wait():
                  _env_file=None, scout_grok_timeout=START_TIMEOUT - 1)
 
 
-async def test_two_searches_shown_only_by_results_count_twice(program):
+async def test_each_tool_used_is_listed_once_in_order(program):
     program.events(INIT, {"type": "user", "message": {"content": [
         {"type": "web_search_tool_result", "content": []},
-        {"type": "web_search_tool_result", "content": []}]}}, RESULT)
+        {"type": "x_search_tool_result", "content": []},
+        {"type": "web_search_tool_result", "content": []}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "server_tool_use", "id": "s9", "name": "x_search"}]}}, RESULT)
     found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
-    assert found.tools_used == ["web_search", "web_search"]
+    assert found.tools_used == ["web_search", "x_search"]
 
 
 async def test_slow_lookups_count_as_local(no_log, monkeypatch):

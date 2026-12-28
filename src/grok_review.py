@@ -762,6 +762,13 @@ def _shape(block: dict) -> str:
     return f"type {_tool_name(block.get('type'))}, keys {keys}"
 
 
+def _note(used: list[str] | None, tool: str) -> None:
+    """used lists each tool Grok used, once, in the order it first used it. The stream does not
+    always pair a search's call and result, so the searches themselves are not counted."""
+    if used is not None and tool not in used:
+        used.append(tool)
+
+
 def _allowed_result(block: dict, tools: frozenset[str], calls: set[str]) -> bool:
     """A nameless block that is the result of an allowed call: a plain tool_result whose
     tool_use_id is one of those calls, or a typed result whose type names an allowed tool, as
@@ -805,12 +812,6 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
     if isinstance(first.get("model"), str):
         run.model = first["model"][:100] or run.model
     calls: set[str] = set()  # the ids of the allowed tool calls made so far
-    counted: set[str] = set()  # the ids already noted in used, by their call or their result
-    # Searches noted in used from a typed result with no id: its call, if shown later, is the same
-    # search and is not noted again. And searches noted by their call, not yet by a result: an
-    # id-less result after one of them is that search's
-    unmatched: list[str] = []
-    waiting: list[str] = []
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
@@ -822,42 +823,19 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
             name, ref = block.get("name"), block.get("tool_use_id")
             if tools and name is None and _allowed_result(block, tools, calls):
                 # The result of an allowed call. A search shown only by its result counts as
-                # used, once. Its id is never taken as an allowed call: only a named call makes
-                # one, so a plain tool_result for an id no call showed still stops Grok
+                # used. Its id is never taken as an allowed call: only a named call makes one, so
+                # a plain tool_result for an id no call showed still stops Grok
                 kind = str(block.get("type"))
                 if kind != "tool_result":
-                    tool = kind.removesuffix("_tool_result")
-                    if isinstance(ref, str) and ref in counted:
-                        if tool in waiting:
-                            waiting.remove(tool)
-                        continue
-                    if isinstance(ref, str):
-                        counted.add(ref)
-                    elif tool in waiting:
-                        waiting.remove(tool)  # the result of a call already noted
-                        continue
-                    else:
-                        unmatched.append(tool)
-                    if used is not None:
-                        used.append(tool)
+                    _note(used, kind.removesuffix("_tool_result"))
                 continue
             if not tools or not isinstance(name, str) or name not in tools:
                 what = "a tool although it reported none" if not tools else (
                     f"the tool {_tool_name(name)}, which it may not use" if name is not None
                     else f"a tool event with no name ({_shape(block)}), which it may not use")
                 raise ReviewError(f"Grok used {what}, so it was stopped.")
-            ids = {block[key] for key in ("id", "tool_use_id") if isinstance(block.get(key), str)}
-            calls |= ids
-            # Not again when its result came first and was counted
-            if ids & counted:
-                pass
-            elif name in unmatched:
-                unmatched.remove(name)
-            else:
-                waiting.append(name)
-                if used is not None:
-                    used.append(name)
-            counted |= ids
+            calls |= {block[key] for key in ("id", "tool_use_id") if isinstance(block.get(key), str)}
+            _note(used, name)
     result = event or {}
     for name, value in reported_usage(result).items():
         setattr(run, name, value)
