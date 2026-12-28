@@ -807,8 +807,10 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
     calls: set[str] = set()  # the ids of the allowed tool calls made so far
     counted: set[str] = set()  # the ids already noted in used, by their call or their result
     # Searches noted in used from a typed result with no id: its call, if shown later, is the same
-    # search and is not noted again
+    # search and is not noted again. And searches noted by their call, not yet by a result: an
+    # id-less result after one of them is that search's
     unmatched: list[str] = []
+    waiting: list[str] = []
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
@@ -826,11 +828,14 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                 if kind != "tool_result":
                     tool = kind.removesuffix("_tool_result")
                     if isinstance(ref, str) and ref in counted:
+                        if tool in waiting:
+                            waiting.remove(tool)
                         continue
                     if isinstance(ref, str):
                         counted.add(ref)
-                    elif used is not None and tool in used:
-                        continue  # no id to match: counted already if its tool was
+                    elif tool in waiting:
+                        waiting.remove(tool)  # the result of a call already noted
+                        continue
                     else:
                         unmatched.append(tool)
                     if used is not None:
@@ -848,8 +853,10 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                 pass
             elif name in unmatched:
                 unmatched.remove(name)
-            elif used is not None:
-                used.append(name)
+            else:
+                waiting.append(name)
+                if used is not None:
+                    used.append(name)
             counted |= ids
     result = event or {}
     for name, value in reported_usage(result).items():

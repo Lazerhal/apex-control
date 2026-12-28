@@ -3,6 +3,7 @@
 The privacy rule (the master plan: no private data to outside models) is tested at every layer:
 the pipeline, the tier itself, the API, Telegram and plain language. Only a public question goes to
 Grok, and nothing but the question."""
+import asyncio
 import json
 import os
 import re
@@ -542,6 +543,10 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
     [INIT, {"type": "assistant", "message": {"content": [
         {"type": "server_tool_use", "id": "s6", "name": "web_search"},
         {"type": "web_search_tool_result", "content": []}]}}, RESULT],
+    # The call, its result with its id, then an id-less result of the same search
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s8", "name": "web_search"},
+        {"type": "web_search_tool_result", "tool_use_id": "s8", "content": []}]}}, RESULT],
 ])
 async def test_search_results_go_through(program, events):
     program.events(*events)
@@ -735,3 +740,34 @@ def test_the_grok_timeout_is_at_least_the_start_wait():
     with pytest.raises(ValidationError):
         Settings(database_url="postgresql://x", apex_session_secret="s", jwt_secret_key="j" * 40,
                  _env_file=None, scout_grok_timeout=START_TIMEOUT - 1)
+
+
+async def test_two_searches_shown_only_by_results_count_twice(program):
+    program.events(INIT, {"type": "user", "message": {"content": [
+        {"type": "web_search_tool_result", "content": []},
+        {"type": "web_search_tool_result", "content": []}]}}, RESULT)
+    found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
+    assert found.tools_used == ["web_search", "web_search"]
+
+
+async def test_slow_lookups_count_as_local(no_log, monkeypatch):
+    async def slow(host, resolver=None):
+        await asyncio.sleep(10)
+    monkeypatch.setattr(scout_grok, "public_address", slow)
+    monkeypatch.setattr(scout_grok, "LOOKUP_SECONDS", 0.05)
+    found = await GrokTier(FakeAsk(), no_count).ask("Q?", sensitive=False)
+    assert [s["url"] for s in found.sources] == ["", ""]
+
+
+async def test_all_lookups_together_have_a_limit(no_log, monkeypatch):
+    calls = []
+
+    async def slowish(host, resolver=None):
+        calls.append(host)
+        await asyncio.sleep(0.03)
+        return "93.184.216.34"
+    monkeypatch.setattr(scout_grok, "public_address", slowish)
+    monkeypatch.setattr(scout_grok, "LOOKUPS_SECONDS", 0.05)
+    lines = "\n".join(f"[{n}] T{n} - https://h{n}.example.com/" for n in range(1, 11))
+    found = await GrokTier(FakeAsk(f"A [10].\nSources:\n{lines}"), no_count).ask("Q?", sensitive=False)
+    assert len(found.sources) == 10 and len(calls) < 10 and found.sources[-1]["url"] == ""
