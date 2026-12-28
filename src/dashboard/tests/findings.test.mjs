@@ -254,11 +254,16 @@ describe('checkLines', () => {
   });
 
   test('a failed, missed or interrupted run never says nothing to report', () => {
-    for (const result of ['failed', 'missed', 'interrupted', 'running']) {
+    for (const result of ['failed', 'missed', 'interrupted', 'running', 'skipped']) {
       const [first] = lines({ last_result: result });
       assert.doesNotMatch(first, /nothing to report/);
     }
     assert.match(lines({ last_result: 'failed' })[0], /^The last check failed 2:20 PM \(40 min ago\)\./);
+  });
+
+  test('a skipped run says nothing was checked', () => {
+    assert.equal(lines({ last_result: 'skipped' })[0],
+      'The last run read nothing because no source was set up then, so nothing has been checked since. Next check 3:20 PM.');
   });
 
   test('never ran, off, and nothing set up', () => {

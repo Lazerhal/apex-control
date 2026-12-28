@@ -242,7 +242,9 @@ export type FindingsCheckSource = { on: boolean; count: number };
 export type FindingsCheck = {
   enabled: boolean;
   last_run: string | null;
-  last_result: string | null; // ok, failed, running, missed, interrupted; null: never ran
+  // ok, failed, running, missed, interrupted, skipped (nothing was set up then); null: never ran.
+  // last_run is when the last run that read something ended
+  last_result: string | null;
   previous_result?: string | null; // while running: how the run before ended (ok, failed)
   next_run: string | null;
   sentry: FindingsCheckSource;
@@ -286,6 +288,9 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
       first = !last ? 'Checking now, for the first time.'
         : check.previous_result === 'failed' ? `Checking now. The one before failed${when}; findings may be missing until this one ends.`
           : `Checking now. The one before ended${when}.`;
+      break;
+    case 'skipped':
+      first = 'The last run read nothing because no source was set up then, so nothing has been checked since.';
       break;
     case 'missed':
     case 'interrupted':

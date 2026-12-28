@@ -659,6 +659,24 @@ async def test_check_while_running_says_how_the_run_before_ended(client, session
     assert (await client.get("/api/findings/check")).json()["previous_result"] == "failed"
 
 
+async def test_check_while_running_needs_no_event_to_see_a_failure(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    # The run before failed, but its job.failed event could not be stored
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="running", last_error="SourceError"))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "failed"
+
+
+async def test_run_job_says_it_skipped_when_nothing_is_set_up(monkeypatch):
+    from src.findings_ingest import run
+    from src.scheduler.jobs import SKIPPED
+    monkeypatch.setattr(run, "get_settings", lambda: settings())
+    assert await run.run_job() == SKIPPED
+
+
 async def test_check_while_running_ignores_an_older_failure(client, session, monkeypatch):
     from src.api.routers import findings as router
     from src.db.models import Event, JobsRegistry

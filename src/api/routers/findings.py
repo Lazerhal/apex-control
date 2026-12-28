@@ -99,19 +99,24 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
     """The findings job's last run, next run and which sources are set up. Reads only; holds no
     error text (the scheduler keeps only the error's kind, and the supervisor reports it)."""
     settings = get_settings()
-    job = (await db.execute(select(JobsRegistry.last_run, JobsRegistry.last_result)
+    job = (await db.execute(select(JobsRegistry.last_run, JobsRegistry.last_result,
+                                   JobsRegistry.last_error)
                             .where(JobsRegistry.apscheduler_id == INGEST_JOB))).first()
     next_at = await db.scalar(select(SchedulerJob.next_run_time)
                               .where(SchedulerJob.id == INGEST_JOB))
     previous = None
     if job and job.last_result == "running" and job.last_run:
-        # The scheduler's record holds only "running" now; its job.failed event, sent as the
-        # previous run ended, says whether that one failed
-        failed_at = await db.scalar(
-            select(Event.created_at).where(Event.kind == "job.failed", Event.target == INGEST_JOB,
-                                           Event.created_at >= job.last_run - timedelta(minutes=1))
-            .order_by(Event.created_at.desc()).limit(1))
-        previous = "failed" if failed_at else "ok"
+        # The scheduler's record says only "running" now. It keeps the kind of error the run
+        # before ended with, and that run's job.failed event says the same: either one will do,
+        # so a lost event alone doesn't hide a failure
+        failed_at = None
+        if not job.last_error:
+            failed_at = await db.scalar(
+                select(Event.created_at).where(Event.kind == "job.failed",
+                                               Event.target == INGEST_JOB,
+                                               Event.created_at >= job.last_run - timedelta(minutes=1))
+                .order_by(Event.created_at.desc()).limit(1))
+        previous = "failed" if job.last_error or failed_at else "ok"
     next_run = None
     if isinstance(next_at, (int, float)):
         try:
