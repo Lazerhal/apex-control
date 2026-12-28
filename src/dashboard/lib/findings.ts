@@ -236,3 +236,61 @@ export function ago(value: string | null, now: number = Date.now()): string {
   if (hours < 24) return `${hours} h ago`;
   return `${Math.floor(hours / 24)} d ago`;
 }
+
+// GET /api/findings/check: how Sentinel's hourly findings check last went (src/findings_ingest)
+export type FindingsCheckSource = { on: boolean; count: number };
+export type FindingsCheck = {
+  enabled: boolean;
+  last_run: string | null;
+  last_result: string | null; // ok, failed, running, missed, interrupted; null: never ran
+  next_run: string | null;
+  sentry: FindingsCheckSource;
+  plausible: FindingsCheckSource;
+};
+
+// A time of day, with the day when it is not today, in the viewer's time zone (or timeZone)
+export function clockTime(value: string | null, now: number = Date.now(), timeZone?: string): string | null {
+  const t = time(value);
+  if (t === -Infinity) return null;
+  const day = (ms: number) => new Date(ms).toLocaleDateString('en-US', { timeZone });
+  const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit', timeZone };
+  if (day(t) !== day(now)) Object.assign(options, { month: 'short', day: 'numeric' });
+  return new Date(t).toLocaleString('en-US', options);
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+// What the empty Findings page says about the hourly check: its last run first, then what it
+// reads. Never claims "nothing to report" unless the last run went well.
+export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZone?: string): string[] {
+  const sources: string[] = [];
+  if (check.sentry.on) sources.push(`Sentry (${plural(check.sentry.count, 'project')}, errors in the last 24 hours)`);
+  if (check.plausible.on) sources.push(`Plausible (${plural(check.plausible.count, 'site')}, this week against the week before; under 50 visitors the week before gives no finding)`);
+  if (!check.enabled) return ['The hourly findings check is off (FINDINGS_INGEST=false).'];
+  if (!sources.length) return ['Sentry and Plausible are not set up yet, so nothing is checked.'];
+  const last = clockTime(check.last_run, now, timeZone);
+  const next = clockTime(check.next_run, now, timeZone);
+  const when = last ? ` ${last} (${ago(check.last_run, now)})` : '';
+  let first: string;
+  switch (check.last_result) {
+    case 'ok':
+      first = last ? `Last checked ${last} (${ago(check.last_run, now)}): nothing to report.` : 'Last check went well: nothing to report.';
+      break;
+    case 'failed':
+      first = `The last check failed${when}. The supervisor has the details; findings may be missing until it runs again.`;
+      break;
+    case 'running':
+      first = last ? `Checking now. The one before ended${when}.` : 'Checking now, for the first time.';
+      break;
+    case 'missed':
+    case 'interrupted':
+      first = `The last check was ${check.last_result}${last ? `; the one before ended${when}` : ''}.`;
+      break;
+    default:
+      first = 'The hourly check has not run yet.';
+  }
+  if (next) first += ` Next check ${next}.`;
+  return [first, `It reads ${sources.join(' and ')}.`];
+}

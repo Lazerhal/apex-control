@@ -4,10 +4,12 @@ import { useRouter } from 'next/navigation';
 import { ApiError, api, apiFetch } from '@/lib/api';
 import {
   type Finding,
+  type FindingsCheck,
   type ProjectChoice,
   SEVERITY_COLORS,
   STATUS_COLORS,
   ago,
+  checkLines,
   countFindings,
   filterFindings,
   findingQuery,
@@ -79,6 +81,8 @@ export default function FindingsPage() {
   // The findings being marked, each on its own, so one finishing never frees another
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [projects, setProjects] = useState<ProjectChoice[] | null>(null);
+  // The hourly findings check, so an empty list says when it last looked (null: not loaded)
+  const [check, setCheck] = useState<FindingsCheck | null>(null);
 
   useEffect(() => {
     api.getProjects().then(p => setProjects(projectChoices(p))).catch(console.error);
@@ -111,6 +115,10 @@ export default function FindingsPage() {
   }, [showClosed, projectKey, severity]);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    apiFetch('/api/findings/check').then((data: FindingsCheck) => setCheck(data), console.error);
+  }, []);
 
   // The newest load, so a refresh after marking uses the filters as they are by then
   const latestLoadFn = useRef(load);
@@ -207,10 +215,17 @@ export default function FindingsPage() {
       {loadError && shown.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
           {findings.length === 0 && !filtered && !showClosed ? (
-            <>
-              No findings yet.<br />
-              Sentry errors and Plausible traffic become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
-            </>
+            check ? (
+              <>
+                No open findings.<br />
+                {checkLines(check).map(line => <span key={line}>{line}<br /></span>)}
+              </>
+            ) : (
+              <>
+                No findings yet.<br />
+                Sentry errors and Plausible traffic become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
+              </>
+            )
           ) : filtered ? 'No findings match these filters.' : 'No findings to show.'}
         </div>
       ) : (

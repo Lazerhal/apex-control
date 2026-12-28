@@ -237,3 +237,40 @@ describe('ago', () => {
     assert.equal(findings.ago('2026-12-22T12:00:00Z', now), 'just now');
   });
 });
+
+describe('checkLines', () => {
+  const NOW = Date.UTC(2026, 11, 28, 21, 0); // 3:00 PM in Chicago
+  const base = {
+    enabled: true, last_run: new Date(Date.UTC(2026, 11, 28, 20, 20)).toISOString(), last_result: 'ok',
+    next_run: new Date(Date.UTC(2026, 11, 28, 21, 20)).toISOString(),
+    sentry: { on: true, count: 3 }, plausible: { on: true, count: 2 },
+  };
+  const lines = (extra) => findings.checkLines({ ...base, ...extra }, NOW, 'America/Chicago');
+
+  test('a run that went well says nothing to report, with its time and the next one', () => {
+    const [first, second] = lines({});
+    assert.equal(first, 'Last checked 2:20 PM (40 min ago): nothing to report. Next check 3:20 PM.');
+    assert.match(second, /^It reads Sentry \(3 projects, errors in the last 24 hours\) and Plausible \(2 sites,/);
+  });
+
+  test('a failed, missed or interrupted run never says nothing to report', () => {
+    for (const result of ['failed', 'missed', 'interrupted', 'running']) {
+      const [first] = lines({ last_result: result });
+      assert.doesNotMatch(first, /nothing to report/);
+    }
+    assert.match(lines({ last_result: 'failed' })[0], /^The last check failed 2:20 PM \(40 min ago\)\./);
+  });
+
+  test('never ran, off, and nothing set up', () => {
+    assert.match(lines({ last_result: null, last_run: null })[0], /^The hourly check has not run yet\./);
+    assert.deepEqual(lines({ enabled: false }), ['The hourly findings check is off (FINDINGS_INGEST=false).']);
+    assert.deepEqual(lines({ sentry: { on: false, count: 0 }, plausible: { on: false, count: 2 } }),
+      ['Sentry and Plausible are not set up yet, so nothing is checked.']);
+  });
+
+  test('only the sources that are on are named, and other days show their date', () => {
+    const [first, second] = lines({ plausible: { on: false, count: 0 }, last_run: new Date(Date.UTC(2026, 11, 26, 20, 20)).toISOString() });
+    assert.match(first, /^Last checked Dec 26, 2:20 PM \(2 d ago\)/);
+    assert.equal(second, 'It reads Sentry (3 projects, errors in the last 24 hours).');
+  });
+});

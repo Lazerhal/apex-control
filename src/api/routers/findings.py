@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager
@@ -15,7 +16,8 @@ from sqlalchemy.orm import contains_eager
 from src.api.schemas import (
     FINDING_CLOSED_STATUSES, FindingItem, FindingUpdate, ProjectKeyRef, SafeText,
 )
-from src.db.models import Project, Recommendation
+from src.config import get_settings
+from src.db.models import JobsRegistry, Project, Recommendation, SchedulerJob
 from src.db.session import get_db
 from src.events import emit
 
@@ -23,6 +25,27 @@ router = APIRouter(prefix="/api/findings", tags=["findings"])
 
 # Most severe first. Any other severity sorts after these.
 SEVERITY_ORDER = ("critical", "high", "medium", "low")
+
+
+# The findings-ingest job in src/scheduler/jobs.py
+INGEST_JOB = "findings-ingest"
+
+
+class FindingsCheckSource(BaseModel):
+    on: bool
+    count: int  # Sentry projects or Plausible sites listed in the settings
+
+
+class FindingsCheck(BaseModel):
+    """How Sentinel's hourly findings check last went, for an empty Findings page: so "nothing
+    to report" can be told apart from "never ran" or "failed"."""
+    enabled: bool             # FINDINGS_INGEST
+    last_run: datetime | None  # when the last run ended (ok or failed)
+    # ok, failed, running, missed or interrupted, as the scheduler recorded it; None: never ran
+    last_result: str | None
+    next_run: datetime | None
+    sentry: FindingsCheckSource
+    plausible: FindingsCheckSource
 
 
 def _live_findings():
@@ -66,6 +89,32 @@ async def list_findings(
         query.order_by(rank, newest, Recommendation.created_at.desc(), Recommendation.id)
         .limit(limit))
     return result.scalars().all()
+
+
+@router.get("/check", response_model=FindingsCheck)
+async def findings_check(db: AsyncSession = Depends(get_db)):
+    """The findings job's last run, next run and which sources are set up. Reads only; holds no
+    error text (the scheduler keeps only the error's kind, and the supervisor reports it)."""
+    settings = get_settings()
+    job = (await db.execute(select(JobsRegistry.last_run, JobsRegistry.last_result)
+                            .where(JobsRegistry.apscheduler_id == INGEST_JOB))).first()
+    next_at = await db.scalar(select(SchedulerJob.next_run_time)
+                              .where(SchedulerJob.id == INGEST_JOB))
+    next_run = None
+    if isinstance(next_at, (int, float)):
+        try:
+            next_run = datetime.fromtimestamp(next_at, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            next_run = None
+    return FindingsCheck(
+        enabled=settings.findings_ingest,
+        last_run=job.last_run if job else None,
+        last_result=job.last_result if job else None,
+        next_run=next_run,
+        sentry=FindingsCheckSource(on=settings.sentry_ready,
+                                   count=len(settings.sentry_project_list)),
+        plausible=FindingsCheckSource(on=settings.plausible_ready,
+                                      count=len(settings.plausible_site_list)))
 
 
 @router.patch("/{finding_id}", response_model=FindingItem)

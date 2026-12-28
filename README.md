@@ -1149,6 +1149,12 @@ saved, then the job fails naming what failed, so the supervisor says so. A key i
   as the site is named in Plausible.
 - `FINDINGS_INGEST=false` turns the whole job off.
 
+**When the page is empty.** `GET /api/findings/check` gives the job's last run (when it ended
+and whether it went well, as the scheduler recorded it), its next run, and which sources are set
+up, with no error text. The Findings page shows it under an empty list ("Last checked 2:20 PM (40
+min ago): nothing to report. Next check 3:20 PM."), and says so instead when the last run failed,
+was missed or interrupted, never ran, or nothing is set up.
+
 To see what it would make without writing anything, then to run it once:
 
 ```sh

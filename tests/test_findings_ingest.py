@@ -615,3 +615,38 @@ def test_settings_errors_never_show_the_token():
     with pytest.raises(ValidationError) as e:
         settings(sentry_token="secret token value")
     assert "secret token value" not in str(e.value)
+
+
+# ── The Findings page's check line ───────────────────────────────
+
+async def test_check_says_how_the_last_run_went(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import JobsRegistry, SchedulerJob
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY_BOTH, **PLAUSIBLE))
+    res = await client.get("/api/findings/check")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    # Never ran: no row yet
+    assert body["last_run"] is None and body["last_result"] is None and body["next_run"] is None
+    assert body["enabled"] is True
+    assert body["sentry"] == {"on": True, "count": 2}
+    assert body["plausible"] == {"on": True, "count": 1}
+
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="ok", last_error=None))
+    session.add(SchedulerJob(id="findings-ingest", next_run_time=(NOW + timedelta(hours=1)).timestamp(),
+                             job_state=b""))
+    await session.commit()
+    body = (await client.get("/api/findings/check")).json()
+    assert body["last_result"] == "ok"
+    assert datetime.fromisoformat(body["last_run"]) == NOW
+    assert datetime.fromisoformat(body["next_run"]) == NOW + timedelta(hours=1)
+    assert "last_error" not in body
+
+
+async def test_check_with_nothing_set_up(client, monkeypatch):
+    from src.api.routers import findings as router
+    monkeypatch.setattr(router, "get_settings", lambda: settings(findings_ingest=False))
+    body = (await client.get("/api/findings/check")).json()
+    assert body["enabled"] is False
+    assert body["sentry"] == {"on": False, "count": 0} and body["plausible"] == {"on": False, "count": 0}
