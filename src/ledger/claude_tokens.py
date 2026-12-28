@@ -57,13 +57,16 @@ def log_dirs() -> list[Path]:
     if setting.lower() == "off":
         return []
     if setting:
-        return list(dict.fromkeys(Path(p.strip()).expanduser() for p in setting.split(",")
+        # Normalized, so a file's saved path and its folder always compare in the same form
+        return list(dict.fromkeys(Path(os.path.normpath(os.path.expanduser(p.strip())))
+                                  for p in setting.split(",")
                                   if p.strip()))
     found = []
     for config in os.environ.get("CLAUDE_CONFIG_DIR", "").split(","):
         if config.strip():
             found.append(Path(config.strip()).expanduser() / "projects")
     found += [Path.home() / ".config" / "claude" / "projects", Path.home() / ".claude" / "projects"]
+    found = [Path(os.path.normpath(p)) for p in found]
     return [p for p in dict.fromkeys(found) if p.is_dir()]
 
 
@@ -379,7 +382,7 @@ async def scan(session_factory=None) -> ScanResult:
     # Files that are gone: their answers stay, only where-to-read-from goes. One in a folder
     # that could not be listed this time may still be there: it keeps its place
     gone = {path for path in set(known) - {str(p) for p in paths}
-            if not any(under(path, folder) for folder in failed)}
+            if not any(under(os.path.normpath(path), folder) for folder in failed)}
     if gone:
         async with session_factory() as db:
             await db.execute(delete(ClaudeLogFile).where(ClaudeLogFile.path.in_(gone)))

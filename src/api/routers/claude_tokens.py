@@ -42,6 +42,10 @@ FIELDS = ("input", "output", "cache_read", "cache_creation")
 UNNAMED = "unnamed:"
 
 
+def live_key(row) -> str:
+    return row.session_id or f"{UNNAMED}{row.origin or ''}:{row.project_id or ''}"
+
+
 # ── Taking in the metrics ─────────────────────────────────────────
 
 def _key_matches(request: Request) -> bool:
@@ -134,12 +138,13 @@ class Pair:
 
 
 class Session(Pair):
-    __slots__ = ("project_id", "origin", "log_origin", "entrypoint", "models", "first_at",
-                 "last_at")
+    # project_id: the first live point's project; log_project: the logs' project
+    __slots__ = ("project_id", "log_project", "origin", "log_origin", "entrypoint", "models",
+                 "first_at", "last_at")
 
     def __init__(self):
         super().__init__()
-        self.project_id = self.origin = self.log_origin = None
+        self.project_id = self.log_project = self.origin = self.log_origin = None
         self.entrypoint = None
         self.models = set()
         self.first_at = self.last_at = None
@@ -191,7 +196,7 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
         values = {name: getattr(row, name) for name in FIELDS}
         s = sessions[row.session_id]
         s.logs.add(**values)
-        s.project_id = s.project_id or row.project_id
+        s.log_project = s.log_project or row.project_id
         s.log_origin = s.log_origin or row.origin
         s.entrypoint = s.entrypoint or row.entrypoint
         s.models.add(row.model)
@@ -206,7 +211,7 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
         # they are no session of their own (several launches can share one label)
         if not row.session_id:
             unnamed += int(row.tokens or 0)
-        s = sessions[row.session_id or f"{UNNAMED}{row.origin or ''}:{row.project_id or ''}"]
+        s = sessions[live_key(row)]
         s.live.add(**values)
         s.origin = s.origin or row.origin
         s.project_id = s.project_id or row.project_id
@@ -225,25 +230,40 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
                 .where(m.session_id.in_(unplaced)).distinct(m.session_id)
                 .order_by(m.session_id, m.at.desc()))).all():
             s = sessions[row.session_id]
-            s.project_id = row.project_id or s.project_id
+            s.log_project = row.project_id
             s.log_origin, s.entrypoint = row.origin, row.entrypoint
 
-    ids = {s.project_id for s in sessions.values() if s.project_id}
+    ids = {s.log_project for s in sessions.values() if s.log_project} \
+        | {row.project_id for row in (*log_rows, *live_rows) if row.project_id}
     projects = {pr.id: pr for pr in await db.scalars(select(Project).where(Project.id.in_(ids)))} \
         if ids else {}
 
-    by_project, by_origin = defaultdict(Pair), defaultdict(Pair)
-    project_sessions, origin_sessions = defaultdict(int), defaultdict(int)
+    def known(pid):
+        return pid if pid in projects else None
+
+    # By project, row by row: a live point counts for the project it was stored with (its logs'
+    # project when it has none), so one session's tokens can fall to two projects
+    by_project = defaultdict(Pair)
+    project_sessions = defaultdict(set)
+    for row in log_rows:
+        pid = known(row.project_id)
+        by_project[pid].logs.add(**{name: getattr(row, name) for name in FIELDS})
+        project_sessions[pid].add(row.session_id)
+    for row in live_rows:
+        sid = live_key(row)
+        pid = known(row.project_id or sessions[sid].log_project)
+        by_project[pid].live.add(**{row.kind: row.tokens})
+        if not sid.startswith(UNNAMED):
+            project_sessions[pid].add(sid)
+
+    by_origin, origin_sessions = defaultdict(Pair), defaultdict(int)
     check = SourceCheck(both=0, logs_only=0, live_only=0, differ=0)
     for sid, s in sessions.items():
-        pid = s.project_id if s.project_id in projects else None
         origin = s.origin or s.log_origin or "other"
         named = not sid.startswith(UNNAMED)
-        for target, counter, key in ((by_project, project_sessions, pid),
-                                     (by_origin, origin_sessions, origin)):
-            target[key].logs.add(**{n: getattr(s.logs, n) for n in FIELDS})
-            target[key].live.add(**{n: getattr(s.live, n) for n in FIELDS})
-            counter[key] += named
+        by_origin[origin].logs.add(**{n: getattr(s.logs, n) for n in FIELDS})
+        by_origin[origin].live.add(**{n: getattr(s.live, n) for n in FIELDS})
+        origin_sessions[origin] += named
         if not named:
             continue
         agree = s.agree()
@@ -275,7 +295,8 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
                              received_at=received),
         totals=BySource(**totals.out()),
         projects=sorted(
-            (ProjectTokens(project=project_ref(pid), sessions=project_sessions[pid], **pair.out())
+            (ProjectTokens(project=project_ref(pid), sessions=len(project_sessions[pid]),
+                           **pair.out())
              for pid, pair in by_project.items()),
             key=lambda r: (-max(r.logs.total, r.live.total), r.project is None,
                            r.project.name if r.project else "")),
@@ -288,7 +309,8 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
                       key=lambda r: (-max(r.logs.total, r.live.total), r.model)),
         sessions=[SessionTokens(
             session=sid[:8],
-            project=project_ref(s.project_id), origin=s.origin or s.log_origin or "other",
+            project=project_ref(s.log_project or s.project_id),
+            origin=s.origin or s.log_origin or "other",
             entrypoint=s.entrypoint, models=sorted(s.models), first_at=s.first_at,
             last_at=s.last_at, agree=s.agree(), **s.out()) for sid, s in largest],
         session_count=len(named_sessions), live_unnamed=unnamed, check=check)

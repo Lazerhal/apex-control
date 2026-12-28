@@ -242,6 +242,25 @@ async def test_a_folder_that_cannot_be_listed_is_reported_and_keeps_its_files(
     assert await db.fetchval("select count(*) from claude_log_files") == 2
 
 
+async def test_a_folder_named_with_dots_keeps_its_files_places_too(
+        client, db, tmp_path, monkeypatch):
+    (tmp_path / "x").mkdir()
+    write_log(tmp_path / "logs" / "a" / "s1.jsonl", answer("s1", "msg_1"))
+    setting(monkeypatch, "claude_usage_logs", str(tmp_path / "x" / ".." / "logs"))
+    await claude_tokens.scan()
+    assert await db.fetchval("select path from claude_log_files") == str(
+        tmp_path / "logs" / "a" / "s1.jsonl")
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.normpath(path) == str(tmp_path / "logs"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    await claude_tokens.scan()
+    assert await db.fetchval("select count(*) from claude_log_files") == 1
+
+
 async def test_a_file_that_cannot_be_opened_is_reported(client, db, logs, monkeypatch):
     path = logs / "f" / "s1.jsonl"
     write_log(path, answer("s1", "msg_1"))
@@ -370,6 +389,13 @@ async def test_live_points_keep_the_project_their_key_had(client, anon, db, otel
     body = await report(client)
     [row] = body["projects"]
     assert row["project"]["id"] == old["id"] and row["project"]["deleted"] is True
+    # The same session goes on after the key moved: its new points are the new project's
+    await send(anon, otel_body([otel_point("s1", "output", 5, t, t + 10)], resource=labels))
+    body = await report(client)
+    rows = {r["project"]["name"]: r for r in body["projects"]}
+    assert rows["VoltForge"]["live"]["total"] == 8 and rows["Another VLF"]["live"]["total"] == 5
+    assert rows["VoltForge"]["sessions"] == rows["Another VLF"]["sessions"] == 1
+    assert body["session_count"] == 1
 
 
 async def test_points_with_no_session_id_count_but_make_no_session(client, anon, db, otel_on):
