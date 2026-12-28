@@ -3,6 +3,7 @@
 The privacy rule (the master plan: no private data to outside models) is tested at every layer:
 the pipeline, the tier itself, the API, Telegram and plain language. Only a public question goes to
 Grok, and nothing but the question."""
+import asyncio
 import json
 import os
 import re
@@ -262,7 +263,7 @@ async def test_an_unreadable_count_sends_nothing(no_log):
 @pytest.mark.parametrize("error, reason", [
     ("grok is not installed (see Grok review in the README).", "Grok is not installed on this PC"),
     ("Grok did not start within 60 seconds. token=abc123secret", "Grok did not start in time"),
-    ("Grok took longer than 150 seconds. some stderr", "Grok took longer than 150 seconds"),
+    ("Grok took longer than 240 seconds. some stderr", "Grok took longer than 240 seconds"),
     ("Grok reported tools it may not have (read_file, web_fetch), so it was stopped.",
      "Grok started with a tool it may not have: read_file, web_fetch"),
     ("Grok used the tool web_fetch, which it may not use, so it was stopped.",
@@ -272,7 +273,9 @@ async def test_an_unreadable_count_sends_nothing(no_log):
     ("Grok did not report that it has no tools, so it was stopped. (abc123secret)",
      "Grok did not report its tools"),
 ])
-async def test_failures_are_told_in_scouts_words(no_log, error, reason):
+async def test_failures_are_told_in_scouts_words(no_log, error, reason, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 240)  # the reason names it
     with pytest.raises(GrokUnavailable) as e:
         await GrokTier(FakeAsk(error=error), no_count).ask("Q?", sensitive=False)
     assert str(e.value).startswith(reason)
@@ -480,11 +483,31 @@ async def test_with_the_program(program):
     ([INIT, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2",
                                                           "name": "web_fetch"}]}}, RESULT],
      "Grok called a tool it may not use: web_fetch"),
-    ([INIT, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2"}]}}, RESULT],
-     "Grok called a tool it may not use: ?"),
+    # A call with no name: stopped, and the reason says what it looked like (never its values)
+    ([INIT, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2",
+                                                          "input": {"url": "http://127.0.0.1/"}}]}},
+      RESULT], "Grok sent a tool event Scout does not know: type tool_use, keys id, input, type"),
     # A result with no allowed call before it
     ([INIT, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "zz"}]}},
-      RESULT], "Grok called a tool it may not use"),
+      RESULT], "Grok sent a tool event Scout does not know: type tool_result, keys tool_use_id, type"),
+    # A nameless call that reuses an allowed call's id is still a call, not a result
+    ([INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s1", "name": "x_search"},
+        {"type": "tool_use", "tool_use_id": "s1"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know: type tool_use"),
+    # A result that names a tool Grok may not use, also when it reuses an allowed call's id
+    ([INIT, {"type": "user", "message": {"content": [{"type": "web_fetch_tool_result",
+                                                     "tool_use_id": "zz"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know"),
+    ([INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s1", "name": "x_search"},
+        {"type": "web_fetch_tool_result", "tool_use_id": "s1"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know: type web_fetch_tool_result"),
+    # An id only a typed result showed is not an allowed call: its plain result stops Grok
+    ([INIT, {"type": "user", "message": {"content": [
+        {"type": "x_search_tool_result", "tool_use_id": "s7", "content": []},
+        {"type": "tool_result", "tool_use_id": "s7"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know: type tool_result"),
     ([INIT, {**RESULT, "subtype": "error_max_turns"}], "Grok stopped without an answer"),
 ])
 async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, reason):
@@ -492,6 +515,73 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
     with pytest.raises(GrokUnavailable) as e:
         await GrokTier(count=no_count).ask("Q?", sensitive=False)
     assert str(e.value).startswith(reason)
+
+
+@pytest.mark.parametrize("events", [
+    # A search on xAI's side: the call is a server_tool_use, its result names the tool in its type
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s1", "name": "x_search"},
+        {"type": "x_search_tool_result", "tool_use_id": "s1", "content": []}]}}, RESULT],
+    # Its result alone, with no call shown: the type names an allowed tool
+    [INIT, {"type": "user", "message": {"content": [
+        {"type": "web_search_tool_result", "tool_use_id": "s9", "content": []}]}}, RESULT],
+    # A result that points at its call by tool_use_id on the call itself
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "tool_use_id": "s3", "name": "web_search"}]}},
+     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "s3"}]}}, RESULT],
+    # A typed result with no id, then its call
+    [INIT, {"type": "user", "message": {"content": [
+        {"type": "web_search_tool_result", "content": []}]}},
+     {"type": "assistant", "message": {"content": [
+         {"type": "server_tool_use", "id": "s5", "name": "web_search"}]}}, RESULT],
+    # A typed result first, then the call for the same search
+    [INIT, {"type": "user", "message": {"content": [
+        {"type": "x_search_tool_result", "tool_use_id": "s4", "content": []}]}},
+     {"type": "assistant", "message": {"content": [
+         {"type": "server_tool_use", "id": "s4", "name": "x_search"}]}}, RESULT],
+    # The call, then its typed result with no id
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s6", "name": "web_search"},
+        {"type": "web_search_tool_result", "content": []}]}}, RESULT],
+    # The call, its result with its id, then an id-less result of the same search
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s8", "name": "web_search"},
+        {"type": "web_search_tool_result", "tool_use_id": "s8", "content": []},
+        {"type": "web_search_tool_result", "content": []}]}}, RESULT],
+])
+async def test_search_results_go_through(program, events):
+    program.events(*events)
+    found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
+    assert found.answer.startswith("Posts on X say")
+    # Each tool is listed once, whether its call, its result or both were shown
+    assert len(found.tools_used) == 1 and set(found.tools_used) <= SEARCH_TOOLS
+
+
+async def test_every_cited_source_is_kept(no_log):
+    lines = "\n".join(f"[{n}] T{n} - https://example.com/{n}" for n in range(1, 22))
+    found = await GrokTier(FakeAsk(f"A [21].\nSources:\n{lines}"), no_count).ask("Q?", sensitive=False)
+    assert len(found.sources) == 21 and found.sources[20]["url"] == "https://example.com/21"
+
+
+async def test_the_timeout_is_a_setting(no_log, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 420)
+    ask = FakeAsk()
+    seen = {}
+
+    async def timed(prompt, *, timeout, **kwargs):
+        seen["timeout"] = timeout
+        return await ask(prompt, timeout=timeout, **kwargs)
+    await GrokTier(timed, no_count).ask("Q?", sensitive=False)
+    assert seen["timeout"] == 420
+
+
+def test_telegram_waits_for_the_whole_grok_time(monkeypatch):
+    from src.config import get_settings
+    from src.scout.pipeline import RESEARCH_SECONDS
+    from src.telegram_bot import bot
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 600)
+    assert bot.scout_live_timeout() > 600 + RESEARCH_SECONDS
 
 
 async def test_the_reviews_still_allow_no_tool_at_all(program):
@@ -580,8 +670,11 @@ async def test_telegram(monkeypatch, text, live, sensitive, question):
     from src.telegram_bot import bot
     sent = []
 
+    waits = []
+
     def handler(request):
         sent.append(json.loads(request.content))
+        waits.append(request.extensions["timeout"]["read"])
         return httpx.Response(200, json={"id": "x", "answer": "A", "sources": [],
                                          "provider_used": "grok" if live else "local",
                                          "offline": sensitive})
@@ -590,6 +683,8 @@ async def test_telegram(monkeypatch, text, live, sensitive, question):
     update, replies = message(text)
     await bot.cmd_scout(update, None)
     assert sent == [{"question": question, "sensitive": sensitive, **({"live": True} if live else {})}]
+    # A live question waits for Grok's whole time and the research after it
+    assert waits == [bot.scout_live_timeout() if live else bot.SCOUT_TIMEOUT_SECONDS]
     if live:
         assert replies[0].startswith("Asking Grok") and bot.SCOUT_GROK_MARK in replies[-1]
 
@@ -623,3 +718,60 @@ def test_denied_tools_and_search_tools_do_not_overlap():
 def test_build_prompt_cuts_a_long_question():
     prompt = build_prompt("q" * 10_000)
     assert prompt.count("q") < 2_100
+
+
+async def test_a_long_answer_keeps_all_thirty_sources(no_log):
+    # The sources are at the end of Grok's text: the answer is cut, never the list
+    body = "word " * (scout_grok.MAX_ANSWER // 2)
+    lines = "\n".join(f"[{n}] {'A rather long source title ' * 20}{n} - "
+                      f"https://news.example.com/{n}/{'a' * 1_500}" for n in range(1, 31))
+    found = await GrokTier(FakeAsk(f"{body}[30].\n\nSources:\n{lines}\n"), no_count).ask(
+        "Q?", sensitive=False)
+    assert len(found.sources) == 30 and found.sources[29]["url"].startswith(
+        "https://news.example.com/30/")
+    assert len(found.answer) <= scout_grok.MAX_ANSWER + 1 and found.answer.endswith("…")
+    assert "Sources:" not in found.answer
+
+
+def test_the_grok_timeout_is_at_least_the_start_wait():
+    from pydantic import ValidationError
+
+    from src.config import Settings
+    from src.grok_review import START_TIMEOUT
+    with pytest.raises(ValidationError):
+        Settings(database_url="postgresql://x", apex_session_secret="s", jwt_secret_key="j" * 40,
+                 _env_file=None, scout_grok_timeout=START_TIMEOUT - 1)
+
+
+async def test_each_tool_used_is_listed_once_in_order(program):
+    program.events(INIT, {"type": "user", "message": {"content": [
+        {"type": "web_search_tool_result", "content": []},
+        {"type": "x_search_tool_result", "content": []},
+        {"type": "web_search_tool_result", "content": []}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "server_tool_use", "id": "s9", "name": "x_search"}]}}, RESULT)
+    found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
+    assert found.tools_used == ["web_search", "x_search"]
+
+
+async def test_slow_lookups_count_as_local(no_log, monkeypatch):
+    async def slow(host, resolver=None):
+        await asyncio.sleep(10)
+    monkeypatch.setattr(scout_grok, "public_address", slow)
+    monkeypatch.setattr(scout_grok, "LOOKUP_SECONDS", 0.05)
+    found = await GrokTier(FakeAsk(), no_count).ask("Q?", sensitive=False)
+    assert [s["url"] for s in found.sources] == ["", ""]
+
+
+async def test_all_lookups_together_have_a_limit(no_log, monkeypatch):
+    calls = []
+
+    async def slowish(host, resolver=None):
+        calls.append(host)
+        await asyncio.sleep(0.03)
+        return "93.184.216.34"
+    monkeypatch.setattr(scout_grok, "public_address", slowish)
+    monkeypatch.setattr(scout_grok, "LOOKUPS_SECONDS", 0.05)
+    lines = "\n".join(f"[{n}] T{n} - https://h{n}.example.com/" for n in range(1, 11))
+    found = await GrokTier(FakeAsk(f"A [10].\nSources:\n{lines}"), no_count).ask("Q?", sensitive=False)
+    assert len(found.sources) == 10 and len(calls) < 10 and found.sources[-1]["url"] == ""
