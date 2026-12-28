@@ -92,9 +92,10 @@ def _top(answer, metric: str) -> list[tuple[str, int]]:
         if not (isinstance(dims, list) and dims and isinstance(dims[0], dict)
                 and isinstance(metrics, list) and metrics and isinstance(metrics[0], dict)):
             raise _odd()
-        name, count = text(dims[0].get("value"), 60), _number(metrics[0].get("value"))
-        if count is None:
+        value, count = dims[0].get("value"), _number(metrics[0].get("value"))
+        if not isinstance(value, str) or count is None:
             raise _odd()
+        name = text(value, 60)
         if name:  # an empty page path or channel says nothing
             found.append((name, int(count)))
     return found

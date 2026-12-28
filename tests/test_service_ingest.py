@@ -688,6 +688,10 @@ def test_ga4_top_reads_rows_and_an_empty_report():
     {**top("sessions"), "rows": "nope"}, {**top("sessions"), "rows": ["nope"]},
     {**top("sessions"), "rows": [{"dimensionValues": [{"value": "Direct"}],
                                   "metricValues": [{"value": "x"}]}]},
+    # Grok's point on 4a24a44: a missing or non-text name fails the read; only "" is skipped
+    {**top("sessions"), "rows": [{"dimensionValues": [{}], "metricValues": [{"value": "3"}]}]},
+    {**top("sessions"), "rows": [{"dimensionValues": [{"value": 7}],
+                                  "metricValues": [{"value": "3"}]}]},
     [], None,
 ])
 def test_ga4_top_in_another_shape_fails_the_read(answer):
