@@ -521,6 +521,16 @@ async def test_austin(bot, no_github, client):  # noqa: F811
     assert await send(bot, "/grok what") == bot.GROK_USAGE
 
 
+def test_a_big_decision_lists_numbers_only(bot):  # noqa: F811
+    results = [{"ref": f"L{n}", "result": "approved", "was": "rejected" if n == 3 else "proposed",
+                "lesson": {"text": f"Check number {n} " + "x" * 300}} for n in range(1, 50)]
+    text = bot.decided_text(results, "approved")
+    assert text.startswith("49 lessons approved") and "L1, L2, L3 (was rejected), L4" in text
+    assert "Check number" not in text and len(text) < 1_000
+    few = bot.decided_text(results[:2], "approved")
+    assert "L1: Check number 1" in few and "L2: Check number 2" in few
+
+
 def test_austin_says_why_reviews_are_off(bot):  # noqa: F811
     state = {"repos": [], "reviews_today": 0, "reviews_per_day": 0, "auto_review": True, "learn": True,
              "lessons_per_day": 0, "lessons_approved": 0, "lessons_proposed": 0}

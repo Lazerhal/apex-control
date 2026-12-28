@@ -236,7 +236,9 @@ async def decide_many(session: AsyncSession, lesson_ids: list[int], status: str,
     if not lesson_ids or len(lesson_ids) > MAX_DECIDED:
         raise LessonProblem(f"Name 1 to {MAX_DECIDED} lessons.")
     rows = {row.id: row for row in (await session.scalars(
-        select(GrokLesson).where(GrokLesson.id.in_(lesson_ids)).with_for_update())).all()}
+        select(GrokLesson).where(GrokLesson.id.in_(lesson_ids))
+        # In id order, so two decisions on the same lessons lock them in the same order
+        .order_by(GrokLesson.id).with_for_update())).all()}
     now, results = _now(), []
     for lesson_id in dict.fromkeys(lesson_ids):
         row = rows.get(lesson_id)

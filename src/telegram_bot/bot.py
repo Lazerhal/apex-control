@@ -1078,6 +1078,7 @@ GROK_USAGE = (
     "/grok lesson <owner/name or all> <check> — add your own lesson, used at once\n"
     "/grok wrong <owner/name or all> <what> — something Grok got wrong, not to report again")
 LESSONS_FETCHED = 200
+DECIDED_SHOWN = 10  # a decision on more lessons lists their numbers, not their words
 GROK_DECIDE_USAGE = (f"Approve with /grok ok L2, several with /grok ok L2 L3 L5 or a range with "
                      f"/grok ok L2-L9 (at most {MAX_DECIDED} at once). Reject the same way with /grok no.")
 
@@ -1097,7 +1098,11 @@ def decided_text(results: list[dict], status: str) -> str:
         else:
             lines.append(f"{len(done)} lessons " + ("approved: Grok checks for them from the next review on."
                                                     if approved else "rejected: they are not used."))
-        for one in done:
+        if len(done) > DECIDED_SHOWN:
+            # Hunter has just read them in /grok lessons: their numbers are enough
+            lines.append(", ".join(one["ref"] + (f" (was {one['was']})" if one["was"] not in (None, "proposed")
+                                                  else "") for one in done) + ".")
+        for one in done if len(done) <= DECIDED_SHOWN else ():
             was = f" (was {one['was']})" if one["was"] not in (None, "proposed") else ""
             ref = "" if len(done) == 1 and not was else f"{one['ref']}{was}: "
             lines.append(ref + one_line(one["lesson"]["text"], 320))

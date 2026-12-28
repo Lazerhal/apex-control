@@ -852,12 +852,21 @@ def test_the_limits_have_a_backstop(values):
         Settings(**SETTINGS_BASE, **values)
 
 
-def test_the_top_limits_still_fit_grok_context():
-    # The biggest diff and files, and the most lessons the settings allow of both kinds, come to
-    # about 200,000 tokens at 3 characters a token: inside Grok's 256,000
+def test_the_largest_prompt_still_fits_grok_context(monkeypatch):
+    # The biggest diff and files (MAX_DIFF together) and both kinds of lesson at the top limits
+    # the settings allow, in the real prompt: at 3 characters a token it stays under 215,000
+    # tokens, leaving room in Grok's 256,000 for the review it writes
     from src.config import Settings
     top = Settings(**SETTINGS_BASE, grok_review_lessons=1_000, grok_review_lessons_chars=150_000)
-    assert grok_review.MAX_DIFF + 2 * top.grok_review_lessons_chars <= 600_000
+    monkeypatch.setattr(grok_review, "lesson_limits",
+                        lambda: (top.grok_review_lessons, top.grok_review_lessons_chars))
+    diff = ("+" + "x" * 99 + "\n") * (grok_review.MAX_DIFF // 200)
+    files = [("big.py", "y" * (grok_review.MAX_DIFF - len(diff)))]
+    lessons = [f"Check {n} " + "z" * 290 for n in range(1_000)]
+    prompt = grok_review.build_review_prompt(diff, files, whole=True, lessons=lessons,
+                                             false_alarms=lessons)
+    assert len(prompt) <= 645_000
+    assert "Check 999 " in prompt and "Check 0 " not in prompt  # the newest kept, the rest cut
 
 
 def test_the_comment_says_when_lessons_were_left_out():
