@@ -1,6 +1,7 @@
 'use client';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
+import ClaudeTokensSection from './claude-tokens-section';
 import LedgerSection from './ledger-section';
 import {
   type Costs,
@@ -413,6 +414,10 @@ export default function CostsPage() {
             </div>
           </div>
         )}
+      </Section>
+
+      <Section title={`Claude Code tokens, last ${shownDays} days`} note="Every Claude Code run on the build node (Forge, the worker, Remote Control, Duet and your own sessions), from its session logs and its live metrics. Token counts only, never the prompts or code.">
+        <ClaudeTokensSection days={shownDays} refresh={data.since} />
       </Section>
 
       <Section title="Shared costs" note="Costs that belong to no one project.">
