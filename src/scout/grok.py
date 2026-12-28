@@ -138,6 +138,10 @@ class _OutOfTime(Exception):
     """One try ran out of its time: another may start."""
 
 
+class _NoTime(_OutOfTime):
+    """Too little time was left to start a try: no run was made."""
+
+
 class _UsedUp(GrokUnavailable):
     """Today's live questions to Grok are used up."""
 
@@ -319,16 +323,21 @@ class GrokTier:
                 last = match.end()
         return "".join(parts) + answer[last:], kept
 
-    async def _try(self, question: str, deadline: float,
-                   project_id: uuid.UUID | None) -> tuple[str, ModelRun, list[str]]:
+    async def _try(self, question: str, deadline: float, project_id: uuid.UUID | None,
+                   first: bool = True) -> tuple[str, ModelRun, list[str]]:
         """One run of Grok, of try_seconds() at most and ending by deadline: its text, its run and
         the tools it used. Each try is a run, so each counts toward the day's limit. Raises
-        _OutOfTime if the time ran out, or if too little is left once the count is read."""
+        _OutOfTime if the time ran out, and _NoTime if too little was left to start: reading the
+        count is bounded by deadline too. The first try starts with whatever time is left, so
+        SCOUT_GROK_TIMEOUT=60 still asks Grok; another needs MIN_TRY."""
         limit = get_settings().scout_grok_per_day
         global _in_flight
         async with _counting:
             try:
-                asked = await self._count() + _unlogged_today() + _in_flight
+                asked = await asyncio.wait_for(self._count(), deadline - time.monotonic())
+                asked += _unlogged_today() + _in_flight
+            except TimeoutError:
+                raise _NoTime() from None
             except Exception as e:
                 logger.warning("Scout's Grok tier: today's count could not be read (%s)",
                                type(e).__name__)
@@ -339,8 +348,8 @@ class GrokTier:
                 raise _UsedUp(f"today's {limit} live questions to Grok are used up")
             # The time left after the count was read: a slow count can't stretch the question
             seconds = min(try_seconds(), deadline - time.monotonic())
-            if seconds < MIN_TRY:
-                raise _OutOfTime()
+            if seconds < (MIN_TRY if not first else 1):
+                raise _NoTime()
             _in_flight += 1
         run = None
         used: list[str] = []
@@ -386,10 +395,13 @@ class GrokTier:
         while True:
             tries += 1
             try:
-                text, run, used = await self._try(question, deadline, project_id)
+                text, run, used = await self._try(question, deadline, project_id, tries == 1)
                 break
-            except _OutOfTime:
-                if tries >= MAX_TRIES or deadline - time.monotonic() < MIN_TRY:
+            except _OutOfTime as e:
+                no_time = isinstance(e, _NoTime)
+                if no_time:
+                    tries -= 1  # no run was made: only the tries that ran are counted
+                if no_time or tries >= MAX_TRIES or deadline - time.monotonic() < MIN_TRY:
                     waited = round(time.monotonic() - started)
                     raise GrokUnavailable(f"Grok took longer than {waited} seconds"
                                           + (f" ({_tries(tries)})" if tries > 1 else "")) from None

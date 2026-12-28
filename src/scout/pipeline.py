@@ -23,6 +23,10 @@ from src.scout.web import SearchError, clean, fetch_pages, search
 LOCAL_ONLY_KEYS = frozenset({"VLF", "BAT"})
 # A citation, [n], as the page and Telegram read one. Not an index: arr[0] or f(x)[1] stays
 CITATION = re.compile(r"(?:[ \t]|(?<![\w)]))\[(\d{1,3})\](?!\()")
+# What a citation's removal leaves alone: a markdown link whole, its address too, and a
+# reference link's definition, [11]: https://...
+LINK_SPAN = re.compile(r"\[[^\]\n]*\]\([^)\n]*\)|^[ \t]*\[\d{1,3}\]:.*$", re.MULTILINE)
+REFERENCE = re.compile(r"^[ \t]*\[(\d{1,3})\]:", re.MULTILINE)
 MAX_ANSWER_CHARS = 20_000
 # How long the local model's call waits for the GPU at least. It may wait for what is left of the
 # research's time once the local model's own 185 seconds are kept back: Austin gives the whole
@@ -59,10 +63,26 @@ def without_dead_citations(answer: str, count: int) -> str:
     a list it wrote in another shape stays in its text, numbers and all."""
     if count <= 0:
         return answer
+    defined = {int(n) for n in REFERENCE.findall(answer)}  # [release][11] with its [11]: line
 
     def keep(match: re.Match) -> str:
-        return match[0] if int(match[1]) <= count else ""
-    return CITATION.sub(keep, answer)
+        n = int(match[1])
+        if n <= count or n in defined:
+            return match[0]
+        # "A [11]is" keeps the space between its words
+        after = match.string[match.end():match.end() + 1]
+        return " " if match[0][:1] in " \t" and after.isalnum() else ""
+    parts, last = [], 0
+    for span in LINK_SPAN.finditer(answer):
+        parts += [CITATION.sub(keep, answer[last:span.start()]), span[0]]
+        last = span.end()
+    return "".join(parts) + CITATION.sub(keep, answer[last:])
+
+
+def usable(before: str, after: str) -> bool:
+    """Whether an answer is still one once its dead citations are out: not empty, and not just
+    the commas and stops that stood between them."""
+    return bool(after.strip()) and (after == before or re.search(r"\w", after) is not None)
 
 @dataclass
 class Report:
@@ -148,9 +168,9 @@ class Scout:
                     # both (Telegram's scout_live_timeout(), the Scout page's 18 minutes)
                     started = time.monotonic()
                 else:
-                    answer = without_dead_citations(clean(found.answer)[:MAX_ANSWER_CHARS],
-                                                    len(found.sources))
-                    if answer.strip():
+                    whole = clean(found.answer)[:MAX_ANSWER_CHARS]
+                    answer = without_dead_citations(whole, len(found.sources))
+                    if usable(whole, answer):
                         return Report(answer=answer, sources=found.sources, provider_used="grok",
                                       model=found.model)
                     # Nothing left but citations to sources it did not list
@@ -191,8 +211,9 @@ class Scout:
             except ProviderError as e:
                 errors.append(f"{name}: {e}")
                 continue
-            answer = without_dead_citations(clean(answer)[:MAX_ANSWER_CHARS], len(pages))
-            if not answer.strip():
+            whole = clean(answer)[:MAX_ANSWER_CHARS]
+            answer = without_dead_citations(whole, len(pages))
+            if not usable(whole, answer):
                 errors.append(f"{name}: its answer cited only sources it was not given")
                 continue
             return Report(answer=answer,
