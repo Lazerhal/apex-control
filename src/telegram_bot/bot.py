@@ -1754,10 +1754,14 @@ SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
 SCOUT_GROK_MARK = "Answered by Grok, with live web and X search."
 # Longer than the API's own worst case: search, pages, NVIDIA, then the local model
 SCOUT_TIMEOUT_SECONDS = 400
-# A live question may first wait on Grok (src/scout/grok.py: TIMEOUT_SECONDS, 150), and the
-# usual research then gets its whole time again: a wide margin over both
-SCOUT_LIVE_TIMEOUT_SECONDS = SCOUT_TIMEOUT_SECONDS + 250
-SCOUT_MAX_SOURCES = 5
+# Every source a live answer cites: Grok's answers number more than five
+SCOUT_MAX_SOURCES = 30
+
+
+def scout_live_timeout() -> int:
+    """A live question may first wait on Grok (SCOUT_GROK_TIMEOUT), and the usual research then
+    gets its whole time again: a wide margin over both."""
+    return SCOUT_TIMEOUT_SECONDS + get_settings().scout_grok_timeout + 100
 TELEGRAM_MAX_CHARS = 4096
 
 
@@ -1827,7 +1831,7 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                     # restarted with it still takes every other /scout
                                     json={"question": question, "sensitive": sensitive,
                                           **({"live": True} if live else {})},
-                                    timeout=SCOUT_LIVE_TIMEOUT_SECONDS if live
+                                    timeout=scout_live_timeout() if live
                                     else SCOUT_TIMEOUT_SECONDS)
     except Exception as e:
         logger.error("Scout request error: %s", type(e).__name__)

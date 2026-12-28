@@ -131,7 +131,7 @@ class Scout:
                 except GrokUnavailable as e:
                     earlier.append(f"grok: {e}")
                     # The usual research gets its whole time after Grok's: the replies wait for
-                    # both (Telegram's SCOUT_LIVE_TIMEOUT_SECONDS, the Scout page's 10 minutes)
+                    # both (Telegram's scout_live_timeout(), the Scout page's 18 minutes)
                     started = time.monotonic()
                 else:
                     return Report(answer=clean(found.answer)[:MAX_ANSWER_CHARS],

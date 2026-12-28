@@ -508,12 +508,12 @@ async def test_scout_usage(api, fake_scout, text):
     assert fake_scout.web.requests == []
 
 
-async def test_scout_shows_at_most_five_sources(monkeypatch):
+async def test_scout_shows_at_most_thirty_sources(monkeypatch):
     from src.telegram_bot import bot
     text = bot.scout_reply({"answer": "A", "provider_used": "local", "sources": [
-        {"title": f"T{n}", "url": f"https://{n}.example"} for n in range(8)]})
+        {"title": f"T{n}", "url": f"https://{n}.example"} for n in range(35)]})
     links = [line for line in text.splitlines() if line.startswith("https://")]
-    assert links == [f"https://{n}.example" for n in range(5)]
+    assert links == [f"https://{n}.example" for n in range(30)]
 
 
 async def test_long_answers_are_split_for_telegram(monkeypatch):

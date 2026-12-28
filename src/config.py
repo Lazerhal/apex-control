@@ -92,6 +92,8 @@ class Settings(BaseSettings):
     # live questions get the usual web search
     scout_grok: bool = True
     scout_grok_per_day: int = Field(20, ge=0)
+    # How long Grok may take for one live question, in seconds. X questions run many searches
+    scout_grok_timeout: int = Field(240, ge=30, le=600)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing

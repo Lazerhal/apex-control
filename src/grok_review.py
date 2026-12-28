@@ -755,6 +755,23 @@ def _tool_name(value) -> str:
     return re.sub(r"[^\w.-]", "?", value[:40]) if isinstance(value, str) else "?"
 
 
+def _shape(block: dict) -> str:
+    """What a tool event looked like, safe to log and show: its type and the names of its keys,
+    never their values."""
+    keys = ", ".join(_tool_name(key) for key in sorted(map(str, block))[:8])
+    return f"type {_tool_name(block.get('type'))}, keys {keys}"
+
+
+def _allowed_result(block: dict, tools: frozenset[str], calls: set[str]) -> bool:
+    """A nameless block that is the result of an allowed call: its tool_use_id is one of those
+    calls, or its type names an allowed tool, as web_search_tool_result does. A result only
+    reports what a call already did; any call itself must name an allowed tool."""
+    ref, kind = block.get("tool_use_id"), str(block.get("type"))
+    if isinstance(ref, str) and ref in calls:
+        return True
+    return kind.endswith("_tool_result") and kind.removesuffix("_tool_result") in tools
+
+
 async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                        tools: frozenset[str] = frozenset(), used: list[str] | None = None) -> str:
     """Grok's answer, from its event stream. Raises, so Grok is stopped, unless the first event
@@ -794,14 +811,16 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
             if not isinstance(block, dict) or "tool" not in str(block.get("type")):
                 continue
             name, ref = block.get("name"), block.get("tool_use_id")
-            if tools and name is None and isinstance(ref, str) and ref in calls:
+            if tools and name is None and _allowed_result(block, tools, calls):
                 continue  # the result of an allowed call
             if not tools or not isinstance(name, str) or name not in tools:
                 what = "a tool although it reported none" if not tools else (
-                    f"the tool {_tool_name(name)}, which it may not use")
+                    f"the tool {_tool_name(name)}, which it may not use" if name is not None
+                    else f"a tool event with no name ({_shape(block)}), which it may not use")
                 raise ReviewError(f"Grok used {what}, so it was stopped.")
-            if isinstance(block.get("id"), str):
-                calls.add(block["id"])
+            for key in ("id", "tool_use_id"):
+                if isinstance(block.get(key), str):
+                    calls.add(block[key])
             if used is not None:
                 used.append(name)
     result = event or {}

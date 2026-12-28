@@ -262,7 +262,7 @@ async def test_an_unreadable_count_sends_nothing(no_log):
 @pytest.mark.parametrize("error, reason", [
     ("grok is not installed (see Grok review in the README).", "Grok is not installed on this PC"),
     ("Grok did not start within 60 seconds. token=abc123secret", "Grok did not start in time"),
-    ("Grok took longer than 150 seconds. some stderr", "Grok took longer than 150 seconds"),
+    ("Grok took longer than 240 seconds. some stderr", "Grok took longer than 240 seconds"),
     ("Grok reported tools it may not have (read_file, web_fetch), so it was stopped.",
      "Grok started with a tool it may not have: read_file, web_fetch"),
     ("Grok used the tool web_fetch, which it may not use, so it was stopped.",
@@ -480,11 +480,17 @@ async def test_with_the_program(program):
     ([INIT, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2",
                                                           "name": "web_fetch"}]}}, RESULT],
      "Grok called a tool it may not use: web_fetch"),
-    ([INIT, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2"}]}}, RESULT],
-     "Grok called a tool it may not use: ?"),
+    # A call with no name: stopped, and the reason says what it looked like (never its values)
+    ([INIT, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2",
+                                                          "input": {"url": "http://127.0.0.1/"}}]}},
+      RESULT], "Grok sent a tool event Scout does not know: type tool_use, keys id, input, type"),
     # A result with no allowed call before it
     ([INIT, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "zz"}]}},
-      RESULT], "Grok called a tool it may not use"),
+      RESULT], "Grok sent a tool event Scout does not know: type tool_result, keys tool_use_id, type"),
+    # A result that names a tool Grok may not use
+    ([INIT, {"type": "user", "message": {"content": [{"type": "web_fetch_tool_result",
+                                                     "tool_use_id": "zz"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know"),
     ([INIT, {**RESULT, "subtype": "error_max_turns"}], "Grok stopped without an answer"),
 ])
 async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, reason):
@@ -492,6 +498,52 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
     with pytest.raises(GrokUnavailable) as e:
         await GrokTier(count=no_count).ask("Q?", sensitive=False)
     assert str(e.value).startswith(reason)
+
+
+@pytest.mark.parametrize("events", [
+    # A search on xAI's side: the call is a server_tool_use, its result names the tool in its type
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s1", "name": "x_search"},
+        {"type": "x_search_tool_result", "tool_use_id": "s1", "content": []}]}}, RESULT],
+    # Its result alone, with no call shown: the type names an allowed tool
+    [INIT, {"type": "user", "message": {"content": [
+        {"type": "web_search_tool_result", "tool_use_id": "s9", "content": []}]}}, RESULT],
+    # A result that points at its call by tool_use_id on the call itself
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "tool_use_id": "s3", "name": "web_search"}]}},
+     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "s3"}]}}, RESULT],
+])
+async def test_search_results_go_through(program, events):
+    program.events(*events)
+    found = await GrokTier(count=no_count).ask("Q?", sensitive=False)
+    assert found.answer.startswith("Posts on X say")
+
+
+async def test_every_cited_source_is_kept(no_log):
+    lines = "\n".join(f"[{n}] T{n} - https://example.com/{n}" for n in range(1, 22))
+    found = await GrokTier(FakeAsk(f"A [21].\nSources:\n{lines}"), no_count).ask("Q?", sensitive=False)
+    assert len(found.sources) == 21 and found.sources[20]["url"] == "https://example.com/21"
+
+
+async def test_the_timeout_is_a_setting(no_log, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 420)
+    ask = FakeAsk()
+    seen = {}
+
+    async def timed(prompt, *, timeout, **kwargs):
+        seen["timeout"] = timeout
+        return await ask(prompt, timeout=timeout, **kwargs)
+    await GrokTier(timed, no_count).ask("Q?", sensitive=False)
+    assert seen["timeout"] == 420
+
+
+def test_telegram_waits_for_the_whole_grok_time(monkeypatch):
+    from src.config import get_settings
+    from src.scout.pipeline import RESEARCH_SECONDS
+    from src.telegram_bot import bot
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 600)
+    assert bot.scout_live_timeout() > 600 + RESEARCH_SECONDS
 
 
 async def test_the_reviews_still_allow_no_tool_at_all(program):
