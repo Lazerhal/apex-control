@@ -5,7 +5,7 @@ writes them from Sentry errors and Plausible traffic once those are set up; Orac
 improvement engine comes later. Until then the list may well be empty.
 """
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -29,6 +29,8 @@ SEVERITY_ORDER = ("critical", "high", "medium", "low")
 
 # The findings-ingest job in src/scheduler/jobs.py
 INGEST_JOB = "findings-ingest"
+# The scheduler's events for a run that did not end well, and what each says of that run
+PREVIOUS_TROUBLE = {"job.failed": "failed", "job.missed": "missed", "job.interrupted": "interrupted"}
 
 
 class FindingsCheckSource(BaseModel):
@@ -106,17 +108,16 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
                               .where(SchedulerJob.id == INGEST_JOB))
     previous = None
     if job and job.last_result == "running" and job.last_run:
-        # The scheduler's record says only "running" now. It keeps the kind of error the run
-        # before ended with, and that run's job.failed event says the same: either one will do,
-        # so a lost event alone doesn't hide a failure
-        failed_at = None
-        if not job.last_error:
-            failed_at = await db.scalar(
-                select(Event.created_at).where(Event.kind == "job.failed",
-                                               Event.target == INGEST_JOB,
-                                               Event.created_at >= job.last_run - timedelta(minutes=1))
-                .order_by(Event.created_at.desc()).limit(1))
-        previous = "failed" if job.last_error or failed_at else "ok"
+        # The scheduler's record says only "running" now. last_run is when the last run that did
+        # its work ended; a run after it that failed, was missed or was cut off sent an event,
+        # and the newest one says how the run before this one ended. A failed run's error kind
+        # also stays in the record, so a lost job.failed event alone doesn't hide a failure.
+        # (Both times are the database's: the event is written after last_run is.)
+        kind = await db.scalar(
+            select(Event.kind).where(Event.kind.in_(PREVIOUS_TROUBLE), Event.target == INGEST_JOB,
+                                     Event.created_at >= job.last_run)
+            .order_by(Event.created_at.desc()).limit(1))
+        previous = (PREVIOUS_TROUBLE[kind] if kind else "failed" if job.last_error else "ok")
     next_run = None
     if isinstance(next_at, (int, float)):
         try:

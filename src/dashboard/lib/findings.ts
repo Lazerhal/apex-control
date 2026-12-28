@@ -245,7 +245,7 @@ export type FindingsCheck = {
   // ok, failed, running, missed, interrupted, skipped (nothing was set up then); null: never ran.
   // last_run is when the last run that read something ended
   last_result: string | null;
-  previous_result?: string | null; // while running: how the run before ended (ok, failed)
+  previous_result?: string | null; // while running: how the run before ended (ok, failed, missed, interrupted)
   next_run: string | null;
   sentry: FindingsCheckSource;
   plausible: FindingsCheckSource;
@@ -264,6 +264,9 @@ export function clockTime(value: string | null, now: number = Date.now(), timeZo
 function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
+
+// How a run can end that leaves findings possibly missing
+const TROUBLE_BEFORE = ['failed', 'missed', 'interrupted'];
 
 // What the empty Findings page says about the hourly check: its last run first, then what it
 // reads. Never claims "nothing to report" unless the last run went well.
@@ -287,7 +290,8 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
     case 'running':
       first = !last ? 'Checking now, for the first time.'
         : check.previous_result === 'failed' ? `Checking now. The one before failed${when}; findings may be missing until this one ends.`
-          : `Checking now. The one before ended${when}.`;
+          : TROUBLE_BEFORE.includes(check.previous_result ?? '') ? `Checking now. The one before was ${check.previous_result}; findings may be missing until this one ends.`
+            : `Checking now. The one before ended${when}.`;
       break;
     case 'skipped':
       first = 'The last run read nothing because no source was set up then, so nothing has been checked since.';
@@ -305,11 +309,12 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
 
 // The line to show above a list of findings when the latest check did not finish, so findings
 // that may be missing or out of date never read as up to date. null when the check is fine.
-// While a run is going, the warning stays when the run before it failed (previous_result).
+// While a run is going, the warning stays when the run before it failed, was missed or was cut
+// off (previous_result).
 export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
   if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
-  const failedBefore = check.last_result === 'running' && check.previous_result === 'failed';
-  if (!failedBefore && !['failed', 'missed', 'interrupted'].includes(check.last_result ?? '')) return null;
+  const troubleBefore = check.last_result === 'running' && TROUBLE_BEFORE.includes(check.previous_result ?? '');
+  if (!troubleBefore && !TROUBLE_BEFORE.includes(check.last_result ?? '')) return null;
   const line = checkLines(check, now, timeZone)[0];
   // A failed run's line already says findings may be missing
   return check.last_result === 'missed' || check.last_result === 'interrupted'

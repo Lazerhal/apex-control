@@ -299,6 +299,10 @@ describe('checkProblem', () => {
     assert.match(problem({ last_result: 'running', previous_result: 'failed' }),
       /^Checking now\. The one before failed 2:20 PM \(40 min ago\); findings may be missing/);
     assert.equal(problem({ last_result: 'running', previous_result: 'ok' }), null);
+    for (const previous of ['missed', 'interrupted']) {
+      assert.match(problem({ last_result: 'running', previous_result: previous }),
+        new RegExp(`^Checking now\\. The one before was ${previous}; findings may be missing until this one ends\\.`));
+    }
   });
 
   test('a good, running or unknown check, or one that is off, says nothing', () => {
