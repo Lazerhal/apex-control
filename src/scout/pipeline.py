@@ -148,9 +148,14 @@ class Scout:
                     # both (Telegram's scout_live_timeout(), the Scout page's 18 minutes)
                     started = time.monotonic()
                 else:
-                    return Report(answer=without_dead_citations(
-                                      clean(found.answer)[:MAX_ANSWER_CHARS], len(found.sources)),
-                                  sources=found.sources, provider_used="grok", model=found.model)
+                    answer = without_dead_citations(clean(found.answer)[:MAX_ANSWER_CHARS],
+                                                    len(found.sources))
+                    if answer.strip():
+                        return Report(answer=answer, sources=found.sources, provider_used="grok",
+                                      model=found.model)
+                    # Nothing left but citations to sources it did not list
+                    earlier.append("grok: Grok's answer cited only sources it did not list")
+                    started = time.monotonic()
         def failed(reason: str) -> ScoutError:
             return ScoutError("; ".join([*earlier, reason]))
         try:
@@ -186,8 +191,11 @@ class Scout:
             except ProviderError as e:
                 errors.append(f"{name}: {e}")
                 continue
-            return Report(answer=without_dead_citations(clean(answer)[:MAX_ANSWER_CHARS],
-                                                        len(pages)),
+            answer = without_dead_citations(clean(answer)[:MAX_ANSWER_CHARS], len(pages))
+            if not answer.strip():
+                errors.append(f"{name}: its answer cited only sources it was not given")
+                continue
+            return Report(answer=answer,
                           sources=[{"title": p.title, "url": p.url} for p in pages],
                           provider_used=name, model=provider.model,
                           offline=offline, fallback_reason="; ".join(errors) or None)

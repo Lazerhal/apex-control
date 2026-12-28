@@ -901,3 +901,53 @@ async def test_a_live_answer_cites_only_its_sources():
     report = await scout.research("Q?", live=True)
     assert report.provider_used == "grok" and "[12]" not in report.answer
     assert report.answer.endswith("Also.")
+
+
+async def test_the_time_left_bounds_the_tries_not_a_count(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 600)
+    monkeypatch.setattr(get_settings(), "scout_grok_try_timeout", 60)
+    ask = SlowThenFast(clock, slow=7)
+    await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [60] * 8
+
+
+async def test_a_count_that_breaks_after_a_try_keeps_its_own_reason(no_log, clock):
+    ask, counts = SlowThenFast(clock, slow=1), []
+
+    async def count():
+        counts.append(1)
+        if len(counts) > 1:
+            raise OSError("no database")
+        return 0
+    with pytest.raises(GrokUnavailable, match="^today's Grok count could not be read$"):
+        await GrokTier(ask, count).ask("Q?", sensitive=False)
+
+
+async def test_a_slow_count_comes_out_of_the_try(no_log, clock):
+    ask = SlowThenFast(clock, slow=0)
+
+    async def slow_count():
+        clock.now += 200  # 40 of the 240 seconds left: less than a start's wait
+        return 0
+    with pytest.raises(GrokUnavailable, match="^Grok took longer than 200 seconds$"):
+        await GrokTier(ask, slow_count).ask("Q?", sensitive=False)
+    assert ask.timeouts == []
+
+    async def slowish_count():
+        clock.now += 170  # 70 left: the try gets those, not its full 90
+        return 0
+    await GrokTier(ask, slowish_count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [70]
+
+
+async def test_an_answer_of_dead_citations_only_falls_back():
+    class Citing(FakeGrok):
+        async def ask(self, question, *, sensitive, project_id=None):
+            found = await super().ask(question, sensitive=sensitive, project_id=project_id)
+            found.answer = "[12]"
+            return found
+    scout, grok, models, web = make(Citing())
+    report = await scout.research("Q?", live=True)
+    assert report.provider_used != "grok"
+    assert report.fallback_reason.startswith("grok: Grok's answer cited only sources it did not list")
