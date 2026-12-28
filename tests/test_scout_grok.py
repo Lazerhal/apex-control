@@ -272,7 +272,9 @@ async def test_an_unreadable_count_sends_nothing(no_log):
     ("Grok did not report that it has no tools, so it was stopped. (abc123secret)",
      "Grok did not report its tools"),
 ])
-async def test_failures_are_told_in_scouts_words(no_log, error, reason):
+async def test_failures_are_told_in_scouts_words(no_log, error, reason, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 240)  # the reason names it
     with pytest.raises(GrokUnavailable) as e:
         await GrokTier(FakeAsk(error=error), no_count).ask("Q?", sensitive=False)
     assert str(e.value).startswith(reason)
