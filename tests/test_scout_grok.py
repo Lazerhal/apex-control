@@ -500,6 +500,11 @@ async def test_with_the_program(program):
         {"type": "server_tool_use", "id": "s1", "name": "x_search"},
         {"type": "web_fetch_tool_result", "tool_use_id": "s1"}]}}, RESULT],
      "Grok sent a tool event Scout does not know: type web_fetch_tool_result"),
+    # An id only a typed result showed is not an allowed call: its plain result stops Grok
+    ([INIT, {"type": "user", "message": {"content": [
+        {"type": "x_search_tool_result", "tool_use_id": "s7", "content": []},
+        {"type": "tool_result", "tool_use_id": "s7"}]}}, RESULT],
+     "Grok sent a tool event Scout does not know: type tool_result"),
     ([INIT, {**RESULT, "subtype": "error_max_turns"}], "Grok stopped without an answer"),
 ])
 async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, reason):
@@ -526,12 +531,15 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
         {"type": "web_search_tool_result", "content": []}]}},
      {"type": "assistant", "message": {"content": [
          {"type": "server_tool_use", "id": "s5", "name": "web_search"}]}}, RESULT],
-    # A typed result first, then a plain tool_result and the call for the same search
+    # A typed result first, then the call for the same search
     [INIT, {"type": "user", "message": {"content": [
-        {"type": "x_search_tool_result", "tool_use_id": "s4", "content": []},
-        {"type": "tool_result", "tool_use_id": "s4"}]}},
+        {"type": "x_search_tool_result", "tool_use_id": "s4", "content": []}]}},
      {"type": "assistant", "message": {"content": [
          {"type": "server_tool_use", "id": "s4", "name": "x_search"}]}}, RESULT],
+    # The call, then its typed result with no id
+    [INIT, {"type": "assistant", "message": {"content": [
+        {"type": "server_tool_use", "id": "s6", "name": "web_search"},
+        {"type": "web_search_tool_result", "content": []}]}}, RESULT],
 ])
 async def test_search_results_go_through(program, events):
     program.events(*events)
@@ -654,8 +662,11 @@ async def test_telegram(monkeypatch, text, live, sensitive, question):
     from src.telegram_bot import bot
     sent = []
 
+    waits = []
+
     def handler(request):
         sent.append(json.loads(request.content))
+        waits.append(request.extensions["timeout"]["read"])
         return httpx.Response(200, json={"id": "x", "answer": "A", "sources": [],
                                          "provider_used": "grok" if live else "local",
                                          "offline": sensitive})
@@ -664,6 +675,8 @@ async def test_telegram(monkeypatch, text, live, sensitive, question):
     update, replies = message(text)
     await bot.cmd_scout(update, None)
     assert sent == [{"question": question, "sensitive": sensitive, **({"live": True} if live else {})}]
+    # A live question waits for Grok's whole time and the research after it
+    assert waits == [bot.scout_live_timeout() if live else bot.SCOUT_TIMEOUT_SECONDS]
     if live:
         assert replies[0].startswith("Asking Grok") and bot.SCOUT_GROK_MARK in replies[-1]
 

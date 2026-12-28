@@ -819,19 +819,20 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                 continue
             name, ref = block.get("name"), block.get("tool_use_id")
             if tools and name is None and _allowed_result(block, tools, calls):
-                # The result of an allowed call. A typed one names its allowed tool, so its id
-                # counts as an allowed call (a plain tool_result for it may follow), and a search
-                # shown only by its result counts as used, once
+                # The result of an allowed call. A search shown only by its result counts as
+                # used, once. Its id is never taken as an allowed call: only a named call makes
+                # one, so a plain tool_result for an id no call showed still stops Grok
                 kind = str(block.get("type"))
                 if kind != "tool_result":
                     tool = kind.removesuffix("_tool_result")
-                    if not isinstance(ref, str):
-                        unmatched.append(tool)
-                    elif ref not in counted:
-                        calls.add(ref)
-                        counted.add(ref)
-                    else:
+                    if isinstance(ref, str) and ref in counted:
                         continue
+                    if isinstance(ref, str):
+                        counted.add(ref)
+                    elif used is not None and tool in used:
+                        continue  # no id to match: counted already if its tool was
+                    else:
+                        unmatched.append(tool)
                     if used is not None:
                         used.append(tool)
                 continue
