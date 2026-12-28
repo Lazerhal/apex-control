@@ -686,3 +686,16 @@ def test_denied_tools_and_search_tools_do_not_overlap():
 def test_build_prompt_cuts_a_long_question():
     prompt = build_prompt("q" * 10_000)
     assert prompt.count("q") < 2_100
+
+
+async def test_a_long_answer_keeps_all_thirty_sources(no_log):
+    # The sources are at the end of Grok's text: the answer is cut, never the list
+    body = "word " * (scout_grok.MAX_ANSWER // 5 + 500)
+    lines = "\n".join(f"[{n}] A rather long source title number {n} - "
+                      f"https://news.example.com/{n}/{'a' * 1_500}" for n in range(1, 31))
+    found = await GrokTier(FakeAsk(f"{body}[30].\n\nSources:\n{lines}\n"), no_count).ask(
+        "Q?", sensitive=False)
+    assert len(found.sources) == 30 and found.sources[29]["url"].startswith(
+        "https://news.example.com/30/")
+    assert len(found.answer) <= scout_grok.MAX_ANSWER + 1 and found.answer.endswith("…")
+    assert "Sources:" not in found.answer

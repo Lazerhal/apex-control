@@ -96,7 +96,8 @@ live questions a day, counted from model_runs since midnight in `APEX_TIMEZONE`,
 reviews' limit. `SCOUT_GROK_TIMEOUT` (default 240, 30 to 600) is how many seconds Grok may take
 for one question; X questions run many searches. Off, past the cap, or when Grok fails (not
 installed, signed out, past that time, a tool it may not have), the question gets the usual web research and the reply starts
-"Grok was not used (why)". Restart the API after a change in `.env`.
+"Grok was not used (why)". Restart the API and the bot (`apex-api` and `apex-bot`) after a
+change in `.env`: the bot waits for Grok's time too.
 
 First run on the PC: `.venv/bin/python -m src.scout.grok "a public question"` from the live
 folder, as the user the API runs as. It prints the answer, the sources and the tools Grok used.

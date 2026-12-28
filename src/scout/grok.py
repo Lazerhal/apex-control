@@ -41,6 +41,7 @@ from sqlalchemy import func, select
 
 from src.config import get_settings
 from src.db.models import ModelRun
+from src.forge_worker.runner import cut_text
 from src.grok_guard import guard
 from src.grok_review import SAFE_AT, ReviewError, ask_grok, clean, new_run
 from src.model_log import log_run
@@ -78,6 +79,9 @@ MAX_ANSWER = 20_000
 # Every source Grok lists is kept, in its numbering, so [n] in the answer always has its source
 MAX_SOURCES = 30
 MAX_URL = 2_000
+# Grok's whole text is read before the answer is cut to MAX_ANSWER: the sources are at its end,
+# and a list cut short would be no list at all. Room for MAX_SOURCES lines of a title and a URL
+MAX_TEXT = MAX_ANSWER + MAX_SOURCES * (MAX_URL + 400)
 
 PROMPT = """You are Scout, a research assistant with live web search and X (Twitter) search. \
 Answer the question below with what you find now: search the web, and search X when the \
@@ -330,7 +334,8 @@ class GrokTier:
                     _unlogged[today] = _unlogged.get(today, 0) + 1
             finally:
                 _in_flight -= 1
-        answer, sources = parse_answer(clean(text, MAX_ANSWER))
+        answer, sources = parse_answer(clean(text, MAX_TEXT))
+        answer = cut_text(answer, MAX_ANSWER)
         if not answer:
             raise GrokUnavailable("Grok's answer was empty")
         answer, sources = await self._public(answer, sources)
