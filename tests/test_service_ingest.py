@@ -648,14 +648,31 @@ def test_ga4_without_a_week_before_shows_no_change(monkeypatch):
     assert [f.value for f in found.facts] == ["10", "12", "30", "40.0%"]
 
 
+@pytest.mark.parametrize("answer", [{}, {"rowCount": 0}, {"metricHeaders": [], "rows": []}])
+def test_ga4_totals_of_a_report_with_no_row_are_no_data(answer):
+    assert ga4._totals(answer) is None
+
+
 @pytest.mark.parametrize("answer", [
     {"metricHeaders": [{"name": "activeUsers"}], "rows": [{"metricValues": [{"value": "1"}]}]},
     {"metricHeaders": [{"name": m} for m in ga4.TOTALS],
      "rows": [{"metricValues": [{"value": "x"}] * 4}]},
+    {"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rows": ["nope"]},
     {"rows": "nope"}, [], None,
 ])
-def test_ga4_totals_in_another_shape_are_no_data(answer):
-    assert ga4._totals(answer) is None
+def test_ga4_totals_in_another_shape_fail_the_read(answer):
+    with pytest.raises(IngestError) as e:
+        ga4._totals(answer)
+    assert str(e.value) == "GA4's answer was not in the shape expected"
+
+
+def test_ga4_garbled_answer_is_not_taken_for_a_week_with_no_visits(monkeypatch):
+    """Grok's point on 2902533: the read fails, so the job keeps the last good numbers."""
+    from src.integrations import google
+    fake = FakeGA4([{"rows": [{"metricValues": "x"}], "metricHeaders": []}])
+    monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
+    with pytest.raises(IngestError):
+        ga4.read_sync(PROPERTY, creds=every_scope())
 
 
 def test_ga4_without_the_scope_says_rerun(monkeypatch):

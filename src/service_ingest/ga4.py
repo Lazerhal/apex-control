@@ -9,7 +9,7 @@ property's time zone, so today's unfinished day is left out.
 import asyncio
 
 from src.integrations import google
-from src.service_ingest.base import TIMEOUT_SECONDS, Fact, ServiceRead, change, text
+from src.service_ingest.base import TIMEOUT_SECONDS, Fact, IngestError, ServiceRead, change, text
 from src.service_ingest.google_read import google_errors, need_scope
 
 NAME = "GA4"
@@ -35,25 +35,29 @@ def _number(value) -> float | None:
 
 
 def _totals(answer) -> dict | None:
-    """{metric: number} from a report with no dimensions, or None when it has no row or a row
-    not in the shape expected."""
+    """{metric: number} from a report with no dimensions, or None for a report with no row (GA4
+    leaves rows out when the days have no data). An answer in any other shape is an IngestError,
+    so the last good read stays rather than being taken for a week with no visits."""
+    if isinstance(answer, dict) and answer.get("rows") in (None, []):
+        return None
+    odd = IngestError(f"{NAME}'s answer was not in the shape expected")
     if not isinstance(answer, dict):
-        return None
-    headers = answer.get("metricHeaders")
-    rows = answer.get("rows")
-    if not isinstance(headers, list) or not isinstance(rows, list) or not rows \
-            or not isinstance(rows[0], dict):
-        return None
+        raise odd
+    headers, rows = answer.get("metricHeaders"), answer.get("rows")
+    if not isinstance(headers, list) or not isinstance(rows, list) or not isinstance(rows[0], dict):
+        raise odd
     values = rows[0].get("metricValues")
     if not isinstance(values, list) or len(values) != len(headers):
-        return None
+        raise odd
     found = {}
     for header, value in zip(headers, values):
         name = header.get("name") if isinstance(header, dict) else None
         number = _number(value.get("value") if isinstance(value, dict) else None)
         if name in TOTALS and number is not None:
             found[name] = number
-    return found if set(found) == set(TOTALS) else None
+    if set(found) != set(TOTALS):
+        raise odd
+    return found
 
 
 def _top(answer) -> list[tuple[str, int]]:
@@ -76,6 +80,8 @@ def _top(answer) -> list[tuple[str, int]]:
 def summarize(property_id: str, this: dict | None, before: dict | None,
               pages: list[tuple[str, int]], channels: list[tuple[str, int]]) -> ServiceRead:
     url = property_url(property_id)
+    # Only a well-formed report with no row, or a week of zero sessions: _totals raises for
+    # anything else
     if this is None or not this["sessions"]:
         return ServiceRead(status="no visits", health="warn", url=url,
                            note="GA4 recorded no visits in the last 7 days: check that the site "
