@@ -5,7 +5,7 @@ writes them from Sentry errors and Plausible traffic once those are set up; Orac
 improvement engine comes later. Until then the list may well be empty.
 """
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -17,7 +17,7 @@ from src.api.schemas import (
     FINDING_CLOSED_STATUSES, FindingItem, FindingUpdate, ProjectKeyRef, SafeText,
 )
 from src.config import get_settings
-from src.db.models import JobsRegistry, Project, Recommendation, SchedulerJob
+from src.db.models import Event, JobsRegistry, Project, Recommendation, SchedulerJob
 from src.db.session import get_db
 from src.events import emit
 
@@ -43,6 +43,9 @@ class FindingsCheck(BaseModel):
     last_run: datetime | None  # when the last run ended (ok or failed)
     # ok, failed, running, missed or interrupted, as the scheduler recorded it; None: never ran
     last_result: str | None
+    # While a run is going (running), how the one before it ended: failed when the scheduler's
+    # job.failed event for it came with its last_run, else ok. None otherwise
+    previous_result: str | None = None
     next_run: datetime | None
     sentry: FindingsCheckSource
     plausible: FindingsCheckSource
@@ -100,6 +103,15 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
                             .where(JobsRegistry.apscheduler_id == INGEST_JOB))).first()
     next_at = await db.scalar(select(SchedulerJob.next_run_time)
                               .where(SchedulerJob.id == INGEST_JOB))
+    previous = None
+    if job and job.last_result == "running" and job.last_run:
+        # The scheduler's record holds only "running" now; its job.failed event, sent as the
+        # previous run ended, says whether that one failed
+        failed_at = await db.scalar(
+            select(Event.created_at).where(Event.kind == "job.failed", Event.target == INGEST_JOB,
+                                           Event.created_at >= job.last_run - timedelta(minutes=1))
+            .order_by(Event.created_at.desc()).limit(1))
+        previous = "failed" if failed_at else "ok"
     next_run = None
     if isinstance(next_at, (int, float)):
         try:
@@ -110,6 +122,7 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
         enabled=settings.findings_ingest,
         last_run=job.last_run if job else None,
         last_result=job.last_result if job else None,
+        previous_result=previous,
         next_run=next_run,
         sentry=FindingsCheckSource(on=settings.sentry_ready,
                                    count=len(settings.sentry_project_list)),

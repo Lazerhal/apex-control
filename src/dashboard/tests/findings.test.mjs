@@ -290,6 +290,12 @@ describe('checkProblem', () => {
     assert.match(problem({ last_result: 'failed' }), /^The last check failed 2:20 PM/);
   });
 
+  test('a run going after a failed one keeps the warning until it ends', () => {
+    assert.match(problem({ last_result: 'running', previous_result: 'failed' }),
+      /^Checking now\. The one before failed 2:20 PM \(40 min ago\); findings may be missing/);
+    assert.equal(problem({ last_result: 'running', previous_result: 'ok' }), null);
+  });
+
   test('a good, running or unknown check, or one that is off, says nothing', () => {
     for (const extra of [{}, { last_result: 'running' }, { last_result: null }, { enabled: false, last_result: 'failed' },
       { sentry: { on: false, count: 0 }, last_result: 'failed' }]) {

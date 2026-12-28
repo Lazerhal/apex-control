@@ -243,6 +243,7 @@ export type FindingsCheck = {
   enabled: boolean;
   last_run: string | null;
   last_result: string | null; // ok, failed, running, missed, interrupted; null: never ran
+  previous_result?: string | null; // while running: how the run before ended (ok, failed)
   next_run: string | null;
   sentry: FindingsCheckSource;
   plausible: FindingsCheckSource;
@@ -282,7 +283,9 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
       first = `The last check failed${when}. The supervisor has the details; findings may be missing until it runs again.`;
       break;
     case 'running':
-      first = last ? `Checking now. The one before ended${when}.` : 'Checking now, for the first time.';
+      first = !last ? 'Checking now, for the first time.'
+        : check.previous_result === 'failed' ? `Checking now. The one before failed${when}; findings may be missing until this one ends.`
+          : `Checking now. The one before ended${when}.`;
       break;
     case 'missed':
     case 'interrupted':
@@ -297,12 +300,13 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
 
 // The line to show above a list of findings when the latest check did not finish, so findings
 // that may be missing or out of date never read as up to date. null when the check is fine.
-// While a run is going the scheduler holds only "running", not how the one before went: a run
-// takes seconds, and if it fails the warning is back once it ends.
+// While a run is going, the warning stays when the run before it failed (previous_result).
 export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
   if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
-  if (!['failed', 'missed', 'interrupted'].includes(check.last_result ?? '')) return null;
+  const failedBefore = check.last_result === 'running' && check.previous_result === 'failed';
+  if (!failedBefore && !['failed', 'missed', 'interrupted'].includes(check.last_result ?? '')) return null;
   const line = checkLines(check, now, timeZone)[0];
   // A failed run's line already says findings may be missing
-  return check.last_result === 'failed' ? line : `${line} New or changed findings may be missing.`;
+  return check.last_result === 'missed' || check.last_result === 'interrupted'
+    ? `${line} New or changed findings may be missing.` : line;
 }
