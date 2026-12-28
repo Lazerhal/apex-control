@@ -202,8 +202,11 @@ These were reported in earlier reviews of this repo and were wrong. Don't report
 this change really has the problem, and then say why it is different:
 {alarms}
 """
-MAX_LESSONS = 40  # the newest approved ones of each kind, if there are more
-MAX_LESSONS_TEXT = 8_000
+# How many approved lessons of each kind (checks, false alarms) go into a review, newest first:
+# GROK_REVIEW_LESSONS and GROK_REVIEW_LESSONS_CHARS (src/config.py). These are used when APEX's
+# settings can't be read (a hand run outside the live folder)
+MAX_LESSONS = 300
+MAX_LESSONS_TEXT = 80_000
 
 CHECK_PROMPT = """A first review of a pull request of {about} made the findings below. It saw the diff and the changed files, but not the rest of the repo. With each \
 finding you now get the places in the repo, at the PR's latest commit, that the names it mentions \
@@ -543,14 +546,26 @@ def build_prompt(diff: str) -> str:
                          diff=diff).replace("@", SAFE_AT)
 
 
-def pick_lessons(lessons: list[str]) -> list[str]:
-    """The lessons that go into a review, oldest first: the newest MAX_LESSONS that fit in
-    MAX_LESSONS_TEXT."""
-    lessons = [" ".join(lesson.split()) for lesson in lessons if lesson.strip()][-MAX_LESSONS:]
+def lesson_limits() -> tuple[int, int]:
+    """How many lessons of one kind go into a review, and in how many characters at most."""
+    try:
+        settings = get_settings()
+        return settings.grok_review_lessons, settings.grok_review_lessons_chars
+    except Exception as e:  # no settings here: the defaults
+        logger.debug("Grok's lesson limits: the defaults (%s)", type(e).__name__)
+        return MAX_LESSONS, MAX_LESSONS_TEXT
+
+
+def pick_lessons(lessons: list[str], limits: tuple[int, int] | None = None) -> list[str]:
+    """The lessons that go into a review, oldest first: the newest that fit in the limits (as
+    many, in as many characters)."""
+    most, size_limit = limits or lesson_limits()
+    lessons = [" ".join(lesson.split()) for lesson in lessons if lesson.strip()]
+    lessons = lessons[-most:] if most > 0 else []
     picked, size = [], 0
     for lesson in reversed(lessons):
         size += len(lesson) + 8
-        if size > MAX_LESSONS_TEXT:
+        if size > size_limit:
             break
         picked.append(lesson)
     return picked[::-1]
@@ -558,7 +573,8 @@ def pick_lessons(lessons: list[str]) -> list[str]:
 
 def lessons_text(lessons: list[str], false_alarms: list[str] = ()) -> str:
     """The checklist part of the prompt, and the false alarms not to report again."""
-    picked, alarms = pick_lessons(lessons), pick_lessons(list(false_alarms))
+    limits = lesson_limits()
+    picked, alarms = pick_lessons(lessons, limits), pick_lessons(list(false_alarms), limits)
     text = ""
     if picked:
         text += LESSONS.format(checks="\n".join(f"{n}. {lesson}" for n, lesson in enumerate(picked, 1)))
@@ -911,7 +927,8 @@ def clean(text: str, limit: int) -> str:
 def build_comment(review: str, commit: str, left_out: list[str], diff_only: list[str] = (),
                   whole: bool = False, points: list[Point] | None = None,
                   checked: bool | None = None, secret_files: list[str] = (),
-                  hidden_in: list[str] = (), lessons: int = 0, false_alarms: int = 0) -> str:
+                  hidden_in: list[str] = (), lessons: int = 0, false_alarms: int = 0,
+                  lessons_had: int = 0, false_alarms_had: int = 0) -> str:
     """Grok's points as it wrote them, in order: sure and likely first, then hunches under To
     check, then what the check step dropped, folded. Credentials are hidden, and no @ can notify
     a person or start a bot (@coderabbitai).
@@ -927,10 +944,13 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
             False: " The check of its points failed, so none was dropped.",
             None: ""}[checked]
     if lessons:
-        note += f" It also made this repo's {lessons} learned check{'s' if lessons > 1 else ''}."
+        note += f" It also made this repo's {lessons} learned check{'s' if lessons > 1 else ''}"
+        note += (f", the newest of {lessons_had} approved (GROK_REVIEW_LESSONS and "
+                 f"GROK_REVIEW_LESSONS_CHARS)." if lessons_had > lessons else ".")
     if false_alarms:
         note += (f" It was told of {false_alarms} earlier false alarm"
-                 f"{'s' if false_alarms > 1 else ''}.")
+                 f"{'s' if false_alarms > 1 else ''}")
+        note += f", the newest of {false_alarms_had}." if false_alarms_had > false_alarms else "."
     parts = [f"### Grok review of {commit[:7]}",
              f"_Automated second opinion from Grok Build, which saw {saw}.{note} It can be wrong, "
              "and does not approve or block anything._"]
@@ -1048,7 +1068,9 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
     comment = build_comment(answer, commit, left_out, diff_only, whole=whole,
                             points=points, checked=checked, secret_files=safe.secret_files,
                             hidden_in=safe.hidden_in, lessons=len(pick_lessons(lessons)),
-                            false_alarms=len(pick_lessons(false_alarms)))
+                            false_alarms=len(pick_lessons(false_alarms)),
+                            lessons_had=len([one for one in lessons if one.strip()]),
+                            false_alarms_had=len([one for one in false_alarms if one.strip()]))
     # That took minutes: the PR may be closed by now, or have new commits
     now = await read_pr(number, repo)
     check_pr(now, drafts)

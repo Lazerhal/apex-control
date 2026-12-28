@@ -17,6 +17,7 @@ from src import approval_rules, log_safety
 from src.telegram_bot import plain
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
+from src.grok_rules import MAX_DECIDED, LessonRefProblem, lesson_ids
 
 logging.basicConfig(level=logging.INFO)
 # httpx logs each request URL at INFO, and a Telegram Bot API URL holds the bot token
@@ -1072,10 +1073,40 @@ GROK_USAGE = (
     "/grok add <owner/name> [KEY] [about] — Grok reviews that repo too (its code goes to xAI)\n"
     "/grok remove <owner/name> — Grok stops reviewing it\n"
     "/grok lessons [owner/name] — lessons waiting for your OK; /grok lessons all for every one\n"
-    "/grok ok <L-n> or /grok no <L-n> — approve or reject a lesson\n"
+    "/grok ok <L-n> or /grok no <L-n> — approve or reject a lesson; several at once: "
+    "/grok ok L2 L3 L5 or /grok ok L2-L9\n"
     "/grok lesson <owner/name or all> <check> — add your own lesson, used at once\n"
     "/grok wrong <owner/name or all> <what> — something Grok got wrong, not to report again")
 LESSONS_FETCHED = 200
+GROK_DECIDE_USAGE = (f"Approve with /grok ok L2, several with /grok ok L2 L3 L5 or a range with "
+                     f"/grok ok L2-L9 (at most {MAX_DECIDED} at once). Reject the same way with /grok no.")
+
+
+def decided_text(results: list[dict], status: str) -> str:
+    """What /grok ok or /grok no did to each lesson named, grouped: changed now, already so, and
+    the numbers no lesson has."""
+    done = [one for one in results if one["result"] == status]
+    already = [one for one in results if one["result"] == "already"]
+    missing = [one["ref"] for one in results if one["result"] == "missing"]
+    lines = []
+    if done:
+        approved = status == "approved"
+        if len(done) == 1:
+            lines.append(f"{done[0]['ref']} " + ("approved: Grok checks for it from the next review on."
+                                                 if approved else "rejected: it is not used."))
+        else:
+            lines.append(f"{len(done)} lessons " + ("approved: Grok checks for them from the next review on."
+                                                    if approved else "rejected: they are not used."))
+        for one in done:
+            was = f" (was {one['was']})" if one["was"] not in (None, "proposed") else ""
+            ref = "" if len(done) == 1 and not was else f"{one['ref']}{was}: "
+            lines.append(ref + one_line(one["lesson"]["text"], 320))
+    if already:
+        lines.append(f"Already {status}, left as they were: "
+                     + ", ".join(one["ref"] for one in already) + ".")
+    if missing:
+        lines.append("No such lesson: " + ", ".join(missing) + ".")
+    return "\n".join(lines) or "Nothing was decided."
 
 
 def grok_state_text(state: dict) -> str:
@@ -1111,7 +1142,8 @@ def lesson_lines(lessons: list[dict], title: str) -> list[str]:
     if len(lessons) >= LESSONS_FETCHED:
         lines.append(f"Only the newest {LESSONS_FETCHED}: python -m src.grok_lessons all lists every one.")
     if any(lesson["status"] == "proposed" for lesson in lessons):
-        lines.append("Approve one with /grok ok L-n, or reject it with /grok no L-n.")
+        lines.append("Approve one with /grok ok L-n, or reject it with /grok no L-n. Several at once: "
+                     "/grok ok L2 L3 L5, or a range: /grok ok L2-L9.")
     return lines
 
 
@@ -1154,14 +1186,17 @@ async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
             row = await api_json("DELETE", f"/api/grok/repos/{words[2]}",
                                  f"remove {one_line(words[2], 60)}", owner=True)
             reply = f"Grok no longer reviews {row['repo']}. Its lessons are kept."
-        elif action in ("ok", "no") and len(words) == 3 and re.fullmatch(r"[Ll]-?\d{1,9}", words[2]):
-            number = words[2].lstrip("Ll-")
-            row = await api_json("PATCH", f"/api/grok/lessons/{number}", "decide on the lesson",
-                                 owner=True,
-                                 json={"status": "approved" if action == "ok" else "rejected"})
-            done = ("approved: Grok checks for it from the next review on" if row["status"] == "approved"
-                    else "rejected: it is not used")
-            reply = f"{row['ref']} {done}.\n{one_line(row['text'], 320)}"
+        elif action in ("ok", "no") and len(words) >= 3:
+            try:
+                ids = lesson_ids(words[2:])
+            except LessonRefProblem as e:
+                reply = f"{e}\n{GROK_DECIDE_USAGE}"
+            else:
+                results = await api_json("POST", "/api/grok/lessons/decide", "decide on the lessons",
+                                         owner=True,
+                                         json={"ids": ids,
+                                               "status": "approved" if action == "ok" else "rejected"})
+                reply = decided_text(results, "approved" if action == "ok" else "rejected")
         elif action in ("lesson", "wrong") and len(words) >= 4:
             _, _, repo, check = text.split(maxsplit=3)
             kind = "check" if action == "lesson" else "false_alarm"

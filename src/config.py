@@ -134,6 +134,14 @@ class Settings(BaseSettings):
     # many calls to Grok a day for it, apart from the reviews. false or 0: none
     grok_learn: bool = True
     grok_lessons_per_day: int = Field(10, ge=0)
+    # How many approved lessons of each kind (checks, false alarms) go into every Grok review,
+    # the newest first, and in how many characters at most of each kind. A lesson is at most 300
+    # characters, so the defaults send every approved lesson until there are about 250 of a kind.
+    # The upper bounds keep the prompt inside Grok's context window with the largest diff
+    # (src/grok_review.py, MAX_DIFF): 300,000 + 2 x 150,000 characters is about 200,000 tokens.
+    # 0 lessons: reviews without any
+    grok_review_lessons: int = Field(300, ge=0, le=1_000)
+    grok_review_lessons_chars: int = Field(80_000, ge=1_000, le=150_000)
     # Sentinel's GitHub ingestor (src/github_ingest.py): every 30 minutes, commits, open PRs and
     # CI of each project's repo, read with the gh login of the user APEX runs as. false: none
     github_ingest: bool = True

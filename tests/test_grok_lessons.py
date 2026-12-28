@@ -1,12 +1,15 @@
 """Grok's list of repos and its lessons: storage, the grok-learn job, /api/grok and Austin's /grok.
 The learning step uses the fake grok of test_grok_review: nothing reaches GitHub or xAI."""
 import json
+import re
+from contextlib import asynccontextmanager
 
 import pytest
 
 from src import grok_lessons as gl
 from src import grok_repos
 from src import grok_review as gr
+from src.grok_rules import LessonRefProblem, lesson_ids
 from tests.test_approvals import BOT, OWNER_BOT
 from tests.test_austin_projects import bot, send  # noqa: F401 (a fixture)
 from tests.test_grok_review import INIT, RESULT
@@ -96,6 +99,85 @@ async def test_decide(session):
         await gl.decide(session, row.id + 1, "approved", "me")
     with pytest.raises(gl.LessonProblem):
         await gl.decide(session, row.id, "proposed", "me")
+
+
+async def test_decide_many(session):
+    texts = [f"Look for problem number {n} in the loops." for n in range(4)]
+    a, b, c, d = [(await gl.add_lesson(session, VLF, text, "fix", "t"))[0].id for text in texts]
+    await gl.decide(session, c, "approved", "earlier")
+    await gl.decide(session, d, "rejected", "earlier")
+    first = (await session.get(gl.GrokLesson, c)).decided_at
+    results = await gl.decide_many(session, [b, a, c, d, 999_999, a], "approved", "me")
+    assert [(one.lesson_id, one.result, one.was) for one in results] == [
+        (b, "approved", "proposed"), (a, "approved", "proposed"), (c, "already", "approved"),
+        (d, "approved", "rejected"), (999_999, "missing", None)]
+    assert all(one.row.status == "approved" for one in results if one.row is not None)
+    kept = await session.get(gl.GrokLesson, c)
+    assert (kept.decided_by, kept.decided_at) == ("earlier", first)  # left as it was
+    assert sorted(await gl.approved_lessons(session, VLF)) == texts
+    results = await gl.decide_many(session, [a, d], "rejected", "me")
+    assert [one.result for one in results] == ["rejected", "rejected"]
+    assert len(await gl.approved_lessons(session, VLF)) == 2
+    with pytest.raises(gl.LessonProblem):
+        await gl.decide_many(session, [a], "proposed", "me")
+    with pytest.raises(gl.LessonProblem):
+        await gl.decide_many(session, [], "approved", "me")
+    with pytest.raises(gl.LessonProblem):
+        await gl.decide_many(session, list(range(1, 102)), "approved", "me")
+
+
+@pytest.mark.parametrize("words, ids", [
+    (["L2", "L3", "L5"], [2, 3, 5]),
+    (["L2,L3,", "l-4"], [2, 3, 4]),
+    (["2", "3"], [2, 3]),
+    (["L-12"], [12]),
+    (["L2-L5"], [2, 3, 4, 5]),
+    (["L5-2"], [2, 3, 4, 5]),
+    (["L-2-L-4"], [2, 3, 4]),
+    (["L2..L4"], [2, 3, 4]),
+    (["L5", "to", "L7", "L6", "L1"], [5, 6, 7, 1]),
+    (["L5", "-", "L6"], [5, 6]),
+    (["L1-L100"], list(range(1, 101))),
+])
+def test_lesson_numbers(words, ids):
+    assert lesson_ids(words) == ids
+
+
+@pytest.mark.parametrize("words, why", [
+    ([], "Name a lesson"),
+    (["L2", "x"], "'x' is not a lesson number"),
+    (["L2", "to"], "'to' is not a lesson number"),
+    (["L2-L5-L7"], "not a lesson number"),
+    (["L1234567890"], "not a lesson number"),
+    (["L1-L101"], "At most 100 lessons at once: L1 to L101 is 101"),
+    (["L1-L60", "L61-L120"], "At most 100 lessons at once"),
+    (["L0"], "no lesson L0"),
+])
+def test_lesson_numbers_that_cannot_be_read(words, why):
+    with pytest.raises(LessonRefProblem, match=re.escape(why)):
+        lesson_ids(words)
+
+
+def test_the_command_line_decides_several(monkeypatch, capsys):
+    asked = {}
+
+    async def decide_many(session, ids, status, by):
+        asked.update(ids=ids, status=status, by=by)
+        row = gl.GrokLesson(id=2, repo=None, text="Check two", kind="check", source="fix", status=status)
+        return [gl.Decided(2, status, row, "proposed"), gl.Decided(3, "missing")]
+
+    @asynccontextmanager
+    async def session():
+        yield None
+    monkeypatch.setattr(gl, "decide_many", decide_many)
+    monkeypatch.setattr(gr, "one_session", session)
+    assert gl.main(["no", "L2", "L3"]) == 0
+    assert asked == {"ids": [2, 3], "status": "rejected", "by": "cli"}
+    out = capsys.readouterr()
+    assert "L2 [rejected, fix] every repo: Check two" in out.out
+    assert "There is no lesson L3." in out.err
+    assert gl.main(["ok", "L1-L500"]) == 1
+    assert "At most 100" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("answer, lessons", [
@@ -374,6 +456,22 @@ async def test_the_api(anon, client, no_github, db):
     res = await anon.patch(f"/api/grok/lessons/{proposed.id}", headers=OWNER_BOT, json={"status": "approved"})
     assert res.json()["status"] == "approved" and res.json()["decided_by"] == "telegram"
 
+    async with gr.one_session() as session:
+        other = (await gl.add_lesson(session, VLF, "Look for files left open on error.", "fix",
+                                     "grok-learn"))[0].id
+    body = {"ids": [other, proposed.id, 999_999], "status": "approved"}
+    assert (await anon.post("/api/grok/lessons/decide", headers=BOT, json=body)).status_code == 403
+    res = await anon.post("/api/grok/lessons/decide", headers=OWNER_BOT, json=body)
+    assert res.status_code == 200
+    assert [(one["ref"], one["result"], one["was"]) for one in res.json()] == [
+        (f"L{other}", "approved", "proposed"), (f"L{proposed.id}", "already", "approved"),
+        ("L999999", "missing", None)]
+    assert res.json()[0]["lesson"]["decided_by"] == "telegram" and res.json()[2]["lesson"] is None
+    for bad in ({"ids": [], "status": "approved"}, {"ids": [1], "status": "proposed"},
+                {"ids": [0], "status": "approved"}, {"ids": [2**31], "status": "approved"},
+                {"ids": list(range(1, 102)), "status": "approved"}):
+        assert (await anon.post("/api/grok/lessons/decide", headers=OWNER_BOT, json=bad)).status_code == 422
+
     assert (await anon.delete(f"/api/grok/repos/{VLF}", headers=BOT)).status_code == 403
     res = await anon.delete(f"/api/grok/repos/{VLF}", headers=OWNER_BOT)
     assert res.status_code == 200 and res.json()["enabled"] is False
@@ -398,10 +496,25 @@ async def test_austin(bot, no_github, client):  # noqa: F811
     assert f"L{proposed.id} [Lazerhal/voltforge, from fix] Look for unclosed files." in reply
     assert "/grok ok L-n" in reply
     assert "false alarm, " in await send(bot, "/grok lessons all")
-    assert "Could not decide" in await send(bot, "/grok ok L999999")
+    assert await send(bot, "/grok ok L999999") == "No such lesson: L999999."
     reply = await send(bot, f"/grok ok L-{proposed.id}")
-    assert reply.startswith(f"L{proposed.id} approved")
+    assert reply == f"L{proposed.id} approved: Grok checks for it from the next review on.\nLook for unclosed files."
     assert "Lessons waiting for your OK: none." == await send(bot, "/grok lessons")
+
+    async with gr.one_session() as session:
+        a, b, c = [(await gl.add_lesson(session, VLF, f"Look for leak number {n} in handlers.", "fix",
+                                        "grok-learn"))[0].id for n in range(3)]
+    assert "Edited messages" in await send(bot, f"/grok ok L{a} L{b}", edited=True)
+    reply = await send(bot, f"/grok ok L{a}, L{b} L{proposed.id} L999999")
+    assert reply == (f"2 lessons approved: Grok checks for them from the next review on.\n"
+                     f"L{a}: Look for leak number 0 in handlers.\nL{b}: Look for leak number 1 in handlers.\n"
+                     f"Already approved, left as they were: L{proposed.id}.\nNo such lesson: L999999.")
+    reply = await send(bot, f"/grok no L{min(a, c)}-L{max(a, c)}")
+    assert reply.startswith("3 lessons rejected: they are not used.")
+    assert f"L{a} (was approved): " in reply and f"L{c}: Look for leak number 2" in reply
+    reply = await send(bot, "/grok ok L2 nope")
+    assert reply.startswith("'nope' is not a lesson number") and "/grok ok L2-L9" in reply
+    assert "At most 100 lessons" in await send(bot, "/grok ok L1-L1000")
     assert "Edited messages" in await send(bot, "/grok remove Lazerhal/voltforge", edited=True)
     assert await send(bot, "/grok remove Lazerhal/voltforge") == (
         "Grok no longer reviews Lazerhal/VoltForge. Its lessons are kept.")

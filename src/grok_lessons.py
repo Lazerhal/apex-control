@@ -25,6 +25,7 @@ lock). What goes to Grok passes src/grok_guard.py like a review.
     .venv/bin/python -m src.grok_lessons add Lazerhal/voltforge "Check that ..."   # or: add all "..."
     .venv/bin/python -m src.grok_lessons wrong all "Literal[NAMES] with a tuple NAMES is valid"
     .venv/bin/python -m src.grok_lessons ok 12                    # or: no 12
+    .venv/bin/python -m src.grok_lessons ok L12 L14 L20-L25       # several at once (at most 100)
     .venv/bin/python -m src.grok_lessons learn                    # the grok-learn job, now
 """
 import argparse
@@ -34,6 +35,7 @@ import logging
 import re
 import secrets
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -43,7 +45,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import get_settings
 from src.db.models import GrokLearnMark, GrokLesson, ModelRun
 from src.grok_guard import guard, secret_path, unsafe
-from src.grok_rules import LESSON_KINDS, LESSON_STATUSES, MAX_LESSON, lesson_key, valid_repo
+from src.grok_rules import (LESSON_KINDS, LESSON_STATUSES, MAX_DECIDED, MAX_LESSON, LessonRefProblem,
+                            lesson_ids, lesson_key, valid_repo)
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +214,45 @@ async def decide(session: AsyncSession, lesson_id: int, status: str, by: str) ->
     await session.commit()
     await session.refresh(row)
     return row
+
+
+@dataclass
+class Decided:
+    """What one lesson of a decision on several became. result: approved or rejected (changed
+    now), already (it had that decision: nothing changed) or missing (no such lesson)."""
+    lesson_id: int
+    result: str
+    row: GrokLesson | None = None
+    was: str | None = None  # its status before
+
+
+async def decide_many(session: AsyncSession, lesson_ids: list[int], status: str,
+                      by: str) -> list[Decided]:
+    """Approve or reject several lessons at once, in the order given, in one commit. A lesson
+    that already has that decision is left as it was, with its first decision's time and who
+    made it."""
+    if status not in LESSON_STATUSES or status == "proposed":
+        raise LessonProblem("A lesson is approved or rejected.")
+    if not lesson_ids or len(lesson_ids) > MAX_DECIDED:
+        raise LessonProblem(f"Name 1 to {MAX_DECIDED} lessons.")
+    rows = {row.id: row for row in (await session.scalars(
+        select(GrokLesson).where(GrokLesson.id.in_(lesson_ids)).with_for_update())).all()}
+    now, results = _now(), []
+    for lesson_id in dict.fromkeys(lesson_ids):
+        row = rows.get(lesson_id)
+        if row is None:
+            results.append(Decided(lesson_id, "missing"))
+        elif row.status == status:
+            results.append(Decided(lesson_id, "already", row, row.status))
+        else:
+            was = row.status
+            row.status, row.decided_at, row.decided_by = status, now, by[:100]
+            results.append(Decided(lesson_id, status, row, was))
+    await session.commit()
+    for one in results:
+        if one.row is not None:
+            await session.refresh(one.row)
+    return results
 
 
 def _now() -> datetime:
@@ -464,14 +506,20 @@ async def _main(args) -> int:
                                               kind="check" if args.action == "add" else "false_alarm")
                 print(("Added " if added else "Already there: ") + describe(row))
             elif args.action in ("ok", "no"):
-                row = await decide(session, int(args.id.lstrip("Ll")),
-                                   "approved" if args.action == "ok" else "rejected", "cli")
-                print(describe(row))
+                results = await decide_many(session, lesson_ids(args.ids),
+                                            "approved" if args.action == "ok" else "rejected", "cli")
+                for one in results:
+                    if one.row is None:
+                        print(f"There is no lesson L{one.lesson_id}.", file=sys.stderr)
+                    else:
+                        print(("Already: " if one.result == "already" else "") + describe(one.row))
+                if all(one.row is None for one in results):
+                    return 1
             else:
                 rows = await list_lessons(session, None if args.action == "all" else "proposed",
                                           limit=200)
                 print("\n".join(describe(row) for row in rows) or "No lessons wait for a decision.")
-    except (LessonProblem, ReviewError, ValueError) as e:
+    except (LessonProblem, LessonRefProblem, ReviewError, ValueError) as e:
         print(e, file=sys.stderr)
         return 1
     return 0
@@ -489,8 +537,10 @@ def main(argv: list[str] | None = None) -> int:
     wrong.add_argument("repo", help="owner/name, or all for every repo")
     wrong.add_argument("text", nargs="+", help="what Grok got wrong, in a sentence")
     for action in ("ok", "no"):
-        decide_parser = sub.add_parser(action, help=f"{'approve' if action == 'ok' else 'reject'} a lesson")
-        decide_parser.add_argument("id", help="the lesson's number, such as 12 or L12")
+        decide_parser = sub.add_parser(action, help=f"{'approve' if action == 'ok' else 'reject'} lessons")
+        decide_parser.add_argument("ids", nargs="+",
+                                   help=f"lesson numbers, such as 12, L12, L14 L15 or L20-L25 "
+                                        f"(at most {MAX_DECIDED})")
     sub.add_parser("learn", help="read the merged PRs now")
     return asyncio.run(_main(parser.parse_args(argv)))
 

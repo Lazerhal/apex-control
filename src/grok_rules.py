@@ -30,3 +30,56 @@ def lesson_key(text: str) -> str:
                            ("<=", " le "), (">=", " ge "), ("<", " lt "), (">", " gt "), ("!", " not ")):
         text = text.replace(operator, word)
     return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+# /grok ok and /grok no, and the command line's ok and no, take this many lessons at most at once
+MAX_DECIDED = 100
+LESSON_REF = re.compile(r"[Ll]?-?(\d{1,9})")
+LESSON_RANGE = re.compile(r"[Ll]?-?(\d{1,9})(?:-|–|\.\.)[Ll]?-?(\d{1,9})")
+
+
+class LessonRefProblem(ValueError):
+    """Why the lesson numbers given cannot be read, in words for Hunter."""
+
+
+def lesson_ids(words: list[str]) -> list[int]:
+    """The lesson numbers in words such as L2 L-3, 4, L5-L9 or L5 to L9, in the order given and
+    each once. A range is from one number to another, either way round. More than MAX_DECIDED
+    in all is refused, so one typo in a range cannot decide thousands."""
+    tokens = [token for word in words for token in word.replace(",", " ").split()]
+    ids: list[int] = []
+    seen: set[int] = set()
+
+    def take(first: int, last: int) -> None:
+        low, high = min(first, last), max(first, last)
+        if high - low + 1 > MAX_DECIDED:
+            raise LessonRefProblem(f"At most {MAX_DECIDED} lessons at once: L{low} to L{high} "
+                                   f"is {high - low + 1}.")
+        for number in range(low, high + 1):
+            if number not in seen:
+                if len(ids) >= MAX_DECIDED:
+                    raise LessonRefProblem(f"At most {MAX_DECIDED} lessons at once.")
+                seen.add(number)
+                ids.append(number)
+
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        first, after = LESSON_REF.fullmatch(token), tokens[i + 2] if i + 2 < len(tokens) else ""
+        if first and tokens[i + 1:i + 2] and tokens[i + 1].lower() in ("to", "-", "–", "..") \
+                and (last := LESSON_REF.fullmatch(after)):
+            take(int(first[1]), int(last[1]))  # L5 to L9, or L5 - L9 with spaces
+            i += 3
+        elif span := LESSON_RANGE.fullmatch(token):
+            take(int(span[1]), int(span[2]))
+            i += 1
+        elif first:
+            take(int(first[1]), int(first[1]))
+            i += 1
+        else:
+            raise LessonRefProblem(f"{token[:30]!r} is not a lesson number such as L12 or L2-L9.")
+    if not ids:
+        raise LessonRefProblem("Name a lesson, such as L12, or several: L12 L14 L20-L25.")
+    if 0 in seen:
+        raise LessonRefProblem("There is no lesson L0.")
+    return ids
