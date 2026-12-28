@@ -178,7 +178,9 @@ async def get_claude_tokens(days: int = Query(30, ge=1, le=365), db: AsyncSessio
                func.sum(m.cache_creation_tokens).label("cache_creation"),
                func.min(m.at).label("first"), func.max(m.at).label("last"))
         .where(m.at >= since)
-        .group_by(m.session_id, m.project_id, m.origin, m.entrypoint, m.model, log_day))).all()
+        .group_by(m.session_id, m.project_id, m.origin, m.entrypoint, m.model, log_day)
+        # Newest first: a session's project, kind of run and entrypoint are its latest ones
+        .order_by(func.max(m.at).desc()))).all()
 
     p = ClaudeOtelPoint
     live_day = func.date(func.timezone(tz, p.at)).label("day")

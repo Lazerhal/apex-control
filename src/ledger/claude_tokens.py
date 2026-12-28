@@ -16,6 +16,7 @@ from the start. An answer read twice, or found in two files (a resumed session),
 """
 import asyncio
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from src.config import get_settings
@@ -161,6 +162,7 @@ class FileRead:
     inode: int
     read_to: int
     answers: dict[str, Answer] = field(default_factory=dict)
+    head: str | None = None  # head_of() the file once read
 
 
 def log_files(dirs: list[Path], failed: list[str] | None = None) -> Iterator[Path]:
@@ -180,7 +182,17 @@ def log_files(dirs: list[Path], failed: list[str] | None = None) -> Iterator[Pat
                         yield path
 
 
-def read_file(path: Path, inode: int | None, read_to: int) -> FileRead | None:
+HEAD_BYTES = 4096  # how much of a file's start its fingerprint covers
+
+
+def head_of(fd: int, read_to: int) -> str:
+    """A fingerprint of the file's first bytes, up to read_to and HEAD_BYTES: a file replaced by
+    another (even one that reuses its inode and is as long) has another start."""
+    return hashlib.sha256(os.pread(fd, min(read_to, HEAD_BYTES), 0)).hexdigest()
+
+
+def read_file(path: Path, inode: int | None, read_to: int,
+              head: str | None = None) -> FileRead | None:
     """What was added to the file since read_to (all of it if it was replaced or shrank), up to
     its last whole line. None if it is unchanged, gone or not a file (a symlink now). Any other
     error, such as no permission, is raised. Runs in a thread."""
@@ -196,8 +208,10 @@ def read_file(path: Path, inode: int | None, read_to: int) -> FileRead | None:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode):
             return None
-        start = read_to if inode == info.st_ino and read_to <= info.st_size else 0
-        if start == info.st_size and inode == info.st_ino:
+        same = inode == info.st_ino and read_to <= info.st_size \
+            and (head is None or head == head_of(f.fileno(), read_to))
+        start = read_to if same else 0
+        if same and start == info.st_size:
             return None
         f.seek(start)
         done = FileRead(path=str(path), inode=info.st_ino, read_to=start)
@@ -221,6 +235,7 @@ def read_file(path: Path, inode: int | None, read_to: int) -> FileRead | None:
                 done.answers[answer.key].merge(answer)
             else:
                 done.answers[answer.key] = answer
+        done.head = head_of(f.fileno(), done.read_to)
         return done
 
 
@@ -365,7 +380,8 @@ async def scan(session_factory=None) -> ScanResult:
         state = known.get(str(path))
         try:
             read = await asyncio.to_thread(
-                read_file, path, state.inode if state else None, state.read_to if state else 0)
+                read_file, path, state.inode if state else None, state.read_to if state else 0,
+                state.head if state else None)
         except OSError as e:
             result.errors.append(f"{path.name}: {type(e).__name__}")
             continue
@@ -379,6 +395,15 @@ async def scan(session_factory=None) -> ScanResult:
             logger.error("Could not save Claude Code tokens from %s (%s)", path.name,
                          type(e).__name__)
             result.errors.append(f"{path.name}: could not save ({type(e).__name__})")
+    # Every file looked at counts as read now, changed or not: the Costs page's "last read"
+    looked = [str(p) for p in paths if str(p) in known]
+    if looked:
+        async with session_factory() as db:
+            for i in range(0, len(looked), CHUNK):
+                await db.execute(update(ClaudeLogFile)
+                                 .where(ClaudeLogFile.path.in_(looked[i:i + CHUNK]))
+                                 .values(scanned_at=func.now()))
+            await db.commit()
     # Files that are gone: their answers stay, only where-to-read-from goes. One in a folder
     # that could not be listed this time may still be there: it keeps its place
     gone = {path for path in set(known) - {str(p) for p in paths}
@@ -406,13 +431,19 @@ async def save(read: FileRead, projects: Projects, session_factory) -> None:
                 set_={name: func.greatest(getattr(ClaudeLogMessage, name), getattr(new, name))
                       for name in ("input_tokens", "output_tokens", "cache_read_tokens",
                                    "cache_creation_tokens")}
-                | {"at": func.least(ClaudeLogMessage.at, new.at)}))
+                | {"at": func.least(ClaudeLogMessage.at, new.at),
+                   # Read again (a resumed session's copy, a replaced file): what is known now
+                   # wins over what was not known before, never the other way
+                   "project_id": func.coalesce(new.project_id, ClaudeLogMessage.project_id),
+                   "origin": case((new.origin != "other", new.origin),
+                                  else_=ClaudeLogMessage.origin),
+                   "entrypoint": func.coalesce(new.entrypoint, ClaudeLogMessage.entrypoint)}))
         stmt = insert(ClaudeLogFile).values(path=read.path, inode=read.inode, read_to=read.read_to,
-                                            scanned_at=datetime.now(timezone.utc))
+                                            head=read.head, scanned_at=datetime.now(timezone.utc))
         await db.execute(stmt.on_conflict_do_update(
             index_elements=[ClaudeLogFile.path],
             set_={"inode": stmt.excluded.inode, "read_to": stmt.excluded.read_to,
-                  "scanned_at": stmt.excluded.scanned_at}))
+                  "head": stmt.excluded.head, "scanned_at": stmt.excluded.scanned_at}))
         await db.commit()
 
 

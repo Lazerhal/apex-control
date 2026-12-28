@@ -35,6 +35,7 @@ def upgrade() -> None:
         sa.Column('path', sa.Text(), nullable=False),
         sa.Column('inode', sa.BigInteger(), nullable=False),
         sa.Column('read_to', sa.BigInteger(), nullable=False),
+        sa.Column('head', sa.String(length=64), nullable=True),
         sa.Column('scanned_at', sa.DateTime(timezone=True), server_default=sa.text('now()'),
                   nullable=False),
         sa.PrimaryKeyConstraint('path'),

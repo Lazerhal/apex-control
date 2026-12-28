@@ -76,10 +76,14 @@ async def seed_register() -> int:
 
 async def tokens() -> int:
     from src.ledger.claude_tokens import scan  # only here: the others never read the logs
+    from src.config import get_settings
+    if get_settings().claude_usage_logs.strip().lower() == "off":
+        print("CLAUDE_USAGE_LOGS is off: the session logs are not read")
+        return 0
     result = await scan()
     if not result.folders:
-        print("No Claude Code log folder: none of the usual ones exists, or CLAUDE_USAGE_LOGS "
-              "is off. Set CLAUDE_USAGE_LOGS to the folder (e.g. /home/<user>/.claude/projects)")
+        print("No Claude Code log folder: none of the usual ones exists. Set CLAUDE_USAGE_LOGS "
+              "to the folder (e.g. /home/<user>/.claude/projects)")
         return 1
     print("Read from: " + ", ".join(result.folders))
     print(f"{result.files} log files, {result.files_read} with something new, "

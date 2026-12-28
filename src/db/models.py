@@ -813,6 +813,9 @@ class ClaudeLogFile(Base):
     inode = Column(BigInteger, nullable=False)
     # Bytes read, through the last whole line
     read_to = Column(BigInteger, nullable=False)
+    # A hash of the file's first bytes (up to read_to, at most 4 KB): another file in its place,
+    # even on the same inode, has another one and is read from the start
+    head = Column(String(64))
     scanned_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

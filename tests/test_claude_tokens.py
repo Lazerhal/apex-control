@@ -176,6 +176,51 @@ async def test_a_replaced_file_is_read_again_without_counting_twice(client, db, 
     assert await db.fetchval("select sum(input_tokens) from claude_log_messages") == 20
 
 
+async def test_a_file_rewritten_in_place_is_read_from_the_start(client, db, logs):
+    path = logs / "f" / "s1.jsonl"
+    write_log(path, answer("s1", "msg_1"))
+    await claude_tokens.scan()
+    inode = os.stat(path).st_ino
+    # Another log on the same inode, longer than what was read: its start differs
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps(answer("s2", "msg_2", req="r2")) + "\n")
+        f.write(json.dumps(answer("s2", "msg_3", req="r3")) + "\n")
+    assert os.stat(path).st_ino == inode
+    result = await claude_tokens.scan()
+    assert result.answers == 2
+    assert await db.fetchval("select count(*) from claude_log_messages") == 3
+
+
+async def test_an_answer_read_again_takes_the_project_known_now(client, db, logs, tmp_path):
+    repo = tmp_path / "repos" / "late"
+    path = logs / "f" / "s1.jsonl"
+    write_log(path, answer("s1", "msg_1", cwd=str(repo), entrypoint="x" * 40))
+    await claude_tokens.scan()
+    assert await db.fetchval("select project_id from claude_log_messages") is None
+    late = await new_project(client, "Late", "LAT", local_path=str(repo))
+    os.remove(path)
+    write_log(path, answer("s1", "msg_1", cwd=str(repo)))
+    await claude_tokens.scan()
+    row = await db.fetchrow("select project_id, entrypoint from claude_log_messages")
+    assert (str(row["project_id"]), row["entrypoint"]) == (late["id"], "cli")
+
+
+async def test_every_file_looked_at_counts_as_read(client, db, logs):
+    write_log(logs / "f" / "s1.jsonl", answer("s1", "msg_1"))
+    await claude_tokens.scan()
+    await db.execute("update claude_log_files set scanned_at = now() - interval '3 hours'")
+    await claude_tokens.scan()  # nothing new in the file
+    assert await db.fetchval(
+        "select scanned_at > now() - interval '1 minute' from claude_log_files")
+
+
+async def test_tokens_by_hand_with_the_logs_off_is_no_failure(monkeypatch, capsys):
+    from src.ledger.__main__ import tokens
+    setting(monkeypatch, "claude_usage_logs", "off")
+    assert await tokens() == 0
+    assert "off" in capsys.readouterr().out
+
+
 async def test_a_folder_named_in_the_setting_must_be_there(monkeypatch, tmp_path):
     setting(monkeypatch, "claude_usage_logs", str(tmp_path / "missing"))
     result = await claude_tokens.scan()
