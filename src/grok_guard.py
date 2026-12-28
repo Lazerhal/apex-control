@@ -51,6 +51,7 @@ SECRET_SHAPES = re.compile(
     r"|npm_[A-Za-z0-9]{30,}|pypi-[\w-]{30,}|hf_[A-Za-z0-9]{30,}"
     r"|SG\.[\w-]{16,}\.[\w-]{16,}"
     r"|sntrys_[\w=+/-]{20,}|sntryu_[0-9a-f]{40,}"
+    r"|phx_[A-Za-z0-9]{30,}"
     r"|dop_v1_[0-9a-f]{40,}"
     r")"
     # A URL with a password in it: keep the scheme and the host

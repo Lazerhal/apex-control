@@ -36,6 +36,7 @@ QUIET_SIGNAL = "Quiet at the last read"
 QUIET_RATIONALE = {
     "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
     "plausible": "Back within the usual range at the last read. Before: ",
+    "posthog": "Back within the usual range at the last read. Before: ",
 }
 
 

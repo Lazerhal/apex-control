@@ -235,6 +235,11 @@ class Settings(BaseSettings):
     plausible_url: str = ""
     plausible_key: str = ""
     plausible_sites: str = ""
+    # PostHog Cloud: its app address (us or eu), a personal API key with only Query: Read, and
+    # each project's PostHog project id as KEY=id pairs, comma separated (e.g. "DCL=123456")
+    posthog_url: str = "https://us.posthog.com"
+    posthog_key: str = ""
+    posthog_projects: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -435,7 +440,7 @@ class Settings(BaseSettings):
                              + " (each project key in RAILWAY_SERVICES needs its project token)")
         return self
 
-    @field_validator("sentry_url", "plausible_url")
+    @field_validator("sentry_url", "plausible_url", "posthog_url")
     @classmethod
     def address_is_web(cls, value: str, info) -> str:
         value = value.strip().rstrip("/")
@@ -453,7 +458,7 @@ class Settings(BaseSettings):
                              "https://plausible.example.com")
         return value
 
-    @field_validator("sentry_token", "plausible_key")
+    @field_validator("sentry_token", "plausible_key", "posthog_key")
     @classmethod
     def token_is_one_word(cls, value: str, info) -> str:
         value = value.strip()
@@ -498,6 +503,25 @@ class Settings(BaseSettings):
             seen.add(site.lower())
         return value
 
+    @field_validator("posthog_projects")
+    @classmethod
+    def posthog_projects_are_named(cls, value: str) -> str:
+        seen = set()
+        for pair in value.split(","):
+            if not pair.strip():
+                continue
+            key, _, project_id = (part.strip() for part in pair.partition("="))
+            # PostHog Cloud numbers its projects; the id goes into the query's address
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"[1-9][0-9]{0,11}", project_id):
+                raise ValueError("POSTHOG_PROJECTS must be KEY=project id pairs, comma separated, "
+                                 "e.g. DCL=123456")
+            # One PostHog project under two APEX projects would give each finding twice
+            if project_id in seen:
+                raise ValueError(f"POSTHOG_PROJECTS has project {project_id} twice")
+            seen.add(project_id)
+        return value
+
     @property
     def sentry_project_list(self) -> list[tuple[str, str, str]]:
         """Each APEX project key with one of its Sentry projects: (key, org, project)."""
@@ -514,6 +538,16 @@ class Settings(BaseSettings):
         """Each APEX project key with its Plausible site: (key, domain)."""
         pairs = (pair.partition("=") for pair in self.plausible_sites.split(",") if pair.strip())
         return [(key.strip(), site.strip()) for key, _, site in pairs]
+
+    @property
+    def posthog_project_list(self) -> list[tuple[str, str]]:
+        """Each APEX project key with its PostHog project id: (key, id)."""
+        pairs = (pair.partition("=") for pair in self.posthog_projects.split(",") if pair.strip())
+        return [(key.strip(), project_id.strip()) for key, _, project_id in pairs]
+
+    @property
+    def posthog_ready(self) -> bool:
+        return bool(self.posthog_url and self.posthog_key and self.posthog_projects.strip())
 
     @property
     def sentry_ready(self) -> bool:

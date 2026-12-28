@@ -1560,8 +1560,9 @@ RECOMMEND_USAGE = ("Usage:\n/recommend — the open findings of every live proje
 FINDING_STATUSES = ("new", "reviewed", "accepted", "rejected", "in-progress", "done")
 FINDINGS_SHOWN = 10
 FINDINGS_SEARCHED = 500  # the API's most in one answer
-NO_FINDINGS_YET = ("Findings come from Sentry errors and Plausible traffic each hour, once they are "
-                   "set up; Oracle's daily findings engine adds more in Stage 5.")
+NO_FINDINGS_YET = ("Findings come from Sentry errors, Plausible traffic and PostHog's app funnel "
+                   "each hour, once they are set up; Oracle's daily findings engine adds more in "
+                   "Stage 5.")
 WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
                 "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14")
 WEEKLY_MAX_DAYS = 31

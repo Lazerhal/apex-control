@@ -1,0 +1,236 @@
+"""Reads PostHog (PostHog Cloud, the free tier): each project in POSTHOG_PROJECTS, its app's
+funnel events over the last 7 whole days (in APEX_TIMEZONE, up to yesterday) against the 7 days
+before them.
+
+PostHog's query API: POST {POSTHOG_URL}/api/projects/{id}/query/ with a personal API key that has
+only Query: Read on that project. One HogQL query a project, which only reads: how many of each
+funnel event fell in each week. Until POSTHOG_KEY and POSTHOG_PROJECTS are both set, nothing is
+read and nothing fails.
+
+The events are the ones DIY Cut List sends (project-planner, client/src/lib/analytics.js):
+$pageview, plan_generated, upgrade_prompt_shown, upgrade_clicked and checkout_started. Nothing is
+said about a project with fewer than MIN_PAGEVIEWS page views in the earlier week: small numbers
+move a lot. Otherwise, at most one finding of each kind a week:
+
+- critical (bug-fix): page views fell to NEAR_ZERO of the week before or less: the PostHog key
+  may be gone from the site, or the site down
+- high (bug-fix): page views held up but plans made fell to NEAR_ZERO or less: making plans
+  may be broken
+- high (ux-improvement): plans made down by BIG_DROP or more, page views not
+- medium (ux-improvement): plans made down by DROP or more, page views not
+- medium (monetisation): of the people shown the upgrade prompt, the share who started checkout
+  fell by CHECKOUT_POINTS percentage points or more (with MIN_PROMPTS prompts in each week)
+- low (traffic-opportunity): plans made up by RISE or more: worth seeing what drove it
+
+A finding keeps being updated through its ISO week; the next week a new one may be made. A
+finding of the same kind still open from an earlier week is updated rather than made again.
+"""
+import logging
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from src.findings_ingest.plausible import percent, week_key, weeks
+from src.findings_ingest.sources import Draft, SourceError, SourceRead, call_json, count
+
+logger = logging.getLogger(__name__)
+
+PAGEVIEW = "$pageview"
+PLANS = "plan_generated"
+PROMPTS = "upgrade_prompt_shown"
+CLICKS = "upgrade_clicked"
+CHECKOUTS = "checkout_started"
+EVENTS = (PAGEVIEW, PLANS, PROMPTS, CLICKS, CHECKOUTS)
+
+MIN_PAGEVIEWS = 50
+MIN_PLANS = 10
+MIN_PROMPTS = 10
+NEAR_ZERO = 0.05
+BIG_DROP = 0.40
+DROP = 0.25
+RISE = 0.50
+CHECKOUT_POINTS = 15
+
+
+def bounds(span: tuple[date, date], zone: ZoneInfo) -> tuple[datetime, datetime]:
+    """The span's first day at midnight and the day after its last at midnight, in APEX's time
+    zone, as UTC: the query compares PostHog's timestamps (UTC) with these."""
+    start = datetime.combine(span[0], time(), zone).astimezone(timezone.utc)
+    end = datetime.combine(span[1] + timedelta(days=1), time(), zone).astimezone(timezone.utc)
+    return start, end
+
+
+def utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def hogql(this_week: tuple[datetime, datetime], last_week: tuple[datetime, datetime]) -> str:
+    """The one query: each funnel event's count in each week. Every value in it is APEX's own
+    (the event names above and the two weeks' bounds), never anything read from elsewhere."""
+    events = ", ".join(f"'{e}'" for e in EVENTS)
+    return (
+        f"SELECT if(timestamp >= toDateTime('{utc(this_week[0])}', 'UTC'), 'now', 'before') "
+        f"AS span, event, count() AS n FROM events "
+        f"WHERE timestamp >= toDateTime('{utc(last_week[0])}', 'UTC') "
+        f"AND timestamp < toDateTime('{utc(this_week[1])}', 'UTC') "
+        f"AND event IN ({events}) "
+        f"GROUP BY span, event"
+    )
+
+
+def tallies(answer) -> tuple[dict[str, int], dict[str, int]]:
+    """This week's and last week's count of each event. An event that didn't happen is 0.
+    Raises SourceError for an answer in another shape, or a count that is not a whole number:
+    read as 0, that would be a false "almost nothing happened"."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
+        raise SourceError("PostHog's answer was not in the shape expected")
+    found = {"now": dict.fromkeys(EVENTS, 0), "before": dict.fromkeys(EVENTS, 0)}
+    for row in answer["results"]:
+        if not isinstance(row, list) or len(row) != 3:
+            raise SourceError("PostHog's answer was not in the shape expected")
+        week, event, n = row
+        if week not in found or event not in EVENTS:
+            raise SourceError("PostHog's answer was not in the shape expected")
+        value = count(n)
+        if value is None:
+            raise SourceError(f"PostHog's count of {event} was not a whole number")
+        found[week][event] = value
+    return found["now"], found["before"]
+
+
+def change(now: int, before: int) -> float:
+    return (now - before) / before
+
+
+def checkout_rate(m: dict[str, int]) -> float | None:
+    """Of the upgrade prompts shown, the share that led to a checkout, in percent. None with too
+    few prompts to say."""
+    if m[PROMPTS] < MIN_PROMPTS:
+        return None
+    return min(m[CHECKOUTS] / m[PROMPTS], 1.0) * 100
+
+
+def week_line(label: str, span: tuple[date, date], m: dict[str, int]) -> str:
+    return (f"{label} ({span[0]:%b %d} to {span[1]:%b %d}): {m[PAGEVIEW]:,} page views, "
+            f"{m[PLANS]:,} plans made, {m[PROMPTS]:,} upgrade prompts shown, "
+            f"{m[CLICKS]:,} upgrade clicks, {m[CHECKOUTS]:,} checkouts started")
+
+
+def has_baseline(before: dict[str, int]) -> bool:
+    """Whether the earlier week has enough page views for the two weeks to say anything."""
+    return before[PAGEVIEW] >= MIN_PAGEVIEWS
+
+
+def judge(project_key: str, project_id: str, today: date, now: dict, before: dict) -> list[Draft]:
+    """The findings for one PostHog project's two weeks."""
+    this_week, last_week = weeks(today)
+    if not has_baseline(before):
+        return []
+    key = week_key(this_week[1])
+    lines = [week_line("This week", this_week, now), week_line("The week before", last_week, before)]
+    drafts = []
+
+    def add(kind: str, type_: str, severity: str, title: str, rationale: str, action: str,
+            benefit: str):
+        drafts.append(Draft(
+            source="posthog", project_key=project_key,
+            ref=f"posthog {project_id} {kind} {key}", family=f"posthog {project_id} {kind} ",
+            type=type_, severity=severity, title=title, rationale=rationale, signals=lines,
+            suggested_action=action, expected_benefit=benefit))
+        logger.debug("PostHog %s: %s (%s)", project_id, kind, severity)
+
+    if now[PAGEVIEW] <= before[PAGEVIEW] * NEAR_ZERO:
+        add("pageviews", "bug-fix", "critical",
+            f"{project_key}: PostHog saw almost no page views this week",
+            f"PostHog counted {now[PAGEVIEW]:,} page views in the last 7 days, against "
+            f"{before[PAGEVIEW]:,} the week before. A fall this big usually means the PostHog "
+            "key is gone from the site (VITE_POSTHOG_KEY), or the site is down.",
+            "Open the site and check that it loads, then check VITE_POSTHOG_KEY on the static "
+            "site and the latest deploy.",
+            "Gets back the app's numbers, or the site.")
+        return drafts
+
+    pageviews = change(now[PAGEVIEW], before[PAGEVIEW])
+    if before[PLANS] >= MIN_PLANS:
+        plans = change(now[PLANS], before[PLANS])
+        if now[PLANS] <= before[PLANS] * NEAR_ZERO and pageviews > -DROP:
+            add("plans", "bug-fix", "high",
+                f"{project_key}: almost no plans made this week",
+                f"PostHog counted {now[PLANS]:,} plans made in the last 7 days, against "
+                f"{before[PLANS]:,} the week before, while page views held up "
+                f"({now[PAGEVIEW]:,} against {before[PAGEVIEW]:,}). Making plans may be broken.",
+                "Make a plan on the site yourself, then look at Sentry for errors from the API "
+                "and the frontend.",
+                "Finds a broken plan generator before more visitors leave without a plan.")
+        elif plans <= -DROP and pageviews > -DROP:
+            add("plans", "ux-improvement", "high" if plans <= -BIG_DROP else "medium",
+                f"{project_key}: plans made down {percent(plans)} this week",
+                f"PostHog counted {now[PLANS]:,} plans made in the last 7 days, "
+                f"{percent(plans)} fewer than the {before[PLANS]:,} the week before, while page "
+                f"views changed less ({now[PAGEVIEW]:,} against {before[PAGEVIEW]:,}).",
+                "Watch a few of this week's session replays in PostHog to see where visitors "
+                "stop before making a plan.",
+                "Finds what keeps visitors from making a plan, while it can still be fixed.")
+        elif plans >= RISE:
+            add("plans-up", "traffic-opportunity", "low",
+                f"{project_key}: plans made up {percent(plans)} this week",
+                f"PostHog counted {now[PLANS]:,} plans made in the last 7 days, "
+                f"{percent(plans)} more than the {before[PLANS]:,} the week before.",
+                "See in PostHog which pages or sources brought the extra plans, and do more of "
+                "what worked.",
+                "Builds on what is already bringing people in.")
+
+    rate_now, rate_before = checkout_rate(now), checkout_rate(before)
+    if rate_now is not None and rate_before is not None \
+            and rate_before - rate_now >= CHECKOUT_POINTS:
+        add("checkout", "monetisation", "medium",
+            f"{project_key}: fewer upgrade prompts lead to checkout",
+            f"{rate_now:.0f}% of the upgrade prompts shown in the last 7 days led to a checkout "
+            f"({now[CHECKOUTS]:,} of {now[PROMPTS]:,}), against {rate_before:.0f}% the week "
+            f"before ({before[CHECKOUTS]:,} of {before[PROMPTS]:,}).",
+            "Try the upgrade button and Stripe checkout yourself, and watch replays of visitors "
+            "who saw the prompt and left.",
+            "Wins back Pro sign-ups that stopped at the upgrade prompt.")
+    return drafts
+
+
+async def read_project(client: httpx.AsyncClient, base_url: str, key: str, project_key: str,
+                       project_id: str, today: date, zone: ZoneInfo) -> tuple[list[Draft], bool]:
+    """The project's findings, and whether its two weeks could be compared (has_baseline)."""
+    this_week, last_week = weeks(today)
+    answer = await call_json(
+        client, f"PostHog (project {project_id})", "POST",
+        f"{base_url}/api/projects/{project_id}/query/", key,
+        body={"query": {"kind": "HogQLQuery",
+                        "query": hogql(bounds(this_week, zone), bounds(last_week, zone))},
+              "name": "APEX findings"},
+        statuses={400: "PostHog did not take the query",
+                  404: "no such project; check the id in POSTHOG_PROJECTS"})
+    now, before = tallies(answer)
+    return judge(project_key, project_id, today, now, before), has_baseline(before)
+
+
+async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
+    """Every project in POSTHOG_PROJECTS. One that fails is an error of its own; the others are
+    still read."""
+    found = SourceRead()
+    if not settings.posthog_ready:
+        return found
+    now = now or datetime.now(timezone.utc)
+    zone = ZoneInfo(settings.apex_timezone)
+    today = now.astimezone(zone).date()
+    base_url = settings.posthog_url.rstrip("/")
+    for project_key, project_id in settings.posthog_project_list:
+        try:
+            drafts, compared = await read_project(client, base_url, settings.posthog_key,
+                                                  project_key, project_id, today, zone)
+        except SourceError as e:
+            logger.warning("Findings ingestor: %s", e)
+            found.errors.append(str(e))
+            continue
+        found.drafts.extend(drafts)
+        found.read += 1
+        if compared:
+            found.covered.append((project_key, f"posthog {project_id} "))
+    return found
