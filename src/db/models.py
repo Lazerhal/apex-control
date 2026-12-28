@@ -1039,7 +1039,8 @@ class RepoActivity(Base):
 
 class ServiceRead(Base):
     """What one of Sentinel's service ingestors (src/service_ingest) last read of one part of a
-    project: a Railway or Render service, a Supabase project or a Search Console site. One row
+    project: a Railway or Render service, a Supabase project, a Search Console site or a GA4
+    property. One row
     per project, source and target. A failed read keeps the last good data and sets error."""
     __tablename__ = "service_reads"
 
@@ -1048,7 +1049,8 @@ class ServiceRead(Base):
                         nullable=False)
     # One of SOURCES in src/service_ingest/run.py
     source = Column(String(20), nullable=False)
-    # What was read: a service id, a Supabase ref or a Search Console site, never a key
+    # What was read: a service id, a Supabase ref, a Search Console site or a GA4 property ID,
+    # never a key
     target = Column(String(300), nullable=False)
     name = Column(String(100))
     # The service's own word for its state (SUCCESS, live, ACTIVE_HEALTHY), from the last good read

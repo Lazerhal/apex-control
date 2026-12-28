@@ -170,6 +170,10 @@ class Settings(BaseSettings):
     # Console writes it (sc-domain:example.com or https://example.com/). Read with the Google
     # login of scripts/google_auth.py. Empty: Search Console is not read
     search_console_sites: str = ""
+    # GA4: each property as KEY=property ID pairs, comma separated (the number in GA4's Admin,
+    # Property details, not the G-... measurement ID). Read with the same Google login. Empty:
+    # GA4 is not read
+    ga4_properties: str = ""
     # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
@@ -402,7 +406,7 @@ class Settings(BaseSettings):
         return value
 
     @field_validator("railway_services", "render_services", "supabase_projects",
-                     "search_console_sites", "railway_tokens")
+                     "search_console_sites", "ga4_properties", "railway_tokens")
     @classmethod
     def ingest_pairs_are_named(cls, value: str, info) -> str:
         # The messages name the setting and the project key, never a token

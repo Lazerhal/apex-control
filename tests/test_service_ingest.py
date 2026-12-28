@@ -1,13 +1,13 @@
 """Sentinel's service ingestors (src/service_ingest) and their part of the Integrations page
 (GET /api/integrations, feeds). Railway, Render and Supabase are faked with httpx.MockTransport;
-Search Console with a fake Google client. Stripe and Gumroad come from Ledger's own tables."""
+Search Console and GA4 with fake Google clients. Stripe and Gumroad come from Ledger's own tables."""
 import json
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
 
-from src.service_ingest import railway, render, run, search_console, supabase
+from src.service_ingest import ga4, railway, render, run, search_console, supabase
 from src.service_ingest.base import IngestError, ServiceRead, text, worst
 from src.service_ingest.targets import check_pairs, pairs
 
@@ -20,6 +20,7 @@ RENDER_API, RENDER_WEB = "srv-d8kc913bc2fs73cdq75g", "srv-d8kca90js32c739pdjjg"
 SUPABASE_TOKEN = "sbp_" + "b" * 40
 REF = "gzdcrpcdoylwnvrctgqr"
 SITE = "sc-domain:geargamedaily.com"
+PROPERTY = "412345678"
 
 
 # ── Settings ──────────────────────────────────────────────────────
@@ -33,13 +34,15 @@ def test_settings_take_each_source_by_project_key():
     s = settings(railway_services=f"GGD={P}/{E}/{S}", railway_tokens=f"GGD={RAILWAY_TOKEN}",
                  render_services=f"DCL={RENDER_API}, DCL={RENDER_WEB}", render_api_key=RENDER_KEY,
                  supabase_projects=f"DCL={REF}", supabase_access_token=SUPABASE_TOKEN,
-                 search_console_sites=f"GGD={SITE},DCL=https://diycutlist.com/")
+                 search_console_sites=f"GGD={SITE},DCL=https://diycutlist.com/",
+                 ga4_properties=f"GGD={PROPERTY}")
     found = [(t.project_key, t.source, t.target) for t in run.targets(s)]
     assert found == [("GGD", "railway", f"{P}/{E}/{S}"), ("DCL", "render", RENDER_API),
                      ("DCL", "render", RENDER_WEB), ("DCL", "supabase", REF),
                      ("GGD", "search_console", SITE),
-                     ("DCL", "search_console", "https://diycutlist.com/")]
-    assert run.configured_sources(s) == ["railway", "render", "supabase", "search_console"]
+                     ("DCL", "search_console", "https://diycutlist.com/"),
+                     ("GGD", "ga4", PROPERTY)]
+    assert run.configured_sources(s) == ["railway", "render", "supabase", "search_console", "ga4"]
     assert run.targets(settings()) == []
 
 
@@ -60,6 +63,9 @@ def test_services_without_their_key_read_nothing():
     ("supabase_projects", "DCL=Gzdcrpcdoylwnvrctgqr", "project ref"),
     ("search_console_sites", "GGD=geargamedaily.com", "sc-domain:"),
     ("search_console_sites", "GGD=javascript:alert(1)", "sc-domain:"),
+    ("ga4_properties", "GGD=G-ABC123XYZ", "not the G-... measurement ID"),
+    ("ga4_properties", "GGD=properties/412345678", "GA4 property ID"),
+    ("ga4_properties", "GGD=412345678,DCL=412345678", "same value as GGD"),
 ])
 def test_bad_pairs_are_refused(field, value, said):
     with pytest.raises(ValueError) as e:
@@ -560,6 +566,156 @@ def test_calendar_and_gmail_do_not_need_the_search_console_scope():
     from src.integrations import google
     assert google.SEARCH_CONSOLE_SCOPE not in google.SCOPES
     assert google.SEARCH_CONSOLE_SCOPE.endswith("webmasters.readonly")
+    assert google.ANALYTICS_SCOPE not in google.SCOPES
+    assert google.ANALYTICS_SCOPE.endswith("analytics.readonly")
+
+
+# ── GA4 ───────────────────────────────────────────────────────────
+
+class FakeGA4:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def properties(self):
+        return self
+
+    def runReport(self, property, body):
+        self.calls.append((property, body))
+        return FakeRequest(self.answers[len(self.calls) - 1])
+
+
+def totals(users, sessions, views, rate):
+    return {"metricHeaders": [{"name": m, "type": "TYPE_INTEGER"} for m in ga4.TOTALS],
+            "rows": [{"metricValues": [{"value": str(v)} for v in (users, sessions, views, rate)]}]}
+
+
+def top(*rows):
+    return {"rows": [{"dimensionValues": [{"value": name}], "metricValues": [{"value": str(n)}]}
+                     for name, n in rows]}
+
+
+def every_scope():
+    from src.integrations import google
+    return FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES)
+
+
+def test_ga4_read(monkeypatch):
+    from src.integrations import google
+    fake = FakeGA4([totals(240, 300, 900, 0.5432), totals(200, 300, 1000, 0.5),
+                    top(("/", 400), ("/reviews/trail-cameras\n", 120)),
+                    top(("Organic Search", 180), ("Direct", 90))])
+    seen = {}
+
+    def fake_service(name, version, login, timeout=None):
+        seen.update(name=name, version=version, timeout=timeout)
+        return fake
+    monkeypatch.setattr(google, "_service", fake_service)
+    found = ga4.read_sync(PROPERTY, creds=every_scope())
+    assert (seen["name"], seen["version"], seen["timeout"]) == \
+        ("analyticsdata", "v1beta", ga4.TIMEOUT_SECONDS)
+    assert found.health == "good" and found.status == "last 7 days"
+    assert [(f.label, f.value) for f in found.facts] == [
+        ("Users", "240 (+20% on the 7 days before)"),
+        ("Sessions", "300 (+0% on the 7 days before)"),
+        ("Page views", "900 (-10% on the 7 days before)"),
+        ("Engagement rate", "54.3%"),
+        ("Top pages", "/ (400), /reviews/trail-cameras (120)"),
+        ("Visits from", "Organic Search (180), Direct (90)")]
+    assert [c[0] for c in fake.calls] == [f"properties/{PROPERTY}"] * 4
+    assert fake.calls[0][1]["dateRanges"] == [{"startDate": "7daysAgo", "endDate": "yesterday"}]
+    assert fake.calls[1][1]["dateRanges"] == [{"startDate": "14daysAgo", "endDate": "8daysAgo"}]
+    assert fake.calls[2][1]["dimensions"] == [{"name": "pagePath"}]
+    assert fake.calls[3][1]["dimensions"] == [{"name": "sessionDefaultChannelGroup"}]
+    assert found.url == f"https://analytics.google.com/analytics/web/#/p{PROPERTY}/reports/intelligenthome"
+
+
+def test_ga4_with_no_visits_needs_a_look_and_asks_nothing_more(monkeypatch):
+    from src.integrations import google
+    for answer in ({"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rowCount": 0},
+                   totals(0, 0, 0, 0)):
+        fake = FakeGA4([answer, {}])
+        monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
+        found = ga4.read_sync(PROPERTY, creds=every_scope())
+        assert found.health == "warn" and "no visits" in found.note
+        assert len(fake.calls) == 2
+
+
+def test_ga4_without_a_week_before_shows_no_change(monkeypatch):
+    from src.integrations import google
+    fake = FakeGA4([totals(10, 12, 30, 0.4), {}, top(), top()])
+    monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
+    found = ga4.read_sync(PROPERTY, creds=every_scope())
+    assert [f.value for f in found.facts] == ["10", "12", "30", "40.0%"]
+
+
+@pytest.mark.parametrize("answer", [
+    {"metricHeaders": [{"name": "activeUsers"}], "rows": [{"metricValues": [{"value": "1"}]}]},
+    {"metricHeaders": [{"name": m} for m in ga4.TOTALS],
+     "rows": [{"metricValues": [{"value": "x"}] * 4}]},
+    {"rows": "nope"}, [], None,
+])
+def test_ga4_totals_in_another_shape_are_no_data(answer):
+    assert ga4._totals(answer) is None
+
+
+def test_ga4_without_the_scope_says_rerun(monkeypatch):
+    from src.integrations import google
+    monkeypatch.setattr(google, "_service", lambda *a, **k: FakeGA4([]))
+    with pytest.raises(IngestError) as e:
+        ga4.read_sync(PROPERTY, creds=FakeCreds(google.SCOPES + (google.SEARCH_CONSOLE_SCOPE,)))
+    assert str(e.value) == ("The Google login has no Analytics read: rerun scripts/google_auth.py "
+                            "and allow it")
+
+
+@pytest.mark.parametrize("status, said", [
+    ("403", "can't see this property, or the Google Analytics Data API is off"),
+    ("404", "GA4 has no such property"),
+    ("400", "check the property ID in GA4_PROPERTIES"),
+    ("429", "quota for this property is used up"),
+    ("500", "GA4 answered 500"),
+])
+def test_ga4_http_errors_are_its_own_words(monkeypatch, status, said):
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+    from src.integrations import google
+
+    class Refusing(FakeGA4):
+        def runReport(self, property, body):
+            resp = Response({"status": status})
+            resp.reason = "Refused"
+
+            class Req:
+                def execute(self_inner):
+                    raise HttpError(resp, b'{"error": "secret details"}')
+            return Req()
+    monkeypatch.setattr(google, "_service", lambda *a, **k: Refusing([]))
+    with pytest.raises(IngestError) as e:
+        ga4.read_sync(PROPERTY, creds=every_scope())
+    assert said in str(e.value) and "secret" not in str(e.value)
+
+
+def test_ga4_unreachable_or_expired_is_its_own_words(monkeypatch):
+    import httplib2
+    from google.auth.exceptions import RefreshError
+    from src.integrations import google
+
+    class Unreachable(FakeGA4):
+        def runReport(self, property, body):
+            class Req:
+                def execute(self_inner):
+                    raise httplib2.ServerNotFoundError("Unable to find the server at secret.host")
+            return Req()
+    monkeypatch.setattr(google, "_service", lambda *a, **k: Unreachable([]))
+    with pytest.raises(IngestError) as e:
+        ga4.read_sync(PROPERTY, creds=every_scope())
+    assert str(e.value) == "Could not reach GA4 (ServerNotFoundError)"
+
+    def refusing(*a, **k):
+        raise RefreshError("invalid_grant: secret words")
+    monkeypatch.setattr(google, "_service", refusing)
+    with pytest.raises(IngestError) as e:
+        ga4.read_sync(PROPERTY, creds=every_scope())
+    assert str(e.value) == google.EXPIRED
 
 
 # ── The job ───────────────────────────────────────────────────────
@@ -571,7 +727,7 @@ def configure(monkeypatch):
     current = get_settings()
     names = ("railway_services", "railway_tokens", "render_services", "render_api_key",
              "supabase_projects", "supabase_access_token", "search_console_sites",
-             "ledger_stripe_keys", "ledger_gumroad_token", "ledger_gumroad_products")
+             "ga4_properties", "ledger_stripe_keys", "ledger_gumroad_token", "ledger_gumroad_products")
 
     def set_values(**values):
         for name in names:
@@ -776,6 +932,33 @@ async def test_search_console_is_read_every_six_hours(client, configure, monkeyp
     assert (await ingest(fake_services(), now=NOW + timedelta(hours=1)))["not_due"] == 1
     assert (await ingest(fake_services(), now=NOW + timedelta(hours=6)))["ok"] == 1
     assert reads == [NOW.date(), (NOW + timedelta(hours=6)).date()]
+
+
+async def test_ga4_is_stored_shown_and_read_every_six_hours(client, configure, monkeypatch):
+    await new_project(client, "GearGame Daily", "GGD")
+    configure(ga4_properties=f"GGD={PROPERTY}")
+    reads = []
+
+    async def fake_read(property_id):
+        reads.append(property_id)
+        return ServiceRead(status="last 7 days", health="good", url=ga4.property_url(property_id),
+                           facts=[ga4.Fact(label="Users", value="240")])
+    monkeypatch.setattr(ga4, "read", fake_read)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    assert (await ingest(fake_services(), now=now))["ok"] == 1
+    assert (await ingest(fake_services(), now=now + timedelta(hours=1)))["not_due"] == 1
+    assert reads == [PROPERTY]
+    row = (await rows())[("ga4", PROPERTY)]
+    assert (row.status, row.health, row.facts) == ("last 7 days", "good",
+                                                   [{"label": "Users", "value": "240"}])
+    res = (await client.get("/api/integrations")).json()
+    (feed,) = res["projects"][0]["feeds"]
+    assert (feed["source"], feed["source_name"], feed["state"], feed["target"]) == \
+        ("ga4", "GA4", "ok", PROPERTY)
+    assert feed["url"] == ga4.property_url(PROPERTY)
+    assert res["service_ingest"]["sources"] == ["ga4"]
+    assert (await ingest(fake_services(), now=now + timedelta(hours=6)))["ok"] == 1
+    assert reads == [PROPERTY, PROPERTY]
 
 
 async def test_an_unexpected_answer_fails_one_target(client, configure):
