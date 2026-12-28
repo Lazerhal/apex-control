@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     # How long Grok may take for one live question, in seconds. X questions run many searches.
     # At least Grok's start wait (START_TIMEOUT in src/grok_review.py, 60), which counts in it
     scout_grok_timeout: int = Field(240, ge=60, le=600)
+    # How long one try may take: a slow try is stopped and the question asked again, within
+    # scout_grok_timeout in all. At least the start wait too
+    scout_grok_try_timeout: int = Field(90, ge=60, le=600)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing

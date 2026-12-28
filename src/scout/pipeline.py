@@ -21,6 +21,8 @@ from src.scout.web import SearchError, clean, fetch_pages, search
 # Projects whose questions are summarized only by this machine's model (private, paid products).
 # They still search the web.
 LOCAL_ONLY_KEYS = frozenset({"VLF", "BAT"})
+# A citation, [n], as the page and Telegram read one. Not an index: arr[0] or f(x)[1] stays
+CITATION = re.compile(r"(?:[ \t]|(?<![\w)]))\[(\d{1,3})\](?!\()")
 MAX_ANSWER_CHARS = 20_000
 # How long the local model's call waits for the GPU at least. It may wait for what is left of the
 # research's time once the local model's own 185 seconds are kept back: Austin gives the whole
@@ -49,6 +51,18 @@ sure, and remember that what you know may be out of date."""
 class ScoutError(Exception):
     """Research gave no answer. The message is safe to show and to store."""
 
+
+
+def without_dead_citations(answer: str, count: int) -> str:
+    """The answer without the citation numbers past its count sources, so none points to
+    nothing (Grok may cite [11] with 10 sources listed). With no sources, the answer is as it is:
+    a list it wrote in another shape stays in its text, numbers and all."""
+    if count <= 0:
+        return answer
+
+    def keep(match: re.Match) -> str:
+        return match[0] if int(match[1]) <= count else ""
+    return CITATION.sub(keep, answer)
 
 @dataclass
 class Report:
@@ -134,7 +148,8 @@ class Scout:
                     # both (Telegram's scout_live_timeout(), the Scout page's 18 minutes)
                     started = time.monotonic()
                 else:
-                    return Report(answer=clean(found.answer)[:MAX_ANSWER_CHARS],
+                    return Report(answer=without_dead_citations(
+                                      clean(found.answer)[:MAX_ANSWER_CHARS], len(found.sources)),
                                   sources=found.sources, provider_used="grok", model=found.model)
         def failed(reason: str) -> ScoutError:
             return ScoutError("; ".join([*earlier, reason]))
@@ -171,7 +186,8 @@ class Scout:
             except ProviderError as e:
                 errors.append(f"{name}: {e}")
                 continue
-            return Report(answer=clean(answer)[:MAX_ANSWER_CHARS],
+            return Report(answer=without_dead_citations(clean(answer)[:MAX_ANSWER_CHARS],
+                                                        len(pages)),
                           sources=[{"title": p.title, "url": p.url} for p in pages],
                           provider_used=name, model=provider.model,
                           offline=offline, fallback_reason="; ".join(errors) or None)
