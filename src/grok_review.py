@@ -806,6 +806,9 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
         run.model = first["model"][:100] or run.model
     calls: set[str] = set()  # the ids of the allowed tool calls made so far
     counted: set[str] = set()  # the ids already noted in used, by their call or their result
+    # Searches noted in used from a typed result with no id: its call, if shown later, is the same
+    # search and is not noted again
+    unmatched: list[str] = []
     while (event := await _next_event(proc)) is not None:
         if event.get("type") == "result":
             break  # not to the end of the stream: something Grok started may hold that open
@@ -821,12 +824,16 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
                 # shown only by its result counts as used, once
                 kind = str(block.get("type"))
                 if kind != "tool_result":
-                    if isinstance(ref, str):
+                    tool = kind.removesuffix("_tool_result")
+                    if not isinstance(ref, str):
+                        unmatched.append(tool)
+                    elif ref not in counted:
                         calls.add(ref)
-                    if used is not None and not (isinstance(ref, str) and ref in counted):
-                        used.append(kind.removesuffix("_tool_result"))
-                    if isinstance(ref, str):
                         counted.add(ref)
+                    else:
+                        continue
+                    if used is not None:
+                        used.append(tool)
                 continue
             if not tools or not isinstance(name, str) or name not in tools:
                 what = "a tool although it reported none" if not tools else (
@@ -836,7 +843,11 @@ async def _read_review(proc: asyncio.subprocess.Process, run: ModelRun,
             ids = {block[key] for key in ("id", "tool_use_id") if isinstance(block.get(key), str)}
             calls |= ids
             # Not again when its result came first and was counted
-            if used is not None and not ids & counted:
+            if ids & counted:
+                pass
+            elif name in unmatched:
+                unmatched.remove(name)
+            elif used is not None:
                 used.append(name)
             counted |= ids
     result = event or {}

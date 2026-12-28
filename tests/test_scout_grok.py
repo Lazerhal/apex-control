@@ -521,6 +521,11 @@ async def test_a_grok_that_breaks_the_rules_gives_no_answer(program, events, rea
     [INIT, {"type": "assistant", "message": {"content": [
         {"type": "server_tool_use", "tool_use_id": "s3", "name": "web_search"}]}},
      {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "s3"}]}}, RESULT],
+    # A typed result with no id, then its call
+    [INIT, {"type": "user", "message": {"content": [
+        {"type": "web_search_tool_result", "content": []}]}},
+     {"type": "assistant", "message": {"content": [
+         {"type": "server_tool_use", "id": "s5", "name": "web_search"}]}}, RESULT],
     # A typed result first, then a plain tool_result and the call for the same search
     [INIT, {"type": "user", "message": {"content": [
         {"type": "x_search_tool_result", "tool_use_id": "s4", "content": []},
@@ -705,3 +710,13 @@ async def test_a_long_answer_keeps_all_thirty_sources(no_log):
         "https://news.example.com/30/")
     assert len(found.answer) <= scout_grok.MAX_ANSWER + 1 and found.answer.endswith("…")
     assert "Sources:" not in found.answer
+
+
+def test_the_grok_timeout_is_at_least_the_start_wait():
+    from pydantic import ValidationError
+
+    from src.config import Settings
+    from src.grok_review import START_TIMEOUT
+    with pytest.raises(ValidationError):
+        Settings(database_url="postgresql://x", apex_session_secret="s", jwt_secret_key="j" * 40,
+                 _env_file=None, scout_grok_timeout=START_TIMEOUT - 1)
