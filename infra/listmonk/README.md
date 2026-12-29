@@ -9,8 +9,8 @@ It has two addresses, both on this PC only, and the Cloudflare tunnel publishes 
 
 | Port | Address | What it lets through |
 | --- | --- | --- |
-| `127.0.0.1:8140` | <https://lists.lazerhal.dev>, public, **no** Cloudflare Access | Only what subscribers need: the sign-up form and Listmonk's public sign-up API, the opt-in, subscription and unsubscribe pages, link and open tracking, the archive, its styles and the newsletters' pictures. `/admin`, the rest of `/api` and anything else get 404, even if Access is ever missing on the other address. |
-| `127.0.0.1:8141` | <https://lists-admin.lazerhal.dev>, behind Cloudflare Access | The whole app: the admin pages and the API. Listmonk's own password and two-factor sign-in come after Access. |
+| `127.0.0.1:8150` | <https://lists.lazerhal.dev>, public, **no** Cloudflare Access | Only what subscribers need: the sign-up form and Listmonk's public sign-up API, the opt-in, subscription and unsubscribe pages, link and open tracking, the archive, its styles and the newsletters' pictures. `/admin`, the rest of `/api` and anything else get 404, even if Access is ever missing on the other address. |
+| `127.0.0.1:8151` | <https://lists-admin.lazerhal.dev>, behind Cloudflare Access | The whole app: the admin pages and the API. Listmonk's own password and two-factor sign-in come after Access. |
 
 Listmonk itself can't reach the internet. Its one way out is `mail`, which passes its connections
 to your mail server (`SMTP_HOST`) and to nothing else.
@@ -51,20 +51,20 @@ It takes about 150 MB of memory.
    `docker compose logs listmonk` says so):
 
    ```sh
-   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait; curl -s http://127.0.0.1:8140/health
+   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait; curl -s http://127.0.0.1:8150/health
    ```
 
    The last line is `{"data":true}`. Docker starts it again after a reboot. `uploads` shows as
    exited: it runs once at each start and stops (an older Docker Compose may count that as a
    failed `--wait`; if the `curl` line still prints `{"data":true}`, all is well).
 
-   Sign in at <http://127.0.0.1:8141/admin> in your browser on this PC with `hunter` and the
+   Sign in at <http://127.0.0.1:8151/admin> in your browser on this PC with `hunter` and the
    password. The two `LISTMONK_ADMIN_` lines are only read on that first start: take
    `LISTMONK_ADMIN_PASSWORD` out of `.env` now (it stays in Bitwarden), then start it again so the
    running container no longer holds it:
 
    ```sh
-   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait; curl -s http://127.0.0.1:8140/health
+   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait; curl -s http://127.0.0.1:8150/health
    ```
 
    Turn on two-factor sign-in now: your name at the top right, **Profile**, **Two-factor
@@ -93,8 +93,8 @@ It takes about 150 MB of memory.
 
    | Subdomain | Domain | Path | Service type | URL |
    | --- | --- | --- | --- | --- |
-   | `lists` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8140` |
-   | `lists-admin` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8141` |
+   | `lists` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8150` |
+   | `lists-admin` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8151` |
 
    Check it from outside.
    The first line must print `{"data":true}`, the second `404`, and the third `302` or `403`
@@ -147,7 +147,7 @@ It takes about 150 MB of memory.
 
 ```sh
 cd ~/repos/apex-control/infra/listmonk && docker compose ps
-curl -s http://127.0.0.1:8140/health
+curl -s http://127.0.0.1:8150/health
 curl -s https://lists.lazerhal.dev/health
 ```
 

@@ -23,7 +23,8 @@ LISTMONK_IMAGE = re.compile(r"listmonk/listmonk@sha256:[0-9a-f]{64}")
 
 def test_only_reachable_from_this_machine():
     ports = {name: service["ports"] for name, service in SERVICES.items() if "ports" in service}
-    assert ports == {"page": ["127.0.0.1:8140:8000", "127.0.0.1:8141:8001"]}
+    # 8140 is infra/site's (lazerhal.dev)
+    assert ports == {"page": ["127.0.0.1:8150:8000", "127.0.0.1:8151:8001"]}
     for name, service in SERVICES.items():
         assert not {"privileged", "pid", "extra_hosts"} & service.keys(), name
         if name == "uploads":

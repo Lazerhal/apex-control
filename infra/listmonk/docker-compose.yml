@@ -1,7 +1,7 @@
 # Listmonk: the shared newsletter and list manager for every project (GGD, DCL and the rest).
-# Listens on this machine only: 127.0.0.1:8140 is the public side (sign-up forms, unsubscribe and
+# Listens on this machine only: 127.0.0.1:8150 is the public side (sign-up forms, unsubscribe and
 # tracking links), which the Cloudflare tunnel publishes as https://lists.lazerhal.dev, and
-# 127.0.0.1:8141 is the whole app with its admin pages, published as https://lists-admin.lazerhal.dev
+# 127.0.0.1:8151 is the whole app with its admin pages, published as https://lists-admin.lazerhal.dev
 # behind Cloudflare Access. Start, keys, sending and upgrades: README.md
 name: listmonk
 
@@ -96,8 +96,8 @@ services:
     command: []
     init: true
     ports:
-      - "127.0.0.1:8140:8000"  # public: lists.lazerhal.dev
-      - "127.0.0.1:8141:8001"  # admin: lists-admin.lazerhal.dev, behind Cloudflare Access
+      - "127.0.0.1:8150:8000"  # public: lists.lazerhal.dev
+      - "127.0.0.1:8151:8001"  # admin: lists-admin.lazerhal.dev, behind Cloudflare Access
     volumes:
       - ./page:/apex:ro
     read_only: true
