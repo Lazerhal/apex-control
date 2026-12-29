@@ -173,7 +173,12 @@ async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: 
         if not isinstance(answer, dict) or not isinstance(answer.get("data"), list):
             raise IngestError(f"{NAME}'s answer was not readable")
         rows.extend(answer["data"])
-        refreshed = iso(answer.get("data_refreshed_at")) or refreshed
+        # The earliest any page gives: if the date moved on while paging, an earlier page's
+        # partial day must not be taken for complete
+        page_refreshed = iso(answer.get("data_refreshed_at"))
+        if page_refreshed and (refreshed is None or datetime.fromisoformat(page_refreshed)
+                               < datetime.fromisoformat(refreshed)):
+            refreshed = page_refreshed
         if answer.get("has_more") is not True:
             return rows, refreshed
         page = answer.get("next_page")

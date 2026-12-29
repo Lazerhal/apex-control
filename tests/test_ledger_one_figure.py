@@ -573,6 +573,11 @@ async def test_the_fixes_list_first_then_apply_once(client, db, anthropic_settin
     after_read = await fixes(apply=True)
     assert after_read.changes == ["Ledger: Anthropic API unknown → $0 (the cost report has been "
                                   "read)"] and after_read.notes == []
+    # Once $0, it stays done even while the history falls behind
+    await db.execute("update api_spend_reads set read_to = current_date - 20")
+    behind_now = await fixes(apply=False)
+    assert behind_now.problems == [] and behind_now.changes == []
+    await db.execute("update api_spend_reads set read_to = current_date")
 
     # The four projects' one figure, after the totals job
     await write_totals()
@@ -675,6 +680,51 @@ async def test_a_fix_changed_back_since_an_earlier_run_isnt_redone(client, db):
         "Ledger: Plausible: done by an earlier run and changed back since: left as it is"]
     assert await db.fetchval("select status from tasks where title = "
                              "'Add PostHog product analytics'") == "open"
+
+
+async def test_a_cleared_anthropic_amount_isnt_set_again(client, db, anthropic_settings):
+    from src.ledger.dashboard_fixes import run as fixes
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    ids = await _as_the_check_found_it(client, db)
+    await fixes(apply=True)  # adds it unknown: no history yet
+    await db.execute("insert into api_spend_reads (project_id, source, target, read_from, "
+                     "read_to, read_at) values ($1, 'anthropic', $2, '2026-01-01', current_date, "
+                     "now())", ids["DCL"], KEY_ID)
+    assert (await fixes(apply=True)).changes == [
+        "Ledger: Anthropic API unknown → $0 (the cost report has been read)"]
+    # Hunter clears the amount again: a later run leaves it unknown
+    await db.execute("update ledger_vendors set amount_usd = null where name = 'Anthropic API'")
+    again = await fixes(apply=True)
+    assert again.changes == [] and any("Anthropic API's amount" in p for p in again.problems)
+    assert await db.fetchval("select amount_usd from ledger_vendors where name = "
+                             "'Anthropic API'") is None
+
+
+async def test_a_cancelled_anthropic_vendor_doesnt_hold_totals(client, db, anthropic_settings):
+    from src.ledger.totals import write_totals
+    await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
+    await add_vendor(client, name="diycutlist.com domain", category="domain",
+                     billing="fixed-annual", amount_usd=12, projects=[{"project": "DCL"}])
+    await add_vendor(client, name="Anthropic API", billing="per-use", amount_usd=0,
+                     status="cancelled", projects=[{"project": "DCL"}])
+    anthropic_settings()
+    assert "DCL" not in (await write_totals()).unknown
+
+
+async def test_the_earliest_completeness_date_across_pages_counts():
+    def handler(request):
+        if "page" not in request.url.params:
+            return httpx.Response(200, json={
+                "data": [cost_row("2026-12-27", "m", "100.0")], "has_more": True,
+                "next_page": "p2", "data_refreshed_at": "2026-12-27T08:00:00Z"})
+        return httpx.Response(200, json={"data": [cost_row("2026-12-20", "m", "1.0")],
+                                         "has_more": False,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
+    # Dec 27 was partial when the first page was read: it isn't kept as complete
+    assert [s.day for s in read.spend] == [date(2026, 12, 20)]
+    assert read.spend_replaces == [(date(2026, 11, 29), date(2026, 12, 27))]
 
 
 async def test_a_vendor_already_there_at_the_first_run_isnt_added_back(client, db):

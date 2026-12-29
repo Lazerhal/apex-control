@@ -55,6 +55,7 @@ APEX_STATUS_WAS = (
 # project, then 0, since its spend comes from the report into the model spend
 ANTHROPIC = "Anthropic API"
 ANTHROPIC_PROJECT = "DCL"
+ANTHROPIC_AMOUNT = "anthropic-amount"  # the record's key for setting its amount to 0
 
 
 @dataclass(frozen=True)
@@ -237,17 +238,24 @@ async def _new_vendors(db, projects: dict, result: Result, now: datetime) -> Non
                     or vendor.status != "active":
                 result.problems.append(f"Ledger: {vendor.name} is there, but not as this "
                                        f"would add it ({new.billing}, in use by {new.project})")
+            elif new.name == ANTHROPIC and _same(vendor.amount_usd, new.amount_usd):
+                # Already $0: done, whatever the cost history says today
+                result.skipped.append(f"Ledger: {vendor.name} is there")
+                result.done += [f"vendor:{new.name}", ANTHROPIC_AMOUNT]
             elif _same(vendor.amount_usd, amount):
                 result.skipped.append(f"Ledger: {vendor.name} is there")
                 result.done.append(f"vendor:{new.name}")
                 if amount is None:
                     result.notes.append(_waiting(new))
             elif new.name == ANTHROPIC and vendor.amount_usd is None and amount is not None:
-                # The one fix a later run is meant for: not held back by the record
+                # The one fix a later run is meant for, recorded under its own key: if someone
+                # clears the amount after it is set, a run after that leaves it alone
                 result.done.append(f"vendor:{new.name}")
-                vendor.amount_usd = Decimal(amount)
-                result.changes.append(f"Ledger: {vendor.name} unknown → $0 (the cost report "
-                                      "has been read)")
+                if not result.again(ANTHROPIC_AMOUNT, f"Ledger: {vendor.name}'s amount"):
+                    vendor.amount_usd = Decimal(amount)
+                    result.done.append(ANTHROPIC_AMOUNT)
+                    result.changes.append(f"Ledger: {vendor.name} unknown → $0 (the cost "
+                                          "report has been read)")
             else:
                 result.problems.append(f"Ledger: {vendor.name} is {_usd(vendor.amount_usd)}, "
                                        f"not {_usd(amount)}")
@@ -261,6 +269,8 @@ async def _new_vendors(db, projects: dict, result: Result, now: datetime) -> Non
                                    "removed since: left out")
             continue
         result.done.append(f"vendor:{new.name}")
+        if new.name == ANTHROPIC and amount is not None:
+            result.done.append(ANTHROPIC_AMOUNT)
         vendor = LedgerVendor(name=new.name, category=new.category, billing=new.billing,
                               amount_usd=None if amount is None else Decimal(amount),
                               status="active", notes=new.notes, source="hunter")

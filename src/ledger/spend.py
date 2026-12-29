@@ -54,7 +54,7 @@ async def behind(db, now: datetime, settings=None) -> dict:
     targets = named(settings)
     users = set(await db.scalars(
         select(LedgerDependency.project_id).join(LedgerVendor)
-        .where(func.lower(LedgerVendor.name) == REPORTED_VENDOR,
+        .where(func.lower(LedgerVendor.name) == REPORTED_VENDOR, LedgerVendor.status == "active",
                LedgerDependency.status == "in-use")))
     projects = dict((await db.execute(select(Project.key, Project.id).where(
         Project.deleted_at.is_(None), Project.key.is_not(None)))).all())
