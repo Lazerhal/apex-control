@@ -46,6 +46,11 @@ export function isPublic(method, target) {
   if (parts.some((part, i) => part === "." || part === ".." || (part === "" && i < parts.length - 1))) {
     return false;
   }
+  // Every project shares this Listmonk: its own sign-up page and list of lists would show them all
+  // together, so only the sites' forms (a POST) get through there
+  if (path === "/api/public/lists" || (path === "/subscription/form" && method !== "POST")) {
+    return false;
+  }
   return listed(sent) && listed(path);
 }
 
@@ -58,11 +63,14 @@ function refuse(res, status, text) {
 const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te",
   "trailer", "upgrade"];
 
+// What says where a request or an answer ends, or who it is for, stays whatever Connection names
+const FRAMING = new Set(["content-length", "host"]);
+
 function withoutHopByHop(headers) {
   const kept = { ...headers };
   // Headers that Connection names are about this connection too (RFC 9110, section 7.6.1)
   const named = String(headers.connection || "").split(",").map((name) => name.trim().toLowerCase());
-  for (const name of [...HOP_BY_HOP, ...named]) if (name) delete kept[name];
+  for (const name of [...HOP_BY_HOP, ...named]) if (name && !FRAMING.has(name)) delete kept[name];
   return kept;
 }
 
@@ -75,7 +83,14 @@ function forward(req, res, mostBytes) {
   // that can be trusted is Cloudflare's CF-Connecting-IP (Cloudflare replaces one a visitor sends)
   headers["x-forwarded-for"] = req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "";
   delete headers["x-real-ip"];
-  const listmonk = http.request({ ...LISTMONK, method: req.method, path: req.url, headers });
+  // A body that came chunked goes on chunked, whatever the method: Node sends a GET's body with no
+  // framing at all, and Listmonk would read it as a request of its own
+  if (req.headers["transfer-encoding"] && !("content-length" in headers)) {
+    headers["transfer-encoding"] = "chunked";
+  }
+  // One connection to Listmonk per request, so nothing one caller sends can run into another's
+  const listmonk = http.request({ ...LISTMONK, method: req.method, path: req.url, headers,
+    agent: false });
   let tooLarge = false;  // once the body is over the limit, the 413 is the only answer
   // A caller that resets or aborts must not take this process (and every page) down with it
   req.on("error", () => listmonk.destroy());

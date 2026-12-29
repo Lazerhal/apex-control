@@ -111,9 +111,9 @@ It takes about 150 MB of memory.
    records it shows in Cloudflare. A subdomain of its own, like `news.geargamedaily.com`, keeps
    newsletter complaints away from the site's other mail. Then **API Keys**, a new key named
    `Listmonk` with **Sending access** for that domain only. Save it in Bitwarden. When a second
-   project starts sending, add and verify its domain in Resend too, and give the key that domain
-   as well (or a second SMTP server in Listmonk with a key of its own, its **From addresses / domains**
-   set to that domain).
+   project starts sending, add and verify its domain in Resend, make a key for that domain alone,
+   and add a second SMTP server in Listmonk with it. Then set **From addresses / domains** on both
+   servers (each its own domain), so every mail goes out with the key for its sender's domain.
 
    In Listmonk, Settings, **SMTP**, change the first server (it says `smtp.yoursite.com`):
 
@@ -141,11 +141,12 @@ It takes about 150 MB of memory.
    each site to Settings, **Security**, **Trusted URLs** (one per line, like
    `https://geargamedaily.com` and `https://diycutlist.com`).
 
-   All projects share this one Listmonk, so: turn off Settings, **General**, **Enable public
-   subscription page** (it would list every project's public lists together), and turn off
-   Settings, **Privacy**, **Allow blocklisting** (both are on at first), unless you want a
-   subscriber's "unsubscribe from all" to stop mail from every project. Subscribers can still leave
-   each list on its own.
+   All projects share this one Listmonk, so turn off Settings, **Privacy**, **Allow blocklisting**
+   (it is on at first): otherwise a subscriber who picks "blocklist" stops mail from every project.
+   Unsubscribing from a newsletter then leaves only the lists that newsletter went to. Leave
+   Settings, **General**, **Enable public subscription page** on: the sites' forms post through
+   it. The page itself and the list of lists, which would show every project's public lists
+   together, are refused on the public address anyway.
 
 ## Check it
 
@@ -179,7 +180,8 @@ it). Put the routes back only once you can sign in.
   Listmonk, has the two ports and listens on this PC only. On the public port it lets through
   only Listmonk's subscriber pages (`page/proxy.mjs` has the list), holds at most 500 connections,
   closes one that has been quiet for 2 minutes and takes at most 1 MB per request. A path that
-  could mean something else once decoded (`%2e%2e`, `//`, a backslash) is refused.
+  could mean something else once decoded (`%2e%2e`, `//`, a backslash) is refused. Each request
+  gets its own connection to Listmonk, with its body framed, so no body can pass as a request.
 - Listmonk takes a subscriber's address from `X-Forwarded-For`. `page` sets it to the
   `CF-Connecting-IP` Cloudflare sends, so a visitor can't put another address there.
 - `mail` is the only way out. On Listmonk's network it answers to the mail server's own name, so

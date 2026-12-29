@@ -128,7 +128,9 @@ def run_node(tmp_path, name, script, env=None):
 
 
 class Listmonk(BaseHTTPRequestHandler):
-    """Stands in for Listmonk: answers every request and notes what it got."""
+    """Stands in for Listmonk: answers every request and notes what it got. It keeps connections
+    open (HTTP/1.1), as Listmonk does, so a body sent without framing would read as a request."""
+    protocol_version = "HTTP/1.1"
     seen: list
 
     def read_body(self):
@@ -227,18 +229,20 @@ def ask(port, method, target, headers=(), body=b""):
 
 SUBSCRIBER_PAGES = [
     ("GET", "/"), ("GET", "/health"), ("GET", "/robots.txt"),
-    ("GET", "/subscription/form"), ("POST", "/subscription/form"),
+    ("POST", "/subscription/form"),
     ("GET", "/subscription/optin/0b3f2a8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b?l=x"),
     ("POST", "/subscription/0b3f2a8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f"),
     ("GET", "/link/a/b/c"), ("GET", "/campaign/a/b/px.png"),
     ("GET", "/archive"), ("GET", "/archive/latest"), ("GET", "/archive.xml"),
     ("GET", "/public/static/style.css"), ("GET", "/public/custom.css"),
-    ("GET", "/api/public/lists"), ("POST", "/api/public/subscription"),
+    ("POST", "/api/public/subscription"),
     ("GET", "/api/public/captcha/altcha"), ("GET", "/uploads/logo%20big.png"),
     ("HEAD", "/health"), ("OPTIONS", "/api/public/subscription"),
 ]
 
 REFUSED = [
+    # Shared by every project: the hosted sign-up page and the list of lists show them all
+    ("GET", "/subscription/form"), ("HEAD", "/subscription/form"), ("GET", "/api/public/lists"),
     ("GET", "/admin"), ("GET", "/admin/"), ("GET", "/admin/login"), ("POST", "/admin/login"),
     ("GET", "/admin/static/main.js"), ("GET", "/api/settings"), ("GET", "/api/health"),
     ("POST", "/api/tx"), ("POST", "/api/mcp"), ("GET", "/api/subscribers/export"),
@@ -291,7 +295,7 @@ def test_listmonk_sees_cloudflares_visitor_address_only(page):
 
 def test_headers_named_by_connection_stay_on_their_side(page):
     public, _, seen = page
-    assert ask(public, "GET", "/subscription/form", ["Connection: x-hop", "X-Hop: mine",
+    assert ask(public, "POST", "/subscription/form", ["Connection: x-hop", "X-Hop: mine",
                                                      "X-Kept: yes"]) == 200
     headers = {k.lower() for k in seen[-1][2]}
     assert "x-hop" not in headers and "x-kept" in headers
@@ -303,6 +307,26 @@ def test_headers_named_by_connection_stay_on_their_side(page):
             reply += chunk
     head = reply.split(b"\r\n\r\n", 1)[0].lower()
     assert head.startswith(b"http/1.1 200") and b"x-secret" not in head
+
+
+SMUGGLED = b"GET /api/settings HTTP/1.1\r\nHost: listmonk\r\n\r\n"
+
+
+@pytest.mark.parametrize("framing", [
+    # A body on a GET, sent chunked: Node sends no framing for a GET unless told to
+    b"Transfer-Encoding: chunked\r\n\r\n" + f"{len(SMUGGLED):x}".encode() + b"\r\n" + SMUGGLED
+    + b"\r\n0\r\n\r\n",
+    # A length that Connection names, so a careless proxy drops it
+    b"Connection: content-length\r\nContent-Length: " + str(len(SMUGGLED)).encode() + b"\r\n\r\n"
+    + SMUGGLED,
+])
+def test_a_body_never_reaches_listmonk_as_a_request_of_its_own(page, framing):
+    public, _, seen = page
+    with socket.create_connection(("127.0.0.1", public), timeout=5) as caller:
+        caller.sendall(b"GET /health HTTP/1.1\r\nHost: lists.lazerhal.dev\r\n" + framing)
+        caller.recv(65536)
+    time.sleep(0.3)
+    assert [path for _, path, _, _ in seen] == ["/health"]
 
 
 def test_an_answer_listmonk_cuts_short_is_cut_short_for_the_caller_too(page):
@@ -322,7 +346,11 @@ def test_an_answer_listmonk_cuts_short_is_cut_short_for_the_caller_too(page):
 def test_the_public_port_takes_at_most_a_megabyte(page):
     public, admin, seen = page
     big = b"x" * (1024 * 1024 + 1)
-    assert ask(public, "POST", "/api/public/subscription", body=big) == 413
+    # The length alone is refused: the body isn't sent, so no reset can swallow the 413
+    with socket.create_connection(("127.0.0.1", public), timeout=5) as caller:
+        caller.sendall(b"POST /api/public/subscription HTTP/1.1\r\nHost: lists.lazerhal.dev\r\n"
+                       b"Content-Length: " + str(len(big)).encode() + b"\r\n\r\n")
+        assert caller.recv(65536).startswith(b"HTTP/1.1 413")
     assert seen == []
     assert ask(public, "POST", "/api/public/subscription", body=b"x" * 1000) == 200
     # The admin side takes a large import
@@ -337,7 +365,7 @@ def test_the_public_port_stops_a_large_body_sent_in_chunks(page):
                        b"Transfer-Encoding: chunked\r\n\r\n")
         status = b""
         try:
-            for _ in range(40):  # 40 chunks of 64 KB: past the limit
+            for _ in range(17):  # 17 chunks of 64 KB: just past the limit, then read
                 caller.sendall(b"10000\r\n" + b"x" * 0x10000 + b"\r\n")
         except (BrokenPipeError, ConnectionResetError):
             pass

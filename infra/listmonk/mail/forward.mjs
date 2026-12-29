@@ -16,7 +16,8 @@ const NAMESERVERS = ["1.1.1.1", "9.9.9.9"];
 const PORTS = new Set([25, 465, 587, 2465, 2587]);
 const IDLE_MS = 120_000;
 const CONNECT_MS = 10_000;  // per address, before the next one is tried
-const MOST_CONNECTIONS = 20;
+// Listmonk opens up to 10 at once to each SMTP server it has (its default): room for a few
+const MOST_CONNECTIONS = 50;
 
 const NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 if (!NAME.test(HOST) || !PORTS.has(PORT)) {
