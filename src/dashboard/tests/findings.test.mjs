@@ -237,3 +237,95 @@ describe('ago', () => {
     assert.equal(findings.ago('2026-12-22T12:00:00Z', now), 'just now');
   });
 });
+
+describe('checkLines', () => {
+  const NOW = Date.UTC(2026, 11, 28, 21, 0); // 3:00 PM in Chicago
+  const base = {
+    enabled: true, last_run: new Date(Date.UTC(2026, 11, 28, 20, 20)).toISOString(), last_result: 'ok',
+    next_run: new Date(Date.UTC(2026, 11, 28, 21, 20)).toISOString(),
+    sentry: { on: true, count: 3 }, plausible: { on: true, count: 2 },
+  };
+  const lines = (extra) => findings.checkLines({ ...base, ...extra }, NOW, 'America/Chicago');
+
+  test('a run that went well says nothing new to report, with its time and the next one', () => {
+    const [first, second] = lines({});
+    assert.equal(first, 'Last checked 2:20 PM (40 min ago): nothing new to report. Next check 3:20 PM.');
+    assert.match(second, /^It reads Sentry \(3 projects, errors in the last 24 hours\) and Plausible \(2 sites,/);
+  });
+
+  test('a failed, missed or interrupted run never says nothing new to report', () => {
+    for (const result of ['failed', 'missed', 'interrupted', 'running', 'skipped']) {
+      const [first] = lines({ last_result: result });
+      assert.doesNotMatch(first, /nothing new to report/);
+    }
+    assert.match(lines({ last_result: 'failed' })[0], /^The last check failed 2:20 PM \(40 min ago\)\./);
+  });
+
+  test('a check long past its time says the scheduler may be stopped, and warns', () => {
+    const late = { next_run: new Date(Date.UTC(2026, 11, 28, 20, 40)).toISOString() }; // 2:40 PM
+    assert.equal(lines(late)[0],
+      'The check due 2:40 PM has not run, so the scheduler may be stopped. The last one ended 2:20 PM (40 min ago).');
+    assert.match(findings.checkProblem({ ...base, ...late }, NOW, 'America/Chicago'), /^The check due 2:40 PM has not run/);
+    // A "running" record left behind by a run that was never written down counts too
+    assert.match(findings.checkProblem({ ...base, ...late, last_result: 'running' }, NOW, 'America/Chicago'),
+      /scheduler may be stopped/);
+    // A few minutes late is not overdue
+    const soon = { next_run: new Date(Date.UTC(2026, 11, 28, 20, 50)).toISOString() };
+    assert.equal(findings.checkProblem({ ...base, ...soon }, NOW, 'America/Chicago'), null);
+  });
+
+  test('a skipped run says nothing was checked', () => {
+    assert.equal(lines({ last_result: 'skipped' })[0],
+      'The last run read nothing because no source was set up then, so nothing has been checked since. Next check 3:20 PM.');
+  });
+
+  test('never ran, off, and nothing set up', () => {
+    assert.match(lines({ last_result: null, last_run: null })[0], /^The hourly check has not run yet\./);
+    assert.deepEqual(lines({ enabled: false }), ['The hourly findings check is off (FINDINGS_INGEST=false).']);
+    assert.deepEqual(lines({ sentry: { on: false, count: 0 }, plausible: { on: false, count: 2 } }),
+      ['Sentry and Plausible are not set up yet, so nothing is checked.']);
+  });
+
+  test('only the sources that are on are named, and other days show their date', () => {
+    const [first, second] = lines({ plausible: { on: false, count: 0 }, last_run: new Date(Date.UTC(2026, 11, 26, 20, 20)).toISOString() });
+    assert.match(first, /^Last checked Dec 26, 2:20 PM \(2 d ago\)/);
+    assert.equal(second, 'It reads Sentry (3 projects, errors in the last 24 hours).');
+  });
+});
+
+describe('checkProblem', () => {
+  const NOW = Date.UTC(2026, 11, 28, 21, 0);
+  const base = {
+    enabled: true, last_run: new Date(Date.UTC(2026, 11, 28, 20, 20)).toISOString(), last_result: 'ok',
+    next_run: null, sentry: { on: true, count: 3 }, plausible: { on: false, count: 0 },
+  };
+  const problem = (extra) => findings.checkProblem(extra === null ? null : { ...base, ...extra }, NOW, 'America/Chicago');
+
+  test('a check that did not finish warns above the list', () => {
+    for (const result of ['failed', 'missed', 'interrupted']) {
+      assert.match(problem({ last_result: result }), /findings may be missing/);
+    }
+    assert.match(problem({ last_result: 'failed' }), /^The last check failed 2:20 PM/);
+  });
+
+  test('a run going after a failed one keeps the warning until it ends', () => {
+    assert.match(problem({ last_result: 'running', previous_result: 'failed' }),
+      /^Checking now\. The one before failed 2:20 PM \(40 min ago\); findings may be missing/);
+    assert.equal(problem({ last_result: 'running', previous_result: 'ok' }), null);
+    assert.match(problem({ last_result: 'running', last_run: null, previous_result: 'missed' }),
+      /^Checking now\. The one before was missed;/);
+    assert.match(problem({ last_result: 'skipped' }), /^The last run read nothing/);
+    for (const previous of ['missed', 'interrupted']) {
+      assert.match(problem({ last_result: 'running', previous_result: previous }),
+        new RegExp(`^Checking now\\. The one before was ${previous}; findings may be missing until this one ends\\.`));
+    }
+  });
+
+  test('a good, running or unknown check, or one that is off, says nothing', () => {
+    for (const extra of [{}, { last_result: 'running' }, { last_result: null }, { enabled: false, last_result: 'failed' },
+      { sentry: { on: false, count: 0 }, last_result: 'failed' }]) {
+      assert.equal(problem(extra), null);
+    }
+    assert.equal(problem(null), null);
+  });
+});

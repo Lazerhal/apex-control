@@ -236,3 +236,107 @@ export function ago(value: string | null, now: number = Date.now()): string {
   if (hours < 24) return `${hours} h ago`;
   return `${Math.floor(hours / 24)} d ago`;
 }
+
+// GET /api/findings/check: how Sentinel's hourly findings check last went (src/findings_ingest)
+export type FindingsCheckSource = { on: boolean; count: number };
+export type FindingsCheck = {
+  enabled: boolean;
+  last_run: string | null;
+  // ok, failed, running, missed, interrupted, skipped (nothing was set up then); null: never ran.
+  // last_run is when the last run that read something ended
+  last_result: string | null;
+  previous_result?: string | null; // while running: how the run before ended (ok, failed, missed, interrupted)
+  next_run: string | null;
+  sentry: FindingsCheckSource;
+  plausible: FindingsCheckSource;
+};
+
+// A time of day, with the day when it is not today, in the viewer's time zone (or timeZone)
+export function clockTime(value: string | null, now: number = Date.now(), timeZone?: string): string | null {
+  const t = time(value);
+  if (t === -Infinity) return null;
+  const day = (ms: number) => new Date(ms).toLocaleDateString('en-US', { timeZone });
+  const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit', timeZone };
+  if (day(t) !== day(now)) Object.assign(options, { month: 'short', day: 'numeric' });
+  return new Date(t).toLocaleString('en-US', options);
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+// How long past its time a check may start before the page calls it overdue: the scheduler may be
+// a few minutes late, as after the PC woke up
+const OVERDUE_MS = 15 * 60 * 1000;
+
+// The next check's time has long passed: the scheduler may not be running. A run going now
+// doesn't change that: the scheduler moves next_run on as it starts a run, so a "running" record
+// with next_run long past was left by a run that ended without being written down.
+function overdue(check: FindingsCheck, now: number): boolean {
+  const next = time(check.next_run);
+  return next !== -Infinity && next < now - OVERDUE_MS;
+}
+
+// How a run can end that leaves findings possibly missing
+const TROUBLE_BEFORE = ['failed', 'missed', 'interrupted'];
+
+// What the empty Findings page says about the hourly check: its last run first, then what it
+// reads. Never claims "nothing new to report" unless the last run went well. ("New": findings
+// closed earlier may still be what the check sees.)
+export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZone?: string): string[] {
+  const sources: string[] = [];
+  if (check.sentry.on) sources.push(`Sentry (${plural(check.sentry.count, 'project')}, errors in the last 24 hours)`);
+  if (check.plausible.on) sources.push(`Plausible (${plural(check.plausible.count, 'site')}, this week against the week before; under 50 visitors the week before gives no finding)`);
+  if (!check.enabled) return ['The hourly findings check is off (FINDINGS_INGEST=false).'];
+  if (!sources.length) return ['Sentry and Plausible are not set up yet, so nothing is checked.'];
+  const last = clockTime(check.last_run, now, timeZone);
+  const next = clockTime(check.next_run, now, timeZone);
+  const when = last ? ` ${last} (${ago(check.last_run, now)})` : '';
+  const reads = `It reads ${sources.join(' and ')}.`;
+  // An overdue check comes first, and the last run's result isn't told as if it were current
+  if (overdue(check, now)) {
+    return [`The check due ${next} has not run, so the scheduler may be stopped.${last ? ` The last one ended${when}.` : ''}`, reads];
+  }
+  let first: string;
+  switch (check.last_result) {
+    case 'ok':
+      first = last ? `Last checked ${last} (${ago(check.last_run, now)}): nothing new to report.` : 'Last check went well: nothing new to report.';
+      break;
+    case 'failed':
+      first = `The last check failed${when}. The supervisor has the details; findings may be missing until it runs again.`;
+      break;
+    case 'running':
+      first = check.previous_result === 'failed' ? `Checking now. The one before failed${when}; findings may be missing until this one ends.`
+        : TROUBLE_BEFORE.includes(check.previous_result ?? '') ? `Checking now. The one before was ${check.previous_result}; findings may be missing until this one ends.`
+          : !last ? 'Checking now, for the first time.'
+            : `Checking now. The one before ended${when}.`;
+      break;
+    case 'skipped':
+      first = 'The last run read nothing because no source was set up then, so nothing has been checked since.';
+      break;
+    case 'missed':
+    case 'interrupted':
+      first = `The last check was ${check.last_result}${last ? `; the one before ended${when}` : ''}.`;
+      break;
+    default:
+      first = 'The hourly check has not run yet.';
+  }
+  if (next) first += ` Next check ${next}.`;
+  return [first, reads];
+}
+
+// The line to show above a list of findings when the latest check did not finish, so findings
+// that may be missing or out of date never read as up to date. null when the check is fine.
+// While a run is going, the warning stays when the run before it failed, was missed or was cut
+// off (previous_result).
+export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
+  if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
+  if (overdue(check, now)) return checkLines(check, now, timeZone)[0];
+  const troubleBefore = check.last_result === 'running' && TROUBLE_BEFORE.includes(check.previous_result ?? '');
+  // A skipped run read nothing, so a list shown after it may be out of date too
+  if (!troubleBefore && ![...TROUBLE_BEFORE, 'skipped'].includes(check.last_result ?? '')) return null;
+  const line = checkLines(check, now, timeZone)[0];
+  // A failed run's line already says findings may be missing
+  return check.last_result === 'missed' || check.last_result === 'interrupted'
+    ? `${line} New or changed findings may be missing.` : line;
+}

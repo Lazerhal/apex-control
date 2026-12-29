@@ -4,10 +4,13 @@ import { useRouter } from 'next/navigation';
 import { ApiError, api, apiFetch } from '@/lib/api';
 import {
   type Finding,
+  type FindingsCheck,
   type ProjectChoice,
   SEVERITY_COLORS,
   STATUS_COLORS,
   ago,
+  checkLines,
+  checkProblem,
   countFindings,
   filterFindings,
   findingQuery,
@@ -79,6 +82,9 @@ export default function FindingsPage() {
   // The findings being marked, each on its own, so one finishing never frees another
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [projects, setProjects] = useState<ProjectChoice[] | null>(null);
+  // The hourly findings check, so an empty list says when it last looked (null: not loaded)
+  const [check, setCheck] = useState<FindingsCheck | null>(null);
+  const [checkError, setCheckError] = useState(false);
 
   useEffect(() => {
     api.getProjects().then(p => setProjects(projectChoices(p))).catch(console.error);
@@ -90,8 +96,29 @@ export default function FindingsPage() {
 
   // Each load takes a number; only the newest one's answer is used, so a slow older answer
   // never overwrites a newer list. State is set only in the promise's callbacks.
+  // The check is read again with every load (Refresh, a mark, a filter), newest answer only
+  const latestCheck = useRef(0);
+  const loadCheck = useCallback((): void => {
+    const id = ++latestCheck.current;
+    apiFetch('/api/findings/check').then(
+      (data: FindingsCheck) => {
+        if (id !== latestCheck.current) return;
+        setCheck(data);
+        setCheckError(false);
+      },
+      (e: unknown) => {
+        if (id !== latestCheck.current) return;
+        console.error(e);
+        // An older answer is no longer known to hold: never show it as current
+        setCheck(null);
+        setCheckError(true);
+      },
+    );
+  }, []);
+
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
+    loadCheck();
     const id = ++latestLoad.current;
     const query = findingQuery({ includeClosed: showClosed, limit: LIMIT, project: projectKey, severity });
     return apiFetch(`/api/findings${query}`).then(
@@ -108,7 +135,7 @@ export default function FindingsPage() {
         setLoading(false);
       },
     );
-  }, [showClosed, projectKey, severity]);
+  }, [showClosed, projectKey, severity, loadCheck]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -139,6 +166,12 @@ export default function FindingsPage() {
   const projectLabels = projects ? projects.map(p => p.label) : projectOptions(findings);
   const types = typeOptions(findings);
   const filtered = project !== 'all' || severity !== 'all' || type !== 'all' || search.trim() !== '';
+  // The empty, unfiltered page tells the check itself; every other view gets a warning line
+  // when the check could not be read or did not finish
+  const emptyAll = findings.length === 0 && !filtered;
+  const checkNote = emptyAll ? null
+    : checkError ? 'Could not read when the findings check last ran, so this list may be out of date; Refresh tries again.'
+      : checkProblem(check);
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
 
@@ -203,14 +236,32 @@ export default function FindingsPage() {
         </p>
       )}
 
+      {checkNote && !(loadError && shown.length === 0) && (
+        <div role="status" style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #F59E0B60', background: '#F59E0B15', color: '#F59E0B', fontSize: '13px' }}>
+          {checkNote}
+        </div>
+      )}
+
       {/* A failed load says nothing about what the filters match: only its error shows */}
       {loadError && shown.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
-          {findings.length === 0 && !filtered && !showClosed ? (
-            <>
-              No findings yet.<br />
-              Sentry errors and Plausible traffic become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
-            </>
+          {emptyAll ? (
+            check ? (
+              <>
+                {showClosed ? 'No findings at all.' : 'No open findings.'}<br />
+                {checkLines(check).map(line => <span key={line}>{line}<br /></span>)}
+              </>
+            ) : checkError ? (
+              <>
+                No findings yet.<br />
+                Could not read when the findings check last ran; Refresh tries again.
+              </>
+            ) : (
+              <>
+                No findings yet.<br />
+                Sentry errors and Plausible traffic become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
+              </>
+            )
           ) : filtered ? 'No findings match these filters.' : 'No findings to show.'}
         </div>
       ) : (
