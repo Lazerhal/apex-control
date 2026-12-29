@@ -530,7 +530,7 @@ class Settings(BaseSettings):
     @field_validator("posthog_projects")
     @classmethod
     def posthog_projects_are_named(cls, value: str) -> str:
-        seen = set()
+        seen, keys = set(), set()
         for pair in value.split(","):
             if not pair.strip():
                 continue
@@ -543,7 +543,11 @@ class Settings(BaseSettings):
             # One PostHog project under two APEX projects would give each finding twice
             if project_id in seen:
                 raise ValueError(f"POSTHOG_PROJECTS has project {project_id} twice")
+            # Two PostHog projects under one APEX key would give it two findings of a kind a week
+            if key.upper() in keys:
+                raise ValueError(f"POSTHOG_PROJECTS has {key} twice")
             seen.add(project_id)
+            keys.add(key.upper())
         return value
 
     @property

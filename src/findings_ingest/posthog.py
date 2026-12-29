@@ -94,18 +94,26 @@ def tallies(answer) -> tuple[dict[str, int], dict[str, int]]:
     read as 0, that would be a false "almost nothing happened"."""
     if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
         raise SourceError("PostHog's answer was not in the shape expected")
+    # An answer that says it failed, or that more rows are left, holds no full counts
+    if answer.get("error"):
+        raise SourceError("PostHog said the query failed")
+    if answer.get("hasMore") is True:
+        raise SourceError("PostHog's answer was cut short")
     # A query PostHog has not finished comes back with a status that is not complete. Its
     # results, if any, are not the counts: read as 0 they would be a false collapse
     status = answer.get("query_status")
     if status is not None and not (isinstance(status, dict) and status.get("complete") is True):
         raise SourceError("PostHog had not finished the query")
     found = {"now": dict.fromkeys(EVENTS, 0), "before": dict.fromkeys(EVENTS, 0)}
+    seen = set()
     for row in answer["results"]:
         if not isinstance(row, list) or len(row) != 3:
             raise SourceError("PostHog's answer was not in the shape expected")
         week, event, n = row
-        if week not in found or event not in EVENTS:
+        # GROUP BY span, event gives each pair once: a second row means another shape
+        if week not in found or event not in EVENTS or (week, event) in seen:
             raise SourceError("PostHog's answer was not in the shape expected")
+        seen.add((week, event))
         value = count(n)
         if value is None:
             raise SourceError(f"PostHog's count of {event} was not a whole number")
@@ -225,7 +233,7 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
         answer = await asyncio.wait_for(query(client, base_url, key, project_id, name,
                                               this_week, last_week, zone),
                                         QUERY_TIMEOUT_SECONDS)
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):  # one class from Python 3.11, two before
         raise SourceError(f"{name} did not answer in {QUERY_TIMEOUT_SECONDS} seconds") from None
     now, before = tallies(answer)
     cover = [f"posthog {project_id} {kind} " for kind in compared(now, before)]

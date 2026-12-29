@@ -100,6 +100,9 @@ def test_tallies_read_both_weeks_and_missing_events_as_zero():
     # A query PostHog has not finished: its empty results are not counts of 0
     {"results": [], "query_status": {"complete": False}},
     {"results": [], "query_status": {}}, {"results": [], "query_status": "running"},
+    # A failed or cut-short answer, and a pair counted twice
+    {"results": [], "error": "query failed"}, {"results": [], "hasMore": True},
+    {"results": [["now", "$pageview", 1], ["now", "$pageview", 2]]},
 ])
 def test_tallies_refuse_another_shape(answer):
     with pytest.raises(SourceError):
@@ -378,6 +381,7 @@ def test_settings_list_posthog_projects():
     {"posthog_projects": "DCL=123/../456"},
     {"posthog_projects": "dcl=123456"},
     {"posthog_projects": "DCL=123456,GGD=123456"},
+    {"posthog_projects": "DCL=1,DCL=2"},
     {"posthog_projects": "DCL=1234567890123"},
     {"posthog_url": "ftp://us.posthog.com"},
     {"posthog_url": "https://us.posthog.com/?x=1"},
