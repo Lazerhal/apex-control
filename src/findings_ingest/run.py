@@ -33,10 +33,12 @@ async def read_all(settings, client: httpx.AsyncClient | None = None,
     now = now or datetime.now(timezone.utc)
     own = client is None
     client = client or httpx.AsyncClient(follow_redirects=False)
+    # PostHog's time budget counts from here, so Sentry and Plausible's time is in it too
+    started = posthog.monotonic()
     try:
         found = {"sentry": await sentry.read(client, settings, now),
                  "plausible": await plausible.read(client, settings, now),
-                 "posthog": await posthog.read(client, settings, now)}
+                 "posthog": await posthog.read(client, settings, now, started=started)}
     finally:
         if own:
             await client.aclose()

@@ -1,5 +1,6 @@
 """The findings ingestor's PostHog reader (src/findings_ingest/posthog.py): DIY Cut List's app
 funnel over two weeks, turned into findings. PostHog is faked with httpx.MockTransport."""
+import asyncio
 import json
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -214,8 +215,28 @@ async def test_slow_projects_stop_before_the_job_runs_out(monkeypatch):
         found = await posthog.read(client, settings(posthog_key=POSTHOG_KEY,
                                                     posthog_projects="DCL=1,GGD=2"), NOW)
     assert found.read == 1 and found.keys == ["DCL"] and len(world.calls) == 1
-    assert found.errors == ["PostHog (project 2) was not read: this hour's 300 seconds for "
-                            "PostHog ran out"]
+    assert found.errors == ["PostHog (project 2) was not read: this hour's read had used up "
+                            "its 300 seconds"]
+
+
+async def test_the_budget_counts_from_the_start_of_the_hours_read(monkeypatch):
+    # Sentry and Plausible took 250 seconds: no PostHog query fits in what is left
+    world = World({"123456": (week(190, 20), week(200, 40))})
+    monkeypatch.setattr(posthog, "monotonic", lambda: 250)
+    async with world.client() as client:
+        found = await posthog.read(client, settings(**POSTHOG), NOW, started=0)
+    assert found.read == 0 and world.calls == [] and "used up its 300 seconds" in found.errors[0]
+
+
+async def test_a_call_that_drags_on_is_cut_at_the_whole_calls_limit(monkeypatch):
+    # httpx's timeout is for each phase; a reply that trickles in must still stop in time
+    async def trickle(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"results": []})
+    monkeypatch.setattr(posthog, "QUERY_TIMEOUT_SECONDS", 0.05)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(trickle)) as client:
+        found = await posthog.read(client, settings(**POSTHOG), NOW)
+    assert found.errors == ["PostHog (project 123456) did not answer in 0.05 seconds"]
 
 
 async def test_absent_or_failing():

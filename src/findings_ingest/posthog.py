@@ -25,6 +25,7 @@ move a lot. Otherwise, at most one finding of each kind a week:
 A finding keeps being updated through its ISO week; the next week a new one may be made. A
 finding of the same kind still open from an earlier week is updated rather than made again.
 """
+import asyncio
 import logging
 from time import monotonic  # datetime's time is imported below
 from datetime import date, datetime, time, timedelta, timezone
@@ -44,10 +45,11 @@ CLICKS = "upgrade_clicked"
 CHECKOUTS = "checkout_started"
 EVENTS = (PAGEVIEW, PLANS, PROMPTS, CLICKS, CHECKOUTS)
 # PostHog may hold a query up to 30 seconds in its queue and then run it for up to 10, so the
-# shared 20-second wait would fail a query that was about to answer. Two projects at this wait
-# still fit well inside the findings job's 10 minutes
+# shared 20-second wait would fail a query that was about to answer. It is the whole call's
+# limit, from connecting to the last byte
 QUERY_TIMEOUT_SECONDS = 60
-# All PostHog projects together, so Sentry, Plausible and the save keep their share of the 10
+# From the start of the hour's read (Sentry and Plausible included) to the last PostHog query:
+# no PostHog query starts unless it can end by then, so the save keeps half the job's 10 minutes
 READ_BUDGET_SECONDS = 300
 
 MIN_PAGEVIEWS = 50
@@ -221,8 +223,29 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
     but page views back above MIN_PAGEVIEWS (the week after a collapse), only the page-view
     finding is covered: the site is back, and its "almost no page views" finding is over."""
     this_week, last_week = weeks(today)
-    answer = await call_json(
-        client, f"PostHog (project {project_id})", "POST",
+    name = f"PostHog (project {project_id})"
+    # httpx's timeout holds for each phase (connect, then each read) and not the whole call
+    try:
+        answer = await asyncio.wait_for(query(client, base_url, key, project_id, name,
+                                              this_week, last_week, zone),
+                                        QUERY_TIMEOUT_SECONDS)
+    except TimeoutError:
+        raise SourceError(f"{name} did not answer in {QUERY_TIMEOUT_SECONDS} seconds") from None
+    now, before = tallies(answer)
+    if has_baseline(before) and not collapsed(now, before):
+        cover = [f"posthog {project_id} "]
+    elif not has_baseline(before) and now[PAGEVIEW] >= MIN_PAGEVIEWS:
+        cover = [f"posthog {project_id} pageviews "]
+    else:
+        cover = []
+    return judge(project_key, project_id, today, now, before), cover
+
+
+async def query(client: httpx.AsyncClient, base_url: str, key: str, project_id: str, name: str,
+                this_week, last_week, zone: ZoneInfo):
+    """The one HogQL query, and PostHog's answer to it."""
+    return await call_json(
+        client, name, "POST",
         f"{base_url}/api/projects/{project_id}/query/", key,
         body={"query": {"kind": "HogQLQuery",
                         "query": hogql(bounds(this_week, zone), bounds(last_week, zone))},
@@ -234,19 +257,13 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
         statuses={400: "PostHog did not take the query",
                   404: "no such project; check the id in POSTHOG_PROJECTS"},
         timeout=QUERY_TIMEOUT_SECONDS)
-    now, before = tallies(answer)
-    if has_baseline(before) and not collapsed(now, before):
-        cover = [f"posthog {project_id} "]
-    elif not has_baseline(before) and now[PAGEVIEW] >= MIN_PAGEVIEWS:
-        cover = [f"posthog {project_id} pageviews "]
-    else:
-        cover = []
-    return judge(project_key, project_id, today, now, before), cover
 
 
-async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
+async def read(client: httpx.AsyncClient, settings, now: datetime | None = None,
+               started: float | None = None) -> SourceRead:
     """Every project in POSTHOG_PROJECTS. One that fails is an error of its own; the others are
-    still read."""
+    still read. started is when the hour's read began (monotonic()); READ_BUDGET_SECONDS counts
+    from it."""
     found = SourceRead()
     if not settings.posthog_ready:
         return found
@@ -254,13 +271,13 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
     zone = ZoneInfo(settings.apex_timezone)
     today = now.astimezone(zone).date()
     base_url = settings.posthog_url.rstrip("/")
-    started = monotonic()
+    started = monotonic() if started is None else started
     for project_key, project_id in settings.posthog_project_list:
-        # Projects are read one after another, each allowed QUERY_TIMEOUT_SECONDS: stop before
-        # slow ones use up the findings job's time, so what was read is still saved
+        # Projects are read one after another, each allowed QUERY_TIMEOUT_SECONDS in all: none
+        # starts unless it can end inside the budget, so what was read is still saved
         if monotonic() - started + QUERY_TIMEOUT_SECONDS > READ_BUDGET_SECONDS:
-            found.errors.append(f"PostHog (project {project_id}) was not read: this hour's "
-                                f"{READ_BUDGET_SECONDS} seconds for PostHog ran out")
+            found.errors.append(f"PostHog (project {project_id}) was not read: this hour's read "
+                                f"had used up its {READ_BUDGET_SECONDS} seconds")
             continue
         try:
             drafts, cover = await read_project(client, base_url, settings.posthog_key,
