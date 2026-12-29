@@ -55,6 +55,8 @@ const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, (
     smtp.on("close", () => {
       clearTimeout(idle);
       listmonk.end();
+      // Listmonk gets a moment to close its side too, then the slot is freed anyway
+      setTimeout(() => listmonk.destroy(), 10_000).unref();
     });
     listmonk.pipe(smtp).pipe(listmonk);
     listmonk.resume();

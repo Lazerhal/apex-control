@@ -51,7 +51,7 @@ It takes about 150 MB of memory.
    `docker compose logs listmonk` says so):
 
    ```sh
-   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait && curl -s http://127.0.0.1:8140/health
+   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait; curl -s http://127.0.0.1:8140/health
    ```
 
    The last line is `{"data":true}`. Docker starts it again after a reboot. `uploads` shows as
@@ -60,7 +60,12 @@ It takes about 150 MB of memory.
 
    Sign in at <http://127.0.0.1:8141/admin> in your browser on this PC with `hunter` and the
    password. The two `LISTMONK_ADMIN_` lines are only read on that first start: take
-   `LISTMONK_ADMIN_PASSWORD` out of `.env` now (it stays in Bitwarden).
+   `LISTMONK_ADMIN_PASSWORD` out of `.env` now (it stays in Bitwarden), then start it again so the
+   running container no longer holds it:
+
+   ```sh
+   cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait; curl -s http://127.0.0.1:8140/health
+   ```
 
    Turn on two-factor sign-in now: your name at the top right, **Profile**, **Two-factor
    authentication**, and scan the code with Bitwarden's authenticator (or another one that keeps a
@@ -124,9 +129,19 @@ It takes about 150 MB of memory.
 
 7. Lists. **Lists**, **New**, one per project, for example `GearGame Daily newsletter`: type
    **Public**, opt-in **Double** (a sign-up only counts after the person clicks the link in the
-   confirmation mail). **Lists**, **Forms** makes the sign-up form for a site: its HTML posts to
+   confirmation mail). **Lists**, **Forms** makes the sign-up form for a site: tick only that
+   project's list. Make it after step 4, since the form carries the ALTCHA check only when the
+   CAPTCHA is on (make it again if that changes). Its HTML posts to
    `https://lists.lazerhal.dev/subscription/form`, and putting it on the site is a change to that
-   site's own repo.
+   site's own repo. The check on the site's page asks `lists.lazerhal.dev` for its puzzle, so add
+   each site to Settings, **Security**, **Trusted URLs** (one per line, like
+   `https://geargamedaily.com` and `https://diycutlist.com`).
+
+   All projects share this one Listmonk, so: turn off Settings, **General**, **Enable public
+   subscription page** (it would list every project's public lists together), and turn off
+   Settings, **Privacy**, **Allow blocklisting** (both are on at first), unless you want a
+   subscriber's "unsubscribe from all" to stop mail from every project. Subscribers can still leave
+   each list on its own.
 
 ## Check it
 

@@ -70,8 +70,8 @@ def test_listmonk_reads_only_its_settings_here_and_sets_itself_up():
     assert service["entrypoint"][:2] == ["sh", "-c"]
     # It sets up an empty database only with an admin password, so no first account waits to be
     # claimed; without one, --upgrade refuses an empty database and it stops
-    assert start.startswith('if [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then ./listmonk --install '
-                            "--idempotent --yes --config '' || exit 1; fi;")
+    assert start.startswith('if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; '
+                            "then ./listmonk --install --idempotent --yes --config '' || exit 1; fi;")
     assert "./listmonk --upgrade --yes --config '' || {" in start and "exit 1; };" in start
     assert start.endswith("exec ./listmonk --config ''")
     assert service["environment"]["LISTMONK_app__address"] == "0.0.0.0:9000"
@@ -80,7 +80,7 @@ def test_listmonk_reads_only_its_settings_here_and_sets_itself_up():
 def test_no_secrets_in_the_files():
     for service in SERVICES.values():
         for name, value in service.get("environment", {}).items():
-            if re.search(r"SECRET|PASSWORD|KEY", name):
+            if re.search(r"SECRET|PASSWORD|KEY", name, re.IGNORECASE):
                 if name == "LISTMONK_ADMIN_PASSWORD":
                     # Read only on the first start, then taken out of .env (README step 3)
                     assert value == "${LISTMONK_ADMIN_PASSWORD:-}"

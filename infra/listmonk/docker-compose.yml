@@ -25,14 +25,14 @@ services:
     user: "65534:65534"  # nobody: the image's own start script would run it as root
     # Its own start script is skipped (it needs root to change owners). --config '' makes it read
     # only the LISTMONK_ settings below. --install --idempotent sets up an empty database once, and
-    # only with an admin password, so an empty one never waits for the first visitor to claim it:
-    # without one, --upgrade refuses a database that isn't set up and Listmonk doesn't start.
+    # only with both an admin name and password, so an empty one never waits for the first visitor
+    # to claim it: without them, --upgrade refuses a database that isn't set up and Listmonk stops.
     # --upgrade runs a new version's database changes
     entrypoint:
       - sh
       - -c
       - >-
-        if [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then ./listmonk --install --idempotent --yes --config '' || exit 1; fi;
+        if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then ./listmonk --install --idempotent --yes --config '' || exit 1; fi;
         ./listmonk --upgrade --yes --config '' || { echo "The first start needs LISTMONK_ADMIN_USER and LISTMONK_ADMIN_PASSWORD in .env (README step 2)"; exit 1; };
         exec ./listmonk --config ''
     command: []
@@ -150,7 +150,9 @@ services:
     pids_limit: 200
     networks: [data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U listmonk -d listmonk"]
+      # Over TCP, as Listmonk connects: the socket also answers while the first start's temporary
+      # server runs
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U listmonk -d listmonk"]
       interval: 5s
       timeout: 5s
       retries: 20
