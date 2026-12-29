@@ -463,7 +463,9 @@ def test_mail_closes_the_connection_when_the_lookup_gives_no_address(tmp_path, a
 
 @pytest.mark.parametrize("host,port", [("", "465"), ("smtp.resend.com", ""),
                                        ("smtp.resend.com", "8080"), ("127.0.0.1", "465"),
-                                       ("smtp resend com", "465"), ("localhost", "25")])
+                                       ("smtp resend com", "465"), ("localhost", "25"),
+                                       # Not changed to fit: the network alias is the raw value
+                                       ("SMTP.resend.com", "465"), (" smtp.resend.com", "465")])
 def test_mail_refuses_to_start_without_a_real_server(tmp_path, host, port):
     forward = mail_forwarder(tmp_path, free_port(), free_port(), host=host, port=port)
     try:

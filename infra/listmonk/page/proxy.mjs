@@ -125,4 +125,5 @@ open.listen(8000, "0.0.0.0");
 // subscriber import can be large) and no idle limit (the admin page's live logs stay open)
 const admin = http.createServer((req, res) => forward(req, res, 0));
 admin.maxConnections = 100;
+admin.requestTimeout = 0;  // Node's default would cut off an import after 5 minutes
 admin.listen(8001, "0.0.0.0");
