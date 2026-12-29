@@ -278,10 +278,12 @@ STEP="removing old stack archives from F:"
 # its newest archive always stays, so a stack that stopped being backed up keeps one copy here
 for stack in listmonk plausible; do
     newest=$(rclone lsf --files-only --include "$stack-*.tar.gz" "$LOCAL_REMOTE:" | sort | tail -n 1)
+    # Read first, so a failed listing fails the run
+    expired=$(rclone lsf --files-only --min-age "${LOCAL_KEEP_DAYS}d" --include "$stack-*.tar.gz" "$LOCAL_REMOTE:")
     while IFS= read -r old; do
         [[ -n $old && $old != "$newest" ]] || continue
         rclone deletefile "$LOCAL_REMOTE:$old"
-    done < <(rclone lsf --files-only --min-age "${LOCAL_KEEP_DAYS}d" --include "$stack-*.tar.gz" "$LOCAL_REMOTE:")
+    done <<< "$expired"
 done
 
 # ── 4. Off-site ───────────────────────────────────────────────────

@@ -130,7 +130,7 @@ it too.
 The visits (ClickHouse) and the accounts and sites (Postgres) stay in Docker volumes until you
 delete them. Each night after the database backup, `apex-backup-offsite` (`../backup`) saves both
 and this folder's `.env` to F: and to Google Drive, encrypted, 14 days kept; how to put them back is
-in its README. It needs the stack running then. `docker compose down -v` deletes all
+in its README. It needs `db` and `events_db` running then. `docker compose down -v` deletes all
 of it, accounts included: before starting it again, take `plausible.lazerhal.dev` out of the
 tunnel's routes and do steps 3 and 4 again, so the first account is yours again.
 

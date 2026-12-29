@@ -253,11 +253,17 @@ for stack in listmonk plausible; do
             tar -xzf "${found[0]}" -C "$WORK/$stack" events/ROWS.tsv
             tables=0 visits=0
             sizes=$(tar -tvzf "${found[0]}")  # mode, owner, size, date, time, name
-            while IFS=$'\t' read -r table rows; do
+            # || ...: a last line with no newline still counts
+            while IFS=$'\t' read -r table rows || [[ -n ${table:-} ]]; do
                 [[ -n $table ]] || continue
                 tables=$(( tables + 1 ))
                 grep -qxF "events/$table.native" <<< "$entries" && grep -qxF "events/$table.sql" <<< "$entries" \
                     || FAILS+=("$name lacks the rows or the make-up of the table $table")
+                # How to make the table can never be empty
+                sql_size=$(awk -v f="events/$table.sql" '$6 == f {print $3}' <<< "$sizes")
+                if [[ $(number "${sql_size:-0}") == 0 ]]; then
+                    FAILS+=("$name has no CREATE statement for $table")
+                fi
                 # A table that had rows can't have an empty rows file
                 size=$(awk -v f="events/$table.native" '$6 == f {print $3}' <<< "$sizes")
                 if [[ ! $rows =~ ^[0-9]+$ ]]; then

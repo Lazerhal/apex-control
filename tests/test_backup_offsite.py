@@ -179,7 +179,8 @@ def where(spec):
     return os.path.join(base, path) if path else base
 command = words[0]
 failing = os.environ.get("FAKE_RCLONE_FAIL", "").split(",")
-if command in failing or (command == "lsf" and "--dirs-only" in options and "lsf-dirs" in failing):
+if command in failing or (command == "lsf" and "--dirs-only" in options and "lsf-dirs" in failing) \
+        or (command == "lsf" and "--min-age" in options and "lsf-old" in failing):
     sys.exit(f"fake rclone: {command} failed")
 if command == "obscure":
     print("obscured-" + str(abs(hash(sys.stdin.read())))[:12])
@@ -737,9 +738,11 @@ def test_a_failed_listing_is_not_a_success(box):
     status = box.status()
     assert status["result"] == "failed" and "tidying an earlier unfinished upload" in status["message"]
     assert (box.drive / DAY / "SHA256SUMS").exists()  # the earlier day stays
-    # A failed listing of F: fails the run as well, before anything goes to Drive
-    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
-    assert done.returncode != 0 and "removing old stack archives" in box.status()["message"]
+    # A failed listing of F: fails the run as well, before anything goes to Drive, also when
+    # only the listing of old archives fails
+    for failing in ("lsf", "lsf-old"):
+        done = box.run(OFFSITE, FAKE_RCLONE_FAIL=failing)
+        assert done.returncode != 0 and "removing old stack archives" in box.status()["message"]
 
 
 def test_a_stop_from_systemd_is_recorded(box):
@@ -939,6 +942,19 @@ def test_restore_test_fails_on_a_missing_row_count(stacks_backed_up):
             changed={"events/ROWS.tsv": b"events_v2\t\nsessions_v2\t300\nschema_migrations\t1\n"})
     done = stacks_backed_up.run(RESTORE)
     assert done.returncode == 1 and "no row count for events_v2" in done.stdout
+
+
+def test_restore_test_reads_a_last_line_without_a_newline(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz",
+            changed={"events/ROWS.tsv": b"sessions_v2\t300\nschema_migrations\t1\nevents_v2\t"})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "no row count for events_v2" in done.stdout
+
+
+def test_restore_test_fails_on_an_empty_create_statement(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/events_v2.sql": b""})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "no CREATE statement for events_v2" in done.stdout
 
 
 def test_restore_test_fails_on_an_empty_rows_file(stacks_backed_up):
