@@ -841,8 +841,9 @@ yet. Setup, sending and upgrades are in its README; every campaign is Hunter's t
 ## Backups
 
 The nightly database dump goes to `F:\APEX-backups` at 3:00. After it, `apex-backup-offsite` saves
-Coolify's database and config files to F:, and sends an encrypted copy of the dump, the Coolify
-archive and the newest `.env` copy to Google Drive. `sudo apex-restore-test` proves a day restores.
+Coolify's database and config files and the Listmonk and Plausible stacks (their databases,
+Listmonk's pictures, Plausible's visits, their `.env`) to F:, and sends an encrypted copy of the
+dump, those archives and the newest `.env` copy to Google Drive. `sudo apex-restore-test` proves a day restores.
 Setup, the key and recovery: [infra/backup/README.md](infra/backup/README.md).
 
 ## Supervisor
