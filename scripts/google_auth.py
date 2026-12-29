@@ -8,7 +8,8 @@ Needs the OAuth client file (a "Desktop app" client) at ~/.config/apex/google-cl
 Saves the login to ~/.config/apex/google-token.json, readable by its owner only, and prints the
 account and the scopes granted. It never prints a token.
 
-The Google app is in Testing mode: a login lasts 7 days. Then run this script again.
+While the Google app is in Testing mode, a login lasts 7 days: then run this script again. Once
+the app is published (infra/site/README.md), a login lasts until it is revoked.
 """
 import json
 import os
@@ -72,8 +73,8 @@ def main(client_file: Path = CLIENT_FILE, token_file: Path = TOKEN_FILE) -> int:
     for scope in sorted(granted):
         print(f"  - {scope}")
     print(f"Saved to {token_file} (readable by you only).")
-    print("The Google app is in Testing mode: this login lasts 7 days. Then run "
-          "scripts/google_auth.py again.")
+    print("While the Google app is in Testing mode, this login lasts 7 days: then run "
+          "scripts/google_auth.py again. Once the app is published, it lasts until revoked.")
     return 0
 
 

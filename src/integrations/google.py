@@ -4,8 +4,9 @@ The login comes from scripts/google_auth.py, which saves it to ~/.config/apex/go
 These helpers only read: no sending, no editing. The Google client libraries are synchronous;
 call them from async code with asyncio.to_thread.
 
-The Google app is in Testing mode, so a login (its refresh token) lasts 7 days. After that
-every helper raises GoogleAuthError saying to rerun scripts/google_auth.py.
+While the Google app is in Testing mode, a login (its refresh token) lasts 7 days; once it is
+published (infra/site/README.md), until it is revoked. A login that has run out or was revoked
+makes every helper raise GoogleAuthError saying to rerun scripts/google_auth.py.
 """
 import html
 import os
@@ -31,8 +32,8 @@ CONFIG_DIR = Path.home() / ".config" / "apex"
 CLIENT_FILE = CONFIG_DIR / "google-client.json"
 TOKEN_FILE = CONFIG_DIR / "google-token.json"
 RERUN = "rerun scripts/google_auth.py"
-EXPIRED = ("the Google login has expired or was revoked (the app is in Testing mode, so a login "
-           f"lasts 7 days); {RERUN}")
+EXPIRED = ("the Google login has expired or was revoked (while the app is in Testing mode, a "
+           f"login lasts 7 days); {RERUN}")
 PAGE_SIZE = 250  # events per Calendar request
 MAX_EVENTS = 2500  # pages are followed up to this many
 MAX_EMAILS = 100
