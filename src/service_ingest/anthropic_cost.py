@@ -173,9 +173,12 @@ async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: 
         if not isinstance(answer, dict) or not isinstance(answer.get("data"), list):
             raise IngestError(f"{NAME}'s answer was not readable")
         rows.extend(answer["data"])
+        page_refreshed = iso(answer.get("data_refreshed_at"))
+        if answer["data"] and page_refreshed is None:
+            # Each page vouches for its own rows: another page's date says nothing about these
+            raise IngestError(f"{NAME} sent costs without saying how complete they are")
         # The earliest any page gives: if the date moved on while paging, an earlier page's
         # partial day must not be taken for complete
-        page_refreshed = iso(answer.get("data_refreshed_at"))
         if page_refreshed and (refreshed is None or datetime.fromisoformat(page_refreshed)
                                < datetime.fromisoformat(refreshed)):
             refreshed = page_refreshed
@@ -245,7 +248,18 @@ async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: date
             break
         until = max(until, day_to)
     gap = any(day_from > until for day_from, _ in covers)
-    result = summarize(spend, newest, run_from, until, end)
+    # The page's figures cover only the days this read replaced, ending at the newest of them: a
+    # piece it vouched for without replacing keeps stored days it doesn't hold, so counting it
+    # would show $0 where Ledger has spend
+    replaced = [r for r in replaces if r[1] <= until]
+    shown_from, shown_to = replaced[-1] if replaced else (until, until)
+    for day_from, day_to in reversed(replaced[:-1]):
+        if day_to != shown_from:
+            break
+        shown_from = day_from
+    result = summarize(spend, newest, shown_from, shown_to, end)
+    if shown_to < until or shown_from > max(start, until - timedelta(days=DAYS)):
+        result.health = "warn"  # the figures hold fewer days than they should
     notes = []
     if until < end:
         notes.append(f"Anthropic's data is complete up to {until.isoformat()}: later days are "

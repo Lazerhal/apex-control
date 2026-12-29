@@ -122,7 +122,8 @@ def split(in_use: list[tuple[uuid.UUID, float | None]]) -> Split:
 @dataclass(frozen=True)
 class Gap:
     """One thing Ledger can't know until Hunter says: shown on the Costs page as a to-do."""
-    field: str  # amount, billing, renews_on, projects, dependencies, shares, docs, status_note
+    # amount, billing, renews_on, projects, dependencies, shares, docs, status_note, model_spend
+    field: str
     text: str
     project_id: uuid.UUID | None = None
     vendor_id: uuid.UUID | None = None
@@ -160,6 +161,7 @@ class ProjectLedger:
     has_income: bool = False
     unknown: int = 0  # vendors and docs costs it has whose monthly cost isn't known
     docs_unknown: int = 0  # the docs costs among them
+    recorded: bool = False  # anything in use recorded, even at $0 (build says what counts)
     total_usd: float = 0.0  # a month, model spend scaled from the window
     net_usd: float = 0.0  # a month: income scaled from the window, less total_usd
     money: str = "nothing"
@@ -210,7 +212,8 @@ def _docs_monthly(item_monthly, services, name: str, vendor_names) -> float | No
 
 
 def build(*, projects, vendors, items_by_project, services_by_project, model_paid,
-          income_net, today: date, days: int = MONTH_DAYS) -> Register:
+          income_net, today: date, days: int = MONTH_DAYS, spend_behind: dict | None = None,
+          spend_reported: set | None = None) -> Register:
     """projects: live projects in the order to show them. vendors: every LedgerVendor, with
     .dependencies loaded. items_by_project: project id to [(cost item name, monthly or None,
     kind)] for its active cost items (src/api/routers/costs.monthly and item_kind).
@@ -220,7 +223,12 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
 
     Vendor and docs costs are a month; model spend and income are the window's. A project's
     total and net are a month: the window's model spend and income are scaled to MONTH_DAYS
-    first, so a 90-day window's income is never set against one month's costs."""
+    first, so a 90-day window's income is never set against one month's costs.
+
+    spend_behind: project id to the API cost-report targets whose history isn't complete yet
+    (src/ledger/spend.behind): that project's model spend is unknown. spend_reported: the
+    projects with a cost-report target named, which counts as something recorded."""
+    spend_behind, spend_reported = spend_behind or {}, spend_reported or set()
     per_month = MONTH_DAYS / days
     live = {p.id: p for p in projects}
     rows: list[VendorRow] = []
@@ -359,6 +367,19 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                         "docs", f"{service.name}: {p.name}'s docs give it no monthly cost: add "
                         "it as a vendor with what it costs", project_id=p.id))
         pl.model_paid_usd = round(model_paid.get(p.id, 0.0), 6)
+        if p.id in spend_behind:
+            # Its missing days would count as $0: the spend isn't known yet
+            pl.unknown += 1
+            targets = spend_behind[p.id]
+            pl.gaps.append(Gap(
+                "model_spend", f"{p.name}: " + (
+                    "its API cost report isn't complete for recent days yet: Ledger waits for "
+                    "it" if targets else "it uses the Anthropic API, but no key of it is set "
+                    "in ANTHROPIC_COST_TARGETS: its spend isn't read"), project_id=p.id))
+        # Anything in use recorded, even at $0: an in-use vendor, a docs cost item or service,
+        # paid model spend, or a cost report read for it
+        pl.recorded = (any(line.dependency.status == "in-use" for line in mine) or bool(items)
+                       or bool(services) or pl.model_paid_usd > 0 or p.id in spend_reported)
         net, any_income = income_net.get(p.id, (0.0, False))
         pl.income_net_usd, pl.has_income = round(net, 2), any_income
         pl.vendors_usd = round(pl.vendors_usd, 4)

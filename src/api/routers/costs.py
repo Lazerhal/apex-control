@@ -187,7 +187,8 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
         (plan if row.on_plan else paid)[project.id if project else None] += cost
     # The projects' own API keys, from the providers' cost reports (src/ledger/spend.py): paid,
     # with requests as runs. A report never names a failed or unpriced request
-    for row in (await db.execute(api_spend.by_model(since))).all():
+    kept = await api_spend.named_ids(db)
+    for row in (await db.execute(api_spend.by_model(since, kept))).all():
         project = live.get(row.project_id)
         if project is None:
             continue

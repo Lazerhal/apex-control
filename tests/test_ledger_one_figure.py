@@ -130,11 +130,12 @@ async def test_read_sends_the_admin_key_to_the_cost_report_and_pages():
             return httpx.Response(200, json={
                 "data": [cost_row("2026-12-27", "claude-opus-5-6", "123.450000", 3),
                          cost_row("2026-12-27", "claude-opus-5-6", "100.000000", 2)],
-                "has_more": True, "next_page": "page_2", "data_refreshed_at": None})
+                "has_more": True, "next_page": "page_2",
+                "data_refreshed_at": "2026-12-29T16:02:11Z"})
         return httpx.Response(200, json={
             "data": [cost_row("2026-12-20", "claude-haiku-5-5", "10.000000", 5)],
             "has_more": False, "next_page": None,
-            "data_refreshed_at": "2026-12-29T16:02:11Z"})
+            "data_refreshed_at": "2026-12-29T16:05:40Z"})
 
     async with mock(handler) as client:
         read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
@@ -711,6 +712,37 @@ async def test_a_cancelled_anthropic_vendor_doesnt_hold_totals(client, db, anthr
     assert "DCL" not in (await write_totals()).unknown
 
 
+async def test_a_page_of_costs_with_no_date_fails_the_read_even_if_another_has_one():
+    def handler(request):
+        if "page" not in request.url.params:
+            return httpx.Response(200, json={
+                "data": [cost_row("2026-12-27", "m", "100.0")], "has_more": True,
+                "next_page": "p2", "data_refreshed_at": None})
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        with pytest.raises(IngestError, match="how complete"):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
+
+
+async def test_the_page_shows_only_days_the_read_replaced():
+    """Pieces Oct 28 to Nov 27 (dated, replaced), Nov 27 to Dec 27 (empty, no date: vouched for
+    by the others but not replaced, so its stored days stay) and Dec 27 to 29 (dated). The
+    figures can't say $0 for days whose stored spend the read didn't hold."""
+    def handler(request):
+        start = request.url.params["starting_at"]
+        if start.startswith("2026-11-27"):
+            return httpx.Response(200, json={"data": [], "has_more": False,
+                                             "data_refreshed_at": None})
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, date(2026, 10, 28))
+    assert read.spend_covers[-1] == (date(2026, 12, 27), date(2026, 12, 29))
+    assert (date(2026, 11, 27), date(2026, 12, 27)) not in read.spend_replaces
+    assert read.status == "last 2 days" and read.health == "warn"
+
+
 async def test_the_earliest_completeness_date_across_pages_counts():
     def handler(request):
         if "page" not in request.url.params:
@@ -792,13 +824,64 @@ async def test_totals_write_a_project_whose_only_cost_is_model_spend(client, db,
                                                                      anthropic_settings):
     from src.ledger.totals import write_totals
     dcl = await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
-    anthropic_settings()
+    pid, today = uuid.UUID(dcl["id"]), datetime.now(timezone.utc).date()
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    await db.execute("insert into api_spend_days (id, project_id, source, target, day, model, "
+                     "amount_usd, requests, read_at) values (gen_random_uuid(), $1, 'anthropic', "
+                     "$2, $3, 'm', 3, 1, now())", pid, KEY_ID, today - timedelta(days=1))
+    await db.execute("insert into api_spend_reads (project_id, source, target, read_from, "
+                     "read_to, read_at) values ($1, 'anthropic', $2, '2026-01-01', $3, now())",
+                     pid, KEY_ID, today)
+    result = await write_totals()
+    assert [c.key for c in result.changed] == ["DCL"] and result.unknown == []
+
+
+async def test_spend_of_a_target_no_longer_named_stops_counting_at_once(client, db,
+                                                                        anthropic_settings):
+    """Before the next ingest run deletes its rows, or with the ingest switched off."""
+    dcl = await new_project(client, "DIY Cut List", "DCL")
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
     await db.execute("insert into api_spend_days (id, project_id, source, target, day, model, "
                      "amount_usd, requests, read_at) values (gen_random_uuid(), $1, 'anthropic', "
                      "$2, $3, 'm', 3, 1, now())", uuid.UUID(dcl["id"]), KEY_ID,
                      datetime.now(timezone.utc).date() - timedelta(days=1))
-    result = await write_totals()
-    assert [c.key for c in result.changed] == ["DCL"] and result.unknown == []
+    assert (await client.get("/api/costs")).json()["projects"][0]["model_paid_usd"] == 3
+    anthropic_settings()
+    assert (await client.get("/api/costs")).json()["projects"][0]["model_paid_usd"] == 0
+    assert (await client.get("/api/ledger")).json()["projects"][0]["model_paid_usd"] == 0
+
+
+async def test_the_register_shows_spend_not_complete_as_unknown(client, db, anthropic_settings):
+    """GET /api/ledger and the totals job go by one rule: a named key whose history isn't
+    complete leaves the project's spend unknown, with a gap that says why."""
+    await new_project(client, "DIY Cut List", "DCL")
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    (p,) = (await client.get("/api/ledger")).json()["projects"]
+    assert p["unknown"] == 1
+    gaps = (await client.get("/api/ledger")).json()["gaps"]
+    assert any(g["field"] == "model_spend" for g in gaps)
+
+
+def test_a_zero_cost_item_counts_as_recorded():
+    dcl = _project("DCL")
+    reg = _build([dcl], [], items={dcl.id: [("Domain", 0.0, "recurring")]})
+    (pl,) = reg.projects
+    assert pl.recorded and pl.total_usd == 0
+
+
+def test_a_stored_nan_figure_is_written_over():
+    from src.ledger.totals import _number
+    assert _number("NaN") is None and _number(float("inf")) is None and _number("6.5") == 6.5
+
+
+async def test_a_cancelling_anthropic_vendor_with_no_key_named_holds_totals(client, db,
+                                                                            anthropic_settings):
+    from src.ledger.totals import write_totals
+    await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
+    await add_vendor(client, name="Anthropic API", billing="per-use", amount_usd=0,
+                     status="cancelling", projects=[{"project": "DCL"}])
+    anthropic_settings()
+    assert "DCL" in (await write_totals()).unknown
 
 
 async def test_a_status_note_close_to_the_checks_is_left_alone(client, db):

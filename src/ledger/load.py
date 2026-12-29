@@ -52,8 +52,13 @@ async def load_register(db: AsyncSession, now: datetime, days: int) -> Register:
     model_paid = defaultdict(float)
     for pid, cost in paid_rows:
         model_paid[pid] += amount(cost) or 0.0
-    # What the projects' own keys cost, from the providers' cost reports
-    for pid, cost in (await db.execute(spend.by_project(since))).all():
+    # What the projects' own keys cost, from the providers' cost reports: only the targets named
+    # now, and a project whose report history isn't complete (or isn't read at all) is unknown,
+    # since its missing days would count as $0. Checked before the spend is read, so an ingest
+    # committing in between can only make this stricter
+    kept = await spend.named_ids(db)
+    spend_behind = await spend.behind(db, now, kept=kept)
+    for pid, cost in (await db.execute(spend.by_project(since, kept))).all():
         model_paid[pid] += amount(cost) or 0.0
 
     income_rows = (await db.execute(
@@ -66,4 +71,5 @@ async def load_register(db: AsyncSession, now: datetime, days: int) -> Register:
 
     return build(projects=projects, vendors=vendors, items_by_project=items_by_project,
                  services_by_project=services_by_project, model_paid=dict(model_paid),
-                 income_net=income_net, today=now.date(), days=days)
+                 income_net=income_net, today=now.date(), days=days,
+                 spend_behind=spend_behind, spend_reported={pid for pid, _, _ in kept})
