@@ -54,9 +54,17 @@ def figures(pl: ProjectLedger) -> dict[str, float]:
                    if line.dependency.status == "in-use" and line.vendor.billing == "per-use")
     variable += pl.total_usd - pl.vendors_usd - pl.docs_usd  # model spend, a month
     total = round(pl.total_usd, 2)
-    variable = round(max(variable, 0.0), 2)
+    # Never more than the total: rounding apart could make the fixed part -0.01
+    variable = min(round(max(variable, 0.0), 2), max(total, 0.0))
     return {"monthly_fixed_usd": round(total - variable, 2), "monthly_variable_usd": variable,
             "monthly_total_estimate_usd": total, "annual_total_estimate_usd": round(total * 12, 2)}
+
+
+def _recorded(pl: ProjectLedger) -> bool:
+    """Whether the register has anything in use for the project: an in-use vendor, a docs cost
+    or paid model spend. Only planned vendors, or nothing at all, is no figure."""
+    return (any(line.dependency.status == "in-use" for line in pl.dependencies)
+            or bool(pl.docs_usd) or bool(pl.docs_named) or bool(pl.model_paid_usd))
 
 
 def _number(value) -> float | None:
@@ -71,20 +79,22 @@ async def write_totals(session_factory=AsyncSessionLocal, now: datetime | None =
     now = now or datetime.now(timezone.utc)
     result = Result()
     async with session_factory() as db:
-        register = await load_register(db, now, MONTH_DAYS)
-        # Projects with an API key whose cost history isn't complete yet: missing days would
-        # count as $0
+        # Projects whose API spend history isn't complete (missing days would count as $0), or
+        # isn't read at all. Before the register: an ingest committing in between then only
+        # makes this check stricter than the register, never looser
         short = await spend.behind(db, now)
+        register = await load_register(db, now, MONTH_DAYS)
         for pl in register.projects:
             project = pl.project
             name = project.key or project.apex_id
-            # A cost unknown, spend history not complete, or nothing recorded at all (no vendor,
-            # cost item or service: a "dependencies" gap, and no paid model spend either) is no
-            # figure: the docs stay as they are
-            if pl.unknown or project.id in short or (
-                    any(g.field == "dependencies" for g in pl.gaps) and not pl.model_paid_usd):
+            # A cost unknown, spend history not complete, or nothing in use recorded (no in-use
+            # vendor, docs cost or paid model spend) is no figure: the docs stay as they are
+            if pl.unknown or project.id in short or not _recorded(pl):
                 result.unknown.append(name)
                 continue
+            # Its row afresh and locked, so a docs edit made since the register was read isn't
+            # written over
+            await db.refresh(project, with_for_update=True)
             store = await Store(db, project).load()
             if SECTION not in store.data:
                 continue

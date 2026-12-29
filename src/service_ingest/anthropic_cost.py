@@ -37,6 +37,9 @@ BACKFILL_DAYS = 365
 FIRST_DAY = date(2026, 1, 1)
 PAGE_ROWS = 1000
 MAX_PAGES = 10
+# Data lands within 24 hours and is read every 6, so complete days normally reach today or
+# yesterday. Stopping further back than this needs a look (the feed warns; Ledger's totals wait)
+LAG_DAYS = 2
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,8 @@ async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: date
     if until < end:
         notes.append(f"Anthropic's data is complete up to {until.isoformat()}: later days are "
                      "read again once they are.")
+    if until < end - timedelta(days=LAG_DAYS):
+        result.health = "warn"  # the figures stop days ago
     if gap:
         result.health = "warn"
         notes.append(f"Anthropic didn't vouch for some days after {until.isoformat()}, so the "

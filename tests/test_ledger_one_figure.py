@@ -641,22 +641,53 @@ async def test_what_a_run_added_and_was_taken_out_since_isnt_added_again(client,
     from src.ledger.dashboard_fixes import run as fixes
     await _as_the_check_found_it(client, db)
     first = await fixes(apply=True)
-    assert "vendor:geargamedaily.com domain" in first.added
-    assert "item:GGD:Railway" in first.added
+    assert "vendor:geargamedaily.com domain" in first.done
+    assert "item:GGD:Railway" in first.done
     # Hunter takes two of the additions out; the follow-up run leaves them out
     await db.execute("delete from ledger_vendors where name = 'geargamedaily.com domain'")
     await db.execute("delete from cost_items where name = 'Railway'")
     again = await fixes(apply=True)
-    assert again.changes == [] and again.added == []
+    assert again.changes == []
     assert sorted(again.problems) == [
-        "GGD docs: Railway was added by an earlier run and removed since: left out",
-        "Ledger: geargamedaily.com domain was added by an earlier run and removed since: "
+        "GGD docs: Railway was there at an earlier run and removed since: left out",
+        "Ledger: geargamedaily.com domain was there at an earlier run and removed since: "
         "left out"]
     assert await db.fetchval("select count(*) from ledger_vendors where name = "
                              "'geargamedaily.com domain'") == 0
-    # The record of what it added is kept with the changes, in the same transaction
+    # The record is kept with the changes, in the same transaction, and only when it's new
     assert await db.fetchval("select count(*) from events where kind = "
                              "'ledger.dashboard_fixes.applied'") == 1
+
+
+async def test_a_fix_changed_back_since_an_earlier_run_isnt_redone(client, db):
+    from src.ledger.dashboard_fixes import run as fixes
+    await _as_the_check_found_it(client, db)
+    await fixes(apply=True)
+    # Hunter reopens a task and sets Plausible back to planned
+    await db.execute("update tasks set status = 'open', completed_at = null where title = "
+                     "'Add PostHog product analytics'")
+    await db.execute("update ledger_vendors set status = 'planned' where name = 'Plausible'")
+    again = await fixes(apply=True)
+    assert again.changes == []
+    assert sorted(again.problems) == [
+        "DCL: \"Add PostHog product analytics\": done by an earlier run and changed back "
+        "since: left as it is",
+        "Ledger: Plausible: done by an earlier run and changed back since: left as it is"]
+    assert await db.fetchval("select status from tasks where title = "
+                             "'Add PostHog product analytics'") == "open"
+
+
+async def test_a_vendor_already_there_at_the_first_run_isnt_added_back(client, db):
+    from src.ledger.dashboard_fixes import run as fixes
+    await _as_the_check_found_it(client, db)
+    await add_vendor(client, name="geargamedaily.com domain", category="domain",
+                     billing="fixed-annual", amount_usd=11.48, projects=[{"project": "GGD"}])
+    first = await fixes(apply=True)
+    assert "Ledger: geargamedaily.com domain is there" in first.skipped
+    await db.execute("delete from ledger_vendors where name = 'geargamedaily.com domain'")
+    again = await fixes(apply=True)
+    assert again.changes == [] and any("geargamedaily.com domain was there" in p
+                                       for p in again.problems)
 
 
 async def test_totals_wait_for_complete_spend_history(client, db, anthropic_settings):
@@ -676,6 +707,35 @@ async def test_totals_wait_for_complete_spend_history(client, db, anthropic_sett
     assert "DCL" in (await write_totals()).unknown
     await db.execute(stored, pid, KEY_ID, today)
     assert [c.key for c in (await write_totals()).changed] == ["DCL"]
+
+
+async def test_totals_wait_when_the_reported_vendor_has_no_key_named(client, db,
+                                                                     anthropic_settings):
+    """The Anthropic API vendor's spend comes from the cost report, so with no key named for
+    the project its $0 says nothing: the total waits."""
+    from src.ledger.totals import write_totals
+    await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
+    await add_vendor(client, name="Anthropic API", billing="per-use", amount_usd=0,
+                     projects=[{"project": "DCL"}])
+    anthropic_settings()
+    assert "DCL" in (await write_totals()).unknown
+
+
+async def test_totals_leave_a_project_with_only_planned_vendors_alone(client, db):
+    from src.ledger.totals import write_totals
+    await new_project(client, "VoltForge", "VLF", monthly_cost_usd=9)
+    await add_vendor(client, name="Etsy", billing="fixed-monthly", amount_usd=0,
+                     status="planned", projects=[{"project": "VLF", "status": "planned"}])
+    result = await write_totals()
+    assert result.unknown == ["VLF"] and result.changed == []
+
+
+def test_the_fixed_part_is_never_below_zero():
+    from src.ledger.totals import figures
+    vendors = [SimpleNamespace(monthly_usd=0.006, vendor=SimpleNamespace(billing="per-use"),
+                               dependency=SimpleNamespace(status="in-use"))]
+    pl = SimpleNamespace(dependencies=vendors, vendors_usd=0.006, docs_usd=0.0, total_usd=0.004)
+    assert figures(pl)["monthly_fixed_usd"] >= 0
 
 
 async def test_totals_write_a_project_whose_only_cost_is_model_spend(client, db,
@@ -798,6 +858,8 @@ async def test_a_piece_with_no_date_past_the_data_is_not_counted_complete():
     assert max(to for _, to in read.spend_covers) == date(2026, 11, 27)
     assert max(to for _, to in read.spend_replaces) == date(2026, 11, 27)
     assert read.status == "30 days to Nov 26"
+    # The figures stop a month ago: the feed asks for a look
+    assert read.health == "warn"
 
 
 @pytest.mark.parametrize("known, covers, expected", [

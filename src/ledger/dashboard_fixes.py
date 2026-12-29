@@ -34,7 +34,7 @@ from src.ledger import spend
 from src.scribe.store import Store
 
 TODAY = "Dec 29, 2026"
-# The event each run with --apply leaves, with what it added
+# The event each run with --apply leaves, with the fixes it found done or made
 APPLIED = "ledger.dashboard_fixes.applied"
 
 APEX_STATUS = (
@@ -125,7 +125,19 @@ class Result:
     skipped: list[str] = field(default_factory=list)  # already done
     problems: list[str] = field(default_factory=list)  # not as the check found it: left alone
     notes: list[str] = field(default_factory=list)  # what is still to do after this run
-    added: list[str] = field(default_factory=list)  # vendor:NAME and item:KEY:NAME it adds
+    # Each fix this run found done or made, by a key such as vendor:NAME or task:KEY:TITLE.
+    # An applying run records them, and later runs leave alone any of them changed back since
+    done: list[str] = field(default_factory=list)
+    before: set = field(default_factory=set)  # the keys earlier applying runs recorded
+
+    def again(self, key: str, label: str) -> bool:
+        """True, and a problem listed, when an earlier run made or found this fix and it has
+        been changed back since: that is someone's edit, so it is left alone."""
+        if key in self.before:
+            self.problems.append(f"{label}: done by an earlier run and changed back since: "
+                                 "left as it is")
+            return True
+        return False
 
 
 def _same(a, b) -> bool:
@@ -158,25 +170,33 @@ async def _now_live(db, projects: dict, result: Result) -> None:
         if vendor is None:
             result.problems.append(f"Ledger has no vendor {name}")
             continue
+        mark = f"live:{name}"
         if vendor.status == "active":
             result.skipped.append(f"Ledger: {vendor.name} is active")
-        elif vendor.status == "planned":
+            result.done.append(mark)
+        elif vendor.status == "planned" and not result.again(mark, f"Ledger: {vendor.name}"):
             vendor.status = "active"
             result.changes.append(f"Ledger: {vendor.name} planned → active")
+            result.done.append(mark)
         else:
-            result.problems.append(f"Ledger: {vendor.name} is {vendor.status}, not planned")
+            if vendor.status != "planned":
+                result.problems.append(f"Ledger: {vendor.name} is {vendor.status}, not planned")
             continue  # its uses stay as they are too
         for key in keys:
             project = projects.get(key)
             dep = next((d for d in vendor.dependencies
                         if project is not None and d.project_id == project.id), None)
+            mark = f"live:{name}:{key}"
             if dep is None:
                 result.problems.append(f"Ledger: {vendor.name} has no use by {key}")
             elif dep.status == "in-use":
                 result.skipped.append(f"Ledger: {vendor.name} for {key} is in use")
+                result.done.append(mark)
             elif dep.status == "planned":
-                dep.status = "in-use"
-                result.changes.append(f"Ledger: {vendor.name} for {key} planned → in use")
+                if not result.again(mark, f"Ledger: {vendor.name} for {key}"):
+                    dep.status = "in-use"
+                    result.changes.append(f"Ledger: {vendor.name} for {key} planned → in use")
+                    result.done.append(mark)
             else:
                 result.problems.append(f"Ledger: {vendor.name} for {key} is {dep.status}, "
                                        "not planned")
@@ -188,8 +208,12 @@ async def _domain(db, result: Result) -> None:
         result.problems.append(f"Ledger has no vendor {DOMAIN}")
     elif domain.billing == "fixed-annual" and _same(domain.amount_usd, DOMAIN_AMOUNT):
         result.skipped.append(f"Ledger: {DOMAIN} is $13.18 a year")
+        result.done.append("domain")
     elif domain.billing in ("fixed-annual", None) and any(
             _same(domain.amount_usd, was) for was in DOMAIN_WAS):
+        if result.again("domain", f"Ledger: {DOMAIN}"):
+            return
+        result.done.append("domain")
         was = f"{domain.billing or 'no billing'}, {_usd(domain.amount_usd)}"
         domain.billing, domain.amount_usd = "fixed-annual", DOMAIN_AMOUNT
         domain.notes = ((domain.notes or "").rstrip() + f" Hunter, {TODAY}: $13.18 a year.").strip()
@@ -199,7 +223,7 @@ async def _domain(db, result: Result) -> None:
                                f"{_usd(domain.amount_usd)}, not what the check found")
 
 
-async def _new_vendors(db, projects: dict, result: Result, now: datetime, before: set) -> None:
+async def _new_vendors(db, projects: dict, result: Result, now: datetime) -> None:
     for new in NEW_VENDORS:
         project = projects.get(new.project)
         amount = new.amount_usd
@@ -215,9 +239,12 @@ async def _new_vendors(db, projects: dict, result: Result, now: datetime, before
                                        f"would add it ({new.billing}, in use by {new.project})")
             elif _same(vendor.amount_usd, amount):
                 result.skipped.append(f"Ledger: {vendor.name} is there")
+                result.done.append(f"vendor:{new.name}")
                 if amount is None:
                     result.notes.append(_waiting(new))
             elif new.name == ANTHROPIC and vendor.amount_usd is None and amount is not None:
+                # The one fix a later run is meant for: not held back by the record
+                result.done.append(f"vendor:{new.name}")
                 vendor.amount_usd = Decimal(amount)
                 result.changes.append(f"Ledger: {vendor.name} unknown → $0 (the cost report "
                                       "has been read)")
@@ -228,12 +255,12 @@ async def _new_vendors(db, projects: dict, result: Result, now: datetime, before
         if project is None:
             result.problems.append(f"No live project {new.project} for {new.name}")
             continue
-        if f"vendor:{new.name}" in before:
-            # An earlier run added it, so someone has taken it out since: theirs to put back
-            result.problems.append(f"Ledger: {new.name} was added by an earlier run and "
+        if f"vendor:{new.name}" in result.before:
+            # An earlier run added or found it, so someone has taken it out since
+            result.problems.append(f"Ledger: {new.name} was there at an earlier run and "
                                    "removed since: left out")
             continue
-        result.added.append(f"vendor:{new.name}")
+        result.done.append(f"vendor:{new.name}")
         vendor = LedgerVendor(name=new.name, category=new.category, billing=new.billing,
                               amount_usd=None if amount is None else Decimal(amount),
                               status="active", notes=new.notes, source="hunter")
@@ -260,15 +287,17 @@ async def _status_note(db, projects: dict, result: Result) -> None:
         result.problems.append("No live project APX")
     elif note == APEX_STATUS:
         result.skipped.append("APX: status note is current")
-    elif note == APEX_STATUS_WAS:
+        result.done.append("status")
+    elif note == APEX_STATUS_WAS and not result.again("status", "APX: status note"):
+        result.done.append("status")
         store = await Store(db, apex).load()
         await store.set_field("project-summary", "status_note", APEX_STATUS)
         result.changes.append("APX: status note → Stages 1 and 2 complete, Stage 4 under way")
-    else:
+    elif note != APEX_STATUS_WAS:
         result.problems.append("APX: the status note has changed since the check: left as it is")
 
 
-async def _cost_items(db, projects: dict, result: Result, before: set) -> None:
+async def _cost_items(db, projects: dict, result: Result) -> None:
     for key, items in COST_ITEMS.items():
         project = projects.get(key)
         if project is None:
@@ -281,22 +310,27 @@ async def _cost_items(db, projects: dict, result: Result, before: set) -> None:
                           if (row.get("name") or "").strip().lower() == item.name.lower()), None)
             values = {"type": item.type, "amount_usd": item.amount, "notes": item.notes}
             row = rows[index] if index is not None else None
+            mark = f"item:{key}:{item.name}"
             if row is None and item.was:
                 # The check found it, so someone has taken it out since: theirs to put back
                 result.problems.append(f"{key} docs: {item.name} has been removed since the "
                                        "check: left out")
-            elif row is None and f"item:{key}:{item.name}" in before:
-                result.problems.append(f"{key} docs: {item.name} was added by an earlier run "
+            elif row is None and mark in result.before:
+                result.problems.append(f"{key} docs: {item.name} was there at an earlier run "
                                        "and removed since: left out")
             elif row is None:
-                result.added.append(f"item:{key}:{item.name}")
+                result.done.append(mark)
                 await store.add_row("costs", {"name": item.name, **values})
                 result.changes.append(f"{key} docs: added cost item {item.name} "
                                       f"({item.type}, ${item.amount})")
             elif row.get("type") == item.type and _same(row.get("amount_usd"), item.amount):
                 result.skipped.append(f"{key} docs: {item.name} is {item.type}, ${item.amount}")
+                result.done.append(mark)
             elif item.was and row.get("type") == item.was[0] \
                     and _same(row.get("amount_usd"), item.was[1]):
+                if result.again(mark, f"{key} docs: {item.name}"):
+                    continue
+                result.done.append(mark)
                 store.change_row("costs", index, values)
                 result.changes.append(f"{key} docs: {item.name} ({item.was[0]}, "
                                       f"${item.was[1]}) → {item.type}, ${item.amount}")
@@ -310,11 +344,15 @@ async def _services(db, projects: dict, result: Result) -> None:
         service = await _service(db, projects, key, name, result)
         if service is None:
             continue
+        mark = f"service:{key}:{name}"
         if _same(service.monthly_cost_usd, monthly):
             result.skipped.append(f"{key} docs: service {name} is ${monthly} a month")
+            result.done.append(mark)
         elif _same(service.monthly_cost_usd, was):
-            result.changes.append(f"{key} docs: service {name} ${was} → ${monthly} a month")
-            service.monthly_cost_usd = Decimal(str(monthly))
+            if not result.again(mark, f"{key} docs: service {name}"):
+                result.changes.append(f"{key} docs: service {name} ${was} → ${monthly} a month")
+                service.monthly_cost_usd = Decimal(str(monthly))
+                result.done.append(mark)
         else:
             result.problems.append(f"{key} docs: service {name} is "
                                    f"{_usd(service.monthly_cost_usd)} a month, not ${was}")
@@ -322,11 +360,15 @@ async def _services(db, projects: dict, result: Result) -> None:
         service = await _service(db, projects, key, name, result)
         if service is None:
             continue
+        mark = f"planned:{key}:{name}"
         if service.status == "planned":
             result.skipped.append(f"{key} docs: service {name} is planned")
+            result.done.append(mark)
         elif service.status in (None, "active"):
-            result.changes.append(f"{key} docs: service {name} active → planned")
-            service.status = "planned"
+            if not result.again(mark, f"{key} docs: service {name}"):
+                result.changes.append(f"{key} docs: service {name} active → planned")
+                service.status = "planned"
+                result.done.append(mark)
         else:
             result.problems.append(f"{key} docs: service {name} is {service.status}")
 
@@ -349,12 +391,15 @@ async def _tasks(db, projects: dict, result: Result, now: datetime) -> None:
         if len(found) != 1:
             result.problems.append(f"{key}: {len(found)} tasks titled \"{title}\", not one")
             continue
-        task = found[0]
+        task, mark = found[0], f"task:{key}:{title}"
         if task.status == "done":
             result.skipped.append(f"{key}: \"{title}\" is done")
+            result.done.append(mark)
         elif task.status in OPEN_STATUSES:
-            result.changes.append(f"{key}: \"{title}\" {task.status or 'open'} → done")
-            task.status, task.completed_at = "done", now
+            if not result.again(mark, f"{key}: \"{title}\""):
+                result.changes.append(f"{key}: \"{title}\" {task.status or 'open'} → done")
+                task.status, task.completed_at = "done", now
+                result.done.append(mark)
         else:
             result.problems.append(f"{key}: \"{title}\" is {task.status}: left as it is")
 
@@ -366,19 +411,19 @@ async def run(apply: bool = False, session_factory=AsyncSessionLocal,
     async with session_factory() as db:
         projects = {p.key: p for p in await db.scalars(
             select(Project).where(Project.deleted_at.is_(None), Project.key.is_not(None)))}
-        before = await _added_before(db)
+        result.before = await _done_before(db)
         await _now_live(db, projects, result)
         await _domain(db, result)
-        await _new_vendors(db, projects, result, now, before)
+        await _new_vendors(db, projects, result, now)
         await _status_note(db, projects, result)
-        await _cost_items(db, projects, result, before)
+        await _cost_items(db, projects, result)
         await _services(db, projects, result)
         await _tasks(db, projects, result, now)
-        if apply and result.changes:
-            # With the changes, in one transaction: what it added, so a later run never adds
-            # back something taken out since
+        if apply and set(result.done) - result.before:
+            # With the changes, in one transaction: each fix found done or made, so a later run
+            # never redoes one that has been changed back or taken out since
             db.add(Event(kind=APPLIED, source="cli", module="ledger",
-                         payload={"changes": len(result.changes), "added": result.added}))
+                         payload={"changes": len(result.changes), "done": result.done}))
         if apply:
             await db.commit()
         else:
@@ -386,7 +431,7 @@ async def run(apply: bool = False, session_factory=AsyncSessionLocal,
     return result
 
 
-async def _added_before(db) -> set[str]:
-    """What earlier runs with --apply added (vendor:NAME, item:KEY:NAME)."""
+async def _done_before(db) -> set[str]:
+    """The fixes earlier runs with --apply found done or made."""
     payloads = await db.scalars(select(Event.payload).where(Event.kind == APPLIED))
-    return {a for p in payloads for a in ((p or {}).get("added") or []) if isinstance(a, str)}
+    return {a for p in payloads for a in ((p or {}).get("done") or []) if isinstance(a, str)}

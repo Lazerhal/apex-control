@@ -10,12 +10,16 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from src.config import get_settings
-from src.db.models import ApiSpendDay, ApiSpendRead, Project
+from src.db.models import (ApiSpendDay, ApiSpendRead, LedgerDependency, LedgerVendor,
+                           Project)
+from src.service_ingest.anthropic_cost import LAG_DAYS
 from src.service_ingest.targets import pairs
 
-# Anthropic's data lands within 24 hours and is read every 6, so a target's complete history
-# normally reaches today or yesterday. Further back than this and it is behind
-BEHIND_DAYS = 2
+# A target's complete history normally reaches today or yesterday. Further back than this and
+# it is behind
+BEHIND_DAYS = LAG_DAYS
+# The register's vendor whose spend comes from Anthropic's cost report, not from its amount
+REPORTED_VENDOR = "anthropic api"
 
 
 def by_model(since: datetime):
@@ -44,17 +48,23 @@ def named(settings=None) -> list[tuple[str, str]]:
 async def behind(db, now: datetime, settings=None) -> dict:
     """{project_id: [targets]} for each target ANTHROPIC_COST_TARGETS names whose stored history
     isn't complete up to recent days: never read well, newly added, or its reads failing. Its
-    missing days would count as $0, so the project's spend isn't known yet."""
+    missing days would count as $0, so the project's spend isn't known yet. A project that uses
+    the register's Anthropic API vendor (whose spend comes from the report) with no target named
+    is in it too, with no targets: its spend isn't read at all."""
     targets = named(settings)
-    if not targets:
-        return {}
+    users = set(await db.scalars(
+        select(LedgerDependency.project_id).join(LedgerVendor)
+        .where(func.lower(LedgerVendor.name) == REPORTED_VENDOR,
+               LedgerDependency.status == "in-use")))
     projects = dict((await db.execute(select(Project.key, Project.id).where(
-        Project.deleted_at.is_(None), Project.key.in_({k for k, _ in targets})))).all())
+        Project.deleted_at.is_(None), Project.key.is_not(None)))).all())
+    found: dict = {pid: [] for pid in users - {projects.get(k) for k, _ in targets}}
+    if not targets:
+        return found
     reads = {(pid, target): read_to for pid, target, read_to in (await db.execute(
         select(ApiSpendRead.project_id, ApiSpendRead.target, ApiSpendRead.read_to)
         .where(ApiSpendRead.source == "anthropic"))).all()}
     due = now.astimezone(timezone.utc).date() - timedelta(days=BEHIND_DAYS)
-    found: dict = {}
     for key, target in targets:
         pid = projects.get(key)
         if pid is None:

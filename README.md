@@ -683,12 +683,12 @@ only over the value the check found, so a second run changes nothing and an edit
 never undone: anything else is listed and left alone. The Anthropic API vendor's amount stays
 unknown (so DCL's total waits) until Anthropic's cost report has stored complete days for every
 target named for DCL; run `fixes --apply` again after that and it sets the amount to 0, the
-spend coming from the report. Each `--apply` run records what it added, in the same
-transaction, so a later run never adds back a vendor or cost item taken out since (it lists
-it instead). The totals job also leaves alone a project with nothing recorded at all (no
-vendor, cost item, service or paid model spend), and one with a key in `ANTHROPIC_COST_TARGETS`
+spend coming from the report. Each `--apply` run records, in the same transaction, every fix it
+found done or made, so a later run never redoes one that was changed back or taken out since
+(it lists it instead); the Anthropic API amount is the one fix a later run is for. The totals job also leaves alone a project with nothing in use recorded (no
+in-use vendor, docs cost or paid model spend), one with a key in `ANTHROPIC_COST_TARGETS`
 whose cost history isn't complete up to the last two days, since its missing days would count
-as $0.
+as $0, and one that uses the Anthropic API vendor with no key named at all.
 
 ## Claude Code tokens (Ledger)
 
