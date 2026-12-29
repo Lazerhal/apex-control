@@ -1,0 +1,369 @@
+"""The Listmonk setup in infra/listmonk: what must stay true about it, its page (which ports let
+what through) and its mail forwarder."""
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+import yaml
+
+FOLDER = Path(__file__).resolve().parent.parent / "infra" / "listmonk"
+COMPOSE = yaml.safe_load((FOLDER / "docker-compose.yml").read_text())
+SERVICES = COMPOSE["services"]
+CLOSED = {"internal": True,
+          "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}}
+LISTMONK_IMAGE = re.compile(r"listmonk/listmonk@sha256:[0-9a-f]{64}")
+
+
+def test_only_reachable_from_this_machine():
+    ports = {name: service["ports"] for name, service in SERVICES.items() if "ports" in service}
+    assert ports == {"page": ["127.0.0.1:8140:8000", "127.0.0.1:8141:8001"]}
+    for name, service in SERVICES.items():
+        assert not {"privileged", "pid", "extra_hosts"} & service.keys(), name
+        if name == "uploads":
+            continue
+        assert not {"network_mode", "cap_add"} & service.keys(), name
+
+
+def test_only_page_and_mail_could_reach_the_internet():
+    networks = {name: set(service.get("networks", [])) for name, service in SERVICES.items()}
+    assert networks == {"listmonk": {"data", "page", "mail"}, "db": {"data"},
+                        "page": {"edge", "page"}, "mail": {"out", "mail"}, "uploads": set()}
+    assert SERVICES["uploads"]["network_mode"] == "none"
+    for closed in ("page", "data", "mail"):
+        assert COMPOSE["networks"][closed] == CLOSED, closed
+    # On Listmonk's network, mail answers to the mail server's own name
+    assert SERVICES["mail"]["networks"]["mail"]["aliases"] == [
+        "${SMTP_HOST:?set it in infra/listmonk/.env}"]
+    assert SERVICES["mail"]["environment"]["SMTP_HOST"] == "${SMTP_HOST:?set it in infra/listmonk/.env}"
+
+
+def test_containers_are_pinned_and_limited():
+    for name, service in SERVICES.items():
+        assert re.fullmatch(r"[a-z./-]+@sha256:[0-9a-f]{64}", service["image"]), name
+        assert service["cap_drop"] == ["ALL"], name
+        assert service["security_opt"] == ["no-new-privileges:true"], name
+        assert service["mem_limit"], name
+        assert service["pids_limit"], name
+        assert re.fullmatch(r"\d+:\d+", service["user"]), name
+    assert LISTMONK_IMAGE.fullmatch(SERVICES["listmonk"]["image"])
+    assert SERVICES["uploads"]["image"] == SERVICES["listmonk"]["image"]
+    assert SERVICES["listmonk"]["user"] == "65534:65534"
+    # The one container that runs as root may only change a file's owner, once
+    assert SERVICES["uploads"]["cap_add"] == ["CHOWN"]
+    assert SERVICES["uploads"]["entrypoint"] == ["chown", "65534:65534", "/listmonk/uploads"]
+    assert SERVICES["uploads"]["restart"] == "no"
+    assert SERVICES["page"]["read_only"] and SERVICES["mail"]["read_only"]
+
+
+def test_listmonk_reads_only_its_settings_here_and_sets_itself_up():
+    service = SERVICES["listmonk"]
+    start = service["entrypoint"][-1]
+    assert service["entrypoint"][:2] == ["sh", "-c"]
+    assert "--install --idempotent --yes --config ''" in start
+    assert "--upgrade --yes --config ''" in start
+    assert start.endswith("exec ./listmonk --config ''")
+    assert service["environment"]["LISTMONK_app__address"] == "0.0.0.0:9000"
+
+
+def test_no_secrets_in_the_files():
+    for service in SERVICES.values():
+        for name, value in service.get("environment", {}).items():
+            if re.search(r"SECRET|PASSWORD|KEY", name):
+                if name == "LISTMONK_ADMIN_PASSWORD":
+                    # Read only on the first start, then taken out of .env (README step 3)
+                    assert value == "${LISTMONK_ADMIN_PASSWORD:-}"
+                else:
+                    assert re.fullmatch(r"\$\{\w+:\?[^}]*\}", value), name
+
+
+def test_env_files_are_not_committed():
+    ignored = subprocess.run(["git", "check-ignore", "-q", str(FOLDER / ".env")],
+                             cwd=FOLDER, capture_output=True)
+    if ignored.returncode == 128:
+        pytest.skip("not a git checkout")
+    assert ignored.returncode == 0
+
+
+# ── The page ──────────────────────────────────────────────────────
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_for(port):
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    pytest.fail(f"nothing listens on {port}")
+
+
+def run_node(tmp_path, name, script, env=None):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    (tmp_path / name).write_text(script)
+    return subprocess.Popen([node, str(tmp_path / name)], env=env, stderr=subprocess.PIPE)
+
+
+class Listmonk(BaseHTTPRequestHandler):
+    """Stands in for Listmonk: answers every request and notes what it got."""
+    seen: list
+
+    def read_body(self):
+        if self.headers.get("transfer-encoding", "").lower() != "chunked":
+            return self.rfile.read(int(self.headers.get("content-length") or 0))
+        body = b""
+        while size := int(self.rfile.readline().split(b";")[0], 16):
+            body += self.rfile.read(size)
+            self.rfile.readline()
+        self.rfile.readline()
+        return body
+
+    def answer(self):
+        body = self.read_body()
+        self.seen.append((self.command, self.path, dict(self.headers), len(body)))
+        reply = b"from listmonk"
+        self.send_response(200)
+        self.send_header("content-length", str(len(reply)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(reply)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = answer
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def running_page(tmp_path_factory):
+    """proxy.mjs, pointed at a stand-in Listmonk and at test ports. One for all the tests here."""
+    tmp_path = tmp_path_factory.mktemp("page")
+    seen = []
+    handler = type("Seen", (Listmonk,), {"seen": seen})
+    listmonk = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=listmonk.serve_forever, daemon=True).start()
+    public, admin = free_port(), free_port()
+    script = (FOLDER / "page" / "proxy.mjs").read_text()
+    for old, new in (('{ host: "listmonk", port: 9000 }',
+                      f'{{ host: "127.0.0.1", port: {listmonk.server_address[1]} }}'),
+                     ('open.listen(8000, "0.0.0.0")', f'open.listen({public}, "127.0.0.1")'),
+                     ('admin.listen(8001, "0.0.0.0")', f'admin.listen({admin}, "127.0.0.1")')):
+        assert old in script
+        script = script.replace(old, new)
+    proxy = run_node(tmp_path, "proxy.mjs", script)
+    try:
+        wait_for(public)
+        wait_for(admin)
+        yield public, admin, seen
+    finally:
+        proxy.kill()
+        proxy.wait()
+        listmonk.shutdown()
+
+
+@pytest.fixture
+def page(running_page):
+    """The running page, with what Listmonk saw so far forgotten."""
+    running_page[2].clear()
+    return running_page
+
+
+def ask(port, method, target, headers=(), body=b""):
+    """One raw request, so a path goes out exactly as written."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as caller:
+        lines = [f"{method} {target} HTTP/1.1", "Host: lists.lazerhal.dev", "Connection: close",
+                 f"Content-Length: {len(body)}", *headers]
+        caller.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+        reply = b""
+        while chunk := caller.recv(65536):
+            reply += chunk
+    return int(reply.split(b" ", 2)[1])
+
+
+SUBSCRIBER_PAGES = [
+    ("GET", "/"), ("GET", "/health"), ("GET", "/robots.txt"),
+    ("GET", "/subscription/form"), ("POST", "/subscription/form"),
+    ("GET", "/subscription/optin/0b3f2a8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b?l=x"),
+    ("POST", "/subscription/0b3f2a8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f"),
+    ("GET", "/link/a/b/c"), ("GET", "/campaign/a/b/px.png"),
+    ("GET", "/archive"), ("GET", "/archive/latest"), ("GET", "/archive.xml"),
+    ("GET", "/public/static/style.css"), ("GET", "/public/custom.css"),
+    ("GET", "/api/public/lists"), ("POST", "/api/public/subscription"),
+    ("GET", "/api/public/captcha/altcha"), ("GET", "/uploads/logo%20big.png"),
+    ("HEAD", "/health"), ("OPTIONS", "/api/public/subscription"),
+]
+
+REFUSED = [
+    ("GET", "/admin"), ("GET", "/admin/"), ("GET", "/admin/login"), ("POST", "/admin/login"),
+    ("GET", "/admin/static/main.js"), ("GET", "/api/settings"), ("GET", "/api/health"),
+    ("POST", "/api/tx"), ("POST", "/api/mcp"), ("GET", "/api/subscribers/export"),
+    ("POST", "/webhooks/service/ses"), ("GET", "/auth/oidc"),
+    ("GET", "//admin"), ("GET", "/subscription/../admin"), ("GET", "/subscription/./x"),
+    ("GET", "/subscription/%2e%2e/admin"), ("GET", "/subscription/x%2f..%2f..%2fadmin"),
+    ("GET", "/subscription/%252e%252e/admin"), ("GET", "/subscription\\..\\admin"),
+    ("GET", "/%61dmin"), ("GET", "/subscription//admin"), ("GET", "/subscriptionx"),
+    ("GET", "/api/publicx"), ("GET", "/uploads"), ("GET", "/subscription/%zz"),
+    ("GET", "http://lists.lazerhal.dev/admin"), ("PUT", "/api/public/subscription"),
+    ("DELETE", "/subscription/a/b"),
+]
+
+
+@pytest.mark.parametrize("method,target", SUBSCRIBER_PAGES)
+def test_the_public_port_lets_subscriber_pages_through(page, method, target):
+    public, _, seen = page
+    assert ask(public, method, target) == 200
+    assert seen[-1][:2] == (method, target)
+
+
+@pytest.mark.parametrize("method,target", REFUSED)
+def test_the_public_port_refuses_the_rest_without_asking_listmonk(page, method, target):
+    public, _, seen = page
+    assert ask(public, method, target) == 404
+    assert seen == []
+
+
+@pytest.mark.parametrize("method,target", REFUSED[:12] + SUBSCRIBER_PAGES[:3])
+def test_the_admin_port_lets_everything_through(page, method, target):
+    _, admin, seen = page
+    assert ask(admin, method, target) == 200
+    assert seen[-1][:2] == (method, target)
+
+
+def test_listmonk_sees_cloudflares_visitor_address_only(page):
+    public, admin, seen = page
+    assert ask(public, "POST", "/subscription/form",
+               ["CF-Connecting-IP: 203.0.113.7", "X-Forwarded-For: 198.51.100.1",
+                "X-Real-IP: 198.51.100.2"]) == 200
+    headers = {k.lower(): v for k, v in seen[-1][2].items()}
+    assert headers["x-forwarded-for"] == "203.0.113.7"
+    assert "x-real-ip" not in headers
+    assert headers["host"] == "lists.lazerhal.dev"
+    # Without Cloudflare (on this PC), the caller's own address
+    assert ask(admin, "GET", "/admin", ["X-Forwarded-For: 198.51.100.1"]) == 200
+    headers = {k.lower(): v for k, v in seen[-1][2].items()}
+    assert headers["x-forwarded-for"] == "127.0.0.1"
+
+
+def test_the_public_port_takes_at_most_a_megabyte(page):
+    public, admin, seen = page
+    big = b"x" * (1024 * 1024 + 1)
+    assert ask(public, "POST", "/api/public/subscription", body=big) == 413
+    assert seen == []
+    assert ask(public, "POST", "/api/public/subscription", body=b"x" * 1000) == 200
+    # The admin side takes a large import
+    assert ask(admin, "POST", "/api/import/subscribers", body=big) == 200
+    assert seen[-1][3] == len(big)
+
+
+def test_the_public_port_stops_a_large_body_sent_in_chunks(page):
+    public, _, seen = page
+    with socket.create_connection(("127.0.0.1", public), timeout=5) as caller:
+        caller.sendall(b"POST /api/public/subscription HTTP/1.1\r\nHost: lists.lazerhal.dev\r\n"
+                       b"Transfer-Encoding: chunked\r\n\r\n")
+        status = b""
+        try:
+            for _ in range(40):  # 40 chunks of 64 KB: past the limit
+                caller.sendall(b"10000\r\n" + b"x" * 0x10000 + b"\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        try:
+            while chunk := caller.recv(65536):
+                status += chunk
+        except ConnectionResetError:
+            pass
+    assert status.startswith(b"HTTP/1.1 413")
+
+
+def test_a_listmonk_that_is_down_is_a_502(tmp_path):
+    public = free_port()
+    script = (FOLDER / "page" / "proxy.mjs").read_text()
+    script = script.replace('{ host: "listmonk", port: 9000 }',
+                            f'{{ host: "127.0.0.1", port: {free_port()} }}')
+    script = script.replace('open.listen(8000, "0.0.0.0")', f'open.listen({public}, "127.0.0.1")')
+    script = script.replace('admin.listen(8001, "0.0.0.0")', 'admin.listen(0, "127.0.0.1")')
+    proxy = run_node(tmp_path, "proxy.mjs", script)
+    try:
+        wait_for(public)
+        assert ask(public, "GET", "/health") == 502
+    finally:
+        proxy.kill()
+        proxy.wait()
+
+
+# ── The mail forwarder ────────────────────────────────────────────
+
+def mail_forwarder(tmp_path, smtp_port, listen_port, host="smtp.resend.com", port="465"):
+    """forward.mjs, with the name lookup answering 127.0.0.1 and pointed at test ports."""
+    script = (FOLDER / "mail" / "forward.mjs").read_text()
+    for old, new in (("resolver.resolve4(HOST)", 'Promise.resolve(["127.0.0.1"])'),
+                     ("port: PORT, allowHalfOpen", f"port: {smtp_port}, allowHalfOpen"),
+                     ('server.listen(PORT, "0.0.0.0")', f'server.listen({listen_port}, "127.0.0.1")')):
+        assert old in script
+        script = script.replace(old, new)
+    env = {"PATH": "/usr/bin:/bin", "SMTP_HOST": host, "SMTP_PORT": port}
+    return run_node(tmp_path, "forward.mjs", script, env=env)
+
+
+def test_mail_looks_up_the_real_server_at_public_resolvers_only():
+    script = (FOLDER / "mail" / "forward.mjs").read_text()
+    assert 'const NAMESERVERS = ["1.1.1.1", "9.9.9.9"];' in script
+    assert "resolver.setServers(NAMESERVERS)" in script
+    # Docker's lookup (127.0.0.11) would answer with mail itself
+    assert "dns.lookup" not in script and "lookup(" not in script
+
+
+def test_mail_passes_the_bytes_both_ways(tmp_path):
+    smtp_port, listen_port = free_port(), free_port()
+    got = []
+    with socket.socket() as smtp:
+        smtp.bind(("127.0.0.1", smtp_port))
+        smtp.listen()
+
+        def server():
+            while True:  # the first connection is wait_for's knock
+                conn, _ = smtp.accept()
+                with conn:
+                    try:
+                        conn.sendall(b"220 smtp.resend.com ESMTP\r\n")  # the server speaks first
+                        said = conn.recv(65536)
+                    except OSError:
+                        continue
+                    if said:
+                        got.append(said)
+                        conn.sendall(b"250 hello\r\n")
+        threading.Thread(target=server, daemon=True).start()
+
+        forward = mail_forwarder(tmp_path, smtp_port, listen_port)
+        try:
+            wait_for(listen_port)
+            with socket.create_connection(("127.0.0.1", listen_port), timeout=5) as listmonk:
+                assert listmonk.recv(65536) == b"220 smtp.resend.com ESMTP\r\n"
+                listmonk.sendall(b"EHLO localhost\r\n")
+                assert listmonk.recv(65536) == b"250 hello\r\n"
+        finally:
+            forward.kill()
+            forward.wait()
+    assert got == [b"EHLO localhost\r\n"]
+
+
+@pytest.mark.parametrize("host,port", [("", "465"), ("smtp.resend.com", ""),
+                                       ("smtp.resend.com", "8080"), ("127.0.0.1", "465"),
+                                       ("smtp resend com", "465"), ("localhost", "25")])
+def test_mail_refuses_to_start_without_a_real_server(tmp_path, host, port):
+    forward = mail_forwarder(tmp_path, free_port(), free_port(), host=host, port=port)
+    try:
+        assert forward.wait(timeout=10) == 1
+    finally:
+        forward.kill()
