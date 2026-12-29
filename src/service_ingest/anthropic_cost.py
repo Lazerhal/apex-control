@@ -25,8 +25,12 @@ COST_PAGE = "https://platform.claude.com/spending/cost"
 API_VERSION = "2026-10-21"
 BETA = "analytics-usage-cost-2026-08-24"
 USER_AGENT = "APEX-Ledger/1.0"
-# Full UTC days read each time (the API allows at most 31 in one request)
+# Full UTC days read each time, in one request (the API allows at most 31 in one)
 DAYS = 30
+# A target's first read goes this far back, in DAYS-day requests, so Ledger's longest window
+# (365 days) has the spend from the start. The API has nothing before FIRST_DAY
+BACKFILL_DAYS = 365
+FIRST_DAY = date(2026, 1, 1)
 PAGE_ROWS = 1000
 MAX_PAGES = 10
 
@@ -39,10 +43,20 @@ class DaySpend:
     requests: int | None
 
 
-def window(now: datetime) -> tuple[datetime, datetime]:
-    """[start, end): the last DAYS full UTC days before today."""
+def window(now: datetime, days: int = DAYS) -> tuple[datetime, datetime]:
+    """[start, end): the last `days` full UTC days before today, from FIRST_DAY at the earliest."""
     end = datetime.combine(now.astimezone(timezone.utc).date(), time(0), timezone.utc)
-    return end - timedelta(days=DAYS), end
+    first = datetime.combine(FIRST_DAY, time(0), timezone.utc)
+    return max(end - timedelta(days=days), min(first, end)), end
+
+
+def chunks(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """[start, end) in pieces of DAYS days at most, oldest first: one request each."""
+    found = []
+    while start < end:
+        found.append((start, min(start + timedelta(days=DAYS), end)))
+        start = found[-1][1]
+    return found
 
 
 def filter_param(target: str) -> str:
@@ -97,6 +111,9 @@ def _money(value: Decimal) -> str:
 
 
 def summarize(spend: list[DaySpend], refreshed: str | None, end: date) -> ServiceRead:
+    """The page's facts for the DAYS days before end (a first read holds more days than that).
+    end: the day after the last complete day."""
+    spend = [s for s in spend if s.day >= end - timedelta(days=DAYS)]
     last_30 = sum((s.amount_usd for s in spend), Decimal(0))
     week_from = end - timedelta(days=7)
     last_7 = sum((s.amount_usd for s in spend if s.day >= week_from), Decimal(0))
@@ -119,13 +136,14 @@ def summarize(spend: list[DaySpend], refreshed: str | None, end: date) -> Servic
                        url=COST_PAGE, facts=facts)
 
 
-async def read(client: httpx.AsyncClient, admin_key: str, target: str,
-               now: datetime) -> ServiceRead:
-    start, end = window(now)
-    headers = {"x-api-key": admin_key, "anthropic-version": API_VERSION,
-               "anthropic-beta": BETA, "User-Agent": USER_AGENT}
-    base = [("starting_at", start.isoformat().replace("+00:00", "Z")),
-            ("ending_at", end.isoformat().replace("+00:00", "Z")),
+def _stamp(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: datetime,
+                  end: datetime) -> tuple[list, str | None]:
+    """Every row of one request's range, page by page, and its data_refreshed_at."""
+    base = [("starting_at", _stamp(start)), ("ending_at", _stamp(end)),
             ("time_bucket_width", "1d"), ("group_by[]", "model"),
             (filter_param(target), target), ("order_by", "time"), ("order", "asc"),
             ("limit", str(PAGE_ROWS))]
@@ -137,17 +155,48 @@ async def read(client: httpx.AsyncClient, admin_key: str, target: str,
             raise IngestError(f"{NAME}'s answer was not readable")
         rows.extend(answer["data"])
         refreshed = iso(answer.get("data_refreshed_at")) or refreshed
-        page = answer.get("next_page") if answer.get("has_more") else None
+        if answer.get("has_more") is not True:
+            return rows, refreshed
+        page = answer.get("next_page")
         if not isinstance(page, str) or not page:
-            break
-    else:
-        raise IngestError(f"{NAME}'s cost report ran past {MAX_PAGES} pages")
-    if not rows and refreshed is None:
+            # More rows and no way to them: half a report would replace whole days
+            raise IngestError(f"{NAME} said there was more but gave no next page")
+    raise IngestError(f"{NAME}'s cost report ran past {MAX_PAGES} pages")
+
+
+def complete_until(refreshed: str | None, end: date) -> date:
+    """The day after the last complete day: data_refreshed_at marks where complete data ends, so
+    its own day is partial. Never after end."""
+    if refreshed is None:
+        return end
+    return min(end, datetime.fromisoformat(refreshed).astimezone(timezone.utc).date())
+
+
+async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: datetime,
+               days: int = DAYS) -> ServiceRead:
+    """The last `days` full UTC days (a target's first read: BACKFILL_DAYS), in requests of
+    DAYS days. Only complete days are kept: the read replaces exactly those."""
+    start, end = window(now, days)
+    headers = {"x-api-key": admin_key, "anthropic-version": API_VERSION,
+               "anthropic-beta": BETA, "User-Agent": USER_AGENT}
+    spend, refreshed, any_rows = [], None, False
+    for piece_start, piece_end in chunks(start, end):
+        found, piece_refreshed = await _report(client, headers, target, piece_start, piece_end)
+        # Each piece's rows must be inside that piece: no day is counted twice
+        spend.extend(parse(found, piece_start.date(), piece_end.date()))
+        any_rows = any_rows or bool(found)
+        # The newest piece's is the one that counts; every piece reads the same data
+        refreshed = piece_refreshed or refreshed
+    if not any_rows and refreshed is None:
         # Nothing has landed for the range yet: no figure, and the days stored stay as they are
         return ServiceRead(status="no data yet", health="unknown", name="Anthropic API",
                            url=COST_PAGE, note="Anthropic has no cost data for these days yet.")
-    spend = parse(rows, start.date(), end.date())
-    result = summarize(spend, refreshed, end.date())
+    until = complete_until(refreshed, end.date())
+    spend = [s for s in spend if s.day < until]
+    result = summarize(spend, refreshed, until)
+    if until < end.date():
+        result.note = (f"Anthropic's data is complete up to {until.isoformat()}: later days are "
+                       "read again once they are.")
     result.spend = spend
-    result.spend_from, result.spend_to = start.date(), end.date()
+    result.spend_from, result.spend_to = start.date(), max(until, start.date())
     return result

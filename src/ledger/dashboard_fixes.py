@@ -11,11 +11,14 @@ year), GGD for Railway ($5 a month, its own) and its domain ($11.48 a year), DCL
 ($11.48 a year) and the Anthropic API, which Ledger now reads from Anthropic's cost report
 (src/service_ingest/anthropic_cost.py) instead of a guessed $5.
 
-Every change checks what is there first: one already made is skipped, so running it twice
-changes nothing the second time, and anything that isn't as the check found it (a vendor or
-task with another name, a project missing) is listed and left alone. Only APEX's own database
-changes; nothing outside APEX is called. After --apply, `python -m src.ledger totals` (or the
-hourly job) writes Ledger's monthly figures into each project's docs.
+Each change is made only over the value the check found (or the value it sets, which is then
+skipped as done), so running it again changes nothing, and it never undoes an edit made since:
+a value that is neither is listed as a problem and left alone. The Anthropic API vendor's amount
+stays unknown until Anthropic's cost report has been read for DCL once (its spend comes from
+there); run the command again after that first read and it sets the amount to 0. Only APEX's
+own database changes; nothing outside APEX is called. After --apply,
+`python -m src.ledger totals` (or the hourly job) writes Ledger's monthly figures into each
+project's docs.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,7 +27,8 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from src.db.models import LedgerDependency, LedgerVendor, Project, Service, Task
+from src.db.models import (LedgerDependency, LedgerVendor, Project, Service, ServiceRead,
+                           Task)
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.scribe.store import Store
@@ -38,6 +42,13 @@ APEX_STATUS = (
     "and watched) is under way: GGD and DCL onboarding, Listmonk, PostHog and the Plausible and "
     "Sentry findings are done; the dashboard check of all four projects and the Google app "
     "(Jan 5) are left.")
+# The note the check found starts this way
+APEX_STATUS_WAS = "Stage 1 "
+
+# The Anthropic API's amount: None (unknown) until the cost report has been read for this
+# project, then 0, since its spend comes from the report into the model spend
+ANTHROPIC = "Anthropic API"
+ANTHROPIC_PROJECT = "DCL"
 
 
 @dataclass(frozen=True)
@@ -45,7 +56,7 @@ class NewVendor:
     name: str
     category: str
     billing: str
-    amount_usd: str
+    amount_usd: str | None
     notes: str
     project: str
     purpose: str
@@ -57,31 +68,47 @@ NEW_VENDORS = (
               f"Hunter, {TODAY}: $11.48 a year.", "GGD", "The site's address", "critical"),
     NewVendor("diycutlist.com domain", "domain", "fixed-annual", "11.48",
               f"Hunter, {TODAY}: $11.48 a year.", "DCL", "The site's address", "critical"),
-    NewVendor("Anthropic API", "ai", "per-use", "0",
+    NewVendor(ANTHROPIC, "ai", "per-use", "0",
               "DCL's backend calls it with its own key. What that costs comes from Anthropic's "
-              "cost report into DCL's model spend (ANTHROPIC_COST_TARGETS), so the amount here "
-              "is 0.", "DCL", "AI features of DCL's backend", "important"),
+              "cost report into DCL's model spend (ANTHROPIC_COST_TARGETS), so the amount is 0 "
+              "once the report has been read.", ANTHROPIC_PROJECT,
+              "AI features of DCL's backend", "important"),
 )
 
 # Vendors the check found planned that are live now, with the projects using them
 NOW_LIVE = {"Plausible": ("GGD", "DCL"), "PostHog": ("DCL",)}
 
+# The lazerhal.dev domain: (billing, amount) it is set to, and the amounts the check found
+DOMAIN = "lazerhal.dev domain"
+DOMAIN_AMOUNT = Decimal("13.18")
+DOMAIN_WAS = (Decimal("30"), None)
+
 # Finished tasks still open, by project key and title
 DONE_TASKS = (("GGD", "Add Sentry error tracking"),
               ("DCL", "Add Sentry error tracking — backend and frontend"),
               ("DCL", "Add PostHog product analytics"))
+OPEN_STATUSES = (None, "open", "in-progress")
 
-# Cost items each project's docs should have: (name, type, amount, notes). An item with the
-# name already there is corrected to this, else it is added
+
+@dataclass(frozen=True)
+class Item:
+    name: str
+    type: str
+    amount: float
+    notes: str
+    was: tuple | None = None  # (type, amount) the check found; None: it had no such item
+
+
+# Cost items each project's docs should have
 COST_ITEMS = {
-    "GGD": (("Railway", "fixed-monthly", 5, f"Hobby plan, GGD has it to itself (Hunter, {TODAY})"),
-            ("geargamedaily.com domain", "fixed-annual", 11.48, f"Hunter, {TODAY}")),
-    "DCL": (("Anthropic API", "per-use", 0, "Read from Anthropic's cost report into Ledger's "
-             "model spend; the old $5 was a guess"),
-            ("diycutlist.com domain", "fixed-annual", 11.48, f"Hunter, {TODAY}")),
+    "GGD": (Item("Railway", "fixed-monthly", 5, f"Hobby plan, GGD has it to itself (Hunter, {TODAY})"),
+            Item("geargamedaily.com domain", "fixed-annual", 11.48, f"Hunter, {TODAY}")),
+    "DCL": (Item(ANTHROPIC, "per-use", 0, "Read from Anthropic's cost report into Ledger's "
+                 "model spend; the old $5 was a guess", was=("per-use", 5)),
+            Item("diycutlist.com domain", "fixed-annual", 11.48, f"Hunter, {TODAY}")),
 }
-# Services whose monthly cost the docs have wrong: (key, name, monthly)
-SERVICE_COSTS = (("GGD", "Railway", 5),)
+# Services whose monthly cost the docs have wrong: (key, name, the check's figure, the right one)
+SERVICE_COSTS = (("GGD", "Railway", 0, 5),)
 # Services listed as active that aren't yet: (key, name)
 NOT_YET = (("VLF", "Etsy"),)
 
@@ -91,10 +118,17 @@ class Result:
     changes: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)  # already done
     problems: list[str] = field(default_factory=list)  # not as the check found it: left alone
+    notes: list[str] = field(default_factory=list)  # what is still to do after this run
 
 
 def _same(a, b) -> bool:
-    return a is not None and Decimal(str(a)) == Decimal(str(b))
+    if a is None or b is None:
+        return a is None and b is None
+    return Decimal(str(a)) == Decimal(str(b))
+
+
+def _usd(value) -> str:
+    return "unknown" if value is None else f"${value}"
 
 
 async def _vendor(db, name: str):
@@ -102,70 +136,121 @@ async def _vendor(db, name: str):
                            .where(func.lower(LedgerVendor.name) == name.lower()))
 
 
-async def _ledger(db, projects: dict, result: Result) -> None:
+async def _anthropic_read(db, project) -> bool:
+    """Whether Anthropic's cost report has been read well for the project at least once."""
+    return project is not None and await db.scalar(select(ServiceRead.id).where(
+        ServiceRead.project_id == project.id, ServiceRead.source == "anthropic",
+        ServiceRead.ok_at.is_not(None)).limit(1)) is not None
+
+
+async def _now_live(db, projects: dict, result: Result) -> None:
     for name, keys in NOW_LIVE.items():
         vendor = await _vendor(db, name)
         if vendor is None:
             result.problems.append(f"Ledger has no vendor {name}")
             continue
-        if vendor.status == "planned":
+        if vendor.status == "active":
+            result.skipped.append(f"Ledger: {vendor.name} is active")
+        elif vendor.status == "planned":
             vendor.status = "active"
             result.changes.append(f"Ledger: {vendor.name} planned → active")
         else:
-            result.skipped.append(f"Ledger: {vendor.name} is {vendor.status}")
+            result.problems.append(f"Ledger: {vendor.name} is {vendor.status}, not planned")
+            continue  # its uses stay as they are too
         for key in keys:
             project = projects.get(key)
             dep = next((d for d in vendor.dependencies
                         if project is not None and d.project_id == project.id), None)
             if dep is None:
                 result.problems.append(f"Ledger: {vendor.name} has no use by {key}")
-            elif dep.status == "planned":
+            elif dep.status == "in-use":
+                result.skipped.append(f"Ledger: {vendor.name} for {key} is in use")
+            else:
                 dep.status = "in-use"
                 result.changes.append(f"Ledger: {vendor.name} for {key} planned → in use")
-            else:
-                result.skipped.append(f"Ledger: {vendor.name} for {key} is {dep.status}")
 
-    domain = await _vendor(db, "lazerhal.dev domain")
+
+async def _domain(db, result: Result) -> None:
+    domain = await _vendor(db, DOMAIN)
     if domain is None:
-        result.problems.append("Ledger has no vendor lazerhal.dev domain")
-    elif domain.billing == "fixed-annual" and _same(domain.amount_usd, "13.18"):
-        result.skipped.append("Ledger: lazerhal.dev domain is $13.18 a year")
-    else:
-        was = f"{domain.billing or 'no billing'}, {domain.amount_usd if domain.amount_usd is not None else 'no amount'}"
-        domain.billing, domain.amount_usd = "fixed-annual", Decimal("13.18")
+        result.problems.append(f"Ledger has no vendor {DOMAIN}")
+    elif domain.billing == "fixed-annual" and _same(domain.amount_usd, DOMAIN_AMOUNT):
+        result.skipped.append(f"Ledger: {DOMAIN} is $13.18 a year")
+    elif domain.billing in ("fixed-annual", None) and any(
+            _same(domain.amount_usd, was) for was in DOMAIN_WAS):
+        was = f"{domain.billing or 'no billing'}, {_usd(domain.amount_usd)}"
+        domain.billing, domain.amount_usd = "fixed-annual", DOMAIN_AMOUNT
         domain.notes = ((domain.notes or "").rstrip() + f" Hunter, {TODAY}: $13.18 a year.").strip()
-        result.changes.append(f"Ledger: lazerhal.dev domain ({was}) → $13.18 a year")
+        result.changes.append(f"Ledger: {DOMAIN} ({was}) → $13.18 a year")
+    else:
+        result.problems.append(f"Ledger: {DOMAIN} is {domain.billing}, "
+                               f"{_usd(domain.amount_usd)}, not what the check found")
 
+
+async def _new_vendors(db, projects: dict, result: Result) -> None:
     for new in NEW_VENDORS:
-        if await _vendor(db, new.name) is not None:
-            result.skipped.append(f"Ledger: {new.name} is there")
-            continue
         project = projects.get(new.project)
+        amount = new.amount_usd
+        if new.name == ANTHROPIC and not await _anthropic_read(db, project):
+            amount = None
+        vendor = await _vendor(db, new.name)
+        if vendor is not None:
+            dep = next((d for d in vendor.dependencies
+                        if project is not None and d.project_id == project.id), None)
+            if dep is None or dep.status != "in-use" or vendor.billing != new.billing \
+                    or vendor.status != "active":
+                result.problems.append(f"Ledger: {vendor.name} is there, but not as this "
+                                       f"would add it ({new.billing}, in use by {new.project})")
+            elif _same(vendor.amount_usd, amount):
+                result.skipped.append(f"Ledger: {vendor.name} is there")
+                if amount is None:
+                    result.notes.append(_waiting(new))
+            elif new.name == ANTHROPIC and vendor.amount_usd is None and amount is not None:
+                vendor.amount_usd = Decimal(amount)
+                result.changes.append(f"Ledger: {vendor.name} unknown → $0 (the cost report "
+                                      "has been read)")
+            else:
+                result.problems.append(f"Ledger: {vendor.name} is {_usd(vendor.amount_usd)}, "
+                                       f"not {_usd(amount)}")
+            continue
         if project is None:
             result.problems.append(f"No live project {new.project} for {new.name}")
             continue
         vendor = LedgerVendor(name=new.name, category=new.category, billing=new.billing,
-                              amount_usd=Decimal(new.amount_usd), status="active",
-                              notes=new.notes, source="hunter")
+                              amount_usd=None if amount is None else Decimal(amount),
+                              status="active", notes=new.notes, source="hunter")
         db.add(vendor)
         await db.flush()
         db.add(LedgerDependency(vendor_id=vendor.id, project_id=project.id, purpose=new.purpose,
                                 criticality=new.criticality, status="in-use"))
-        result.changes.append(f"Ledger: added {new.name} ({new.billing}, ${new.amount_usd}) "
+        result.changes.append(f"Ledger: added {new.name} ({new.billing}, {_usd(amount)}) "
                               f"for {new.project}")
+        if amount is None:
+            result.notes.append(_waiting(new))
 
 
-async def _docs(db, projects: dict, result: Result) -> None:
+def _waiting(new: NewVendor) -> str:
+    return (f"Ledger: {new.name}'s amount stays unknown until Anthropic's cost report has been "
+            f"read for {new.project}: set ANTHROPIC_COST_TARGETS and ANTHROPIC_ADMIN_KEY, then "
+            "run this again")
+
+
+async def _status_note(db, projects: dict, result: Result) -> None:
     apex = projects.get("APX")
+    note = (apex.status_note or "").strip() if apex is not None else ""
     if apex is None:
         result.problems.append("No live project APX")
-    elif (apex.status_note or "").strip() == APEX_STATUS:
+    elif note == APEX_STATUS:
         result.skipped.append("APX: status note is current")
-    else:
+    elif note.startswith(APEX_STATUS_WAS):
         store = await Store(db, apex).load()
         await store.set_field("project-summary", "status_note", APEX_STATUS)
         result.changes.append("APX: status note → Stages 1 and 2 complete, Stage 4 under way")
+    else:
+        result.problems.append("APX: the status note has changed since the check: left as it is")
 
+
+async def _cost_items(db, projects: dict, result: Result) -> None:
     for key, items in COST_ITEMS.items():
         project = projects.get(key)
         if project is None:
@@ -173,40 +258,51 @@ async def _docs(db, projects: dict, result: Result) -> None:
             continue
         store = await Store(db, project).load()
         rows = store.data.get("costs", {}).get("cost_items") or []
-        for name, kind, amount, notes in items:
+        for item in items:
             index = next((i for i, row in enumerate(rows)
-                          if (row.get("name") or "").strip().lower() == name.lower()), None)
-            values = {"type": kind, "amount_usd": amount, "notes": notes}
-            if index is None:
-                await store.add_row("costs", {"name": name, **values})
-                result.changes.append(f"{key} docs: added cost item {name} ({kind}, ${amount})")
-            elif rows[index].get("type") == kind and _same(rows[index].get("amount_usd"), amount):
-                result.skipped.append(f"{key} docs: {name} is {kind}, ${amount}")
-            else:
+                          if (row.get("name") or "").strip().lower() == item.name.lower()), None)
+            values = {"type": item.type, "amount_usd": item.amount, "notes": item.notes}
+            row = rows[index] if index is not None else None
+            if row is None:
+                await store.add_row("costs", {"name": item.name, **values})
+                result.changes.append(f"{key} docs: added cost item {item.name} "
+                                      f"({item.type}, ${item.amount})")
+            elif row.get("type") == item.type and _same(row.get("amount_usd"), item.amount):
+                result.skipped.append(f"{key} docs: {item.name} is {item.type}, ${item.amount}")
+            elif item.was and row.get("type") == item.was[0] \
+                    and _same(row.get("amount_usd"), item.was[1]):
                 store.change_row("costs", index, values)
-                result.changes.append(f"{key} docs: {name} ({rows[index].get('type')}, "
-                                      f"${rows[index].get('amount_usd')}) → {kind}, ${amount}")
+                result.changes.append(f"{key} docs: {item.name} ({item.was[0]}, "
+                                      f"${item.was[1]}) → {item.type}, ${item.amount}")
+            else:
+                result.problems.append(f"{key} docs: {item.name} is {row.get('type')}, "
+                                       f"${row.get('amount_usd')}, not what the check found")
 
-    for key, name, monthly in SERVICE_COSTS:
+
+async def _services(db, projects: dict, result: Result) -> None:
+    for key, name, was, monthly in SERVICE_COSTS:
         service = await _service(db, projects, key, name, result)
         if service is None:
             continue
         if _same(service.monthly_cost_usd, monthly):
             result.skipped.append(f"{key} docs: service {name} is ${monthly} a month")
-        else:
-            result.changes.append(f"{key} docs: service {name} ${service.monthly_cost_usd} → "
-                                  f"${monthly} a month")
+        elif _same(service.monthly_cost_usd, was):
+            result.changes.append(f"{key} docs: service {name} ${was} → ${monthly} a month")
             service.monthly_cost_usd = Decimal(str(monthly))
-
+        else:
+            result.problems.append(f"{key} docs: service {name} is "
+                                   f"{_usd(service.monthly_cost_usd)} a month, not ${was}")
     for key, name in NOT_YET:
         service = await _service(db, projects, key, name, result)
         if service is None:
             continue
         if service.status == "planned":
             result.skipped.append(f"{key} docs: service {name} is planned")
-        else:
-            result.changes.append(f"{key} docs: service {name} {service.status} → planned")
+        elif service.status in (None, "active"):
+            result.changes.append(f"{key} docs: service {name} active → planned")
             service.status = "planned"
+        else:
+            result.problems.append(f"{key} docs: service {name} is {service.status}")
 
 
 async def _service(db, projects: dict, key: str, name: str, result: Result):
@@ -230,9 +326,11 @@ async def _tasks(db, projects: dict, result: Result, now: datetime) -> None:
         task = found[0]
         if task.status == "done":
             result.skipped.append(f"{key}: \"{title}\" is done")
-        else:
-            result.changes.append(f"{key}: \"{title}\" {task.status} → done")
+        elif task.status in OPEN_STATUSES:
+            result.changes.append(f"{key}: \"{title}\" {task.status or 'open'} → done")
             task.status, task.completed_at = "done", now
+        else:
+            result.problems.append(f"{key}: \"{title}\" is {task.status}: left as it is")
 
 
 async def run(apply: bool = False, session_factory=AsyncSessionLocal,
@@ -242,8 +340,12 @@ async def run(apply: bool = False, session_factory=AsyncSessionLocal,
     async with session_factory() as db:
         projects = {p.key: p for p in await db.scalars(
             select(Project).where(Project.deleted_at.is_(None), Project.key.is_not(None)))}
-        await _ledger(db, projects, result)
-        await _docs(db, projects, result)
+        await _now_live(db, projects, result)
+        await _domain(db, result)
+        await _new_vendors(db, projects, result)
+        await _status_note(db, projects, result)
+        await _cost_items(db, projects, result)
+        await _services(db, projects, result)
         await _tasks(db, projects, result, now)
         if apply:
             await db.commit()

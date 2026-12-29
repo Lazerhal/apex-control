@@ -287,7 +287,10 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
         # Only a vendor the project uses now stands in for its docs' figure: a planned one
         # costs nothing yet, so the docs' cost still counts (and is listed to check, below)
         names = [line.vendor.name for line in mine if line.dependency.status == "in-use"]
-        every_name = [line.vendor.name for line in mine]
+        # A docs name goes to the register vendor it fits best, whether or not this project
+        # uses it: "Google Analytics 4" is Google Analytics even when only a "Google" vendor is
+        # linked here, and then nothing this project uses covers it
+        every_name = [v.name for v in vendors]
         item_pairs = [(name, month) for name, month, _ in items]
         for line in mine:
             line.docs_monthly_usd = _docs_monthly(item_pairs, services, line.vendor.name,
@@ -321,7 +324,7 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
         pl.dependencies = mine
         # The docs' own costs, less what the register covers (by name: covers()), each counted
         # once: a cost item first, a service only when no cost item has its name. A name that
-        # belongs to a planned vendor isn't covered: that vendor costs nothing yet
+        # belongs to a vendor this project doesn't use now (planned, or not linked) isn't covered
         def in_use(docs_name) -> bool:
             return owner(docs_name, every_name) in names
 

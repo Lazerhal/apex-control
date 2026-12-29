@@ -53,6 +53,9 @@ class Target:
     target: str  # what is stored and shown: ids or a site, never a key
     # read(client, now): the read, with the key inside
     read: Callable[[httpx.AsyncClient, datetime], Awaitable[ServiceRead]]
+    # The same for a target never read well before, when its first read goes further back
+    # (Anthropic's cost report fills its history). None: read is used
+    read_first: Callable[[httpx.AsyncClient, datetime], Awaitable[ServiceRead]] | None = None
 
 
 @dataclass(frozen=True)
@@ -95,9 +98,12 @@ def targets(settings=None) -> list[Target]:
                             lambda client, now, p=property_id: ga4.read(p)))
     if settings.anthropic_admin_key:
         for key, target in pairs(settings.anthropic_cost_targets):
-            found.append(Target(key, "anthropic", target, lambda client, now,
-                                k=settings.anthropic_admin_key, t=target:
-                                anthropic_cost.read(client, k, t, now)))
+            found.append(Target(
+                key, "anthropic", target,
+                lambda client, now, k=settings.anthropic_admin_key, t=target:
+                anthropic_cost.read(client, k, t, now),
+                read_first=lambda client, now, k=settings.anthropic_admin_key, t=target:
+                anthropic_cost.read(client, k, t, now, anthropic_cost.BACKFILL_DAYS)))
     return found
 
 
@@ -151,15 +157,17 @@ async def store_spend(db: AsyncSession, project_id, target: Target, now: datetim
             for s in read.spend])
 
 
-async def _forget_unlisted(db: AsyncSession, listed: set[tuple]) -> None:
+async def _forget_unlisted(db: AsyncSession, listed: set[tuple], spend_kept: set[tuple]) -> None:
     """Drops the rows of targets no longer in the settings (or of deleted projects), and the
-    spend days read for them, so a key ID taken out (or moved to another project) stops counting."""
-    for model in (ServiceReadRow, ApiSpendDay):
+    spend days of targets no longer named, so a key ID taken out (or moved to another project)
+    stops counting. spend_kept: the targets still named, read or not: an admin key taken out
+    or being changed stops the reads, but never loses the history older than one read holds."""
+    for model, kept in ((ServiceReadRow, listed), (ApiSpendDay, spend_kept)):
         gone = delete(model)
-        if listed:
+        if kept:
             gone = gone.where(not_(or_(*(and_(model.project_id == pid, model.source == source,
                                               model.target == target)
-                                         for pid, source, target in listed))))
+                                         for pid, source, target in kept))))
         await db.execute(gone)
     await db.commit()
 
@@ -176,7 +184,11 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
     projects = {key: pid for key, pid in rows}
     unknown = sorted({t.project_key for t in found if t.project_key not in projects})
     found = [t for t in found if t.project_key in projects]
-    await _forget_unlisted(db, {(projects[t.project_key], t.source, t.target) for t in found})
+    listed = {(projects[t.project_key], t.source, t.target) for t in found}
+    named = {(projects[key], "anthropic", target)
+             for key, target in pairs((settings or get_settings()).anthropic_cost_targets)
+             if key in projects}
+    await _forget_unlisted(db, listed, listed | named)
     # Plain values, not ORM rows: a rollback after a failed save expires the rows, and reading
     # one again would need the database outside the session's await
     stored = {(pid, source, target): Due(checked_at, ok_at, error) for pid, source, target,
@@ -209,8 +221,10 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
                 left += 1
                 continue
             error = None
+            first = row is None or row.ok_at is None
+            reader = target.read_first if first and target.read_first else target.read
             try:
-                read = await target.read(client, now)
+                read = await reader(client, now)
             except IngestError as e:
                 read, error = None, str(e)[:MAX_ERROR]
             except (AttributeError, TypeError, KeyError, IndexError, ValueError):

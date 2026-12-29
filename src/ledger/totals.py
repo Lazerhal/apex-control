@@ -5,7 +5,7 @@ show a project's "monthly total estimate" from its docs (the costs section; proj
 monthly_cost_usd). Ledger's register (src/ledger/register.py) works out the same thing from the
 vendors, the docs' own cost items and the paid model spend. The two drifted apart, so this job
 takes Ledger's figure as the one to show: every hour, for each live project whose register has
-nothing unknown, it sets the costs section's monthly fixed, variable and total figures and the
+nothing unknown and something recorded, it sets the costs section's monthly fixed, variable and total figures and the
 annual estimate to Ledger's, when they differ. A project with an unknown cost keeps its docs as
 they are (its Costs page lists what is missing), and so does the cost efficiency flag.
 
@@ -41,7 +41,7 @@ class Change:
 @dataclass
 class Result:
     changed: list[Change] = field(default_factory=list)
-    unknown: list[str] = field(default_factory=list)  # projects left alone: a cost unknown
+    unknown: list[str] = field(default_factory=list)  # left alone: a cost unknown, or none recorded
     same: int = 0
 
 
@@ -73,7 +73,9 @@ async def write_totals(session_factory=AsyncSessionLocal, now: datetime | None =
         for pl in register.projects:
             project = pl.project
             name = project.key or project.apex_id
-            if pl.unknown:
+            # A cost unknown, or nothing recorded at all (no vendor, cost item or service: the
+            # register says so with a "dependencies" gap), is no figure: the docs stay as they are
+            if pl.unknown or any(g.field == "dependencies" for g in pl.gaps):
                 result.unknown.append(name)
                 continue
             store = await Store(db, project).load()

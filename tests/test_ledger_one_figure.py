@@ -200,10 +200,15 @@ async def test_a_refused_key_is_said_without_the_key():
 
 def test_settings_take_anthropic_targets():
     from src.config import Settings
-    s = Settings(anthropic_cost_targets=f"DCL={KEY_ID},DCL={WORKSPACE}",
+    other = "apikey_01Xq9M3LrTt7VbnKw55PdhaZ"
+    s = Settings(anthropic_cost_targets=f"DCL={KEY_ID},DCL={other}",
                  anthropic_admin_key=ADMIN_KEY)
-    assert [(t.project_key, t.source, t.target) for t in run.targets(s)] == [
-        ("DCL", "anthropic", KEY_ID), ("DCL", "anthropic", WORKSPACE)]
+    found = run.targets(s)
+    assert [(t.project_key, t.source, t.target) for t in found] == [
+        ("DCL", "anthropic", KEY_ID), ("DCL", "anthropic", other)]
+    assert all(t.read_first is not None for t in found)  # a first read goes back further
+    s = Settings(anthropic_cost_targets=f"DCL={WORKSPACE}", anthropic_admin_key=ADMIN_KEY)
+    assert [t.target for t in run.targets(s)] == [WORKSPACE]
     # No admin key: nothing is read
     assert run.targets(Settings(anthropic_cost_targets=f"DCL={KEY_ID}")) == []
 
@@ -212,6 +217,8 @@ def test_settings_take_anthropic_targets():
     ({"anthropic_admin_key": "sk-ant-api03-" + "d" * 40}, "Admin API key"),
     ({"anthropic_cost_targets": "DCL=sk-ant-api03-" + "d" * 40}, "never the key itself"),
     ({"anthropic_cost_targets": "dcl=" + KEY_ID}, "KEY=value pairs"),
+    # A key inside a listed workspace would count twice
+    ({"anthropic_cost_targets": f"DCL={KEY_ID},GGD={WORKSPACE}"}, "not both"),
 ])
 def test_bad_anthropic_settings_are_refused(values, said):
     from pydantic import ValidationError
@@ -245,9 +252,16 @@ async def new_project(client, name, key, **fields):
     return res.json()
 
 
-def report(rows, refreshed="2026-12-29T16:00:00Z"):
+def report(rows, refreshed=None):
+    """Answers each request with the rows inside its range, as the API does. Data is complete
+    up to now unless refreshed says otherwise."""
+    refreshed = refreshed or datetime.now(timezone.utc).isoformat()
+
     def handler(request):
-        return httpx.Response(200, json={"data": rows, "has_more": False,
+        start = request.url.params["starting_at"][:10]
+        end = request.url.params["ending_at"][:10]
+        inside = [r for r in rows if start <= r["starting_at"][:10] < end]
+        return httpx.Response(200, json={"data": inside, "has_more": False,
                                          "data_refreshed_at": refreshed})
     return handler
 
@@ -407,6 +421,9 @@ async def test_the_fixes_list_first_then_apply_once(client, db):
         == "planned"
     assert await db.fetchval("select count(*) from ledger_vendors") == 4
 
+    # Anthropic's report hasn't been read for DCL: its amount stays unknown, and it says so
+    assert len(listed.notes) == 1 and "ANTHROPIC_COST_TARGETS" in listed.notes[0]
+
     applied = await fixes(apply=True)
     assert applied.changes == listed.changes and applied.problems == []
     vendors = {r["name"]: r for r in await db.fetch("select * from ledger_vendors")}
@@ -415,6 +432,7 @@ async def test_the_fixes_list_first_then_apply_once(client, db):
         == 0
     assert vendors["lazerhal.dev domain"]["amount_usd"] == Decimal("13.18")
     assert vendors["Anthropic API"]["billing"] == "per-use"
+    assert vendors["Anthropic API"]["amount_usd"] is None
     assert vendors["diycutlist.com domain"]["amount_usd"] == Decimal("11.48")
     assert await db.fetchval("select status_note from projects where key = 'APX'") == APEX_STATUS
     assert await db.fetchval("select status from services where name = 'Etsy'") == "planned"
@@ -433,6 +451,19 @@ async def test_the_fixes_list_first_then_apply_once(client, db):
     # Again: every change is already made
     again = await fixes(apply=True)
     assert again.changes == [] and again.problems == [] and len(again.skipped) == 19
+    assert len(again.notes) == 1
+
+    # Until the report is read, DCL's cost is unknown and its docs are left alone
+    totals = await write_totals()
+    assert "DCL" in totals.unknown
+
+    # Once Anthropic's report has been read for DCL, a run sets the amount to 0
+    await db.execute("insert into service_reads (id, project_id, source, target, facts, "
+                     "checked_at, ok_at) values (gen_random_uuid(), $1, 'anthropic', $2, "
+                     "'[]'::jsonb, now(), now())", ids["DCL"], KEY_ID)
+    after_read = await fixes(apply=True)
+    assert after_read.changes == ["Ledger: Anthropic API unknown → $0 (the cost report has been "
+                                  "read)"] and after_read.notes == []
 
     # The four projects' one figure, after the totals job
     await write_totals()
@@ -455,6 +486,115 @@ async def test_what_isnt_as_the_check_found_it_is_left_alone(client, db):
     assert any("No live project GGD" in p for p in result.problems)
     assert any("0 tasks titled" in p for p in result.problems)
     assert await db.fetchval("select count(*) from ledger_vendors") == 0
+
+
+async def test_edits_made_since_the_check_are_never_undone(client, db):
+    from src.ledger.dashboard_fixes import APEX_STATUS, run as fixes
+    ids = await _as_the_check_found_it(client, db)
+    # Hunter changes things after the check
+    await db.execute("update projects set status_note = 'Stage 4 nearly done' where key = 'APX'")
+    await db.execute("update ledger_vendors set amount_usd = 15 where name = 'lazerhal.dev domain'")
+    await db.execute("update ledger_vendors set status = 'cancelled' where name = 'PostHog'")
+    await db.execute("update cost_items set amount_usd = 7 where name = 'Anthropic API'")
+    await db.execute("update services set monthly_cost_usd = 6 where name = 'Railway'")
+    await db.execute("update tasks set status = 'cancelled' where title = "
+                     "'Add PostHog product analytics'")
+    await add_vendor(client, name="diycutlist.com domain", category="domain",
+                     billing="fixed-annual", amount_usd=20, projects=[{"project": "DCL"}])
+    result = await fixes(apply=True)
+    assert len(result.problems) == 7, result.problems
+    assert await db.fetchval("select status_note from projects where key = 'APX'") != APEX_STATUS
+    assert float(await db.fetchval(
+        "select amount_usd from ledger_vendors where name = 'lazerhal.dev domain'")) == 15
+    assert await db.fetchval("select count(*) from ledger_dependencies d join ledger_vendors v "
+                             "on v.id = d.vendor_id where v.name = 'PostHog' and "
+                             "d.status = 'planned'") == 1
+    assert float(await db.fetchval(
+        "select amount_usd from cost_items where name = 'Anthropic API'")) == 7
+    assert float(await db.fetchval(
+        "select monthly_cost_usd from services where name = 'Railway'")) == 6
+    assert float(await db.fetchval(
+        "select amount_usd from ledger_vendors where name = 'diycutlist.com domain'")) == 20
+    assert uuid.UUID(str(ids["DCL"]))
+
+
+async def test_totals_leave_a_project_with_nothing_recorded_alone(client, db):
+    from src.ledger.totals import write_totals
+    bare = await new_project(client, "BATCH", "BAT", monthly_cost_usd=4)
+    result = await write_totals()
+    assert result.unknown == ["BAT"] and result.changed == []
+    assert (await client.get(f"/api/projects/{bare['id']}")).json()["monthly_cost_usd"] == 4
+
+
+def test_owner_goes_by_every_register_vendor():
+    """A docs item that is another register vendor's isn't covered by a shorter name this
+    project uses: "Google Analytics 4" stays a docs cost when only "Google" is linked here."""
+    ggd = _project("GGD")
+    google = _vendor("Google", ggd, amount_usd=1)
+    analytics = _vendor("Google Analytics", ggd, billing="free")
+    analytics.dependencies = []  # in the register, not linked to GGD
+    reg = _build([ggd], [google, analytics],
+                 items={ggd.id: [("Google Analytics 4", 2.0, "recurring")]})
+    (pl,) = reg.projects
+    assert pl.docs_usd == 2 and pl.total_usd == 3
+
+
+async def test_a_first_read_goes_back_further_in_pieces():
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params)
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW,
+                                         anthropic_cost.BACKFILL_DAYS)
+    # From the API's first day, Jan 1, in 30-day pieces
+    assert seen[0]["starting_at"] == "2026-01-01T00:00:00Z"
+    assert seen[-1]["ending_at"] == "2026-12-29T00:00:00Z"
+    assert len(seen) == 13  # 362 days
+    assert all(p["ending_at"] == n["starting_at"] for p, n in zip(seen, seen[1:]))
+    assert read.spend_from == date(2026, 1, 1)
+
+
+async def test_a_partial_day_is_not_stored():
+    def handler(request):
+        return httpx.Response(200, json={
+            "data": [cost_row("2026-12-26", "m", "100.0"), cost_row("2026-12-27", "m", "100.0"),
+                     cost_row("2026-12-28", "m", "50.0")],
+            "has_more": False, "data_refreshed_at": "2026-12-28T09:00:00Z"})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+    # Data is complete up to Dec 28, 09:00: Dec 28 is partial, so the read covers up to Dec 27
+    assert [s.day for s in read.spend] == [date(2026, 12, 26), date(2026, 12, 27)]
+    assert read.spend_to == date(2026, 12, 28) and "complete up to" in read.note
+
+
+async def test_more_rows_with_no_next_page_fail_the_read():
+    def handler(request):
+        return httpx.Response(200, json={"data": [cost_row("2026-12-27", "m", "1.0")],
+                                         "has_more": True, "next_page": None,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        with pytest.raises(IngestError, match="no next page"):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+
+
+async def test_history_stays_while_the_target_is_named(client, db, anthropic_settings):
+    await new_project(client, "DIY Cut List", "DCL")
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["starting_at"])
+        return report([cost_row((now - timedelta(days=1)).date(), "m", "100.0")])(request)
+    await ingest(handler, now)
+    assert len(seen) > 1  # the first read went back further, in pieces
+    # The admin key taken out (or being changed): no reads, but the days stay
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}")
+    await ingest(report([]), now + timedelta(hours=7))
+    assert await db.fetchval("select count(*) from api_spend_days") == 1
 
 
 def test_cli_takes_the_flags(monkeypatch):

@@ -107,7 +107,7 @@ async def totals(dry_run: bool = False) -> int:
                           for name, (was, now) in change.fields.items())
         print(f"{change.key}: {parts}")
     if result.unknown:
-        print("Left as they are, a cost is still unknown (see the Costs page): "
+        print("Left as they are, a cost still unknown or none recorded (see the Costs page): "
               + ", ".join(result.unknown))
     verb = "would change" if dry_run else "changed"
     print(f"{len(result.changed)} projects' docs {verb}, {result.same} already right."
@@ -124,6 +124,8 @@ async def fixes(apply: bool = False) -> int:
         print("Already done: " + line)
     for line in result.problems:
         print("Left alone, not as expected: " + line)
+    for line in result.notes:
+        print("Still to do: " + line)
     if apply:
         print(f"{len(result.changes)} changes saved. Next: python -m src.ledger totals")
     else:

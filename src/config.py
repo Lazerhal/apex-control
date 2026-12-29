@@ -478,6 +478,18 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
+    def anthropic_targets_one_kind(self):
+        # A key inside a workspace that is also listed would be counted twice, and the report
+        # can't say which workspace a key is in: so key IDs, or workspaces, never both
+        from src.service_ingest.targets import pairs
+        kinds = {item.split("_", 1)[0] for _, item in pairs(self.anthropic_cost_targets)}
+        if len(kinds) > 1:
+            raise ValueError("ANTHROPIC_COST_TARGETS must name API key IDs (apikey_...) or "
+                             "workspaces (wrkspc_...), not both: a key inside a listed workspace "
+                             "would be counted twice")
+        return self
+
+    @model_validator(mode="after")
     def railway_tokens_for_every_service(self):
         from src.service_ingest.targets import pairs
         keys = {key for key, _ in pairs(self.railway_services)}
