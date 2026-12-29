@@ -24,9 +24,17 @@ services:
     image: listmonk/listmonk@sha256:f535d59e14991337a9f2d570273685378ae86b0d7698c3e00da444e3bc205286
     user: "65534:65534"  # nobody: the image's own start script would run it as root
     # Its own start script is skipped (it needs root to change owners). --config '' makes it read
-    # only the LISTMONK_ settings below. --install --idempotent sets up an empty database once,
+    # only the LISTMONK_ settings below. --install --idempotent sets up an empty database once, and
+    # only with an admin password, so an empty one never waits for the first visitor to claim it:
+    # without one, --upgrade refuses a database that isn't set up and Listmonk doesn't start.
     # --upgrade runs a new version's database changes
-    entrypoint: ["sh", "-c", "./listmonk --install --idempotent --yes --config '' && ./listmonk --upgrade --yes --config '' && exec ./listmonk --config ''"]
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        if [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then ./listmonk --install --idempotent --yes --config '' || exit 1; fi;
+        ./listmonk --upgrade --yes --config '' || { echo "The first start needs LISTMONK_ADMIN_USER and LISTMONK_ADMIN_PASSWORD in .env (README step 2)"; exit 1; };
+        exec ./listmonk --config ''
     command: []
     environment:
       LISTMONK_app__address: "0.0.0.0:9000"
@@ -40,7 +48,7 @@ services:
       LISTMONK_db__max_idle: "25"
       LISTMONK_db__max_lifetime: 300s
       # Read only on the very first start, to make your admin account (README step 3). Without
-      # them the admin page would offer to make the first account to whoever opens it first
+      # them that first start stops (see entrypoint), so no first account is left to be claimed
       LISTMONK_ADMIN_USER: "${LISTMONK_ADMIN_USER:-}"
       LISTMONK_ADMIN_PASSWORD: "${LISTMONK_ADMIN_PASSWORD:-}"
       TZ: America/Chicago

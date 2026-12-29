@@ -46,7 +46,8 @@ It takes about 150 MB of memory.
    settings in step 6, not here.
 
 3. Start it. The first start sets up the database and makes your admin account from the two
-   `LISTMONK_ADMIN_` lines, so nobody else can make the first one:
+   `LISTMONK_ADMIN_` lines, so nobody else can make the first one (without them it stops, and
+   `docker compose logs listmonk` says so):
 
    ```sh
    cd ~/repos/apex-control/infra/listmonk && docker compose up -d --wait && curl -s http://127.0.0.1:8140/health
@@ -73,17 +74,21 @@ It takes about 150 MB of memory.
    Save. **Security**: **Enable CAPTCHA** and pick **ALTCHA**, which protects the public sign-up
    form without the internet (hCaptcha needs it and would fail). Save. **Media** stays as it is (`uploads`, `/uploads`).
 
-5. Publish it through the tunnel. In the Cloudflare dashboard: Zero Trust, Networks, Tunnels,
-   `apex-build-node`, **Published application routes** (on older pages: Public Hostname). Add two:
+5. Publish it through the tunnel, Access first, so the admin address is never on the internet
+   without it. In the Cloudflare dashboard: Zero Trust, Access, Applications, **Add an
+   application**, Self-hosted, domain `lists-admin.lazerhal.dev`, with the same policy as
+   `apex.lazerhal.dev`. Save. Do **not** add one for `lists.lazerhal.dev`: subscribers' browsers
+   and mail apps must reach it.
+
+   Then Zero Trust, Networks, Tunnels, `apex-build-node`, **Published application routes** (on
+   older pages: Public Hostname). Add two:
 
    | Subdomain | Domain | Path | Service type | URL |
    | --- | --- | --- | --- | --- |
    | `lists` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8140` |
    | `lists-admin` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8141` |
 
-   Then Zero Trust, Access, Applications, **Add an application**, Self-hosted, domain
-   `lists-admin.lazerhal.dev`, with the same policy as `apex.lazerhal.dev`. Do **not** add one for
-   `lists.lazerhal.dev`: subscribers' browsers and mail apps must reach it. Check it from outside.
+   Check it from outside.
    The first line must print `{"data":true}`, the second `404`, and the third `302` or `403`
    (Access answering before Listmonk; `200` or `307` would mean Access is missing):
 

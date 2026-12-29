@@ -67,8 +67,11 @@ def test_listmonk_reads_only_its_settings_here_and_sets_itself_up():
     service = SERVICES["listmonk"]
     start = service["entrypoint"][-1]
     assert service["entrypoint"][:2] == ["sh", "-c"]
-    assert "--install --idempotent --yes --config ''" in start
-    assert "--upgrade --yes --config ''" in start
+    # It sets up an empty database only with an admin password, so no first account waits to be
+    # claimed; without one, --upgrade refuses an empty database and it stops
+    assert start.startswith('if [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then ./listmonk --install '
+                            "--idempotent --yes --config '' || exit 1; fi;")
+    assert "./listmonk --upgrade --yes --config '' || {" in start and "exit 1; };" in start
     assert start.endswith("exec ./listmonk --config ''")
     assert service["environment"]["LISTMONK_app__address"] == "0.0.0.0:9000"
 
@@ -408,7 +411,34 @@ def test_mail_passes_the_bytes_both_ways(tmp_path):
     assert got == [b"EHLO localhost\r\n"]
 
 
-@pytest.mark.parametrize("addresses", ["[]", "[undefined]", '["not an address"]'])
+def test_mail_tries_the_next_address_when_one_refuses(tmp_path):
+    smtp_port, listen_port = free_port(), free_port()
+    with socket.socket() as smtp:
+        smtp.bind(("127.0.0.1", smtp_port))  # nothing on 127.0.0.2: that one refuses
+        smtp.listen()
+
+        def server():
+            while True:
+                conn, _ = smtp.accept()
+                with conn:
+                    try:
+                        conn.sendall(b"220 smtp.resend.com ESMTP\r\n")
+                    except OSError:
+                        continue
+        threading.Thread(target=server, daemon=True).start()
+
+        forward = mail_forwarder(tmp_path, smtp_port, listen_port,
+                                 addresses='["127.0.0.2", "127.0.0.1"]')
+        try:
+            wait_for(listen_port)
+            with socket.create_connection(("127.0.0.1", listen_port), timeout=5) as listmonk:
+                assert listmonk.recv(65536) == b"220 smtp.resend.com ESMTP\r\n"
+        finally:
+            forward.kill()
+            forward.wait()
+
+
+@pytest.mark.parametrize("addresses", ["[]", "[undefined]", '["not an address"]', "null"])
 def test_mail_closes_the_connection_when_the_lookup_gives_no_address(tmp_path, addresses):
     smtp_port, listen_port = free_port(), free_port()
     reached = []

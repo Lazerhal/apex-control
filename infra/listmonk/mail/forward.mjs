@@ -13,6 +13,7 @@ const NAMESERVERS = ["1.1.1.1", "9.9.9.9"];
 // The usual mail submission ports, and the ones some providers add for networks that block those
 const PORTS = new Set([25, 465, 587, 2465, 2587]);
 const IDLE_MS = 120_000;
+const CONNECT_MS = 10_000;  // per address, before the next one is tried
 const MOST_CONNECTIONS = 20;
 
 const NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -37,25 +38,46 @@ const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, (
   listmonk.on("close", () => smtp?.end());
 
   resolver.resolve4(HOST).then(
-    (addresses) => {
+    (answer) => {
       if (listmonk.destroyed) return;
       // No address would make connect() go to this container itself
-      if (!addresses?.length || !net.isIPv4(addresses[0])) {
+      const addresses = (Array.isArray(answer) ? answer : []).filter((a) => net.isIPv4(a));
+      if (!addresses.length) {
         console.error(`no address for ${HOST}`);
         abort();
         return;
       }
-      smtp = net.connect({ host: addresses[0], port: PORT, allowHalfOpen: true });
-      const active = () => idle.refresh();
-      listmonk.on("data", active);
-      smtp.on("data", active);
-      smtp.on("error", abort);
-      smtp.on("close", () => {
-        clearTimeout(idle);
-        listmonk.end();
-      });
-      listmonk.pipe(smtp).pipe(listmonk);
-      listmonk.resume();
+      // The server's addresses in turn, until one takes the connection
+      const attempt = (i) => {
+        const tried = net.connect({ host: addresses[i], port: PORT, allowHalfOpen: true });
+        const next = () => {
+          tried.destroy();
+          if (listmonk.destroyed) return;
+          if (i + 1 < addresses.length) attempt(i + 1);
+          else {
+            console.error(`could not reach ${HOST} on port ${PORT}`);
+            abort();
+          }
+        };
+        tried.setTimeout(CONNECT_MS, next);
+        tried.once("error", next);
+        tried.once("connect", () => {
+          tried.setTimeout(0);
+          tried.off("error", next);
+          smtp = tried;
+          const active = () => idle.refresh();
+          listmonk.on("data", active);
+          smtp.on("data", active);
+          smtp.on("error", abort);
+          smtp.on("close", () => {
+            clearTimeout(idle);
+            listmonk.end();
+          });
+          listmonk.pipe(smtp).pipe(listmonk);
+          listmonk.resume();
+        });
+      };
+      attempt(0);
     },
     () => {
       console.error(`could not look up ${HOST}`);
