@@ -90,7 +90,10 @@ def test_no_secrets_in_the_files():
 
 
 def test_env_files_are_not_committed():
-    # The repo's own .gitignore, not a global one this checkout may have
+    # The committed .gitignore itself has the rule: `.env` with no slash covers every folder
+    rules = (FOLDER.parent.parent / ".gitignore").read_text().split()
+    assert ".env" in rules and ".env.*" in rules
+    # And git agrees, leaving out a global ignore file this checkout may have
     ignored = subprocess.run(["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "-q",
                               str(FOLDER / ".env")], cwd=FOLDER, capture_output=True)
     if ignored.returncode == 128:
@@ -209,10 +212,16 @@ def ask(port, method, target, headers=(), body=b""):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as caller:
         lines = [f"{method} {target} HTTP/1.1", "Host: lists.lazerhal.dev", "Connection: close",
                  f"Content-Length: {len(body)}", *headers]
-        caller.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+        try:
+            caller.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the page may answer (413) and close before the whole body is sent
         reply = b""
-        while chunk := caller.recv(65536):
-            reply += chunk
+        try:
+            while chunk := caller.recv(65536):
+                reply += chunk
+        except ConnectionResetError:
+            pass
     return int(reply.split(b" ", 2)[1])
 
 

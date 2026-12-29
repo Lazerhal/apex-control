@@ -125,6 +125,9 @@ const open = http.createServer((req, res) => {
 open.maxConnections = MOST_CONNECTIONS;
 open.timeout = IDLE_MS;
 open.headersTimeout = 20_000;
+// The tunnel keeps idle connections for 90 seconds: closing them sooner can meet a request
+// already on its way, which Cloudflare shows as a 502
+open.keepAliveTimeout = 100_000;
 open.requestTimeout = 60_000;
 open.listen(8000, "0.0.0.0");
 
@@ -133,4 +136,5 @@ open.listen(8000, "0.0.0.0");
 const admin = http.createServer((req, res) => forward(req, res, 0));
 admin.maxConnections = 100;
 admin.requestTimeout = 0;  // Node's default would cut off an import after 5 minutes
+admin.keepAliveTimeout = 100_000;
 admin.listen(8001, "0.0.0.0");

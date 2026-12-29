@@ -97,11 +97,12 @@ It takes about 150 MB of memory.
    | `lists-admin` | `lazerhal.dev` | empty | `HTTP` | `127.0.0.1:8151` |
 
    Check it from outside.
-   The first line must print `{"data":true}`, the second `404`, and the third `302` or `403`
-   (Access answering before Listmonk; `200` or `307` would mean Access is missing):
+   The first line must print `{"data":true}`, the second `404`, and the third `302` with an
+   address on `cloudflareaccess.com` (Access answering before Listmonk). `307` with
+   `/admin/login` would be Listmonk itself, which means Access is missing:
 
    ```sh
-   curl -s https://lists.lazerhal.dev/health; echo; curl -s -o /dev/null -w '%{http_code}\n' https://lists.lazerhal.dev/admin; curl -s -o /dev/null -w '%{http_code}\n' https://lists-admin.lazerhal.dev/admin
+   curl -s https://lists.lazerhal.dev/health; echo; curl -s -o /dev/null -w '%{http_code}\n' https://lists.lazerhal.dev/admin; curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://lists-admin.lazerhal.dev/admin
    ```
 
    From now on sign in at <https://lists-admin.lazerhal.dev/admin>.
@@ -109,7 +110,10 @@ It takes about 150 MB of memory.
 6. Sending. First, in Resend: **Domains**, add the domain the newsletters come from and put the DNS
    records it shows in Cloudflare. A subdomain of its own, like `news.geargamedaily.com`, keeps
    newsletter complaints away from the site's other mail. Then **API Keys**, a new key named
-   `Listmonk` with **Sending access** for that domain only. Save it in Bitwarden.
+   `Listmonk` with **Sending access** for that domain only. Save it in Bitwarden. When a second
+   project starts sending, add and verify its domain in Resend too, and give the key that domain
+   as well (or a second SMTP server in Listmonk with a key of its own, its **From addresses / domains**
+   set to that domain).
 
    In Listmonk, Settings, **SMTP**, change the first server (it says `smtp.yoursite.com`):
 
