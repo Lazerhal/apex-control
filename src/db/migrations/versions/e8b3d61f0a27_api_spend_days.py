@@ -1,5 +1,6 @@
-"""api_spend_days: what a project paid a model provider each day, from the provider's own cost
-report (src/service_ingest/anthropic_cost.py)
+"""api_spend_days and api_spend_reads: what a project paid a model provider each day, from the
+provider's own cost report, and how far each target has been read (src/service_ingest/
+anthropic_cost.py)
 
 Revision ID: e8b3d61f0a27
 Revises: d4a7c2e9f813
@@ -40,9 +41,21 @@ def upgrade() -> None:
                             name='uq_api_spend_days_row'),
     )
     op.create_index('idx_api_spend_days_project_day', 'api_spend_days', ['project_id', 'day'])
+    op.create_table(
+        'api_spend_reads',
+        sa.Column('project_id', postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column('source', sa.String(length=20), nullable=False),
+        sa.Column('target', sa.String(length=300), nullable=False),
+        sa.Column('read_from', sa.Date(), nullable=False),
+        sa.Column('read_to', sa.Date(), nullable=False),
+        sa.Column('read_at', sa.DateTime(timezone=True), nullable=False),
+        sa.ForeignKeyConstraint(['project_id'], ['projects.id'], ondelete='CASCADE'),
+        sa.PrimaryKeyConstraint('project_id', 'source', 'target'),
+    )
 
 
 def downgrade() -> None:
     """Downgrade schema."""
+    op.drop_table('api_spend_reads')
     op.drop_index('idx_api_spend_days_project_day', table_name='api_spend_days')
     op.drop_table('api_spend_days')

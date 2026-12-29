@@ -3,10 +3,14 @@ and Cost Analytics API.
 
 Only GET /v1/organizations/analytics/cost, with an Admin API key (sk-ant-admin...) in the
 x-api-key header. That key can read the organization's usage and cost; this module sends GETs to
-that one address only and never changes anything. Each read covers the last DAYS full UTC days
-(today's data lands later, within 4 to 24 hours) and replaces those days in api_spend_days, so a
-day Anthropic revises is corrected on the next read. Ledger adds the days to the project's paid
-model spend (src/ledger/load.py).
+that one address only and never changes anything.
+
+A read starts where the stored history ends (api_spend_reads.read_to), or DAYS full UTC days back
+if that is earlier, so a day Anthropic revises is corrected and a gap left by an outage is
+filled. With nothing stored yet it goes back BACKFILL_DAYS. It asks in pieces of DAYS days (the
+API allows at most 31 in one request). Only the days a piece's data_refreshed_at vouches for are
+kept (today's data lands later, within 4 to 24 hours), and only those replace what api_spend_days
+holds. Ledger adds the days to the project's paid model spend (src/ledger/load.py).
 
 A target is the project's key ID (apikey_...) or a workspace ID (wrkspc_...), as the Claude
 Console shows them: never the key itself.
@@ -25,10 +29,10 @@ COST_PAGE = "https://platform.claude.com/spending/cost"
 API_VERSION = "2026-10-21"
 BETA = "analytics-usage-cost-2026-08-24"
 USER_AGENT = "APEX-Ledger/1.0"
-# Full UTC days read each time, in one request (the API allows at most 31 in one)
+# Full UTC days read again each time, and the most one request asks for (the API allows 31)
 DAYS = 30
-# A target's first read goes this far back, in DAYS-day requests, so Ledger's longest window
-# (365 days) has the spend from the start. The API has nothing before FIRST_DAY
+# With no complete day stored, a read goes this far back, so Ledger's longest window (365 days)
+# has the spend from the start. The API has nothing before FIRST_DAY
 BACKFILL_DAYS = 365
 FIRST_DAY = date(2026, 1, 1)
 PAGE_ROWS = 1000
@@ -43,14 +47,18 @@ class DaySpend:
     requests: int | None
 
 
-def window(now: datetime, days: int = DAYS) -> tuple[datetime, datetime]:
-    """[start, end): the last `days` full UTC days before today, from FIRST_DAY at the earliest."""
-    end = datetime.combine(now.astimezone(timezone.utc).date(), time(0), timezone.utc)
-    first = datetime.combine(FIRST_DAY, time(0), timezone.utc)
-    return max(end - timedelta(days=days), min(first, end)), end
+def first_day(now: datetime, read_to: date | None) -> date:
+    """The first day a read asks for. read_to: the day after the last complete day stored (None:
+    nothing stored). The read starts there, or DAYS days back if that is earlier, and never
+    before BACKFILL_DAYS back or FIRST_DAY: with nothing stored, it starts that far back."""
+    today = now.astimezone(timezone.utc).date()
+    earliest = min(max(FIRST_DAY, today - timedelta(days=BACKFILL_DAYS)), today)
+    if read_to is None:
+        return earliest
+    return max(earliest, min(read_to, today - timedelta(days=DAYS)))
 
 
-def chunks(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+def chunks(start: date, end: date) -> list[tuple[date, date]]:
     """[start, end) in pieces of DAYS days at most, oldest first: one request each."""
     found = []
     while start < end:
@@ -110,17 +118,25 @@ def _money(value: Decimal) -> str:
     return f"${value:,.2f}"
 
 
-def summarize(spend: list[DaySpend], refreshed: str | None, end: date) -> ServiceRead:
-    """The page's facts for the DAYS days before end (a first read holds more days than that).
-    end: the day after the last complete day."""
-    spend = [s for s in spend if s.day >= end - timedelta(days=DAYS)]
-    last_30 = sum((s.amount_usd for s in spend), Decimal(0))
-    week_from = end - timedelta(days=7)
+def summarize(spend: list[DaySpend], refreshed: str | None, start: date, until: date,
+              end: date) -> ServiceRead:
+    """The page's facts for the last DAYS complete days the read holds (a long read holds more).
+    start: the read's first day; until: the day after its last complete day; end: today."""
+    since = max(start, until - timedelta(days=DAYS))
+    days = (until - since).days
+    spend = [s for s in spend if since <= s.day < until]
+    total = sum((s.amount_usd for s in spend), Decimal(0))
+    week_from = until - timedelta(days=7)
     last_7 = sum((s.amount_usd for s in spend if s.day >= week_from), Decimal(0))
     requests = sum(s.requests or 0 for s in spend)
-    facts = [Fact(label=f"Last {DAYS} days", value=f"{_money(last_30)} from {requests:,} "
-                  f"request{'s' if requests != 1 else ''}"),
-             Fact(label="Last 7 days", value=_money(last_7))]
+    last = until - timedelta(days=1)
+    # Named by what they hold: when Anthropic's data stops before today, they end earlier
+    span = (f"last {days} day{'s' if days != 1 else ''}" if until >= end
+            else f"{days} day{'s' if days != 1 else ''} to {last:%b} {last.day}")
+    facts = [Fact(label=span[0].upper() + span[1:],
+                  value=f"{_money(total)} from {requests:,} request{'s' if requests != 1 else ''}"),
+             Fact(label="Last 7 days" if until >= end else f"7 days to {last:%b} {last.day}",
+                  value=_money(last_7))]
     by_model: dict[str, Decimal] = {}
     for s in spend:
         by_model[s.model] = by_model.get(s.model, Decimal(0)) + s.amount_usd
@@ -132,16 +148,16 @@ def summarize(spend: list[DaySpend], refreshed: str | None, end: date) -> Servic
     if refreshed:
         facts.append(Fact(label="Complete up to", value=refreshed[:16].replace("T", " ") + " UTC",
                           at=refreshed))
-    return ServiceRead(status=f"last {DAYS} days", health="good", name="Anthropic API",
-                       url=COST_PAGE, facts=facts)
+    return ServiceRead(status=span, health="good", name="Anthropic API", url=COST_PAGE,
+                       facts=facts)
 
 
-def _stamp(moment: datetime) -> str:
-    return moment.isoformat().replace("+00:00", "Z")
+def _stamp(day: date) -> str:
+    return datetime.combine(day, time(0), timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: datetime,
-                  end: datetime) -> tuple[list, str | None]:
+async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: date,
+                  end: date) -> tuple[list, str | None]:
     """Every row of one request's range, page by page, and its data_refreshed_at."""
     base = [("starting_at", _stamp(start)), ("ending_at", _stamp(end)),
             ("time_bucket_width", "1d"), ("group_by[]", "model"),
@@ -164,39 +180,56 @@ async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: 
     raise IngestError(f"{NAME}'s cost report ran past {MAX_PAGES} pages")
 
 
-def complete_until(refreshed: str | None, end: date) -> date:
+def complete_until(refreshed: str, end: date) -> date:
     """The day after the last complete day: data_refreshed_at marks where complete data ends, so
     its own day is partial. Never after end."""
-    if refreshed is None:
-        return end
     return min(end, datetime.fromisoformat(refreshed).astimezone(timezone.utc).date())
 
 
 async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: datetime,
-               days: int = DAYS) -> ServiceRead:
-    """The last `days` full UTC days (a target's first read: BACKFILL_DAYS), in requests of
-    DAYS days. Only complete days are kept: the read replaces exactly those."""
-    start, end = window(now, days)
+               read_to: date | None = None) -> ServiceRead:
+    """From first_day(now, read_to) to today, in requests of DAYS days.
+
+    Each piece is judged by its own data_refreshed_at:
+    - rows with no data_refreshed_at: IngestError, since nothing says the days are complete;
+    - no rows and no data_refreshed_at: its stored days stay as they are. It counts as complete
+      (spend_covers) only when another piece's data_refreshed_at, which is the whole
+      organization's, is past its end;
+    - otherwise its days up to data_refreshed_at's day replace the stored ones (spend_replaces).
+    With nothing complete at all, the read has no spend, and the next read starts as far back."""
+    start, end = first_day(now, read_to), now.astimezone(timezone.utc).date()
     headers = {"x-api-key": admin_key, "anthropic-version": API_VERSION,
                "anthropic-beta": BETA, "User-Agent": USER_AGENT}
-    spend, refreshed, any_rows = [], None, False
+    pieces = []
     for piece_start, piece_end in chunks(start, end):
-        found, piece_refreshed = await _report(client, headers, target, piece_start, piece_end)
+        found, refreshed = await _report(client, headers, target, piece_start, piece_end)
+        if found and refreshed is None:
+            raise IngestError(f"{NAME} sent costs without saying how complete they are")
         # Each piece's rows must be inside that piece: no day is counted twice
-        spend.extend(parse(found, piece_start.date(), piece_end.date()))
-        any_rows = any_rows or bool(found)
-        # The newest piece's is the one that counts; every piece reads the same data
-        refreshed = piece_refreshed or refreshed
-    if not any_rows and refreshed is None:
-        # Nothing has landed for the range yet: no figure, and the days stored stay as they are
+        pieces.append((piece_start, piece_end, parse(found, piece_start, piece_end), refreshed))
+    vouched = [(complete_until(r, end), r) for *_, r in pieces if r is not None]
+    until, newest = max(vouched, default=(None, None))
+    spend, replaces, covers = [], [], []
+    for piece_start, piece_end, rows, refreshed in pieces:
+        if refreshed is None:
+            if until is not None and piece_end <= until:
+                covers.append((piece_start, piece_end))
+            continue
+        piece_until = min(piece_end, complete_until(refreshed, end))
+        if piece_until <= piece_start:
+            continue
+        spend.extend(s for s in rows if s.day < piece_until)
+        replaces.append((piece_start, piece_until))
+        covers.append((piece_start, piece_until))
+    if not covers:
+        # Nothing complete for these days yet: no figure, and the days stored stay as they are
         return ServiceRead(status="no data yet", health="unknown", name="Anthropic API",
-                           url=COST_PAGE, note="Anthropic has no cost data for these days yet.")
-    until = complete_until(refreshed, end.date())
-    spend = [s for s in spend if s.day < until]
-    result = summarize(spend, refreshed, until)
-    if until < end.date():
+                           url=COST_PAGE, note="Anthropic has no complete cost data for these "
+                                               "days yet.")
+    until = max(to for _, to in covers)
+    result = summarize(spend, newest, start, until, end)
+    if until < end:
         result.note = (f"Anthropic's data is complete up to {until.isoformat()}: later days are "
                        "read again once they are.")
-    result.spend = spend
-    result.spend_from, result.spend_to = start.date(), max(until, start.date())
+    result.spend, result.spend_replaces, result.spend_covers = spend, replaces, covers
     return result

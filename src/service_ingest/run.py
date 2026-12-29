@@ -12,7 +12,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import and_, delete, not_, or_, select
@@ -21,7 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
-from src.db.models import ApiSpendDay, Project, ServiceRead as ServiceReadRow
+from src.db.models import ApiSpendDay, ApiSpendRead, Project, ServiceRead as ServiceReadRow
 from src.service_ingest import anthropic_cost, ga4, railway, render, search_console, supabase
 from src.service_ingest.base import (
     HEALTH, MAX_ERROR, IngestError, ServiceRead, new_client, text)
@@ -53,9 +53,11 @@ class Target:
     target: str  # what is stored and shown: ids or a site, never a key
     # read(client, now): the read, with the key inside
     read: Callable[[httpx.AsyncClient, datetime], Awaitable[ServiceRead]]
-    # The same for a target never read well before, when its first read goes further back
-    # (Anthropic's cost report fills its history). None: read is used
-    read_first: Callable[[httpx.AsyncClient, datetime], Awaitable[ServiceRead]] | None = None
+    # For a cost report: read_since(client, now, read_to), where read_to is how far its stored
+    # history is complete (api_spend_reads, None for none), so the read starts there. When set,
+    # it is used in place of read
+    read_since: Callable[[httpx.AsyncClient, datetime, date | None],
+                         Awaitable[ServiceRead]] | None = None
 
 
 @dataclass(frozen=True)
@@ -102,8 +104,8 @@ def targets(settings=None) -> list[Target]:
                 key, "anthropic", target,
                 lambda client, now, k=settings.anthropic_admin_key, t=target:
                 anthropic_cost.read(client, k, t, now),
-                read_first=lambda client, now, k=settings.anthropic_admin_key, t=target:
-                anthropic_cost.read(client, k, t, now, anthropic_cost.BACKFILL_DAYS)))
+                read_since=lambda client, now, read_to, k=settings.anthropic_admin_key, t=target:
+                anthropic_cost.read(client, k, t, now, read_to)))
     return found
 
 
@@ -144,17 +146,54 @@ async def store(db: AsyncSession, project_id, target: Target, now: datetime,
 
 async def store_spend(db: AsyncSession, project_id, target: Target, now: datetime,
                       read: ServiceRead) -> None:
-    """A cost report's days replace the ones stored for the days it covered (in the caller's
-    transaction, with the read itself)."""
+    """A cost report's days replace the ones stored for the ranges it vouches for, and
+    api_spend_reads moves on through the ranges it shows complete (in the caller's transaction,
+    with the read itself)."""
     mine = and_(ApiSpendDay.project_id == project_id, ApiSpendDay.source == target.source,
                 ApiSpendDay.target == target.target)
-    await db.execute(delete(ApiSpendDay).where(
-        mine, ApiSpendDay.day >= read.spend_from, ApiSpendDay.day < read.spend_to))
+    for day_from, day_to in read.spend_replaces:
+        await db.execute(delete(ApiSpendDay).where(
+            mine, ApiSpendDay.day >= day_from, ApiSpendDay.day < day_to))
     if read.spend:
         await db.execute(insert(ApiSpendDay), [
             dict(project_id=project_id, source=target.source, target=target.target, day=s.day,
                  model=s.model, amount_usd=s.amount_usd, requests=s.requests, read_at=now)
             for s in read.spend])
+    await _advance(db, project_id, target, now, read.spend_covers)
+
+
+def complete_through(read_from: date | None, read_to: date | None,
+                     covers: list) -> tuple[date | None, date | None]:
+    """[read_from, read_to) after a read whose complete ranges are covers (oldest first): it only
+    grows through ranges that touch it, so a gap (a range the read could not vouch for) stops it
+    there, and the next read starts at that gap."""
+    for day_from, day_to in covers:
+        if read_to is None:
+            read_from, read_to = day_from, day_to
+        elif day_from > read_to:
+            break
+        elif day_to >= read_from:
+            read_from, read_to = min(read_from, day_from), max(read_to, day_to)
+    return read_from, read_to
+
+
+async def _advance(db: AsyncSession, project_id, target: Target, now: datetime,
+                   covers: list) -> None:
+    if not covers:
+        return
+    key = and_(ApiSpendRead.project_id == project_id, ApiSpendRead.source == target.source,
+               ApiSpendRead.target == target.target)
+    known = (await db.execute(select(ApiSpendRead.read_from, ApiSpendRead.read_to)
+                              .where(key).with_for_update())).first()
+    read_from, read_to = complete_through(*(known or (None, None)), covers)
+    if known is not None and (read_from, read_to) == tuple(known):
+        return
+    values = dict(read_from=read_from, read_to=read_to, read_at=now)
+    await db.execute(insert(ApiSpendRead)
+                     .values(project_id=project_id, source=target.source, target=target.target,
+                             **values)
+                     .on_conflict_do_update(index_elements=["project_id", "source", "target"],
+                                            set_=values))
 
 
 async def _forget_unlisted(db: AsyncSession, listed: set[tuple], spend_kept: set[tuple]) -> None:
@@ -162,7 +201,8 @@ async def _forget_unlisted(db: AsyncSession, listed: set[tuple], spend_kept: set
     spend days of targets no longer named, so a key ID taken out (or moved to another project)
     stops counting. spend_kept: the targets still named, read or not: an admin key taken out
     or being changed stops the reads, but never loses the history older than one read holds."""
-    for model, kept in ((ServiceReadRow, listed), (ApiSpendDay, spend_kept)):
+    for model, kept in ((ServiceReadRow, listed), (ApiSpendDay, spend_kept),
+                        (ApiSpendRead, spend_kept)):
         gone = delete(model)
         if kept:
             gone = gone.where(not_(or_(*(and_(model.project_id == pid, model.source == source,
@@ -195,6 +235,9 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
               checked_at, ok_at, error in (await db.execute(select(
                   ServiceReadRow.project_id, ServiceReadRow.source, ServiceReadRow.target,
                   ServiceReadRow.checked_at, ServiceReadRow.ok_at, ServiceReadRow.error))).all()}
+    complete_to = {(pid, source, target): read_to for pid, source, target, read_to in
+                   (await db.execute(select(ApiSpendRead.project_id, ApiSpendRead.source,
+                                            ApiSpendRead.target, ApiSpendRead.read_to))).all()}
     counts = {"ok": 0, "failed": 0, "not_due": 0}
     if unknown:
         counts["unknown_keys"] = unknown
@@ -221,10 +264,12 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
                 left += 1
                 continue
             error = None
-            first = row is None or row.ok_at is None
-            reader = target.read_first if first and target.read_first else target.read
             try:
-                read = await reader(client, now)
+                if target.read_since:
+                    read = await target.read_since(client, now, complete_to.get(
+                        (project_id, target.source, target.target)))
+                else:
+                    read = await target.read(client, now)
             except IngestError as e:
                 read, error = None, str(e)[:MAX_ERROR]
             except (AttributeError, TypeError, KeyError, IndexError, ValueError):

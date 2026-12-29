@@ -41,11 +41,15 @@ class ServiceRead:
     url: str | None = None   # its page in the service's dashboard
     facts: list[Fact] = field(default_factory=list)
     note: str | None = None  # something the read left out, in APEX's words
-    # A cost report's days (anthropic_cost.DaySpend), for api_spend_days: they replace the days
-    # stored for [spend_from, spend_to). None: the read has no spend to store
+    # A cost report's days (anthropic_cost.DaySpend), for api_spend_days. None: the read has no
+    # spend to store
     spend: list | None = None
-    spend_from: object = None  # a date
-    spend_to: object = None
+    # [from, to) date ranges, oldest first: the days of each range are replaced by the read's
+    # (a range the report could not vouch for is not in it, so its stored days stay)
+    spend_replaces: list = field(default_factory=list)
+    # [from, to) ranges the read shows complete, oldest first (the replaced ones and any that
+    # are empty before a later complete one): how far api_spend_reads may move
+    spend_covers: list = field(default_factory=list)
 
 
 class IngestError(Exception):

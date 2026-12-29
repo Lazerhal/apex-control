@@ -1175,6 +1175,23 @@ class ApiSpendDay(Base):
     )
 
 
+class ApiSpendRead(Base):
+    """How far one target's cost report has been read into api_spend_days: every day in
+    [read_from, read_to) is complete and stored (a day with no spend has no row). The next read
+    starts at read_to, or 30 days back if that is earlier, so a gap left by an outage is filled
+    and a day the provider revised is corrected. No row: no complete day stored yet, so the next
+    read goes back as far as the report allows."""
+    __tablename__ = "api_spend_reads"
+
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"),
+                        primary_key=True)
+    source = Column(String(20), primary_key=True)
+    target = Column(String(300), primary_key=True)
+    read_from = Column(Date, nullable=False)
+    read_to = Column(Date, nullable=False)
+    read_at = Column(DateTime(timezone=True), nullable=False)
+
+
 # ── Project Type Extensions ───────────────────────────────────────
 
 class ProjectExtProductTool(Base):

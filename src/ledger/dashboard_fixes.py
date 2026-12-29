@@ -14,8 +14,9 @@ year), GGD for Railway ($5 a month, its own) and its domain ($11.48 a year), DCL
 Each change is made only over the value the check found (or the value it sets, which is then
 skipped as done), so running it again changes nothing, and it never undoes an edit made since:
 a value that is neither is listed as a problem and left alone. The Anthropic API vendor's amount
-stays unknown until Anthropic's cost report has been read for DCL once (its spend comes from
-there); run the command again after that first read and it sets the amount to 0. Only APEX's
+stays unknown until Anthropic's cost report has stored complete days for every target named for
+DCL (its spend comes from there); run the command again after that and it sets the amount to 0.
+Only APEX's
 own database changes; nothing outside APEX is called. After --apply,
 `python -m src.ledger totals` (or the hourly job) writes Ledger's monthly figures into each
 project's docs.
@@ -27,11 +28,12 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from src.db.models import (LedgerDependency, LedgerVendor, Project, Service, ServiceRead,
-                           Task)
+from src.config import get_settings
+from src.db.models import ApiSpendRead, LedgerDependency, LedgerVendor, Project, Service, Task
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.scribe.store import Store
+from src.service_ingest.targets import pairs
 
 TODAY = "Dec 29, 2026"
 
@@ -42,8 +44,12 @@ APEX_STATUS = (
     "and watched) is under way: GGD and DCL onboarding, Listmonk, PostHog and the Plausible and "
     "Sentry findings are done; the dashboard check of all four projects and the Google app "
     "(Jan 5) are left.")
-# The note the check found starts this way
-APEX_STATUS_WAS = "Stage 1 "
+# The note the check found, word for word: any other note was written since and is left alone
+APEX_STATUS_WAS = (
+    "Stage 1 (Memory and routing, Dec 19 to Jan 4) is nearly done: APScheduler, LiteLLM with "
+    "Langfuse, Ollama GPU tuning, Hermes through Austin, Superpowers and the Scribe docs engine "
+    "are deployed. Open: the first real automatic handoff, and Austin's remaining commands in "
+    "Stage 2.")
 
 # The Anthropic API's amount: None (unknown) until the cost report has been read for this
 # project, then 0, since its spend comes from the report into the model spend
@@ -136,11 +142,20 @@ async def _vendor(db, name: str):
                            .where(func.lower(LedgerVendor.name) == name.lower()))
 
 
-async def _anthropic_read(db, project) -> bool:
-    """Whether Anthropic's cost report has been read well for the project at least once."""
-    return project is not None and await db.scalar(select(ServiceRead.id).where(
-        ServiceRead.project_id == project.id, ServiceRead.source == "anthropic",
-        ServiceRead.ok_at.is_not(None)).limit(1)) is not None
+async def _anthropic_read(db, project, settings=None) -> bool:
+    """Whether Anthropic's cost report has stored complete days for every target the settings
+    name for the project (ANTHROPIC_COST_TARGETS): a read with no data yet doesn't count, and
+    neither does one target of two."""
+    if project is None:
+        return False
+    named = {target for key, target in pairs((settings or get_settings()).anthropic_cost_targets)
+             if key == project.key}
+    if not named:
+        return False
+    read = set(await db.scalars(select(ApiSpendRead.target).where(
+        ApiSpendRead.project_id == project.id, ApiSpendRead.source == "anthropic",
+        ApiSpendRead.target.in_(named))))
+    return read == named
 
 
 async def _now_live(db, projects: dict, result: Result) -> None:
@@ -165,9 +180,12 @@ async def _now_live(db, projects: dict, result: Result) -> None:
                 result.problems.append(f"Ledger: {vendor.name} has no use by {key}")
             elif dep.status == "in-use":
                 result.skipped.append(f"Ledger: {vendor.name} for {key} is in use")
-            else:
+            elif dep.status == "planned":
                 dep.status = "in-use"
                 result.changes.append(f"Ledger: {vendor.name} for {key} planned → in use")
+            else:
+                result.problems.append(f"Ledger: {vendor.name} for {key} is {dep.status}, "
+                                       "not planned")
 
 
 async def _domain(db, result: Result) -> None:
@@ -242,7 +260,7 @@ async def _status_note(db, projects: dict, result: Result) -> None:
         result.problems.append("No live project APX")
     elif note == APEX_STATUS:
         result.skipped.append("APX: status note is current")
-    elif note.startswith(APEX_STATUS_WAS):
+    elif note == APEX_STATUS_WAS:
         store = await Store(db, apex).load()
         await store.set_field("project-summary", "status_note", APEX_STATUS)
         result.changes.append("APX: status note → Stages 1 and 2 complete, Stage 4 under way")
@@ -263,7 +281,11 @@ async def _cost_items(db, projects: dict, result: Result) -> None:
                           if (row.get("name") or "").strip().lower() == item.name.lower()), None)
             values = {"type": item.type, "amount_usd": item.amount, "notes": item.notes}
             row = rows[index] if index is not None else None
-            if row is None:
+            if row is None and item.was:
+                # The check found it, so someone has taken it out since: theirs to put back
+                result.problems.append(f"{key} docs: {item.name} has been removed since the "
+                                       "check: left out")
+            elif row is None:
                 await store.add_row("costs", {"name": item.name, **values})
                 result.changes.append(f"{key} docs: added cost item {item.name} "
                                       f"({item.type}, ${item.amount})")
