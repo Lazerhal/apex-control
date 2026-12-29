@@ -150,8 +150,12 @@ Log in once (the OAuth "Desktop app" client file goes in `~/.config/apex/google-
 
 It listens on `localhost:8765` for Google's answer, saves the login to
 `~/.config/apex/google-token.json` (mode 600), and prints the account and scopes granted, never
-a token. The Google app is in Testing mode, so a login lasts 7 days. After that the helpers
-raise `GoogleAuthError` with "rerun scripts/google_auth.py".
+a token. While the Google app is in Testing mode, a login lasts 7 days. After that the helpers
+raise `GoogleAuthError` with "rerun scripts/google_auth.py". Publishing the app ends that: it
+needs the public homepage and privacy page at <https://lazerhal.dev>, which
+[infra/site](infra/site/README.md) serves, and that README has the Google Cloud steps. The privacy
+page says what APEX reads and keeps, so a change to what the Google helpers read changes it too
+(`tests/test_site_setup.py` checks that it names every scope asked for).
 
 In Telegram, Austin (owner chat only) takes two Google commands:
 
