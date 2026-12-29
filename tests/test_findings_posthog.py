@@ -197,6 +197,27 @@ async def test_a_collapse_is_not_a_full_read():
     assert found.covered == [] and found.keys == ["DCL"]
 
 
+async def test_the_week_after_a_collapse_covers_only_the_page_view_finding():
+    # The week before was the outage, so there is no baseline; page views are back, so the
+    # "almost no page views" finding is over, while plans and checkouts can't be judged yet
+    world = World({"123456": (week(200, 40), week(3, 0))})
+    async with world.client() as client:
+        found = await posthog.read(client, settings(**POSTHOG), NOW)
+    assert found.drafts == [] and found.covered == [("DCL", "posthog 123456 pageviews ")]
+
+
+async def test_slow_projects_stop_before_the_job_runs_out(monkeypatch):
+    world = World({"1": (week(190, 20), week(200, 40)), "2": (week(190, 20), week(200, 40))})
+    clock = iter([0, 0, posthog.READ_BUDGET_SECONDS])
+    monkeypatch.setattr(posthog, "monotonic", lambda: next(clock))
+    async with world.client() as client:
+        found = await posthog.read(client, settings(posthog_key=POSTHOG_KEY,
+                                                    posthog_projects="DCL=1,GGD=2"), NOW)
+    assert found.read == 1 and found.keys == ["DCL"] and len(world.calls) == 1
+    assert found.errors == ["PostHog (project 2) was not read: this hour's 300 seconds for "
+                            "PostHog ran out"]
+
+
 async def test_absent_or_failing():
     world = World({"123456": (week(), week())})
     async with world.client() as client:

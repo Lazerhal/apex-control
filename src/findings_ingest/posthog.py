@@ -26,6 +26,7 @@ A finding keeps being updated through its ISO week; the next week a new one may 
 finding of the same kind still open from an earlier week is updated rather than made again.
 """
 import logging
+from time import monotonic  # datetime's time is imported below
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -46,6 +47,8 @@ EVENTS = (PAGEVIEW, PLANS, PROMPTS, CLICKS, CHECKOUTS)
 # shared 20-second wait would fail a query that was about to answer. Two projects at this wait
 # still fit well inside the findings job's 10 minutes
 QUERY_TIMEOUT_SECONDS = 60
+# All PostHog projects together, so Sentry, Plausible and the save keep their share of the 10
+READ_BUDGET_SECONDS = 300
 
 MIN_PAGEVIEWS = 50
 MIN_PLANS = 10
@@ -210,10 +213,13 @@ def judge(project_key: str, project_id: str, today: date, now: dict, before: dic
 
 
 async def read_project(client: httpx.AsyncClient, base_url: str, key: str, project_key: str,
-                       project_id: str, today: date, zone: ZoneInfo) -> tuple[list[Draft], bool]:
-    """The project's findings, and whether its two weeks were compared in full: with a baseline,
-    and page views not all but gone. When they are, plans and checkouts fell with the site and
-    say nothing, so their open findings must not be marked quiet as back in range."""
+                       project_id: str, today: date, zone: ZoneInfo) -> tuple[list[Draft], list[str]]:
+    """The project's findings, and the refs whose open findings this read covers (store.save's
+    covered). All of them when the two weeks were compared in full: with a baseline, and page
+    views not all but gone. With page views gone, plans and checkouts fell with the site and say
+    nothing, so their open findings must not be marked quiet as back in range. With no baseline
+    but page views back above MIN_PAGEVIEWS (the week after a collapse), only the page-view
+    finding is covered: the site is back, and its "almost no page views" finding is over."""
     this_week, last_week = weeks(today)
     answer = await call_json(
         client, f"PostHog (project {project_id})", "POST",
@@ -229,8 +235,13 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
                   404: "no such project; check the id in POSTHOG_PROJECTS"},
         timeout=QUERY_TIMEOUT_SECONDS)
     now, before = tallies(answer)
-    whole = has_baseline(before) and not collapsed(now, before)
-    return judge(project_key, project_id, today, now, before), whole
+    if has_baseline(before) and not collapsed(now, before):
+        cover = [f"posthog {project_id} "]
+    elif not has_baseline(before) and now[PAGEVIEW] >= MIN_PAGEVIEWS:
+        cover = [f"posthog {project_id} pageviews "]
+    else:
+        cover = []
+    return judge(project_key, project_id, today, now, before), cover
 
 
 async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
@@ -243,10 +254,17 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
     zone = ZoneInfo(settings.apex_timezone)
     today = now.astimezone(zone).date()
     base_url = settings.posthog_url.rstrip("/")
+    started = monotonic()
     for project_key, project_id in settings.posthog_project_list:
+        # Projects are read one after another, each allowed QUERY_TIMEOUT_SECONDS: stop before
+        # slow ones use up the findings job's time, so what was read is still saved
+        if monotonic() - started + QUERY_TIMEOUT_SECONDS > READ_BUDGET_SECONDS:
+            found.errors.append(f"PostHog (project {project_id}) was not read: this hour's "
+                                f"{READ_BUDGET_SECONDS} seconds for PostHog ran out")
+            continue
         try:
-            drafts, compared = await read_project(client, base_url, settings.posthog_key,
-                                                  project_key, project_id, today, zone)
+            drafts, cover = await read_project(client, base_url, settings.posthog_key,
+                                               project_key, project_id, today, zone)
         except SourceError as e:
             logger.warning("Findings ingestor: %s", e)
             found.errors.append(str(e))
@@ -254,6 +272,5 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
         found.drafts.extend(drafts)
         found.read += 1
         found.keys.append(project_key)
-        if compared:
-            found.covered.append((project_key, f"posthog {project_id} "))
+        found.covered.extend((project_key, start) for start in cover)
     return found
