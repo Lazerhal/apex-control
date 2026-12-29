@@ -88,7 +88,7 @@ async def run_job(job_id: str) -> None:
     await record(job_id, "failed" if error else SKIPPED if outcome == SKIPPED else "ok", error)
     if error:
         await emit_event("failed", spec, error=error, latency_ms=latency_ms)
-    elif not spec.quiet:
+    elif not spec.quiet and outcome != SKIPPED:
         await emit_event("completed", spec, latency_ms=latency_ms)
 
 

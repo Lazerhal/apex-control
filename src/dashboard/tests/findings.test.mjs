@@ -247,18 +247,28 @@ describe('checkLines', () => {
   };
   const lines = (extra) => findings.checkLines({ ...base, ...extra }, NOW, 'America/Chicago');
 
-  test('a run that went well says nothing to report, with its time and the next one', () => {
+  test('a run that went well says nothing new to report, with its time and the next one', () => {
     const [first, second] = lines({});
-    assert.equal(first, 'Last checked 2:20 PM (40 min ago): nothing to report. Next check 3:20 PM.');
+    assert.equal(first, 'Last checked 2:20 PM (40 min ago): nothing new to report. Next check 3:20 PM.');
     assert.match(second, /^It reads Sentry \(3 projects, errors in the last 24 hours\) and Plausible \(2 sites,/);
   });
 
-  test('a failed, missed or interrupted run never says nothing to report', () => {
+  test('a failed, missed or interrupted run never says nothing new to report', () => {
     for (const result of ['failed', 'missed', 'interrupted', 'running', 'skipped']) {
       const [first] = lines({ last_result: result });
-      assert.doesNotMatch(first, /nothing to report/);
+      assert.doesNotMatch(first, /nothing new to report/);
     }
     assert.match(lines({ last_result: 'failed' })[0], /^The last check failed 2:20 PM \(40 min ago\)\./);
+  });
+
+  test('a check long past its time says the scheduler may be stopped, and warns', () => {
+    const late = { next_run: new Date(Date.UTC(2026, 11, 28, 20, 40)).toISOString() }; // 2:40 PM
+    assert.equal(lines(late)[0],
+      'Last checked 2:20 PM (40 min ago): nothing new to report. The check due 2:40 PM has not run, so the scheduler may be stopped.');
+    assert.match(findings.checkProblem({ ...base, ...late }, NOW, 'America/Chicago'), /scheduler may be stopped/);
+    // A few minutes late is not overdue
+    const soon = { next_run: new Date(Date.UTC(2026, 11, 28, 20, 50)).toISOString() };
+    assert.equal(findings.checkProblem({ ...base, ...soon }, NOW, 'America/Chicago'), null);
   });
 
   test('a skipped run says nothing was checked', () => {

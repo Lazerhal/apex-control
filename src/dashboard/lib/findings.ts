@@ -265,11 +265,22 @@ function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
 
+// How long past its time a check may start before the page calls it overdue: the scheduler may be
+// a few minutes late, as after the PC woke up
+const OVERDUE_MS = 15 * 60 * 1000;
+
+// The next check's time has passed and no run started: the scheduler may not be running
+function overdue(check: FindingsCheck, now: number): boolean {
+  const next = time(check.next_run);
+  return check.last_result !== 'running' && next !== -Infinity && next < now - OVERDUE_MS;
+}
+
 // How a run can end that leaves findings possibly missing
 const TROUBLE_BEFORE = ['failed', 'missed', 'interrupted'];
 
 // What the empty Findings page says about the hourly check: its last run first, then what it
-// reads. Never claims "nothing to report" unless the last run went well.
+// reads. Never claims "nothing new to report" unless the last run went well. ("New": findings
+// closed earlier may still be what the check sees.)
 export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZone?: string): string[] {
   const sources: string[] = [];
   if (check.sentry.on) sources.push(`Sentry (${plural(check.sentry.count, 'project')}, errors in the last 24 hours)`);
@@ -282,7 +293,7 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
   let first: string;
   switch (check.last_result) {
     case 'ok':
-      first = last ? `Last checked ${last} (${ago(check.last_run, now)}): nothing to report.` : 'Last check went well: nothing to report.';
+      first = last ? `Last checked ${last} (${ago(check.last_run, now)}): nothing new to report.` : 'Last check went well: nothing new to report.';
       break;
     case 'failed':
       first = `The last check failed${when}. The supervisor has the details; findings may be missing until it runs again.`;
@@ -303,7 +314,8 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
     default:
       first = 'The hourly check has not run yet.';
   }
-  if (next) first += ` Next check ${next}.`;
+  if (overdue(check, now)) first += ` The check due ${next} has not run, so the scheduler may be stopped.`;
+  else if (next) first += ` Next check ${next}.`;
   return [first, `It reads ${sources.join(' and ')}.`];
 }
 
@@ -313,6 +325,7 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
 // off (previous_result).
 export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
   if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
+  if (overdue(check, now)) return checkLines(check, now, timeZone)[0];
   const troubleBefore = check.last_result === 'running' && TROUBLE_BEFORE.includes(check.previous_result ?? '');
   // A skipped run read nothing, so a list shown after it may be out of date too
   if (!troubleBefore && ![...TROUBLE_BEFORE, 'skipped'].includes(check.last_result ?? '')) return null;

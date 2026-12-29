@@ -239,7 +239,7 @@ async def test_running_keeps_the_error_of_the_run_before(start, db, use_jobs, wo
 
 
 async def test_skipped_run_keeps_the_last_run(start, db, use_jobs, work):
-    use_jobs(quiet=True)
+    use_jobs()
     await start()
     await service.run_job("nightly")
     ran = (await registry(db))["last_run"]
@@ -247,7 +247,8 @@ async def test_skipped_run_keeps_the_last_run(start, db, use_jobs, work):
     await service.run_job("nightly")
     row = await registry(db)
     assert (row["last_result"], row["last_error"], row["last_run"]) == ("skipped", None, ran)
-    assert await db.fetchval("select count(*) from events") == 0
+    # Only the run that did its work sent job.completed
+    assert await db.fetchval("select count(*) from events where kind = 'job.completed'") == 1
 
 
 async def test_job_that_hangs_is_stopped(start, db, use_jobs, work):
