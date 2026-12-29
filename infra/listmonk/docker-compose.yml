@@ -112,6 +112,10 @@ services:
     environment:
       SMTP_HOST: "${SMTP_HOST:?set it in infra/listmonk/.env}"
       SMTP_PORT: "${SMTP_PORT:?set it in infra/listmonk/.env}"
+    # It listens on the mail server's port (465, 587...) as a user without capabilities. Docker
+    # already sets this for a container's own network; said here so it never depends on that
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     volumes:
       - ./mail:/apex:ro
     read_only: true

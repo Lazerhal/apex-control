@@ -60,7 +60,9 @@ const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "transfer-en
 
 function withoutHopByHop(headers) {
   const kept = { ...headers };
-  for (const name of HOP_BY_HOP) delete kept[name];
+  // Headers that Connection names are about this connection too (RFC 9110, section 7.6.1)
+  const named = String(headers.connection || "").split(",").map((name) => name.trim().toLowerCase());
+  for (const name of [...HOP_BY_HOP, ...named]) if (name) delete kept[name];
   return kept;
 }
 
@@ -76,6 +78,11 @@ function forward(req, res, mostBytes) {
   const listmonk = http.request({ ...LISTMONK, method: req.method, path: req.url, headers });
   listmonk.on("response", (answer) => {
     res.writeHead(answer.statusCode, withoutHopByHop(answer.headers));
+    // Listmonk stopped partway through its answer: the caller's answer can't be finished either
+    answer.on("error", () => res.destroy());
+    answer.on("close", () => {
+      if (!answer.complete) res.destroy();
+    });
     answer.pipe(res);
   });
   listmonk.on("error", () => {

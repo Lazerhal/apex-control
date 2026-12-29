@@ -59,6 +59,8 @@ def test_containers_are_pinned_and_limited():
     assert SERVICES["uploads"]["entrypoint"] == ["chown", "65534:65534", "/listmonk/uploads"]
     assert SERVICES["uploads"]["restart"] == "no"
     assert SERVICES["page"]["read_only"] and SERVICES["mail"]["read_only"]
+    # mail listens on the mail server's own port (465, 587, 25...) with no capabilities
+    assert SERVICES["mail"]["sysctls"] == {"net.ipv4.ip_unprivileged_port_start": "0"}
 
 
 def test_listmonk_reads_only_its_settings_here_and_sets_itself_up():
@@ -83,8 +85,9 @@ def test_no_secrets_in_the_files():
 
 
 def test_env_files_are_not_committed():
-    ignored = subprocess.run(["git", "check-ignore", "-q", str(FOLDER / ".env")],
-                             cwd=FOLDER, capture_output=True)
+    # The repo's own .gitignore, not a global one this checkout may have
+    ignored = subprocess.run(["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "-q",
+                              str(FOLDER / ".env")], cwd=FOLDER, capture_output=True)
     if ignored.returncode == 128:
         pytest.skip("not a git checkout")
     assert ignored.returncode == 0
@@ -133,7 +136,23 @@ class Listmonk(BaseHTTPRequestHandler):
     def answer(self):
         body = self.read_body()
         self.seen.append((self.command, self.path, dict(self.headers), len(body)))
+        if self.path == "/subscription/broken":  # stops partway through its answer
+            self.send_response(200)
+            self.send_header("content-length", "100")
+            self.end_headers()
+            self.wfile.write(b"x" * 10)
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
         reply = b"from listmonk"
+        if self.path == "/subscription/hop":
+            self.send_response(200)
+            self.send_header("connection", "x-secret")
+            self.send_header("x-secret", "about this connection")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            return
         self.send_response(200)
         self.send_header("content-length", str(len(reply)))
         self.end_headers()
@@ -256,6 +275,36 @@ def test_listmonk_sees_cloudflares_visitor_address_only(page):
     assert headers["x-forwarded-for"] == "127.0.0.1"
 
 
+def test_headers_named_by_connection_stay_on_their_side(page):
+    public, _, seen = page
+    assert ask(public, "GET", "/subscription/form", ["Connection: x-hop", "X-Hop: mine",
+                                                     "X-Kept: yes"]) == 200
+    headers = {k.lower() for k in seen[-1][2]}
+    assert "x-hop" not in headers and "x-kept" in headers
+    with socket.create_connection(("127.0.0.1", public), timeout=5) as caller:
+        caller.sendall(b"GET /subscription/hop HTTP/1.1\r\nHost: lists.lazerhal.dev\r\n"
+                       b"Connection: close\r\n\r\n")
+        reply = b""
+        while chunk := caller.recv(65536):
+            reply += chunk
+    head = reply.split(b"\r\n\r\n", 1)[0].lower()
+    assert head.startswith(b"http/1.1 200") and b"x-secret" not in head
+
+
+def test_an_answer_listmonk_cuts_short_is_cut_short_for_the_caller_too(page):
+    _, admin, _ = page
+    with socket.create_connection(("127.0.0.1", admin), timeout=5) as caller:
+        caller.sendall(b"GET /subscription/broken HTTP/1.1\r\nHost: lists.lazerhal.dev\r\n\r\n")
+        reply = b""
+        try:
+            while chunk := caller.recv(65536):  # ends, rather than waiting for 90 more bytes
+                reply += chunk
+        except ConnectionResetError:
+            pass
+    assert reply.startswith(b"HTTP/1.1 200")
+    assert len(reply.split(b"\r\n\r\n", 1)[1]) < 100
+
+
 def test_the_public_port_takes_at_most_a_megabyte(page):
     public, admin, seen = page
     big = b"x" * (1024 * 1024 + 1)
@@ -304,10 +353,11 @@ def test_a_listmonk_that_is_down_is_a_502(tmp_path):
 
 # ── The mail forwarder ────────────────────────────────────────────
 
-def mail_forwarder(tmp_path, smtp_port, listen_port, host="smtp.resend.com", port="465"):
-    """forward.mjs, with the name lookup answering 127.0.0.1 and pointed at test ports."""
+def mail_forwarder(tmp_path, smtp_port, listen_port, host="smtp.resend.com", port="465",
+                   addresses='["127.0.0.1"]'):
+    """forward.mjs, with the name lookup answering `addresses` and pointed at test ports."""
     script = (FOLDER / "mail" / "forward.mjs").read_text()
-    for old, new in (("resolver.resolve4(HOST)", 'Promise.resolve(["127.0.0.1"])'),
+    for old, new in (("resolver.resolve4(HOST)", f"Promise.resolve({addresses})"),
                      ("port: PORT, allowHalfOpen", f"port: {smtp_port}, allowHalfOpen"),
                      ('server.listen(PORT, "0.0.0.0")', f'server.listen({listen_port}, "127.0.0.1")')):
         assert old in script
@@ -356,6 +406,29 @@ def test_mail_passes_the_bytes_both_ways(tmp_path):
             forward.kill()
             forward.wait()
     assert got == [b"EHLO localhost\r\n"]
+
+
+@pytest.mark.parametrize("addresses", ["[]", "[undefined]", '["not an address"]'])
+def test_mail_closes_the_connection_when_the_lookup_gives_no_address(tmp_path, addresses):
+    smtp_port, listen_port = free_port(), free_port()
+    reached = []
+    with socket.socket() as smtp:
+        smtp.bind(("127.0.0.1", smtp_port))
+        smtp.listen()
+        smtp.settimeout(0.5)
+        forward = mail_forwarder(tmp_path, smtp_port, listen_port, addresses=addresses)
+        try:
+            wait_for(listen_port)
+            with socket.create_connection(("127.0.0.1", listen_port), timeout=5) as listmonk:
+                assert listmonk.recv(65536) == b""  # closed, nothing passed on
+            try:
+                reached.append(smtp.accept())
+            except TimeoutError:
+                pass
+        finally:
+            forward.kill()
+            forward.wait()
+    assert reached == []
 
 
 @pytest.mark.parametrize("host,port", [("", "465"), ("smtp.resend.com", ""),

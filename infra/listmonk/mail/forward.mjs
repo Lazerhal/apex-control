@@ -39,6 +39,12 @@ const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, (
   resolver.resolve4(HOST).then(
     (addresses) => {
       if (listmonk.destroyed) return;
+      // No address would make connect() go to this container itself
+      if (!addresses?.length || !net.isIPv4(addresses[0])) {
+        console.error(`no address for ${HOST}`);
+        abort();
+        return;
+      }
       smtp = net.connect({ host: addresses[0], port: PORT, allowHalfOpen: true });
       const active = () => idle.refresh();
       listmonk.on("data", active);
