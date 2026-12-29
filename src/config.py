@@ -582,7 +582,8 @@ class Settings(BaseSettings):
 
     @property
     def posthog_ready(self) -> bool:
-        return bool(self.posthog_url and self.posthog_key and self.posthog_projects.strip())
+        # The list, not the raw text: "," names no project
+        return bool(self.posthog_url and self.posthog_key and self.posthog_project_list)
 
     @property
     def sentry_ready(self) -> bool:

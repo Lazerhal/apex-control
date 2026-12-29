@@ -27,6 +27,7 @@ finding of the same kind still open from an earlier week is updated rather than 
 """
 import asyncio
 import logging
+from fractions import Fraction
 from time import monotonic  # datetime's time is imported below
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -127,12 +128,13 @@ def change(now: int, before: int) -> float:
     return (now - before) / before
 
 
-def checkout_rate(m: dict[str, int]) -> float | None:
-    """Of the upgrade prompts shown, the share that led to a checkout, in percent. None with too
-    few prompts to say."""
+def checkout_rate(m: dict[str, int]) -> Fraction | None:
+    """Of the upgrade prompts shown, the share that led to a checkout, in percent, exactly (a
+    float would make an exact 15-point drop read as 14.999...). None with too few prompts to
+    say."""
     if m[PROMPTS] < MIN_PROMPTS:
         return None
-    return min(m[CHECKOUTS] / m[PROMPTS], 1.0) * 100
+    return Fraction(min(m[CHECKOUTS], m[PROMPTS]) * 100, m[PROMPTS])
 
 
 def week_line(label: str, span: tuple[date, date], m: dict[str, int]) -> str:
@@ -215,9 +217,10 @@ def judge(project_key: str, project_id: str, today: date, now: dict, before: dic
             and rate_before - rate_now >= CHECKOUT_POINTS:
         add("checkout", "monetisation", "medium",
             f"{project_key}: fewer upgrade prompts lead to checkout",
-            f"{rate_now:.0f}% of the upgrade prompts shown in the last 7 days led to a checkout "
-            f"({now[CHECKOUTS]:,} of {now[PROMPTS]:,}), against {rate_before:.0f}% the week "
-            f"before ({before[CHECKOUTS]:,} of {before[PROMPTS]:,}).",
+            f"{float(rate_now):.0f}% of the upgrade prompts shown in the last 7 days led to a "
+            f"checkout ({now[CHECKOUTS]:,} of {now[PROMPTS]:,}), against "
+            f"{float(rate_before):.0f}% the week before "
+            f"({before[CHECKOUTS]:,} of {before[PROMPTS]:,}).",
             "Try the upgrade button and Stripe checkout yourself, and watch replays of visitors "
             "who saw the prompt and left.",
             "Wins back Pro sign-ups that stopped at the upgrade prompt.")
@@ -237,7 +240,10 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
                                         QUERY_TIMEOUT_SECONDS)
     except (TimeoutError, asyncio.TimeoutError):  # one class from Python 3.11, two before
         raise SourceError(f"{name} did not answer in {QUERY_TIMEOUT_SECONDS} seconds") from None
-    now, before = tallies(answer)
+    try:
+        now, before = tallies(answer)
+    except SourceError as e:
+        raise SourceError(f"{name}: {e}") from None  # which project's answer was wrong
     cover = [f"posthog {project_id} {kind} " for kind in compared(now, before)]
     return judge(project_key, project_id, today, now, before), cover
 
@@ -252,7 +258,8 @@ def compared(now: dict[str, int], before: dict[str, int]) -> list[str]:
         return ["pageviews"] if now[PAGEVIEW] >= MIN_PAGEVIEWS else []
     if collapsed(now, before):
         return []
-    kinds = ["pageviews"]
+    # Not all but gone, but still too few to call the site back: the outage finding stays open
+    kinds = ["pageviews"] if now[PAGEVIEW] >= MIN_PAGEVIEWS else []
     if before[PLANS] >= MIN_PLANS:
         kinds.append("plans-up")
         if change(now[PAGEVIEW], before[PAGEVIEW]) > -DROP:

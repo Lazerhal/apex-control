@@ -81,7 +81,8 @@ def count(value) -> int | None:
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
-    if isinstance(value, str) and value.isdigit() and len(value) <= 15:
+    # isascii: isdigit() also takes digits like "²" that int() refuses
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 15:
         return int(value)
     return None
 

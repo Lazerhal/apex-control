@@ -283,7 +283,14 @@ describe('checkLines', () => {
     assert.match(lines({ last_result: null, last_run: null })[0], /^The hourly check has not run yet\./);
     assert.deepEqual(lines({ enabled: false }), ['The hourly findings check is off (FINDINGS_INGEST=false).']);
     assert.deepEqual(lines({ sentry: { on: false, count: 0 }, plausible: { on: false, count: 2 } }),
-      ['Sentry and Plausible are not set up yet, so nothing is checked.']);
+      ['Sentry, Plausible and PostHog are not set up yet, so nothing is checked.']);
+  });
+
+  test('PostHog alone is a source the check reads, and three sources read as a list', () => {
+    const posthog = { on: true, count: 1 };
+    const [, second] = lines({ sentry: { on: false, count: 0 }, plausible: { on: false, count: 0 }, posthog });
+    assert.match(second, /^It reads PostHog \(1 project, the app funnel/);
+    assert.match(lines({ posthog })[1], /^It reads Sentry \(3 projects, [^)]*\), Plausible \(2 sites, [^)]*\) and PostHog \(1 project, /);
   });
 
   test('only the sources that are on are named, and other days show their date', () => {
@@ -306,6 +313,9 @@ describe('checkProblem', () => {
       assert.match(problem({ last_result: result }), /findings may be missing/);
     }
     assert.match(problem({ last_result: 'failed' }), /^The last check failed 2:20 PM/);
+    // With PostHog the only source set up, a failed run still warns
+    assert.match(problem({ sentry: { on: false, count: 0 }, posthog: { on: true, count: 1 }, last_result: 'failed' }),
+      /^The last check failed 2:20 PM/);
   });
 
   test('a run going after a failed one keeps the warning until it ends', () => {

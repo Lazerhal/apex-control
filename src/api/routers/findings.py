@@ -35,7 +35,7 @@ PREVIOUS_TROUBLE = {"job.failed": "failed", "job.missed": "missed", "job.interru
 
 class FindingsCheckSource(BaseModel):
     on: bool
-    count: int  # Sentry projects or Plausible sites listed in the settings
+    count: int  # Sentry projects, Plausible sites or PostHog projects listed in the settings
 
 
 class FindingsCheck(BaseModel):
@@ -51,6 +51,7 @@ class FindingsCheck(BaseModel):
     next_run: datetime | None
     sentry: FindingsCheckSource
     plausible: FindingsCheckSource
+    posthog: FindingsCheckSource
 
 
 def _live_findings():
@@ -138,7 +139,9 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
         sentry=FindingsCheckSource(on=settings.sentry_ready,
                                    count=len(settings.sentry_project_list)),
         plausible=FindingsCheckSource(on=settings.plausible_ready,
-                                      count=len(settings.plausible_site_list)))
+                                      count=len(settings.plausible_site_list)),
+        posthog=FindingsCheckSource(on=settings.posthog_ready,
+                                    count=len(settings.posthog_project_list)))
 
 
 @router.patch("/{finding_id}", response_model=FindingItem)

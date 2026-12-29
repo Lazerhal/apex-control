@@ -728,3 +728,4 @@ async def test_check_with_nothing_set_up(client, monkeypatch):
     body = (await client.get("/api/findings/check")).json()
     assert body["enabled"] is False
     assert body["sentry"] == {"on": False, "count": 0} and body["plausible"] == {"on": False, "count": 0}
+    assert body["posthog"] == {"on": False, "count": 0}

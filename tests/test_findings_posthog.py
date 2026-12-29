@@ -158,9 +158,44 @@ def test_judge(now, before, expected):
     (week(3, 0), week(200, 40), []),
     (week(200, 40), week(3, 0), ["pageviews"]),
     (week(10), week(10), []),
+    # Above the collapse line but under MIN_PAGEVIEWS: the outage finding stays open
+    (week(11), week(200), []), (week(49), week(200), []), (week(50), week(200), ["pageviews"]),
 ])
 def test_only_the_kinds_judged_are_covered(now, before, expected):
     assert posthog.compared(now, before) == expected
+
+
+def test_an_exact_15_point_checkout_drop_is_a_finding():
+    # 7 of 10 (70%) to 11 of 20 (55%): exactly 15 points, which a float makes 14.999...
+    drafts = posthog.judge("DCL", "123456", TODAY, week(200, 0, 20, 0, 11), week(200, 0, 10, 0, 7))
+    assert [d.ref.split(" ")[2] for d in drafts] == ["checkout"]
+    assert drafts[0].rationale.startswith("55% of the upgrade prompts")
+
+
+def test_a_wrong_answer_names_its_project():
+    answer = {"results": [["now", "$pageview", "²"]]}
+    with pytest.raises(posthog.SourceError, match="count of"):
+        posthog.tallies(answer)
+
+
+async def test_a_bad_answer_from_one_project_still_reads_the_next():
+    class Bad(World):
+        def answer(self, request):
+            if request.url.path.split("/")[3] == "1":
+                self.calls.append(request)
+                return httpx.Response(200, json={"results": [["before", "$pageview", "²"]]})
+            return super().answer(request)
+    world = Bad({"2": (week(190, 20), week(200, 40))})
+    async with world.client() as client:
+        found = await posthog.read(client, settings(posthog_key=POSTHOG_KEY,
+                                                    posthog_projects="DCL=1,GGD=2"), NOW)
+    assert len(world.calls) == 2 and found.keys == ["GGD"]
+    assert found.errors == ["PostHog (project 1): PostHog's count of $pageview was not a whole "
+                            "number"]
+
+
+def test_a_project_list_with_no_pairs_is_not_set_up():
+    assert not settings(posthog_key=POSTHOG_KEY, posthog_projects=",").posthog_ready
 
 
 def test_more_checkouts_than_prompts_never_reads_over_100_percent():
