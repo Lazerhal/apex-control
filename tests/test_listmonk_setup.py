@@ -327,6 +327,8 @@ def test_a_body_never_reaches_listmonk_as_a_request_of_its_own(page, framing):
         caller.recv(65536)
     time.sleep(0.3)
     assert [path for _, path, _, _ in seen] == ["/health"]
+    # and the body arrived framed, as the body of that one request
+    assert seen[0][3] == len(SMUGGLED)
 
 
 def test_an_answer_listmonk_cuts_short_is_cut_short_for_the_caller_too(page):

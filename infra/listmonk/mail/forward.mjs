@@ -15,7 +15,8 @@ const NAMESERVERS = ["1.1.1.1", "9.9.9.9"];
 // The usual mail submission ports, and the ones some providers add for networks that block those
 const PORTS = new Set([25, 465, 587, 2465, 2587]);
 const IDLE_MS = 120_000;
-const CONNECT_MS = 10_000;  // per address, before the next one is tried
+// Per address, before the next one is tried: short, since Listmonk waits about 10 seconds in all
+const CONNECT_MS = 4_000;
 // Listmonk opens up to 10 at once to each SMTP server it has (its default): room for a few
 const MOST_CONNECTIONS = 50;
 
