@@ -60,10 +60,10 @@ async def ingest(db, settings=None, client: httpx.AsyncClient | None = None,
     return {**counts, "read": read, "errors": errors}
 
 
-async def run_job() -> None:
+async def run_job() -> str | None:
     settings = get_settings()
     if not is_set_up(settings):
-        return
+        return "skipped"  # src.scheduler.jobs.SKIPPED: the page then won't call it a check
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         counts = await ingest(db, settings)

@@ -44,7 +44,7 @@ from src.config import get_settings
 from src.db.models import ModelRun
 from src.forge_worker.runner import cut_text
 from src.grok_guard import guard
-from src.grok_review import SAFE_AT, ReviewError, ask_grok, clean, new_run
+from src.grok_review import SAFE_AT, START_TIMEOUT, ReviewError, ask_grok, clean, new_run
 from src.model_log import log_run
 from src.scout.web import public_address
 
@@ -113,12 +113,40 @@ SOURCE = re.compile(r"^\W*\[?(\d{1,2})\]?[.):]?\s*(.*?)\s*[-–—:|]?\s*<?(http
 
 
 def timeout_seconds() -> int:
-    """How long Grok may take for one live question (SCOUT_GROK_TIMEOUT)."""
+    """How long Grok may take for one live question, all its tries (SCOUT_GROK_TIMEOUT)."""
     return get_settings().scout_grok_timeout
+
+
+def try_seconds() -> int:
+    """How long one try may take (SCOUT_GROK_TRY_TIMEOUT), within timeout_seconds()."""
+    return min(get_settings().scout_grok_try_timeout, timeout_seconds())
+
+
+# ask_grok's own sentence when its time runs out (src/grok_review.py)
+OUT_OF_TIME = "Grok took longer than"
+# A try starts only with this much time left: Grok's own start wait. The time left bounds the
+# tries; this only stops a loop if a try returned at once (600 seconds in tries of 60 is 10)
+MIN_TRY = START_TIMEOUT
+MAX_TRIES = 10
+# The first try may start a little short of MIN_TRY: the moment taken to read the day's count
+# must not refuse the shortest allowed SCOUT_GROK_TIMEOUT (60). Much less still refuses it
+FIRST_TRY = MIN_TRY - 10
 
 
 class GrokUnavailable(Exception):
     """No Grok answer. The message is this module's own words, safe to show and to store."""
+
+
+class _OutOfTime(Exception):
+    """One try ran out of its time: another may start."""
+
+
+class _NoTime(_OutOfTime):
+    """Too little time was left to start a try: no run was made."""
+
+
+class _UsedUp(GrokUnavailable):
+    """Today's live questions to Grok are used up."""
 
 
 @dataclass
@@ -298,38 +326,56 @@ class GrokTier:
                 last = match.end()
         return "".join(parts) + answer[last:], kept
 
-    async def ask(self, question: str, *, sensitive: bool,
-                  project_id: uuid.UUID | None = None) -> Answer:
-        """Grok's answer to a public question. sensitive must be False: a private question is
-        never sent, whatever the caller does."""
-        if sensitive:
-            raise ValueError("a private question never goes to Grok")
-        settings = get_settings()
-        if not settings.scout_grok:
-            raise GrokUnavailable("the Grok tier is off (SCOUT_GROK=false)")
-        limit = settings.scout_grok_per_day
+    async def _admit(self, deadline: float, first: bool) -> float:
+        """Room for one more run today, and its seconds: what is left before deadline, at most
+        try_seconds(). Counts it as in flight. Raises _UsedUp past the day's limit, and _NoTime if
+        too little time is left (the first try needs FIRST_TRY, another MIN_TRY)."""
+        limit = get_settings().scout_grok_per_day
         global _in_flight
         async with _counting:
             try:
                 asked = await self._count() + _unlogged_today() + _in_flight
-            except Exception as e:
+            except Exception as e:  # its own TimeoutError too: the deadline's is a cancel here
                 logger.warning("Scout's Grok tier: today's count could not be read (%s)",
                                type(e).__name__)
                 raise GrokUnavailable("today's Grok count could not be read") from None
             if asked >= limit:
-                raise GrokUnavailable(f"today's {limit} live questions to Grok are used up"
-                                      if limit else "the Grok tier is off (SCOUT_GROK_PER_DAY=0)")
-            _in_flight += 1
+                if not limit:
+                    raise GrokUnavailable("the Grok tier is off (SCOUT_GROK_PER_DAY=0)")
+                raise _UsedUp(f"today's {limit} live questions to Grok are used up")
+            # The time left after the count was read: a slow count can't stretch the question
+            seconds = min(try_seconds(), deadline - time.monotonic())
+            if seconds < (FIRST_TRY if first else MIN_TRY):
+                raise _NoTime()
+            _in_flight += 1  # nothing awaited after this, so a cancel can't leave it counted
+            return seconds
+
+    async def _try(self, question: str, deadline: float, project_id: uuid.UUID | None,
+                   first: bool = True) -> tuple[str, ModelRun, list[str]]:
+        """One run of Grok, of try_seconds() at most and ending by deadline: its text, its run and
+        the tools it used. Each try is a run, so each counts toward the day's limit. Raises
+        _OutOfTime if the time ran out, and _NoTime if too little was left to start (_admit): the
+        wait for the count is bounded by deadline too."""
+        global _in_flight
+        try:
+            # Waiting for the lock and reading the count both end at the deadline
+            seconds = await asyncio.wait_for(self._admit(deadline, first),
+                                             max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            raise _NoTime() from None
         run = None
         used: list[str] = []
         try:
             run = new_run(TASK_TYPE)
             run.project_id = project_id
-            text = await self._ask(build_prompt(question), timeout=timeout_seconds(), run=run,
+            text = await self._ask(build_prompt(question), timeout=seconds, run=run,
                                    args=GROK_ARGS, tools=SEARCH_TOOLS, used=used)
+            return text, run, used
         except ReviewError as e:
             # Grok's own output stays in the log: the reason shown is a sentence of ours
             logger.warning("Scout's Grok tier failed: %s", e)
+            if str(e).startswith(OUT_OF_TIME):
+                raise _OutOfTime() from None
             raise GrokUnavailable(_reason(str(e))) from None
         except Exception:
             # Anything else is a bug here, not a reason to fail the question: it falls back
@@ -342,6 +388,42 @@ class GrokTier:
                     _unlogged[today] = _unlogged.get(today, 0) + 1
             finally:
                 _in_flight -= 1
+
+    async def ask(self, question: str, *, sensitive: bool,
+                  project_id: uuid.UUID | None = None) -> Answer:
+        """Grok's answer to a public question. sensitive must be False: a private question is
+        never sent, whatever the caller does."""
+        if sensitive:
+            raise ValueError("a private question never goes to Grok")
+        settings = get_settings()
+        if not settings.scout_grok:
+            raise GrokUnavailable("the Grok tier is off (SCOUT_GROK=false)")
+        # One long wait loses the whole time to a slow try, and the same question asked again
+        # often answers in under a minute: so tries of try_seconds(), until timeout_seconds()
+        # in all. Another try starts only after a try ran out of time, with room for Grok to start
+        started = time.monotonic()
+        deadline = started + timeout_seconds()
+        tries = 0
+        while True:
+            tries += 1
+            try:
+                text, run, used = await self._try(question, deadline, project_id, tries == 1)
+                break
+            except _OutOfTime as e:
+                no_time = isinstance(e, _NoTime)
+                if no_time:
+                    tries -= 1  # no run was made: only the tries that ran are counted
+                if no_time or tries >= MAX_TRIES or deadline - time.monotonic() < MIN_TRY:
+                    waited = round(time.monotonic() - started)
+                    raise GrokUnavailable(f"Grok took longer than {waited} seconds"
+                                          + (f" ({_tries(tries)})" if tries > 1 else "")) from None
+                logger.info("Scout's Grok tier: try %d ran out of time, trying again", tries)
+            except _UsedUp as e:
+                if tries > 1:
+                    # The cap reached between tries: the question still ran out of time
+                    raise GrokUnavailable(f"Grok ran out of time on {_tries(tries - 1)}, and {e}"
+                                          ) from None
+                raise
         answer, sources = parse_answer(clean(text, MAX_TEXT))
         answer = cut_text(answer, MAX_ANSWER)
         if not answer:
@@ -350,13 +432,17 @@ class GrokTier:
         return Answer(answer, sources, run.model, used)
 
 
+def _tries(n: int) -> str:
+    return "1 try" if n == 1 else f"{n} tries"
+
+
 def _reason(error: str) -> str:
     """Why Grok gave no answer, in this module's words: never the program's own output."""
     for found, reason in (
             ("is not installed", "Grok is not installed on this PC"),
             ("did not start within", "Grok did not start in time (is it signed in?)"),
             ("did not start", "Grok did not start (is it signed in?)"),
-            ("longer than", f"Grok took longer than {timeout_seconds()} seconds"),
+            ("longer than", f"Grok took longer than {try_seconds()} seconds"),
             ("reported tools it may not have", "Grok started with a tool it may not have"),
             ("did not report", "Grok did not report its tools"),
             ("a tool event with no name", "Grok sent a tool event Scout does not know"),

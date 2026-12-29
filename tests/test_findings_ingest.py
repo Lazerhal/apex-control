@@ -616,3 +616,115 @@ def test_settings_errors_never_show_the_token():
     with pytest.raises(ValidationError) as e:
         settings(sentry_token="secret token value")
     assert "secret token value" not in str(e.value)
+
+
+# ── The Findings page's check line ───────────────────────────────
+
+async def test_check_says_how_the_last_run_went(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import JobsRegistry, SchedulerJob
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY_BOTH, **PLAUSIBLE))
+    res = await client.get("/api/findings/check")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    # Never ran: no row yet
+    assert body["last_run"] is None and body["last_result"] is None and body["next_run"] is None
+    assert body["enabled"] is True
+    assert body["sentry"] == {"on": True, "count": 2}
+    assert body["plausible"] == {"on": True, "count": 1}
+
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="ok", last_error=None))
+    session.add(SchedulerJob(id="findings-ingest", next_run_time=(NOW + timedelta(hours=1)).timestamp(),
+                             job_state=b""))
+    await session.commit()
+    body = (await client.get("/api/findings/check")).json()
+    assert body["last_result"] == "ok"
+    assert datetime.fromisoformat(body["last_run"]) == NOW
+    assert datetime.fromisoformat(body["next_run"]) == NOW + timedelta(hours=1)
+    assert "last_error" not in body
+
+
+async def test_check_while_running_says_how_the_run_before_ended(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import Event, JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="running"))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "ok"
+    # The scheduler's event for the run that ended at last_run, as it failed
+    session.add(Event(kind="job.failed", source="scheduler", module="sentinel",
+                      target="findings-ingest", status="error", created_at=NOW + timedelta(seconds=1)))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "failed"
+
+
+async def test_check_while_running_needs_no_event_to_see_a_failure(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    # The run before failed, but its job.failed event could not be stored
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="running", last_error="SourceError"))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "failed"
+
+
+async def test_check_while_running_says_the_run_before_was_missed_or_cut_off(client, session,
+                                                                             monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import Event, JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    # The run before failed (its error kind is kept), then the scheduler cut the next one off
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="running", last_error="SourceError"))
+    session.add(Event(kind="job.interrupted", source="scheduler", module="sentinel",
+                      target="findings-ingest", status="error", created_at=NOW + timedelta(hours=1)))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "interrupted"
+    session.add(Event(kind="job.missed", source="scheduler", module="sentinel",
+                      target="findings-ingest", status="error", created_at=NOW + timedelta(hours=2)))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "missed"
+
+
+async def test_check_while_running_sees_a_first_run_that_was_missed(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import Event, JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=None, last_result="running"))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] is None
+    session.add(Event(kind="job.missed", source="scheduler", module="sentinel",
+                      target="findings-ingest", status="error", created_at=NOW))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "missed"
+
+
+async def test_run_job_says_it_skipped_when_nothing_is_set_up(monkeypatch):
+    from src.findings_ingest import run
+    from src.scheduler.jobs import SKIPPED
+    monkeypatch.setattr(run, "get_settings", lambda: settings())
+    assert await run.run_job() == SKIPPED
+
+
+async def test_check_while_running_ignores_an_older_failure(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import Event, JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    session.add(Event(kind="job.failed", source="scheduler", module="sentinel",
+                      target="findings-ingest", status="error", created_at=NOW - timedelta(hours=3)))
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=NOW, last_result="running"))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "ok"
+
+
+async def test_check_with_nothing_set_up(client, monkeypatch):
+    from src.api.routers import findings as router
+    monkeypatch.setattr(router, "get_settings", lambda: settings(findings_ingest=False))
+    body = (await client.get("/api/findings/check")).json()
+    assert body["enabled"] is False
+    assert body["sentry"] == {"on": False, "count": 0} and body["plausible"] == {"on": False, "count": 0}

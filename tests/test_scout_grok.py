@@ -263,7 +263,6 @@ async def test_an_unreadable_count_sends_nothing(no_log):
 @pytest.mark.parametrize("error, reason", [
     ("grok is not installed (see Grok review in the README).", "Grok is not installed on this PC"),
     ("Grok did not start within 60 seconds. token=abc123secret", "Grok did not start in time"),
-    ("Grok took longer than 240 seconds. some stderr", "Grok took longer than 240 seconds"),
     ("Grok reported tools it may not have (read_file, web_fetch), so it was stopped.",
      "Grok started with a tool it may not have: read_file, web_fetch"),
     ("Grok used the tool web_fetch, which it may not use, so it was stopped.",
@@ -566,6 +565,7 @@ async def test_every_cited_source_is_kept(no_log):
 async def test_the_timeout_is_a_setting(no_log, monkeypatch):
     from src.config import get_settings
     monkeypatch.setattr(get_settings(), "scout_grok_timeout", 420)
+    monkeypatch.setattr(get_settings(), "scout_grok_try_timeout", 120)
     ask = FakeAsk()
     seen = {}
 
@@ -573,7 +573,7 @@ async def test_the_timeout_is_a_setting(no_log, monkeypatch):
         seen["timeout"] = timeout
         return await ask(prompt, timeout=timeout, **kwargs)
     await GrokTier(timed, no_count).ask("Q?", sensitive=False)
-    assert seen["timeout"] == 420
+    assert seen["timeout"] == 120  # one try's time
 
 
 def test_telegram_waits_for_the_whole_grok_time(monkeypatch):
@@ -775,3 +775,277 @@ async def test_all_lookups_together_have_a_limit(no_log, monkeypatch):
     lines = "\n".join(f"[{n}] T{n} - https://h{n}.example.com/" for n in range(1, 11))
     found = await GrokTier(FakeAsk(f"A [10].\nSources:\n{lines}"), no_count).ask("Q?", sensitive=False)
     assert len(found.sources) == 10 and len(calls) < 10 and found.sources[-1]["url"] == ""
+
+
+# ── Tries: a slow try is stopped and the question asked again ──────
+
+class Clock:
+    """time.monotonic for the tier, moved on by the fake Grok."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+class SlowThenFast(FakeAsk):
+    """Runs out of each try's time slow times, then answers in 5 seconds."""
+
+    def __init__(self, clock, slow, **kwargs):
+        super().__init__(**kwargs)
+        self.clock, self.slow, self.timeouts = clock, slow, []
+
+    async def __call__(self, prompt, *, timeout, run, args, tools, used):
+        self.timeouts.append(timeout)
+        if len(self.timeouts) <= self.slow:
+            self.clock.now += timeout
+            run.duration_ms = int(timeout * 1000)
+            raise ReviewError(f"Grok took longer than {timeout:g} seconds. stderr")
+        self.clock.now += 5
+        return await super().__call__(prompt, timeout=timeout, run=run, args=args, tools=tools,
+                                      used=used)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 240)
+    monkeypatch.setattr(get_settings(), "scout_grok_try_timeout", 90)
+    found = Clock()
+    monkeypatch.setattr(scout_grok, "time", found)
+    return found
+
+
+async def test_a_slow_try_is_asked_again(no_log, clock):
+    ask = SlowThenFast(clock, slow=1)
+    found = await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    assert found.answer.startswith("Posts on X say") and ask.timeouts == [90, 90]
+    assert len(no_log) == 2  # each try is a run, logged and counted
+
+
+async def test_the_tries_stay_inside_the_whole_time(no_log, clock):
+    ask = SlowThenFast(clock, slow=9)
+    with pytest.raises(GrokUnavailable, match=r"^Grok took longer than 240 seconds \(3 tries\)$"):
+        await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    # 90 and 90, then the 60 left; then less than a start's wait is left
+    assert ask.timeouts == [90, 90, 60] and sum(ask.timeouts) == 240
+
+
+async def test_only_running_out_of_time_is_tried_again(no_log, clock):
+    ask = FakeAsk(error="Grok used the tool web_fetch, which it may not use, so it was stopped.")
+    with pytest.raises(GrokUnavailable, match="Grok called a tool it may not use"):
+        await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    assert len(ask.calls) == 1
+
+
+async def test_another_try_needs_room_under_the_days_limit(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_per_day", 1)
+    ask = SlowThenFast(clock, slow=1)
+
+    async def count():
+        return len(no_log)  # the tries logged so far today
+    with pytest.raises(GrokUnavailable, match="^Grok ran out of time on 1 try, and today's 1 live questions"):
+        await GrokTier(ask, count).ask("Q?", sensitive=False)
+    assert len(ask.timeouts) == 1
+
+
+async def test_a_try_never_gets_more_than_the_whole_time(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_try_timeout", 300)
+    ask = SlowThenFast(clock, slow=0)
+    await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [240]
+
+
+def test_the_try_time_is_at_least_the_start_wait():
+    from pydantic import ValidationError
+
+    from src.config import Settings
+    from src.grok_review import START_TIMEOUT
+    with pytest.raises(ValidationError):
+        Settings(database_url="postgresql://x", apex_session_secret="s", jwt_secret_key="j" * 40,
+                 _env_file=None, scout_grok_try_timeout=START_TIMEOUT - 1)
+
+
+# ── Citations: none points to nothing ─────────────────────────────
+
+@pytest.mark.parametrize("text, kept", [
+    ("A [1] [11].", "A [1]."),
+    ("Python 3.14 [11][12], released [3].", "Python 3.14, released [3]."),
+    ("A [2][12] b.", "A [2] b."),
+    # Not citations: an index, a markdown link, a zero
+    ("arr[11] and f(x)[12] stay", "arr[11] and f(x)[12] stay"),
+    ("see [12](https://example.com)", "see [12](https://example.com)"),
+    ("X [0] y", "X [0] y"),
+])
+def test_citations_past_the_sources_are_taken_out(text, kept):
+    from src.scout.pipeline import without_dead_citations
+    assert without_dead_citations(text, 10) == kept
+
+
+def test_with_no_sources_the_answer_stays_whole():
+    from src.scout.pipeline import without_dead_citations
+    text = "Text [1].\nSources:\n[1] Not a source line"
+    assert without_dead_citations(text, 0) == text
+
+
+async def test_a_live_answer_cites_only_its_sources():
+    class Citing(FakeGrok):
+        async def ask(self, question, *, sensitive, project_id=None):
+            found = await super().ask(question, sensitive=sensitive, project_id=project_id)
+            found.answer += " Also [12]."
+            return found
+    scout, grok, models, web = make(Citing())
+    report = await scout.research("Q?", live=True)
+    assert report.provider_used == "grok" and "[12]" not in report.answer
+    assert report.answer.endswith("Also.")
+
+
+async def test_the_time_left_bounds_the_tries_not_a_count(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 600)
+    monkeypatch.setattr(get_settings(), "scout_grok_try_timeout", 60)
+    ask = SlowThenFast(clock, slow=7)
+    await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [60] * 8
+
+
+async def test_a_count_that_breaks_after_a_try_keeps_its_own_reason(no_log, clock):
+    ask, counts = SlowThenFast(clock, slow=1), []
+
+    async def count():
+        counts.append(1)
+        if len(counts) > 1:
+            raise OSError("no database")
+        return 0
+    with pytest.raises(GrokUnavailable, match="^today's Grok count could not be read$"):
+        await GrokTier(ask, count).ask("Q?", sensitive=False)
+
+
+async def test_a_slow_count_comes_out_of_the_try(no_log, clock):
+    ask = SlowThenFast(clock, slow=0)
+
+    async def slow_count():
+        clock.now += 170  # 70 left: the try gets those, not its full 90
+        return 0
+    await GrokTier(ask, slow_count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [70]
+
+
+async def test_an_answer_of_dead_citations_only_falls_back():
+    class Citing(FakeGrok):
+        async def ask(self, question, *, sensitive, project_id=None):
+            found = await super().ask(question, sensitive=sensitive, project_id=project_id)
+            found.answer = "[12]"
+            return found
+    scout, grok, models, web = make(Citing())
+    report = await scout.research("Q?", live=True)
+    assert report.provider_used != "grok"
+    assert report.fallback_reason.startswith("grok: Grok's answer cited only sources it did not list")
+
+
+async def test_a_try_the_count_left_no_time_for_is_not_counted(no_log, clock):
+    ask, counts = SlowThenFast(clock, slow=1), []
+
+    async def count():
+        counts.append(1)
+        if len(counts) == 2:
+            clock.now += 100  # 90 used, then 100 more: 50 left, too little for another try
+        return 0
+    with pytest.raises(GrokUnavailable, match=r"^Grok took longer than 190 seconds$"):
+        await GrokTier(ask, count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [90]  # one try ran, and the message counts no other
+
+
+async def test_a_count_that_hangs_is_cut_at_the_deadline(no_log, monkeypatch):
+    ask = FakeAsk()
+
+    async def hangs():
+        await asyncio.sleep(10)
+    # A deadline 0.05 s away, as if the question had used its time already
+    monkeypatch.setattr(scout_grok, "timeout_seconds", lambda: 0.05)
+    with pytest.raises(GrokUnavailable, match="^Grok took longer than 0 seconds$"):
+        await GrokTier(ask, hangs).ask("Q?", sensitive=False)
+    assert ask.calls == []
+
+
+async def test_the_shortest_timeout_still_asks_grok(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 60)
+
+    async def count():
+        clock.now += 0.5  # a moment passes before the try starts
+        return 0
+    ask = SlowThenFast(clock, slow=0)
+    await GrokTier(ask, count).ask("Q?", sensitive=False)
+    assert ask.timeouts == [59.5]
+
+
+async def test_a_first_try_with_much_less_than_a_start_is_refused(no_log, clock, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "scout_grok_timeout", 60)
+
+    async def count():
+        clock.now += 20  # 40 left: well short of a start's wait
+        return 0
+    ask = SlowThenFast(clock, slow=0)
+    with pytest.raises(GrokUnavailable, match="^Grok took longer than 20 seconds$"):
+        await GrokTier(ask, count).ask("Q?", sensitive=False)
+    assert ask.timeouts == []
+
+
+@pytest.mark.parametrize("text, kept", [
+    ("A [11]is true.", "A is true."),
+    ("[docs](https://example.com/items/[11]) and [11](https://example.com)",
+     "[docs](https://example.com/items/[11]) and [11](https://example.com)"),
+    ("[docs](https://example.com/a_(v1)/[11]) [11].", "[docs](https://example.com/a_(v1)/[11])."),
+    ("[docs](https://example.com/a_(v(1))/[11]) [11].",
+     "[docs](https://example.com/a_(v(1))/[11])."),
+    # An unclosed link is no link: its dead number goes
+    ("[docs](https://example.com/[11] and more", "[docs](https://example.com/ and more"),
+    ("See [release][11].\n\n[11]: https://example.com/release",
+     "See [release][11].\n\n[11]: https://example.com/release"),
+])
+def test_citation_removal_leaves_links_and_words_whole(text, kept):
+    from src.scout.pipeline import without_dead_citations
+    assert without_dead_citations(text, 2) == kept
+
+
+def test_punctuation_left_by_dead_citations_is_no_answer():
+    from src.scout.pipeline import usable, without_dead_citations
+    before = "[11], [12]."
+    assert not usable(before, without_dead_citations(before, 2))
+    assert usable("...", "...")  # an answer the removal did not touch stays as it is
+    assert usable("Yes [11].", without_dead_citations("Yes [11].", 2))
+
+
+async def test_punctuation_only_falls_back_too():
+    class Citing(FakeGrok):
+        async def ask(self, question, *, sensitive, project_id=None):
+            found = await super().ask(question, sensitive=sensitive, project_id=project_id)
+            found.answer = "[12], [13]."
+            return found
+    scout, grok, models, web = make(Citing())
+    report = await scout.research("Q?", live=True)
+    assert report.provider_used != "grok"
+
+
+async def test_the_wait_for_the_count_lock_ends_at_the_deadline(no_log, monkeypatch):
+    ask = FakeAsk()
+    monkeypatch.setattr(scout_grok, "timeout_seconds", lambda: 0.05)
+    await scout_grok._counting.acquire()  # another question holds the lock
+    try:
+        with pytest.raises(GrokUnavailable, match="^Grok took longer than 0 seconds$"):
+            await GrokTier(ask, no_count).ask("Q?", sensitive=False)
+    finally:
+        scout_grok._counting.release()
+    assert ask.calls == [] and scout_grok._in_flight == 0
+
+
+async def test_a_count_that_times_out_itself_keeps_its_reason(no_log):
+    async def broken():
+        raise TimeoutError("the database did not answer")
+    with pytest.raises(GrokUnavailable, match="^today's Grok count could not be read$"):
+        await GrokTier(FakeAsk(), broken).ask("Q?", sensitive=False)

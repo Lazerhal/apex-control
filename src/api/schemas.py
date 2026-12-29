@@ -1278,7 +1278,7 @@ class FeedStatus(BaseModel):
     last read failed; the data shown is the last good one). health is the service's own state:
     good, warn (deploying, a failed deploy with an older one live), bad (down, suspended,
     paused) or unknown."""
-    source: Literal["railway", "render", "supabase", "search_console", "stripe", "gumroad"]
+    source: Literal["railway", "render", "supabase", "search_console", "ga4", "stripe", "gumroad"]
     source_name: str
     target: str
     name: Optional[str] = None
@@ -1296,7 +1296,7 @@ class IntegrationProject(BaseModel):
     project: IntegrationProjectRef
     github: GithubStatus
     services: list[IntegrationService]
-    # Railway, Render, Supabase, Search Console, Stripe and Gumroad, in that order
+    # Railway, Render, Supabase, Search Console, GA4, Stripe and Gumroad, in that order
     feeds: list[FeedStatus] = []
 
 class GithubIngestInfo(BaseModel):

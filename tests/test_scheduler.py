@@ -10,7 +10,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import create_engine, inspect
 
 from src.scheduler import jobs, service
-from src.scheduler.jobs import HEARTBEAT, JOBS, JobSpec
+from src.scheduler.jobs import HEARTBEAT, JOBS, SKIPPED, JobSpec
 from tests.conftest import DATABASE_URL
 
 
@@ -30,12 +30,14 @@ class Work:
         self.runs = 0
         self.error = None
         self.seconds = 0
+        self.outcome = None
 
     async def __call__(self):
         self.runs += 1
         await asyncio.sleep(self.seconds)
         if self.error:
             raise self.error
+        return self.outcome
 
 
 @pytest.fixture
@@ -224,6 +226,29 @@ async def test_failure_is_recorded_without_its_message(start, db, use_jobs, work
     row = await registry(db)
     assert (row["last_result"], row["last_error"]) == ("ok", None)
     assert await db.fetchval("select count(*) from events") == 1  # quiet
+
+
+async def test_running_keeps_the_error_of_the_run_before(start, db, use_jobs, work):
+    use_jobs(quiet=True)
+    await start()
+    work.error = ValueError("private text")
+    await service.run_job("nightly")
+    await service.record("nightly", "running")
+    row = await registry(db)
+    assert (row["last_result"], row["last_error"]) == ("running", "ValueError")
+
+
+async def test_skipped_run_keeps_the_last_run(start, db, use_jobs, work):
+    use_jobs()
+    await start()
+    await service.run_job("nightly")
+    ran = (await registry(db))["last_run"]
+    work.outcome = SKIPPED
+    await service.run_job("nightly")
+    row = await registry(db)
+    assert (row["last_result"], row["last_error"], row["last_run"]) == ("skipped", None, ran)
+    # Only the run that did its work sent job.completed
+    assert await db.fetchval("select count(*) from events where kind = 'job.completed'") == 1
 
 
 async def test_job_that_hangs_is_stopped(start, db, use_jobs, work):

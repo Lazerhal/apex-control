@@ -94,7 +94,11 @@ outside models):
 `SCOUT_GROK=false` turns the tier off; `SCOUT_GROK_PER_DAY` (default 20; 0 turns it off too) caps
 live questions a day, counted from model_runs since midnight in `APEX_TIMEZONE`, apart from the
 reviews' limit. `SCOUT_GROK_TIMEOUT` (default 240, 60 to 600) is how many seconds Grok may take
-for one question; X questions run many searches. Off, past the cap, or when Grok fails (not
+for one question in all; X questions run many searches. One try gets `SCOUT_GROK_TRY_TIMEOUT`
+(default 90, 60 to 600): a slow try is stopped and the question asked again, while at least 60
+seconds are left, since the same question often answers in under a minute the second time. Each
+try counts toward `SCOUT_GROK_PER_DAY`. A citation number past the sources kept is taken out of
+the answer, so none points to nothing. Off, past the cap, or when Grok fails (not
 installed, signed out, past that time, a tool it may not have), the question gets the usual web research and the reply starts
 "Grok was not used (why)". Restart the API and the bot (`apex-api` and `apex-bot`) after a
 change in `.env`: the bot waits for Grok's time too.
@@ -132,8 +136,8 @@ their own words later; the page is the review's data until then.
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes
 `calendar.readonly` and `gmail.readonly` only. The login script also asks for
-`webmasters.readonly` for the Search Console ingestor (Service ingestors); Calendar and Gmail
-work without it. `list_events(days=7)` returns the primary
+`webmasters.readonly` and `analytics.readonly` for the Search Console and GA4 ingestors (Service
+ingestors); Calendar and Gmail work without them. `list_events(days=7)` returns the primary
 calendar's upcoming events. `list_recent_emails(n=10)` returns the newest inbox emails, with
 subject, from, date and snippet only, never the body. Nothing sends or edits. The helpers are
 synchronous; from async code, call them with `asyncio.to_thread`.
@@ -1099,11 +1103,11 @@ the newest commit, commits in 7 days, CI, and the open PRs with their CI.
 ## Service ingestors
 
 Sentinel's service ingestors (`src/service_ingest`, the `service-ingest` job) run every 30
-minutes and read what each project's hosting, database and search look like now, for the
-Integrations page. Each source reads nothing until its own settings are set in `.env`; the
+minutes and read what each project's hosting, database, search and traffic look like now, for
+the Integrations page. Each source reads nothing until its own settings are set in `.env`; the
 values name a project by its key (`GGD`, `DCL`), and a key may come more than once (two Render
-services). Everything is read-only: GET requests only, plus Railway's GraphQL query and Search
-Console's `searchanalytics.query`, which read. Keys go only in a request header to the service's
+services). Everything is read-only: GET requests only, plus Railway's GraphQL query, Search
+Console's `searchanalytics.query` and GA4's `runReport`, which read. Keys go only in a request header to the service's
 own address: no proxy, no redirects followed, never in a log, an error or the page.
 
 | Source | What it reads | Settings | Key to make |
@@ -1112,6 +1116,7 @@ own address: no proxy, no redirects followed, never in a log, an error or the pa
 | Render | The service (suspended or not, its address) and its last 10 deploys | `RENDER_SERVICES=DCL=srv-...` (one per service), `RENDER_API_KEY=rnd_...` | An API key (Account settings, API keys). Render's keys reach the whole account and have no read-only kind |
 | Supabase | The project's status (healthy, paused, coming up), Postgres version and region, and the health of db, auth, rest and storage | `SUPABASE_PROJECTS=DCL=ref`, `SUPABASE_ACCESS_TOKEN=sbp_...` | A scoped access token (Account, Access tokens): start from No access, give Project admin: Read on the one project, nothing else |
 | Search Console | Clicks, impressions, click rate and average position for the 7 days ending 3 days ago (Google's data lags), the change on the 7 days before, and the top 3 queries. Every 6 hours | `SEARCH_CONSOLE_SITES=GGD=sc-domain:example.com` (or `https://example.com/` for a URL-prefix property) | None: the Google login from `scripts/google_auth.py`, which now also asks for `webmasters.readonly`. Turn on the Google Search Console API in the Google Cloud project first, then run the script again |
+| GA4 | Users, sessions, page views and engagement rate for the last 7 full days (GA4's own "7daysAgo" to "yesterday", in the property's time zone), the change on the 7 days before, the top 3 pages by views and the top 3 channels by sessions. A week with no visits needs a look: the GA4 tag may have come off the site. Every 6 hours | `GA4_PROPERTIES=GGD=123456789`: the property ID, the number in GA4's Admin, Property details (not the `G-...` measurement ID) | None: the same Google login, which now also asks for `analytics.readonly`. Turn on the Google Analytics Data API in the Google Cloud project first, then run the script again. The Google account needs at least Viewer on the property. After adding `GA4_PROPERTIES` to `.env`, restart the API (`sudo systemctl restart apex-api`) before reading by hand: the scheduled job runs in the API and reads the settings when it starts, so until then it takes the GA4 row for one taken out of the settings and drops it |
 
 Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
 project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not
@@ -1122,7 +1127,7 @@ older one still serves, or the first deploy is still building), down (the runnin
 crashed, nothing recent is live, the service is suspended, the Supabase project is paused or a
 service is unhealthy), or unknown. A target that can't be read keeps its last good read, with
 the error; a target taken out of the settings loses its row on the next run. A part with no good
-read for 90 minutes (Search Console: 6 hours more) shows as not read lately. The job fails, so
+read for 90 minutes (Search Console and GA4: 6 hours more) shows as not read lately. The job fails, so
 the supervisor says so, only when every target it tried failed. `SERVICE_INGEST=false` turns it
 off. To read once without waiting:
 
@@ -1233,6 +1238,14 @@ saved, then the job fails naming what failed, so the supervisor says so. A key i
 - `POSTHOG_URL`: `https://us.posthog.com` (the default) or `https://eu.posthog.com` for an EU
   project.
 - `FINDINGS_INGEST=false` turns the whole job off.
+
+**When the page is empty.** `GET /api/findings/check` gives the job's last run (when it ended
+and whether it went well, as the scheduler recorded it), its next run, and which sources are set
+up, with no error text. The Findings page shows it under an empty list ("Last checked 2:20 PM (40
+min ago): nothing new to report. Next check 3:20 PM."), and says so instead when the last run failed,
+was missed or interrupted, never ran, or nothing is set up. A run with no source set up is
+recorded as skipped (a job's run may return `SKIPPED`), so it never counts as a check. A next
+check more than 15 minutes past its time reads as overdue: the scheduler may be stopped.
 
 To see what it would make without writing anything, then to run it once:
 

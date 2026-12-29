@@ -26,7 +26,7 @@ from src.config import get_settings, migration_database_url
 from src.db.models import JobsRegistry
 from src.db.session import AsyncSessionLocal
 from src.events import emit
-from src.scheduler.jobs import JOBS, JobSpec
+from src.scheduler.jobs import JOBS, SKIPPED, JobSpec
 
 logger = logging.getLogger(__name__)
 
@@ -77,18 +77,18 @@ async def run_job(job_id: str) -> None:
         return
     await record(job_id, "running")
     started = time.monotonic()
-    error = None
+    error = outcome = None
     try:
-        await asyncio.wait_for(spec.run(), spec.timeout_seconds)
+        outcome = await asyncio.wait_for(spec.run(), spec.timeout_seconds)
     except Exception as e:
         # The message may hold private text: it goes to the log only
         logger.exception("The job %s failed", job_id)
         error = type(e).__name__
     latency_ms = max(0, int((time.monotonic() - started) * 1000))
-    await record(job_id, "failed" if error else "ok", error)
+    await record(job_id, "failed" if error else SKIPPED if outcome == SKIPPED else "ok", error)
     if error:
         await emit_event("failed", spec, error=error, latency_ms=latency_ms)
-    elif not spec.quiet:
+    elif not spec.quiet and outcome != SKIPPED:
         await emit_event("completed", spec, latency_ms=latency_ms)
 
 
@@ -102,8 +102,11 @@ async def emit_event(what: str, spec: JobSpec, error: str | None = None,
 
 async def record(job_id: str, result: str, error: str | None = None) -> None:
     """Never raises: a job counts even when it can't be written down. last_run is when the last
-    run ended."""
-    values = {"last_result": result, "last_error": error}
+    run that did its work ended (not a skipped one). While a job runs, last_error still holds
+    the kind of error the run before ended with, if any."""
+    values = {"last_result": result}
+    if result != "running":
+        values["last_error"] = error
     if result in ("ok", "failed"):
         values["last_run"] = func.now()
 

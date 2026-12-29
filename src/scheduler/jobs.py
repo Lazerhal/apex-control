@@ -15,13 +15,18 @@ from src.forge_rules import DEFAULT_MODULE
 HEARTBEAT = "heartbeat"
 
 
+# What a job's run returns when it had nothing to do (nothing set up): the run is recorded as
+# skipped, not ok, and last_run stays at the last run that did its work
+SKIPPED = "skipped"
+
+
 @dataclass(frozen=True)
 class JobSpec:
     id: str  # keep it: the stored times hang on it
     name: str
     description: str
     trigger: Callable[[tzinfo], CronTrigger | IntervalTrigger]  # gets APEX_TIMEZONE
-    run: Callable[[], Awaitable[None]]
+    run: Callable[[], Awaitable[str | None]]  # SKIPPED, or None
     timeout_seconds: int
     # How late it may still start after APEX was down. None: however late
     grace_seconds: int | None = None
@@ -94,9 +99,9 @@ async def service_ingest() -> None:
     await run_job()
 
 
-async def findings_ingest() -> None:
+async def findings_ingest() -> str | None:
     from src.findings_ingest.run import run_job
-    await run_job()
+    return await run_job()
 
 
 async def idea_specs() -> None:

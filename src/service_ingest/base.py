@@ -94,6 +94,15 @@ async def request_json(client: httpx.AsyncClient, name: str, method: str, url: s
     return _answer(name, res)
 
 
+def change(now: float, before: float | None) -> str:
+    """How a 7-day figure moved on the 7 days before, as " (+20% on the 7 days before)", or ""
+    when there is nothing to compare with."""
+    if not before:
+        return ""
+    pct = round((now - before) / before * 100)
+    return f" ({'+' if pct >= 0 else ''}{pct}% on the 7 days before)"
+
+
 def iso(value) -> str | None:
     """An ISO time from a service, as ISO again (UTC), or None for anything else."""
     from datetime import datetime, timezone

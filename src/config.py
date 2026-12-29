@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     # How long Grok may take for one live question, in seconds. X questions run many searches.
     # At least Grok's start wait (START_TIMEOUT in src/grok_review.py, 60), which counts in it
     scout_grok_timeout: int = Field(240, ge=60, le=600)
+    # How long one try may take: a slow try is stopped and the question asked again, within
+    # scout_grok_timeout in all. At least the start wait too
+    scout_grok_try_timeout: int = Field(90, ge=60, le=600)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing
@@ -170,6 +173,10 @@ class Settings(BaseSettings):
     # Console writes it (sc-domain:example.com or https://example.com/). Read with the Google
     # login of scripts/google_auth.py. Empty: Search Console is not read
     search_console_sites: str = ""
+    # GA4: each property as KEY=property ID pairs, comma separated (the number in GA4's Admin,
+    # Property details, not the G-... measurement ID). Read with the same Google login. Empty:
+    # GA4 is not read
+    ga4_properties: str = ""
     # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
@@ -431,7 +438,7 @@ class Settings(BaseSettings):
         return value
 
     @field_validator("railway_services", "render_services", "supabase_projects",
-                     "search_console_sites", "railway_tokens")
+                     "search_console_sites", "ga4_properties", "railway_tokens")
     @classmethod
     def ingest_pairs_are_named(cls, value: str, info) -> str:
         # The messages name the setting and the project key, never a token

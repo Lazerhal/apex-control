@@ -266,7 +266,7 @@ export default function IntegrationsPage() {
             {services && (services.enabled
               ? (services.sources.length
                 ? `The service ingestors read every ${services.interval_minutes} minutes${services.last_checked_at ? `; last run ${ago(services.last_checked_at)}` : '; they have not run yet'}.`
-                : 'No Railway, Render, Supabase or Search Console is set up to read yet (README: Service ingestors).')
+                : 'No Railway, Render, Supabase, Search Console or GA4 is set up to read yet (README: Service ingestors).')
               : 'The service ingestors are off (SERVICE_INGEST=false).')}
           </p>
 

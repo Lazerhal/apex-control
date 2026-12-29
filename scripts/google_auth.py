@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-time Google login for APEX: Calendar, Gmail and Search Console, read-only.
+"""One-time Google login for APEX: Calendar, Gmail, Search Console and Analytics, read-only.
 
     .venv/bin/python scripts/google_auth.py
 
@@ -55,12 +55,13 @@ def main(client_file: Path = CLIENT_FILE, token_file: Path = TOKEN_FILE) -> int:
         return 1
     if set(creds.scopes or ()) != granted:
         # google-auth keeps every scope asked for in scopes and the ones allowed in granted_scopes,
-        # and saves scopes: a Search Console read that was not allowed must not look allowed
+        # and saves scopes: a Search Console or Analytics read that was not allowed must not
+        # look allowed
         creds = Credentials.from_authorized_user_info(
             {**json.loads(creds.to_json()), "scopes": sorted(granted)})
     save_token(creds, token_file)
     if not_granted := sorted(set(OPTIONAL_SCOPES) - granted):
-        # Calendar and Gmail work without it; only the Search Console ingestor needs it
+        # Calendar and Gmail work without them; only the Search Console and GA4 ingestors need them
         print("Not granted (Calendar and Gmail still work): " + ", ".join(not_granted))
     try:
         account = account_email(creds)

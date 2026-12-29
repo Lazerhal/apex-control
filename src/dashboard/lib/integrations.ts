@@ -1,7 +1,7 @@
 // The Integrations page's data and the pure helpers it uses (tested in tests/integrations.test.mjs).
 // The data is GET /api/integrations (src/api/routers/integrations.py): each live project's
 // services from its docs, its GitHub repo as Sentinel's GitHub ingestor last read it
-// (src/github_ingest.py), and its feeds: Railway, Render, Supabase and Search Console as the
+// (src/github_ingest.py), and its feeds: Railway, Render, Supabase, Search Console and GA4 as the
 // service ingestors last read them (src/service_ingest), and Stripe and Gumroad from Ledger.
 
 export type IntegrationProjectRef = { id: string; apex_id: string; key: string | null; name: string };
@@ -57,7 +57,7 @@ export type IntegrationService = {
 };
 
 // The same lists as FeedStatus in src/api/schemas.py (checked in the tests)
-export const FEED_SOURCES = ['railway', 'render', 'supabase', 'search_console', 'stripe', 'gumroad'] as const;
+export const FEED_SOURCES = ['railway', 'render', 'supabase', 'search_console', 'ga4', 'stripe', 'gumroad'] as const;
 export type FeedSource = typeof FEED_SOURCES[number];
 export const FEED_STATES = ['waiting', 'ok', 'stale', 'error'] as const;
 export type FeedState = typeof FEED_STATES[number];
@@ -246,7 +246,7 @@ export type IntegrationCounts = {
   openPrs: number;
   openPrsCapped: boolean; // some project has more than were counted: openPrs is "at least"
   services: number;
-  feeds: number; // Railway, Render, Supabase, Search Console, Stripe and Gumroad parts
+  feeds: number; // Railway, Render, Supabase, Search Console, GA4, Stripe and Gumroad parts
   feedsNeedLook: number;
 };
 
