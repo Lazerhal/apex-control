@@ -28,14 +28,14 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from src.config import get_settings
-from src.db.models import ApiSpendRead, LedgerDependency, LedgerVendor, Project, Service, Task
+from src.db.models import Event, LedgerDependency, LedgerVendor, Project, Service, Task
 from src.db.session import AsyncSessionLocal
-from src.events import emit
+from src.ledger import spend
 from src.scribe.store import Store
-from src.service_ingest.targets import pairs
 
 TODAY = "Dec 29, 2026"
+# The event each run with --apply leaves, with what it added
+APPLIED = "ledger.dashboard_fixes.applied"
 
 APEX_STATUS = (
     "Stages 1 and 2 of the master plan are complete (Stage 2 on Dec 24). Stage 3 still has the "
@@ -125,6 +125,7 @@ class Result:
     skipped: list[str] = field(default_factory=list)  # already done
     problems: list[str] = field(default_factory=list)  # not as the check found it: left alone
     notes: list[str] = field(default_factory=list)  # what is still to do after this run
+    added: list[str] = field(default_factory=list)  # vendor:NAME and item:KEY:NAME it adds
 
 
 def _same(a, b) -> bool:
@@ -142,20 +143,13 @@ async def _vendor(db, name: str):
                            .where(func.lower(LedgerVendor.name) == name.lower()))
 
 
-async def _anthropic_read(db, project, settings=None) -> bool:
-    """Whether Anthropic's cost report has stored complete days for every target the settings
-    name for the project (ANTHROPIC_COST_TARGETS): a read with no data yet doesn't count, and
-    neither does one target of two."""
-    if project is None:
+async def _anthropic_read(db, project, now: datetime) -> bool:
+    """Whether every target the settings name for the project (ANTHROPIC_COST_TARGETS) has its
+    cost history complete up to recent days: a read with no data yet doesn't count, nor does one
+    target of two, nor history that stopped."""
+    if project is None or not any(key == project.key for key, _ in spend.named()):
         return False
-    named = {target for key, target in pairs((settings or get_settings()).anthropic_cost_targets)
-             if key == project.key}
-    if not named:
-        return False
-    read = set(await db.scalars(select(ApiSpendRead.target).where(
-        ApiSpendRead.project_id == project.id, ApiSpendRead.source == "anthropic",
-        ApiSpendRead.target.in_(named))))
-    return read == named
+    return project.id not in await spend.behind(db, now)
 
 
 async def _now_live(db, projects: dict, result: Result) -> None:
@@ -205,11 +199,11 @@ async def _domain(db, result: Result) -> None:
                                f"{_usd(domain.amount_usd)}, not what the check found")
 
 
-async def _new_vendors(db, projects: dict, result: Result) -> None:
+async def _new_vendors(db, projects: dict, result: Result, now: datetime, before: set) -> None:
     for new in NEW_VENDORS:
         project = projects.get(new.project)
         amount = new.amount_usd
-        if new.name == ANTHROPIC and not await _anthropic_read(db, project):
+        if new.name == ANTHROPIC and not await _anthropic_read(db, project, now):
             amount = None
         vendor = await _vendor(db, new.name)
         if vendor is not None:
@@ -234,6 +228,12 @@ async def _new_vendors(db, projects: dict, result: Result) -> None:
         if project is None:
             result.problems.append(f"No live project {new.project} for {new.name}")
             continue
+        if f"vendor:{new.name}" in before:
+            # An earlier run added it, so someone has taken it out since: theirs to put back
+            result.problems.append(f"Ledger: {new.name} was added by an earlier run and "
+                                   "removed since: left out")
+            continue
+        result.added.append(f"vendor:{new.name}")
         vendor = LedgerVendor(name=new.name, category=new.category, billing=new.billing,
                               amount_usd=None if amount is None else Decimal(amount),
                               status="active", notes=new.notes, source="hunter")
@@ -268,7 +268,7 @@ async def _status_note(db, projects: dict, result: Result) -> None:
         result.problems.append("APX: the status note has changed since the check: left as it is")
 
 
-async def _cost_items(db, projects: dict, result: Result) -> None:
+async def _cost_items(db, projects: dict, result: Result, before: set) -> None:
     for key, items in COST_ITEMS.items():
         project = projects.get(key)
         if project is None:
@@ -285,7 +285,11 @@ async def _cost_items(db, projects: dict, result: Result) -> None:
                 # The check found it, so someone has taken it out since: theirs to put back
                 result.problems.append(f"{key} docs: {item.name} has been removed since the "
                                        "check: left out")
+            elif row is None and f"item:{key}:{item.name}" in before:
+                result.problems.append(f"{key} docs: {item.name} was added by an earlier run "
+                                       "and removed since: left out")
             elif row is None:
+                result.added.append(f"item:{key}:{item.name}")
                 await store.add_row("costs", {"name": item.name, **values})
                 result.changes.append(f"{key} docs: added cost item {item.name} "
                                       f"({item.type}, ${item.amount})")
@@ -362,18 +366,27 @@ async def run(apply: bool = False, session_factory=AsyncSessionLocal,
     async with session_factory() as db:
         projects = {p.key: p for p in await db.scalars(
             select(Project).where(Project.deleted_at.is_(None), Project.key.is_not(None)))}
+        before = await _added_before(db)
         await _now_live(db, projects, result)
         await _domain(db, result)
-        await _new_vendors(db, projects, result)
+        await _new_vendors(db, projects, result, now, before)
         await _status_note(db, projects, result)
-        await _cost_items(db, projects, result)
+        await _cost_items(db, projects, result, before)
         await _services(db, projects, result)
         await _tasks(db, projects, result, now)
+        if apply and result.changes:
+            # With the changes, in one transaction: what it added, so a later run never adds
+            # back something taken out since
+            db.add(Event(kind=APPLIED, source="cli", module="ledger",
+                         payload={"changes": len(result.changes), "added": result.added}))
         if apply:
             await db.commit()
         else:
             await db.rollback()
-    if apply and result.changes:
-        await emit("ledger.dashboard_fixes.applied", "cli", module="ledger",
-                   payload={"changes": len(result.changes)})
     return result
+
+
+async def _added_before(db) -> set[str]:
+    """What earlier runs with --apply added (vendor:NAME, item:KEY:NAME)."""
+    payloads = await db.scalars(select(Event.payload).where(Event.kind == APPLIED))
+    return {a for p in payloads for a in ((p or {}).get("added") or []) if isinstance(a, str)}

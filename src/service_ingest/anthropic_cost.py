@@ -148,8 +148,8 @@ def summarize(spend: list[DaySpend], refreshed: str | None, start: date, until: 
     if refreshed:
         facts.append(Fact(label="Complete up to", value=refreshed[:16].replace("T", " ") + " UTC",
                           at=refreshed))
-    return ServiceRead(status=span, health="good", name="Anthropic API", url=COST_PAGE,
-                       facts=facts)
+    # No name: the page then titles the feed with its target, which tells two keys apart
+    return ServiceRead(status=span, health="good", url=COST_PAGE, facts=facts)
 
 
 def _stamp(day: date) -> str:
@@ -196,7 +196,9 @@ async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: date
       (spend_covers) only when another piece's data_refreshed_at, which is the whole
       organization's, is past its end;
     - otherwise its days up to data_refreshed_at's day replace the stored ones (spend_replaces).
-    With nothing complete at all, the read has no spend, and the next read starts as far back."""
+    With nothing complete at all, the read has no spend and the next read starts as far back;
+    when history is already stored (read_to), that is an IngestError instead, so the last good
+    facts stay. The page's facts cover only the first unbroken run of complete days."""
     start, end = first_day(now, read_to), now.astimezone(timezone.utc).date()
     headers = {"x-api-key": admin_key, "anthropic-version": API_VERSION,
                "anthropic-beta": BETA, "User-Agent": USER_AGENT}
@@ -222,14 +224,29 @@ async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: date
         replaces.append((piece_start, piece_until))
         covers.append((piece_start, piece_until))
     if not covers:
-        # Nothing complete for these days yet: no figure, and the days stored stay as they are
-        return ServiceRead(status="no data yet", health="unknown", name="Anthropic API",
-                           url=COST_PAGE, note="Anthropic has no complete cost data for these "
-                                               "days yet.")
-    until = max(to for _, to in covers)
-    result = summarize(spend, newest, start, until, end)
+        if read_to is not None:
+            # History is stored, so this is a read gone wrong: the last good facts stay up
+            raise IngestError(f"{NAME} has no complete cost data for days it had before")
+        # Nothing complete yet for a target never read: no figure, nothing stored
+        return ServiceRead(status="no data yet", health="unknown", url=COST_PAGE,
+                           note="Anthropic has no complete cost data for these days yet.")
+    # The page shows only the first unbroken run of complete days: a gap after it isn't $0
+    run_from, until = covers[0]
+    for day_from, day_to in covers[1:]:
+        if day_from > until:
+            break
+        until = max(until, day_to)
+    gap = any(day_from > until for day_from, _ in covers)
+    result = summarize(spend, newest, run_from, until, end)
+    notes = []
     if until < end:
-        result.note = (f"Anthropic's data is complete up to {until.isoformat()}: later days are "
-                       "read again once they are.")
+        notes.append(f"Anthropic's data is complete up to {until.isoformat()}: later days are "
+                     "read again once they are.")
+    if gap:
+        result.health = "warn"
+        notes.append(f"Anthropic didn't vouch for some days after {until.isoformat()}, so the "
+                     "figures stop there; those days are read again next time.")
+    result.note = " ".join(notes) or None
     result.spend, result.spend_replaces, result.spend_covers = spend, replaces, covers
+    result.spend_start = start
     return result

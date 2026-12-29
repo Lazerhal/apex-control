@@ -50,6 +50,7 @@ class ServiceRead:
     # [from, to) ranges the read shows complete, oldest first (the replaced ones and any that
     # are empty before a later complete one): how far api_spend_reads may move
     spend_covers: list = field(default_factory=list)
+    spend_start: object = None  # the read's first day (a date)
 
 
 class IngestError(Exception):

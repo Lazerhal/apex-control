@@ -5,7 +5,8 @@ show a project's "monthly total estimate" from its docs (the costs section; proj
 monthly_cost_usd). Ledger's register (src/ledger/register.py) works out the same thing from the
 vendors, the docs' own cost items and the paid model spend. The two drifted apart, so this job
 takes Ledger's figure as the one to show: every hour, for each live project whose register has
-nothing unknown and something recorded, it sets the costs section's monthly fixed, variable and total figures and the
+nothing unknown and something recorded, and whose API keys' cost history (ANTHROPIC_COST_TARGETS)
+is complete up to recent days, it sets the costs section's monthly fixed, variable and total figures and the
 annual estimate to Ledger's, when they differ. A project with an unknown cost keeps its docs as
 they are (its Costs page lists what is missing), and so does the cost efficiency flag.
 
@@ -21,6 +22,7 @@ from datetime import datetime, timezone
 
 from src.db.session import AsyncSessionLocal
 from src.events import emit
+from src.ledger import spend
 from src.ledger.load import load_register
 from src.ledger.register import MONTH_DAYS, ProjectLedger
 from src.scribe.store import Store
@@ -70,12 +72,17 @@ async def write_totals(session_factory=AsyncSessionLocal, now: datetime | None =
     result = Result()
     async with session_factory() as db:
         register = await load_register(db, now, MONTH_DAYS)
+        # Projects with an API key whose cost history isn't complete yet: missing days would
+        # count as $0
+        short = await spend.behind(db, now)
         for pl in register.projects:
             project = pl.project
             name = project.key or project.apex_id
-            # A cost unknown, or nothing recorded at all (no vendor, cost item or service: the
-            # register says so with a "dependencies" gap), is no figure: the docs stay as they are
-            if pl.unknown or any(g.field == "dependencies" for g in pl.gaps):
+            # A cost unknown, spend history not complete, or nothing recorded at all (no vendor,
+            # cost item or service: a "dependencies" gap, and no paid model spend either) is no
+            # figure: the docs stay as they are
+            if pl.unknown or project.id in short or (
+                    any(g.field == "dependencies" for g in pl.gaps) and not pl.model_paid_usd):
                 result.unknown.append(name)
                 continue
             store = await Store(db, project).load()

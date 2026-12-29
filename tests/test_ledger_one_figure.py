@@ -185,9 +185,19 @@ async def test_no_data_yet_stores_no_spend():
         return httpx.Response(200, json={"data": [], "has_more": False,
                                          "data_refreshed_at": None})
     async with mock(handler) as client:
-        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
     assert read.spend is None and read.health == "unknown" and read.note
     assert read.spend_replaces == [] and read.spend_covers == []
+
+
+async def test_no_complete_data_once_history_is_stored_fails_the_read():
+    """With history stored, nothing complete is a read gone wrong: the last good facts stay."""
+    def handler(request):
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": None})
+    async with mock(handler) as client:
+        with pytest.raises(IngestError, match="days it had before"):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
 
 
 async def test_costs_with_no_completeness_date_are_refused():
@@ -204,24 +214,26 @@ async def test_data_complete_only_before_the_read_starts_vouches_for_nothing():
     def handler(request):
         return httpx.Response(200, json={"data": [], "has_more": False,
                                          "data_refreshed_at": "2026-11-20T10:00:00Z"})
+    # Read from 30 days back (Nov 29): data complete to Nov 20 vouches for none of it, and with
+    # history stored that fails the read so the last good facts stay
     async with mock(handler) as client:
-        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
-    assert read.spend is None and read.spend_covers == [] and read.health == "unknown"
+        with pytest.raises(IngestError, match="days it had before"):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
 
 
-@pytest.mark.parametrize("row", [
-    cost_row("2026-12-27", "m", "1.0", currency="EUR"),
-    cost_row("2026-12-27", "m", "-5"),
-    cost_row("2026-12-27", "m", 5),
-    cost_row("2026-10-01", "m", "1.0"),  # outside the range asked for
+@pytest.mark.parametrize("row, error", [
+    (cost_row("2026-12-27", "m", "1.0", currency="EUR"), "not in USD"),
+    (cost_row("2026-12-27", "m", "-5"), "not a cost"),
+    (cost_row("2026-12-27", "m", 5), "not a string"),
+    (cost_row("2026-10-01", "m", "1.0"), "outside the range"),
 ])
-async def test_rows_in_another_shape_fail_the_read(row):
+async def test_rows_in_another_shape_fail_the_read(row, error):
     def handler(request):
         return httpx.Response(200, json={"data": [row], "has_more": False,
                                          "data_refreshed_at": "2026-12-29T16:00:00Z"})
     async with mock(handler) as client:
-        with pytest.raises(ValueError):
-            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+        with pytest.raises(ValueError, match=error):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
 
 
 async def test_a_refused_key_is_said_without_the_key():
@@ -229,24 +241,33 @@ async def test_a_refused_key_is_said_without_the_key():
         return httpx.Response(401, json={"error": {"message": f"bad key {ADMIN_KEY}"}})
     async with mock(handler) as client:
         with pytest.raises(IngestError) as e:
-            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
     assert "refused the key" in str(e.value) and ADMIN_KEY not in str(e.value)
 
 
-def test_settings_take_anthropic_targets():
+def _settings(**values):
+    """Settings with only these ingest values: no .env, and every other target cleared."""
     from src.config import Settings
+    cleared = dict(railway_services="", railway_tokens="", render_services="",
+                   render_api_key="", supabase_projects="", supabase_access_token="",
+                   search_console_sites="", ga4_properties="", anthropic_cost_targets="",
+                   anthropic_admin_key="")
+    return Settings(_env_file=None, **{**cleared, **values})
+
+
+def test_settings_take_anthropic_targets():
     other = "apikey_01Xq9M3LrTt7VbnKw55PdhaZ"
-    s = Settings(anthropic_cost_targets=f"DCL={KEY_ID},DCL={other}",
-                 anthropic_admin_key=ADMIN_KEY)
+    s = _settings(anthropic_cost_targets=f"DCL={KEY_ID},DCL={other}",
+                  anthropic_admin_key=ADMIN_KEY)
     found = run.targets(s)
     assert [(t.project_key, t.source, t.target) for t in found] == [
         ("DCL", "anthropic", KEY_ID), ("DCL", "anthropic", other)]
     # Each read starts where the stored history ends
     assert all(t.read_since is not None for t in found)
-    s = Settings(anthropic_cost_targets=f"DCL={WORKSPACE}", anthropic_admin_key=ADMIN_KEY)
+    s = _settings(anthropic_cost_targets=f"DCL={WORKSPACE}", anthropic_admin_key=ADMIN_KEY)
     assert [t.target for t in run.targets(s)] == [WORKSPACE]
     # No admin key: nothing is read
-    assert run.targets(Settings(anthropic_cost_targets=f"DCL={KEY_ID}")) == []
+    assert run.targets(_settings(anthropic_cost_targets=f"DCL={KEY_ID}")) == []
 
 
 @pytest.mark.parametrize("values, said", [
@@ -540,9 +561,13 @@ async def test_the_fixes_list_first_then_apply_once(client, db, anthropic_settin
     assert (await fixes(apply=True)).changes == []
     # Nor is complete history for one of DCL's two targets
     stored = ("insert into api_spend_reads (project_id, source, target, read_from, read_to, "
-              "read_at) values ($1, 'anthropic', $2, '2026-01-01', '2026-12-28', now())")
+              "read_at) values ($1, 'anthropic', $2, '2026-01-01', current_date, now())")
     await db.execute(stored, ids["DCL"], KEY_ID)
     assert (await fixes(apply=True)).changes == []
+    # Nor history that stopped weeks ago
+    await db.execute(stored.replace("current_date", "current_date - 20"), ids["DCL"], other)
+    assert (await fixes(apply=True)).changes == []
+    await db.execute("delete from api_spend_reads where target = $1", other)
     # Once every target has complete days stored, a run sets the amount to 0
     await db.execute(stored, ids["DCL"], other)
     after_read = await fixes(apply=True)
@@ -612,6 +637,60 @@ async def test_a_cost_item_removed_since_the_check_isnt_put_back(client, db):
     assert await db.fetchval("select count(*) from cost_items where name = 'Anthropic API'") == 0
 
 
+async def test_what_a_run_added_and_was_taken_out_since_isnt_added_again(client, db):
+    from src.ledger.dashboard_fixes import run as fixes
+    await _as_the_check_found_it(client, db)
+    first = await fixes(apply=True)
+    assert "vendor:geargamedaily.com domain" in first.added
+    assert "item:GGD:Railway" in first.added
+    # Hunter takes two of the additions out; the follow-up run leaves them out
+    await db.execute("delete from ledger_vendors where name = 'geargamedaily.com domain'")
+    await db.execute("delete from cost_items where name = 'Railway'")
+    again = await fixes(apply=True)
+    assert again.changes == [] and again.added == []
+    assert sorted(again.problems) == [
+        "GGD docs: Railway was added by an earlier run and removed since: left out",
+        "Ledger: geargamedaily.com domain was added by an earlier run and removed since: "
+        "left out"]
+    assert await db.fetchval("select count(*) from ledger_vendors where name = "
+                             "'geargamedaily.com domain'") == 0
+    # The record of what it added is kept with the changes, in the same transaction
+    assert await db.fetchval("select count(*) from events where kind = "
+                             "'ledger.dashboard_fixes.applied'") == 1
+
+
+async def test_totals_wait_for_complete_spend_history(client, db, anthropic_settings):
+    from src.ledger.totals import write_totals
+    dcl = await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
+    await add_vendor(client, name="diycutlist.com domain", category="domain",
+                     billing="fixed-annual", amount_usd=12, projects=[{"project": "DCL"}])
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    # Its key has no complete history yet: missing days would count as $0
+    assert "DCL" in (await write_totals()).unknown
+    pid = uuid.UUID(dcl["id"])
+    stored = ("insert into api_spend_reads (project_id, source, target, read_from, read_to, "
+              "read_at) values ($1, 'anthropic', $2, '2026-01-01', $3, now()) on conflict "
+              "(project_id, source, target) do update set read_to = excluded.read_to")
+    today = datetime.now(timezone.utc).date()
+    await db.execute(stored, pid, KEY_ID, today - timedelta(days=10))  # reads failing since
+    assert "DCL" in (await write_totals()).unknown
+    await db.execute(stored, pid, KEY_ID, today)
+    assert [c.key for c in (await write_totals()).changed] == ["DCL"]
+
+
+async def test_totals_write_a_project_whose_only_cost_is_model_spend(client, db,
+                                                                     anthropic_settings):
+    from src.ledger.totals import write_totals
+    dcl = await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
+    anthropic_settings()
+    await db.execute("insert into api_spend_days (id, project_id, source, target, day, model, "
+                     "amount_usd, requests, read_at) values (gen_random_uuid(), $1, 'anthropic', "
+                     "$2, $3, 'm', 3, 1, now())", uuid.UUID(dcl["id"]), KEY_ID,
+                     datetime.now(timezone.utc).date() - timedelta(days=1))
+    result = await write_totals()
+    assert [c.key for c in result.changed] == ["DCL"] and result.unknown == []
+
+
 async def test_a_status_note_close_to_the_checks_is_left_alone(client, db):
     from src.ledger.dashboard_fixes import APEX_STATUS_WAS, run as fixes
     await _as_the_check_found_it(client, db)
@@ -658,7 +737,8 @@ async def test_a_first_read_goes_back_further_in_pieces():
     assert len(seen) == 13  # 362 days
     assert all(p["ending_at"] == n["starting_at"] for p, n in zip(seen, seen[1:]))
     assert read.spend_covers[0][0] == date(2026, 1, 1)
-    assert run.complete_through(None, None, read.spend_covers) == (
+    assert read.spend_start == date(2026, 1, 1)
+    assert run.complete_through(None, None, read.spend_covers, read.spend_start) == (
         date(2026, 1, 1), date(2026, 12, 29))
     # The page still shows 30 days
     assert read.status == "last 30 days"
@@ -699,7 +779,8 @@ async def test_an_empty_older_piece_with_no_date_keeps_its_stored_days():
     assert read.spend_replaces == [(date(2026, 11, 27), date(2026, 12, 27)),
                                    (date(2026, 12, 27), date(2026, 12, 29))]
     assert read.spend_covers[0] == (date(2026, 1, 1), date(2026, 1, 31))
-    assert run.complete_through(None, None, read.spend_covers)[1] == date(2026, 12, 29)
+    assert run.complete_through(None, None, read.spend_covers,
+                                read.spend_start)[1] == date(2026, 12, 29)
     assert [s.day for s in read.spend] == [date(2026, 12, 20)]
 
 
@@ -728,9 +809,41 @@ async def test_a_piece_with_no_date_past_the_data_is_not_counted_complete():
     ((date(2026, 1, 1), date(2026, 10, 1)),
      [(date(2026, 10, 1), date(2026, 10, 31)), (date(2026, 11, 30), date(2026, 12, 28))],
      (date(2026, 1, 1), date(2026, 10, 31))),
+    # A first read whose first piece wasn't complete marks nothing: the next starts back there
+    ((None, None), [(date(2026, 1, 31), date(2026, 12, 28))], (None, None)),
 ])
 def test_the_stored_history_grows_only_without_gaps(known, covers, expected):
-    assert run.complete_through(*known, covers) == expected
+    start = covers[0][0] if known[1] else date(2026, 1, 1)
+    assert run.complete_through(*known, covers, start) == expected
+
+
+def test_history_older_than_a_read_goes_back_starts_again():
+    """Stored history ending before the read's first day (older than a year) can't grow from
+    there: it starts again at the read's first day."""
+    start = date(2027, 3, 2)
+    covers = [(start, date(2027, 4, 1)), (date(2027, 4, 1), date(2028, 2, 28))]
+    assert run.complete_through(date(2026, 1, 1), date(2026, 6, 1), covers, start) == (
+        start, date(2028, 2, 28))
+
+
+async def test_a_gap_between_complete_pieces_is_not_shown_as_zero():
+    """Pieces Oct 28 to Nov 27, Nov 27 to Dec 27 and Dec 27 to 29. The middle one comes back
+    complete only to before its start, so it vouches for nothing: the page's figures stop at
+    the gap and the feed asks for a look, and the stored history doesn't move past it."""
+    def handler(request):
+        start = request.url.params["starting_at"]
+        refreshed = ("2026-11-20T00:00:00Z" if start.startswith("2026-11-27")
+                     else "2026-12-29T16:00:00Z")
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": refreshed})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, date(2026, 10, 28))
+    assert read.spend_covers == [(date(2026, 10, 28), date(2026, 11, 27)),
+                                 (date(2026, 12, 27), date(2026, 12, 29))]
+    assert read.health == "warn" and "read again next time" in read.note
+    assert read.status == "30 days to Nov 26"
+    assert run.complete_through(date(2026, 1, 1), date(2026, 10, 28), read.spend_covers,
+                                read.spend_start) == (date(2026, 1, 1), date(2026, 11, 27))
 
 
 async def test_more_rows_with_no_next_page_fail_the_read():

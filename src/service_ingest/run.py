@@ -159,16 +159,22 @@ async def store_spend(db: AsyncSession, project_id, target: Target, now: datetim
             dict(project_id=project_id, source=target.source, target=target.target, day=s.day,
                  model=s.model, amount_usd=s.amount_usd, requests=s.requests, read_at=now)
             for s in read.spend])
-    await _advance(db, project_id, target, now, read.spend_covers)
+    await _advance(db, project_id, target, now, read.spend_covers, read.spend_start)
 
 
-def complete_through(read_from: date | None, read_to: date | None,
-                     covers: list) -> tuple[date | None, date | None]:
-    """[read_from, read_to) after a read whose complete ranges are covers (oldest first): it only
-    grows through ranges that touch it, so a gap (a range the read could not vouch for) stops it
-    there, and the next read starts at that gap."""
+def complete_through(read_from: date | None, read_to: date | None, covers: list,
+                     start: date) -> tuple[date | None, date | None]:
+    """[read_from, read_to) after a read from start whose complete ranges are covers (oldest
+    first): it only grows through ranges that touch it, so a gap (a range the read could not
+    vouch for) stops it there, and the next read starts at that gap. With nothing stored, or
+    stored history ending before start (older than a read goes back), it starts again at start,
+    and only if the read's first range is complete: (None, None) otherwise."""
+    if read_to is not None and read_to < start:
+        read_from = read_to = None
     for day_from, day_to in covers:
         if read_to is None:
+            if day_from != start:
+                break  # the read's first days aren't complete: nothing is, from its start
             read_from, read_to = day_from, day_to
         elif day_from > read_to:
             break
@@ -178,15 +184,16 @@ def complete_through(read_from: date | None, read_to: date | None,
 
 
 async def _advance(db: AsyncSession, project_id, target: Target, now: datetime,
-                   covers: list) -> None:
+                   covers: list, start: date | None) -> None:
     if not covers:
         return
+    start = start or covers[0][0]
     key = and_(ApiSpendRead.project_id == project_id, ApiSpendRead.source == target.source,
                ApiSpendRead.target == target.target)
     known = (await db.execute(select(ApiSpendRead.read_from, ApiSpendRead.read_to)
                               .where(key).with_for_update())).first()
-    read_from, read_to = complete_through(*(known or (None, None)), covers)
-    if known is not None and (read_from, read_to) == tuple(known):
+    read_from, read_to = complete_through(*(known or (None, None)), covers, start)
+    if read_to is None or (known is not None and (read_from, read_to) == tuple(known)):
         return
     values = dict(read_from=read_from, read_to=read_to, read_at=now)
     await db.execute(insert(ApiSpendRead)
