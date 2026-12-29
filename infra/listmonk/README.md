@@ -170,8 +170,10 @@ change `lists` to `lists-admin` in the link (or use the password in Bitwarden).
 ## What is kept
 
 Subscribers, lists, campaigns and settings (the SMTP login too) are in the `db` volume, the
-newsletters' pictures in `uploads`. They stay until you delete them, and they are not in the
-nightly backup (`../backup`), like Plausible. `docker compose down -v` deletes all of it, your
+newsletters' pictures in `uploads`. They stay until you delete them. Each night after the
+database backup, `apex-backup-offsite` (`../backup`) saves both and this folder's `.env` to F: and
+to Google Drive, encrypted, 14 days kept; how to put them back is in its README. It needs the
+stack running then. `docker compose down -v` deletes all of it, your
 account included: before starting it again, take both routes out of the tunnel, put the two
 `LISTMONK_ADMIN_` lines back in `.env` from Bitwarden, and do step 3 again (and the steps after
 it). Put the routes back only once you can sign in.

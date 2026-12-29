@@ -4,9 +4,12 @@
 #   1. Coolify: a dump of Coolify's own database plus its config files (APP_KEY in source/.env,
 #      SSH keys, proxy, services, applications), as one archive per day.
 #   2. That archive goes to F: encrypted (rclone crypt remote apex-local), 14 days kept.
-#   3. Off-site: the newest database dump, the Coolify archive and the newest .env copy go to
-#      Google Drive through the rclone crypt remote apex-offsite, one folder per day, checked
-#      after upload, 14 days kept.
+#   3. The Docker Compose stacks in STACKS (Listmonk, Plausible): their databases, Listmonk's
+#      uploads, Plausible's visits (ClickHouse) and their .env, one archive per stack per day,
+#      to F: the same way. A stack that isn't set up on this PC is skipped and named in the status.
+#   4. Off-site: the newest database dump, the Coolify and stack archives and the newest .env copy
+#      go to Google Drive through the rclone crypt remote apex-offsite, one folder per day,
+#      checked after upload, 14 days kept.
 #
 # Everything that leaves this script is encrypted on this PC first: it refuses to write to a
 # remote that is not a crypt remote. Nothing secret is printed or logged; the status file has
@@ -31,6 +34,9 @@ LOCAL_KEEP_DAYS=${LOCAL_KEEP_DAYS:-14}
 OFFSITE_KEEP_DAYS=${OFFSITE_KEEP_DAYS:-14}
 OFFSITE_KEEP_AT_LEAST=${OFFSITE_KEEP_AT_LEAST:-3}
 INCLUDE_ENV_COPY=${INCLUDE_ENV_COPY:-1}
+# The Compose stacks from infra/ to back up, by their project name (the name: line of each
+# docker-compose.yml). Empty: none
+STACKS=${STACKS-listmonk plausible}
 # Without source/.env (APP_KEY) Coolify's secrets can't be read back, so the run fails; 1 allows it
 ALLOW_NO_APP_KEY=${ALLOW_NO_APP_KEY:-0}
 DUMP_MAX_HOURS=${DUMP_MAX_HOURS:-26}
@@ -110,6 +116,11 @@ for remote in "$OFFSITE_REMOTE" "$LOCAL_REMOTE"; do
 done
 [[ -d $BACKUP_FOLDER ]] || fail "$BACKUP_FOLDER is not there (is F: mounted?)"
 [[ -d $COOLIFY_DATA ]] || fail "$COOLIFY_DATA is not there"
+read -r -a stacks <<< "$STACKS"
+for stack in "${stacks[@]}"; do
+    # Each stack has its own steps below; a name without them would be skipped without a word
+    [[ $stack == listmonk || $stack == plausible ]] || fail "STACKS names $stack; only listmonk and plausible are known"
+done
 
 mkdir -p "$STATE_DIR"
 chmod 755 "$STATE_DIR"
@@ -159,7 +170,123 @@ STEP="saving the Coolify archive to F:"
 rclone copyto "$WORK/upload/$ARCHIVE" "$LOCAL_REMOTE:$ARCHIVE"
 rclone delete "$LOCAL_REMOTE:" --min-age "${LOCAL_KEEP_DAYS}d" --include 'coolify-*.tar.gz'
 
-# ── 3. Off-site ───────────────────────────────────────────────────
+# ── 3. The Compose stacks (Listmonk, Plausible) ───────────────────
+# Containers are found by the labels Docker Compose puts on them, so their names don't matter.
+# FOUND is the container of one service: empty when the stack isn't set up on this PC at all.
+find_service() {  # stack, service
+    local out
+    # Not one-off containers that `docker compose run` leaves behind
+    out=$(docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=$1" \
+          --filter "label=com.docker.compose.service=$2" --filter "label=com.docker.compose.oneoff=False")
+    FOUND=""
+    [[ -z $out ]] && return 0
+    [[ $out != *$'\n'* ]] || fail "the $1 stack has more than one $2 container"
+    FOUND=$out
+}
+# The container of a service that has to be running for its data to be read
+running_service() {  # stack, service
+    find_service "$1" "$2"
+    [[ -n $FOUND ]] || fail "the $1 stack has no $2 container (is it set up only in part?)"
+    [[ $(docker inspect -f '{{.State.Running}}' "$FOUND") == true ]] \
+        || fail "the $1 stack's $2 is not running; start it (README), or list only the stacks to keep in STACKS= in settings.env (such as STACKS=listmonk)"
+}
+pg_dump_of() {  # container, user, database, file, whose
+    docker exec "$1" pg_dump --format=custom --no-acl --no-owner --username="$2" "$3" > "$4"
+    [[ $(head -c 5 "$4") == PGDMP ]] || fail "$5 database dump is empty or not a dump"
+}
+in_clickhouse() {  # container, query: as Plausible's own user, whose password clickhouse-client
+    # takes from the container's CLICKHOUSE_PASSWORD, so no password is read or passed here
+    docker exec "$1" clickhouse-client --host 127.0.0.1 --user plausible --query "$2" < /dev/null
+}
+
+backup_listmonk() {  # folder
+    running_service listmonk db
+    pg_dump_of "$FOUND" listmonk listmonk "$1/db.dump" "Listmonk's"
+    running_service listmonk listmonk
+    # The newsletters' pictures (the uploads volume), as the container's own user sees them
+    docker exec "$FOUND" tar -C /listmonk/uploads -cf - . > "$1/uploads.tar"
+    tar -tf "$1/uploads.tar" > /dev/null || fail "Listmonk's uploads did not copy"
+}
+
+backup_plausible() {  # folder
+    local events_db table rows
+    running_service plausible db
+    pg_dump_of "$FOUND" plausible plausible_db "$1/db.dump" "Plausible's"
+    running_service plausible events_db
+    events_db=$FOUND
+    # The visits: every table of plausible_events_db that holds rows (MergeTree of any kind), not
+    # views or their hidden .inner tables. Per table, how to make it and its rows (Native format,
+    # read back with INSERT ... FORMAT Native), plus a count for the restore test.
+    mkdir "$1/events"
+    in_clickhouse "$events_db" "SELECT name FROM system.tables WHERE database = 'plausible_events_db'
+        AND engine LIKE '%MergeTree' AND NOT is_temporary AND NOT startsWith(name, '.') ORDER BY name" \
+        > "$1/events/tables.txt"
+    [[ -s $1/events/tables.txt ]] || fail "Plausible's ClickHouse has no tables (has it started once?)"
+    # Without the visits themselves the archive would be no use
+    grep -qx events_v2 "$1/events/tables.txt" || fail "Plausible's ClickHouse has no events_v2 table (the visits)"
+    : > "$1/events/ROWS.tsv"
+    while IFS= read -r table; do
+        # Names go into queries below, so only plain ones
+        [[ $table =~ ^[A-Za-z0-9_]+$ ]] || fail "Plausible's ClickHouse has a table with an unexpected name"
+        in_clickhouse "$events_db" "SHOW CREATE TABLE plausible_events_db.$table FORMAT TSVRaw" > "$1/events/$table.sql"
+        # Counted first: rows that come in meanwhile only make the file hold more than the count
+        rows=$(in_clickhouse "$events_db" "SELECT count() FROM plausible_events_db.$table")
+        [[ $rows =~ ^[0-9]+$ ]] || fail "could not count the rows of Plausible's $table"
+        in_clickhouse "$events_db" "SELECT * FROM plausible_events_db.$table FORMAT Native" > "$1/events/$table.native"
+        printf '%s\t%s\n' "$table" "$rows" >> "$1/events/ROWS.tsv"
+    done < "$1/events/tables.txt"
+    rm -f "$1/events/tables.txt"
+}
+
+not_set_up=()
+for stack in "${stacks[@]}"; do
+    STEP="checking whether the $stack stack is set up"
+    find_service "$stack" db
+    if [[ -z $FOUND ]]; then
+        # Gone containers with their volumes left (docker compose down) still hold the data
+        # So do the stack's other containers, or its volumes after docker compose down
+        others=$(docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=$stack" \
+                 --filter "label=com.docker.compose.oneoff=False")
+        [[ -z $others ]] || fail "the $stack stack has containers but no db container; start it (README), or list only the stacks to keep in STACKS= in settings.env (such as STACKS=listmonk)"
+        volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$stack")
+        [[ -z $volumes ]] || fail "the $stack stack has its data volumes but no db container (after docker compose down?); start it (README), or list only the stacks to keep in STACKS= in settings.env (such as STACKS=listmonk)"
+        not_set_up+=("$stack")
+        continue
+    fi
+    folder="$WORK/stacks/$stack"
+    mkdir -p "$folder"
+    STEP="backing up the $stack stack"
+    "backup_$stack" "$folder"
+    if [[ $INCLUDE_ENV_COPY == 1 ]]; then
+        # Its keys and passwords, from the folder it was started in (Compose's own label). A
+        # restore needs them (Plausible can't read its sign-ins without SECRET_KEY_BASE and
+        # TOTP_VAULT_KEY), so a missing one fails the run. A linked file is kept as its contents
+        find_service "$stack" db
+        stack_dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$FOUND")
+        [[ -n $stack_dir && -f $stack_dir/.env && -s $stack_dir/.env ]] \
+            || fail "the $stack stack's .env is missing or empty next to its docker-compose.yml (INCLUDE_ENV_COPY=0 leaves it out)"
+        cp -L -- "$stack_dir/.env" "$folder/.env"
+    fi
+    STEP="saving the $stack archive to F:"
+    stack_archive="$stack-$DAY.tar.gz"
+    ( cd "$folder" && tar -czf "$WORK/upload/$stack_archive" -- * )
+    rm -rf "$folder"
+    rclone copyto "$WORK/upload/$stack_archive" "$LOCAL_REMOTE:$stack_archive"
+done
+STEP="removing old stack archives from F:"
+# Every known stack, also one that STACKS leaves out now or that is gone: its old days go, but
+# its newest archive always stays, so a stack that stopped being backed up keeps one copy here
+for stack in listmonk plausible; do
+    newest=$(rclone lsf --files-only --include "$stack-*.tar.gz" "$LOCAL_REMOTE:" | sort | tail -n 1)
+    # Read first, so a failed listing fails the run
+    expired=$(rclone lsf --files-only --min-age "${LOCAL_KEEP_DAYS}d" --include "$stack-*.tar.gz" "$LOCAL_REMOTE:")
+    while IFS= read -r old; do
+        [[ -n $old && $old != "$newest" ]] || continue
+        rclone deletefile "$LOCAL_REMOTE:$old"
+    done <<< "$expired"
+done
+
+# ── 4. Off-site ───────────────────────────────────────────────────
 STEP="finding the newest database dump"
 newest_file() {  # folder, glob: the newest non-empty file, or nothing
     local best="" best_time=0 f t
@@ -236,5 +363,7 @@ for f in "$WORK"/upload/*; do
     files+="{\"name\": \"$(json_escape "$(basename "$f")")\", \"bytes\": $(file_bytes "$f")}, "
 done
 files="${files%, }]"
-write_status ok "Sent ${total} bytes to $OFFSITE_REMOTE:$DAY" "$files" "[$(IFS=,; echo "${pruned[*]-}")]"
-say "apex-backup-offsite: $DAY done, $total bytes sent, ${#pruned[@]} old day(s) removed"
+skipped_note=""
+(( ${#not_set_up[@]} == 0 )) || skipped_note="; not set up on this PC, so not backed up: ${not_set_up[*]}"
+write_status ok "Sent ${total} bytes to $OFFSITE_REMOTE:$DAY$skipped_note" "$files" "[$(IFS=,; echo "${pruned[*]-}")]"
+say "apex-backup-offsite: $DAY done, $total bytes sent, ${#pruned[@]} old day(s) removed$skipped_note"

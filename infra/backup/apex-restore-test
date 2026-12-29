@@ -9,7 +9,9 @@
 # SHA256SUMS, restores the APEX dump into a scratch database (apex_restore_test) in APEX's
 # Postgres container and compares it with the live database: same tables, same Alembic
 # version, rows in every table. Coolify's dump is only checked (pg_restore --list); Coolify
-# itself is never touched. The live database is only read. The result goes to
+# itself is never touched. So are the Listmonk and Plausible archives: they must open and hold
+# their database dump (read with pg_restore --list), Listmonk's uploads and Plausible's visits.
+# The live database is only read. The result goes to
 # /var/lib/apex-backup/restore-test.json (no data, only counts).
 set -Eeuo pipefail
 umask 077
@@ -181,13 +183,110 @@ if grep -qx 'coolify-db.dump' <<< "$contents"; then
 fi
 say "ok   $(basename "$ARCHIVE") holds $(grep -c . <<< "$contents") entries"
 
+# 4. Listmonk and Plausible: each archive opens and holds what a rebuild needs. Their database
+# dumps are only read (pg_restore --list, in the stack's own Postgres when it is running), and
+# nothing of the stacks is touched.
+stack_db() {  # stack: its running db container, nothing when none runs; 2 when docker ps
+    # fails, 3 when more than one runs (those can't count as "not running")
+    local id
+    id=$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$1" \
+         --filter "label=com.docker.compose.service=db" --filter "label=com.docker.compose.oneoff=False") \
+        || return 2
+    [[ $id != *$'\n'* ]] || return 3
+    printf '%s' "$id"
+}
+STACKS_CHECKED=0
+for stack in listmonk plausible; do
+    found=("$WORK"/day/"$stack"-*.tar.gz)
+    if (( ${#found[@]} == 0 )); then
+        WARNINGS+=("there is no $stack archive in $DAY (not set up on that PC then, or STACKS leaves it out)")
+        continue
+    fi
+    if (( ${#found[@]} > 1 )); then
+        FAILS+=("expected one $stack archive in $DAY, found ${#found[@]}")
+        continue
+    fi
+    name=$(basename "${found[0]}")
+    if ! entries=$(tar -tzf "${found[0]}"); then
+        FAILS+=("$name does not open")
+        continue
+    fi
+    STACKS_CHECKED=$(( STACKS_CHECKED + 1 ))
+    mkdir -p "$WORK/$stack"
+    grep -qx '.env' <<< "$entries" || WARNINGS+=("$name has no .env (INCLUDE_ENV_COPY=0?)")
+    if ! grep -qx 'db.dump' <<< "$entries"; then
+        FAILS+=("$name has no database dump")
+    else
+        tar -xzf "${found[0]}" -C "$WORK/$stack" db.dump
+        db_state=0
+        db=$(stack_db "$stack") || db_state=$?
+        if [[ $(head -c 5 "$WORK/$stack/db.dump") != PGDMP ]]; then
+            FAILS+=("$stack's database dump in $name is not a dump")
+        elif (( db_state == 2 )); then
+            FAILS+=("could not look for $stack's Postgres (docker ps failed)")
+        elif (( db_state == 3 )); then
+            FAILS+=("more than one $stack db container is running")
+        elif [[ -z $db ]]; then
+            WARNINGS+=("$stack's database dump was not read: its Postgres is not running here")
+        elif docker exec -i "$db" pg_restore --list < "$WORK/$stack/db.dump" > /dev/null; then
+            say "ok   $stack's database dump reads (checked only, not restored)"
+        else
+            FAILS+=("$stack's database dump does not read")
+        fi
+    fi
+    if [[ $stack == listmonk ]]; then
+        if ! grep -qx 'uploads.tar' <<< "$entries"; then
+            FAILS+=("$name has no uploads")
+        else
+            tar -xzf "${found[0]}" -C "$WORK/$stack" uploads.tar
+            if pictures=$(tar -tf "$WORK/$stack/uploads.tar"); then
+                say "ok   $name holds Listmonk's uploads ($(grep -cv '/$' <<< "$pictures" || true) files)"
+            else
+                FAILS+=("Listmonk's uploads in $name do not open")
+            fi
+        fi
+    else
+        # Every table that ROWS.tsv names has its rows and how to make it
+        if ! grep -qx 'events/ROWS.tsv' <<< "$entries"; then
+            FAILS+=("$name has no visits (events/ROWS.tsv)")
+        else
+            tar -xzf "${found[0]}" -C "$WORK/$stack" events/ROWS.tsv
+            tables=0 visits=0
+            sizes=$(tar -tvzf "${found[0]}")  # mode, owner, size, date, time, name
+            # || ...: a last line with no newline still counts
+            while IFS=$'\t' read -r table rows || [[ -n ${table:-} ]]; do
+                [[ -n $table ]] || continue
+                tables=$(( tables + 1 ))
+                grep -qxF "events/$table.native" <<< "$entries" && grep -qxF "events/$table.sql" <<< "$entries" \
+                    || FAILS+=("$name lacks the rows or the make-up of the table $table")
+                # How to make the table can never be empty
+                sql_size=$(awk -v f="events/$table.sql" '$6 == f {print $3}' <<< "$sizes")
+                if [[ $(number "${sql_size:-0}") == 0 ]]; then
+                    FAILS+=("$name has no CREATE statement for $table")
+                fi
+                # A table that had rows can't have an empty rows file
+                size=$(awk -v f="events/$table.native" '$6 == f {print $3}' <<< "$sizes")
+                if [[ ! $rows =~ ^[0-9]+$ ]]; then
+                    FAILS+=("$name has no row count for $table in ROWS.tsv")
+                elif [[ $rows != 0 && $(number "${size:-0}") == 0 ]]; then
+                    FAILS+=("$name has an empty rows file for $table, which had $(number "$rows") rows")
+                fi
+                if [[ $table == events_v2 ]]; then visits=$(number "$rows"); fi
+            done < "$WORK/$stack/events/ROWS.tsv"
+            (( tables > 0 )) || FAILS+=("$name lists no ClickHouse tables")
+            grep -q $'^events_v2\t' "$WORK/$stack/events/ROWS.tsv" || FAILS+=("$name has no events_v2 (Plausible's visits)")
+            say "ok   $name holds $tables ClickHouse tables, $visits events"
+        fi
+    fi
+done
+
 for w in "${WARNINGS[@]}"; do say "note $w"; done
 for f in "${FAILS[@]}"; do say "FAIL $f"; done
 result=passed
 (( ${#FAILS[@]} == 0 )) || result=failed
-printf '{"finished": "%s", "day": "%s", "result": "%s", "tables": %d, "rows": %d, "alembic": "%s", "warnings": %d, "failures": %d}\n' \
+printf '{"finished": "%s", "day": "%s", "result": "%s", "tables": %d, "rows": %d, "alembic": "%s", "stacks": %d, "warnings": %d, "failures": %d}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DAY" "$result" "${#restored_rows[@]}" "$total" \
-    "$restored_version" "${#WARNINGS[@]}" "${#FAILS[@]}" > "$STATE_DIR/restore-test.json"
+    "$restored_version" "$STACKS_CHECKED" "${#WARNINGS[@]}" "${#FAILS[@]}" > "$STATE_DIR/restore-test.json"
 chmod 644 "$STATE_DIR/restore-test.json"
 if [[ $KEEP == 1 ]]; then
     say "Kept: database $SCRATCH and $WORK. Remove them with: sudo docker exec $APEX_DB_CONTAINER sh -c 'dropdb -U \"\$POSTGRES_USER\" $SCRATCH' && sudo rm -rf $WORK"

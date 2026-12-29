@@ -3,6 +3,7 @@
 The scripts run for real, with fake docker, Postgres tools and (unless the real one is installed)
 a fake rclone that keeps each remote in a folder. One test uses the real rclone when it is there,
 so the crypt remotes and the flags are checked too."""
+import io
 import json
 import os
 import shutil
@@ -30,13 +31,72 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write("docker " + " ".join(args) + "\n")
 if args[0] == "inspect":
-    print("true" if state.get("running", True) else "false")
+    fmt, container = args[2], args[3]
+    if "working_dir" in fmt:
+        print(state.get("stack_dirs", {}).get(container, ""))
+    elif container in state.get("stopped", []):
+        print("false")
+    else:
+        print("true" if state.get("running", True) else "false")
+    sys.exit(0)
+if args[:2] == ["volume", "ls"]:  # volume ls -q --filter label=com.docker.compose.project=NAME
+    project = args[args.index("--filter") + 1].split("=", 2)[2]
+    for volume in state.get("volumes", {}).get(project, []):
+        print(volume)
+    sys.exit(0)
+if args[0] == "ps":  # by Compose's labels: ps [-a] -q --no-trunc --filter label=k=v ...
+    assert "label=com.docker.compose.oneoff=False" in args, args  # never `compose run` leftovers
+    wanted = dict(args[i + 1][len("label="):].split("=", 1)
+                  for i, a in enumerate(args) if a == "--filter")
+    if state.get("fail_ps"):
+        sys.exit("Cannot connect to the Docker daemon")
+    stack = state.get("stacks", {}).get(wanted["com.docker.compose.project"], {})
+    service = wanted.get("com.docker.compose.service")  # none: every container of the stack
+    for name, found_ones in stack.items():
+        for found in found_ones if service in (None, name) else []:
+            if "-a" in args or found not in state.get("stopped", []):
+                print(found)
     sys.exit(0)
 assert args[0] == "exec", args
 args = args[1:]
 if args[0] == "-i":
     args = args[1:]
 container, rest = args[0], args[1:]
+if container in ("listmonk-db", "plausible-db"):  # the stacks' own Postgres
+    if rest[0] == "pg_dump":
+        if state.get("fail_pg_dump_of") == container:
+            sys.exit("pg_dump: error")
+        sys.stdout.buffer.write(b"PGDMP " + container.encode())
+        sys.exit(0)
+    if rest[:2] == ["pg_restore", "--list"]:
+        sys.exit(0 if sys.stdin.buffer.read(5) == b"PGDMP" else 1)
+    sys.exit("unexpected stack db command")
+if container == "listmonk-app":
+    assert rest == ["tar", "-C", "/listmonk/uploads", "-cf", "-", "."], rest
+    import io, tarfile
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as archive:
+        for name, body in state.get("uploads", {}).items():
+            info = tarfile.TarInfo("./" + name)
+            info.size = len(body)
+            archive.addfile(info, io.BytesIO(body.encode()))
+    sys.stdout.buffer.write(out.getvalue())
+    sys.exit(0)
+if container == "plausible-events":
+    assert rest[:5] == ["clickhouse-client", "--host", "127.0.0.1", "--user", "plausible"], rest
+    query = rest[rest.index("--query") + 1]
+    tables = state.get("events_tables", {})
+    if "system.tables" in query:
+        print("\n".join(tables), end="\n" if tables else "")
+    elif query.startswith("SHOW CREATE TABLE"):
+        print("CREATE TABLE " + query.split()[3])
+    elif query.startswith("SELECT * FROM"):
+        sys.stdout.buffer.write(b"NATIVE " + query.split()[3].encode())
+    elif query.startswith("SELECT count()"):
+        print(tables[query.split(".")[-1]])
+    else:
+        sys.exit("unexpected ClickHouse query")
+    sys.exit(0)
 if container == "coolify-db":
     if rest[0] == "pg_dump":
         if state.get("hang_pg_dump"):
@@ -118,7 +178,9 @@ def where(spec):
     os.makedirs(base, exist_ok=True)
     return os.path.join(base, path) if path else base
 command = words[0]
-if command in os.environ.get("FAKE_RCLONE_FAIL", "").split(","):
+failing = os.environ.get("FAKE_RCLONE_FAIL", "").split(",")
+if command in failing or (command == "lsf" and "--dirs-only" in options and "lsf-dirs" in failing) \
+        or (command == "lsf" and "--min-age" in options and "lsf-old" in failing):
     sys.exit(f"fake rclone: {command} failed")
 if command == "obscure":
     print("obscured-" + str(abs(hash(sys.stdin.read())))[:12])
@@ -150,11 +212,21 @@ elif command == "delete":
         full = os.path.join(base, name)
         if fnmatch.fnmatch(name, options.get("--include", "*")) and os.path.getmtime(full) < cutoff:
             os.remove(full)
+elif command == "lsf" and "--files-only" in options:
+    base = where(words[1])
+    cutoff = time.time() - int(options.get("--min-age", "0d").rstrip("d")) * 86400
+    for name in sorted(os.listdir(base)):
+        full = os.path.join(base, name)
+        if (os.path.isfile(full) and fnmatch.fnmatch(name, options.get("--include", "*"))
+                and ("--min-age" not in options or os.path.getmtime(full) < cutoff)):
+            print(name)
 elif command == "lsf":
     base = where(words[1])
     for name in sorted(os.listdir(base)):
         if os.path.isdir(os.path.join(base, name)):
             print(name + "/")
+elif command == "deletefile":
+    os.remove(where(words[1]))
 elif command == "purge":
     shutil.rmtree(where(words[1]))
 elif command == "cryptcheck":
@@ -212,6 +284,21 @@ class Box:
         if not real_rclone:
             write_fake(self.bin / "rclone", FAKE_RCLONE)
             self.write_conf()
+
+    def with_stacks(self):
+        """Listmonk and Plausible set up and running, each started from its own folder."""
+        dirs = {}
+        for stack in ("listmonk", "plausible"):
+            folder = self.tmp / "repo" / "infra" / stack
+            folder.mkdir(parents=True)
+            (folder / ".env").write_text(f"DB_PASSWORD={stack}-secret\n")
+            dirs[f"{stack}-db"] = str(folder)
+        self.save({**self.state(), "stack_dirs": dirs,
+                   "stacks": {"listmonk": {"db": ["listmonk-db"], "listmonk": ["listmonk-app"]},
+                              "plausible": {"db": ["plausible-db"], "events_db": ["plausible-events"]}},
+                   "uploads": {"logo.png": "a picture"},
+                   "events_tables": {"events_v2": 5000, "sessions_v2": 300, "schema_migrations": 1}})
+        return self
 
     def save(self, state):
         self.fake_state.write_text(json.dumps(state))
@@ -417,6 +504,213 @@ def test_linked_config_files_are_kept_as_their_contents(box):
         assert archive.extractfile(member).read() == b"APP_KEY=base64:linked\n"
 
 
+# ── Listmonk and Plausible ────────────────────────────────────────
+
+def members(path: Path) -> dict[str, bytes]:
+    with tarfile.open(path) as archive:
+        return {m.name: archive.extractfile(m).read() for m in archive.getmembers() if m.isfile()}
+
+
+def test_the_stacks_are_backed_up(box):
+    box.with_stacks()
+    done = box.run(OFFSITE)
+    assert done.returncode == 0, done.stderr
+    day = box.drive / DAY
+    assert {f"listmonk-{DAY}.tar.gz", f"plausible-{DAY}.tar.gz"} <= {p.name for p in day.iterdir()}
+    listmonk = members(day / f"listmonk-{DAY}.tar.gz")
+    assert listmonk["db.dump"] == b"PGDMP listmonk-db"
+    assert listmonk[".env"] == b"DB_PASSWORD=listmonk-secret\n"
+    with tarfile.open(fileobj=io.BytesIO(listmonk["uploads.tar"])) as uploads:
+        assert uploads.extractfile("./logo.png").read() == b"a picture"
+    plausible = members(day / f"plausible-{DAY}.tar.gz")
+    assert plausible["db.dump"] == b"PGDMP plausible-db"
+    assert plausible[".env"] == b"DB_PASSWORD=plausible-secret\n"
+    assert plausible["events/events_v2.native"] == b"NATIVE plausible_events_db.events_v2"
+    assert plausible["events/events_v2.sql"] == b"CREATE TABLE plausible_events_db.events_v2\n"
+    assert plausible["events/ROWS.tsv"] == b"events_v2\t5000\nsessions_v2\t300\nschema_migrations\t1\n"
+    assert "events/tables.txt" not in plausible
+    # Each with its own database user, and on F: too
+    calls = box.log.read_text()
+    assert "exec listmonk-db pg_dump --format=custom --no-acl --no-owner --username=listmonk listmonk" in calls
+    assert "exec plausible-db pg_dump --format=custom --no-acl --no-owner --username=plausible plausible_db" in calls
+    assert {p.name for p in (box.backups / "coolify").iterdir()} == {
+        f"coolify-{DAY}.tar.gz", f"listmonk-{DAY}.tar.gz", f"plausible-{DAY}.tar.gz"}
+    status = box.status()
+    assert status["result"] == "ok" and "not set up" not in status["message"]
+    assert {f"listmonk-{DAY}.tar.gz", f"plausible-{DAY}.tar.gz"} <= {f["name"] for f in status["files"]}
+    assert "secret" not in done.stdout + done.stderr
+    assert box.run(RESTORE).returncode == 0
+
+
+def test_stacks_that_are_not_set_up_are_named_in_the_status(box):
+    done = box.run(OFFSITE)
+    assert done.returncode == 0, done.stderr
+    assert not list((box.drive / DAY).glob("listmonk-*")) and not list((box.drive / DAY).glob("plausible-*"))
+    assert "not set up on this PC, so not backed up: listmonk plausible" in box.status()["message"]
+
+
+def test_a_stack_that_is_set_up_but_stopped_fails_the_run(box):
+    box.with_stacks()
+    box.save({**box.state(), "stopped": ["plausible-events"]})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1
+    status = box.status()
+    assert status["result"] == "failed" and "plausible stack's events_db is not running" in status["message"]
+    assert not (box.drive / DAY).exists()
+    # Left out on purpose, the rest goes
+    done = box.run(OFFSITE, STACKS="listmonk")
+    assert done.returncode == 0, done.stderr
+    assert (box.drive / DAY / f"listmonk-{DAY}.tar.gz").exists()
+    assert not (box.drive / DAY / f"plausible-{DAY}.tar.gz").exists()
+    assert "not set up" not in box.status()["message"]
+
+
+def test_no_stacks_at_all(box):
+    box.with_stacks()
+    assert box.run(OFFSITE, STACKS="").returncode == 0
+    assert sorted(p.name for p in (box.drive / DAY).glob("*.tar.gz")) == [f"coolify-{DAY}.tar.gz"]
+    assert "exec listmonk" not in box.log.read_text()
+
+
+def test_an_unknown_stack_is_refused_before_anything_is_read(box):
+    done = box.run(OFFSITE, STACKS="listmonk ghost")
+    assert done.returncode == 1 and "STACKS names ghost" in done.stderr
+    assert "docker" not in box.log.read_text()
+
+
+def test_a_failed_stack_dump_fails_the_run(box):
+    box.with_stacks()
+    box.save({**box.state(), "fail_pg_dump_of": "listmonk-db"})
+    done = box.run(OFFSITE)
+    assert done.returncode != 0
+    status = box.status()
+    assert status["result"] == "failed" and "backing up the listmonk stack" in status["message"]
+    assert not (box.drive / DAY).exists()
+
+
+def test_a_stack_set_up_only_in_part_fails_the_run(box):
+    box.with_stacks()
+    state = box.state()
+    state["stacks"]["listmonk"].pop("listmonk")
+    box.save(state)
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "the listmonk stack has no listmonk container" in box.status()["message"]
+
+
+def test_two_containers_of_one_service_fail_the_run(box):
+    box.with_stacks()
+    state = box.state()
+    state["stacks"]["plausible"]["db"].append("plausible-db-2")
+    box.save(state)
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "more than one db container" in box.status()["message"]
+
+
+def test_clickhouse_without_tables_fails_the_run(box):
+    box.with_stacks()
+    box.save({**box.state(), "events_tables": {}})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "has no tables" in box.status()["message"]
+
+
+def test_an_odd_clickhouse_table_name_never_reaches_a_query(box):
+    box.with_stacks()
+    box.save({**box.state(), "events_tables": {"events_v2": 1, "x; DROP TABLE events_v2": 0}})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "unexpected name" in box.status()["message"]
+    assert "DROP" not in box.log.read_text()
+
+
+def test_the_stacks_env_can_be_left_out(box):
+    box.with_stacks()
+    assert box.run(OFFSITE, INCLUDE_ENV_COPY="0").returncode == 0
+    for stack in ("listmonk", "plausible"):
+        assert ".env" not in members(box.drive / DAY / f"{stack}-{DAY}.tar.gz")
+
+
+@pytest.mark.parametrize("how", ["missing", "empty"])
+def test_a_stack_without_its_env_fails_the_run(box, how):
+    box.with_stacks()
+    env = box.tmp / "repo" / "infra" / "plausible" / ".env"
+    if how == "missing":
+        env.unlink()
+    else:
+        env.write_text("")
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "plausible stack's .env is missing or empty" in box.status()["message"]
+    assert not (box.drive / DAY).exists()
+
+
+def test_a_linked_stack_env_is_kept_as_its_contents(box):
+    box.with_stacks()
+    real = box.tmp / "plausible-real.env"
+    real.write_text("SECRET_KEY_BASE=linked\n")
+    env = box.tmp / "repo" / "infra" / "plausible" / ".env"
+    env.unlink()
+    env.symlink_to(real)
+    assert box.run(OFFSITE).returncode == 0
+    assert members(box.drive / DAY / f"plausible-{DAY}.tar.gz")[".env"] == b"SECRET_KEY_BASE=linked\n"
+
+
+def test_a_stack_taken_down_with_its_volumes_left_fails_the_run(box):
+    box.save({**box.state(), "volumes": {"plausible": ["plausible_db", "plausible_events"]}})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1
+    assert "the plausible stack has its data volumes but no db container" in box.status()["message"]
+
+
+def test_plausible_without_its_visits_table_fails_the_run(box):
+    box.with_stacks()
+    box.save({**box.state(), "events_tables": {"sessions_v2": 3}})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "no events_v2 table" in box.status()["message"]
+
+
+def test_old_stack_archives_on_f_are_removed(box):
+    box.with_stacks()
+    old = box.backups / "coolify" / "plausible-2026-11-01.tar.gz"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_bytes(b"old")
+    os.utime(old, (time.time() - 30 * 86400,) * 2)
+    assert box.run(OFFSITE).returncode == 0
+    assert not old.exists()
+    assert (box.backups / "coolify" / f"plausible-{DAY}.tar.gz").exists()
+    # Also for a stack left out now: its old days still go
+    old.write_bytes(b"old")
+    os.utime(old, (time.time() - 30 * 86400,) * 2)
+    assert box.run(OFFSITE, STACKS="listmonk").returncode == 0
+    assert not old.exists()
+
+
+def test_the_newest_archive_of_a_stack_always_stays_on_f(box):
+    folder = box.backups / "coolify"
+    folder.mkdir(parents=True, exist_ok=True)
+    for day in ("2026-11-01", "2026-11-02"):  # a stack no longer backed up: only old archives
+        (folder / f"listmonk-{day}.tar.gz").write_bytes(b"old")
+        os.utime(folder / f"listmonk-{day}.tar.gz", (time.time() - 40 * 86400,) * 2)
+    assert box.run(OFFSITE, STACKS="").returncode == 0
+    assert sorted(p.name for p in folder.glob("listmonk-*")) == ["listmonk-2026-11-02.tar.gz"]
+
+
+def test_a_stack_with_containers_but_no_db_fails_the_run(box):
+    box.with_stacks()
+    state = box.state()
+    state["stacks"]["plausible"].pop("db")
+    box.save(state)
+    done = box.run(OFFSITE)
+    assert done.returncode == 1
+    assert "the plausible stack has containers but no db container" in box.status()["message"]
+    assert "such as STACKS=listmonk" in box.status()["message"]
+
+
+def test_rows_are_counted_before_they_are_read(box):
+    box.with_stacks()
+    assert box.run(OFFSITE).returncode == 0
+    calls = box.log.read_text()
+    assert (calls.index("SELECT count() FROM plausible_events_db.events_v2")
+            < calls.index("SELECT * FROM plausible_events_db.events_v2"))
+
+
 def test_one_offsite_run_at_a_time(box):
     assert box.run(OFFSITE).returncode == 0
     before = (box.state_dir / "offsite.json").read_text()
@@ -439,11 +733,16 @@ def test_one_offsite_run_at_a_time(box):
 
 def test_a_failed_listing_is_not_a_success(box):
     assert box.run(OFFSITE).returncode == 0
-    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
+    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf-dirs")  # the listing of Drive's days
     assert done.returncode != 0
     status = box.status()
     assert status["result"] == "failed" and "tidying an earlier unfinished upload" in status["message"]
     assert (box.drive / DAY / "SHA256SUMS").exists()  # the earlier day stays
+    # A failed listing of F: fails the run as well, before anything goes to Drive, also when
+    # only the listing of old archives fails
+    for failing in ("lsf", "lsf-old"):
+        done = box.run(OFFSITE, FAKE_RCLONE_FAIL=failing)
+        assert done.returncode != 0 and "removing old stack archives" in box.status()["message"]
 
 
 def test_a_stop_from_systemd_is_recorded(box):
@@ -546,6 +845,123 @@ def test_restore_test_passes(backed_up):
     result = box.status("restore-test.json")
     assert result["result"] == "passed" and result["tables"] == 2 and result["rows"] == 4
     assert not list(box.state_dir.glob("restore.*"))
+
+
+def test_restore_test_notes_missing_stacks(backed_up):
+    done = backed_up.run(RESTORE)
+    assert done.returncode == 0
+    assert "note there is no listmonk archive" in done.stdout and "note there is no plausible archive" in done.stdout
+    assert backed_up.status("restore-test.json")["stacks"] == 0
+
+
+@pytest.fixture
+def stacks_backed_up(box):
+    box.with_stacks()
+    assert box.run(OFFSITE).returncode == 0
+    box.log.write_text("")
+    return box
+
+
+def rewrite(box, archive_name: str, drop: str = "", changed: dict[str, bytes] | None = None):
+    """The archive on Drive without one of its files, or with files changed, with SHA256SUMS
+    made to match."""
+    folder = box.drive / DAY
+    kept = {name: body for name, body in members(folder / archive_name).items() if name != drop}
+    kept.update(changed or {})
+    with tarfile.open(folder / archive_name, "w:gz") as archive:
+        for name, body in kept.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            archive.addfile(info, io.BytesIO(body))
+    names = sorted(p.name for p in folder.iterdir() if p.name != "SHA256SUMS")
+    (folder / "SHA256SUMS").write_text(subprocess.run(["sha256sum", *names], cwd=folder,
+                                                      capture_output=True, text=True).stdout)
+
+
+def test_restore_test_checks_the_stacks(stacks_backed_up):
+    box = stacks_backed_up
+    done = box.run(RESTORE)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "ok   listmonk's database dump reads" in done.stdout
+    assert "ok   plausible's database dump reads" in done.stdout
+    assert f"ok   listmonk-{DAY}.tar.gz holds Listmonk's uploads (1 files)" in done.stdout
+    assert f"ok   plausible-{DAY}.tar.gz holds 3 ClickHouse tables, 5000 events" in done.stdout
+    calls = box.log.read_text()
+    # Only read, in each stack's own Postgres; nothing else of the stacks is run
+    assert "docker exec -i listmonk-db pg_restore --list" in calls
+    assert "docker exec -i plausible-db pg_restore --list" in calls
+    assert "pg_dump" not in calls and "clickhouse-client" not in calls
+    assert box.status("restore-test.json")["stacks"] == 2
+
+
+def test_restore_test_notes_a_stack_db_that_is_not_running(stacks_backed_up):
+    box = stacks_backed_up
+    box.save({**box.state(), "stopped": ["listmonk-db"]})
+    done = box.run(RESTORE)
+    assert done.returncode == 0, done.stdout
+    assert "note listmonk's database dump was not read" in done.stdout
+
+
+@pytest.mark.parametrize("stack, drop, why", [
+    ("listmonk", "db.dump", "has no database dump"),
+    ("listmonk", "uploads.tar", "has no uploads"),
+    ("plausible", "events/ROWS.tsv", "has no visits"),
+    ("plausible", "events/events_v2.native", "lacks the rows or the make-up of the table events_v2"),
+])
+def test_restore_test_fails_on_an_incomplete_stack_archive(stacks_backed_up, stack, drop, why):
+    rewrite(stacks_backed_up, f"{stack}-{DAY}.tar.gz", drop)
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1
+    assert why in done.stdout and "PASSED" not in done.stdout
+
+
+def test_restore_test_fails_without_plausibles_visits_table(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/ROWS.tsv": b"sessions_v2\t300\n"})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "has no events_v2" in done.stdout
+
+
+def test_restore_test_fails_when_it_cannot_look_for_a_stacks_postgres(stacks_backed_up):
+    box = stacks_backed_up
+    box.save({**box.state(), "fail_ps": True})
+    done = box.run(RESTORE)
+    assert done.returncode == 1 and "could not look for listmonk's Postgres" in done.stdout
+
+
+def test_restore_test_fails_with_two_running_stack_databases(stacks_backed_up):
+    box = stacks_backed_up
+    state = box.state()
+    state["stacks"]["plausible"]["db"].append("plausible-db-2")
+    box.save(state)
+    done = box.run(RESTORE)
+    assert done.returncode == 1 and "more than one plausible db container is running" in done.stdout
+
+
+def test_restore_test_fails_on_a_missing_row_count(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz",
+            changed={"events/ROWS.tsv": b"events_v2\t\nsessions_v2\t300\nschema_migrations\t1\n"})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "no row count for events_v2" in done.stdout
+
+
+def test_restore_test_reads_a_last_line_without_a_newline(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz",
+            changed={"events/ROWS.tsv": b"sessions_v2\t300\nschema_migrations\t1\nevents_v2\t"})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "no row count for events_v2" in done.stdout
+
+
+def test_restore_test_fails_on_an_empty_create_statement(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/events_v2.sql": b""})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "no CREATE statement for events_v2" in done.stdout
+
+
+def test_restore_test_fails_on_an_empty_rows_file(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/events_v2.native": b""})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1
+    assert "empty rows file for events_v2, which had 5000 rows" in done.stdout
 
 
 def test_restore_test_keep_leaves_the_scratch_database(backed_up):

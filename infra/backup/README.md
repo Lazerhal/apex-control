@@ -6,7 +6,8 @@ stays as it is. When it succeeds, systemd starts `apex-backup-offsite` (`OnSucce
 | What | Where | Kept |
 | --- | --- | --- |
 | Coolify archive: Coolify's database (`coolify-db`, `pg_dump -Fc`) plus `source/.env` (APP_KEY), `ssh/`, `proxy/`, `services/`, `applications/`, `databases/` from `/data/coolify`. Files over 50 MB are listed in `SKIPPED-LARGE-FILES.txt`, not kept. Linked files are kept as their contents. The run fails if `source/.env` is missing or empty (`ALLOW_NO_APP_KEY=1` allows it). | `F:\APEX-backups\coolify\`, encrypted | 14 days |
-| The newest database dump, the Coolify archive, the newest `.env` copy from `F:\APEX-backups\env`, and `SHA256SUMS` | Google Drive, `APEX-offsite/`, one folder per day, encrypted | 14 days (the newest 3 always) |
+| Listmonk archive (`listmonk-YYYY-MM-DD.tar.gz`): its database (`pg_dump -Fc`, `db.dump`), the newsletters' pictures (`uploads.tar`) and its `.env`. Plausible archive (`plausible-YYYY-MM-DD.tar.gz`): its accounts and sites (`db.dump`), the visits from ClickHouse, per table its rows (`events/TABLE.native`) and how to make it (`events/TABLE.sql`), with the row counts in `events/ROWS.tsv`, and its `.env`. A stack that isn't set up on this PC (no containers and no volumes) is skipped, and the status says so. One that is set up but whose data containers are stopped (Postgres, and Listmonk itself or Plausible's ClickHouse), or whose `.env` is missing, fails the run; Plausible's own app may be stopped, as its data is all in the databases: start it, or list only the stacks to keep in `STACKS=` in `/etc/apex-backup/settings.env` (such as `STACKS=listmonk`). | `F:\APEX-backups\coolify\`, encrypted | 14 days; the newest archive of each stack always stays |
+| The newest database dump, the Coolify, Listmonk and Plausible archives, the newest `.env` copy from `F:\APEX-backups\env`, and `SHA256SUMS` | Google Drive, `APEX-offsite/`, one folder per day, encrypted | 14 days (the newest 3 always) |
 
 After the upload, `rclone cryptcheck` compares every file with what reached Drive. The supervisor
 reports a failed run, or none for 27 hours, once the unit is installed. Status:
@@ -85,7 +86,12 @@ it with the live database, which it only reads. It fails when a live table is mi
 restore, the restore has no rows at all, or it has no Alembic version. It notes, without failing,
 a table that is empty in the restore but not live and an Alembic version that differs. Row counts
 that differ are expected (the live database changed since 3:00) and are not checked one by one.
-Coolify's dump is only read (`pg_restore --list`); Coolify itself is not touched. The scratch
+Coolify's dump is only read (`pg_restore --list`); Coolify itself is not touched. The Listmonk and
+Plausible archives must open and hold their database dump, which is read the same way in the
+stack's own Postgres (a note instead when it isn't running), Listmonk's uploads, and for every
+ClickHouse table in `ROWS.tsv` its rows and how to make it, `events_v2` (the visits) among them.
+A day without one of them gets a note, not a failure, since the stack may not have been set up
+then. The scratch
 database and the files are removed afterwards (`--keep` leaves them), and only one restore test
 runs at a time. It ends with `PASSED` or `FAILED` and saves the result of the newest attempt,
 also one that stopped early, to `/var/lib/apex-backup/restore-test.json`.
@@ -103,3 +109,39 @@ Bitwarden note into `/etc/apex-backup/rclone.conf` (`sudo chmod 600` it). Then:
 
 The database restores with `pg_restore`. Coolify restores as in its docs ("Restore Coolify"):
 `coolify-db.dump` with `pg_restore --clean`, and APP_KEY from `data/source/.env` in the archive.
+
+Listmonk and Plausible: unpack the archive, put its `.env` in `infra/listmonk/` or
+`infra/plausible/`, and start only the database first. Start from empty volumes (a new PC, or
+after `docker compose down -v`): the dump goes into an empty database, and each step runs only if
+the one before it worked. Run each block from that folder, with the archive unpacked in
+`~/restore/listmonk` or `~/restore/plausible`.
+
+    # Listmonk: waits on Listmonk alone (some Compose versions count the finished one-shot
+    # uploads service as a failed --wait), then the rest starts
+    docker compose up -d --wait db \
+      && docker compose exec -T db pg_restore --no-owner --no-acl --exit-on-error -U listmonk -d listmonk < ~/restore/listmonk/db.dump \
+      && docker compose up -d --wait listmonk \
+      && docker compose exec -T listmonk tar -C /listmonk/uploads -xf - < ~/restore/listmonk/uploads.tar \
+      && docker compose up -d
+
+    # Plausible: its first start (without page, so no visits come in) makes the tables, then the
+    # rows go back in, and only when all of them are back does it start, page included
+    restored=no
+    tables=$(cut -f1 ~/restore/plausible/events/ROWS.tsv) && [ -n "$tables" ] \
+      && docker compose up -d --wait db \
+      && docker compose exec -T db pg_restore --no-owner --no-acl --exit-on-error -U plausible -d plausible_db < ~/restore/plausible/db.dump \
+      && docker compose up -d --wait plausible \
+      && docker compose stop plausible \
+      && restored=yes
+    for t in $tables; do
+      [ "$restored" = yes ] || break
+      docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "TRUNCATE TABLE plausible_events_db.$t" < /dev/null \
+        && docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "INSERT INTO plausible_events_db.$t FORMAT Native" < ~/restore/plausible/events/$t.native \
+        || { echo "Stopped at $t: fix it before going on"; restored=no; }
+    done
+    [ "$restored" = yes ] && docker compose up -d || echo "Not restored: Plausible stays stopped"
+
+Restore Plausible with the same version that made the backup: check out `infra/plausible` as it
+was on the backup's day (`git log -- infra/plausible`) before the steps above. A newer one can
+have other tables, and the old `schema_migrations` rows would make it run its changes again. A
+table that Plausible's start didn't make can be made first from its `events/TABLE.sql`.
