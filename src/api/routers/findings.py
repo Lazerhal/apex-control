@@ -107,17 +107,22 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
     next_at = await db.scalar(select(SchedulerJob.next_run_time)
                               .where(SchedulerJob.id == INGEST_JOB))
     previous = None
-    if job and job.last_result == "running" and job.last_run:
+    if job and job.last_result == "running":
         # The scheduler's record says only "running" now. last_run is when the last run that did
         # its work ended; a run after it that failed, was missed or was cut off sent an event,
         # and the newest one says how the run before this one ended. A failed run's error kind
         # also stays in the record, so a lost job.failed event alone doesn't hide a failure.
-        # (Both times are the database's: the event is written after last_run is.)
-        kind = await db.scalar(
-            select(Event.kind).where(Event.kind.in_(PREVIOUS_TROUBLE), Event.target == INGEST_JOB,
-                                     Event.created_at >= job.last_run)
-            .order_by(Event.created_at.desc()).limit(1))
-        previous = (PREVIOUS_TROUBLE[kind] if kind else "failed" if job.last_error else "ok")
+        # (Both times are the database's: the event is written after last_run is.) With no
+        # last_run yet, any such event counts: no run has done its work so far.
+        trouble = select(Event.kind).where(Event.kind.in_(PREVIOUS_TROUBLE),
+                                           Event.target == INGEST_JOB)
+        if job.last_run:
+            trouble = trouble.where(Event.created_at >= job.last_run)
+        kind = await db.scalar(trouble.order_by(Event.created_at.desc()).limit(1))
+        if kind:
+            previous = PREVIOUS_TROUBLE[kind]
+        elif job.last_run:
+            previous = "failed" if job.last_error else "ok"
     next_run = None
     if isinstance(next_at, (int, float)):
         try:

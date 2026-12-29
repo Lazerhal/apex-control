@@ -288,9 +288,9 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
       first = `The last check failed${when}. The supervisor has the details; findings may be missing until it runs again.`;
       break;
     case 'running':
-      first = !last ? 'Checking now, for the first time.'
-        : check.previous_result === 'failed' ? `Checking now. The one before failed${when}; findings may be missing until this one ends.`
-          : TROUBLE_BEFORE.includes(check.previous_result ?? '') ? `Checking now. The one before was ${check.previous_result}; findings may be missing until this one ends.`
+      first = check.previous_result === 'failed' ? `Checking now. The one before failed${when}; findings may be missing until this one ends.`
+        : TROUBLE_BEFORE.includes(check.previous_result ?? '') ? `Checking now. The one before was ${check.previous_result}; findings may be missing until this one ends.`
+          : !last ? 'Checking now, for the first time.'
             : `Checking now. The one before ended${when}.`;
       break;
     case 'skipped':
@@ -314,7 +314,8 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
 export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
   if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
   const troubleBefore = check.last_result === 'running' && TROUBLE_BEFORE.includes(check.previous_result ?? '');
-  if (!troubleBefore && !TROUBLE_BEFORE.includes(check.last_result ?? '')) return null;
+  // A skipped run read nothing, so a list shown after it may be out of date too
+  if (!troubleBefore && ![...TROUBLE_BEFORE, 'skipped'].includes(check.last_result ?? '')) return null;
   const line = checkLines(check, now, timeZone)[0];
   // A failed run's line already says findings may be missing
   return check.last_result === 'missed' || check.last_result === 'interrupted'

@@ -688,6 +688,20 @@ async def test_check_while_running_says_the_run_before_was_missed_or_cut_off(cli
     assert (await client.get("/api/findings/check")).json()["previous_result"] == "missed"
 
 
+async def test_check_while_running_sees_a_first_run_that_was_missed(client, session, monkeypatch):
+    from src.api.routers import findings as router
+    from src.db.models import Event, JobsRegistry
+    monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
+    session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
+                             last_run=None, last_result="running"))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] is None
+    session.add(Event(kind="job.missed", source="scheduler", module="sentinel",
+                      target="findings-ingest", status="error", created_at=NOW))
+    await session.commit()
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == "missed"
+
+
 async def test_run_job_says_it_skipped_when_nothing_is_set_up(monkeypatch):
     from src.findings_ingest import run
     from src.scheduler.jobs import SKIPPED
