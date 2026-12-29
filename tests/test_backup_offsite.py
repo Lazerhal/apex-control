@@ -39,7 +39,13 @@ if args[0] == "inspect":
     else:
         print("true" if state.get("running", True) else "false")
     sys.exit(0)
+if args[:2] == ["volume", "ls"]:  # volume ls -q --filter label=com.docker.compose.project=NAME
+    project = args[args.index("--filter") + 1].split("=", 2)[2]
+    for volume in state.get("volumes", {}).get(project, []):
+        print(volume)
+    sys.exit(0)
 if args[0] == "ps":  # by Compose's labels: ps [-a] -q --no-trunc --filter label=k=v ...
+    assert "label=com.docker.compose.oneoff=False" in args, args  # never `compose run` leftovers
     wanted = dict(args[i + 1][len("label="):].split("=", 1)
                   for i, a in enumerate(args) if a == "--filter")
     stack = state.get("stacks", {}).get(wanted["com.docker.compose.project"], {})
@@ -596,7 +602,7 @@ def test_an_odd_clickhouse_table_name_never_reaches_a_query(box):
     box.save({**box.state(), "events_tables": {"events_v2": 1, "x; DROP TABLE events_v2": 0}})
     done = box.run(OFFSITE)
     assert done.returncode == 1 and "unexpected name" in box.status()["message"]
-    assert "DROP" not in box.log.read_text().replace("x; DROP TABLE events_v2", "")
+    assert "DROP" not in box.log.read_text()
 
 
 def test_the_stacks_env_can_be_left_out(box):
@@ -606,12 +612,42 @@ def test_the_stacks_env_can_be_left_out(box):
         assert ".env" not in members(box.drive / DAY / f"{stack}-{DAY}.tar.gz")
 
 
-def test_a_stack_without_its_env_still_goes(box):
+@pytest.mark.parametrize("how", ["missing", "empty"])
+def test_a_stack_without_its_env_fails_the_run(box, how):
     box.with_stacks()
-    (box.tmp / "repo" / "infra" / "plausible" / ".env").unlink()
+    env = box.tmp / "repo" / "infra" / "plausible" / ".env"
+    if how == "missing":
+        env.unlink()
+    else:
+        env.write_text("")
     done = box.run(OFFSITE)
-    assert done.returncode == 0 and "the plausible stack has no .env" in done.stderr
-    assert ".env" not in members(box.drive / DAY / f"plausible-{DAY}.tar.gz")
+    assert done.returncode == 1 and "plausible stack's .env is missing or empty" in box.status()["message"]
+    assert not (box.drive / DAY).exists()
+
+
+def test_a_linked_stack_env_is_kept_as_its_contents(box):
+    box.with_stacks()
+    real = box.tmp / "plausible-real.env"
+    real.write_text("SECRET_KEY_BASE=linked\n")
+    env = box.tmp / "repo" / "infra" / "plausible" / ".env"
+    env.unlink()
+    env.symlink_to(real)
+    assert box.run(OFFSITE).returncode == 0
+    assert members(box.drive / DAY / f"plausible-{DAY}.tar.gz")[".env"] == b"SECRET_KEY_BASE=linked\n"
+
+
+def test_a_stack_taken_down_with_its_volumes_left_fails_the_run(box):
+    box.save({**box.state(), "volumes": {"plausible": ["plausible_db", "plausible_events"]}})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1
+    assert "the plausible stack has its data volumes but no db container" in box.status()["message"]
+
+
+def test_plausible_without_its_visits_table_fails_the_run(box):
+    box.with_stacks()
+    box.save({**box.state(), "events_tables": {"sessions_v2": 3}})
+    done = box.run(OFFSITE)
+    assert done.returncode == 1 and "no events_v2 table" in box.status()["message"]
 
 
 def test_old_stack_archives_on_f_are_removed(box):
@@ -623,6 +659,11 @@ def test_old_stack_archives_on_f_are_removed(box):
     assert box.run(OFFSITE).returncode == 0
     assert not old.exists()
     assert (box.backups / "coolify" / f"plausible-{DAY}.tar.gz").exists()
+    # Also for a stack left out now: its old days still go
+    old.write_bytes(b"old")
+    os.utime(old, (time.time() - 30 * 86400,) * 2)
+    assert box.run(OFFSITE, STACKS="listmonk").returncode == 0
+    assert not old.exists()
 
 
 def test_one_offsite_run_at_a_time(box):
@@ -771,10 +812,12 @@ def stacks_backed_up(box):
     return box
 
 
-def rewrite(box, archive_name: str, drop: str):
-    """The archive on Drive without one of its files, with SHA256SUMS made to match."""
+def rewrite(box, archive_name: str, drop: str = "", changed: dict[str, bytes] | None = None):
+    """The archive on Drive without one of its files, or with files changed, with SHA256SUMS
+    made to match."""
     folder = box.drive / DAY
     kept = {name: body for name, body in members(folder / archive_name).items() if name != drop}
+    kept.update(changed or {})
     with tarfile.open(folder / archive_name, "w:gz") as archive:
         for name, body in kept.items():
             info = tarfile.TarInfo(name)
@@ -823,11 +866,16 @@ def test_restore_test_fails_on_an_incomplete_stack_archive(stacks_backed_up, sta
 
 
 def test_restore_test_fails_without_plausibles_visits_table(stacks_backed_up):
-    box = stacks_backed_up
-    box.save({**box.state(), "events_tables": {"sessions_v2": 3}})
-    assert box.run(OFFSITE).returncode == 0
-    done = box.run(RESTORE)
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/ROWS.tsv": b"sessions_v2\t300\n"})
+    done = stacks_backed_up.run(RESTORE)
     assert done.returncode == 1 and "has no events_v2" in done.stdout
+
+
+def test_restore_test_fails_on_an_empty_rows_file(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/events_v2.native": b""})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1
+    assert "empty rows file for events_v2, which had 5000 rows" in done.stdout
 
 
 def test_restore_test_keep_leaves_the_scratch_database(backed_up):

@@ -175,8 +175,9 @@ rclone delete "$LOCAL_REMOTE:" --min-age "${LOCAL_KEEP_DAYS}d" --include 'coolif
 # FOUND is the container of one service: empty when the stack isn't set up on this PC at all.
 find_service() {  # stack, service
     local out
+    # Not one-off containers that `docker compose run` leaves behind
     out=$(docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=$1" \
-          --filter "label=com.docker.compose.service=$2")
+          --filter "label=com.docker.compose.service=$2" --filter "label=com.docker.compose.oneoff=False")
     FOUND=""
     [[ -z $out ]] && return 0
     [[ $out != *$'\n'* ]] || fail "the $1 stack has more than one $2 container"
@@ -195,7 +196,7 @@ pg_dump_of() {  # container, user, database, file, whose
 }
 in_clickhouse() {  # container, query: as Plausible's own user, whose password clickhouse-client
     # takes from the container's CLICKHOUSE_PASSWORD, so no password is read or passed here
-    docker exec "$1" clickhouse-client --host 127.0.0.1 --user plausible --query "$2"
+    docker exec "$1" clickhouse-client --host 127.0.0.1 --user plausible --query "$2" < /dev/null
 }
 
 backup_listmonk() {  # folder
@@ -221,6 +222,8 @@ backup_plausible() {  # folder
         AND engine LIKE '%MergeTree' AND NOT is_temporary AND NOT startsWith(name, '.') ORDER BY name" \
         > "$1/events/tables.txt"
     [[ -s $1/events/tables.txt ]] || fail "Plausible's ClickHouse has no tables (has it started once?)"
+    # Without the visits themselves the archive would be no use
+    grep -qx events_v2 "$1/events/tables.txt" || fail "Plausible's ClickHouse has no events_v2 table (the visits)"
     : > "$1/events/ROWS.tsv"
     while IFS= read -r table; do
         # Names go into queries below, so only plain ones
@@ -239,6 +242,9 @@ for stack in "${stacks[@]}"; do
     STEP="checking whether the $stack stack is set up"
     find_service "$stack" db
     if [[ -z $FOUND ]]; then
+        # Gone containers with their volumes left (docker compose down) still hold the data
+        volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$stack")
+        [[ -z $volumes ]] || fail "the $stack stack has its data volumes but no db container (after docker compose down?); start it (README), or leave it out with STACKS= in settings.env"
         not_set_up+=("$stack")
         continue
     fi
@@ -247,20 +253,24 @@ for stack in "${stacks[@]}"; do
     STEP="backing up the $stack stack"
     "backup_$stack" "$folder"
     if [[ $INCLUDE_ENV_COPY == 1 ]]; then
-        # Its keys and passwords, from the folder it was started in (Compose's own label)
+        # Its keys and passwords, from the folder it was started in (Compose's own label). A
+        # restore needs them (Plausible can't read its sign-ins without SECRET_KEY_BASE and
+        # TOTP_VAULT_KEY), so a missing one fails the run. A linked file is kept as its contents
         find_service "$stack" db
         stack_dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$FOUND")
-        if [[ -n $stack_dir && -f $stack_dir/.env && ! -L $stack_dir/.env ]]; then
-            cp -- "$stack_dir/.env" "$folder/.env"
-        else
-            say "Note: the $stack stack has no .env next to its docker-compose.yml; going on" >&2
-        fi
+        [[ -n $stack_dir && -f $stack_dir/.env && -s $stack_dir/.env ]] \
+            || fail "the $stack stack's .env is missing or empty next to its docker-compose.yml (INCLUDE_ENV_COPY=0 leaves it out)"
+        cp -L -- "$stack_dir/.env" "$folder/.env"
     fi
     STEP="saving the $stack archive to F:"
     stack_archive="$stack-$DAY.tar.gz"
     ( cd "$folder" && tar -czf "$WORK/upload/$stack_archive" -- * )
     rm -rf "$folder"
     rclone copyto "$WORK/upload/$stack_archive" "$LOCAL_REMOTE:$stack_archive"
+done
+STEP="removing old stack archives from F:"
+# Every known stack, also one that STACKS leaves out now or that is gone: its old days still go
+for stack in listmonk plausible; do
     rclone delete "$LOCAL_REMOTE:" --min-age "${LOCAL_KEEP_DAYS}d" --include "$stack-*.tar.gz"
 done
 

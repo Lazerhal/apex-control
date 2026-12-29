@@ -189,7 +189,8 @@ say "ok   $(basename "$ARCHIVE") holds $(grep -c . <<< "$contents") entries"
 stack_db() {  # stack: its running db container, or nothing
     local id
     id=$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$1" \
-         --filter "label=com.docker.compose.service=db" 2>/dev/null || true)
+         --filter "label=com.docker.compose.service=db" --filter "label=com.docker.compose.oneoff=False" \
+         2>/dev/null || true)
     [[ -n $id && $id != *$'\n'* ]] && printf '%s' "$id"
     return 0
 }
@@ -245,11 +246,17 @@ for stack in listmonk plausible; do
         else
             tar -xzf "${found[0]}" -C "$WORK/$stack" events/ROWS.tsv
             tables=0 visits=0
+            sizes=$(tar -tvzf "${found[0]}")  # mode, owner, size, date, time, name
             while IFS=$'\t' read -r table rows; do
                 [[ -n $table ]] || continue
                 tables=$(( tables + 1 ))
                 grep -qxF "events/$table.native" <<< "$entries" && grep -qxF "events/$table.sql" <<< "$entries" \
                     || FAILS+=("$name lacks the rows or the make-up of the table $table")
+                # A table that had rows can't have an empty rows file
+                size=$(awk -v f="events/$table.native" '$6 == f {print $3}' <<< "$sizes")
+                if [[ $(number "$rows") != 0 && $(number "${size:-0}") == 0 ]]; then
+                    FAILS+=("$name has an empty rows file for $table, which had $(number "$rows") rows")
+                fi
                 if [[ $table == events_v2 ]]; then visits=$(number "$rows"); fi
             done < "$WORK/$stack/events/ROWS.tsv"
             (( tables > 0 )) || FAILS+=("$name lists no ClickHouse tables")

@@ -6,7 +6,7 @@ stays as it is. When it succeeds, systemd starts `apex-backup-offsite` (`OnSucce
 | What | Where | Kept |
 | --- | --- | --- |
 | Coolify archive: Coolify's database (`coolify-db`, `pg_dump -Fc`) plus `source/.env` (APP_KEY), `ssh/`, `proxy/`, `services/`, `applications/`, `databases/` from `/data/coolify`. Files over 50 MB are listed in `SKIPPED-LARGE-FILES.txt`, not kept. Linked files are kept as their contents. The run fails if `source/.env` is missing or empty (`ALLOW_NO_APP_KEY=1` allows it). | `F:\APEX-backups\coolify\`, encrypted | 14 days |
-| Listmonk archive (`listmonk-YYYY-MM-DD.tar.gz`): its database (`pg_dump -Fc`, `db.dump`), the newsletters' pictures (`uploads.tar`) and its `.env`. Plausible archive (`plausible-YYYY-MM-DD.tar.gz`): its accounts and sites (`db.dump`), the visits from ClickHouse, per table its rows (`events/TABLE.native`) and how to make it (`events/TABLE.sql`), with the row counts in `events/ROWS.tsv`, and its `.env`. A stack that isn't set up on this PC is skipped, and the status says so. One that is set up but stopped fails the run: start it, or leave it out with `STACKS=` in `/etc/apex-backup/settings.env`. | `F:\APEX-backups\coolify\`, encrypted | 14 days |
+| Listmonk archive (`listmonk-YYYY-MM-DD.tar.gz`): its database (`pg_dump -Fc`, `db.dump`), the newsletters' pictures (`uploads.tar`) and its `.env`. Plausible archive (`plausible-YYYY-MM-DD.tar.gz`): its accounts and sites (`db.dump`), the visits from ClickHouse, per table its rows (`events/TABLE.native`) and how to make it (`events/TABLE.sql`), with the row counts in `events/ROWS.tsv`, and its `.env`. A stack that isn't set up on this PC (no containers and no volumes) is skipped, and the status says so. One that is set up but stopped, or whose `.env` is missing, fails the run: start it, or leave it out with `STACKS=` in `/etc/apex-backup/settings.env`. | `F:\APEX-backups\coolify\`, encrypted | 14 days |
 | The newest database dump, the Coolify, Listmonk and Plausible archives, the newest `.env` copy from `F:\APEX-backups\env`, and `SHA256SUMS` | Google Drive, `APEX-offsite/`, one folder per day, encrypted | 14 days (the newest 3 always) |
 
 After the upload, `rclone cryptcheck` compares every file with what reached Drive. The supervisor
@@ -125,10 +125,14 @@ archive unpacked in `~/restore/listmonk` or `~/restore/plausible`.
     docker compose exec -T db pg_restore --no-owner --no-acl -U plausible -d plausible_db < ~/restore/plausible/db.dump
     docker compose up -d --wait
     docker compose stop plausible
-    cut -f1 ~/restore/plausible/events/ROWS.tsv | while read -r t; do
-      docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "TRUNCATE TABLE plausible_events_db.$t"
-      docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "INSERT INTO plausible_events_db.$t FORMAT Native" < ~/restore/plausible/events/$t.native
+    for t in $(cut -f1 ~/restore/plausible/events/ROWS.tsv); do
+      docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "TRUNCATE TABLE plausible_events_db.$t" < /dev/null \
+        && docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "INSERT INTO plausible_events_db.$t FORMAT Native" < ~/restore/plausible/events/$t.native \
+        || { echo "Stopped at $t: fix it before going on"; break; }
     done
     docker compose start plausible
 
-A table that Plausible's start didn't make can be made first from its `events/TABLE.sql`.
+Restore Plausible with the same version that made the backup: check out `infra/plausible` as it
+was on the backup's day (`git log -- infra/plausible`) before the steps above. A newer one can
+have other tables, and the old `schema_migrations` rows would make it run its changes again. A
+table that Plausible's start didn't make can be made first from its `events/TABLE.sql`.
