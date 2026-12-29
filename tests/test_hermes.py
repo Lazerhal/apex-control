@@ -125,6 +125,12 @@ async def test_a_damaged_session_file_starts_a_new_conversation(hermes, fake, st
 async def test_one_question_at_a_time_in_order(hermes, fake):
     fake.gate = asyncio.Event()
     asked = [asyncio.create_task(hermes.ask(text)) for text in ("one", "two", "three")]
+    # Until the first question is in (a slow CI runner takes more than 50 ms to get it there),
+    # then a little longer: the other two would arrive now if they did not wait their turn
+    for _ in range(500):
+        if fake.sessions.get("api_1"):
+            break
+        await asyncio.sleep(0.01)
     await asyncio.sleep(0.05)
     assert fake.sessions == {"api_1": ["one"]}
     fake.gate.set()
