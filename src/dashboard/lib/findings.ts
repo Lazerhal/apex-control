@@ -269,10 +269,12 @@ function plural(n: number, word: string): string {
 // a few minutes late, as after the PC woke up
 const OVERDUE_MS = 15 * 60 * 1000;
 
-// The next check's time has passed and no run started: the scheduler may not be running
+// The next check's time has long passed: the scheduler may not be running. A run going now
+// doesn't change that: the scheduler moves next_run on as it starts a run, so a "running" record
+// with next_run long past was left by a run that ended without being written down.
 function overdue(check: FindingsCheck, now: number): boolean {
   const next = time(check.next_run);
-  return check.last_result !== 'running' && next !== -Infinity && next < now - OVERDUE_MS;
+  return next !== -Infinity && next < now - OVERDUE_MS;
 }
 
 // How a run can end that leaves findings possibly missing
@@ -290,6 +292,11 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
   const last = clockTime(check.last_run, now, timeZone);
   const next = clockTime(check.next_run, now, timeZone);
   const when = last ? ` ${last} (${ago(check.last_run, now)})` : '';
+  const reads = `It reads ${sources.join(' and ')}.`;
+  // An overdue check comes first, and the last run's result isn't told as if it were current
+  if (overdue(check, now)) {
+    return [`The check due ${next} has not run, so the scheduler may be stopped.${last ? ` The last one ended${when}.` : ''}`, reads];
+  }
   let first: string;
   switch (check.last_result) {
     case 'ok':
@@ -314,9 +321,8 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
     default:
       first = 'The hourly check has not run yet.';
   }
-  if (overdue(check, now)) first += ` The check due ${next} has not run, so the scheduler may be stopped.`;
-  else if (next) first += ` Next check ${next}.`;
-  return [first, `It reads ${sources.join(' and ')}.`];
+  if (next) first += ` Next check ${next}.`;
+  return [first, reads];
 }
 
 // The line to show above a list of findings when the latest check did not finish, so findings

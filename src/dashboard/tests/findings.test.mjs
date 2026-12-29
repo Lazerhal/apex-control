@@ -264,8 +264,11 @@ describe('checkLines', () => {
   test('a check long past its time says the scheduler may be stopped, and warns', () => {
     const late = { next_run: new Date(Date.UTC(2026, 11, 28, 20, 40)).toISOString() }; // 2:40 PM
     assert.equal(lines(late)[0],
-      'Last checked 2:20 PM (40 min ago): nothing new to report. The check due 2:40 PM has not run, so the scheduler may be stopped.');
-    assert.match(findings.checkProblem({ ...base, ...late }, NOW, 'America/Chicago'), /scheduler may be stopped/);
+      'The check due 2:40 PM has not run, so the scheduler may be stopped. The last one ended 2:20 PM (40 min ago).');
+    assert.match(findings.checkProblem({ ...base, ...late }, NOW, 'America/Chicago'), /^The check due 2:40 PM has not run/);
+    // A "running" record left behind by a run that was never written down counts too
+    assert.match(findings.checkProblem({ ...base, ...late, last_result: 'running' }, NOW, 'America/Chicago'),
+      /scheduler may be stopped/);
     // A few minutes late is not overdue
     const soon = { next_run: new Date(Date.UTC(2026, 11, 28, 20, 50)).toISOString() };
     assert.equal(findings.checkProblem({ ...base, ...soon }, NOW, 'America/Chicago'), null);
