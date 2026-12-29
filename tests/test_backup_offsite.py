@@ -48,10 +48,14 @@ if args[0] == "ps":  # by Compose's labels: ps [-a] -q --no-trunc --filter label
     assert "label=com.docker.compose.oneoff=False" in args, args  # never `compose run` leftovers
     wanted = dict(args[i + 1][len("label="):].split("=", 1)
                   for i, a in enumerate(args) if a == "--filter")
+    if state.get("fail_ps"):
+        sys.exit("Cannot connect to the Docker daemon")
     stack = state.get("stacks", {}).get(wanted["com.docker.compose.project"], {})
-    for found in stack.get(wanted["com.docker.compose.service"], []):
-        if "-a" in args or found not in state.get("stopped", []):
-            print(found)
+    service = wanted.get("com.docker.compose.service")  # none: every container of the stack
+    for name, found_ones in stack.items():
+        for found in found_ones if service in (None, name) else []:
+            if "-a" in args or found not in state.get("stopped", []):
+                print(found)
     sys.exit(0)
 assert args[0] == "exec", args
 args = args[1:]
@@ -174,7 +178,8 @@ def where(spec):
     os.makedirs(base, exist_ok=True)
     return os.path.join(base, path) if path else base
 command = words[0]
-if command in os.environ.get("FAKE_RCLONE_FAIL", "").split(","):
+failing = os.environ.get("FAKE_RCLONE_FAIL", "").split(",")
+if command in failing or (command == "lsf" and "--dirs-only" in options and "lsf-dirs" in failing):
     sys.exit(f"fake rclone: {command} failed")
 if command == "obscure":
     print("obscured-" + str(abs(hash(sys.stdin.read())))[:12])
@@ -206,11 +211,21 @@ elif command == "delete":
         full = os.path.join(base, name)
         if fnmatch.fnmatch(name, options.get("--include", "*")) and os.path.getmtime(full) < cutoff:
             os.remove(full)
+elif command == "lsf" and "--files-only" in options:
+    base = where(words[1])
+    cutoff = time.time() - int(options.get("--min-age", "0d").rstrip("d")) * 86400
+    for name in sorted(os.listdir(base)):
+        full = os.path.join(base, name)
+        if (os.path.isfile(full) and fnmatch.fnmatch(name, options.get("--include", "*"))
+                and ("--min-age" not in options or os.path.getmtime(full) < cutoff)):
+            print(name)
 elif command == "lsf":
     base = where(words[1])
     for name in sorted(os.listdir(base)):
         if os.path.isdir(os.path.join(base, name)):
             print(name + "/")
+elif command == "deletefile":
+    os.remove(where(words[1]))
 elif command == "purge":
     shutil.rmtree(where(words[1]))
 elif command == "cryptcheck":
@@ -666,6 +681,35 @@ def test_old_stack_archives_on_f_are_removed(box):
     assert not old.exists()
 
 
+def test_the_newest_archive_of_a_stack_always_stays_on_f(box):
+    folder = box.backups / "coolify"
+    folder.mkdir(parents=True, exist_ok=True)
+    for day in ("2026-11-01", "2026-11-02"):  # a stack no longer backed up: only old archives
+        (folder / f"listmonk-{day}.tar.gz").write_bytes(b"old")
+        os.utime(folder / f"listmonk-{day}.tar.gz", (time.time() - 40 * 86400,) * 2)
+    assert box.run(OFFSITE, STACKS="").returncode == 0
+    assert sorted(p.name for p in folder.glob("listmonk-*")) == ["listmonk-2026-11-02.tar.gz"]
+
+
+def test_a_stack_with_containers_but_no_db_fails_the_run(box):
+    box.with_stacks()
+    state = box.state()
+    state["stacks"]["plausible"].pop("db")
+    box.save(state)
+    done = box.run(OFFSITE)
+    assert done.returncode == 1
+    assert "the plausible stack has containers but no db container" in box.status()["message"]
+    assert "such as STACKS=listmonk" in box.status()["message"]
+
+
+def test_rows_are_counted_before_they_are_read(box):
+    box.with_stacks()
+    assert box.run(OFFSITE).returncode == 0
+    calls = box.log.read_text()
+    assert (calls.index("SELECT count() FROM plausible_events_db.events_v2")
+            < calls.index("SELECT * FROM plausible_events_db.events_v2"))
+
+
 def test_one_offsite_run_at_a_time(box):
     assert box.run(OFFSITE).returncode == 0
     before = (box.state_dir / "offsite.json").read_text()
@@ -688,11 +732,14 @@ def test_one_offsite_run_at_a_time(box):
 
 def test_a_failed_listing_is_not_a_success(box):
     assert box.run(OFFSITE).returncode == 0
-    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
+    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf-dirs")  # the listing of Drive's days
     assert done.returncode != 0
     status = box.status()
     assert status["result"] == "failed" and "tidying an earlier unfinished upload" in status["message"]
     assert (box.drive / DAY / "SHA256SUMS").exists()  # the earlier day stays
+    # A failed listing of F: fails the run as well, before anything goes to Drive
+    done = box.run(OFFSITE, FAKE_RCLONE_FAIL="lsf")
+    assert done.returncode != 0 and "removing old stack archives" in box.status()["message"]
 
 
 def test_a_stop_from_systemd_is_recorded(box):
@@ -869,6 +916,29 @@ def test_restore_test_fails_without_plausibles_visits_table(stacks_backed_up):
     rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz", changed={"events/ROWS.tsv": b"sessions_v2\t300\n"})
     done = stacks_backed_up.run(RESTORE)
     assert done.returncode == 1 and "has no events_v2" in done.stdout
+
+
+def test_restore_test_fails_when_it_cannot_look_for_a_stacks_postgres(stacks_backed_up):
+    box = stacks_backed_up
+    box.save({**box.state(), "fail_ps": True})
+    done = box.run(RESTORE)
+    assert done.returncode == 1 and "could not look for listmonk's Postgres" in done.stdout
+
+
+def test_restore_test_fails_with_two_running_stack_databases(stacks_backed_up):
+    box = stacks_backed_up
+    state = box.state()
+    state["stacks"]["plausible"]["db"].append("plausible-db-2")
+    box.save(state)
+    done = box.run(RESTORE)
+    assert done.returncode == 1 and "more than one plausible db container is running" in done.stdout
+
+
+def test_restore_test_fails_on_a_missing_row_count(stacks_backed_up):
+    rewrite(stacks_backed_up, f"plausible-{DAY}.tar.gz",
+            changed={"events/ROWS.tsv": b"events_v2\t\nsessions_v2\t300\nschema_migrations\t1\n"})
+    done = stacks_backed_up.run(RESTORE)
+    assert done.returncode == 1 and "no row count for events_v2" in done.stdout
 
 
 def test_restore_test_fails_on_an_empty_rows_file(stacks_backed_up):

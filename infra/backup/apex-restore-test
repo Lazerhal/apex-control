@@ -186,13 +186,14 @@ say "ok   $(basename "$ARCHIVE") holds $(grep -c . <<< "$contents") entries"
 # 4. Listmonk and Plausible: each archive opens and holds what a rebuild needs. Their database
 # dumps are only read (pg_restore --list, in the stack's own Postgres when it is running), and
 # nothing of the stacks is touched.
-stack_db() {  # stack: its running db container, or nothing
+stack_db() {  # stack: its running db container, nothing when none runs; 2 when docker ps
+    # fails, 3 when more than one runs (those can't count as "not running")
     local id
     id=$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$1" \
-         --filter "label=com.docker.compose.service=db" --filter "label=com.docker.compose.oneoff=False" \
-         2>/dev/null || true)
-    [[ -n $id && $id != *$'\n'* ]] && printf '%s' "$id"
-    return 0
+         --filter "label=com.docker.compose.service=db" --filter "label=com.docker.compose.oneoff=False") \
+        || return 2
+    [[ $id != *$'\n'* ]] || return 3
+    printf '%s' "$id"
 }
 STACKS_CHECKED=0
 for stack in listmonk plausible; do
@@ -217,9 +218,14 @@ for stack in listmonk plausible; do
         FAILS+=("$name has no database dump")
     else
         tar -xzf "${found[0]}" -C "$WORK/$stack" db.dump
-        db=$(stack_db "$stack")
+        db_state=0
+        db=$(stack_db "$stack") || db_state=$?
         if [[ $(head -c 5 "$WORK/$stack/db.dump") != PGDMP ]]; then
             FAILS+=("$stack's database dump in $name is not a dump")
+        elif (( db_state == 2 )); then
+            FAILS+=("could not look for $stack's Postgres (docker ps failed)")
+        elif (( db_state == 3 )); then
+            FAILS+=("more than one $stack db container is running")
         elif [[ -z $db ]]; then
             WARNINGS+=("$stack's database dump was not read: its Postgres is not running here")
         elif docker exec -i "$db" pg_restore --list < "$WORK/$stack/db.dump" > /dev/null; then
@@ -254,7 +260,9 @@ for stack in listmonk plausible; do
                     || FAILS+=("$name lacks the rows or the make-up of the table $table")
                 # A table that had rows can't have an empty rows file
                 size=$(awk -v f="events/$table.native" '$6 == f {print $3}' <<< "$sizes")
-                if [[ $(number "$rows") != 0 && $(number "${size:-0}") == 0 ]]; then
+                if [[ ! $rows =~ ^[0-9]+$ ]]; then
+                    FAILS+=("$name has no row count for $table in ROWS.tsv")
+                elif [[ $rows != 0 && $(number "${size:-0}") == 0 ]]; then
                     FAILS+=("$name has an empty rows file for $table, which had $(number "$rows") rows")
                 fi
                 if [[ $table == events_v2 ]]; then visits=$(number "$rows"); fi

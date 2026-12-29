@@ -188,7 +188,7 @@ running_service() {  # stack, service
     find_service "$1" "$2"
     [[ -n $FOUND ]] || fail "the $1 stack has no $2 container (is it set up only in part?)"
     [[ $(docker inspect -f '{{.State.Running}}' "$FOUND") == true ]] \
-        || fail "the $1 stack's $2 is not running; start it (README), or leave it out with STACKS= in settings.env"
+        || fail "the $1 stack's $2 is not running; start it (README), or list only the stacks to keep in STACKS= in settings.env (such as STACKS=listmonk)"
 }
 pg_dump_of() {  # container, user, database, file, whose
     docker exec "$1" pg_dump --format=custom --no-acl --no-owner --username="$2" "$3" > "$4"
@@ -229,9 +229,10 @@ backup_plausible() {  # folder
         # Names go into queries below, so only plain ones
         [[ $table =~ ^[A-Za-z0-9_]+$ ]] || fail "Plausible's ClickHouse has a table with an unexpected name"
         in_clickhouse "$events_db" "SHOW CREATE TABLE plausible_events_db.$table FORMAT TSVRaw" > "$1/events/$table.sql"
-        in_clickhouse "$events_db" "SELECT * FROM plausible_events_db.$table FORMAT Native" > "$1/events/$table.native"
+        # Counted first: rows that come in meanwhile only make the file hold more than the count
         rows=$(in_clickhouse "$events_db" "SELECT count() FROM plausible_events_db.$table")
         [[ $rows =~ ^[0-9]+$ ]] || fail "could not count the rows of Plausible's $table"
+        in_clickhouse "$events_db" "SELECT * FROM plausible_events_db.$table FORMAT Native" > "$1/events/$table.native"
         printf '%s\t%s\n' "$table" "$rows" >> "$1/events/ROWS.tsv"
     done < "$1/events/tables.txt"
     rm -f "$1/events/tables.txt"
@@ -243,8 +244,12 @@ for stack in "${stacks[@]}"; do
     find_service "$stack" db
     if [[ -z $FOUND ]]; then
         # Gone containers with their volumes left (docker compose down) still hold the data
+        # So do the stack's other containers, or its volumes after docker compose down
+        others=$(docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=$stack" \
+                 --filter "label=com.docker.compose.oneoff=False")
+        [[ -z $others ]] || fail "the $stack stack has containers but no db container; start it (README), or list only the stacks to keep in STACKS= in settings.env (such as STACKS=listmonk)"
         volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$stack")
-        [[ -z $volumes ]] || fail "the $stack stack has its data volumes but no db container (after docker compose down?); start it (README), or leave it out with STACKS= in settings.env"
+        [[ -z $volumes ]] || fail "the $stack stack has its data volumes but no db container (after docker compose down?); start it (README), or list only the stacks to keep in STACKS= in settings.env (such as STACKS=listmonk)"
         not_set_up+=("$stack")
         continue
     fi
@@ -269,9 +274,14 @@ for stack in "${stacks[@]}"; do
     rclone copyto "$WORK/upload/$stack_archive" "$LOCAL_REMOTE:$stack_archive"
 done
 STEP="removing old stack archives from F:"
-# Every known stack, also one that STACKS leaves out now or that is gone: its old days still go
+# Every known stack, also one that STACKS leaves out now or that is gone: its old days go, but
+# its newest archive always stays, so a stack that stopped being backed up keeps one copy here
 for stack in listmonk plausible; do
-    rclone delete "$LOCAL_REMOTE:" --min-age "${LOCAL_KEEP_DAYS}d" --include "$stack-*.tar.gz"
+    newest=$(rclone lsf --files-only --include "$stack-*.tar.gz" "$LOCAL_REMOTE:" | sort | tail -n 1)
+    while IFS= read -r old; do
+        [[ -n $old && $old != "$newest" ]] || continue
+        rclone deletefile "$LOCAL_REMOTE:$old"
+    done < <(rclone lsf --files-only --min-age "${LOCAL_KEEP_DAYS}d" --include "$stack-*.tar.gz" "$LOCAL_REMOTE:")
 done
 
 # ── 4. Off-site ───────────────────────────────────────────────────

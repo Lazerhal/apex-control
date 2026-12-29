@@ -6,7 +6,7 @@ stays as it is. When it succeeds, systemd starts `apex-backup-offsite` (`OnSucce
 | What | Where | Kept |
 | --- | --- | --- |
 | Coolify archive: Coolify's database (`coolify-db`, `pg_dump -Fc`) plus `source/.env` (APP_KEY), `ssh/`, `proxy/`, `services/`, `applications/`, `databases/` from `/data/coolify`. Files over 50 MB are listed in `SKIPPED-LARGE-FILES.txt`, not kept. Linked files are kept as their contents. The run fails if `source/.env` is missing or empty (`ALLOW_NO_APP_KEY=1` allows it). | `F:\APEX-backups\coolify\`, encrypted | 14 days |
-| Listmonk archive (`listmonk-YYYY-MM-DD.tar.gz`): its database (`pg_dump -Fc`, `db.dump`), the newsletters' pictures (`uploads.tar`) and its `.env`. Plausible archive (`plausible-YYYY-MM-DD.tar.gz`): its accounts and sites (`db.dump`), the visits from ClickHouse, per table its rows (`events/TABLE.native`) and how to make it (`events/TABLE.sql`), with the row counts in `events/ROWS.tsv`, and its `.env`. A stack that isn't set up on this PC (no containers and no volumes) is skipped, and the status says so. One that is set up but stopped, or whose `.env` is missing, fails the run: start it, or leave it out with `STACKS=` in `/etc/apex-backup/settings.env`. | `F:\APEX-backups\coolify\`, encrypted | 14 days |
+| Listmonk archive (`listmonk-YYYY-MM-DD.tar.gz`): its database (`pg_dump -Fc`, `db.dump`), the newsletters' pictures (`uploads.tar`) and its `.env`. Plausible archive (`plausible-YYYY-MM-DD.tar.gz`): its accounts and sites (`db.dump`), the visits from ClickHouse, per table its rows (`events/TABLE.native`) and how to make it (`events/TABLE.sql`), with the row counts in `events/ROWS.tsv`, and its `.env`. A stack that isn't set up on this PC (no containers and no volumes) is skipped, and the status says so. One that is set up but stopped, or whose `.env` is missing, fails the run: start it, or list only the stacks to keep in `STACKS=` in `/etc/apex-backup/settings.env` (such as `STACKS=listmonk`). | `F:\APEX-backups\coolify\`, encrypted | 14 days; the newest archive of each stack always stays |
 | The newest database dump, the Coolify, Listmonk and Plausible archives, the newest `.env` copy from `F:\APEX-backups\env`, and `SHA256SUMS` | Google Drive, `APEX-offsite/`, one folder per day, encrypted | 14 days (the newest 3 always) |
 
 After the upload, `rclone cryptcheck` compares every file with what reached Drive. The supervisor
@@ -111,26 +111,32 @@ The database restores with `pg_restore`. Coolify restores as in its docs ("Resto
 `coolify-db.dump` with `pg_restore --clean`, and APP_KEY from `data/source/.env` in the archive.
 
 Listmonk and Plausible: unpack the archive, put its `.env` in `infra/listmonk/` or
-`infra/plausible/`, and start only the database first. Run each block from that folder, with the
-archive unpacked in `~/restore/listmonk` or `~/restore/plausible`.
+`infra/plausible/`, and start only the database first. Start from empty volumes (a new PC, or
+after `docker compose down -v`): the dump goes into an empty database, and each step runs only if
+the one before it worked. Run each block from that folder, with the archive unpacked in
+`~/restore/listmonk` or `~/restore/plausible`.
 
     # Listmonk
-    docker compose up -d --wait db
-    docker compose exec -T db pg_restore --no-owner --no-acl -U listmonk -d listmonk < ~/restore/listmonk/db.dump
-    docker compose up -d --wait
-    docker compose exec -T listmonk tar -C /listmonk/uploads -xf - < ~/restore/listmonk/uploads.tar
+    docker compose up -d --wait db \
+      && docker compose exec -T db pg_restore --no-owner --no-acl --exit-on-error -U listmonk -d listmonk < ~/restore/listmonk/db.dump \
+      && docker compose up -d --wait \
+      && docker compose exec -T listmonk tar -C /listmonk/uploads -xf - < ~/restore/listmonk/uploads.tar
 
-    # Plausible: its first start makes the tables, then the rows go back in
-    docker compose up -d --wait db
-    docker compose exec -T db pg_restore --no-owner --no-acl -U plausible -d plausible_db < ~/restore/plausible/db.dump
-    docker compose up -d --wait
-    docker compose stop plausible
+    # Plausible: its first start makes the tables, then the rows go back in, and only when all
+    # of them are back does Plausible start again
+    restored=no
+    docker compose up -d --wait db \
+      && docker compose exec -T db pg_restore --no-owner --no-acl --exit-on-error -U plausible -d plausible_db < ~/restore/plausible/db.dump \
+      && docker compose up -d --wait \
+      && docker compose stop plausible \
+      && restored=yes
     for t in $(cut -f1 ~/restore/plausible/events/ROWS.tsv); do
+      [ "$restored" = yes ] || break
       docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "TRUNCATE TABLE plausible_events_db.$t" < /dev/null \
         && docker compose exec -T events_db clickhouse-client --host 127.0.0.1 --user plausible --query "INSERT INTO plausible_events_db.$t FORMAT Native" < ~/restore/plausible/events/$t.native \
-        || { echo "Stopped at $t: fix it before going on"; break; }
+        || { echo "Stopped at $t: fix it before going on"; restored=no; }
     done
-    docker compose start plausible
+    [ "$restored" = yes ] && docker compose start plausible
 
 Restore Plausible with the same version that made the backup: check out `infra/plausible` as it
 was on the backup's day (`git log -- infra/plausible`) before the steps above. A newer one can
