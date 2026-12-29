@@ -76,7 +76,12 @@ function forward(req, res, mostBytes) {
   headers["x-forwarded-for"] = req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "";
   delete headers["x-real-ip"];
   const listmonk = http.request({ ...LISTMONK, method: req.method, path: req.url, headers });
+  let tooLarge = false;  // once the body is over the limit, the 413 is the only answer
+  // A caller that resets or aborts must not take this process (and every page) down with it
+  req.on("error", () => listmonk.destroy());
+  res.on("error", () => listmonk.destroy());
   listmonk.on("response", (answer) => {
+    if (tooLarge) return;
     res.writeHead(answer.statusCode, withoutHopByHop(answer.headers));
     // Listmonk stopped partway through its answer: the caller's answer can't be finished either
     answer.on("error", () => res.destroy());
@@ -86,6 +91,7 @@ function forward(req, res, mostBytes) {
     answer.pipe(res);
   });
   listmonk.on("error", () => {
+    if (tooLarge) return;  // stopped on purpose, below
     if (!res.headersSent) refuse(res, 502, "Listmonk is not answering");
     else res.destroy();
   });
@@ -97,7 +103,8 @@ function forward(req, res, mostBytes) {
   let bytes = 0;
   req.on("data", (chunk) => {
     bytes += chunk.length;
-    if (mostBytes && bytes > mostBytes) {
+    if (mostBytes && bytes > mostBytes && !tooLarge) {
+      tooLarge = true;
       req.unpipe(listmonk);
       listmonk.destroy();
       if (!res.headersSent) {

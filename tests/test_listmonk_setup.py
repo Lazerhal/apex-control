@@ -3,6 +3,7 @@ what through) and its mail forwarder."""
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -336,6 +337,22 @@ def test_the_public_port_stops_a_large_body_sent_in_chunks(page):
         except ConnectionResetError:
             pass
     assert status.startswith(b"HTTP/1.1 413")
+    assert ask(public, "GET", "/health") == 200  # and the page is still up
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_a_caller_that_resets_halfway_does_not_stop_the_page(page, side):
+    port = page[side]
+    for _ in range(3):
+        caller = socket.create_connection(("127.0.0.1", port), timeout=5)
+        caller.sendall(b"POST /subscription/form HTTP/1.1\r\nHost: lists.lazerhal.dev\r\n"
+                       b"Content-Length: 1000\r\n\r\n" + b"x" * 10)
+        time.sleep(0.1)
+        # A reset, not a goodbye
+        caller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        caller.close()
+    time.sleep(0.3)
+    assert ask(port, "GET", "/health") == 200
 
 
 def test_a_listmonk_that_is_down_is_a_502(tmp_path):
