@@ -595,11 +595,23 @@ def no_rows():
             "kind": "analyticsData#runReport"}
 
 
-def top(metric, *rows):
-    return {"dimensionHeaders": [{"name": "pagePath"}],
+PAGES = ("pagePath", "screenPageViews")
+CHANNELS = ("sessionDefaultChannelGroup", "sessions")
+
+
+def top(dimension, metric, *rows):
+    return {"dimensionHeaders": [{"name": dimension}],
             "metricHeaders": [{"name": metric, "type": "TYPE_INTEGER"}],
             "rows": [{"dimensionValues": [{"value": name}], "metricValues": [{"value": str(n)}]}
                      for name, n in rows]}
+
+
+def pages(*rows):
+    return top(*PAGES, *rows)
+
+
+def channels(*rows):
+    return top(*CHANNELS, *rows)
 
 
 def every_scope():
@@ -610,8 +622,8 @@ def every_scope():
 def test_ga4_read(monkeypatch):
     from src.integrations import google
     fake = FakeGA4([totals(240, 300, 900, 0.5432), totals(200, 300, 1000, 0.5),
-                    top("screenPageViews", ("/", 400), ("/reviews/trail-cameras\n", 120)),
-                    top("sessions", ("Organic Search", 180), ("Direct", 90))])
+                    pages(("/", 400), ("/reviews/trail-cameras\n", 120)),
+                    channels(("Organic Search", 180), ("Direct", 90))])
     seen = {}
 
     def fake_service(name, version, login, timeout=None):
@@ -649,8 +661,7 @@ def test_ga4_with_no_visits_needs_a_look_and_asks_nothing_more(monkeypatch):
 
 def test_ga4_without_a_week_before_shows_no_change(monkeypatch):
     from src.integrations import google
-    fake = FakeGA4([totals(10, 12, 30, 0.4), no_rows(), top("screenPageViews"),
-                    top("sessions")])
+    fake = FakeGA4([totals(10, 12, 30, 0.4), no_rows(), pages(), channels()])
     monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
     found = ga4.read_sync(PROPERTY, creds=every_scope())
     assert [f.value for f in found.facts] == ["10", "12", "30", "40.0%"]
@@ -670,6 +681,10 @@ def test_ga4_totals_of_a_report_with_no_row_are_no_data(answer):
      "rows": [{"metricValues": [{"value": "x"}] * 4}]},
     {"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rows": ["nope"]},
     {"metricHeaders": [{"name": m} for m in ga4.TOTALS], "rows": "nope"}, [], None,
+    # CodeRabbit's points on 4f42930: a dimension, a second row, or rows promised and not sent
+    {**totals(1, 2, 3, 0.5), "dimensionHeaders": [{"name": "country"}]},
+    {**totals(0, 0, 0, 0), "rows": totals(0, 0, 0, 0)["rows"] * 2},
+    {**no_rows(), "rowCount": 3},
 ])
 def test_ga4_totals_in_another_shape_fail_the_read(answer):
     with pytest.raises(IngestError) as e:
@@ -678,26 +693,29 @@ def test_ga4_totals_in_another_shape_fail_the_read(answer):
 
 
 def test_ga4_top_reads_rows_and_an_empty_report():
-    assert ga4._top(top("sessions", ("Direct", 5), ("", 2)), "sessions") == [("Direct", 5)]
-    assert ga4._top(top("sessions"), "sessions") == []
-    assert ga4._top({**top("sessions"), "rows": None}, "sessions") == []
+    assert ga4._top(channels(("Direct", 5), ("", 2)), *CHANNELS) == [("Direct", 5)]
+    assert ga4._top(channels(), *CHANNELS) == []
+    assert ga4._top({**channels(), "rows": None, "rowCount": 0}, *CHANNELS) == []
 
 
 @pytest.mark.parametrize("answer", [
-    {}, {"rows": []}, top("screenPageViews", ("/", 1)),
-    {**top("sessions"), "rows": "nope"}, {**top("sessions"), "rows": ["nope"]},
-    {**top("sessions"), "rows": [{"dimensionValues": [{"value": "Direct"}],
-                                  "metricValues": [{"value": "x"}]}]},
+    {}, {"rows": []}, top("sessionDefaultChannelGroup", "screenPageViews", ("/", 1)),
+    {**channels(), "rows": "nope"}, {**channels(), "rows": ["nope"]},
+    {**channels(), "rows": [{"dimensionValues": [{"value": "Direct"}],
+                             "metricValues": [{"value": "x"}]}]},
     # Grok's point on 4a24a44: a missing or non-text name fails the read; only "" is skipped
-    {**top("sessions"), "rows": [{"dimensionValues": [{}], "metricValues": [{"value": "3"}]}]},
-    {**top("sessions"), "rows": [{"dimensionValues": [{"value": 7}],
-                                  "metricValues": [{"value": "3"}]}]},
+    {**channels(), "rows": [{"dimensionValues": [{}], "metricValues": [{"value": "3"}]}]},
+    {**channels(), "rows": [{"dimensionValues": [{"value": 7}],
+                             "metricValues": [{"value": "3"}]}]},
+    # CodeRabbit's points on 4f42930: the wrong dimension, rows promised and not sent, and a
+    # name that is only control characters
+    pages(("/news", 3)), {**channels(), "rowCount": 2}, channels(("\x00", 3)),
     [], None,
 ])
 def test_ga4_top_in_another_shape_fails_the_read(answer):
     """Grok's point on 040eef8: a garbled top pages or channels report keeps the last good read."""
     with pytest.raises(IngestError):
-        ga4._top(answer, "sessions")
+        ga4._top(answer, *CHANNELS)
 
 
 @pytest.mark.parametrize("answers", [

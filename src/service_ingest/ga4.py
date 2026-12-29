@@ -39,26 +39,37 @@ def _odd() -> IngestError:
 
 
 def _metric_names(headers) -> list | None:
+    """The names in a report's metricHeaders or dimensionHeaders, or None if not a list."""
     if not isinstance(headers, list):
         return None
     return [h.get("name") if isinstance(h, dict) else None for h in headers]
 
 
+def _no_rows(answer: dict) -> bool:
+    """Whether a report has no rows. A report that says it has rows (rowCount above 0) but sends
+    none is not in the shape expected."""
+    if answer.get("rows") not in (None, []):
+        return False
+    if answer.get("rowCount", 0) not in (0, "0"):
+        raise _odd()
+    return True
+
+
 def _totals(answer) -> dict | None:
-    """{metric: number} from a report with no dimensions, or None for a report of the metrics
-    asked for with no row (GA4 leaves rows out when the days have no data). An answer in any
-    other shape is an IngestError, so the last good read stays rather than being taken for a
-    week with no visits."""
-    if not isinstance(answer, dict):
+    """{metric: number} from a report with no dimensions and one row, or None for a report of
+    the metrics asked for with no row (GA4 leaves rows out when the days have no data). An
+    answer in any other shape is an IngestError, so the last good read stays rather than being
+    taken for a week with no visits."""
+    if not isinstance(answer, dict) or answer.get("dimensionHeaders") not in (None, []):
         raise _odd()
     headers, rows = answer.get("metricHeaders"), answer.get("rows")
     names = _metric_names(headers)
     if names is None or sorted(map(str, names)) != sorted(TOTALS):
         raise _odd()
-    if rows in (None, []):
+    if _no_rows(answer):
         return None
     odd = _odd()
-    if not isinstance(rows, list) or not isinstance(rows[0], dict):
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         raise odd
     values = rows[0].get("metricValues")
     if not isinstance(values, list) or len(values) != len(headers):
@@ -74,14 +85,16 @@ def _totals(answer) -> dict | None:
     return found
 
 
-def _top(answer, metric: str) -> list[tuple[str, int]]:
-    """(dimension value, count) of each row of a report with one dimension and one metric, []
-    for such a report with no row. An answer in any other shape is an IngestError, so the last
-    good read keeps its top pages and channels."""
-    if not isinstance(answer, dict) or _metric_names(answer.get("metricHeaders")) != [metric]:
+def _top(answer, dimension: str, metric: str) -> list[tuple[str, int]]:
+    """(dimension value, count) of each row of a report with the one dimension and one metric
+    asked for, [] for such a report with no row. An answer in any other shape is an IngestError,
+    so the last good read keeps its top pages and channels."""
+    if not isinstance(answer, dict) \
+            or _metric_names(answer.get("dimensionHeaders")) != [dimension] \
+            or _metric_names(answer.get("metricHeaders")) != [metric]:
         raise _odd()
     rows = answer.get("rows")
-    if rows in (None, []):
+    if _no_rows(answer):
         return []
     if not isinstance(rows, list):
         raise _odd()
@@ -95,9 +108,12 @@ def _top(answer, metric: str) -> list[tuple[str, int]]:
         value, count = dims[0].get("value"), _number(metrics[0].get("value"))
         if not isinstance(value, str) or count is None:
             raise _odd()
+        if not value.strip():
+            continue  # an empty page path or channel says nothing
         name = text(value, 60)
-        if name:  # an empty page path or channel says nothing
-            found.append((name, int(count)))
+        if not name:  # a name that was only control characters
+            raise _odd()
+        found.append((name, int(count)))
     return found
 
 
@@ -156,13 +172,13 @@ def read_sync(property_id: str, creds=None) -> ServiceRead:
                     "dateRanges": [THIS_WEEK], "dimensions": [{"name": "pagePath"}],
                     "metrics": [{"name": "screenPageViews"}], "limit": TOP,
                     "orderBys": [{"metric": {"metricName": "screenPageViews"}, "desc": True}]}),
-                             "screenPageViews")
+                             "pagePath", "screenPageViews")
                 channels = _top(_report(service, property_id, {
                     "dateRanges": [THIS_WEEK],
                     "dimensions": [{"name": "sessionDefaultChannelGroup"}],
                     "metrics": [{"name": "sessions"}], "limit": TOP,
                     "orderBys": [{"metric": {"metricName": "sessions"}, "desc": True}]}),
-                                "sessions")
+                                "sessionDefaultChannelGroup", "sessions")
     return summarize(property_id, this, before, pages, channels)
 
 
