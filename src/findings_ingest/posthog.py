@@ -217,11 +217,7 @@ def judge(project_key: str, project_id: str, today: date, now: dict, before: dic
 async def read_project(client: httpx.AsyncClient, base_url: str, key: str, project_key: str,
                        project_id: str, today: date, zone: ZoneInfo) -> tuple[list[Draft], list[str]]:
     """The project's findings, and the refs whose open findings this read covers (store.save's
-    covered). All of them when the two weeks were compared in full: with a baseline, and page
-    views not all but gone. With page views gone, plans and checkouts fell with the site and say
-    nothing, so their open findings must not be marked quiet as back in range. With no baseline
-    but page views back above MIN_PAGEVIEWS (the week after a collapse), only the page-view
-    finding is covered: the site is back, and its "almost no page views" finding is over."""
+    covered): one for each kind compared() says was judged."""
     this_week, last_week = weeks(today)
     name = f"PostHog (project {project_id})"
     # httpx's timeout holds for each phase (connect, then each read) and not the whole call
@@ -232,13 +228,28 @@ async def read_project(client: httpx.AsyncClient, base_url: str, key: str, proje
     except TimeoutError:
         raise SourceError(f"{name} did not answer in {QUERY_TIMEOUT_SECONDS} seconds") from None
     now, before = tallies(answer)
-    if has_baseline(before) and not collapsed(now, before):
-        cover = [f"posthog {project_id} "]
-    elif not has_baseline(before) and now[PAGEVIEW] >= MIN_PAGEVIEWS:
-        cover = [f"posthog {project_id} pageviews "]
-    else:
-        cover = []
+    cover = [f"posthog {project_id} {kind} " for kind in compared(now, before)]
     return judge(project_key, project_id, today, now, before), cover
+
+
+def compared(now: dict[str, int], before: dict[str, int]) -> list[str]:
+    """The kinds of finding judge() actually judged for these two weeks. Only their open
+    findings may be marked quiet as back in range: a kind it skipped (too few plans or prompts
+    the week before, or plans falling with the traffic) says nothing about its open finding.
+    It follows judge()'s conditions, so change the two together."""
+    if not has_baseline(before):
+        # The week after a collapse: the site is back, so the page-view finding is over
+        return ["pageviews"] if now[PAGEVIEW] >= MIN_PAGEVIEWS else []
+    if collapsed(now, before):
+        return []
+    kinds = ["pageviews"]
+    if before[PLANS] >= MIN_PLANS:
+        kinds.append("plans-up")
+        if change(now[PAGEVIEW], before[PAGEVIEW]) > -DROP:
+            kinds.append("plans")
+    if checkout_rate(now) is not None and checkout_rate(before) is not None:
+        kinds.append("checkout")
+    return kinds
 
 
 async def query(client: httpx.AsyncClient, base_url: str, key: str, project_id: str, name: str,

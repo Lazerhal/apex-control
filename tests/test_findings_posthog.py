@@ -141,6 +141,24 @@ def test_judge(now, before, expected):
         assert d.signals[1].startswith("The week before (Dec 10 to Dec 16): ")
 
 
+@pytest.mark.parametrize("now, before, expected", [
+    (week(190, 20, 20, 8, 4), week(200, 40, 20, 12, 10),
+     ["pageviews", "plans-up", "plans", "checkout"]),
+    # Plans almost gone last week (under MIN_PLANS): plans aren't judged, so a plans finding
+    # still open is not marked quiet as back in range
+    (week(200, 1), week(200, 2), ["pageviews"]),
+    # Too few prompts in either week: the checkout finding stays as it is
+    (week(200, 40, 20, 0, 0), week(200, 40, 9, 9, 9), ["pageviews", "plans-up", "plans"]),
+    # Plans fell with the traffic: plans down is Plausible's to say
+    (week(100, 20), week(200, 40), ["pageviews", "plans-up"]),
+    (week(3, 0), week(200, 40), []),
+    (week(200, 40), week(3, 0), ["pageviews"]),
+    (week(10), week(10), []),
+])
+def test_only_the_kinds_judged_are_covered(now, before, expected):
+    assert posthog.compared(now, before) == expected
+
+
 def test_more_checkouts_than_prompts_never_reads_over_100_percent():
     assert posthog.checkout_rate(week(200, 40, 10, 10, 30)) == 100
 
@@ -152,7 +170,8 @@ async def test_read_sends_one_read_only_query_with_the_key():
     async with world.client() as client:
         found = await posthog.read(client, settings(**POSTHOG), NOW)
     assert found.errors == [] and found.read == 1
-    assert found.covered == [("DCL", "posthog 123456 ")]
+    assert found.covered == [("DCL", f"posthog 123456 {kind} ")
+                             for kind in ("pageviews", "plans-up", "plans")]
     assert [d.ref for d in found.drafts] == ["posthog 123456 plans 2026-W52"]
     [call] = world.calls
     assert call.method == "POST"
