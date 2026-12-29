@@ -91,7 +91,14 @@ signs in with).
    that is for apps other people use, and for Gmail it means a yearly outside security assessment. An app
    that is published but not verified still works for you. Google shows "Google hasn't verified
    this app" when you sign in (**Advanced**, **Go to APEX**), and it can sign in at most 100
-   accounts over its life, which doesn't matter for one.
+   accounts over its life, which doesn't matter for one. (Google's help page "Manage App
+   Audience" says so, as of December 2026.)
+
+   If Google ever refuses the Gmail scope for the unverified app, the other way is a new OAuth
+   client in **Personal** mode: it signs in only the Google account that made it, needs no
+   verification and no homepage, shows no warning and has no 7-day limit. An existing app can't be
+   switched to Personal, so it means a new client file in `~/.config/apex/google-client.json` and
+   running `scripts/google_auth.py` again.
 
 4. Sign in again at the keyboard. The login from Testing mode still runs out on its own date; the
    new one has no 7-day limit. Google can still end it in other cases, such as six months without
