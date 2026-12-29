@@ -833,6 +833,15 @@ notes. No model is involved. The last handoff a person or a session wrote is quo
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
 
+## Newsletter and lists (Listmonk)
+
+`infra/listmonk` runs Listmonk, the one newsletter and list manager for every project: lists,
+sign-up forms with double opt-in, campaigns and unsubscribes. Its public side (sign-up and
+unsubscribe pages, tracking links) is <https://lists.lazerhal.dev>; its admin pages are only at
+<https://lists-admin.lazerhal.dev>, behind Cloudflare Access. Listmonk itself can't reach the
+internet, apart from the one mail server it sends through. APEX doesn't read or send through it
+yet. Setup, sending and upgrades are in its README; every campaign is Hunter's to send.
+
 ## Backups
 
 The nightly database dump goes to `F:\APEX-backups` at 3:00. After it, `apex-backup-offsite` saves

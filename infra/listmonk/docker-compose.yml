@@ -1,0 +1,182 @@
+# Listmonk: the shared newsletter and list manager for every project (GGD, DCL and the rest).
+# Listens on this machine only: 127.0.0.1:8150 is the public side (sign-up forms, unsubscribe and
+# tracking links), which the Cloudflare tunnel publishes as https://lists.lazerhal.dev, and
+# 127.0.0.1:8151 is the whole app with its admin pages, published as https://lists-admin.lazerhal.dev
+# behind Cloudflare Access. Start, keys, sending and upgrades: README.md
+name: listmonk
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  listmonk:
+    <<: *hardening
+    # v6.2.0 of Jun 26, 2026, by digest, so the tag can't be swapped under us. How to check a new
+    # one: README.md
+    image: listmonk/listmonk@sha256:f535d59e14991337a9f2d570273685378ae86b0d7698c3e00da444e3bc205286
+    user: "65534:65534"  # nobody: the image's own start script would run it as root
+    # Its own start script is skipped (it needs root to change owners). --config '' makes it read
+    # only the LISTMONK_ settings below. --install --idempotent sets up an empty database once, and
+    # only with both an admin name and password, so an empty one never waits for the first visitor
+    # to claim it: without them, --upgrade refuses a database that isn't set up and Listmonk stops.
+    # The lengths are checked first: Listmonk itself checks them only after making its tables, and
+    # the next start would then skip setting up and leave it with no account at all.
+    # --upgrade runs a new version's database changes
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then
+        if [ "$${#LISTMONK_ADMIN_USER}" -lt 3 ] || [ "$${#LISTMONK_ADMIN_PASSWORD}" -lt 8 ]; then echo "LISTMONK_ADMIN_USER needs 3 or more characters and LISTMONK_ADMIN_PASSWORD 8 or more (README step 2)"; exit 1; fi;
+        ./listmonk --install --idempotent --yes --config '' || exit 1; fi;
+        ./listmonk --upgrade --yes --config '' || { echo "The first start needs LISTMONK_ADMIN_USER and LISTMONK_ADMIN_PASSWORD in .env (README step 2)"; exit 1; };
+        exec ./listmonk --config ''
+    command: []
+    environment:
+      LISTMONK_app__address: "0.0.0.0:9000"
+      LISTMONK_db__host: db
+      LISTMONK_db__port: "5432"
+      LISTMONK_db__user: listmonk
+      LISTMONK_db__password: "${DB_PASSWORD:?set it in infra/listmonk/.env}"
+      LISTMONK_db__database: listmonk
+      LISTMONK_db__ssl_mode: disable
+      LISTMONK_db__max_open: "25"
+      LISTMONK_db__max_idle: "25"
+      LISTMONK_db__max_lifetime: 300s
+      # Read only on the very first start, to make your admin account (README step 3). Without
+      # them that first start stops (see entrypoint), so no first account is left to be claimed
+      LISTMONK_ADMIN_USER: "${LISTMONK_ADMIN_USER:-}"
+      LISTMONK_ADMIN_PASSWORD: "${LISTMONK_ADMIN_PASSWORD:-}"
+      TZ: America/Chicago
+    volumes:
+      - uploads:/listmonk/uploads  # pictures for the newsletters (Settings, Media)
+    mem_limit: 512m
+    pids_limit: 200
+    # No way out: page is its only way in, and mail its only way to the mail server
+    networks: [data, page, mail]
+    depends_on:
+      db: {condition: service_healthy}
+      uploads: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Gives the uploads volume to nobody once, so Listmonk can save pictures in it, then stops
+  uploads:
+    image: listmonk/listmonk@sha256:f535d59e14991337a9f2d570273685378ae86b0d7698c3e00da444e3bc205286
+    user: "0:0"
+    entrypoint: ["chown", "65534:65534", "/listmonk/uploads"]
+    command: []
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]  # only this: to change the owner, nothing else
+    network_mode: none
+    restart: "no"
+    volumes:
+      - uploads:/listmonk/uploads
+    mem_limit: 32m
+    pids_limit: 10
+
+  # The only container with ports on this PC. The public port lets through only the pages that
+  # subscribers need; the admin port lets everything through
+  page:
+    <<: *hardening
+    # node:24-alpine (24.24.0) of Dec 16, 2026, as in infra/plausible. It runs only page/proxy.mjs
+    image: node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+    user: "1000:1000"  # the image's own node user
+    entrypoint: ["node", "/apex/proxy.mjs"]
+    command: []
+    init: true
+    ports:
+      - "127.0.0.1:8150:8000"  # public: lists.lazerhal.dev
+      - "127.0.0.1:8151:8001"  # admin: lists-admin.lazerhal.dev, behind Cloudflare Access
+    volumes:
+      - ./page:/apex:ro
+    read_only: true
+    mem_limit: 128m
+    pids_limit: 50
+    networks: [edge, page]  # not data or mail: it can only reach listmonk
+    depends_on:
+      listmonk: {condition: service_healthy}
+
+  # Listmonk's only way to the mail server. On the mail network this container answers to the
+  # mail server's own name (SMTP_HOST), so Listmonk's TLS connection reaches the real server and its
+  # certificate still matches. It passes the bytes on as they are, to that one server and port
+  mail:
+    <<: *hardening
+    image: node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+    user: "1000:1000"
+    entrypoint: ["node", "/apex/forward.mjs"]
+    command: []
+    init: true
+    environment:
+      SMTP_HOST: "${SMTP_HOST:?set it in infra/listmonk/.env}"
+      SMTP_PORT: "${SMTP_PORT:?set it in infra/listmonk/.env}"
+    # It listens on the mail server's port (465, 587...) as a user without capabilities. Docker
+    # already sets this for a container's own network; said here so it never depends on that
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    volumes:
+      - ./mail:/apex:ro
+    read_only: true
+    mem_limit: 64m
+    pids_limit: 50
+    networks:
+      out: {}  # the way out, to the mail server only
+      mail:
+        aliases: ["${SMTP_HOST:?set it in infra/listmonk/.env}"]
+
+  # Subscribers, lists, campaigns, settings (the SMTP login too)
+  db:
+    <<: *hardening
+    # postgres:16-alpine of Nov 18, 2026, as in infra/plausible, infra/litellm and infra/langfuse
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    user: "70:70"
+    environment:
+      POSTGRES_DB: listmonk
+      POSTGRES_USER: listmonk
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?set it in infra/listmonk/.env}"
+    volumes:
+      - db:/var/lib/postgresql/data
+    mem_limit: 512m
+    pids_limit: 200
+    networks: [data]
+    healthcheck:
+      # Over TCP, as Listmonk connects: the socket also answers while the first start's temporary
+      # server runs
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U listmonk -d listmonk"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  db:
+  uploads:
+
+networks:
+  edge:  # page's ports on this PC
+  out:  # mail's way to the mail server
+  page:
+    internal: true
+    driver_opts:  # internal alone still lets a container connect to the Docker host
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  mail:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
