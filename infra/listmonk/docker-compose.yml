@@ -27,12 +27,16 @@ services:
     # only the LISTMONK_ settings below. --install --idempotent sets up an empty database once, and
     # only with both an admin name and password, so an empty one never waits for the first visitor
     # to claim it: without them, --upgrade refuses a database that isn't set up and Listmonk stops.
+    # The lengths are checked first: Listmonk itself checks them only after making its tables, and
+    # the next start would then skip setting up and leave it with no account at all.
     # --upgrade runs a new version's database changes
     entrypoint:
       - sh
       - -c
       - >-
-        if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then ./listmonk --install --idempotent --yes --config '' || exit 1; fi;
+        if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then
+        if [ "$${#LISTMONK_ADMIN_USER}" -lt 3 ] || [ "$${#LISTMONK_ADMIN_PASSWORD}" -lt 8 ]; then echo "LISTMONK_ADMIN_USER needs 3 or more characters and LISTMONK_ADMIN_PASSWORD 8 or more (README step 2)"; exit 1; fi;
+        ./listmonk --install --idempotent --yes --config '' || exit 1; fi;
         ./listmonk --upgrade --yes --config '' || { echo "The first start needs LISTMONK_ADMIN_USER and LISTMONK_ADMIN_PASSWORD in .env (README step 2)"; exit 1; };
         exec ./listmonk --config ''
     command: []

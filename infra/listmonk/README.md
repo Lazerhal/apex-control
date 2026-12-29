@@ -44,7 +44,9 @@ It takes about 150 MB of memory.
 
    `SMTP_HOST` is written in small letters, with no spaces, and the server needs an IPv4 address
    (an A record; Resend's has one). `SMTP_PORT` can be 25, 465, 587, 2465 or 2587. The mail login
-   itself goes in Listmonk's settings in step 6, not here.
+   itself goes in Listmonk's settings in step 6, not here. The admin name needs 3 or more
+   characters and the password 8 or more; a shorter one stops the first start before anything is
+   set up.
 
 3. Start it. The first start sets up the database and makes your admin account from the two
    `LISTMONK_ADMIN_` lines, so nobody else can make the first one (without them it stops, and

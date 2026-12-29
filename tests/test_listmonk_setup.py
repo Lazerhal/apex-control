@@ -1,5 +1,6 @@
 """The Listmonk setup in infra/listmonk: what must stay true about it, its page (which ports let
 what through) and its mail forwarder."""
+import os
 import re
 import shutil
 import socket
@@ -71,11 +72,34 @@ def test_listmonk_reads_only_its_settings_here_and_sets_itself_up():
     assert service["entrypoint"][:2] == ["sh", "-c"]
     # It sets up an empty database only with an admin password, so no first account waits to be
     # claimed; without one, --upgrade refuses an empty database and it stops
-    assert start.startswith('if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; '
-                            "then ./listmonk --install --idempotent --yes --config '' || exit 1; fi;")
+    assert start.startswith('if [ -n "$$LISTMONK_ADMIN_USER" ] && [ -n "$$LISTMONK_ADMIN_PASSWORD" ]; then')
+    assert "./listmonk --install --idempotent --yes --config '' || exit 1; fi;" in start
     assert "./listmonk --upgrade --yes --config '' || {" in start and "exit 1; };" in start
     assert start.endswith("exec ./listmonk --config ''")
     assert service["environment"]["LISTMONK_app__address"] == "0.0.0.0:9000"
+
+
+@pytest.mark.parametrize("user, password, installs, exits", [
+    ("hunter", "a-long-password", True, 0),
+    ("ab", "a-long-password", False, 1),     # Listmonk would make its tables, then refuse the name
+    ("hunter", "short", False, 1),
+    ("abc", "12345678", True, 0),            # the shortest it takes
+    ("", "", False, 0),                      # a later start: no setup, only the upgrade
+])
+def test_the_start_checks_the_first_login_before_setting_up(tmp_path, user, password, installs, exits):
+    # The start line itself, run by sh with a stand-in ./listmonk that writes down how it was run
+    start = SERVICES["listmonk"]["entrypoint"][-1].replace("$$", "$")
+    (tmp_path / "listmonk").write_text('#!/bin/sh\necho "$1" >> calls\n')
+    (tmp_path / "listmonk").chmod(0o755)
+    env = {"PATH": os.environ["PATH"], "LISTMONK_ADMIN_USER": user, "LISTMONK_ADMIN_PASSWORD": password}
+    done = subprocess.run(["sh", "-c", start], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert done.returncode == exits, done.stdout + done.stderr
+    calls = (tmp_path / "calls").read_text().split() if (tmp_path / "calls").exists() else []
+    assert ("--install" in calls) == installs
+    if exits:
+        assert calls == [] and "3 or more characters" in done.stdout
+    else:
+        assert calls[-2:] == ["--upgrade", "--config"]
 
 
 def test_no_secrets_in_the_files():
