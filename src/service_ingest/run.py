@@ -1,7 +1,7 @@
 """The service-ingest job: reads every configured target once and stores what it read.
 
 Every 30 minutes (src/scheduler/jobs.py). Railway, Render and Supabase are read each run; Search
-Console every 6 hours, since its data changes once a day. A target that could not be read keeps
+Console and GA4 every 6 hours, since the 7 days they read change once a day. A target that could not be read keeps
 its last good data, with the error and when it was tried. A target whose setting was removed
 loses its row. Run once by hand, without waiting for the job:
 
@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
 from src.db.models import Project, ServiceRead as ServiceReadRow
-from src.service_ingest import railway, render, search_console, supabase
+from src.service_ingest import ga4, railway, render, search_console, supabase
 from src.service_ingest.base import (
     HEALTH, MAX_ERROR, IngestError, ServiceRead, new_client, text)
 from src.service_ingest.targets import pairs
@@ -38,9 +38,9 @@ _clock = time.monotonic  # the tests move it
 
 # Every source, in the order the page lists them, with how Hunter reads its name
 SOURCES = {"railway": "Railway", "render": "Render", "supabase": "Supabase",
-           "search_console": "Search Console"}
+           "search_console": "Search Console", "ga4": "GA4"}
 # How long a good read lasts before the next run reads that target again
-EVERY = {"search_console": timedelta(hours=6)}
+EVERY = {"search_console": timedelta(hours=6), "ga4": timedelta(hours=6)}
 
 
 @dataclass(frozen=True)
@@ -87,6 +87,9 @@ def targets(settings=None) -> list[Target]:
     for key, site in pairs(settings.search_console_sites):
         found.append(Target(key, "search_console", site,
                             lambda client, now, s=site: search_console.read(s, now.date())))
+    for key, property_id in pairs(settings.ga4_properties):
+        found.append(Target(key, "ga4", property_id,
+                            lambda client, now, p=property_id: ga4.read(p)))
     return found
 
 
@@ -238,7 +241,7 @@ async def _main() -> int:
             await ingest(db)  # reads nothing, and drops the rows of targets taken out
         print("Service ingestors: nothing to read. Set RAILWAY_SERVICES and RAILWAY_TOKENS, "
               "RENDER_SERVICES and RENDER_API_KEY, SUPABASE_PROJECTS and SUPABASE_ACCESS_TOKEN, "
-              "or SEARCH_CONSOLE_SITES in .env (README: Service ingestors).")
+              "SEARCH_CONSOLE_SITES or GA4_PROPERTIES in .env (README: Service ingestors).")
         return 0
     async with AsyncSessionLocal() as db:
         counts = await ingest(db)

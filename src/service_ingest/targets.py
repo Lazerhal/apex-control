@@ -27,6 +27,8 @@ FORMATS = {
     "render_services": (r"srv-[a-z0-9]{10,40}", "a Render service id (srv-...)", True),
     "supabase_projects": (r"[a-z]{20}", "a Supabase project ref (20 letters)", True),
     "search_console_sites": (_SITE, "sc-domain:example.com or https://example.com/", True),
+    "ga4_properties": (r"[0-9]{5,15}", "a GA4 property ID: the number in GA4's Admin, Property "
+                       "details (not the G-... measurement ID)", True),
 }
 SECRET = {"railway_tokens"}
 

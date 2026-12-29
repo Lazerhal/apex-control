@@ -10,7 +10,8 @@ from datetime import date, timedelta
 from urllib.parse import quote
 
 from src.integrations import google
-from src.service_ingest.base import TIMEOUT_SECONDS, Fact, IngestError, ServiceRead, text
+from src.service_ingest.base import TIMEOUT_SECONDS, Fact, ServiceRead, change, text
+from src.service_ingest.google_read import google_errors, need_scope
 
 NAME = "Search Console"
 LAG_DAYS = 3
@@ -36,13 +37,6 @@ def _totals(answer) -> dict | None:
     return values
 
 
-def _change(now: float, before: float | None) -> str:
-    if not before:
-        return ""
-    pct = round((now - before) / before * 100)
-    return f" ({'+' if pct >= 0 else ''}{pct}% on the 7 days before)"
-
-
 def summarize(site: str, this: dict | None, before: dict | None, top: list[str],
               window: tuple[date, date]) -> ServiceRead:
     url = f"https://search.google.com/search-console?resource_id={quote(site, safe='')}"
@@ -52,8 +46,8 @@ def summarize(site: str, this: dict | None, before: dict | None, top: list[str],
                            note=f"Search Console has no data for {days}.")
     clicks, shown = int(this["clicks"]), int(this["impressions"])
     facts = [
-        Fact(label="Clicks", value=f"{clicks:,}" + _change(clicks, before and before["clicks"])),
-        Fact(label="Impressions", value=f"{shown:,}" + _change(shown, before and before["impressions"])),
+        Fact(label="Clicks", value=f"{clicks:,}" + change(clicks, before and before["clicks"])),
+        Fact(label="Impressions", value=f"{shown:,}" + change(shown, before and before["impressions"])),
         Fact(label="Click rate", value=f"{this['ctr'] * 100:.1f}%"),
         Fact(label="Average position", value=f"{this['position']:.1f}"),
     ]
@@ -71,17 +65,12 @@ def _query(service, site: str, start: date, end: date, dimensions: list[str] | N
 
 
 def read_sync(site: str, today: date, creds=None) -> ServiceRead:
-    import httplib2
-    from google.auth.exceptions import GoogleAuthError as GoogleLibraryError
-    from google.auth.exceptions import RefreshError, TransportError
-    from googleapiclient.errors import HttpError
-
     window, before_window = windows(today)
-    try:
+    with google_errors(NAME, refused="Search Console refused: the Google account can't see this "
+                       "site, or the Search Console API is off in the Google Cloud project",
+                       missing="Search Console has no such site"):
         with google._login(creds) as login:
-            if google.SEARCH_CONSOLE_SCOPE not in set(login.scopes or ()):
-                raise IngestError("The Google login has no Search Console read: rerun "
-                                  "scripts/google_auth.py and allow it")
+            need_scope(login, google.SEARCH_CONSOLE_SCOPE, NAME)
             service = google._service("searchconsole", "v1", login, timeout=TIMEOUT_SECONDS)
             this = _totals(_query(service, site, *window))
             before = _totals(_query(service, site, *before_window))
@@ -92,27 +81,6 @@ def read_sync(site: str, today: date, creds=None) -> ServiceRead:
                     keys = row.get("keys") if isinstance(row, dict) else None
                     if isinstance(keys, list) and keys and (q := text(keys[0], 60)):
                         top.append(q)
-    except google.GoogleAuthError as e:
-        raise IngestError(str(e)) from None  # its words never hold a token
-    except HttpError as e:
-        status = getattr(e.resp, "status", None)
-        if status == 403:
-            raise IngestError("Search Console refused: the Google account can't see this site, or "
-                              "the Search Console API is off in the Google Cloud project") from None
-        if status == 404:
-            raise IngestError("Search Console has no such site") from None
-        raise IngestError(f"Search Console answered {status or 'with an error'}") from None
-    except RefreshError:
-        # A refresh can also fail inside build(), which _execute does not wrap
-        raise IngestError(google.EXPIRED) from None
-    except (OSError, httplib2.HttpLib2Error, TransportError) as e:
-        # TransportError: google-auth's, a token refresh that could not reach Google
-        # DNS, TLS and connection errors (httplib2's are not OSErrors): its type, never its words
-        raise IngestError(f"Could not reach Search Console ({type(e).__name__})") from None
-    except GoogleLibraryError as e:
-        # Any other google-auth error is the login itself, not the network
-        raise IngestError(f"The Google login could not be used ({type(e).__name__}); "
-                          f"{google.RERUN}") from None
     return summarize(site, this, before, top, window)
 
 
