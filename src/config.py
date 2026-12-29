@@ -177,6 +177,12 @@ class Settings(BaseSettings):
     # Property details, not the G-... measurement ID). Read with the same Google login. Empty:
     # GA4 is not read
     ga4_properties: str = ""
+    # Anthropic API spend (src/service_ingest/anthropic_cost.py): each project's own API keys or
+    # workspaces as KEY=apikey_... or KEY=wrkspc_... pairs (the IDs the Claude Console shows, not
+    # the keys), and an Admin API key (sk-ant-admin...) to read the organization's cost report.
+    # Read every 6 hours; Ledger counts it as the project's paid model spend. Empty: not read
+    anthropic_cost_targets: str = ""
+    anthropic_admin_key: str = ""
     # Machine readings every minute (src/machine): GPU, CPU, memory and the disks below. false:
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
@@ -437,8 +443,18 @@ class Settings(BaseSettings):
             seen.add(product)
         return value
 
+    @field_validator("anthropic_admin_key")
+    @classmethod
+    def anthropic_key_is_an_admin_key(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"sk-ant-admin[A-Za-z0-9_\-]{10,300}", value):
+            raise ValueError("ANTHROPIC_ADMIN_KEY must be an Anthropic Admin API key "
+                             "(sk-ant-admin...), not a regular API key")
+        return value
+
     @field_validator("railway_services", "render_services", "supabase_projects",
-                     "search_console_sites", "ga4_properties", "railway_tokens")
+                     "search_console_sites", "ga4_properties", "railway_tokens",
+                     "anthropic_cost_targets")
     @classmethod
     def ingest_pairs_are_named(cls, value: str, info) -> str:
         # The messages name the setting and the project key, never a token

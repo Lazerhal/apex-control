@@ -57,7 +57,7 @@ export type IntegrationService = {
 };
 
 // The same lists as FeedStatus in src/api/schemas.py (checked in the tests)
-export const FEED_SOURCES = ['railway', 'render', 'supabase', 'search_console', 'ga4', 'stripe', 'gumroad'] as const;
+export const FEED_SOURCES = ['railway', 'render', 'supabase', 'search_console', 'ga4', 'anthropic', 'stripe', 'gumroad'] as const;
 export type FeedSource = typeof FEED_SOURCES[number];
 export const FEED_STATES = ['waiting', 'ok', 'stale', 'error'] as const;
 export type FeedState = typeof FEED_STATES[number];

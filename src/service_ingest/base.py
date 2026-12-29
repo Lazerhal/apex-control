@@ -41,6 +41,11 @@ class ServiceRead:
     url: str | None = None   # its page in the service's dashboard
     facts: list[Fact] = field(default_factory=list)
     note: str | None = None  # something the read left out, in APEX's words
+    # A cost report's days (anthropic_cost.DaySpend), for api_spend_days: they replace the days
+    # stored for [spend_from, spend_to). None: the read has no spend to store
+    spend: list | None = None
+    spend_from: object = None  # a date
+    spend_to: object = None
 
 
 class IngestError(Exception):

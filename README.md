@@ -621,10 +621,14 @@ every live project:
   it earns. The docs' `cost_efficiency_flag` is shown as it is; Oracle sets it later.
 - **Dependencies:** each vendor it uses or plans to, with its share of the monthly cost.
 - **Costs:** its share of the register's vendors a month, its docs' cost items and services
-  that no vendor it uses now covers (matched by name, so nothing is counted twice; a docs
+  that no vendor it uses now covers (matched by name, so nothing is counted twice: a docs name
+  is a vendor's when it is the vendor's name or starts with it and more words or a bracket, so
+  "Claude Pro" is the Claude vendor and "Plausible (self-hosted CE)" is Plausible; a docs
   figure that differs from the register's, or one for a vendor still planned, is listed to
   check; a per-use docs cost with no monthly figure is unknown, never 0), paid model spend and
-  net income (US dollars) over the window. On-plan model runs cost nothing extra. Its total
+  net income (US dollars) over the window. Paid model spend is APEX's own paid model calls
+  plus what the projects' own API keys cost, from the provider's cost report (Service
+  ingestors: Anthropic API). On-plan model runs cost nothing extra. Its total
   and net are a month: the window's model spend and income are scaled to 30 days first, so a
   90-day window never sets three months of income against one month of costs.
 
@@ -655,6 +659,28 @@ case) is left as it is, with its projects, and running it again adds nothing.
 ```sh
 .venv/bin/python -m src.ledger seed
 ```
+
+**One figure everywhere.** The Projects page, the dashboard, the Costs page's projects table,
+the reports and Telegram show each project's monthly total from its docs (the costs section).
+The `ledger-totals` job writes Ledger's figures there every hour (`src/ledger/totals.py`): the
+monthly fixed and variable costs (per-use vendors and paid model spend are variable), the
+monthly total and the annual estimate, for each live project whose register has nothing
+unknown. A project with a cost still unknown keeps its docs as they are until it is filled in.
+Only APEX's database changes, through Scribe's store, so the docs folder follows at the next
+scribe-sync.
+
+```sh
+.venv/bin/python -m src.ledger totals --dry-run   # what it would change, saving nothing
+.venv/bin/python -m src.ledger totals             # what the job does, now
+```
+
+`python -m src.ledger fixes` lists the data fixes from the Dec 29, 2026 dashboard check
+(`src/ledger/dashboard_fixes.py`), and `--apply` makes them: Plausible and PostHog in use,
+the lazerhal.dev domain at $13.18 a year, the GGD and DCL domains and the Anthropic API added
+to the register, APEX's status note, GGD's and DCL's cost items, GGD's Railway service at $5,
+VoltForge's Etsy as planned, and the finished Sentry and PostHog tasks done. Each change checks
+what is there first, so a second run changes nothing, and anything not as the check found it is
+listed and left alone.
 
 ## Claude Code tokens (Ledger)
 
@@ -1131,6 +1157,7 @@ own address: no proxy, no redirects followed, never in a log, an error or the pa
 | Supabase | The project's status (healthy, paused, coming up), Postgres version and region, and the health of db, auth, rest and storage | `SUPABASE_PROJECTS=DCL=ref`, `SUPABASE_ACCESS_TOKEN=sbp_...` | A scoped access token (Account, Access tokens): start from No access, give Project admin: Read on the one project, nothing else |
 | Search Console | Clicks, impressions, click rate and average position for the 7 days ending 3 days ago (Google's data lags), the change on the 7 days before, and the top 3 queries. Every 6 hours | `SEARCH_CONSOLE_SITES=GGD=sc-domain:example.com` (or `https://example.com/` for a URL-prefix property) | None: the Google login from `scripts/google_auth.py`, which now also asks for `webmasters.readonly`. Turn on the Google Search Console API in the Google Cloud project first, then run the script again |
 | GA4 | Users, sessions, page views and engagement rate for the last 7 full days (GA4's own "7daysAgo" to "yesterday", in the property's time zone), the change on the 7 days before, the top 3 pages by views and the top 3 channels by sessions. A week with no visits needs a look: the GA4 tag may have come off the site. Every 6 hours | `GA4_PROPERTIES=GGD=123456789`: the property ID, the number in GA4's Admin, Property details (not the `G-...` measurement ID) | None: the same Google login, which now also asks for `analytics.readonly`. Turn on the Google Analytics Data API in the Google Cloud project first, then run the script again. The Google account needs at least Viewer on the property. After adding `GA4_PROPERTIES` to `.env`, restart the API (`sudo systemctl restart apex-api`) before reading by hand: the scheduled job runs in the API and reads the settings when it starts, so until then it takes the GA4 row for one taken out of the settings and drops it |
+| Anthropic API | What the project's own API key (or workspace) cost on each of the last 30 full UTC days, per model, from Anthropic's Usage and Cost Analytics API (`GET /v1/organizations/analytics/cost`). The page shows the 30-day and 7-day cost, the top models and how far Anthropic's data is complete (it lands within 4 to 24 hours). Each read replaces those 30 days in `api_spend_days`, and Ledger adds them to the project's paid model spend (Costs page and `/costs`). Every 6 hours | `ANTHROPIC_COST_TARGETS=DCL=apikey_...` (the key's ID, shown with the key in the Claude Console's API keys list; never the key itself) or `DCL=wrkspc_...` for a whole workspace, `ANTHROPIC_ADMIN_KEY=sk-ant-admin...` | An Admin API key (Claude Console, Settings, Admin keys; only an organization's admins can make one, and an individual Console account has to set up an organization first). It can read and manage the whole organization, so it goes into Bitwarden first; APEX sends it only to that one cost address, with GET. Give it an expiry and rotate it |
 
 Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
 project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not

@@ -2,7 +2,8 @@
 Read only.
 
 It reads what APEX already holds: the costs section of each project's docs (cost_items and
-the project's own monthly figures), its services, model_runs, and the income Ledger reads from
+the project's own monthly figures), its services, model_runs and the projects' own API spend
+(api_spend_days, from the providers' cost reports), and the income Ledger reads from
 Stripe and Gumroad (income_records, src/ledger). Vendors shared between projects, and each
 project's dependencies and status, are Ledger's register: GET /api/ledger (routers/ledger.py).
 """
@@ -21,6 +22,7 @@ from src.api.schemas import (
     IncomeFigures, IncomeSourceRow, ModelSpendRow)
 from src.db.models import CostItem, IncomeRecord, IncomeSource, ModelRun, Project, Service
 from src.db.session import get_db
+from src.ledger import spend as api_spend
 from src.ledger.sync import accounts
 from src.model_log import ON_A_PLAN
 
@@ -183,6 +185,17 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
             on_plan=bool(row.on_plan), runs=row.runs, failed=row.failed, unpriced=row.unpriced,
             cost_usd=round(cost, 6)))
         (plan if row.on_plan else paid)[project.id if project else None] += cost
+    # The projects' own API keys, from the providers' cost reports (src/ledger/spend.py): paid,
+    # with requests as runs. A report never names a failed or unpriced request
+    for row in (await db.execute(api_spend.by_model(since))).all():
+        project = live.get(row.project_id)
+        if project is None:
+            continue
+        cost = money(row.cost) or 0.0
+        models.append(ModelSpendRow(
+            project=ref(project), provider=row.source, model=row.model or "other", on_plan=False,
+            runs=int(row.requests or 0), failed=0, unpriced=0, cost_usd=round(cost, 6)))
+        paid[project.id] += cost
     models.sort(key=lambda m: (-m.cost_usd, -m.runs, m.provider, m.model,
                                m.project.name if m.project else ""))
 

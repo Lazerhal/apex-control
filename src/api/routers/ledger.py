@@ -10,28 +10,23 @@ each project's use of one is set or removed by the project's key. This only reco
 vendor costs and who uses it: nothing here pays, changes or cancels anything at a vendor.
 """
 import uuid
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import case, func, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from src.api.ledger_schemas import (
     DependencyUpdate, LedgerDependencyItem, LedgerGapItem, LedgerProjectItem, LedgerProjectStatus,
     LedgerRenewalItem, LedgerResponse, LedgerTotals, LedgerVendorItem, LedgerVendorUse,
     VendorCreate, VendorUpdate)
-from src.api.routers.costs import item_kind, monthly as item_monthly
 from src.api.schemas import MessageResponse, TaskBoardProject
-from src.db.models import (CostItem, IncomeRecord, LedgerDependency, LedgerVendor, ModelRun,
-                           Project, Service)
+from src.db.models import LedgerDependency, LedgerVendor, Project
 from src.db.session import get_db
 from src.events import emit
-from src.ledger.register import amount, build
-from src.model_log import ON_A_PLAN
+from src.ledger.load import load_register
+from src.ledger.register import amount
 
 router = APIRouter(prefix="/api/ledger", tags=["ledger"])
 
@@ -96,49 +91,8 @@ async def get_ledger(days: int = Query(30, ge=1, le=365), db: AsyncSession = Dep
     since = now - timedelta(days=days)
     # One snapshot for every query below, as GET /api/costs
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-
-    projects = list(await db.scalars(
-        select(Project).where(Project.deleted_at.is_(None)).order_by(Project.name, Project.id)))
-    vendors = list(await db.scalars(
-        select(LedgerVendor).options(selectinload(LedgerVendor.dependencies))
-        .order_by(func.lower(LedgerVendor.name), LedgerVendor.id)))
-    items = await db.scalars(
-        select(CostItem).join(Project, CostItem.project_id == Project.id)
-        .where(Project.deleted_at.is_(None), CostItem.active.is_not(False))
-        .order_by(CostItem.name, CostItem.id))
-    items_by_project = defaultdict(list)
-    for item in items:
-        items_by_project[item.project_id].append(
-            (item.name, item_monthly(item), item_kind(item.type)[0]))
-    services = await db.scalars(
-        select(Service).join(Project, Service.project_id == Project.id)
-        .where(Project.deleted_at.is_(None),
-               Service.status.is_(None) | (Service.status == "active"))
-        .order_by(Service.name, Service.id))
-    services_by_project = defaultdict(list)
-    for service in services:
-        services_by_project[service.project_id].append(service)
-
-    paid_rows = (await db.execute(
-        select(ModelRun.project_id, func.coalesce(func.sum(
-            case((ModelRun.cost_usd == Decimal("NaN"), None), else_=ModelRun.cost_usd)), 0))
-        .where(ModelRun.created_at >= since, ModelRun.project_id.is_not(None),
-               ModelRun.routing_class.is_distinct_from(ON_A_PLAN))
-        .group_by(ModelRun.project_id))).all()
-    model_paid = {pid: amount(cost) or 0.0 for pid, cost in paid_rows}
-
-    income_rows = (await db.execute(
-        select(IncomeRecord.project_id, func.count(),
-               func.coalesce(func.sum(IncomeRecord.net_minor), 0))
-        .where(IncomeRecord.occurred_at >= since, IncomeRecord.currency == "usd",
-               IncomeRecord.project_id.is_not(None))
-        .group_by(IncomeRecord.project_id))).all()
-    income_net = {pid: (int(net) / 100, n > 0) for pid, n, net in income_rows}
-
-    register = build(projects=projects, vendors=vendors, items_by_project=items_by_project,
-                     services_by_project=services_by_project, model_paid=model_paid,
-                     income_net=income_net, today=now.date(), days=days)
-    live = {p.id: p for p in projects}
+    register = await load_register(db, now, days)
+    live = {pl.project.id: pl.project for pl in register.projects}
 
     project_items = []
     for pl in register.projects:

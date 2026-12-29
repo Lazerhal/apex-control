@@ -1,0 +1,473 @@
+"""One cost figure everywhere (the Dec 29 dashboard check): Ledger's docs-name matching, the
+Anthropic cost report reader (src/service_ingest/anthropic_cost.py) and its spend in Ledger and on
+the Costs page, the job that writes Ledger's figures into the docs (src/ledger/totals.py), and the
+check's data fixes (src/ledger/dashboard_fixes.py)."""
+import json
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from src.ledger import register
+from src.service_ingest import anthropic_cost, run
+from src.service_ingest.base import IngestError
+
+ADMIN_KEY = "sk-ant-admin01-" + "c" * 40
+KEY_ID = "apikey_01Rj2N8SVvo6BePZj99NhmiT"
+WORKSPACE = "wrkspc_01JwQvzr7rXLA5AGx3HKfFUJ"
+
+
+# ── Which vendor a docs name belongs to ───────────────────────────
+
+@pytest.mark.parametrize("vendor, docs, expected", [
+    ("Claude", "Claude Pro", True),
+    ("claude", "CLAUDE", True),
+    ("Plausible", "Plausible (self-hosted CE)", True),
+    ("PostHog", "PostHog Cloud", True),
+    ("Gumroad", "Gumroad fees", True),
+    ("Claude", "Claudette", False),
+    ("Claude Pro", "Claude", False),
+    ("", "Claude", False),
+    ("Claude", None, False),
+])
+def test_covers(vendor, docs, expected):
+    assert register.covers(vendor, docs) is expected
+
+
+def test_owner_takes_the_longest_name():
+    names = ["Google", "Google Analytics", "Railway"]
+    assert register.owner("Google Analytics 4", names) == "Google Analytics"
+    assert register.owner("Google Drive", names) == "Google"
+    assert register.owner("Render", names) is None
+
+
+def _project(key):
+    return SimpleNamespace(id=uuid.uuid4(), name=key, key=key, apex_id=f"X-{key}",
+                           status_note="ok", stage="live")
+
+
+def _vendor(name, project, billing="fixed-monthly", amount_usd=None, status="active",
+            dep_status="in-use"):
+    v = SimpleNamespace(id=uuid.uuid4(), name=name, billing=billing, amount_usd=amount_usd,
+                        status=status, renews_on=None, category="ai")
+    v.dependencies = [SimpleNamespace(project_id=project.id, status=dep_status, share_pct=None,
+                                      purpose=None, criticality="important")]
+    return v
+
+
+def _build(projects, vendors, items=None, services=None, model_paid=None):
+    return register.build(projects=projects, vendors=vendors, items_by_project=items or {},
+                          services_by_project=services or {}, model_paid=model_paid or {},
+                          income_net={}, today=date(2026, 12, 29))
+
+
+def test_claude_pro_in_the_docs_is_the_claude_vendor_counted_once():
+    """The check's APEX: $20 for Claude in the register and $20 for Claude Pro in its docs
+    made $40."""
+    apx = _project("APX")
+    service = SimpleNamespace(name="Claude Pro", monthly_cost_usd=Decimal("20.00"))
+    reg = _build([apx], [_vendor("Claude", apx, amount_usd=20)], services={apx.id: [service]})
+    (pl,) = reg.projects
+    assert pl.total_usd == 20 and pl.docs_usd == 0 and pl.docs_named == 1
+    (line,) = pl.dependencies
+    assert line.docs_monthly_usd == 20 and not line.docs_differ
+
+
+def test_a_planned_vendor_leaves_the_docs_figure_counted():
+    dcl = _project("DCL")
+    reg = _build([dcl], [_vendor("Plausible", dcl, billing="free", status="planned",
+                                 dep_status="planned")],
+                 items={dcl.id: [("Plausible (self-hosted CE)", 3.0, "recurring")]})
+    (pl,) = reg.projects
+    assert pl.docs_usd == 3 and pl.total_usd == 3
+    assert any("Ledger has it as planned" in g.text for g in pl.gaps)
+
+
+# ── Anthropic's cost report ───────────────────────────────────────
+
+NOW = datetime(2026, 12, 29, 18, 0, tzinfo=timezone.utc)
+
+
+def cost_row(day, model, cents, requests=10, currency="USD"):
+    return {"starting_at": f"{day}T00:00:00Z", "ending_at": f"{day}T00:00:00Z",
+            "group": {"model": model, "workspace_id": None},
+            "cost": {"amount": cents, "list_amount": cents, "currency": currency,
+                     "requests": requests}}
+
+
+def mock(handler):
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def test_window_is_the_last_thirty_full_days():
+    start, end = anthropic_cost.window(NOW)
+    assert end == datetime(2026, 12, 29, tzinfo=timezone.utc)
+    assert start == datetime(2026, 11, 29, tzinfo=timezone.utc)
+
+
+async def test_read_sends_the_admin_key_to_the_cost_report_and_pages():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if "page" not in request.url.params:
+            return httpx.Response(200, json={
+                "data": [cost_row("2026-12-27", "claude-opus-5-6", "123.450000", 3),
+                         cost_row("2026-12-27", "claude-opus-5-6", "100.000000", 2)],
+                "has_more": True, "next_page": "page_2", "data_refreshed_at": None})
+        return httpx.Response(200, json={
+            "data": [cost_row("2026-12-20", "claude-haiku-5-5", "10.000000", 5)],
+            "has_more": False, "next_page": None,
+            "data_refreshed_at": "2026-12-29T16:02:11Z"})
+
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+    first, second = seen
+    assert first.url.host == "api.anthropic.com"
+    assert first.url.path == "/v1/organizations/analytics/cost"
+    assert first.headers["x-api-key"] == ADMIN_KEY
+    assert first.headers["anthropic-beta"] == "analytics-usage-cost-2026-08-24"
+    params = first.url.params
+    assert params.get_list("api_key_ids[]") == [KEY_ID]
+    assert params.get_list("group_by[]") == ["model"]
+    assert params["time_bucket_width"] == "1d"
+    assert params["starting_at"] == "2026-11-29T00:00:00Z"
+    assert params["ending_at"] == "2026-12-29T00:00:00Z"
+    assert second.url.params["page"] == "page_2"
+    # Rows of one day and model add up; cents become dollars
+    assert read.spend == [
+        anthropic_cost.DaySpend(date(2026, 12, 20), "claude-haiku-5-5", Decimal("0.1"), 5),
+        anthropic_cost.DaySpend(date(2026, 12, 27), "claude-opus-5-6", Decimal("2.2345"), 5)]
+    assert (read.spend_from, read.spend_to) == (date(2026, 11, 29), date(2026, 12, 29))
+    facts = {f.label: f.value for f in read.facts}
+    assert facts["Last 30 days"] == "$2.33 from 10 requests"
+    assert facts["Last 7 days"] == "$2.23"
+    assert facts["Models"] == "claude-opus-5-6 ($2.23), claude-haiku-5-5 ($0.10)"
+    assert facts["Complete up to"] == "2026-12-29 16:02 UTC"
+    assert read.health == "good" and ADMIN_KEY not in json.dumps([vars(f) for f in read.facts])
+
+
+async def test_a_workspace_is_read_with_its_own_filter():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, WORKSPACE, NOW)
+    assert seen[0].url.params.get_list("workspace_ids[]") == [WORKSPACE]
+    assert "api_key_ids[]" not in seen[0].url.params
+    # Data has landed and none of it is this workspace's: no spend, which is $0
+    assert read.spend == [] and read.facts[0].value == "$0.00 from 0 requests"
+
+
+async def test_no_data_yet_stores_no_spend():
+    def handler(request):
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": None})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+    assert read.spend is None and read.health == "unknown" and read.note
+
+
+@pytest.mark.parametrize("row", [
+    cost_row("2026-12-27", "m", "1.0", currency="EUR"),
+    cost_row("2026-12-27", "m", "-5"),
+    cost_row("2026-12-27", "m", 5),
+    cost_row("2026-10-01", "m", "1.0"),  # outside the range asked for
+])
+async def test_rows_in_another_shape_fail_the_read(row):
+    def handler(request):
+        return httpx.Response(200, json={"data": [row], "has_more": False,
+                                         "data_refreshed_at": "2026-12-29T16:00:00Z"})
+    async with mock(handler) as client:
+        with pytest.raises(ValueError):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+
+
+async def test_a_refused_key_is_said_without_the_key():
+    def handler(request):
+        return httpx.Response(401, json={"error": {"message": f"bad key {ADMIN_KEY}"}})
+    async with mock(handler) as client:
+        with pytest.raises(IngestError) as e:
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW)
+    assert "refused the key" in str(e.value) and ADMIN_KEY not in str(e.value)
+
+
+def test_settings_take_anthropic_targets():
+    from src.config import Settings
+    s = Settings(anthropic_cost_targets=f"DCL={KEY_ID},DCL={WORKSPACE}",
+                 anthropic_admin_key=ADMIN_KEY)
+    assert [(t.project_key, t.source, t.target) for t in run.targets(s)] == [
+        ("DCL", "anthropic", KEY_ID), ("DCL", "anthropic", WORKSPACE)]
+    # No admin key: nothing is read
+    assert run.targets(Settings(anthropic_cost_targets=f"DCL={KEY_ID}")) == []
+
+
+@pytest.mark.parametrize("values, said", [
+    ({"anthropic_admin_key": "sk-ant-api03-" + "d" * 40}, "Admin API key"),
+    ({"anthropic_cost_targets": "DCL=sk-ant-api03-" + "d" * 40}, "never the key itself"),
+    ({"anthropic_cost_targets": "dcl=" + KEY_ID}, "KEY=value pairs"),
+])
+def test_bad_anthropic_settings_are_refused(values, said):
+    from pydantic import ValidationError
+    from src.config import Settings
+    with pytest.raises(ValidationError) as e:
+        Settings(**values)
+    assert said in str(e.value) and "d" * 40 not in str(e.value)
+
+
+# ── Spend into Ledger and the Costs page ──────────────────────────
+
+@pytest.fixture
+def anthropic_settings(monkeypatch):
+    from src.config import get_settings
+    current = get_settings()
+    names = ("railway_services", "railway_tokens", "render_services", "render_api_key",
+             "supabase_projects", "supabase_access_token", "search_console_sites",
+             "ga4_properties", "anthropic_cost_targets", "anthropic_admin_key")
+
+    def set_values(**values):
+        for name in names:
+            monkeypatch.setattr(current, name, values.get(name, ""))
+        return current
+    return set_values
+
+
+async def new_project(client, name, key, **fields):
+    res = await client.post("/api/projects", json={"name": name, "type": "saas", "key": key,
+                                                   **fields})
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def report(rows, refreshed="2026-12-29T16:00:00Z"):
+    def handler(request):
+        return httpx.Response(200, json={"data": rows, "has_more": False,
+                                         "data_refreshed_at": refreshed})
+    return handler
+
+
+async def ingest(handler, now):
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db, mock(handler) as client:
+        return await run.ingest(db, now=now, client=client)
+
+
+async def test_spend_is_stored_counted_in_ledger_and_shown_on_costs(client, db,
+                                                                    anthropic_settings):
+    dcl = await new_project(client, "DIY Cut List", "DCL")
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    day1, day2 = (now - timedelta(days=2)).date(), (now - timedelta(days=1)).date()
+    counts = await ingest(report([cost_row(day1, "claude-opus-5-6", "250.000000", 4),
+                                  cost_row(day2, "claude-opus-5-6", "100.000000", 1)]), now)
+    assert counts["ok"] == 1
+    rows = await db.fetch("select day, model, amount_usd, requests from api_spend_days "
+                          "order by day")
+    assert [(r["day"], float(r["amount_usd"]), r["requests"]) for r in rows] == \
+        [(day1, 2.5, 4), (day2, 1.0, 1)]
+
+    body = (await client.get("/api/ledger")).json()
+    (p,) = body["projects"]
+    assert p["model_paid_usd"] == pytest.approx(3.5)
+    costs = (await client.get("/api/costs")).json()
+    (model,) = costs["models"]
+    assert (model["provider"], model["model"], model["runs"], model["on_plan"]) == \
+        ("anthropic", "claude-opus-5-6", 5, False)
+    assert model["cost_usd"] == pytest.approx(3.5)
+    assert costs["projects"][0]["model_paid_usd"] == pytest.approx(3.5)
+    feeds = (await client.get("/api/integrations")).json()["projects"][0]["feeds"]
+    assert [(f["source"], f["source_name"]) for f in feeds] == [("anthropic", "Anthropic API")]
+    assert ADMIN_KEY not in json.dumps(feeds)
+
+    # A later read replaces the days it covers: a day Anthropic revised is corrected
+    later = now + timedelta(hours=7)
+    await ingest(report([cost_row(day1, "claude-opus-5-6", "300.000000", 4)]), later)
+    rows = await db.fetch("select day, amount_usd from api_spend_days order by day")
+    assert [(r["day"], float(r["amount_usd"])) for r in rows] == [(day1, 3.0)]
+
+    # The setting taken out: its days stop counting
+    anthropic_settings()
+    await ingest(report([]), later + timedelta(hours=7))
+    assert await db.fetchval("select count(*) from api_spend_days") == 0
+    assert uuid.UUID(dcl["id"])  # the project itself stays
+
+
+async def test_a_failed_read_keeps_the_days_stored(client, db, anthropic_settings):
+    await new_project(client, "DIY Cut List", "DCL")
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await ingest(report([cost_row((now - timedelta(days=1)).date(), "m", "100.0")]), now)
+    await ingest(lambda request: httpx.Response(500), now + timedelta(hours=7))
+    assert await db.fetchval("select count(*) from api_spend_days") == 1
+
+
+# ── Ledger's figures into the docs ────────────────────────────────
+
+async def add_vendor(client, **body):
+    res = await client.post("/api/ledger/vendors", json=body)
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def test_figures_split_fixed_and_variable():
+    from src.ledger.totals import figures
+    vendors = [SimpleNamespace(monthly_usd=5.0, vendor=SimpleNamespace(billing="fixed-monthly"),
+                               dependency=SimpleNamespace(status="in-use")),
+               SimpleNamespace(monthly_usd=2.0, vendor=SimpleNamespace(billing="per-use"),
+                               dependency=SimpleNamespace(status="in-use"))]
+    pl = SimpleNamespace(dependencies=vendors, vendors_usd=7.0, docs_usd=1.0, total_usd=11.0)
+    assert figures(pl) == {"monthly_fixed_usd": 6.0, "monthly_variable_usd": 5.0,
+                           "monthly_total_estimate_usd": 11.0, "annual_total_estimate_usd": 132.0}
+
+
+async def test_totals_write_ledgers_figure_into_the_docs(client, db):
+    from src.ledger.totals import write_totals
+    ggd = await new_project(client, "GearGame Daily", "GGD", monthly_cost_usd=6.25)
+    unknown = await new_project(client, "Other", "OTH", monthly_cost_usd=3)
+    await add_vendor(client, name="Railway", billing="fixed-monthly", amount_usd=5,
+                     projects=[{"project": "GGD"}])
+    await add_vendor(client, name="geargamedaily.com domain", category="domain",
+                     billing="fixed-annual", amount_usd=12, projects=[{"project": "GGD"}])
+    await add_vendor(client, name="Render", projects=[{"project": "OTH"}])  # no amount yet
+
+    dry = await write_totals(dry_run=True)
+    assert [c.key for c in dry.changed] == ["GGD"] and dry.unknown == ["OTH"]
+    assert dry.changed[0].fields["monthly_total_estimate_usd"] == (6.25, 6.0)
+    assert float(await db.fetchval("select monthly_cost_usd from projects where key = 'GGD'")) \
+        == 6.25
+
+    done = await write_totals()
+    assert [c.key for c in done.changed] == ["GGD"]
+    res = (await client.get(f"/api/projects/{ggd['id']}")).json()
+    assert res["monthly_cost_usd"] == 6.0
+    docs = (await db.fetchval("select metadata from projects where key = 'GGD'"))
+    costs = json.loads(docs)["docs"]["costs"]
+    assert costs["monthly_fixed_usd"] == 6.0 and costs["monthly_variable_usd"] == 0
+    assert costs["annual_total_estimate_usd"] == 72.0
+    # Every page's figure now agrees: the projects list, the summary and Ledger
+    assert (await client.get("/api/costs")).json()["projects"][0]["monthly_cost_usd"] == 6.0
+    ledger = {p["project"]["key"]: p for p in (await client.get("/api/ledger")).json()["projects"]}
+    assert ledger["GGD"]["total_monthly_usd"] == 6.0
+    # A project with a cost unknown is left as it was
+    assert (await client.get(f"/api/projects/{unknown['id']}")).json()["monthly_cost_usd"] == 3
+    # Run again: nothing more to change
+    again = await write_totals()
+    assert again.changed == [] and again.same == 1
+
+
+# ── The check's data fixes ────────────────────────────────────────
+
+async def _as_the_check_found_it(client, db):
+    projects = {}
+    for name, key in (("APEX", "APX"), ("GearGame Daily", "GGD"), ("DIY Cut List", "DCL"),
+                      ("VoltForge", "VLF")):
+        projects[key] = await new_project(client, name, key, status_note="Stage 1 nearly done")
+    await add_vendor(client, name="Plausible", category="analytics", billing="free",
+                     status="planned", projects=[{"project": "GGD", "status": "planned"},
+                                                 {"project": "DCL", "status": "planned"}])
+    await add_vendor(client, name="PostHog", category="analytics", billing="free",
+                     status="planned", projects=[{"project": "DCL", "status": "planned"}])
+    await add_vendor(client, name="lazerhal.dev domain", category="domain",
+                     billing="fixed-annual", amount_usd=30, projects=[{"project": "APX"}])
+    await add_vendor(client, name="Railway", category="hosting", billing="fixed-monthly",
+                     amount_usd=5, projects=[{"project": "GGD"}])
+    ids = {k: uuid.UUID(p["id"]) for k, p in projects.items()}
+    await db.execute("insert into services (id, project_id, name, purpose, monthly_cost_usd, "
+                     "status, criticality) values "
+                     "(gen_random_uuid(), $1, 'Railway', 'Hosting', 0, 'active', 'critical'), "
+                     "(gen_random_uuid(), $2, 'Etsy', 'Second channel', 0, 'active', 'optional')",
+                     ids["GGD"], ids["VLF"])
+    await db.execute("insert into cost_items (id, project_id, name, type, amount_usd, notes, "
+                     "active) values (gen_random_uuid(), $1, 'Anthropic API', 'per-use', 5, "
+                     "'Estimate', true)", ids["DCL"])
+    for key, title in (("GGD", "Add Sentry error tracking"),
+                       ("DCL", "Add Sentry error tracking — backend and frontend"),
+                       ("DCL", "Add PostHog product analytics"),
+                       ("DCL", "Add shareable plan links")):
+        res = await client.post(f"/api/projects/{ids[key]}/tasks", json={"title": title})
+        assert res.status_code == 201, res.text
+    return ids
+
+
+async def test_the_fixes_list_first_then_apply_once(client, db):
+    from src.ledger.dashboard_fixes import APEX_STATUS, run as fixes
+    from src.ledger.totals import write_totals
+    ids = await _as_the_check_found_it(client, db)
+
+    listed = await fixes(apply=False)
+    # 9 in Ledger, the status note, 4 cost items, 2 services and 3 tasks
+    assert listed.problems == [] and len(listed.changes) == 19
+    assert await db.fetchval("select status from ledger_vendors where name = 'Plausible'") \
+        == "planned"
+    assert await db.fetchval("select count(*) from ledger_vendors") == 4
+
+    applied = await fixes(apply=True)
+    assert applied.changes == listed.changes and applied.problems == []
+    vendors = {r["name"]: r for r in await db.fetch("select * from ledger_vendors")}
+    assert vendors["Plausible"]["status"] == vendors["PostHog"]["status"] == "active"
+    assert await db.fetchval("select count(*) from ledger_dependencies where status = 'planned'") \
+        == 0
+    assert vendors["lazerhal.dev domain"]["amount_usd"] == Decimal("13.18")
+    assert vendors["Anthropic API"]["billing"] == "per-use"
+    assert vendors["diycutlist.com domain"]["amount_usd"] == Decimal("11.48")
+    assert await db.fetchval("select status_note from projects where key = 'APX'") == APEX_STATUS
+    assert await db.fetchval("select status from services where name = 'Etsy'") == "planned"
+    assert float(await db.fetchval("select monthly_cost_usd from services where name = "
+                                   "'Railway'")) == 5
+    items = {r["name"]: r for r in await db.fetch(
+        "select name, type, amount_usd, project_id from cost_items")}
+    assert items["Anthropic API"]["amount_usd"] == 0
+    assert items["Railway"]["project_id"] == ids["GGD"]
+    assert items["geargamedaily.com domain"]["type"] == "fixed-annual"
+    done = {r["title"]: r for r in await db.fetch("select title, status, completed_at from tasks")}
+    assert done["Add PostHog product analytics"]["status"] == "done"
+    assert done["Add PostHog product analytics"]["completed_at"] is not None
+    assert done["Add shareable plan links"]["status"] == "open"
+
+    # Again: every change is already made
+    again = await fixes(apply=True)
+    assert again.changes == [] and again.problems == [] and len(again.skipped) == 19
+
+    # The four projects' one figure, after the totals job
+    await write_totals()
+    ledger = {p["project"]["key"]: p for p in (await client.get("/api/ledger")).json()["projects"]}
+    assert ledger["GGD"]["total_monthly_usd"] == pytest.approx(5 + 11.48 / 12, abs=0.001)
+    assert ledger["GGD"]["docs_monthly_usd"] == 0  # its cost items are the vendors'
+    assert ledger["DCL"]["total_monthly_usd"] == pytest.approx(11.48 / 12, abs=0.001)
+    assert ledger["DCL"]["unknown"] == 0
+    assert ledger["APX"]["total_monthly_usd"] == pytest.approx(13.18 / 12, abs=0.001)
+    projects = {p["key"]: p for p in (await client.get("/api/projects")).json()}
+    for key in ("GGD", "DCL", "APX"):
+        assert projects[key]["monthly_cost_usd"] == round(ledger[key]["total_monthly_usd"], 2)
+
+
+async def test_what_isnt_as_the_check_found_it_is_left_alone(client, db):
+    from src.ledger.dashboard_fixes import run as fixes
+    await new_project(client, "APEX", "APX")
+    result = await fixes(apply=True)
+    assert "Ledger has no vendor Plausible" in result.problems
+    assert any("No live project GGD" in p for p in result.problems)
+    assert any("0 tasks titled" in p for p in result.problems)
+    assert await db.fetchval("select count(*) from ledger_vendors") == 0
+
+
+def test_cli_takes_the_flags(monkeypatch):
+    from src.ledger import __main__ as cli
+    called = []
+
+    async def fake(**kwargs):
+        called.append(kwargs)
+        return 0
+    monkeypatch.setitem(cli.COMMANDS, "fixes", fake)
+    monkeypatch.setitem(cli.COMMANDS, "totals", fake)
+    assert cli.main(["fixes"]) == 0 and cli.main(["fixes", "--apply"]) == 0
+    assert cli.main(["totals", "--dry-run"]) == 0
+    assert called == [{}, {"apply": True}, {"dry_run": True}]
+    assert cli.main(["fixes", "--dry-run"]) == 2
+    assert cli.main(["seed", "--apply"]) == 2

@@ -29,6 +29,9 @@ FORMATS = {
     "search_console_sites": (_SITE, "sc-domain:example.com or https://example.com/", True),
     "ga4_properties": (r"[0-9]{5,15}", "a GA4 property ID: the number in GA4's Admin, Property "
                        "details (not the G-... measurement ID)", True),
+    "anthropic_cost_targets": (r"(?:apikey|wrkspc)_[A-Za-z0-9]{10,80}",
+                               "an API key ID (apikey_...) or a workspace ID (wrkspc_...) from "
+                               "the Claude Console, never the key itself", True),
 }
 SECRET = {"railway_tokens"}
 

@@ -44,6 +44,25 @@ def same_name(a: str | None, b: str | None) -> bool:
     return bool(a and b) and a.strip().casefold() == b.strip().casefold()
 
 
+def covers(vendor_name: str | None, docs_name: str | None) -> bool:
+    """Whether a docs cost item or service is that vendor: the same name, or the vendor's name
+    followed by more words or a bracket ("Claude Pro" is Claude, "Plausible (self-hosted CE)" is
+    Plausible, "Gumroad fees" is Gumroad). "Claudette" is not Claude."""
+    if not (vendor_name and docs_name):
+        return False
+    vendor, docs = vendor_name.strip().casefold(), docs_name.strip().casefold()
+    return bool(vendor) and (docs == vendor or (docs.startswith(vendor)
+                                                 and docs[len(vendor)] in " ("))
+
+
+def owner(docs_name: str | None, vendor_names) -> str | None:
+    """The vendor a docs cost item or service belongs to, of those named: the one with the
+    longest name that covers it, so "Google Analytics 4" goes to Google Analytics and never to a
+    vendor called Google. None when no vendor covers it."""
+    found = [name for name in vendor_names if covers(name, docs_name)]
+    return max(found, key=lambda name: len(name.strip())) if found else None
+
+
 def vendor_monthly(billing: str | None, amount_usd, status: str) -> float | None:
     """What a vendor costs a month now. None: not known yet (no billing, or no amount where
     one is needed). Only active and cancelling vendors are billed now; one-time costs are no
@@ -176,14 +195,16 @@ def money_status(p: ProjectLedger) -> str:
     return "covered" if p.net_usd >= 0 else "short"
 
 
-def _docs_monthly(item_monthly, services, name: str) -> float | None:
-    """What a project's docs say a vendor costs a month: its cost items with the vendor's name
-    that have a monthly figure, or else its services with that name that have one. None when
-    the docs name it nowhere, or give it no figure (a per-use item is no figure, not $0)."""
+def _docs_monthly(item_monthly, services, name: str, vendor_names) -> float | None:
+    """What a project's docs say a vendor costs a month: its cost items that belong to the
+    vendor (owner()) and have a monthly figure, or else its services that do. None when the
+    docs name it nowhere, or give it no figure (a per-use item is no figure, not $0).
+    vendor_names: every vendor the project has, so a name goes to one vendor only."""
     figures = [month for item_name, month in item_monthly
-               if same_name(item_name, name) and month is not None]
+               if month is not None and same_name(owner(item_name, vendor_names), name)]
     if not figures:
-        figures = [value for service in services if same_name(service.name, name)
+        figures = [value for service in services
+                   if same_name(owner(service.name, vendor_names), name)
                    and (value := amount(service.monthly_cost_usd)) is not None]
     return round(sum(figures), 4) if figures else None
 
@@ -266,9 +287,11 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
         # Only a vendor the project uses now stands in for its docs' figure: a planned one
         # costs nothing yet, so the docs' cost still counts (and is listed to check, below)
         names = [line.vendor.name for line in mine if line.dependency.status == "in-use"]
+        every_name = [line.vendor.name for line in mine]
         item_pairs = [(name, month) for name, month, _ in items]
         for line in mine:
-            line.docs_monthly_usd = _docs_monthly(item_pairs, services, line.vendor.name)
+            line.docs_monthly_usd = _docs_monthly(item_pairs, services, line.vendor.name,
+                                                  every_name)
             if line.dependency.status == "planned":
                 if line.docs_monthly_usd:
                     pl.gaps.append(Gap(
@@ -296,10 +319,14 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                                         else "") + ": which is right?",
                         project_id=p.id, vendor_id=line.vendor.id))
         pl.dependencies = mine
-        # The docs' own costs, less what the register covers (by name), each counted once:
-        # a cost item first, a service only when no cost item has its name
+        # The docs' own costs, less what the register covers (by name: covers()), each counted
+        # once: a cost item first, a service only when no cost item has its name. A name that
+        # belongs to a planned vendor isn't covered: that vendor costs nothing yet
+        def in_use(docs_name) -> bool:
+            return owner(docs_name, every_name) in names
+
         for item_name, month, kind in items:
-            if any(same_name(item_name, n) for n in names):
+            if in_use(item_name):
                 pl.docs_named += 1
             elif month is not None:
                 pl.docs_usd += month
@@ -315,7 +342,7 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                     "docs", f"{item_name}: {p.name}'s docs list it {how}: add it as a vendor "
                     "with what a month costs", project_id=p.id))
         for service in services:
-            if any(same_name(service.name, n) for n in names):
+            if in_use(service.name):
                 pl.docs_named += 1
             elif not any(same_name(service.name, item_name) for item_name, _, _ in items):
                 value = amount(service.monthly_cost_usd)

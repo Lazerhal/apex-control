@@ -1,7 +1,8 @@
 """The service-ingest job: reads every configured target once and stores what it read.
 
 Every 30 minutes (src/scheduler/jobs.py). Railway, Render and Supabase are read each run; Search
-Console and GA4 every 6 hours, since the 7 days they read change once a day. A target that could not be read keeps
+Console, GA4 and Anthropic's cost report every 6 hours, since the days they read change once a
+day. A target that could not be read keeps
 its last good data, with the error and when it was tried. A target whose setting was removed
 loses its row. Run once by hand, without waiting for the job:
 
@@ -20,8 +21,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
-from src.db.models import Project, ServiceRead as ServiceReadRow
-from src.service_ingest import ga4, railway, render, search_console, supabase
+from src.db.models import ApiSpendDay, Project, ServiceRead as ServiceReadRow
+from src.service_ingest import anthropic_cost, ga4, railway, render, search_console, supabase
 from src.service_ingest.base import (
     HEALTH, MAX_ERROR, IngestError, ServiceRead, new_client, text)
 from src.service_ingest.targets import pairs
@@ -38,9 +39,11 @@ _clock = time.monotonic  # the tests move it
 
 # Every source, in the order the page lists them, with how Hunter reads its name
 SOURCES = {"railway": "Railway", "render": "Render", "supabase": "Supabase",
-           "search_console": "Search Console", "ga4": "GA4"}
-# How long a good read lasts before the next run reads that target again
-EVERY = {"search_console": timedelta(hours=6), "ga4": timedelta(hours=6)}
+           "search_console": "Search Console", "ga4": "GA4", "anthropic": "Anthropic API"}
+# How long a good read lasts before the next run reads that target again. Anthropic's cost data
+# lands within 4 to 24 hours, so more often would read the same days again
+EVERY = {"search_console": timedelta(hours=6), "ga4": timedelta(hours=6),
+         "anthropic": timedelta(hours=6)}
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,11 @@ def targets(settings=None) -> list[Target]:
     for key, property_id in pairs(settings.ga4_properties):
         found.append(Target(key, "ga4", property_id,
                             lambda client, now, p=property_id: ga4.read(p)))
+    if settings.anthropic_admin_key:
+        for key, target in pairs(settings.anthropic_cost_targets):
+            found.append(Target(key, "anthropic", target, lambda client, now,
+                                k=settings.anthropic_admin_key, t=target:
+                                anthropic_cost.read(client, k, t, now)))
     return found
 
 
@@ -116,24 +124,43 @@ async def store(db: AsyncSession, project_id, target: Target, now: datetime,
         values = dict(checked_at=now, error=error)
     # Only over a row read at the same time or before: of two runs that overlap (the scheduled
     # one and one by hand), the one that started first and ends last can't write older data
-    await db.execute(insert(ServiceReadRow)
-                     .values(project_id=project_id, source=target.source, target=target.target,
-                             **values)
-                     .on_conflict_do_update(constraint="uq_service_reads_target",
-                                            set_={**values, "updated_at": now},
-                                            where=ServiceReadRow.checked_at <= now))
+    written = await db.scalar(insert(ServiceReadRow)
+                              .values(project_id=project_id, source=target.source,
+                                      target=target.target, **values)
+                              .on_conflict_do_update(constraint="uq_service_reads_target",
+                                                     set_={**values, "updated_at": now},
+                                                     where=ServiceReadRow.checked_at <= now)
+                              .returning(ServiceReadRow.id))
+    if written is not None and read is not None and read.spend is not None:
+        await store_spend(db, project_id, target, now, read)
     await db.commit()
 
 
+async def store_spend(db: AsyncSession, project_id, target: Target, now: datetime,
+                      read: ServiceRead) -> None:
+    """A cost report's days replace the ones stored for the days it covered (in the caller's
+    transaction, with the read itself)."""
+    mine = and_(ApiSpendDay.project_id == project_id, ApiSpendDay.source == target.source,
+                ApiSpendDay.target == target.target)
+    await db.execute(delete(ApiSpendDay).where(
+        mine, ApiSpendDay.day >= read.spend_from, ApiSpendDay.day < read.spend_to))
+    if read.spend:
+        await db.execute(insert(ApiSpendDay), [
+            dict(project_id=project_id, source=target.source, target=target.target, day=s.day,
+                 model=s.model, amount_usd=s.amount_usd, requests=s.requests, read_at=now)
+            for s in read.spend])
+
+
 async def _forget_unlisted(db: AsyncSession, listed: set[tuple]) -> None:
-    """Drops the rows of targets no longer in the settings (or of deleted projects)."""
-    gone = delete(ServiceReadRow)
-    if listed:
-        gone = gone.where(not_(or_(*(and_(ServiceReadRow.project_id == pid,
-                                          ServiceReadRow.source == source,
-                                          ServiceReadRow.target == target)
-                                     for pid, source, target in listed))))
-    await db.execute(gone)
+    """Drops the rows of targets no longer in the settings (or of deleted projects), and the
+    spend days read for them, so a key ID taken out (or moved to another project) stops counting."""
+    for model in (ServiceReadRow, ApiSpendDay):
+        gone = delete(model)
+        if listed:
+            gone = gone.where(not_(or_(*(and_(model.project_id == pid, model.source == source,
+                                              model.target == target)
+                                         for pid, source, target in listed))))
+        await db.execute(gone)
     await db.commit()
 
 
@@ -241,7 +268,8 @@ async def _main() -> int:
             await ingest(db)  # reads nothing, and drops the rows of targets taken out
         print("Service ingestors: nothing to read. Set RAILWAY_SERVICES and RAILWAY_TOKENS, "
               "RENDER_SERVICES and RENDER_API_KEY, SUPABASE_PROJECTS and SUPABASE_ACCESS_TOKEN, "
-              "SEARCH_CONSOLE_SITES or GA4_PROPERTIES in .env (README: Service ingestors).")
+              "SEARCH_CONSOLE_SITES, GA4_PROPERTIES, or ANTHROPIC_COST_TARGETS and "
+              "ANTHROPIC_ADMIN_KEY in .env (README: Service ingestors).")
         return 0
     async with AsyncSessionLocal() as db:
         counts = await ingest(db)
