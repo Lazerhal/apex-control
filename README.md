@@ -25,7 +25,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
-- `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors and Plausible traffic into findings
+- `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -1138,7 +1138,8 @@ off. To read once without waiting:
 ## Findings from Sentry and Plausible
 
 Sentinel's findings ingestor (`src/findings_ingest/`, the `findings-ingest` job) runs every hour
-and turns Sentry errors and Plausible traffic into findings: rows of `recommendations`, which the
+and turns Sentry errors, Plausible traffic and PostHog's app funnel into findings: rows of
+`recommendations`, which the
 Findings page, `/recommend`, the Reports page and `/weekly` already show. It only reads. Each
 source stays off, and nothing fails, until its settings are all there; then the other still runs.
 
@@ -1178,6 +1179,25 @@ since small numbers swing. Otherwise:
 The finding gives both weeks' visitors, pageviews, bounce rate and visit length, and this week's
 top sources (one more query, only when there is a finding).
 
+**PostHog.** For each `KEY=id` in `POSTHOG_PROJECTS`, one HogQL query (`POST
+/api/projects/{id}/query/` at `POSTHOG_URL`) that counts the app's funnel events in the same two
+weeks as Plausible: `$pageview`, `plan_generated`, `upgrade_prompt_shown`, `upgrade_clicked` and
+`checkout_started` (the events DIY Cut List sends, project-planner `client/src/lib/analytics.js`).
+The query is APEX's own text (the event names and the two weeks' bounds), never anything read
+from elsewhere. A project with under 50 page views the week before gets nothing. Otherwise:
+
+| Severity | When | Type |
+| --- | --- | --- |
+| critical | page views at 5% of the week before or less: the key may be gone from the site, or the site down | bug-fix |
+| high | page views held up but plans made fell to 5% or less (with 10+ plans the week before): plan making may be broken | bug-fix |
+| high | plans made down 40% or more, page views down less than 25% | ux-improvement |
+| medium | plans made down 25% or more, page views down less than 25% | ux-improvement |
+| medium | of the upgrade prompts shown (10+ in each week), the share that led to checkout fell 15 points or more | monetisation |
+| low | plans made up 50% or more | traffic-opportunity |
+
+The finding gives both weeks' counts of each event. Its source reads `Source: posthog 123456
+plans 2026-W52`, kept for its ISO week like Plausible's.
+
 **One finding each.** A finding's last supporting signal is its source (`Source: sentry
 hal-builds/geargamedaily/123`, `Source: plausible geargamedaily.com visitors 2026-W52`), and later runs find it by
 that, so nothing is made twice. An open finding (new, reviewed, accepted, in progress) gets its
@@ -1212,6 +1232,11 @@ saved, then the job fails naming what failed, so the supervisor says so. A key i
 - `PLAUSIBLE_KEY`: a Stats API key (Plausible: Account settings, API keys, Stats API).
 - `PLAUSIBLE_SITES`: for example `GGD=geargamedaily.com,DCL=diycutlist.com`, each domain exactly
   as the site is named in Plausible.
+- `POSTHOG_KEY`: a PostHog personal API key (PostHog: Settings, Personal API keys) limited to the
+  DCL project, with only the **Query: Read** scope. Not the `phc_` project key the site uses.
+- `POSTHOG_PROJECTS`: `DCL=123456`, the project id from PostHog's project settings.
+- `POSTHOG_URL`: `https://us.posthog.com` (the default) or `https://eu.posthog.com` for an EU
+  project.
 - `FINDINGS_INGEST=false` turns the whole job off.
 
 **When the page is empty.** `GET /api/findings/check` gives the job's last run (when it ended

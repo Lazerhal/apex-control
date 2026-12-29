@@ -36,6 +36,7 @@ QUIET_SIGNAL = "Quiet at the last read"
 QUIET_RATIONALE = {
     "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
     "plausible": "Back within the usual range at the last read. Before: ",
+    "posthog": "Back within the usual range at the last read. Before: ",
 }
 
 
@@ -85,18 +86,20 @@ def quiet(finding: Recommendation, now: datetime) -> bool:
 
 
 async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
-               covered: list[tuple[str, str]] = ()) -> dict:
+               covered: list[tuple[str, str]] = (), keys_read: list[str] = ()) -> dict:
     """Makes and updates findings from the drafts, in one commit; covered lists the (project
     key, ref start) of each source read whole, whose open findings with no draft are marked
-    quiet. Returns the counts: made, updated, reopened, unchanged, quieted, left (rejected or
-    done) and unknown_projects (keys with no live project, which get nothing)."""
+    quiet; keys_read, the project keys read with or without a finding. Returns the counts:
+    made, updated, reopened, unchanged, quieted, left (rejected or done) and unknown_projects
+    (keys with no live project, which get nothing)."""
     now = now or datetime.now(timezone.utc)
     # One save at a time, the hourly job and a hand run alike, until commit: two at once would
     # both find no finding for a new ref and make it twice
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
     counts = {"made": 0, "updated": 0, "reopened": 0, "unchanged": 0, "quieted": 0, "left": 0}
     unknown: set[str] = set()
-    keys = {d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}
+    keys = ({d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}
+            | {key.upper() for key in keys_read})
     projects = {}
     if keys:
         rows = (await db.execute(select(Project.key, Project.id).where(
@@ -173,6 +176,9 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
                 continue
             if (ref_of(finding.supporting_signals) or "").startswith(start) and quiet(finding, now):
                 counts["quieted"] += 1
+    for key in keys_read:
+        if key.upper() not in projects:
+            unknown.add(key)
     await db.commit()
 
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):

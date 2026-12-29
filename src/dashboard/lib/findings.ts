@@ -249,7 +249,13 @@ export type FindingsCheck = {
   next_run: string | null;
   sentry: FindingsCheckSource;
   plausible: FindingsCheckSource;
+  posthog?: FindingsCheckSource; // missing from an API older than the PostHog reader
 };
+
+// Whether any source is set up, so the check reads something
+function anySource(check: FindingsCheck): boolean {
+  return check.sentry.on || check.plausible.on || Boolean(check.posthog?.on);
+}
 
 // A time of day, with the day when it is not today, in the viewer's time zone (or timeZone)
 export function clockTime(value: string | null, now: number = Date.now(), timeZone?: string): string | null {
@@ -287,12 +293,14 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
   const sources: string[] = [];
   if (check.sentry.on) sources.push(`Sentry (${plural(check.sentry.count, 'project')}, errors in the last 24 hours)`);
   if (check.plausible.on) sources.push(`Plausible (${plural(check.plausible.count, 'site')}, this week against the week before; under 50 visitors the week before gives no finding)`);
+  if (check.posthog?.on) sources.push(`PostHog (${plural(check.posthog.count, 'project')}, the app funnel this week against the week before; under 50 page views the week before gives no finding)`);
   if (!check.enabled) return ['The hourly findings check is off (FINDINGS_INGEST=false).'];
-  if (!sources.length) return ['Sentry and Plausible are not set up yet, so nothing is checked.'];
+  if (!sources.length) return ['Sentry, Plausible and PostHog are not set up yet, so nothing is checked.'];
   const last = clockTime(check.last_run, now, timeZone);
   const next = clockTime(check.next_run, now, timeZone);
   const when = last ? ` ${last} (${ago(check.last_run, now)})` : '';
-  const reads = `It reads ${sources.join(' and ')}.`;
+  const listed = sources.length > 1 ? `${sources.slice(0, -1).join(', ')} and ${sources[sources.length - 1]}` : sources[0];
+  const reads = `It reads ${listed}.`;
   // An overdue check comes first, and the last run's result isn't told as if it were current
   if (overdue(check, now)) {
     return [`The check due ${next} has not run, so the scheduler may be stopped.${last ? ` The last one ended${when}.` : ''}`, reads];
@@ -330,7 +338,7 @@ export function checkLines(check: FindingsCheck, now: number = Date.now(), timeZ
 // While a run is going, the warning stays when the run before it failed, was missed or was cut
 // off (previous_result).
 export function checkProblem(check: FindingsCheck | null, now: number = Date.now(), timeZone?: string): string | null {
-  if (!check || !check.enabled || !(check.sentry.on || check.plausible.on)) return null;
+  if (!check || !check.enabled || !anySource(check)) return null;
   if (overdue(check, now)) return checkLines(check, now, timeZone)[0];
   const troubleBefore = check.last_result === 'running' && TROUBLE_BEFORE.includes(check.previous_result ?? '');
   // A skipped run read nothing, so a list shown after it may be out of date too

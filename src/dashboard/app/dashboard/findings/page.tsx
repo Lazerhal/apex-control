@@ -259,7 +259,7 @@ export default function FindingsPage() {
             ) : (
               <>
                 No findings yet.<br />
-                Sentry errors and Plausible traffic become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
+                Sentry errors, Plausible traffic and PostHog&apos;s app funnel become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
               </>
             )
           ) : filtered ? 'No findings match these filters.' : 'No findings to show.'}

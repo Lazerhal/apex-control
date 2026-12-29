@@ -227,6 +227,7 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
             continue
         found.drafts.extend(drafts)
         found.read += 1
+        found.keys.append(project_key)
         if whole:
             found.covered.append((project_key, scope(org, slug)))
     return found

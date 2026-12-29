@@ -21,7 +21,8 @@ PLAUSIBLE_KEY = "p" * 40
 
 def settings(**values) -> Settings:
     base = {"sentry_token": "", "sentry_projects": "", "plausible_url": "", "plausible_key": "",
-            "plausible_sites": "", "apex_timezone": "America/Chicago"}
+            "plausible_sites": "", "posthog_key": "", "posthog_projects": "",
+            "apex_timezone": "America/Chicago"}
     return Settings(**{**base, **values})
 
 
@@ -436,8 +437,8 @@ async def test_unknown_project_key_fails_the_run_but_saves_the_rest(client, sess
     world = World({"geargamedaily": [issue("4001")]})
     counts = await ingest(session, world, **SENTRY_BOTH)
     assert counts["made"] == 1 and counts["unknown_projects"] == ["DCL"]
-    assert counts["errors"] == ["no live project with the key DCL (SENTRY_PROJECTS or "
-                                "PLAUSIBLE_SITES)"]
+    assert counts["errors"] == ["no live project with the key DCL (SENTRY_PROJECTS, "
+                                "PLAUSIBLE_SITES or POSTHOG_PROJECTS)"]
 
 
 async def test_save_with_nothing_to_save(session):
@@ -727,3 +728,4 @@ async def test_check_with_nothing_set_up(client, monkeypatch):
     body = (await client.get("/api/findings/check")).json()
     assert body["enabled"] is False
     assert body["sentry"] == {"on": False, "count": 0} and body["plausible"] == {"on": False, "count": 0}
+    assert body["posthog"] == {"on": False, "count": 0}

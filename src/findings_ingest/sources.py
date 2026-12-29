@@ -55,6 +55,9 @@ class SourceRead:
     # (project key, ref start) of each Sentry project or Plausible site read whole: an open
     # finding there with no draft this run has stopped (store.py marks it quiet)
     covered: list[tuple[str, str]] = field(default_factory=list)
+    # The project key of each project or site read, whole or not: one with no live project is
+    # reported even when it gave no finding (store.py)
+    keys: list[str] = field(default_factory=list)
 
 
 class SourceError(Exception):
@@ -78,7 +81,8 @@ def count(value) -> int | None:
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
-    if isinstance(value, str) and value.isdigit() and len(value) <= 15:
+    # isascii: isdigit() also takes digits like "²" that int() refuses
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 15:
         return int(value)
     return None
 
@@ -91,17 +95,18 @@ def number(value) -> float | None:
 
 async def call_json(client: httpx.AsyncClient, name: str, method: str, url: str, token: str,
                     params: dict | None = None, body: dict | None = None,
-                    statuses: dict[int, str] | None = None):
+                    statuses: dict[int, str] | None = None,
+                    timeout: float = TIMEOUT_SECONDS):
     """One call with the token as a bearer token, and its answer as JSON. Raises SourceError, in
     words that never quote the answer or the token. statuses gives the words for answers the
-    caller knows (Sentry's 404 means the project is wrong)."""
+    caller knows (Sentry's 404 means the project is wrong). timeout is in seconds."""
     try:
         res = await client.request(method, url, params=params, json=body,
-                                   timeout=TIMEOUT_SECONDS,
+                                   timeout=timeout,
                                    headers={"Authorization": f"Bearer {token}",
                                             "Accept": "application/json"})
     except httpx.TimeoutException:
-        raise SourceError(f"{name} did not answer in {TIMEOUT_SECONDS} seconds") from None
+        raise SourceError(f"{name} did not answer in {timeout:g} seconds") from None
     except httpx.HTTPError as e:
         logger.warning("Could not reach %s: %s", name, type(e).__name__)
         raise SourceError(f"Could not reach {name}") from None
