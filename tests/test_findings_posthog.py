@@ -103,6 +103,7 @@ def test_tallies_read_both_weeks_and_missing_events_as_zero():
     # A failed or cut-short answer, and a pair counted twice
     {"results": [], "error": "query failed"}, {"results": [], "hasMore": True},
     {"results": [["now", "$pageview", 1], ["now", "$pageview", 2]]},
+    {"results": [[["now"], "$pageview", 1]]}, {"results": [["now", {"e": 1}, 1]]},
 ])
 def test_tallies_refuse_another_shape(answer):
     with pytest.raises(SourceError):

@@ -111,7 +111,9 @@ def tallies(answer) -> tuple[dict[str, int], dict[str, int]]:
             raise SourceError("PostHog's answer was not in the shape expected")
         week, event, n = row
         # GROUP BY span, event gives each pair once: a second row means another shape
-        if week not in found or event not in EVENTS or (week, event) in seen:
+        # Strings first: a list or dict here can't be looked up, and would raise TypeError
+        if not isinstance(week, str) or not isinstance(event, str) \
+                or week not in found or event not in EVENTS or (week, event) in seen:
             raise SourceError("PostHog's answer was not in the shape expected")
         seen.add((week, event))
         value = count(n)
