@@ -23,8 +23,9 @@ services:
     volumes:
       - ./serve.mjs:/site/serve.mjs:ro
       - ./public:/site/public:ro
-    mem_limit: 128m
-    pids_limit: 30
+    # Room for the server and the healthcheck's second node, under a dozen threads and about 45 MB each
+    mem_limit: 192m
+    pids_limit: 64
     logging:
       driver: json-file
       options:

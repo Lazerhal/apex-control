@@ -197,7 +197,18 @@ def test_head_has_no_body_and_other_methods_are_refused(site):
     assert (status, headers["allow"]) == (405, "GET, HEAD")
 
 
-def test_a_broken_request_is_refused(site):
+def test_a_broken_request_is_refused_with_the_same_headers(site):
     with socket.create_connection(("127.0.0.1", site), timeout=5) as conn:
         conn.sendall(b"NOT HTTP AT ALL\r\n\r\n")
-        assert conn.recv(100).startswith(b"HTTP/1.1 400")
+        reply = b""
+        while chunk := conn.recv(65536):  # the server closes once the whole answer is sent
+            reply += chunk
+    head, body = reply.split(b"\r\n\r\n", 1)
+    lines = head.decode().split("\r\n")
+    assert lines[0] == "HTTP/1.1 400 Bad Request"
+    headers = {k.lower(): v for k, v in (line.split(": ", 1) for line in lines[1:])}
+    assert headers["content-security-policy"].startswith("default-src 'none'; style-src 'self'")
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["x-frame-options"] == "DENY"
+    assert headers["connection"] == "close"
+    assert body == b"Bad request\n" and int(headers["content-length"]) == len(body)

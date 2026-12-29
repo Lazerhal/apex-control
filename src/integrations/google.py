@@ -4,9 +4,10 @@ The login comes from scripts/google_auth.py, which saves it to ~/.config/apex/go
 These helpers only read: no sending, no editing. The Google client libraries are synchronous;
 call them from async code with asyncio.to_thread.
 
-While the Google app is in Testing mode, a login (its refresh token) lasts 7 days; once it is
-published (infra/site/README.md), until it is revoked. A login that has run out or was revoked
-makes every helper raise GoogleAuthError saying to rerun scripts/google_auth.py.
+While the Google app is in Testing mode, a login (its refresh token) lasts 7 days. Publishing it
+(infra/site/README.md) removes that limit, but Google can still end a login, for example after
+six months unused, a password change or a revoke. A login that has run out or was revoked makes
+every helper raise GoogleAuthError saying to rerun scripts/google_auth.py.
 """
 import html
 import os

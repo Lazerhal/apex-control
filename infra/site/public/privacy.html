@@ -65,9 +65,11 @@
         logs.</li>
       <li><strong>Search Console and Google Analytics totals</strong> are saved in APEX's database
         on the owner's computer, so the dashboard can show them. Each site keeps only its latest
-        read, which is replaced about every 6 hours, and a site's totals are deleted when the site
-        is taken off APEX's list. The nightly database backups, kept on the owner's own drive and as
-        an encrypted copy off-site, include these totals.</li>
+        read, which is replaced about every 6 hours. When a site is taken off APEX's list, its
+        totals are deleted at APEX's next read.</li>
+      <li><strong>Backups</strong> of APEX's database, which include these totals, are made each
+        night. Each one is kept for 14 days on the owner's own drive, and for 14 days as an
+        encrypted copy off-site, where the newest 3 are always kept.</li>
       <li><strong>The Google sign-in</strong> (the key that lets APEX read the account) is saved
         in a file on the owner's computer that only his own user account can read. It is never
         printed, logged or sent anywhere but to Google.</li>
@@ -86,7 +88,8 @@
     <p>The owner can remove APEX's access at any time on Google's
       <a href="https://myaccount.google.com/permissions">third-party access page</a>. APEX can
       then no longer read any Google data. Deleting the sign-in file on his computer also stops it.
-      Totals already saved are deleted by taking the sites off APEX's list.</p>
+      Totals already saved are deleted from APEX's database at its next read after the sites are
+      taken off its list, and leave the backups as they age out, as above.</p>
 
     <h2>Changes to this policy</h2>
     <p>If APEX starts reading anything else from Google, or keeps anything for longer, this page

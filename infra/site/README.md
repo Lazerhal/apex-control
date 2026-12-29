@@ -94,7 +94,8 @@ signs in with).
    accounts over its life, which doesn't matter for one.
 
 4. Sign in again at the keyboard. The login from Testing mode still runs out on its own date; the
-   new one lasts until you revoke it:
+   new one has no 7-day limit. Google can still end it in other cases, such as six months without
+   use, a change of your Google password or a revoke, and then Austin says to run this again:
 
    ```sh
    cd ~/repos/apex-control && .venv/bin/python scripts/google_auth.py

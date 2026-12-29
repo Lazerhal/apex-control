@@ -9,7 +9,8 @@ Saves the login to ~/.config/apex/google-token.json, readable by its owner only,
 account and the scopes granted. It never prints a token.
 
 While the Google app is in Testing mode, a login lasts 7 days: then run this script again. Once
-the app is published (infra/site/README.md), a login lasts until it is revoked.
+the app is published (infra/site/README.md), that 7-day limit goes, though Google can still end a
+login, for example after six months unused, a password change, or a revoke.
 """
 import json
 import os
@@ -74,7 +75,8 @@ def main(client_file: Path = CLIENT_FILE, token_file: Path = TOKEN_FILE) -> int:
         print(f"  - {scope}")
     print(f"Saved to {token_file} (readable by you only).")
     print("While the Google app is in Testing mode, this login lasts 7 days: then run "
-          "scripts/google_auth.py again. Once the app is published, it lasts until revoked.")
+          "scripts/google_auth.py again. Once the app is published, there is no 7-day limit "
+          "(Google can still end it, for example after a password change).")
     return 0
 
 

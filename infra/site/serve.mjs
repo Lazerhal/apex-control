@@ -80,8 +80,22 @@ server.requestTimeout = 10_000;
 server.headersTimeout = 5_000;
 server.keepAliveTimeout = 5_000;
 server.maxConnections = 200;
+// A request too broken to parse never reaches the handler above, so its answer is written here,
+// with the same headers. end() closes the connection once it is written; destroy() only where
+// nothing can be written, since it would drop the answer
+const BAD_REQUEST = [
+  "HTTP/1.1 400 Bad Request",
+  ...Object.entries({ ...HEADERS, "Content-Type": "text/plain; charset=utf-8",
+                      "Content-Length": 12, "Cache-Control": "no-store", Connection: "close" })
+    .map(([name, value]) => `${name}: ${value}`),
+  "",
+  "Bad request\n",
+].join("\r\n");
 server.on("clientError", (_error, socket) => {
-  if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-  socket.destroy();
+  if (socket.writable) {
+    socket.end(BAD_REQUEST);
+  } else {
+    socket.destroy();
+  }
 });
 server.listen(PORT, HOST);
