@@ -92,7 +92,7 @@ NOT_SETTINGS = frozenset(("NODE_ENV", "CI", "HOME", "PATH", "PWD", "USER", "SHEL
 SKIPPED = frozenset((".git", "node_modules", "vendor", "dist", "build", ".next", "coverage", "test",
                      "tests", "__tests__", "e2e", "fixtures", "testdata", "cypress"))
 TEST_FILE = re.compile(r"(?:^test_.*|.*_test|.*[.-](?:test|spec|stories)|^conftest)\.\w+$")
-REQUIREMENTS = re.compile(r"requirements(?:[-_.](?!dev|test|lint|doc)\w+)*\.txt")
+NOT_TO_RUN = ("dev", "test", "lint", "doc")  # requirements-dev.txt and the like: tools, not the code's
 PACKAGE = re.compile(r"(?:@[\w.-]+/)?[A-Za-z0-9][\w.-]*")
 # How a project is run and hosted, at the top of the repo or one folder down
 RUN_FILES = frozenset((
@@ -270,7 +270,7 @@ async def read_code(folder: Path, commit: str) -> Code:
         else:
             names = _python_names(text.splitlines())
             code.declared |= names
-            if REQUIREMENTS.fullmatch(name):
+            if not any(word.startswith(NOT_TO_RUN) for word in re.split(r"[-_.]", name)):
                 code.dependencies |= names
     code.env = await _env_names(folder, commit)
     return code

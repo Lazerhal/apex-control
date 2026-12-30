@@ -313,6 +313,13 @@ async def test_a_dependency_that_only_moved_is_not_gone(docs, repo):
     assert await docs.look() == {}
 
 
+async def test_which_requirements_the_code_runs_with(docs, repo):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"requirements-voice.txt": "av\n", "api/requirements.prod.txt": "gunicorn\n",
+                          "requirements_dev.txt": "ruff\n", "requirements-py3-tests.txt": "nox\n"})
+    assert await docs.look() == {TECH: ["new dependencies: av, gunicorn"]}
+
+
 async def test_a_renamed_package_can_be_written_down(docs, repo):
     old = {"dependencies": {"tailwindcss": "3"}}
     repo.commit(ago(40), {"requirements.txt": "psycopg2\n", "package.json": json.dumps(old)})
