@@ -150,8 +150,9 @@ JOBS = (
                     "GROK_REVIEWS_PER_DAY a day. Off when GROK_AUTO_REVIEW is false.",
         trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
         # Only looks and starts: the reviews run in the background, each with its own limit
-        # (REVIEW_LIMIT_SECONDS of grok_auto_review). A few gh calls, 60 seconds each at most
-        run=grok_reviews, timeout_seconds=10 * 60, quiet=True),
+        # (REVIEW_LIMIT_SECONDS of grok_auto_review). Seconds, but it may have to wait for the look
+        # after a review first: each takes at most LOOK_LIMIT_SECONDS
+        run=grok_reviews, timeout_seconds=25 * 60, quiet=True),
     JobSpec(
         id="grok-learn", name="Grok lessons",
         description="Grok reads merged fix PRs and CodeRabbit's points it missed, and proposes "

@@ -489,6 +489,7 @@ def test_the_job_looks_every_5_minutes_and_a_review_may_take_every_step_to_its_l
     from src.scheduler.jobs import JOBS
     job = next(job for job in JOBS if job.id == "grok-review")
     assert job.trigger(timezone.utc).interval == timedelta(minutes=5)
+    assert job.timeout_seconds > 2 * auto.LOOK_LIMIT_SECONDS  # it may first wait for another look
     assert auto.REVIEW_LIMIT_SECONDS >= auto.REVIEW_MOST_SECONDS + gr.COPY_WAIT + 5 * 60
 
 

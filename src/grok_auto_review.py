@@ -139,8 +139,9 @@ def _given_up_lately(at: float) -> list[str]:
 
 async def _look(now) -> list[str]:
     """Starts a review of each PR that needs one, as many as may run at once and within the daily
-    limit. Returns what to say about each repo whose PRs could not be read."""
-    async with _looking:
+    limit. Returns what to say about each repo whose PRs could not be read. Its time limit starts
+    when its turn comes: a look that hangs would keep all others waiting."""
+    async with _looking, asyncio.timeout(LOOK_LIMIT_SECONDS):
         settings = get_settings()
         if not settings.grok_auto_review or settings.grok_reviews_per_day <= 0:
             return []
@@ -218,9 +219,7 @@ async def _review_then_look(pr: dict, allowed: dict[str, Repo], now) -> None:
     finally:
         _running.discard(_seen(pr)[:2])
     try:
-        # There is room for the next one now. No job limits this look, and one that hangs would keep
-        # all others waiting
-        await asyncio.wait_for(_look(now), LOOK_LIMIT_SECONDS)
+        await _look(now)  # there is room for the next one now
     except Exception as e:
         # The job's next run meets the same trouble if it lasts, and reports it
         logger.warning("Grok reviews: the look after %s failed (%s)", _name(pr), type(e).__name__)
