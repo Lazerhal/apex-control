@@ -449,6 +449,7 @@ class ReportResponse(BaseModel):
     intake: ReportIntake
     machine: ReportMachine
     projects: list[ProjectHealth]
+    parked: list[TaskBoardProject]  # left out of all the above but the money totals
 
 class NoteCreate(RequestModel):
     content: str
@@ -629,6 +630,7 @@ class ChangeRequestResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     finished_at: Optional[datetime]
+    hidden_at: Optional[datetime]
 
 class ScoutResearchRequest(RequestModel):
     model_config = ConfigDict(extra="forbid")

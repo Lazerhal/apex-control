@@ -1,6 +1,6 @@
 """/weekly: what happened across APEX in the last days, counted from what APEX already stores.
 
-Each live project with anything in the window gets its counts (tasks finished and added, notes,
+Each live project that isn't parked, with anything in the window gets its counts (tasks finished and added, notes,
 handoffs, Forge change requests opened, merged and failed, new findings), with the titles of the
 tasks finished; then the ideas logged, the approval requests decided, and the model calls with
 their cost. Nothing is written and no model is asked: the weekly review Oracle writes (Stage 5 of
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import (
     ApprovalRequest, ChangeRequest, Handoff, Idea, ModelRun, Note, Project, Recommendation, Task,
+    not_parked,
 )
 from src import approval_rules
 from src.db.session import get_db
@@ -82,22 +83,25 @@ async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
     done_by: dict = {}
     for project_id, task_id, title in done:
         done_by.setdefault(project_id, []).append(WeeklyTask(apex_task_id=task_id, title=title))
+    shown = ChangeRequest.hidden_at.is_(None)  # a hidden request counts nowhere
     counts = {
         "tasks_added": _per_project(await db.execute(count(Task, Task.created_at))),
         "notes": _per_project(await db.execute(count(Note, Note.created_at))),
         "handoffs": _per_project(await db.execute(count(Handoff, Handoff.created_at))),
         "changes_opened": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.created_at))),
+            count(ChangeRequest, ChangeRequest.created_at, shown))),
         "changes_merged": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.finished_at, ChangeRequest.status == "merged"))),
+            count(ChangeRequest, ChangeRequest.finished_at, shown,
+                  ChangeRequest.status == "merged"))),
         "changes_failed": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.finished_at, ChangeRequest.status == "failed"))),
+            count(ChangeRequest, ChangeRequest.finished_at, shown,
+                  ChangeRequest.status == "failed"))),
         "findings_new": _per_project(await db.execute(
             count(Recommendation, func.coalesce(Recommendation.generated_at,
                                                 Recommendation.created_at)))),
     }
     projects = []
-    live = await db.execute(select(Project).where(Project.deleted_at.is_(None))
+    live = await db.execute(select(Project).where(Project.deleted_at.is_(None), not_parked())
                             .order_by(Project.key.nulls_last(), Project.name))
     for project in live.scalars():
         titles = done_by.get(project.id, [])

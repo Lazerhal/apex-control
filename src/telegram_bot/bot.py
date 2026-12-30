@@ -72,6 +72,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
         "/forge status — the last 5 change requests\n"
         "/forge cancel <KEY-n> — cancel a queued or building request\n"
+        "/forge hide <KEY-n> — take a finished request out of the lists (/forge unhide brings it back)\n"
         "/approvals — what is waiting for your yes or no\n"
         "/approve <A-n> [note] — approve a request\n"
         "/reject <A-n> [reason] — reject a request\n"
@@ -376,7 +377,9 @@ FORGE_USAGE = (
     "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude: docs, tests and "
     "small fixes on public repos\n"
     "/forge status — the last 5 change requests\n"
-    "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12"
+    "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12\n"
+    "/forge hide <KEY-n> — take a finished request out of the lists and counts; nothing is "
+    "deleted, and /forge unhide <KEY-n> brings it back"
 )
 CR_KEY_PATTERN = PROJECT_KEY_PATTERN.strip("^$") + r"-\d{1,9}"  # APX-12
 # Status changes Hunter hears about, and how often the bot looks for them
@@ -413,6 +416,8 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await forge_status(update)
     if len(parts) >= 2 and parts[1].lower() == "cancel":
         return await forge_cancel(update, parts[2].strip() if len(parts) == 3 else "")
+    if len(parts) >= 2 and parts[1].lower() in ("hide", "unhide"):
+        return await forge_hide(update, parts[1].lower(), parts[2].strip() if len(parts) == 3 else "")
     lite = len(parts) >= 2 and parts[1].lower() == "lite"
     if lite:
         parts = [parts[0], *(parts[2].split(maxsplit=1) if len(parts) == 3 else [])]
@@ -488,6 +493,24 @@ async def forge_cancel(update: Update, argument: str):
         await message.reply_text(f"Could not cancel {key}: {_detail(res)}".strip())
     else:
         await message.reply_text(f"Could not cancel {key} ({res.status_code}): {_detail(res)}".strip())
+
+
+async def forge_hide(update: Update, word: str, argument: str):
+    """/forge hide <KEY-n> and /forge unhide <KEY-n>: the API checks that the request is over.
+    Either is safe to send again, so an edited message is acted on too."""
+    message = update.effective_message
+    key = argument.upper()
+    if not re.fullmatch(CR_KEY_PATTERN, key):
+        await message.reply_text(f"Say which request to {word}, like APX-12.\n\n{FORGE_USAGE}")
+        return
+    try:
+        await api_json("POST", f"/api/change-requests/{key}/{word}", f"{word} {key}", check_first="")
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(
+        f"{key} is hidden from the lists and counts. /forge unhide {key} brings it back."
+        if word == "hide" else f"{key} is back in the lists and counts.")
 
 
 async def forge_status(update: Update):
@@ -1736,6 +1759,7 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 findings = await api_json("GET", "/api/findings", "fetch the findings",
                                           params={"include_closed": "true",
+                                                  "include_parked": "true",
                                                   "limit": FINDINGS_SEARCHED})
                 if len(findings) >= FINDINGS_SEARCHED:
                     raise ApiProblem(f"There are {FINDINGS_SEARCHED}+ findings, so a short ref may "
@@ -2574,14 +2598,15 @@ async def brief_google_lines(now: datetime) -> list[str]:
 
 
 async def brief_apex_lines() -> list[str]:
-    """Open tasks and ideas, and each project's documents score."""
+    """Open tasks and ideas, and the documents score of each project that isn't parked."""
     try:
         summary = await api_json("GET", "/api/dashboard/summary", "fetch the summary")
         projects = await api_json("GET", "/api/projects", "fetch the projects")
         lines = [f"Tasks: {summary['tasks']['open']} open, "
                  f"{summary['tasks']['critical']} critical. Ideas: {summary['ideas']['new']} new"]
         scores = [f"{p['key']} {p['completeness_score']}"
-                  for p in sorted((p for p in projects if p["key"]), key=lambda p: p["key"])]
+                  for p in sorted((p for p in projects if p["key"] and p.get("stage") != "parked"),
+                                  key=lambda p: p["key"])]
     except ApiProblem as e:
         return [str(e)]
     except Exception as e:  # an answer in another shape: the rest of the brief still goes
@@ -2596,7 +2621,8 @@ BRIEF_AUTOMATIC_SHOWN = 10
 
 
 async def brief_automatic_lines(now: datetime) -> list[str]:
-    """What APEX did on its own (L4) in the last day, with how to undo it where it can be."""
+    """What APEX did on its own (L4) in the last day, with how to undo it where it can be. A parked
+    project's too, on purpose: Hunter hears of everything done without his yes."""
     since = (now - timedelta(days=1)).astimezone(timezone.utc).isoformat()
     try:
         done = await api_json("GET", "/api/approvals", "fetch the automatic actions",
@@ -2626,7 +2652,8 @@ async def brief_automatic_lines(now: datetime) -> list[str]:
 
 # ── The brief across projects: what needs attention, Forge's work and open pull requests ──
 # Each part reads stored data through the API's own lists, and a part that can't be read is one
-# line: the rest of the brief still comes
+# line: the rest of the brief still comes. A parked project is in none of them; only its approval
+# requests still count, since each waits for a yes or no
 
 BRIEF_FORGE_SHOWN = 8
 BRIEF_PRS_SHOWN = 5   # per project
@@ -2673,7 +2700,8 @@ async def brief_attention_lines(now: datetime) -> list[str]:
         return lines
 
     async def github():
-        body = await api_json("GET", "/api/integrations", "fetch the GitHub status")
+        body = await api_json("GET", "/api/integrations", "fetch the GitHub status",
+                              params={"include_parked": "false"})
         lines = []
         for item in body["projects"]:
             key, gh = item["project"]["key"] or item["project"]["name"], item["github"]
@@ -2712,7 +2740,7 @@ async def brief_forge_lines(now: datetime) -> list[str]:
         since = now.astimezone(timezone.utc) - timedelta(days=1)
         shown, full = [], False
         for status in (*FORGE_OPEN, *FORGE_ENDED):
-            params = {"status": status, "limit": FORGE_PAGE}
+            params = {"status": status, "limit": FORGE_PAGE, "include_parked": "false"}
             if status in FORGE_ENDED:  # the API filters: a request asked long ago still counts
                 params["ended_since"] = since.isoformat()
             found = await api_json("GET", "/api/change-requests", "fetch Forge's requests",
@@ -2740,7 +2768,8 @@ async def brief_forge_lines(now: datetime) -> list[str]:
 async def brief_pr_lines(now: datetime) -> list[str]:
     """Open pull requests in each project's repo, as Sentinel's GitHub ingestor last read them."""
     async def read():
-        body = await api_json("GET", "/api/integrations", "fetch the pull requests")
+        body = await api_json("GET", "/api/integrations", "fetch the pull requests",
+                              params={"include_parked": "false"})
         lines = []
         for item in body["projects"]:
             gh, prs = item["github"], item["github"].get("open_prs") or []

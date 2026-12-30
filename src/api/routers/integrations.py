@@ -17,7 +17,9 @@ from src.api.schemas import (
     IntegrationProject, IntegrationProjectRef, IntegrationService, IntegrationsResponse,
     ServiceIngestInfo)
 from src.config import get_settings
-from src.db.models import IncomeRecord, IncomeSource, Project, RepoActivity, Service, ServiceRead
+from src.db.models import (
+    IncomeRecord, IncomeSource, Project, RepoActivity, Service, ServiceRead, not_parked,
+)
 from src.db.session import get_db
 from src.github_ingest import CI_STATES, COMMITS_PAGE, INTERVAL_MINUTES, STALE_AFTER, repo_name
 from src.service_ingest import run as service_ingest
@@ -233,11 +235,13 @@ async def all_feeds(db: AsyncSession, projects: list[Project], now: datetime) ->
 
 
 @router.get("", response_model=IntegrationsResponse)
-async def list_integrations(db: AsyncSession = Depends(get_db)):
-    """Every live project, by key (projects without one last), with its services and GitHub."""
+async def list_integrations(include_parked: bool = True, db: AsyncSession = Depends(get_db)):
+    """Every live project, by key (projects without one last), with its services and GitHub.
+    Parked ones too, unless `include_parked` is false (the morning brief)."""
     now = datetime.now(timezone.utc)
+    live = select(Project).where(Project.deleted_at.is_(None))
     projects = (await db.execute(
-        select(Project).where(Project.deleted_at.is_(None))
+        (live if include_parked else live.where(not_parked()))
         .order_by(Project.key.is_(None), Project.key, Project.name, Project.id))).scalars().all()
     ids = [p.id for p in projects]
     rows = {r.project_id: r for r in (await db.execute(
