@@ -926,12 +926,16 @@ class CostProjectRow(BaseModel):
     project: CostProjectRef
     stage: str
     monthly_cost_usd: float      # the estimate in the project's costs section
-    monthly_revenue_usd: float   # the estimate in its docs; what came in is income below
+    # In its docs: the last 30 days' net income where Ledger reads it (src/ledger/totals.py),
+    # otherwise an estimate. What came in over the window is income below
+    monthly_revenue_usd: float
     income: IncomeFigures        # read from Stripe and Gumroad, in the window
     cost_efficiency_flag: str
     items_monthly_usd: float     # its cost items with a fixed price, per month
     per_use_items: int           # its cost items priced by use, which have no monthly figure
     model_paid_usd: float        # paid model calls in the window
+    # Its own API key's cost isn't all read yet (or not at all): model_paid_usd is what is known
+    model_paid_incomplete: bool
     model_plan_usd: float        # runs on a plan or login of its own, at list price: not paid
 
 class CostItemRow(BaseModel):
@@ -972,6 +976,7 @@ class CostTotals(BaseModel):
     items_monthly_usd: float
     revenue_monthly_usd: float
     model_paid_usd: float
+    model_paid_incomplete: bool   # some project's is
     model_plan_usd: float
     shared_model_paid_usd: float  # paid model calls that belong to no project
     income: IncomeFigures         # every project's and the shared income, in the window

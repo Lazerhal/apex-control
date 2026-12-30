@@ -110,6 +110,7 @@ describe('projects', () => {
     assert.equal(costs.hasNoCosts(row('A')), true);
     assert.equal(costs.hasNoCosts(row('A', { per_use_items: 1 })), false);
     assert.equal(costs.hasNoCosts(row('A', { model_plan_usd: 0.5 })), false);
+    assert.equal(costs.hasNoCosts(row('A', { model_paid_incomplete: true })), false);
     assert.equal(costs.hasNoCosts(row('A', { income: { ...noIncome(), sales: 1, sales_usd: 5, net_usd: 4.5 } })), false);
   });
   test('offers each project once, in order', () => {
@@ -192,6 +193,15 @@ describe('income sources', () => {
     assert.equal(costs.ago(null, now), 'never');
     assert.equal(costs.ago('2026-12-23T09:59:40Z', now), 'just now');
     assert.equal(costs.ago('2026-12-20T10:00:00Z', now), '3 d ago');
+  });
+});
+
+describe('incompleteNote', () => {
+  test('names the projects whose model spend is not all read', () => {
+    assert.equal(costs.incompleteNote([row('APX', { model_paid_incomplete: false })]), null);
+    const note = costs.incompleteNote([row('GGD', { model_paid_incomplete: true }),
+      row('DCL', { model_paid_incomplete: true }), row('APX', { model_paid_incomplete: false })]);
+    assert.match(note, /^Not all read yet for DCL, GGD:/);
   });
 });
 
