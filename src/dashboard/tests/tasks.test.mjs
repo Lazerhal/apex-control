@@ -138,6 +138,13 @@ describe('options and query', () => {
     assert.equal(tasks.taskQuery({ project: 'all', priority: 'all' }), '');
     assert.equal(tasks.taskQuery({ project: null }), '');
   });
+  test('parked projects are asked for only when wanted, and marked among the choices', () => {
+    assert.equal(tasks.taskQuery({ includeParked: true, limit: 50 }), '?include_parked=true&limit=50');
+    assert.equal(tasks.taskQuery({ includeParked: false }), '');
+    assert.deepEqual(tasks.projectChoices([
+      { key: 'BAT', apex_id: 'GOV-001', stage: 'parked' }, { key: 'APX', apex_id: 'INFRA-001', stage: 'live' },
+    ]), [{ label: 'APX', key: 'APX' }, { label: 'BAT', key: 'BAT', parked: true }]);
+  });
   test('project choices come from the projects list, keyed where a key exists', () => {
     const choices = tasks.projectChoices([
       { key: 'GGD', apex_id: 'CONT-001' },

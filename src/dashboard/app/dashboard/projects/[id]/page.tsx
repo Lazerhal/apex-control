@@ -7,7 +7,9 @@ type Task = { id: string; apex_task_id: string; title: string; priority: string;
 type Note = { id: string; content: string; source: string; created_at: string; };
 
 const PRIORITY_COLORS: Record<string, string> = { critical: '#EF4444', high: '#F59E0B', medium: '#3B82F6', low: '#6B7280', backlog: '#4B5563' };
-const STAGE_COLORS: Record<string, string> = { live: '#10B981', 'active-development': '#3B82F6', planning: '#F59E0B', idea: '#8B5CF6', paused: '#6B7280', retired: '#4B5563' };
+const STAGE_COLORS: Record<string, string> = { live: '#10B981', 'active-development': '#3B82F6', planning: '#F59E0B', idea: '#8B5CF6', paused: '#6B7280', parked: '#94A3B8', retired: '#4B5563' };
+// The same stages as ProjectStage in src/db/models.py
+const STAGES = ['idea', 'planning', 'active-development', 'live', 'paused', 'parked', 'retired'];
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -29,6 +31,7 @@ export default function ProjectDetailPage() {
   const [newNote, setNewNote] = useState('');
   const [newTask, setNewTask] = useState('');
   const [saving, setSaving] = useState(false);
+  const [stageError, setStageError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!id) return;
@@ -63,6 +66,18 @@ export default function ProjectDetailPage() {
     } catch(e) { console.error(e); } finally { setSaving(false); }
   };
 
+  const setStage = async (stage: string) => {
+    if (!id) return;
+    setSaving(true);
+    setStageError(null);
+    try {
+      setProject(await apiFetch(`/api/projects/${id}`, { method: 'PATCH', body: JSON.stringify({ stage }) }));
+    } catch(e) {
+      console.error(e);
+      setStageError(`Could not change the stage to ${stage}.`);
+    } finally { setSaving(false); }
+  };
+
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
   if (!project) return <div style={{ color: 'var(--text-muted)' }}>Project not found</div>;
 
@@ -84,10 +99,26 @@ export default function ProjectDetailPage() {
             <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>{project.name}</h1>
             <div style={{ fontSize: '12px', fontFamily: 'var(--mono)', color: 'var(--text-muted)' }}>{project.apex_id}</div>
           </div>
-          <span style={{ fontSize: '12px', padding: '4px 12px', borderRadius: '20px', border: `1px solid ${stageColor}40`, color: stageColor, background: `${stageColor}15`, fontWeight: '600' }}>
-            {project.stage}
-          </span>
+          <select
+            value={project.stage}
+            onChange={e => setStage(e.target.value)}
+            disabled={saving}
+            aria-label="Stage"
+            title="Change the stage"
+            style={{ fontSize: '12px', padding: '4px 12px', borderRadius: '20px', border: `1px solid ${stageColor}40`, color: stageColor, background: `${stageColor}15`, fontWeight: '600', cursor: 'pointer' }}
+          >
+            {(STAGES.includes(project.stage) ? STAGES : [project.stage, ...STAGES]).map(s => (
+              <option key={s} value={s} style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}>{s}</option>
+            ))}
+          </select>
         </div>
+
+        {stageError && <p role="alert" style={{ fontSize: '13px', color: '#EF4444', margin: '0 0 16px' }}>{stageError}</p>}
+        {project.stage === 'parked' && (
+          <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: '0 0 16px' }}>
+            Parked: its tasks and findings stay out of the Tasks, Findings and Reports pages, the counts and the morning brief. Nothing is deleted; pick another stage to bring them back.
+          </p>
+        )}
 
         {project.status_note && (
           <p style={{ fontSize: '14px', color: 'var(--text-secondary)', margin: '0 0 16px', lineHeight: '1.6' }}>{project.status_note}</p>

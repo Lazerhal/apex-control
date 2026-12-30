@@ -18,6 +18,7 @@ export type ChangeRequest = {
   created_at: string;
   updated_at: string;
   finished_at: string | null;
+  hidden_at: string | null; // when it was taken out of the lists and counts; null: shown
 };
 
 // The same statuses as src/forge_rules.py, in the order a request moves through them
@@ -71,6 +72,11 @@ export function statusGroup(status: string): StatusGroup {
 // An unknown status offers no Cancel: the API would decide, and the page cannot say what it means
 export function canCancel(cr: Pick<ChangeRequest, 'status'>): boolean {
   return (['review', 'merge', 'active'] as const).some(g => GROUP_STATUSES[g].includes(cr.status));
+}
+
+// Only a request that is over may be hidden: one still under way always shows
+export function canHide(cr: Pick<ChangeRequest, 'status' | 'hidden_at'>): boolean {
+  return !cr.hidden_at && statusGroup(cr.status) === 'finished';
 }
 
 // The PR link to show, only when it is an https link to GitHub: the API takes any text here,
@@ -135,9 +141,11 @@ export type RequestCounts = {
   failed: number;
 };
 
-export function countRequests(requests: Pick<ChangeRequest, 'status'>[]): RequestCounts {
-  const counts: RequestCounts = { total: requests.length, review: 0, merge: 0, active: 0, finished: 0, failed: 0 };
-  for (const cr of requests) {
+// Hidden requests are never counted, also while the page shows them
+export function countRequests(requests: Pick<ChangeRequest, 'status' | 'hidden_at'>[]): RequestCounts {
+  const visible = requests.filter(cr => !cr.hidden_at);
+  const counts: RequestCounts = { total: visible.length, review: 0, merge: 0, active: 0, finished: 0, failed: 0 };
+  for (const cr of visible) {
     counts[statusGroup(cr.status)] += 1;
     if (cr.status === 'failed') counts.failed += 1;
   }
@@ -167,8 +175,9 @@ export function ago(iso: string, now: number = Date.now()): string {
 }
 
 // The query string for GET /api/change-requests
-export function requestQuery(params: { limit?: number }): string {
+export function requestQuery(params: { limit?: number; includeHidden?: boolean }): string {
   const q = new URLSearchParams();
+  if (params.includeHidden) q.set('include_hidden', 'true');
   if (params.limit) q.set('limit', String(params.limit));
   const s = q.toString();
   return s ? `?${s}` : '';
@@ -191,4 +200,15 @@ export function cancelError(key: string, status: number | null): string {
   if (status === 409) return `${key} changed before it could be cancelled. Check the list and try again.`;
   if (status === 404) return `${key} no longer exists.`;
   return `Could not cancel ${key}.`;
+}
+
+// The path to hide a request, or to show it again. By id, like cancelPath
+export function hidePath(cr: Pick<ChangeRequest, 'id'>, hide: boolean): string {
+  return `/api/change-requests/${encodeURIComponent(cr.id)}/${hide ? 'hide' : 'unhide'}`;
+}
+
+export function hideError(key: string, hide: boolean, status: number | null): string {
+  if (status === 409) return `${key} is under way again, so it stays on the list.`;
+  if (status === 404) return `${key} no longer exists.`;
+  return `Could not ${hide ? 'hide' : 'unhide'} ${key}.`;
 }

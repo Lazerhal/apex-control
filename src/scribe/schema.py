@@ -14,14 +14,16 @@ SCHEMA_FILE = Path(__file__).with_name("APEX_MARKDOWN_SCHEMA.md")
 SCHEMA_VERSION = "1.0"
 
 # How far along a stage is. A paused or retired project was being worked on, and keeps the documents
-# for that, but nothing runs that would need the ones for "live"
-STAGE_RANK = {"idea": 0, "planning": 1, "active-development": 2, "live": 3, "paused": 2, "retired": 2}
+# for that, but nothing runs that would need the ones for "live". A parked one may have been set
+# aside at any point, so it is asked for no more than one in planning
+STAGE_RANK = {"idea": 0, "planning": 1, "active-development": 2, "live": 3, "paused": 2,
+              "parked": 1, "retired": 2}
 
 # APEX writes these itself, so nobody can leave them out
 MANAGED = {"recommendations", "doc-sync-status"}
 
 # In APEX's database, but not in the schema's list
-EXTRA_VALUES = {("task-backlog", "type"): ("security",)}
+EXTRA_VALUES = {("task-backlog", "type"): ("security",), ("project-identity", "stage"): ("parked",)}
 
 PATTERNS = {"apex_id": r"APEX-[A-Z]+-\d{6}-[0-9A-Z]{3,4}"}
 
