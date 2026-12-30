@@ -137,9 +137,10 @@ def summarize(spend: list[DaySpend], refreshed: str | None, start: date, until: 
     span = (f"last {days} day{'s' if days != 1 else ''}" if until >= end
             else f"{days} day{'s' if days != 1 else ''} to {last:%b} {last.day}")
     facts = [Fact(label=span[0].upper() + span[1:],
-                  value=f"{_money(total)} from {requests:,} request{'s' if requests != 1 else ''}"),
-             Fact(label="Last 7 days" if until >= end else f"7 days to {last:%b} {last.day}",
-                  value=_money(last_7))]
+                  value=f"{_money(total)} from {requests:,} request{'s' if requests != 1 else ''}")]
+    if days >= 7:  # with fewer days held, the fact above says all there is
+        facts.append(Fact(label="Last 7 days" if until >= end
+                          else f"7 days to {last:%b} {last.day}", value=_money(last_7)))
     by_model: dict[str, Decimal] = {}
     for s in spend:
         by_model[s.model] = by_model.get(s.model, Decimal(0)) + s.amount_usd
@@ -170,19 +171,23 @@ async def _report(client: httpx.AsyncClient, headers: dict, target: str, start: 
     for _ in range(MAX_PAGES):
         params = base + ([("page", page)] if page else [])
         answer = await request_json(client, NAME, "GET", URL, headers, params=params)
-        if not isinstance(answer, dict) or not isinstance(answer.get("data"), list):
+        # has_more has to say yes or no: an answer without it may be half a report, which would
+        # replace whole days
+        if not isinstance(answer, dict) or not isinstance(answer.get("data"), list) \
+                or not isinstance(answer.get("has_more"), bool):
             raise IngestError(f"{NAME}'s answer was not readable")
         rows.extend(answer["data"])
         page_refreshed = iso(answer.get("data_refreshed_at"))
-        if answer["data"] and page_refreshed is None:
-            # Each page vouches for its own rows: another page's date says nothing about these
+        if page_refreshed is None and (answer["data"] or answer["has_more"] or page):
+            # Each page vouches for its own rows: another page's date says nothing about these.
+            # Only a whole answer of one empty page may come without one (nothing to vouch for)
             raise IngestError(f"{NAME} sent costs without saying how complete they are")
         # The earliest any page gives: if the date moved on while paging, an earlier page's
         # partial day must not be taken for complete
         if page_refreshed and (refreshed is None or datetime.fromisoformat(page_refreshed)
                                < datetime.fromisoformat(refreshed)):
             refreshed = page_refreshed
-        if answer.get("has_more") is not True:
+        if not answer["has_more"]:
             return rows, refreshed
         page = answer.get("next_page")
         if not isinstance(page, str) or not page:
@@ -270,6 +275,13 @@ async def read(client: httpx.AsyncClient, admin_key: str, target: str, now: date
         result.health = "warn"
         notes.append(f"Anthropic didn't vouch for some days after {until.isoformat()}, so the "
                      "figures stop there; those days are read again next time.")
+    if covers[0][0] > start:
+        # The stored history can't move on past days nobody vouched for: the next read starts at
+        # the same day again
+        result.health = "warn"
+        notes.append(f"Anthropic didn't vouch for the days from {start.isoformat()} to "
+                     f"{(covers[0][0] - timedelta(days=1)).isoformat()}: they are read again "
+                     "next time, and Ledger waits for them.")
     result.note = " ".join(notes) or None
     result.spend, result.spend_replaces, result.spend_covers = spend, replaces, covers
     result.spend_start = start

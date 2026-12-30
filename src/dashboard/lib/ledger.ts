@@ -339,6 +339,16 @@ export function vendorPath(id?: string, key?: string): string {
   return key ? `${base}/projects/${encodeURIComponent(key)}` : base;
 }
 
+// Where "Use Ledger's figure" saves for a gap that says a project's docs and Ledger differ about
+// a vendor's cost; null for every other gap
+export function docsFixPath(data: Ledger, gap: LedgerGap): string | null {
+  const project = gap.project;
+  if (gap.field !== 'docs' || !gap.vendor_id || !project?.key) return null;
+  const row = data.projects.find(p => p.project.id === project.id);
+  const differs = row?.dependencies.some(d => d.vendor_id === gap.vendor_id && d.docs_differ);
+  return differs ? `${vendorPath(gap.vendor_id, project.key)}/docs` : null;
+}
+
 // A save error after some of the edit's calls went through says so: the list below is then
 // what is saved, and the form still holds the rest
 export function partlySaved(message: string, landed: number): string {

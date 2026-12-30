@@ -190,12 +190,14 @@ def costs_text(body: dict) -> str:
         # As the Costs page's hasIncome: anything that came in or went back, in any currency
         has_income = any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd",
                                              "net_usd", "other_currency", "partly_refunded"))
-        if not (month or row["model_paid_usd"] or has_income):
+        incomplete = row.get("model_paid_incomplete")
+        if not (month or row["model_paid_usd"] or incomplete or has_income):
             continue
         label = row["project"]["key"] or row["project"]["apex_id"]
         parts = [f"costs {dollars(month)}/mo"]
-        if row["model_paid_usd"]:
-            parts.append(f"models {dollars(row['model_paid_usd'])}")
+        if row["model_paid_usd"] or incomplete:
+            parts.append(f"models {dollars(row['model_paid_usd'])}"
+                         + (" so far (not all read yet)" if incomplete else ""))
         if any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd", "net_usd")):
             parts.append(f"income {dollars(income['net_usd'])} net")
         if income["refunds_usd"]:
@@ -207,7 +209,8 @@ def costs_text(body: dict) -> str:
     totals = body["totals"]
     income = totals["income"]
     lines.append(f"\nCosts: {dollars(total_month)}/mo ({dollars(total_month * 12)}/yr)")
-    lines.append(f"Paid to models: {dollars(totals['model_paid_usd'])}")
+    lines.append(f"Paid to models: {dollars(totals['model_paid_usd'])}"
+                 + (" so far (not all read yet)" if totals.get("model_paid_incomplete") else ""))
     lines.append(f"Income: {dollars(income['sales_usd'])} from {income['sales']} "
                  f"{'sale' if income['sales'] == 1 else 'sales'}, "
                  f"refunds and disputes {dollars(income['refunds_usd'])}, "
