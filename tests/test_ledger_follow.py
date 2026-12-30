@@ -144,6 +144,26 @@ async def test_a_name_taken_is_still_refused_with_docs_lines(client, db):
     assert (await service(db, "Claude Pro"))[0] == 20
 
 
+async def test_several_lines_that_agree_never_each_take_the_whole_figure(client, db):
+    ggd, dcl = await new_project(client, "GGD"), await new_project(client, "DCL")
+    await add_service(db, ggd, "PostHog analytics", 0, tier="Free")
+    await add_service(db, ggd, "PostHog replay", 0, tier="Free")
+    await add_service(db, dcl, "PostHog", 0, tier="Free")  # on its own, with its cost item
+    await add_item(db, dcl, "PostHog", "free", 0)
+    posthog = await add_vendor(client, "GGD", "DCL", name="PostHog", plan="Free", billing="free",
+                               amount_usd=None)
+    await patch(client, posthog, plan="Paid", billing="fixed-monthly", amount_usd=20)
+    assert await service(db, "PostHog analytics") == (0, "Paid")
+    assert await service(db, "PostHog replay") == (0, "Paid")
+    assert await service(db, "PostHog") == (10, "Paid")
+    assert float(await db.fetchval("select amount_usd from cost_items")) == 10
+    # Ledger's own figure is right, and it lists the difference
+    assert (await shown(client, "GGD"))[0] == 10
+    ledger = (await client.get("/api/ledger")).json()
+    differ = {p["project"]["key"]: p["dependencies"][0]["docs_differ"] for p in ledger["projects"]}
+    assert differ == {"GGD": True, "DCL": False}
+
+
 async def names(db, table):
     return {r["name"] for r in await db.fetch(f"select name from {table}")}
 
@@ -334,6 +354,50 @@ async def test_every_account_of_a_project_has_to_be_read(client, db):
     await income_read(db, source="gumroad", account="gumroad")
     await write_totals()
     assert (await shown(client, "VLF"))[1] == 8.0  # 5.00 + 3.00
+
+
+async def test_an_account_set_but_never_read_holds_the_revenue(client, db, monkeypatch):
+    """VLF sells on Gumroad too, and Gumroad's first read hasn't worked yet: Stripe's income alone
+    isn't its revenue."""
+    from src.config import get_settings
+    from src.ledger.totals import write_totals
+    vlf = await new_project(client, "VLF", monthly_revenue_usd=8)
+    dcl = await new_project(client, "DCL", monthly_revenue_usd=8)
+    await add_income(db, vlf, "txn_1", 500, account="VLF")
+    await add_income(db, dcl, "txn_2", 600)
+    await income_read(db, account="VLF")
+    await income_read(db)
+    monkeypatch.setattr(get_settings(), "ledger_gumroad_token", "set")
+    monkeypatch.setattr(get_settings(), "ledger_gumroad_products", "abc=VLF,def=GONE")
+    await write_totals()
+    assert (await shown(client, "VLF"))[1] == 8 and (await shown(client, "DCL"))[1] == 6
+    # Read whole with no sale there: nothing is missing
+    await income_read(db, source="gumroad", account="gumroad")
+    await write_totals()
+    assert (await shown(client, "VLF"))[1] == 5
+
+
+async def test_an_income_read_saved_meanwhile_waits_for_the_next_run(client, db, monkeypatch):
+    """The income sync commits between the job's own reads: the old figure must not be written as
+    if it held what the sync just read."""
+    from src.ledger import totals
+    dcl = await new_project(client, "DCL", monthly_revenue_usd=8)
+    await add_income(db, dcl, "txn_1", 500)
+    await income_read(db, through="3 days")
+    load = totals.load_register
+
+    async def load_then_sync(*args):
+        register = await load(*args)
+        await add_income(db, dcl, "txn_2", 300)
+        await income_read(db)
+        return register
+
+    monkeypatch.setattr(totals, "load_register", load_then_sync)
+    assert (await totals.write_totals()).changed == []
+    monkeypatch.setattr(totals, "load_register", load)
+    await db.execute("update projects set monthly_revenue_usd = 1")
+    await totals.write_totals()
+    assert (await shown(client, "DCL"))[1] == 8
 
 
 async def test_an_account_no_longer_read_stops_holding_the_revenue(client, db, monkeypatch):
