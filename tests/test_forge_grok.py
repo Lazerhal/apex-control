@@ -333,7 +333,7 @@ def test_a_missing_or_broken_login(lane, tmp_path):
     ({"config": {}}, None), ({"config": None}, None), (None, None), ([], None),
     (billing("12"), None), (billing(True), None), (billing(-1), None)])
 def test_reading_the_allowance(answer, expected):
-    found = grok.read_billing(answer)
+    found = grok.read_usage(answer)
     assert (found and found.used) == expected
 
 

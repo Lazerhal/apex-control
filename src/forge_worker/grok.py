@@ -208,7 +208,7 @@ class Allowance:
         return f"{self.used:g}% used" + (f", new on {ends:%b} {ends.day}" if ends else "")
 
 
-def read_billing(answer) -> Allowance | None:
+def read_usage(answer) -> Allowance | None:
     """The allowance in Grok's answer to x.ai/billing, or None if it does not say."""
     answer = answer.get("result", answer) if isinstance(answer, dict) else {}
     config = answer.get("config") if isinstance(answer, dict) else None
@@ -241,8 +241,8 @@ async def read_allowance(grok: str, lasts: float = 0) -> Allowance | None:
         try:
             await asyncio.wait_for(_ask(proc, 1, "initialize", {
                 "protocolVersion": 1, "clientCapabilities": {}}), ALLOWANCE_SECONDS)
-            found = read_billing(await asyncio.wait_for(_ask(proc, 2, "_x.ai/billing", {}),
-                                                        ALLOWANCE_SECONDS))
+            found = read_usage(await asyncio.wait_for(_ask(proc, 2, "_x.ai/billing", {}),
+                                                      ALLOWANCE_SECONDS))
         except (TimeoutError, OSError, ValueError):
             found = None
         try:
