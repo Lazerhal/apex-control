@@ -159,6 +159,15 @@ def test_deploy_files(path, is_one):
     assert bool(BY_SLUG["deploy"].files.search(path.lower())) is is_one
 
 
+@pytest.mark.parametrize("path, is_one", [
+    ("prompts/review.md", True), ("lib/Prompt/a/b.txt", True), ("ai/system-prompt.md", True),
+    ("ai/summary.prompt", True), ("src/prompts/index.ts", False), ("docs/promptness.md", False),
+    ("README.md", False),
+])
+def test_prompts_kept_as_text(path, is_one):
+    assert bool(BY_SLUG["prompts"].files.search(path.lower())) is is_one
+
+
 @pytest.mark.parametrize("given, path", [
     ("src/x.py", "src/x.py"), (" ./src\\x/ ", "src/x"), ("a//b", "a/b"), ("https://x.y/z", None),
     ("../x", None), ("a/../b", None), ("", None), (None, None), ("/", None), ("C:\\x", None),
@@ -399,8 +408,9 @@ async def test_what_others_keep_with_the_project_stays(client, db, repo):
     await check.check_all(save=True, today=TODAY)
     assert json.loads(await db.fetchval("select metadata->'docs' from projects")) == {"a": 1}
     assert await db.fetchval("select updated_at from projects") == changed
-    for nothing in ("null", "'null'::jsonb"):
+    for nothing in ("null", "'null'::jsonb", "'[1]'::jsonb", "'\"x\"'::jsonb"):
         await db.execute(f"update projects set metadata = {nothing}")
+        assert (await page(client))[1] == []
         await check.check_all(save=True, today=TODAY)
         assert (await kept(db))["commit"]
 

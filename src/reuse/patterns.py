@@ -112,6 +112,9 @@ PATTERNS = (
                     "model and falls back to another.",
         source=("APX", "src/grok_review.py"),
         names="prompts?",
+        # Kept as text of their own, which is not read
+        files=_any(r"(?:^|/)prompts?/(?:.+/)?[^/]+\.(?:md|mdx|txt|j2|jinja2?)$",
+                   r"(?:^|[/._-])prompts?\.(?:md|mdx|txt|j2|jinja2?)$", r"\.prompt(?:y|\.ya?ml)?$"),
         signs=(_any(r"\brole[\"']?\s?[:=]\s?[\"']system[\"']", r"\bsystem_?prompt\b"),
                _any(r"\byou are (?:an? |the |reviewing |[a-z]+, an? )"),
                _any(r"prompt\s?=\s?f?[\"'`]"),

@@ -85,7 +85,7 @@ def _text(value) -> str | None:
 def memory_of(project: Project) -> Memory:
     """What the last check kept, without anything in it that isn't as this file writes it: the page
     must not stop at a value someone changed by hand."""
-    kept = (project.metadata_ or {}).get(KEY)
+    kept = project.metadata_.get(KEY) if isinstance(project.metadata_, dict) else None
     if not isinstance(kept, dict):
         return Memory()
     memory = Memory(commit=_text(kept.get("commit")), day=_text(kept.get("day")),
