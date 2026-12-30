@@ -164,6 +164,7 @@ async def test_without_a_login_nothing_is_shown(anon):
     ("Stay on v1.2 of it", "Stay on v1.2 of it"), ("Use tools, e.g. ruff, in CI", "Use tools, e.g. ruff, in CI"),
     ("Limit backups to approx. 15 GB. It fits", "Limit backups to approx. 15 GB"),
     ("Move to the U.S. East region vs. Ohio. Closer", "Move to the U.S. East region vs. Ohio"),
+    ("Yes. Backups go to Drive. It is free", "Yes. Backups go to Drive"),
     ("two\nlines", "two lines"), ("word " * 40, ("word " * 24).strip() + "…"), ("x" * 300, "x" * 120 + "…")])
 def test_titles(decision, title):
     assert journal.title_from(decision) == title
@@ -329,6 +330,8 @@ async def test_a_long_list_in_telegram_is_cut(bot, apx, log):  # noqa: F811
     ("show me the decisions for apx", Understood(RUN, "/decide APX")),
     ("log a decision for APX: use SQLite because it is quick",
      Understood(ASK, "/decide APX use SQLite because it is quick")),
+    ("new decision for APX: use SQLite because it is quick",
+     Understood(ASK, "/decide APX use SQLite because it is quick")),
     ("we decided on APX to use SQLite because it is quick.",
      Understood(ASK, "/decide APX use SQLite because it is quick"))])
 def test_decisions_in_plain_words(text, expected):
@@ -340,8 +343,9 @@ def test_plain_words_without_a_reason_or_a_project_are_asked_back():
         return plain.understand(text, frozenset({"APX"}), frozenset({"decide"}))
     for text in ("log a decision for APX: use SQLite", "log a decision: use SQLite"):
         assert understood(text).kind == UNCLEAR and understood(text).reply.startswith("Why?")
-    asked = understood("log a decision: use SQLite because it is quick")
-    assert asked.needs_key == "/decide {key} use SQLite because it is quick"
+    for text in ("new decision: use SQLite because it is quick", "log a decision: use SQLite because it is quick"):
+        asked = understood(text)
+        assert asked.needs_key == "/decide {key} use SQLite because it is quick"
     assert "Which project is the decision for?" in asked.reply
     for chat in ("make a decision for me: pizza or sushi", "take a decision because I can't",
                  "make a decision for APX: a or b"):

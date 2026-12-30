@@ -101,7 +101,7 @@ _KEY = r"(?:the\s+)?(?:project\s+)?(?P<key>[A-Za-z][A-Za-z0-9]{1,9})(?:\s+projec
 _SEP = r"\s*(?:[:,\-–—]\s*|\s+that\s+says\s+|\s+saying\s+|\s+that\s+|\s+to\s+|\s+)"
 _ADD = r"(?:add|create|make|put|log|save|write|take|jot(?:\s+down)?|new|record|set\s+up|open)"
 # For a decision only the words for writing one down: "make a decision for me" is for Hermes
-_LOG = r"(?:log|record|add|save|note|write(?:\s+down)?|jot(?:\s+down)?)"
+_LOG = r"(?:(?:log|record|add|save|note|write(?:\s+down)?|jot(?:\s+down)?)\s+(?:a\s+)?(?:new\s+)?|new\s+)decision"
 
 _READS = [
     (r"(?:what(?:'s| is)\s+the\s+|show\s+(?:me\s+)?(?:the\s+)?|give\s+me\s+(?:the\s+)?)?"
@@ -172,7 +172,7 @@ _KEYED_CHANGES = [
      + _KEY + r"(?:'s)?(?:\s+notes)?", "note"),
     (_KEY + r"\s+note" + _SEP + r"(?P<rest>.+)", "note"),
     # /decide KEY <what> because <why>
-    (r"(?:" + _LOG + r"\s+(?:a\s+)?(?:new\s+)?decision|decision)\s+(?:to|for|in|on|under|about)\s+" + _KEY
+    (r"(?:" + _LOG + r"|decision)\s+(?:to|for|in|on|under|about)\s+" + _KEY
      + _SEP + r"(?P<rest>.+)", "decide"),
     (_KEY + r"\s+decision" + _SEP + r"(?P<rest>.+)", "decide"),
     (r"(?:i|we)(?:\s+have|'ve)?\s+decided\s+(?:for|in|on)\s+" + _KEY + _SEP + r"(?P<rest>.+)", "decide"),
@@ -351,7 +351,7 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
                          + _SEP + r"(?P<rest>.+)", said, re.IGNORECASE):
         rest = m.group("rest").strip(" ,.:;-–—\"'")
         return _which_project((m.group("what") or m.group("what2")).lower(), None, keys, rest)
-    if m := re.fullmatch(_LOG + r"\s+(?:a\s+)?(?:new\s+)?decision" + _SEP + r"(?P<rest>.+)", said, re.IGNORECASE):
+    if m := re.fullmatch(_LOG + _SEP + r"(?P<rest>.+)", said, re.IGNORECASE):
         rest = m.group("rest").strip(" ,.:;-–—\"'")
         if not _HAS_WHY.search(rest):
             return Understood(UNCLEAR, reply=DECISION_WHY.format(key="<KEY>"))

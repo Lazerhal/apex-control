@@ -62,7 +62,7 @@ def title_from(decision: str) -> str:
         word = end[1].lstrip("(\"'").casefold()
         if end.end(1) > TITLE_CHARS:
             break
-        if len(word) > 1 and "." not in word and word not in _SHORT:
+        if end.end(1) >= 8 and len(word) > 1 and "." not in word and word not in _SHORT:
             return text[:end.end(1)]
     if len(text) <= TITLE_CHARS:
         return text.rstrip(".") or text
