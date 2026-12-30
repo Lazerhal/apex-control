@@ -115,7 +115,7 @@ async def commits(local_path: str | None, branch: str | None, since: datetime,
     return lines, heads, newer
 
 
-async def _git(folder: Path, *arguments: str) -> str | None:
+async def _git(folder: Path, *arguments: str, timeout: float = GIT_TIMEOUT_SECONDS) -> str | None:
     """What git prints, or None if it says no. GitFailed if it doesn't answer, or can't read the
     repo."""
     process = await asyncio.create_subprocess_exec(
@@ -126,7 +126,7 @@ async def _git(folder: Path, *arguments: str) -> str | None:
              "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
              "LC_ALL": "C.UTF-8"})
     try:
-        output, _ = await asyncio.wait_for(process.communicate(), GIT_TIMEOUT_SECONDS)
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
     except BaseException as e:
         if process.returncode is None:
             process.kill()

@@ -777,7 +777,9 @@ leave it, and nothing it makes is used without a person:
 
 1. Every open PR of this repo by the owner or the worker without a local review of its latest
    commit gets one (see Local review).
-2. For each project with a local repo, each of these documents that Scribe shows as missing
+2. What was merged into each project lately is summed up in plain words (see What merged changes
+   did).
+3. For each project with a local repo, each of these documents that Scribe shows as missing
    something is drafted from the repo: project overview, repo access, tech stack, environment
    variables (names only, read from the code; `.env` files are never read), integrations and what
    works. A draft is kept only if Scribe reads it back without a problem, and goes to
@@ -786,7 +788,7 @@ leave it, and nothing it makes is used without a person:
    it changes.
 
 Austin then tells the owner what was done and what failed. Each question is logged in model_runs
-as `local.review` or `night.doc_draft`.
+as `local.review`, `scribe.diff_summary` or `night.doc_draft`.
 
 It is also Covert mode's night shift. The `covert-batch` job looks every minute: once the PC has
 switched to Covert (`/mode covert`, or the Machine page), it starts the batch, once for that
@@ -811,6 +813,34 @@ through Austin how many seconds after the switch away it stopped: it passes with
 (one 30-second look plus a read), timed from the first switch away after the switch to
 Covert. It leaves the batch's record of which switch had its run alone,
 so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
+
+### What merged changes did
+
+`src/scribe/diff_summary.py` says in plain words what each change merged into a project did: a
+headline and up to four points, from its diff, by the `local` model (qwen3:14b on this PC, so private
+code stays here and it costs nothing). The overnight batch does it for every project in development or
+live, at most 20 changes and 45 minutes a night, the newest first, going back 14 days. By hand, from
+the live folder:
+
+    .venv/bin/python -m src.scribe.diff_summary                         # the same, now
+    .venv/bin/python -m src.scribe.diff_summary APX --pr 114 --dry-run  # one PR (again), only printed
+    .venv/bin/python -m src.scribe.diff_summary APX --show              # those there are
+
+They show in Austin's report of the batch, in `/summary KEY`, on the project's page ("What was
+merged") and at `GET /api/projects/{id}/changes?days=30`.
+
+A change is a merged pull request, or a commit made on the main branch directly, read with git from the
+checkout in `local_path` as it is: nothing is fetched, so a merge shows up once the checkout has it.
+READMEs are read first, then code and settings; tests only when there is nothing else, and generated
+files never. A long file is cut, and a large change is read in up to three parts; the page says how many
+of the files were read. Files that may hold secrets are left out and anything shaped like a key is
+replaced, as for Grok (`src/grok_guard.py`), though nothing leaves the PC.
+
+The model's sentences are checked before they are kept: a file, function, setting, command or number in
+one must be in the change itself. An answer that fails is asked for once more, then the sentences that
+fail are dropped, and without a good headline the change shows under its own title. That stops invented
+names, not a wrong reading, so take a summary as a pointer to the pull request. Each one is an event
+(`change.summarized`) with the commit, so a change is summed up once.
 
 ## Project documents (Scribe)
 

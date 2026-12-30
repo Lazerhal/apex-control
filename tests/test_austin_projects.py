@@ -1,5 +1,6 @@
 """Austin's /project, /note, /task, /missing and /summary, and commands in an edited message."""
 import re
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -114,6 +115,22 @@ async def test_summary_shows_the_last_handoff(bot, apx, client):
     assert re.search(r"\n\nLast handoff, \d{4}-\d\d-\d\d \(Claude Code\):\nDone: Second\n"
                      r"Remains: Tests\nBlocked: Nothing\nNext: Run them\n\n", reply), reply
     assert "Done: First" not in reply
+
+
+async def test_summary_shows_what_was_merged(bot, apx, client):
+    now = datetime.now(timezone.utc)
+    for n in range(7):  # as src/scribe/diff_summary.py stores them
+        res = await client.post("/api/events", json={
+            "kind": "change.summarized", "source": "scribe", "module": "scribe",
+            "project_id": apx["id"], "payload": {
+                "commit": f"{n}" * 40, "number": n or None, "title": "T", "files": 1, "files_read": 1,
+                "merged_at": (now - timedelta(days=n)).isoformat(), "added": 1, "deleted": 0,
+                "headline": f"Change {n}", "points": [], "model": "qwen3:14b"}})
+        assert res.status_code == 201, res.text
+    reply = await send(bot, "/summary APX")
+    assert ("\n\nMerged in the last 14 days, as the local model reads it:\n0000000 Change 0\n"
+            "#1 Change 1\n#2 Change 2\n#3 Change 3\n#4 Change 4\n… and 2 more\n\n"
+            "No unfinished tasks.") in reply
 
 
 def fake_docs(monkeypatch, docs):

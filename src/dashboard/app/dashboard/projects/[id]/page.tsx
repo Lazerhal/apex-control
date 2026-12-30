@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api, apiFetch, type Project } from '@/lib/api';
+import { ProjectChanges } from '@/components/project-changes';
 
 type Task = { id: string; apex_task_id: string; title: string; priority: string; type: string; status: string; description?: string; estimated_effort?: string; assigned_to?: string; created_at: string; };
 type Note = { id: string; content: string; source: string; created_at: string; };
@@ -140,6 +141,7 @@ export default function ProjectDetailPage() {
               <p style={{ fontSize: '14px', color: 'var(--text-secondary)', lineHeight: '1.6', margin: 0 }}>{project.goal}</p>
             </Section>
           )}
+          <ProjectChanges projectId={project.id} repo={project.github_repo} />
           <Section title="Details">
             <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden' }}>
               {[
