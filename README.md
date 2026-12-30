@@ -978,8 +978,9 @@ It is the "Prompts that worked" part of the Reuse page (table `prompt_archive`, 
   the first run takes in the older ones too). The prompt is the request, and what it gave is what
   the builder said it did, read from the PR with the `gh` login. A PR that can't be read is tried
   again for two weeks. The routing comes from `model_runs` and the events: the model, how many builds it
-  took, tokens, time and cost, and how many commits the PR had at the merge (one: merged as it was
-  built).
+  took, the tokens, time and cost of them all (not known when a build was stopped), and how many
+  commits the PR had at the merge (one: merged as it was built). A request hidden on the Forge page
+  is left out.
 - **By hand:** a Scout answer, with "Keep as one that worked" on the Scout page (never a private
   question), and any other prompt, such as one from a Claude chat, with "Add prompt".
 

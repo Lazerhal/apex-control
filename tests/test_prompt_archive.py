@@ -193,8 +193,9 @@ async def test_a_merged_request_is_archived_with_its_routing(client, forge, gith
         "forge", "APX-1", "build", "Add a health check")
     assert (entry["model"], entry["provider"], entry["on_a_plan"], entry["tries"]) == (
         "claude-x", "anthropic", True, 2)
+    # Of both builds
     assert (entry["input_tokens"], entry["output_tokens"], entry["cost_usd"],
-            entry["duration_ms"]) == (1000, 200, 1.25, 60000)
+            entry["duration_ms"]) == (2000, 400, 2.5, 120000)
     assert entry["project"]["key"] == "APX" and entry["link"] == f"{REPO}/pull/101"
     assert entry["result_pending"] is True and entry["result_preview"] is None
 
@@ -256,6 +257,7 @@ async def test_an_unreadable_pr_is_tried_again_and_does_not_block_others(client,
     await db.execute("update prompt_archive set created_at = now() - interval '20 days'")
     github.asked.clear()
     assert await read_results() == 0 and github.asked == []
+    assert not any(e["result_pending"] for e in (await listed(client))["items"])
 
 
 async def test_a_run_stops_asking_when_github_keeps_failing(client, forge, github):
@@ -267,13 +269,58 @@ async def test_a_run_stops_asking_when_github_keeps_failing(client, forge, githu
     assert len(github.asked) == archive.FAILURES_IN_A_ROW
 
 
-async def test_a_pr_that_is_gone_is_not_asked_for_again(client, forge, github):
-    await forge.request()
+async def test_a_pr_the_login_cannot_see_yet_is_tried_again(client, forge, github):
+    """GitHub answers 404 for a private repo the login has no access to."""
+    for n in range(5):
+        await forge.request(text=f"n{n}")
     await collect()
-    await read_results()
-    await read_results()
-    assert len(github.asked) == 1
-    assert (await listed(client))["items"][0]["result_pending"] is False
+    assert await read_results() == 0 and len(github.asked) == 5  # one 404 says nothing of the next
+    github.pulls = {101 + n: {"commits": 1, "body": pr_body(f"n{n}", "Did.")} for n in range(5)}
+    assert await read_results() == 5
+
+
+@pytest.mark.parametrize("link", [None, f"{REPO}/pull/7/files", f"{REPO}/pull/7"])
+async def test_the_requests_own_pr_is_read_whatever_the_link_says(client, forge, github, link):
+    await forge.request(text="one")
+    await collect()
+    [entry] = (await listed(client))["items"]
+    res = await client.patch(f"/api/prompts/{entry['id']}", json={"link": link})
+    assert res.status_code == 200
+    github.pulls[101] = {"commits": 1, "body": pr_body("one", "Did.")}
+    assert await read_results() == 1
+    whole = (await client.get(f"/api/prompts/{entry['id']}")).json()
+    assert (whole["result"], whole["link"]) == ("Did.", link)
+
+
+async def test_a_request_hidden_on_the_forge_page_is_left_out(client, forge, github, db):
+    hidden, _ = await forge.request()
+    await db.execute("update change_requests set hidden_at = now() where id = $1", hidden)
+    assert await collect() == 0
+    await db.execute("update change_requests set hidden_at = null")
+    assert await collect() == 1
+
+
+async def test_a_request_costs_what_all_its_builds_did(client, forge, github):
+    """Its own two builds, with another request's build in between."""
+    cr, created = await forge.request(text="mine")
+    other, _ = await forge.request(text="other", status="failed")
+    for request, hour, status, cost in ((cr, 0, "failed", "4"), (other, 1, "failed", "50"),
+                                        (cr, 2, "ok", "1")):
+        await forge.event("forge.job_started", request, created + timedelta(hours=hour))
+        await forge.run(created + timedelta(hours=hour, minutes=30), status, cost=cost)
+    await forge.event("forge.pr_opened", cr, created + timedelta(hours=2, minutes=31))
+    await collect()
+    [entry] = (await listed(client))["items"]
+    assert (entry["tries"], entry["cost_usd"], entry["input_tokens"], entry["duration_ms"]) == (
+        2, 5.0, 2000, 120000)
+
+
+async def test_an_unknown_cost_of_one_build_leaves_the_total_unknown(client, forge, github, db):
+    await forge.built(tries=2)
+    await db.execute("update model_runs set cost_usd = null where status = 'failed'")
+    await collect()
+    [entry] = (await listed(client))["items"]
+    assert (entry["cost_usd"], entry["input_tokens"], entry["model"]) == (None, 2000, "claude-x")
 
 
 async def test_a_result_typed_in_meanwhile_stays(client, forge, github):
@@ -401,6 +448,20 @@ async def test_changing_one(client):
                  {"result": PRIVATE}):
         assert (await client.patch(path, json=body)).status_code == 422, body
     assert (await client.patch(f"/api/prompts/{uuid.uuid4()}", json={})).status_code == 404
+
+
+async def test_texts_at_their_limit_are_kept_whole(client):
+    sent = {"prompt": "p" * 50_000, "title": "t" * 120, "link": "https://example.com/" + "a" * 480,
+            "tags": ["g" * 40], "model": "m" * 100}
+    entry = await add(client, **sent)
+    assert {name: entry[name] for name in sent} == sent and entry["redacted"] is False
+
+
+async def test_writing_over_the_redacted_part_makes_it_whole(client):
+    entry = await add(client, prompt=f"Use {GITHUB_KEY}", title="A key")
+    path = f"/api/prompts/{entry['id']}"
+    assert (await client.patch(path, json={"rating": 5})).json()["redacted"] is True
+    assert (await client.patch(path, json={"prompt": "Use the key"})).json()["redacted"] is False
 
 
 async def test_using_one_counts(client):

@@ -57,6 +57,7 @@ function Labelled({ label, wide, children }: { label: string; wide?: boolean; ch
   );
 }
 
+// The form, above the list: inside it, a new search would take away what is being typed
 function Editor({ initial, isNew, busy, error, onSave, onCancel }: {
   initial: PromptForm;
   isNew: boolean;
@@ -66,10 +67,12 @@ function Editor({ initial, isNew, busy, error, onSave, onCancel }: {
   onCancel: () => void;
 }) {
   const [form, setForm] = useState(initial);
+  const box = useRef<HTMLFormElement>(null);
+  useEffect(() => { box.current?.scrollIntoView({ block: 'nearest' }); }, []);
   const set = (key: keyof PromptForm) => (e: { target: { value: string } }) =>
     setForm(prev => ({ ...prev, [key]: e.target.value }));
   return (
-    <form onSubmit={e => { e.preventDefault(); onSave(form); }} style={{ ...card, marginBottom: '12px' }}>
+    <form ref={box} aria-label={isNew ? 'Add a prompt' : `Edit ${initial.title}`} onSubmit={e => { e.preventDefault(); onSave(form); }} style={{ ...card, marginBottom: '14px', borderColor: 'var(--accent)' }}>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
         <Labelled label="Prompt" wide>
           <textarea value={form.prompt} onChange={set('prompt')} rows={5} maxLength={50_000} style={{ ...field, resize: 'vertical' }} />
@@ -112,7 +115,7 @@ export default function PromptSection() {
   const [kind, setKind] = useState('all');
   const [best, setBest] = useState(false);
   const [limit, setLimit] = useState(PAGE);
-  // The last list, and what was asked for: the page says so while it shows an older one
+  // The last list, and what was asked for: one for other filters is dimmed until theirs comes
   const [loaded, setLoaded] = useState<{ path: string; list: PromptList | null; failed: boolean } | null>(null);
   // The whole entry that is open; a closed one is read again when it opens
   const [open, setOpen] = useState<{ id: string; entry: PromptDetail | null } | null>(null);
@@ -136,7 +139,7 @@ export default function PromptSection() {
       (list: PromptList) => { if (id === latest.current) setLoaded({ path, list, failed: false }); },
       (e: unknown) => {
         console.error(e);
-        if (id === latest.current) setLoaded(prev => ({ path, list: prev?.list ?? null, failed: true }));
+        if (id === latest.current) setLoaded(prev => ({ path, list: prev?.path === path ? prev.list : null, failed: true }));
       },
     );
   }, [path]);
@@ -170,7 +173,7 @@ export default function PromptSection() {
       });
       setEditing(null);
       setOpen({ id: entry.id, entry });
-      setSaid({ ok: true, text: entry.redacted ? `Saved. ${REDACTED_NOTE}` : 'Saved.' });
+      setSaid({ ok: true, text: entry.redacted && !before?.redacted ? `Saved. ${REDACTED_NOTE}` : 'Saved.' });
       await latestLoad.current();
     } catch (e) {
       setFormError(failure('save it', e));
@@ -210,7 +213,10 @@ export default function PromptSection() {
     setBusy(false);
   };
 
-  const list = loaded?.list ?? null;
+  const older = loaded !== null && loaded.path !== path;
+  // An empty list says nothing about other filters: wait for theirs
+  const list = older && !loaded.list?.items.length ? null : loaded?.list ?? null;
+  const failed = !older && loaded?.failed;
   const filtered = search.trim() !== '' || kind !== 'all';
 
   return (
@@ -240,8 +246,12 @@ export default function PromptSection() {
         </details>
       )}
 
-      {editing === 'new' && (
-        <Editor initial={emptyForm()} isNew busy={busy} error={formError} onSave={save} onCancel={() => setEditing(null)} />
+      {editing !== null && (
+        <Editor
+          key={editing === 'new' ? 'new' : editing.id}
+          initial={editing === 'new' ? emptyForm() : formOf(editing)}
+          isNew={editing === 'new'} busy={busy} error={formError} onSave={save} onCancel={() => setEditing(null)}
+        />
       )}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -257,26 +267,23 @@ export default function PromptSection() {
       </div>
 
       {said && <div role={said.ok ? 'status' : 'alert'} style={{ marginBottom: '12px', fontSize: '13px', color: said.ok ? 'var(--text-secondary)' : '#EF4444' }}>{said.text}</div>}
-      {loaded?.failed && (
+      {failed && (
         <div role="alert" style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
           {list ? 'Could not load the prompts again, so this list may be out of date.' : 'Could not load the prompts.'}
         </div>
       )}
 
-      {!list ? (!loaded?.failed && <div style={muted}>Loading...</div>) : list.items.length === 0 ? (
+      {!list ? (!failed &&<div style={muted}>Loading...</div>) : list.items.length === 0 ? (
         <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
           {filtered ? 'No archived prompt matches.' : 'Nothing is archived yet. Merged Forge requests come in within the hour.'}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <div aria-busy={older} style={{ display: 'flex', flexDirection: 'column', gap: '8px', opacity: older ? 0.5 : 1 }}>
           {list.items.map(item => {
             const expanded = open?.id === item.id;
             const entry = expanded ? open.entry : null;
             const cost = costText(item.cost_usd, item.on_a_plan);
             const build = buildText(item);
-            if (editing !== null && editing !== 'new' && editing.id === item.id) {
-              return <Editor key={item.id} initial={formOf(editing)} isNew={false} busy={busy} error={formError} onSave={save} onCancel={() => setEditing(null)} />;
-            }
             return (
               <div key={item.id} style={card}>
                 <button onClick={() => show(item)} aria-expanded={expanded} style={{ background: 'none', border: 'none', padding: 0, margin: '0 0 4px', color: 'var(--text-primary)', fontSize: '14px', fontWeight: '500', cursor: 'pointer', textAlign: 'left', overflowWrap: 'anywhere' }}>{item.title}</button>

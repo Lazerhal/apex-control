@@ -88,7 +88,7 @@ def safe(text: str, limit: int) -> tuple[str, bool]:
         raise PrivateKeyError()
     clean = redact_tokens(SECRETS.sub(REDACTED, guard(text)))
     # Cut last: a cut first could leave half a key, which no longer looks like one
-    return cut_text(clean, limit - 1), clean != text
+    return clean if len(clean) <= limit else cut_text(clean, limit - 1), clean != text
 
 
 def safe_or_left_out(text: str, limit: int) -> tuple[str, bool]:
@@ -126,38 +126,46 @@ def builder_said(body: str | None, request: str) -> str | None:
 # ── Merged Forge requests ─────────────────────────────────────────
 
 async def _routing(db: AsyncSession, cr: ChangeRequest) -> dict:
-    """Which model built a merged request, and what it took. A build's row in model_runs doesn't
-    name its request, so it is the last good run between that build's start and its PR: the worker
-    builds one request at a time."""
+    """Which model built a merged request, and what all its builds took, the failed ones too.
+
+    A row in model_runs doesn't name its request. The worker builds one request at a time, so a
+    build's row is the one between its start and the project's next start, or the PR."""
     marks = (await db.execute(
-        select(Event.kind, Event.created_at)
+        select(Event.kind, Event.created_at, Event.payload["change_request_id"].astext)
         .where(Event.project_id == cr.project_id, Event.created_at >= cr.created_at,
-               Event.kind.in_(("forge.job_started", "forge.pr_opened")),
-               Event.payload["change_request_id"].astext == str(cr.id))
+               Event.kind.in_(("forge.job_started", "forge.pr_opened")))
         .order_by(Event.created_at))).all()
-    opened = next((at for kind, at in reversed(marks) if kind == "forge.pr_opened"), None)
-    starts = [at for kind, at in marks if kind == "forge.job_started"
-              and (opened is None or at <= opened)]
+    opened = next((at for kind, at, request in reversed(marks)
+                   if kind == "forge.pr_opened" and request == str(cr.id)), None)
+    starts = [(at, request) for kind, at, request in marks
+              if kind == "forge.job_started" and (opened is None or at <= opened)]
+    builds = [(at, starts[n][0] if n < len(starts) else opened)
+              for n, (at, request) in enumerate(starts, 1) if request == str(cr.id)]
     routing = {"model": cr.model, "provider": LANE_PROVIDERS.get(cr.model),
-               "tries": len(starts) or None}
-    if opened is None or not starts:
+               "tries": len(builds) or None}
+    if opened is None or not builds:
         return routing
-    run = (await db.execute(
+    runs = (await db.execute(
         select(ModelRun)
         .where(ModelRun.project_id == cr.project_id, ModelRun.task_type.startswith("forge."),
-               ModelRun.status == "ok", ModelRun.created_at.between(starts[-1], opened))
-        .order_by(ModelRun.created_at.desc()).limit(1))).scalar_one_or_none()
-    if run is None:
+               or_(*(ModelRun.created_at.between(start, end) for start, end in builds)))
+        .order_by(ModelRun.created_at))).scalars().all()
+    if not runs or runs[-1].status != "ok" or runs[-1].created_at < builds[-1][0]:
         return routing
-    return {**routing, **{name: getattr(run, name) for name in (
-        "model", "provider", "routing_class", "input_tokens", "output_tokens", "cost_usd",
-        "duration_ms")}}
+    routing |= {name: getattr(runs[-1], name) for name in ("model", "provider", "routing_class")}
+    for name in ("input_tokens", "output_tokens", "cost_usd", "duration_ms"):
+        amounts = [getattr(run, name) for run in runs]
+        # A build that was stopped has no tokens or cost: then the total isn't known either
+        routing[name] = None if None in amounts else sum(amounts)
+    return routing
 
 
 def _waiting():
-    """Merged Forge requests with no entry yet, nor one that was deleted."""
+    """Merged Forge requests with no entry yet, nor one that was deleted. One Hunter took out of
+    the lists on the Forge page counts nowhere, here neither."""
     return (select(ChangeRequest).join(Project, Project.id == ChangeRequest.project_id)
-            .where(ChangeRequest.status == "merged", Project.deleted_at.is_(None),
+            .where(ChangeRequest.status == "merged", ChangeRequest.hidden_at.is_(None),
+                   Project.deleted_at.is_(None),
                    ~exists().where(PromptArchive.source == "forge",
                                    PromptArchive.source_id == ChangeRequest.id))
             .order_by(ChangeRequest.finished_at, ChangeRequest.id))
@@ -190,31 +198,38 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
 
     A PR that can't be read now is tried again in the next runs, those not tried yet first, so one
     that never works doesn't keep the others waiting."""
+    await db.execute(update(PromptArchive).where(
+        PromptArchive.result_pending, PromptArchive.created_at <= now - READ_FOR)
+        .values(result_pending=False))
+    # The request's own PR: the entry's link is Hunter's to change
     waiting = (await db.execute(
-        select(PromptArchive.id, PromptArchive.link, ChangeRequest.text)
+        select(PromptArchive.id, ChangeRequest.pr_url, ChangeRequest.text)
         .join(ChangeRequest, ChangeRequest.id == PromptArchive.source_id)
-        .where(PromptArchive.result_pending, PromptArchive.dropped_at.is_(None),
-               PromptArchive.created_at > now - READ_FOR)
+        .where(PromptArchive.result_pending, PromptArchive.dropped_at.is_(None))
         .order_by(PromptArchive.checked_at.nulls_first(), PromptArchive.created_at)
         .limit(READ_LIMIT))).all()
+    await db.commit()
     read = failures = 0
-    for entry_id, link, request in waiting:
-        await db.commit()  # no transaction stays open while gh runs
-        repo, number = PR_LINK.fullmatch(link).groups()
+    for entry_id, link, request in waiting:  # each committed: nothing stays open while gh runs
         values = {"checked_at": now}
         try:
-            pull = await gh_api(f"repos/{repo}/pulls/{number}")
-        except NotFound:
-            values["result_pending"] = False  # gone: the entry stays without it
+            if (found := PR_LINK.fullmatch(link or "")) is None:
+                raise NotFound("the request has no PR any more")
+            pull = await gh_api(f"repos/{found[1]}/pulls/{found[2]}")
+        except NotFound as e:
+            # GitHub works, but the login may not see this repo yet: tried again like the others
+            logger.info("Prompt archive: %s not read: %s", link, e)
         except GitHubError as e:
             failures += 1
-            logger.warning("Prompt archive: PR %s of %s could not be read: %s", number, repo, e)
+            logger.warning("Prompt archive: %s could not be read: %s", link, e)
         else:
             failures = 0
             read += 1
             values |= {"result_pending": False, **_from_pull(pull, request)}
         # One Hunter filled in or deleted meanwhile keeps what he did
         if "result" in values:
+            if values.pop("redacted"):
+                values["redacted"] = or_(PromptArchive.redacted, PromptArchive.result.is_(None))
             values["result"] = func.coalesce(PromptArchive.result, values["result"])
         await db.execute(update(PromptArchive).where(
             PromptArchive.id == entry_id, PromptArchive.dropped_at.is_(None)).values(**values))
@@ -231,9 +246,7 @@ def _from_pull(pull, request: str) -> dict:
         values["pr_commits"] = commits
     body = pull.get("body")
     if said := builder_said(body if isinstance(body, str) else None, request):
-        values["result"], hidden = safe_or_left_out(said, MAX_RESULT)
-        if hidden:
-            values["redacted"] = True
+        values["result"], values["redacted"] = safe_or_left_out(said, MAX_RESULT)
     return values
 
 
@@ -241,10 +254,9 @@ async def run_job() -> None:
     """The prompt-archive job: new entries, then what their builders said."""
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
-        added = await collect(db)
+        if added := await collect(db):
+            await emit("prompt.collected", "scheduler", module="scribe", payload={"added": added})
         await read_results(db, datetime.now(timezone.utc))
-    if added:
-        await emit("prompt.collected", "scheduler", module="scribe", payload={"added": added})
 
 
 # ── By hand ───────────────────────────────────────────────────────
@@ -319,10 +331,12 @@ async def find(db: AsyncSession, entry_id: uuid.UUID, lock: bool = False) -> Pro
 async def change(db: AsyncSession, entry_id: uuid.UUID, fields: dict) -> PromptArchive:
     """Changes only the fields given."""
     entry = await find(db, entry_id, lock=True)
-    cleaned, hidden = _clean_fields(fields)
+    cleaned, _ = _clean_fields(fields)
     for name, value in cleaned.items():
         setattr(entry, name, value)
-    entry.redacted = entry.redacted or hidden
+    # As its texts are now: one whose [redacted] part was written over is whole again
+    texts = [getattr(entry, name) or "" for name in TEXTS] + list(entry.tags or [])
+    entry.redacted = any(REDACTED in text or LEFT_OUT in text for text in texts)
     await db.commit()
     await db.refresh(entry)
     return entry
