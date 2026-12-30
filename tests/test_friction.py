@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from src import friction
+from src.api import friction_schemas
 from src.telegram_bot.plain import ASK, RUN, Understood, check_command, understand
 from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
 
@@ -156,6 +157,44 @@ async def test_a_wrong_guess_is_split_off_again(client, apx, db):
     assert (await say(client, "can't export the cut list to CSV"))["item"]["ref"] == made["ref"]
 
 
+async def test_a_split_takes_the_report_it_was_offered_for(client, apx):
+    pdf = (await say(client, "can't export the cut list to PDF"))["item"]["ref"]
+    wrong = await say(client, "can't export the cut list to CSV")
+    right = await say(client, "can't export the cut list to PDF")
+    assert right["counted"] is True and right["item"]["ref"] == pdf
+    path = f"/api/friction/{pdf}/split"
+    made = await client.post(path, params={"note": wrong["note_id"]})
+    assert made.status_code == 200, made.text
+    assert made.json()["title"] == "can't export the cut list to CSV"
+    left = next(i for i in await log(client) if i["ref"] == pdf)
+    assert left["times"] == 2 and {s["text"] for s in left["said"]} == {
+        "can't export the cut list to PDF"}
+    # Pressed twice: the right one stays
+    assert (await client.post(path, params={"note": wrong["note_id"]})).status_code == 409
+    assert (await client.post(path, params={"note": "nope"})).status_code == 422
+    # Its first letters do, as Austin gives them
+    assert (await client.post(path, params={"note": right["note_id"][:6]})).status_code == 200
+
+
+async def test_the_first_words_still_count_after_many_others(client, apx):
+    ref = (await say(client, "Deploys take too long"))["item"]["ref"]
+    for text in ("waited ten minutes", "one line fix, an hour", "still building", "went for lunch",
+                 "nothing live yet", "gave up"):
+        await say(client, text, again=ref)
+    assert (await say(client, "Deploys take too long"))["item"]["ref"] == ref
+
+
+@pytest.mark.parametrize("fixed,counts", [("PDF", "CSV"), ("CSV", "PDF"), (None, "CSV")])
+async def test_of_two_as_close_the_open_one_counts(client, apx, fixed, counts):
+    refs = {"PDF": (await say(client, "can't export the cut list to PDF"))["item"]["ref"]}
+    await say(client, "can't export the cut list to CSV")
+    refs["CSV"] = (await client.post(f"/api/friction/{refs['PDF']}/split")).json()["ref"]
+    if fixed:
+        await mark(client, refs[fixed], "fixed")
+    # Both open: the one said last
+    assert (await say(client, "can't export the cut list"))["item"]["ref"] == refs[counts]
+
+
 async def test_two_reports_at_once_make_one_item(client, apx):
     await asyncio.gather(*(say(client, "Deploys take too long") for _ in range(5)))
     (item,) = await log(client)
@@ -201,6 +240,13 @@ async def test_what_looks_like_a_secret_is_not_shown(client, apx):
     ("the login page is slow", "the login page is ugly", False),
     ("the login page is slow", "login page still slow on my phone", True),
     ("the the", "it is", False), ("!!!", "!!!", True), ("!!!", "???", False),
+    ("stage 3 tab is broken", "stage 4 tab is broken", False),
+    ("stage 3 tab is broken", "the stage 3 tab broken again", True),
+    ("stage 3 tab is broken", "stage tab is broken", True),
+    ("the X axis drifts after the warmup", "the Y axis drifts after the warmup", False),
+    ("Fable v5 answers too slow", "Fable v6 answers too slow", False),
+    ("the page doesn't load", "the page doesn’t load", True),
+    ("the shop's page won't load", "the shop page won't load", True),
 ])
 def test_likeness(a, b, same):
     assert (friction.likeness(a, b) >= friction.SAME) is same
@@ -461,6 +507,32 @@ async def test_needs_a_login(anon):
 
 # ── Austin ────────────────────────────────────────────────────────
 
+async def last_note(db):
+    return (await db.fetchval("select id from notes order by created_at desc limit 1")).hex[:6]
+
+
+async def test_austin_splits_off_the_one_he_named(bot, apx, client, db):
+    assert friction_schemas.MAX_SAID == bot.FRICTION_MAX_CHARS
+    await send(bot, "/friction APX can't export the cut list to PDF")
+    offer = (await send(bot, "/friction APX can't export the cut list to CSV")).splitlines()[1]
+    await send(bot, "/friction APX can't export the cut list to PDF")
+    undo = offer.removeprefix("Something else? ")
+    assert (await send(bot, undo)).startswith(
+        "An item of its own now: can't export the cut list to CSV (")
+    assert "not any more" in await send(bot, undo)
+
+
+async def test_austin_takes_a_kind_and_a_length_with_again_too(bot, apx, client, db):
+    await send(bot, "/friction APX Deploys take too long")
+    ref = (await log(client))[0]["ref"][:6]
+    for start in ("/friction APX", f"/friction {ref} again"):
+        assert await send(bot, f"{start} {'x' * 1001}") == (
+            "That is 1001 characters: 1000 at most. Nothing was logged.")
+    await send(bot, f"/friction {ref} again bug: the page is blank")
+    await send(bot, f"/friction {ref} split")
+    assert ("bug", "the page is blank") in {(i["kind"], i["title"]) for i in await log(client)}
+
+
 async def test_austin_logs_lists_and_marks(bot, apx, client, db):
     assert (await send(bot, "/friction")).startswith("Friction: nothing.")
     reply = await send(bot, "/friction apx Deploys take too long")
@@ -470,8 +542,8 @@ async def test_austin_logs_lists_and_marks(bot, apx, client, db):
     assert await db.fetchval("select source from notes") == "telegram"
     reply = await send(bot, "/friction APX the deploy takes long")
     assert reply == (f"Counted for {ref}, 2 times now: Deploys take too long\n"
-                     f"Something else? /friction {ref} split")
-    now = datetime.now(timezone.utc).astimezone(bot.local_zone())
+                     f"Something else? /friction {ref} split {await last_note(db)}")
+    now =datetime.now(timezone.utc).astimezone(bot.local_zone())
     listed = await send(bot, "/friction")
     assert listed == (
         "Friction (1), repeats of the last 30 days:\n\n"

@@ -102,6 +102,12 @@ describe('the form', () => {
       'Counted for "Slow deploys", 3 times now.');
     assert.match(friction.loggedMessage({ counted: true, item: item({ times: 1 }) }), /1 time now/);
   });
+  test('can undo that for the very report it was, and nothing for a new item', () => {
+    const answer = { counted: true, note_id: '9ab01234-0000-4000-8000-000000000000', item: item() };
+    assert.equal(friction.splitPath(answer),
+      '/api/friction/3fa2c1000000/split?note=9ab01234-0000-4000-8000-000000000000');
+    assert.equal(friction.splitPath({ ...answer, counted: false }), null);
+  });
 });
 
 test('frictionError passes on the API’s own words only where they help', () => {

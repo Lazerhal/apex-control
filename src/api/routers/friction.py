@@ -7,8 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import friction
 from src.api.friction_schemas import (
-    REF_PATTERN, FrictionItem, FrictionKind, FrictionLog, FrictionMark, FrictionReport,
-    FrictionReported, FrictionSaid,
+    NOTE_PATTERN, REF_PATTERN, FrictionItem, FrictionKind, FrictionLog, FrictionMark,
+    FrictionReport, FrictionReported, FrictionSaid,
 )
 from src.api.schemas import ProjectKeyRef, TaskBoardProject
 from src.auth import get_current_user_or_bot
@@ -68,10 +68,13 @@ async def report_friction(data: FrictionReport, db: AsyncSession = Depends(get_d
 
 @router.post("/{ref}/split", response_model=FrictionItem)
 async def split_friction(ref: Annotated[str, Path(pattern=REF_PATTERN)],
+                         note: str | None = Query(None, pattern=NOTE_PATTERN),
                          db: AsyncSession = Depends(get_db)):
-    """Undoes a wrong guess: the last thing counted for this report becomes an item of its own."""
+    """Undoes a wrong guess: what was counted for this report becomes an item of its own.
+
+    `note` is the `note_id` POST answered with, or its start; without it, the last thing said."""
     try:
-        return _item(await friction.split(db, ref))
+        return _item(await friction.split(db, ref, note))
     except friction.FrictionError as e:
         raise HTTPException(status_code=e.status, detail=str(e)) from None
 

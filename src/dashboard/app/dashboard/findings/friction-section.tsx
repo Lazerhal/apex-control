@@ -18,6 +18,7 @@ import {
   frictionProject,
   kindLabel,
   loggedMessage,
+  splitPath,
 } from '@/lib/friction';
 
 const button: CSSProperties = {
@@ -47,9 +48,9 @@ export default function FrictionSection({ projects, project, label }: { projects
   const [loaded, setLoaded] = useState<{ path: string; log: FrictionLog | null } | null>(null);
   const log = loaded?.path === path ? loaded.log : null;
   const loadFailed = loaded?.path === path && !loaded.log;
-  // What the last button or the form did, good or bad. split: the item a report was counted for,
-  // by its words alone, so it may be the wrong one
-  const [said, setSaid] = useState<{ ok: boolean; text: string; split?: string } | null>(null);
+  // What the last button or the form did, good or bad. split: the call that undoes it when a
+  // report was counted for an older one, by its words alone, so it may be the wrong one
+  const [said, setSaid] = useState<{ ok: boolean; text: string; split?: string | null } | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -79,7 +80,7 @@ export default function FrictionSection({ projects, project, label }: { projects
   useEffect(() => { latestLoadFn.current = load; }, [load]);
 
   // One change at a time, then the list again, whether it worked or not
-  const change = async (what: string, call: () => Promise<{ ok: boolean; text: string; split?: string } | null>) => {
+  const change = async (what: string, call: () => Promise<{ ok: boolean; text: string; split?: string | null } | null>) => {
     setBusy(true);
     setSaid(null);
     try {
@@ -96,8 +97,8 @@ export default function FrictionSection({ projects, project, label }: { projects
     return null;
   });
 
-  const split = (ref: string) => change('split it off', async () => {
-    const made: FrictionItem = await apiFetch(`/api/friction/${ref}/split`, { method: 'POST' });
+  const split = (undo: string) => change('split it off', async () => {
+    const made: FrictionItem = await apiFetch(undo, { method: 'POST' });
     return { ok: true, text: `An item of its own now: ${made.title}` };
   });
 
@@ -115,7 +116,7 @@ export default function FrictionSection({ projects, project, label }: { projects
     change('log it', async () => {
       const answer = await apiFetch('/api/friction', { method: 'POST', body: JSON.stringify(frictionPayload(form)) });
       setText('');
-      return { ok: true, text: loggedMessage(answer), split: answer.counted ? answer.item.ref : undefined };
+      return { ok: true, text: loggedMessage(answer), split: splitPath(answer) };
     });
   };
 

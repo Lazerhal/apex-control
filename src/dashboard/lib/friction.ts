@@ -103,7 +103,13 @@ export function loggedMessage(answer: { counted: boolean; item: Pick<FrictionIte
   return `Counted for "${answer.item.title}", ${times} now.`;
 }
 
-// The message for a call that failed, from the API's status code and its own words
+// Undoes a wrong guess for that very report: another may be counted for the same item by then.
+// Null for a new item, which has nothing to undo
+export function splitPath(answer: { counted: boolean; note_id: string; item: Pick<FrictionItem, 'ref'> }): string | null {
+  return answer.counted ? `/api/friction/${answer.item.ref}/split?note=${answer.note_id}` : null;
+}
+
+// The message for a call that failed,from the API's status code and its own words
 export function frictionError(what: string, status: number | null, detail: string | null): string {
   if (detail && (status === 404 || status === 409)) return detail;
   if (status === 422) return `The API refused it. Check the text and try again.`;

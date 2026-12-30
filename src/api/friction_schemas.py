@@ -11,6 +11,8 @@ from src.friction import KINDS, REF_CHARS, STATUSES
 FrictionKind = Literal[KINDS]
 # An item's ref, or its start: Austin and the page show the first 6 characters
 REF_PATTERN = rf"^[0-9a-f]{{6,{REF_CHARS}}}$"
+# A note's id, or its start: which report to split off
+NOTE_PATTERN = r"^[0-9a-f]{6}[0-9a-f-]{0,30}$"
 MAX_SAID = 1000
 
 

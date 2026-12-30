@@ -421,9 +421,11 @@ users (`pain`), bugs, what annoys you (`annoyance`), and what keeps people from 
 
 - what you log: `/friction APX deploys take too long`, or the line on the Findings page. Start the
   text with `bug:`, `user:` or `adoption:` for another kind than annoyance. Said again in similar
-  words, it counts for the same item, and from the third time it is high. Only words are compared,
-  so Austin says which item it counted for: `/friction ref split` takes the last one out again, as
-  an item of its own, and `/friction ref again` counts a report once more however you word it;
+  words, it counts for the same item, and from the third time it is high; another number or letter
+  (stage 3, stage 4) makes it another item. Only words are compared, so Austin says which item it
+  counted for and gives the line that takes it out again, as an item of its own (`/friction ref
+  split`, with nothing after it for the last one). `/friction ref again` counts a report once more
+  however you word it;
 - errors that repeat on the event bus (3 times or more: a scheduled job, Forge, Scout, voice
   memos), types of approval request you turn down or correct (twice or more), and machine alerts
   that keep starting (3 times or more), each in the last 30 days;

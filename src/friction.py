@@ -78,6 +78,7 @@ EVENT_TITLES = {
     "job.interrupted": "The {} job keeps being cut off by an API restart",
     "change_request.status_changed": "Forge requests keep failing",
     "scout.research.failed": "Scout questions keep failing",
+    "hermes.chat.failed": "Chat with Hermes keeps failing",
     "hermes.transcribe.failed": "Voice memos keep failing to be read",
     "austin.understand.failed": "Plain-language requests keep failing",
     "approval.confirm_failed": "Confirm codes keep failing or running out",
@@ -151,17 +152,25 @@ def _stem(word: str) -> str:
 
 
 def words_of(said: str) -> frozenset[str]:
-    # An apostrophe splits: "don't" gives "don" and "t"
-    found = re.findall(r"[^\W_]+", said.lower())
-    return frozenset(_stem(w) for w in found if w not in _SMALL_WORDS and len(w) > 1)
+    # Without what an apostrophe leaves behind: "don't" is "don", "it's" is "it"
+    whole = re.sub(r"['’](?:s|t|d|m|ll|re|ve)\b", "", said.lower())
+    return frozenset(_stem(w) for w in re.findall(r"[^\W_]+", whole) if w not in _SMALL_WORDS)
+
+
+def _names(words: frozenset[str]) -> frozenset[str]:
+    """The words that tell two things of a kind apart: stage 3, v5, the X axis."""
+    return frozenset(w for w in words if len(w) == 1 or any(c.isdigit() for c in w))
 
 
 def likeness(a: str, b: str) -> float:
     """0 (nothing alike) to 1: the share of their words two reports have in common. 0 unless at
-    least two are shared, or both say just the same."""
+    least two are shared, or both say just the same; 0 also when each has a number or a letter
+    that the other has not."""
     one, two = words_of(a), words_of(b)
     if not one or not two:
         return 1.0 if a.split() == b.split() else 0.0
+    if _names(one) - _names(two) and _names(two) - _names(one):
+        return 0.0
     shared = len(one & two)
     return shared / len(one | two) if shared >= 2 or one == two else 0.0
 
@@ -480,12 +489,13 @@ async def _take_turns(db: AsyncSession) -> None:
 
 
 def _closest(known: list[Item], said: str) -> Item | None:
-    """The report this one repeats, if any. Against each of the last times it was said, in full:
-    it may have been worded differently since."""
-    def like(item: Item) -> float:
-        return max(likeness(said, note.content) for note in item.notes[-SAID_SHOWN:])
-    best = max(known, default=None, key=like)
-    return best if best and like(best) >= SAME else None
+    """The report this one repeats, if any. Against each time it was said, in full: it may have
+    been worded differently since. Of two just as close, an open one, then the last said."""
+    def close(item: Item) -> tuple:
+        like = max(likeness(said, words) for words in {note.content for note in item.notes})
+        return like, item.status == "open", item.last_at
+    best = max(known, default=None, key=close)
+    return best if best and close(best)[0] >= SAME else None
 
 
 async def _find_report(db, marks, projects: dict, ref: str) -> Item:
@@ -539,18 +549,27 @@ async def _with_note(db, marks, projects: dict, note: Note) -> Item:
                 if any(n.id == note.id for n in item.notes))
 
 
-async def split(db: AsyncSession, ref: str) -> Item:
-    """The last thing counted for a report was about something else: makes it an item of its own,
-    in one commit, and returns that. The older item is then as it was before, closed ones too."""
+async def split(db: AsyncSession, ref: str, note: str | None = None) -> Item:
+    """Something counted for a report was about something else: makes it an item of its own, in
+    one commit, and returns that. The older item is then as it was before, closed ones too.
+
+    note: the start of the id of what was said, as report() returned it; without it, the last
+    thing said, which may be a newer one."""
     await _take_turns(db)
     projects, marks = await _projects(db), await _marks(db)
     item = await _find_report(db, marks, projects, ref)
-    last = item.notes[-1]
-    if not any(t.startswith(AGAIN_TAG) for t in last.tags) or len(item.notes) < 2:
+    counted = [n for n in item.notes if any(t.startswith(AGAIN_TAG) for t in n.tags)]
+    if len(item.notes) < 2 or not counted:
         raise FrictionError(409, "That was said only once, so there is nothing to split off")
-    last.tags = [t for t in last.tags if not t.startswith(AGAIN_TAG)]
+    if note:
+        start = note.replace("-", "")
+        counted = [n for n in counted if n.id.hex.startswith(start)]
+        if len(counted) != 1:
+            raise FrictionError(409, "That is not counted for this item, or not any more")
+    said = counted[-1]
+    said.tags = [t for t in said.tags if not t.startswith(AGAIN_TAG)]
     await db.flush()
-    made = await _with_note(db, marks, projects, last)
+    made = await _with_note(db, marks, projects, said)
     await db.commit()
     return made
 

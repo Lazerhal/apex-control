@@ -1853,6 +1853,7 @@ FRICTION_USAGE = (
     "/friction <ref> again [text] — count one of yours once more\n"
     "/friction <ref> split — the last thing counted for it was something else")
 FRICTION_SHOWN = 10
+FRICTION_MAX_CHARS = 1000  # MAX_SAID in src/api/friction_schemas.py
 FRICTION_PREFIXES = {"bug": "bug", "user": "pain", "users": "pain", "pain": "pain",
                      "annoyance": "annoyance", "adoption": "adoption"}
 # Longer than any project key, so /friction <KEY> and /friction <ref> never mix
@@ -1903,25 +1904,34 @@ def friction_parts(text: str) -> tuple[str, dict]:
     return (text[found.end():], {"kind": kind}) if kind else (text, {})
 
 
-async def log_friction(**said) -> str:
+async def log_friction(text: str, **said) -> str:
+    text, kind = friction_parts(text)
+    if len(text) > FRICTION_MAX_CHARS:
+        raise ApiProblem(f"That is {len(text)} characters: {FRICTION_MAX_CHARS} at most. Nothing "
+                         "was logged.")
+    said |= {"text": text, **kind} if text else {}
     answer = await api_json("POST", "/api/friction", "log it", json={"source": "telegram", **said})
     item, ref = answer["item"], answer["item"]["ref"][:6]
     if not answer["counted"]:
         return f"Logged for {friction_where(item)}: {one_line(item['title'])} ({ref}, {item['kind']})"
-    # A way to undo a wrong guess, since only words were compared
+    # A way to undo a wrong guess, since only words were compared. With this report's own id:
+    # another may be counted for the same item by then
+    undo = f"\nSomething else? /friction {ref} split {answer['note_id'][:6]}"
     return (f"Counted for {ref}, {plural(item['times'], 'time')} now: {one_line(item['title'])}"
-            + ("" if "again" in said else f"\nSomething else? /friction {ref} split"))
+            + ("" if "again" in said else undo))
 
 
 async def change_friction(ref: str, what: str, text: str) -> str:
     """/friction <ref> and what to do with it."""
     if what == "again":
-        return await log_friction(again=ref, **({"text": text} if text else {}))
-    if text or what not in ("fixed", "ignored", "open", "split"):
+        return await log_friction(text, again=ref)
+    note = text.lower() if what == "split" and FRICTION_REF.fullmatch(text.lower()) else ""
+    if text and not note or what not in ("fixed", "ignored", "open", "split"):
         raise ApiProblem(FRICTION_USAGE)
     if what == "split":
         item = await api_json("POST", f"/api/friction/{ref}/split", "split it",
-                              check_first=" Check /friction before sending it again.")
+                              check_first=" Check /friction before sending it again.",
+                              **({"params": {"note": note}} if note else {}))
         return f"An item of its own now: {one_line(item['title'])} ({item['ref'][:6]})"
     item = await api_json("PATCH", f"/api/friction/{ref}", "mark it", json={"status": what})
     # What APEX counts by itself needs a few repeats before it is an item again
@@ -1960,8 +1970,7 @@ async def cmd_friction(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 if is_edit(update):
                     raise ApiProblem(NOT_ADDED_AGAIN)
-                text, kind = friction_parts(parts[2].strip())
-                reply = await log_friction(project=key, text=text, **kind)
+                reply = await log_friction(parts[2].strip(), project=key)
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):
