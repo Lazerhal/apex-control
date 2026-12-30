@@ -189,11 +189,11 @@ export function sortProjects<T extends CostProjectRow>(rows: T[]): T[] {
     || (a.project.id < b.project.id ? -1 : a.project.id > b.project.id ? 1 : 0));
 }
 
-// True when a project has nothing recorded at all: no estimate, no items, no model spend and
-// no income
+// True when a project has nothing recorded at all: no estimate, no items, no model spend (nor
+// any still to be read) and no income
 export function hasNoCosts(row: CostProjectRow): boolean {
   return !row.monthly_cost_usd && !row.items_monthly_usd && !row.per_use_items
-    && !row.model_paid_usd && !row.model_plan_usd && !hasIncome(row.income);
+    && !row.model_paid_usd && !row.model_paid_incomplete && !row.model_plan_usd && !hasIncome(row.income);
 }
 
 // True when anything came in or went back in the window, in any currency

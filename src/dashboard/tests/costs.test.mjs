@@ -110,6 +110,7 @@ describe('projects', () => {
     assert.equal(costs.hasNoCosts(row('A')), true);
     assert.equal(costs.hasNoCosts(row('A', { per_use_items: 1 })), false);
     assert.equal(costs.hasNoCosts(row('A', { model_plan_usd: 0.5 })), false);
+    assert.equal(costs.hasNoCosts(row('A', { model_paid_incomplete: true })), false);
     assert.equal(costs.hasNoCosts(row('A', { income: { ...noIncome(), sales: 1, sales_usd: 5, net_usd: 4.5 } })), false);
   });
   test('offers each project once, in order', () => {
