@@ -29,6 +29,14 @@ test('what was just saved shows even when the list does not have it', () => {
   assert.deepEqual(ids([entry()], null), ['e1']);
 });
 
+test('a change shows in the list at once', () => {
+  const list = { items: [entry(), entry({ id: 'e2' })], total: 30, routing: [] };
+  const edited = entry({ title: 'New' });
+  assert.deepEqual(prompts.withChange(list, 'e1', edited), { ...list, items: [edited, list.items[1]] });
+  assert.deepEqual(prompts.withChange(list, 'e1', null), { ...list, items: [list.items[1]], total: 29 });
+  assert.equal(prompts.withChange(list, 'e9', null), list);
+});
+
 describe('paths', () => {
   test('the list asks for what the filters say', () => {
     assert.equal(prompts.promptsPath({}), '/api/prompts?limit=20');
@@ -70,6 +78,7 @@ describe('words', () => {
     assert.equal(prompts.promptError('save it', 422, 'That text holds a private key'), 'That text holds a private key');
     assert.equal(prompts.promptError('save it', 500, 'x'), 'Could not save it.');
     assert.equal(prompts.promptError('open it', 404, null), 'That entry is no longer there.');
+    assert.equal(prompts.promptError('keep it', 404, null, 'That report is gone.'), 'That report is gone.');
   });
 });
 

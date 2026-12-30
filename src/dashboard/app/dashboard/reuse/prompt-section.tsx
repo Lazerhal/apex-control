@@ -22,6 +22,7 @@ import {
   routingText,
   sourceText,
   wasRedacted,
+  withChange,
   withSaved,
 } from '@/lib/prompts';
 
@@ -156,6 +157,10 @@ export default function PromptSection() {
   const now = useRef({ load, filters });
   useEffect(() => { now.current = { load, filters }; }, [load, filters]);
 
+  // At once, so the list is right even when it can't be loaded again
+  const changed = (id: string, entry: PromptDetail | null) =>
+    setLoaded(prev => prev?.list ? { ...prev, list: withChange(prev.list, id, entry) } : prev);
+
   const show = async (item: PromptItem) => {
     const id = ++asked.current;
     if (open?.id === item.id) { setOpen(null); return; }
@@ -186,6 +191,7 @@ export default function PromptSection() {
       setEditing(null);
       setOpen({ id: entry.id, entry });
       setSaved({ filters: now.current.filters, entry });
+      changed(entry.id, entry);
       setSaid({ ok: true, text: wasRedacted(result.body, entry) ?`Saved. ${REDACTED_NOTE}` : 'Saved.' });
       await now.current.load();
     } catch (e) {
@@ -222,6 +228,7 @@ export default function PromptSection() {
       ++asked.current;
       setOpen(null);
       setSaved(prev => (prev?.entry.id === entry.id ? null : prev));
+      changed(entry.id, null);
     } catch (e) {
       setSaid({ ok: false, text: failure('delete it', e) });
     }

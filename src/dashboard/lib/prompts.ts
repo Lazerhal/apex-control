@@ -55,6 +55,13 @@ export function withSaved(items: PromptItem[], saved: PromptItem | null): Prompt
   return !saved || items.some(item => item.id === saved.id) ? items : [saved, ...items];
 }
 
+// The list after one entry was changed, or with null deleted, until it is loaded again
+export function withChange(list: PromptList, id: string, entry: PromptItem | null): PromptList {
+  if (!list.items.some(item => item.id === id)) return list;
+  if (entry) return { ...list, items: list.items.map(item => (item.id === id ? entry : item)) };
+  return { ...list, items: list.items.filter(item => item.id !== id), total: list.total - 1 };
+}
+
 // The same kinds as KINDS in src/scribe/prompt_rules.py (checked in the tests)
 export const KINDS = ['build', 'research', 'review', 'writing', 'planning', 'other'];
 export const PAGE = 20;
@@ -179,7 +186,7 @@ function problem(body: Partial<PromptBody>, isNew: boolean): string | null {
   if ('prompt' in body && !body.prompt) return 'Paste the prompt.';
   if (!isNew && 'title' in body && !body.title) return 'Give it a title.';
   if (body.project && !/^[A-Z]{2,5}$/.test(body.project)) return `Not a project key: ${body.project}`;
-  if (body.link && !/^https?:\/\/\S+$/i.test(body.link)) return 'The link must start with https://';
+  if (body.link && !/^https?:\/\/\S+$/i.test(body.link)) return 'The link must start with https:// or http://';
   if (body.tags && body.tags.length > MAX_TAGS) return `At most ${MAX_TAGS} tags.`;
   if (body.tags?.some(t => t.length > MAX_TAG)) return `Keep each tag to ${MAX_TAG} characters.`;
   return null;
@@ -198,8 +205,8 @@ export function bodyOf(form: PromptForm, before?: PromptForm): { body: Partial<P
   return error ? { error } : { body };
 }
 
-export function promptError(what: string, status: number | null, detail: string | null): string {
-  if (status === 404) return 'That entry is no longer there.';
+export function promptError(what: string, status: number | null, detail: string | null, gone = 'That entry is no longer there.'): string {
+  if (status === 404) return gone;
   if (status === 422 && detail) return detail;
   return `Could not ${what}.`;
 }

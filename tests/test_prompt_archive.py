@@ -469,6 +469,9 @@ async def test_keeping_a_scout_report(client, db):
         "grok", "xai", 4000, "grok: off")
     again = (await client.post(f"/api/prompts/scout/{report_id}")).json()
     assert again["created"] is False and again["entry"]["id"] == entry["id"]
+    other = await report(db, question="And now?", fallback_reason=f"grok: refused {GITHUB_KEY}")
+    kept = (await client.post(f"/api/prompts/scout/{other}")).json()["entry"]
+    assert (kept["fallback_reason"], kept["redacted"]) == ("grok: refused [redacted]", True)
     # Deleted by hand, it can be kept again
     await client.delete(f"/api/prompts/{entry['id']}")
     assert (await client.post(f"/api/prompts/scout/{report_id}")).json()["created"] is True

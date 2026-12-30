@@ -272,7 +272,8 @@ async def run_job() -> None:
 
 # The texts an entry can hold, and how long each may be
 TEXTS = {"title": MAX_TITLE, "prompt": MAX_PROMPT, "result": MAX_RESULT, "note": MAX_NOTE,
-         "link": MAX_LINK, "model": MAX_MODEL, "provider": MAX_PROVIDER}
+         "link": MAX_LINK, "model": MAX_MODEL, "provider": MAX_PROVIDER,
+         "fallback_reason": MAX_NOTE}
 
 
 def _clean_fields(fields: dict) -> tuple[dict, bool]:
@@ -301,13 +302,13 @@ async def keep_report(db: AsyncSession, report_id: uuid.UUID) -> tuple[PromptArc
     listed = "\n".join(f"[{n}] {s.get('title') or ''} {s.get('url') or ''}".rstrip()
                        for n, s in enumerate(sources, 1))
     result = report.answer + (f"\n\nSources:\n{listed}" if listed else "")
-    texts, hidden = _clean_fields({"prompt": report.question, "result": result})
+    texts, hidden = _clean_fields({"prompt": report.question, "result": result,
+                                   "fallback_reason": report.fallback_reason})
     made = await db.execute(insert(PromptArchive).values(
         id=uuid.uuid4(), project_id=report.project_id, source="scout", source_id=report.id,
         kind="research", title=title_of(texts["prompt"]), **texts, redacted=hidden,
         model=report.model, provider=SCOUT_PROVIDERS.get(report.provider_used, report.provider_used),
-        fallback_reason=report.fallback_reason, duration_ms=report.latency_ms, tags=[],
-        worked_at=report.created_at,
+        duration_ms=report.latency_ms, tags=[], worked_at=report.created_at,
     ).on_conflict_do_nothing(constraint="uq_prompt_archive_source"))
     await db.commit()
     entry = (await db.execute(select(PromptArchive).where(

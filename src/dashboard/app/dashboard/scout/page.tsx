@@ -74,7 +74,7 @@ function KeepAnswer({ id }: { id: string }) {
       setState('kept');
     } catch (e) {
       console.error(e);
-      setError(e instanceof ApiError ? promptError('keep it', e.status, e.detail) : promptError('keep it', null, null));
+      setError(e instanceof ApiError ? promptError('keep it', e.status, e.detail, 'That report is gone.') : promptError('keep it', null, null));
       setState('idle');
     }
   };
