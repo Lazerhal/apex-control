@@ -181,8 +181,9 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     # Every query below reads one snapshot, so each list agrees with its count
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
 
-    # A parked project is left out of everything here but the money totals: what it costs is still
-    # spent, and the totals agree with Ledger's. The page names the parked ones
+    # A parked project is left out of everything here but the money totals (what it costs is still
+    # spent, and the totals agree with Ledger's) and the approvals, which wait for a person's
+    # answer whatever the stage. The page names the parked ones
     everyone = (await db.execute(
         select(Project).where(Project.deleted_at.is_(None))
         .order_by(Project.key.is_(None), Project.key, Project.name, Project.id))).scalars().all()
