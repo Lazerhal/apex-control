@@ -96,13 +96,20 @@ def _number(value) -> float | None:
 
 async def _income_known(db, now: datetime) -> set[uuid.UUID]:
     """The projects whose income Ledger reads: a US dollar record at any time, and every account
-    those came from read whole for the last MONTH_DAYS days and up to INCOME_FRESH ago. An account
-    whose key was taken out no longer counts once its records are older than that: it can't be
-    read again, and would keep the project's old revenue there for good."""
+    of theirs read whole for the last MONTH_DAYS days and up to INCOME_FRESH ago: those a key is
+    set for (one never read yet may hold sales nobody has seen) and those their records came from.
+    An account whose key was taken out no longer counts once its records are older than that: it
+    can't be read again, and would keep the project's old revenue there for good."""
     month_ago = now - timedelta(days=MONTH_DAYS)
-    read_now = {(a.source, a.account) for a in income_accounts()}
+    ids = dict((await db.execute(select(Project.key, Project.id).where(
+        Project.deleted_at.is_(None), Project.key.is_not(None)))).all())
+    read_now = set()
     seen: dict = {}  # project id: every account it had income from
     needed: dict = {}  # project id: those that have to be read whole
+    for a in income_accounts():
+        read_now.add((a.source, a.account))
+        for key in [a.account] if a.products is None else a.products.values():
+            needed.setdefault(ids.get(key), set()).add((a.source, a.account))
     for pid, source, account, last in (await db.execute(
             select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
                    func.max(IncomeRecord.occurred_at))
@@ -135,8 +142,10 @@ async def write_totals(session_factory=AsyncSessionLocal, now: datetime | None =
             await ledger_lock(db)
             await db.execute(select(Project.id).where(Project.deleted_at.is_(None))
                              .order_by(Project.id).with_for_update(key_share=True))
-        register = await load_register(db, now, MONTH_DAYS)
+        # Before the income itself: the income sync commits a read's records together with how far
+        # it got, so what counts as read whole here is in the figures read after it
         income_known = await _income_known(db, now)
+        register = await load_register(db, now, MONTH_DAYS)
         for pl in register.projects:
             project = pl.project
             name = project.key or project.apex_id

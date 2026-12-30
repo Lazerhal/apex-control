@@ -13,6 +13,7 @@ old name would count a second time, as a cost of the docs' own.
 Only APEX's own database changes. The caller holds Ledger's lock (src/ledger/lock.py) and commits.
 """
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -39,6 +40,7 @@ class Line:
     row: object  # CostItem or Service
     project_id: uuid.UUID
     whole: bool  # it gave the vendor's whole bill, not the project's share
+    alone: bool = True  # no other of the project's cost items (or services) agreed too
 
 
 @dataclass
@@ -119,6 +121,9 @@ async def before(db: AsyncSession, vendor: LedgerVendor) -> Before:
             lines.append(Line(row, row.project_id, whole=False))
         elif _same(month, now.whole):
             lines.append(Line(row, row.project_id, whole=True))
+    kinds = Counter((line.project_id, type(line.row)) for line in lines)
+    for line in lines:
+        line.alone = kinds[line.project_id, type(line.row)] == 1
     return Before(lines, rows, vendor.name, vendor.plan)
 
 
@@ -149,8 +154,10 @@ async def _rename(db: AsyncSession, vendor: LedgerVendor, was: Before) -> set[uu
 async def after(db: AsyncSession, vendor: LedgerVendor, was: Before) -> int:
     """To call after the change, before the commit: the lines that agreed take the new figure,
     and a tier that was the old plan takes the new one. A project that stopped using the vendor
-    keeps its lines, and so does every line when the cost isn't known any more. A new name goes to
-    every line (_rename). Returns how many lines changed."""
+    keeps its lines, and so does every line when the cost isn't known any more. Where several
+    services (or cost items) of a project agreed, two free ones say, none takes the figure: each
+    would have all of it, and Ledger can't tell their parts, so it lists the difference. A new
+    name goes to every line (_rename). Returns how many lines changed."""
     await db.flush()
     changed = await _rename(db, vendor, was) if vendor.name != was.name else set()
     now = await figures(db, vendor)
@@ -159,7 +166,7 @@ async def after(db: AsyncSession, vendor: LedgerVendor, was: Before) -> int:
         if line.project_id not in now.shares or value is None:
             continue
         shown = _monthly(line.row), getattr(line.row, "tier", None)
-        if not _same(shown[0], value):
+        if line.alone and not _same(shown[0], value):
             _set(line.row, value)
         if same_name(shown[1], was.plan) and not same_name(vendor.plan, was.plan):
             _set_plan(line.row, vendor.plan)
