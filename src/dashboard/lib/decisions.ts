@@ -23,11 +23,18 @@ export type Decision = {
 export type DecisionData = { total: number; decisions: Decision[] };
 
 // Every decision, a page at a time, so that the filters and the search on the page miss none. One
-// that comes twice, because another was logged between two pages, is kept once
+// that comes twice, because another was logged between two pages, is kept once. After a delete between
+// two pages the rest has moved up, so it starts over: the next page would leave one out
 export async function allDecisions(fetchPage: (path: string) => Promise<DecisionData>): Promise<Decision[]> {
   const found = new Map<string, Decision>();
-  for (let offset = 0; ;) {
+  for (let offset = 0, total = 0; ;) {
     const page = await fetchPage(offset ? `/api/decisions?offset=${offset}` : '/api/decisions');
+    if (offset && page.total < total) {
+      found.clear();
+      offset = 0;
+      continue;
+    }
+    total = page.total;
     for (const d of page.decisions) found.set(d.id, d);
     offset += page.decisions.length;
     if (page.decisions.length === 0 || offset >= page.total) return Array.from(found.values());
@@ -43,6 +50,14 @@ export function withSaved(decisions: Decision[], saved: Decision): Decision[] {
     ? others.map(d => (d.id === saved.id ? saved : d))
     : [saved, ...others];
   return list.sort((a, b) => b.date.localeCompare(a.date)); // within a day the order stays
+}
+
+// The list without one that was just deleted. What it had replaced is replaced by what replaced it, or
+// stands again, as in the journal
+export function withoutDeleted(decisions: Decision[], gone: Decision): Decision[] {
+  return decisions.filter(d => d.id !== gone.id).map(d => (
+    d.project.id === gone.project.id && gone.ref && d.replaced_by === gone.ref
+      ? { ...d, replaced_by: gone.replaced_by } : d));
 }
 
 export function projectLabel(project: { key: string | null; apex_id: string }): string {

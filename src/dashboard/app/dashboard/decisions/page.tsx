@@ -17,6 +17,7 @@ import {
   projectsOf,
   saveError,
   withSaved,
+  withoutDeleted,
 } from '@/lib/decisions';
 
 const smallButton = {
@@ -194,6 +195,7 @@ export default function DecisionsPage() {
     setActionError(null);
     try {
       await apiFetch(decisionPath(d.id), { method: 'DELETE' });
+      setDecisions(prev => withoutDeleted(prev, d));
     } catch (e) {
       console.error(e);
       if (!(e instanceof ApiError && e.status === 404)) setActionError(`Could not delete ${d.ref ?? 'the decision'}.`);

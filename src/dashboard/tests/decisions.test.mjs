@@ -82,6 +82,28 @@ test('one that was just saved is in the list without loading it again', () => {
   assert.equal(list[2].replaced_by, null); // the list it got is left as it was
 });
 
+test('a delete between two pages leaves none out', async () => {
+  let list = ['a', 'b', 'c', 'd', 'e'].map(id => decision({ id }));
+  const found = await lib.allDecisions(async (path) => {
+    const offset = Number(new URL(path, 'http://x').searchParams.get('offset') ?? 0);
+    const page = { total: list.length, decisions: list.slice(offset, offset + 2) };
+    if (list.length === 5) list = list.slice(1); // 'a' is deleted after the first page
+    return page;
+  });
+  assert.deepEqual(found.map(d => d.id), ['b', 'c', 'd', 'e']);
+});
+
+test('one that was just deleted is out of the list without loading it again', () => {
+  const list = [
+    decision({ id: 'd3', ref: 'D-002', replaced_by: 'D-003', replaces: ['D-001'] }),
+    decision({ id: 'd2', project: OLD, replaced_by: 'D-002' }),
+    decision({ replaced_by: 'D-002' }),
+  ];
+  const left = (gone) => lib.withoutDeleted(list, gone).map(d => `${d.id} ${d.replaced_by}`);
+  assert.deepEqual(left(list[0]), ['d2 D-002', 'd1 D-003']);
+  assert.deepEqual(left({ ...list[0], replaced_by: null }), ['d2 D-002', 'd1 null']);
+});
+
 test('a title is shown apart only when it is not how the decision starts', () => {
   assert.equal(lib.hasOwnTitle(decision()), false);
   assert.equal(lib.hasOwnTitle(decision({ title: 'Backups go…', decision_made: 'Backups  go\nto Drive' })), false);
