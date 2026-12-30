@@ -74,6 +74,7 @@ export default function FindingsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showClosed, setShowClosed] = useState(false);
+  const [showParked, setShowParked] = useState(false);
   const [project, setProject] = useState('all');
   const [severity, setSeverity] = useState('all');
   const [type, setType] = useState('all');
@@ -120,7 +121,7 @@ export default function FindingsPage() {
   const load = useCallback((): Promise<void> => {
     loadCheck();
     const id = ++latestLoad.current;
-    const query = findingQuery({ includeClosed: showClosed, limit: LIMIT, project: projectKey, severity });
+    const query = findingQuery({ includeClosed: showClosed, includeParked: showParked, limit: LIMIT, project: projectKey, severity });
     return apiFetch(`/api/findings${query}`).then(
       (data: Finding[]) => {
         if (id !== latestLoad.current) return;
@@ -135,7 +136,7 @@ export default function FindingsPage() {
         setLoading(false);
       },
     );
-  }, [showClosed, projectKey, severity, loadCheck]);
+  }, [showClosed, showParked, projectKey, severity, loadCheck]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -163,7 +164,13 @@ export default function FindingsPage() {
 
   const shown = sortFindings(filterFindings(findings, { project, severity, type, search }));
   const counts = countFindings(filterFindings(findings, { project, severity, type }));
-  const projectLabels = projects ? projects.map(p => p.label) : projectOptions(findings);
+  const projectLabels = projects
+    ? projects.filter(p => showParked || !p.parked).map(p => p.label) : projectOptions(findings);
+  const toggleParked = (on: boolean) => {
+    setShowParked(on);
+    // Its chip goes away with the others, so a parked project can't stay picked
+    if (!on && projects?.some(p => p.parked && p.label === project)) setProject('all');
+  };
   const types = typeOptions(findings);
   const filtered = project !== 'all' || severity !== 'all' || type !== 'all' || search.trim() !== '';
   // The empty, unfiltered page tells the check itself; every other view gets a warning line
@@ -228,6 +235,13 @@ export default function FindingsPage() {
           <input type="checkbox" checked={showClosed} onChange={e => setShowClosed(e.target.checked)} />
           Show rejected and done
         </label>
+        {/* Also while the projects can't be read: a parked one may be among them */}
+        {(!projects || projects.some(p => p.parked)) && (
+          <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+            <input type="checkbox" checked={showParked} onChange={e => toggleParked(e.target.checked)} />
+            Show parked projects
+          </label>
+        )}
       </div>
 
       {findings.length >= LIMIT && (

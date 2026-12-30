@@ -112,15 +112,18 @@ export function projectOptions(tasks: BoardTask[]): string[] {
   return Array.from(new Set(tasks.map(t => projectLabel(t.project)))).sort();
 }
 
-export type ProjectChoice = { label: string; key: string | null };
+export type ProjectChoice = { label: string; key: string | null; parked?: boolean };
 
 // One filter chip per live project, from the projects list, so a project shows even when
-// none of its tasks is loaded. Only a project with a key can be filtered by the API.
-export function projectChoices(projects: { key?: string | null; apex_id: string }[]): ProjectChoice[] {
+// none of its tasks is loaded. Only a project with a key can be filtered by the API. A parked
+// one is marked: the page offers it only with Show parked on
+export function projectChoices(projects: { key?: string | null; apex_id: string; stage?: string }[]): ProjectChoice[] {
   const seen = new Map<string, ProjectChoice>();
   for (const p of projects) {
     const label = p.key || p.apex_id;
-    if (!seen.has(label)) seen.set(label, { label, key: p.key || null });
+    if (!seen.has(label)) {
+      seen.set(label, { label, key: p.key || null, ...(p.stage === 'parked' && { parked: true }) });
+    }
   }
   return Array.from(seen.values()).sort((a, b) => a.label.localeCompare(b.label));
 }
@@ -135,12 +138,14 @@ export function priorityOptions(tasks: BoardTask[]): string[] {
 // nothing leaves that filter off.
 export function taskQuery(params: {
   includeFinished?: boolean;
+  includeParked?: boolean;
   limit?: number;
   project?: string | null;
   priority?: string;
 }): string {
   const q = new URLSearchParams();
   if (params.includeFinished) q.set('include_finished', 'true');
+  if (params.includeParked) q.set('include_parked', 'true');
   if (params.project && params.project !== 'all') q.set('project', params.project);
   if (params.priority && params.priority !== 'all') q.set('priority', params.priority);
   if (params.limit) q.set('limit', String(params.limit));

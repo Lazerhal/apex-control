@@ -246,7 +246,7 @@ export default function ReportsPage() {
                 </Row>
               ))}
               {otherSpend(r.money) > 0 && (
-                <Row><Muted>other and deleted projects</Muted><span style={{ flex: 1 }} /><span style={{ fontFamily: 'var(--mono)' }}>{usd(otherSpend(r.money))}</span></Row>
+                <Row><Muted>other, parked and deleted projects</Muted><span style={{ flex: 1 }} /><span style={{ fontFamily: 'var(--mono)' }}>{usd(otherSpend(r.money))}</span></Row>
               )}
               {r.money.income.length === 0
                 ? <Row><span style={{ flex: 1 }}>Income</span><Muted>none recorded</Muted></Row>
@@ -307,6 +307,11 @@ export default function ReportsPage() {
                 </div>
               ))}
             </div>
+          )}
+          {r.parked.length > 0 && (
+            <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '10px 0 0' }}>
+              Parked and left out, except of the money totals: {r.parked.map(projectLabel).join(', ')}
+            </p>
           )}
         </div>
       )}

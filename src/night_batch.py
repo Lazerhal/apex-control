@@ -39,7 +39,7 @@ from sqlalchemy import select
 
 from src import gpu_broker, llm, local_review
 from src.config import get_settings
-from src.db.models import Project
+from src.db.models import Project, not_parked
 from src.db.session import AsyncSessionLocal
 from src.grok_review import REPO, ReviewError, check_pr, gh
 from src.scribe.markdown import parse
@@ -292,10 +292,11 @@ async def draft_file(model, name: str, current: str, overview: str,
 
 
 async def projects() -> list[tuple[str | None, str | None]]:
-    """Each project's key and local repo folder."""
+    """Each project's key and local repo folder. Not a parked one's: nothing is drafted for it, or
+    told about it in the morning."""
     async with AsyncSessionLocal() as session:
         return list((await session.execute(
-            select(Project.key, Project.local_path).where(Project.deleted_at.is_(None))
+            select(Project.key, Project.local_path).where(Project.deleted_at.is_(None), not_parked())
             .order_by(Project.created_at))).all())
 
 

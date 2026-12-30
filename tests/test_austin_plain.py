@@ -212,6 +212,7 @@ def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
 
 @pytest.mark.parametrize("command", [
     "/task XYZ Fix it", "/forge lite APX x", "/forge cancel APX-1", "/forge APX",
+    "/forge hide APX-1", "/forge unhide APX-1",
     "/mode turbo", "/gpu melt", "/today now", "/project", "/project XYZ", "/summary APX GGD",
     "/unknown thing", "/weekly", "task APX x", "", "/resume now", "/new please", "/idea",
     "/scout", "/Status!", "/gpu gaming 999", "/gpu gaming 0", "/gpu gaming soon",
