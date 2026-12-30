@@ -4,7 +4,7 @@ The vectors are plain real[] and pgvector is not needed here: the index job adds
 itself once the server has it (README: Semantic search), so this runs on any Postgres.
 
 Revision ID: b9e4f17c2a68
-Revises: e8b3d61f0a27
+Revises: c9f4e1b72d35
 Create Date: 2026-12-30 15:00:00.000000
 
 """
@@ -17,7 +17,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'b9e4f17c2a68'
-down_revision: Union[str, Sequence[str], None] = 'e8b3d61f0a27'
+down_revision: Union[str, Sequence[str], None] = 'c9f4e1b72d35'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

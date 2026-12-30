@@ -154,12 +154,18 @@ async def test_what_outlives_its_project_stays_without_it(client, db, session, e
                      "'m', 'a', 'x')", gone)
     await add_note(db, gone, "goes with it")
     await update_index(embedder)
+
+    async def found():
+        return {(h.kind, h.project_id) for h in await search_text(session, embedder, "anything")}
+    assert await found() == {(kind, gone) for kind in ("project", "idea", "asset", "scout", "note")}
     await db.execute("update projects set deleted_at = now() where id = $1", gone)
+    # The search knows it at once, the index after its next run
+    assert await found() == {("idea", None), ("asset", None), ("scout", None)}
     outcome = await update_index(embedder)
     assert (outcome.indexed, outcome.removed) == (3, 2)
-    hits = await search_text(session, embedder, "anything")
-    assert {(h.kind, h.project_id) for h in hits} == {
-        ("idea", None), ("asset", None), ("scout", None)}
+    assert await found() == {("idea", None), ("asset", None), ("scout", None)}
+    await db.execute("update ideas set deleted_at = now()")
+    assert await found() == {("asset", None), ("scout", None)}
 
 
 async def test_only_what_changed_is_sent_again(client, db, embedder, model):

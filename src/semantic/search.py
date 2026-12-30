@@ -10,8 +10,8 @@ filters, and takes milliseconds for the few thousand pieces APEX has. A score is
 similarity, 1 for the same meaning. What counts as close enough depends on the use, so callers set
 min_score; the scores of real items decide it, not a guess here.
 
-An item changed or removed since the last index run is found as it was: a caller that acts on a hit
-reads the item itself first.
+A deleted project or idea is gone from the results at once. Any other item changed or removed since
+the last index run is found as it was: a caller that acts on a hit reads the item itself first.
 """
 import uuid
 from dataclasses import dataclass
@@ -20,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.semantic.index import require_pgvector
+from src.semantic.sources import SOURCES
 
 LIMIT = 10
 
@@ -36,18 +37,25 @@ class Hit:
 
 _SQL = """
 WITH scored AS (
-    SELECT c.kind, c.item_id, c.project_id, c.title, c.content,
+    SELECT c.kind, c.item_id, c.title, c.content,
+           CASE WHEN p.deleted_at IS NULL THEN c.project_id END AS project_id,
            1 - (CAST(c.embedding AS vector) <=> CAST(q.embedding AS vector)) AS score
     FROM semantic_chunks c
     CROSS JOIN ({query}) q
     LEFT JOIN projects p ON p.id = c.project_id
-    WHERE c.model = :model AND p.deleted_at IS NULL {filters}
+    WHERE c.model = :model
+      AND (p.deleted_at IS NULL OR c.kind = ANY(CAST(:outliving AS text[])))
+      AND NOT (c.kind = 'idea' AND EXISTS (
+          SELECT 1 FROM ideas i WHERE i.id = c.item_id AND i.deleted_at IS NOT NULL))
+      {filters}
 ), best AS (
     SELECT DISTINCT ON (kind, item_id) * FROM scored ORDER BY kind, item_id, score DESC
 )
 SELECT * FROM best ORDER BY score DESC, kind, item_id LIMIT :limit
 """
-_A_VECTOR = "SELECT CAST(:vector AS real[]) AS embedding"
+# As in read_items: these stay when their project is deleted, without it
+_OUTLIVING = [kind for kind, source in SOURCES.items() if source.outlives_project]
+_A_VECTOR ="SELECT CAST(:vector AS real[]) AS embedding"
 _AN_ITEM = ("SELECT embedding FROM semantic_chunks "
             "WHERE kind = :of_kind AND item_id = :of_id AND model = :model")
 
@@ -57,7 +65,7 @@ async def _search(db: AsyncSession, query: str, values: dict, model: str, *,
                   not_project_id: uuid.UUID | None = None, limit: int = LIMIT,
                   min_score: float | None = None) -> list[Hit]:
     await require_pgvector(db)
-    filters, values = [], {**values, "model": model, "limit": limit}
+    filters, values = [], {**values, "model": model, "limit": limit, "outliving": _OUTLIVING}
     if "of_id" in values:
         filters.append("AND NOT (c.kind = :of_kind AND c.item_id = :of_id)")
     if kinds is not None:
