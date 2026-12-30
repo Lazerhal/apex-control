@@ -97,6 +97,8 @@ export default function DashboardPage() {
   }
 
   const profit = summary?.financials.monthly_profit_usd ?? 0;
+  // Parked projects have no card here; the Projects page lists them
+  const parked = summary?.projects.by_stage?.parked ?? 0;
 
   return (
     <div>
@@ -107,7 +109,7 @@ export default function DashboardPage() {
         </p>
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px', marginBottom: '28px' }}>
-        <StatCard label="Projects" value={summary?.projects.total ?? 0} sub={(summary?.projects.by_stage?.live ?? 0) + " live"} />
+        <StatCard label="Projects" value={summary?.projects.total ?? 0} sub={(summary?.projects.by_stage?.live ?? 0) + " live" + (parked ? `, ${parked} parked` : "")} />
         <StatCard label="Open Tasks" value={summary?.tasks.open ?? 0} sub={(summary?.tasks.critical ?? 0) + " critical"} />
         <StatCard label="New Ideas" value={summary?.ideas.new ?? 0} />
         <StatCard label="Monthly Cost" value={"$" + (summary?.financials.monthly_cost_usd.toFixed(2) ?? "0")} />
@@ -119,7 +121,7 @@ export default function DashboardPage() {
           Active Projects
         </h2>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '14px' }}>
-          {projects.map(p => <ProjectCard key={p.id} project={p} onClick={() => router.push(`/dashboard/projects/${p.id}`)} />)}
+          {projects.filter(p => p.stage !== 'parked').map(p => <ProjectCard key={p.id} project={p} onClick={() => router.push(`/dashboard/projects/${p.id}`)} />)}
         </div>
       </div>
     </div>

@@ -49,6 +49,7 @@ export default function TasksPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showFinished, setShowFinished] = useState(false);
+  const [showParked, setShowParked] = useState(false);
   const [project, setProject] = useState('all');
   const [priority, setPriority] = useState('all');
   const [search, setSearch] = useState('');
@@ -69,7 +70,7 @@ export default function TasksPage() {
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const request = ++latestLoad.current;
-    const query = taskQuery({ includeFinished: showFinished, limit: LIMIT, project: projectKey, priority });
+    const query = taskQuery({ includeFinished: showFinished, includeParked: showParked, limit: LIMIT, project: projectKey, priority });
     return api.getAllTasks(query).then(
       (result: BoardTask[]) => {
         if (request !== latestLoad.current) return;
@@ -84,7 +85,7 @@ export default function TasksPage() {
         setLoading(false);
       },
     );
-  }, [showFinished, projectKey, priority]);
+  }, [showFinished, showParked, projectKey, priority]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -107,7 +108,13 @@ export default function TasksPage() {
 
   const shown = sortTasks(filterTasks(tasks, { project, priority, search }));
   const counts = countTasks(filterTasks(tasks, { project, priority }));
-  const projectLabels = projects ? projects.map(p => p.label) : projectOptions(tasks);
+  const projectLabels = projects
+    ? projects.filter(p => showParked || !p.parked).map(p => p.label) : projectOptions(tasks);
+  const toggleParked = (on: boolean) => {
+    setShowParked(on);
+    // Its chip goes away with the others, so a parked project can't stay picked
+    if (!on && projects?.some(p => p.parked && p.label === project)) setProject('all');
+  };
   const priorityLabels = Array.from(new Set([...PRIORITY_ORDER, ...priorityOptions(tasks)]));
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
@@ -152,6 +159,12 @@ export default function TasksPage() {
           <input type="checkbox" checked={showFinished} onChange={e => setShowFinished(e.target.checked)} />
           Show finished
         </label>
+        {projects?.some(p => p.parked) && (
+          <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+            <input type="checkbox" checked={showParked} onChange={e => toggleParked(e.target.checked)} />
+            Show parked projects
+          </label>
+        )}
       </div>
 
       {tasks.length >= LIMIT && (

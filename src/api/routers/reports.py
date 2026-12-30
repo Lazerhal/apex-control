@@ -21,7 +21,7 @@ from src.api.schemas import (
 )
 from src.db.models import (
     ApprovalRequest, ChangeRequest, DocSyncState, Event, Idea, IncomeRecord, MachineAlert,
-    ModelRun, Project, Recommendation, RepoActivity, ScoutReport, Task,
+    ModelRun, Project, ProjectStage, Recommendation, RepoActivity, ScoutReport, Task, not_parked,
 )
 from src.db.session import get_db
 from src.model_log import ON_A_PLAN
@@ -41,6 +41,7 @@ STALE_PR_AFTER = timedelta(days=3)
 QUIET_AFTER = timedelta(days=30)
 BUSY_STAGES = ("active-development", "live")
 LOW_COMPLETENESS = 50
+PARKED = ProjectStage.parked.value
 
 
 def _ref(p: Project) -> TaskBoardProject:
@@ -180,10 +181,13 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     # Every query below reads one snapshot, so each list agrees with its count
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
 
-    projects = (await db.execute(
+    # A parked project is left out of everything here but the money totals: what it costs is still
+    # spent, and the totals agree with Ledger's. The page names the parked ones
+    everyone = (await db.execute(
         select(Project).where(Project.deleted_at.is_(None))
         .order_by(Project.key.is_(None), Project.key, Project.name, Project.id))).scalars().all()
-    live = Project.deleted_at.is_(None)
+    projects = [p for p in everyone if p.stage != PARKED]
+    live = and_(Project.deleted_at.is_(None), not_parked())
 
     # Shipped: tasks done, Forge requests merged
     done = select(Task, Project).join(Project, Task.project_id == Project.id).where(
@@ -191,7 +195,9 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     tasks_done_count = await db.scalar(select(func.count()).select_from(done.subquery()))
     tasks_done = [_task(t, p) for t, p in (await db.execute(
         done.order_by(Task.completed_at.desc(), Task.id).limit(LIST_LIMIT))).all()]
-    changes = select(ChangeRequest, Project).join(Project, ChangeRequest.project_id == Project.id)
+    changes = (select(ChangeRequest, Project)
+               .join(Project, ChangeRequest.project_id == Project.id)
+               .where(ChangeRequest.hidden_at.is_(None)))
     finished_in = in_period(func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at))
     merged_query = changes.where(live, ChangeRequest.status == "merged", finished_in)
     merged_count = await db.scalar(select(func.count()).select_from(merged_query.subquery()))
@@ -286,7 +292,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         model_failures += failures
         p = by_id.get(project_id)
         if project_id is not None and p is None:
-            continue  # a deleted project's calls count in the total only
+            continue  # a deleted or parked project's calls count in the total only
         spend.append(ReportSpend(project=_ref(p) if p else None, cost_usd=round(float(cost), 6),
                                  calls=calls))
     spend.sort(key=lambda s: (-s.cost_usd, -s.calls))
@@ -304,8 +310,8 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         model_cost_usd=round(model_cost, 6), model_plan_usd=round(plan_value, 6),
         model_calls=model_calls,
         model_failures=model_failures, spend_by_project=spend, income=income,
-        monthly_cost_usd=float(sum((p.monthly_cost_usd or 0) for p in projects)),
-        monthly_revenue_usd=float(sum((p.monthly_revenue_usd or 0) for p in projects)))
+        monthly_cost_usd=float(sum((p.monthly_cost_usd or 0) for p in everyone)),
+        monthly_revenue_usd=float(sum((p.monthly_revenue_usd or 0) for p in everyone)))
 
     # Activity on the event bus
     module_rows = (await db.execute(
@@ -349,4 +355,5 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
                           stale_prs_partial=stale_prs_partial,
                           ci_failing=ci_failing),
         next_up=next_up, money=money, activity=activity, intake=intake, machine=machine,
-        projects=await _projects_health(db, projects, until))
+        projects=await _projects_health(db, projects, until),
+        parked=[_ref(p) for p in everyone if p.stage == PARKED])

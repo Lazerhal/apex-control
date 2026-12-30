@@ -97,6 +97,7 @@ export type Report = {
   intake: { ideas: number; findings: number; scout_reports: number; approvals_requested: number };
   machine: { alerts_started: number; critical_alerts: number; open_alerts: number };
   projects: ProjectHealth[];
+  parked: ReportProject[]; // left out of all the above but the money totals
 };
 
 // The same periods and levels as REPORT_PERIODS and HEALTH_LEVELS in src/api/schemas.py

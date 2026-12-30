@@ -308,6 +308,11 @@ export default function ReportsPage() {
               ))}
             </div>
           )}
+          {r.parked.length > 0 && (
+            <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '10px 0 0' }}>
+              Parked and left out, except of the money totals: {r.parked.map(projectLabel).join(', ')}
+            </p>
+          )}
         </div>
       )}
     </div>

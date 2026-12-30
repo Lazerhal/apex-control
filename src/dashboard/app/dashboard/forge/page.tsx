@@ -9,10 +9,13 @@ import {
   STATUS_COLORS,
   ago,
   canCancel,
+  canHide,
   cancelError,
   cancelPath,
   countRequests,
   filterRequests,
+  hideError,
+  hidePath,
   prLabel,
   projectOptions,
   requestQuery,
@@ -70,16 +73,17 @@ export default function ForgePage() {
   const [group, setGroup] = useState<StatusGroup | 'all'>('all');
   const [project, setProject] = useState('all');
   const [search, setSearch] = useState('');
+  const [showHidden, setShowHidden] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   // The request whose Cancel was pressed once and now asks to be confirmed
   const [confirming, setConfirming] = useState<string | null>(null);
-  // The requests whose cancel is in flight, each on its own, so one finishing never frees another
+  // The requests whose cancel, hide or unhide is in flight, each on its own, so one finishing never frees another
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
 
   // State is set only in the promise's callbacks, after the answer arrives
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
-    return apiFetch(`/api/change-requests${requestQuery({ limit: LIMIT })}`)
+    return apiFetch(`/api/change-requests${requestQuery({ limit: LIMIT, includeHidden: showHidden })}`)
       .then((data: ChangeRequest[]) => {
         if (id !== latestLoad.current) return;
         setRequests(data);
@@ -93,7 +97,7 @@ export default function ForgePage() {
       .finally(() => {
         if (id === latestLoad.current) setLoading(false);
       });
-  }, []);
+  }, [showHidden]);
 
   useEffect(() => {
     load();
@@ -103,24 +107,31 @@ export default function ForgePage() {
     return () => clearInterval(timer);
   }, [load]);
 
-  const cancel = async (cr: ChangeRequest) => {
+  // The newest load, so a refresh after an action uses Show hidden as it is by then
+  const latestLoadFn = useRef(load);
+  useEffect(() => { latestLoadFn.current = load; }, [load]);
+
+  const act = async (cr: ChangeRequest, path: string, failed: (status: number | null) => string) => {
     setBusy(prev => new Set(prev).add(cr.id));
     setConfirming(null);
     setActionError(null);
     try {
-      await apiFetch(cancelPath(cr), { method: 'POST' });
+      await apiFetch(path, { method: 'POST' });
     } catch (e) {
       console.error(e);
-      setActionError(cancelError(cr.key, e instanceof ApiError ? e.status : null));
+      setActionError(failed(e instanceof ApiError ? e.status : null));
     }
     // Reload either way: a 409 means the request moved on
-    await load();
+    await latestLoadFn.current();
     setBusy(prev => {
       const next = new Set(prev);
       next.delete(cr.id);
       return next;
     });
   };
+  const cancel = (cr: ChangeRequest) => act(cr, cancelPath(cr), status => cancelError(cr.key, status));
+  const setHidden = (cr: ChangeRequest, hide: boolean) =>
+    act(cr, hidePath(cr, hide), status => hideError(cr.key, hide, status));
 
   const shown = sortRequests(filterRequests(requests, { group, project, search }));
   const counts = countRequests(requests);
@@ -166,6 +177,10 @@ export default function ForgePage() {
           aria-label="Search requests"
           style={{ marginLeft: 'auto', padding: '7px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)', background: 'var(--bg-surface)', color: 'var(--text-primary)', fontSize: '13px', minWidth: '200px' }}
         />
+        <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+          <input type="checkbox" checked={showHidden} onChange={e => setShowHidden(e.target.checked)} />
+          Show hidden
+        </label>
       </div>
 
       {requests.length >= LIMIT && (
@@ -176,7 +191,7 @@ export default function ForgePage() {
 
       {loadError && requests.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
-          {requests.length === 0 ? 'No change requests yet. Start one with /forge KEY request in Telegram.' : 'No change requests match these filters.'}
+          {requests.length === 0 ? 'No change requests to show. Start one with /forge KEY request in Telegram.' : 'No change requests match these filters.'}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -187,7 +202,7 @@ export default function ForgePage() {
             return (
               <div key={cr.id} style={{
                 background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px',
-                padding: '12px 16px', borderLeft: `3px solid ${color}`,
+                padding: '12px 16px', opacity: cr.hidden_at ? 0.6 : 1, borderLeft: `3px solid ${color}`,
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
                   <button
@@ -206,6 +221,7 @@ export default function ForgePage() {
                       <span>{cr.model}</span>
                       <span title={cr.created_at}>{ago(cr.created_at)}</span>
                       {cr.turns_used > 0 && <span>{cr.turns_used} turns</span>}
+                      {cr.hidden_at && <span>hidden</span>}
                     </div>
                   </button>
                   {pr && (
@@ -224,6 +240,11 @@ export default function ForgePage() {
                     <button disabled={busy.has(cr.id)} onClick={() => setConfirming(cr.id)}
                       style={{ ...smallButton, cursor: busy.has(cr.id) ? 'wait' : 'pointer' }}>Cancel</button>
                   ))}
+                  {(cr.hidden_at || canHide(cr)) && (
+                    <button disabled={busy.has(cr.id)} onClick={() => setHidden(cr, !cr.hidden_at)}
+                      title={cr.hidden_at ? 'Back into the lists and counts' : 'Out of the lists and counts; nothing is deleted'}
+                      style={{ ...smallButton, cursor: busy.has(cr.id) ? 'wait' : 'pointer' }}>{cr.hidden_at ? 'Unhide' : 'Hide'}</button>
+                  )}
                 </div>
                 {expanded && (
                   <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)', fontSize: '13px' }}>

@@ -9,6 +9,7 @@ const STAGE_COLORS: Record<string, string> = {
   planning: '#F59E0B',
   idea: '#8B5CF6',
   paused: '#6B7280',
+  parked: '#94A3B8',
   retired: '#4B5563',
 };
 

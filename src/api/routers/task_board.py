@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager
 
 from src.api.schemas import ProjectKeyRef, SafeText, TaskBoardItem
-from src.db.models import Project, Task
+from src.db.models import Project, Task, not_parked
 from src.db.session import get_db
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
@@ -22,13 +22,15 @@ async def list_all_tasks(
     priority: SafeText | None = None,
     project: ProjectKeyRef | None = None,
     include_finished: bool = False,
+    include_parked: bool = False,
     limit: int = Query(200, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
     """Tasks of every live project, most urgent first, then newest first.
 
     Unfinished tasks only, unless `include_finished` is set or a `status` is named.
-    `project` is a project key such as APX (lower case is accepted).
+    `project` is a project key such as APX (lower case is accepted). A parked project's tasks are
+    left out, unless `include_parked` is set or `project` names it.
     """
     query = (select(Task).join(Project, Task.project_id == Project.id)
              .where(Project.deleted_at.is_(None))
@@ -42,6 +44,8 @@ async def list_all_tasks(
         query = query.where(Task.priority == priority)
     if project:
         query = query.where(Project.key == project)
+    elif not include_parked:
+        query = query.where(not_parked())
     rank = case({name: n for n, name in enumerate(PRIORITY_ORDER)}, value=Task.priority,
                 else_=len(PRIORITY_ORDER))
     result = await db.execute(
