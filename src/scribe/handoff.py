@@ -42,6 +42,7 @@ LEFT_OUT = "(left out: it looks like it holds a key, token or password)"
 DECISIONS_NAMED = 8   # of the ones that stand, in every handoff
 DECIDED = ("Already decided, so not to be opened again without a new reason (docs/decisions.md says why, "
            "and what would reopen each):")
+_DECIDED_BLOCK = re.compile(re.escape(DECIDED) + r"[ \t]*(?:\n- .*)*\n*")
 UNDER_WAY = ("queued", "planning", "building", "review", "approved")
 
 
@@ -182,7 +183,8 @@ async def what_happened(session, project: Project, since: datetime,
 
 def _quote(last: Handoff | None, name: str) -> str | None:
     """What the last handoff by a person or a session said."""
-    text = (getattr(last, name) or "").strip() if last else ""
+    # Without the decisions APEX had named in it: they are named anew, and one may be replaced since
+    text = _DECIDED_BLOCK.sub("", getattr(last, name) or "").strip() if last else ""
     if not text or name == "what_is_blocked" and text.rstrip(".").casefold() in (
             "nothing", "none", "nothing that apex knows of"):
         return None

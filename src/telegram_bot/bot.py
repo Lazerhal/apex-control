@@ -1563,7 +1563,8 @@ async def cmd_task(project: dict, text: str) -> str:
 
 DECIDE_USAGE = ("Usage:\n/decide <KEY> <what> because <why> — log a decision, e.g. /decide APX Backups go to "
                 "Google Drive because it is free up to 15 GB\n"
-                "/decide <KEY> <what> | <why> | <what would reopen it> — the same, in parts\n"
+                "/decide <KEY> <what> | <why> | <what would reopen it> — the same, in parts (the last "
+                "one may be left out)\n"
                 "/decide <KEY> instead of D-12: <what> because <why> — it takes D-12's place\n"
                 "/decide <KEY> — the decisions that stand\n"
                 "/decide <KEY> D-12 — one, with its reasons\n"
@@ -1629,7 +1630,9 @@ async def cmd_decide(project: dict, text: str) -> str:
     old = None
     if instead := INSTEAD_OF.fullmatch(text):
         old, text = instead[1], instead[2]
-    parts = text.split("|", 2) if "|" in text else BECAUSE.split(text, maxsplit=1)
+    parts = text.split("|", 2)
+    if len(parts) < 3:  # what because why, or what because why | what would reopen it
+        parts = [*BECAUSE.split(parts[0], maxsplit=1), *parts[1:]]
     what, why, reopen = [*(part.strip() for part in parts), "", ""][:3]
     if not what:
         return DECIDE_USAGE
@@ -1638,7 +1641,11 @@ async def cmd_decide(project: dict, text: str) -> str:
     made = await api_json("POST", "/api/decisions", "log the decision", json={
         **chosen, "decision_made": what, "rationale": why, "revisit_trigger": reopen or None,
         "instead_of": old})
-    lines = [f"{made['ref']} logged for {project['name']}: {one_line(made['title'], 200)}"]
+    # With what it took for the reason, so that a wrong reading is seen at once
+    lines = [f"{made['ref']} logged for {project['name']}: {one_line(made['title'], 200)}",
+             f"Why: {one_line(made['rationale'], 200)}"]
+    if made["revisit_trigger"]:
+        lines.append(f"Reopen if: {one_line(made['revisit_trigger'], 200)}")
     if made["replaces"]:
         lines.append(f"It takes the place of {', '.join(made['replaces'])}.")
     return "\n".join(lines)

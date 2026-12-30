@@ -23,6 +23,9 @@ from src.scribe.validate import as_day
 
 DONE_TASKS_SHOWN = timedelta(days=30)
 AUTO_TOOL = "APEX (automatic)"   # the tool of a handoff that APEX wrote (handoff.py)
+# In projects.metadata: the highest number a deleted decision had. It isn't given out again, as a
+# handoff or a commit may still name it (decisions.py)
+DECISIONS_NUMBERED = "decisions_numbered"
 
 # Fields with a column of their own in projects, by section: {field: column}
 PROJECT_COLUMNS = {
@@ -177,11 +180,12 @@ class Store:
             rows = [service for service in rows if service.status in (None, "active")]
         return rows
 
-    @staticmethod
-    def _next_id(table: Table, rows: list) -> str:
+    def _next_id(self, table: Table, rows: list) -> str:
         ids = [getattr(row, table.column(table.key)) or "" for row in rows]
         numbers = [int(i[len(table.prefix) + 1:]) for i in ids
                    if re.fullmatch(rf"{table.prefix}-\d+", i)]
+        if table.model is Decision:
+            numbers.append((self.project.metadata_ or {}).get(DECISIONS_NUMBERED) or 0)
         return f"{table.prefix}-{max(numbers, default=0) + 1:03d}"
 
     async def _load_handoff(self) -> None:

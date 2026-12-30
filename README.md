@@ -934,7 +934,7 @@ to be edited by hand before. Three ways to add to it, all with the reason:
 When you decide otherwise, log the new one in the old one's place: `/decide APX instead of D-12: ...
 because ...`, "Decide otherwise" on the page, or `--instead-of D-12`. The old one stays in the journal
 as replaced. "Correct" on the page is for how one is written down, and "Delete" for one logged by
-mistake; what a deleted one had replaced stands again.
+mistake: what a deleted one had replaced stands again, and its number isn't given out twice.
 
 Sessions meet it by themselves: the nightly handoff names the newest eight that stand and says not to
 open them again without a new reason, and the context pack for Claude holds `docs/decisions.md`. The

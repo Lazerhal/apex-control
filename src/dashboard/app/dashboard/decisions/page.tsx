@@ -52,10 +52,12 @@ function Field({ label, children, wide }: { label: string; children: ReactNode; 
   );
 }
 
-function Editor({ initial, projects, replacing, saving, error, onSave, onCancel }: {
+const nameOf = (d: Decision) => `${d.ref ?? 'this one'} on ${projectLabel(d.project)} (${d.title})`;
+
+function Editor({ initial, projects, about, saving, error, onSave, onCancel }: {
   initial: DecisionForm;
   projects: Project[] | null; // null: the project can't be changed here
-  replacing: Decision | null;
+  about: string | null;
   saving: boolean;
   error: string | null;
   onSave: (form: DecisionForm) => void;
@@ -66,11 +68,7 @@ function Editor({ initial, projects, replacing, saving, error, onSave, onCancel 
     setForm(prev => ({ ...prev, [key]: e.target.value }));
   return (
     <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px', marginBottom: '16px' }}>
-      {replacing && (
-        <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '12px' }}>
-          Takes the place of {replacing.ref} on {projectLabel(replacing.project)}: {replacing.title}. That one stays in the journal, marked as replaced.
-        </div>
-      )}
+      {about && <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '12px' }}>{about}</div>}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
         {projects && (
           <Field label="Project">
@@ -156,7 +154,11 @@ export default function DecisionsPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  const start = (next: Editing | null) => { setEditing(next); setFormError(null); };
+  const start = (next: Editing | null) => {
+    setEditing(next);
+    setFormError(null);
+    if (next) window.scrollTo({ top: 0, behavior: 'smooth' }); // where the form is
+  };
 
   const save = async (form: DecisionForm) => {
     if (!editing) return;
@@ -206,7 +208,9 @@ export default function DecisionsPage() {
       key={editing.kind === 'new' ? 'new' : `${editing.kind}-${editing.decision.id}`}
       initial={editing.kind === 'new' ? emptyForm(project === 'all' ? '' : project) : editing.base}
       projects={editing.kind === 'new' ? projects : null}
-      replacing={editing.kind === 'replace' ? editing.decision : null}
+      about={editing.kind === 'new' ? null : editing.kind === 'edit'
+        ? `Correcting how ${nameOf(editing.decision)} is written down. If it was decided otherwise, cancel and use Decide otherwise.`
+        : `Takes the place of ${nameOf(editing.decision)}. That one stays in the journal, marked as replaced.`}
       saving={saving} error={formError} onSave={save} onCancel={() => start(null)}
     />
   );
@@ -230,7 +234,8 @@ export default function DecisionsPage() {
         </div>
       ))}
 
-      {editing?.kind !== 'edit' && editor}
+      {/* Above the list, never in it: a filter or a refresh must not take away what is being typed */}
+      {editor}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="all projects" active={project === 'all'} onClick={() => setProject('all')} />
@@ -268,7 +273,6 @@ export default function DecisionsPage() {
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {shown.map(d => {
-            if (editing?.kind === 'edit' && editing.decision.id === d.id) return <div key={d.id}>{editor}</div>;
             const expanded = open === d.id;
             return (
               <div key={d.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px', opacity: d.replaced_by ? 0.65 : 1 }}>
@@ -294,10 +298,7 @@ export default function DecisionsPage() {
                     {d.replaces.length > 0 && <Line label="Took the place of">{d.replaces.join(', ')}</Line>}
                     <div style={{ display: 'flex', gap: '6px', marginTop: '12px' }}>
                       {!d.replaced_by && d.ref && (
-                        <button style={smallButton} disabled={editing !== null} onClick={() => {
-                          start({ kind: 'replace', decision: d, base: emptyForm(d.project.id) });
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}>Decide otherwise</button>
+                        <button style={smallButton} disabled={editing !== null} onClick={() => start({ kind: 'replace', decision: d, base: emptyForm(d.project.id) })}>Decide otherwise</button>
                       )}
                       <button style={smallButton} disabled={editing !== null} onClick={() => start({ kind: 'edit', decision: d, base: formOf(d) })}>Correct</button>
                       <button style={{ ...smallButton, cursor: busy === d.id ? 'wait' : 'pointer' }} disabled={busy === d.id || editing !== null} onClick={() => remove(d)}>Delete</button>

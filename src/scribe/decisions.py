@@ -21,13 +21,13 @@ import sys
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Text, func, select
+from sqlalchemy import Text, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import Decision, Project
 from src.db.session import AsyncSessionLocal
 from src.events import emit
-from src.scribe.store import zone
+from src.scribe.store import DECISIONS_NUMBERED, zone
 from src.scribe.validate import SECRET, validate
 
 SECTION = "decision-log"
@@ -42,7 +42,9 @@ NEEDED = {"decision_made": "Say what was decided.",
           "rationale": "Say why: without the reason it would only be opened again."}
 TITLE_CHARS = 120   # of a title made from the decision itself
 _REF = re.compile(r"(?:D-?)?0*(\d{1,7})", re.IGNORECASE)
-_SENTENCE = re.compile(r"(.{8,%d}?)[.!?]\s+(?=[^a-z\s])" % TITLE_CHARS)
+_SENTENCE_END = re.compile(r"(\S+)[.!?]\s+(?=[^a-z\s\d])")
+# Before a full stop, these don't end a sentence, nor does a word with a full stop in it (U.S.)
+_SHORT = {"no", "nos", "st", "vs", "approx", "etc", "mr", "mrs", "ms", "dr", "inc", "ltd", "co", "min", "max"}
 
 
 class DecisionProblem(Exception):
@@ -56,8 +58,12 @@ class DecisionProblem(Exception):
 def title_from(decision: str) -> str:
     """The first sentence of a decision, or as much of it as a title should have."""
     text = " ".join(decision.split())
-    if first := _SENTENCE.match(text):
-        return first[1]
+    for end in _SENTENCE_END.finditer(text):
+        word = end[1].lstrip("(\"'").casefold()
+        if end.end(1) > TITLE_CHARS:
+            break
+        if len(word) > 1 and "." not in word and word not in _SHORT:
+            return text[:end.end(1)]
     if len(text) <= TITLE_CHARS:
         return text.rstrip(".") or text
     return (text[:TITLE_CHARS].rsplit(" ", 1)[0] or text[:TITLE_CHARS]).rstrip(" ,.;:") + "…"
@@ -164,9 +170,14 @@ def _check(decision: Decision, project: Project) -> None:
                               else f"Not saved: {problem.message.removeprefix('row 1, ')}.")
 
 
-def _next_ref(decisions: list[Decision]) -> str:
-    numbers = [int(own[1]) for d in decisions if (own := _REF.fullmatch(d.apex_decision_id or ""))]
-    return f"D-{max(numbers, default=0) + 1:03d}"
+def _number(decision: Decision) -> int:
+    own = _REF.fullmatch(decision.apex_decision_id or "")
+    return int(own[1]) if own else 0
+
+
+def _next_ref(project: Project, decisions: list[Decision]) -> str:
+    deleted = (project.metadata_ or {}).get(DECISIONS_NUMBERED) or 0
+    return f"D-{max([deleted, *map(_number, decisions)]) + 1:03d}"
 
 
 async def record(session: AsyncSession, project: Project, values: dict,
@@ -184,7 +195,8 @@ async def record(session: AsyncSession, project: Project, values: dict,
     values = _cleaned({name: values.get(name) for name in NAMES})
     if values["decision_made"] and not values["title"]:
         values["title"] = title_from(values["decision_made"])
-    decision = Decision(project_id=project.id, apex_decision_id=_next_ref(others), created_at=now,
+    decision = Decision(project_id=project.id, apex_decision_id=_next_ref(project, others),
+                        created_at=now,
                         **{**values, "date": values["date"] or now.date(),
                            "made_by": values["made_by"] or project.owner})
     _check(decision, project)
@@ -211,12 +223,19 @@ def change(project: Project, decision: Decision, values: dict) -> None:
     _check(decision, project)
 
 
-async def remove(session: AsyncSession, decision: Decision) -> None:
+async def remove(session: AsyncSession, project: Project, decision: Decision) -> None:
     """Takes out a decision that should never have been logged. What it had replaced is replaced by
-    what replaced it, or stands again."""
+    what replaced it, or stands again. Its number is not given out again."""
     for other in await _all(session, decision.project_id):
         if decision.apex_decision_id and other.replaced_by == decision.apex_decision_id:
             other.replaced_by = decision.replaced_by
+    metadata = project.metadata_ or {}
+    numbered = max(metadata.get(DECISIONS_NUMBERED) or 0, _number(decision))
+    await session.execute(
+        update(Project).where(Project.id == project.id)
+        # Not a change to the project, so its updated_at stays
+        .values(metadata_={**metadata, DECISIONS_NUMBERED: numbered}, updated_at=Project.updated_at)
+        .execution_options(synchronize_session=False))
     await session.delete(decision)
 
 

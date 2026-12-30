@@ -144,7 +144,7 @@ async def delete_decision(decision_id: uuid.UUID, db: AsyncSession = Depends(get
     """For one logged by mistake. What it had replaced stands again."""
     decision, project = await _to_change(db, decision_id)
     ref = decision.apex_decision_id
-    await journal.remove(db, decision)
+    await journal.remove(db, project, decision)
     await db.commit()
     await emit("decision.deleted", "api", module="scribe", project_id=project.id,
                payload={"decision_id": str(decision_id), "ref": ref})

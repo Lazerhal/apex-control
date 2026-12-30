@@ -151,6 +151,8 @@ async def test_a_deleted_one_leaves_no_gap_in_what_replaced_what(client, log):
     assert left == {"D-003": None, "D-001": "D-003"}
     await client.delete(f"/api/decisions/{three['id']}")
     assert (await client.get("/api/decisions")).json()["decisions"][0] == one
+    # Their numbers may still be named in a handoff or a commit
+    assert (await log("Four"))["ref"] == "D-004"
 
 
 async def test_without_a_login_nothing_is_shown(anon):
@@ -160,6 +162,8 @@ async def test_without_a_login_nothing_is_shown(anon):
 @pytest.mark.parametrize("decision, title", [
     ("Use Postgres.", "Use Postgres"), ("Use Postgres. It runs already.", "Use Postgres"),
     ("Stay on v1.2 of it", "Stay on v1.2 of it"), ("Use tools, e.g. ruff, in CI", "Use tools, e.g. ruff, in CI"),
+    ("Limit backups to approx. 15 GB. It fits", "Limit backups to approx. 15 GB"),
+    ("Move to the U.S. East region vs. Ohio. Closer", "Move to the U.S. East region vs. Ohio"),
     ("two\nlines", "two lines"), ("word " * 40, ("word " * 24).strip() + "…"), ("x" * 300, "x" * 120 + "…")])
 def test_titles(decision, title):
     assert journal.title_from(decision) == title
@@ -193,6 +197,25 @@ async def test_the_journal_is_in_the_projects_file_and_is_read_back(client, apx,
     assert await refs(client, standing=True) == ["D-003", "D-002", "D-001"]
 
 
+@pytest.mark.parametrize("typed, fine", [
+    ("D-002", True), ("D-020", False), ("D-001", False), ("D-003", False)])
+async def test_replaced_by_in_a_file_must_lead_to_one_that_stands(client, apx, log, base, typed, fine):
+    for what in ("One", "Two", "Three"):
+        await log(what)
+    await sync(client, apx)
+    file = base / "APX" / "docs" / "decisions.md"
+    # D-003 is given D-001 as what replaced it, so D-001 can't be replaced by D-003 as well
+    text = re.sub(r"(\| D-001 .*\|)  \|", rf"\1 {typed} |", file.read_text())
+    if typed == "D-003":
+        text = re.sub(r"(\| D-003 .*\|)  \|", r"\1 D-001 |", text)
+    file.write_text(text)
+    docs = await sync(client, apx)
+    assert (docs["sync_status"] == "in_sync") is fine
+    assert ("D-001" in await refs(client, standing=True)) is not fine
+    if not fine:
+        assert "Decision log, D-001: Replaced by must be the ID of a later decision" in str(docs["sync_details"])
+
+
 async def test_a_file_from_before_the_journal_is_only_written_anew(client, db, apx, log, base):
     """APEX's last file has no "Replaced by" column: that is no change someone made."""
     await log(context="c")
@@ -223,13 +246,30 @@ async def test_every_handoff_names_what_stands(client, apx, log):
     assert "D-010" not in made["next_model_should"]
 
 
+async def test_a_quoted_handoff_does_not_name_a_replaced_decision(client, db, apx, log, base):
+    await log()
+    await client.post(f"/api/projects/{apx['id']}/handoffs/auto")
+    file = base / "APX" / "docs" / "handoff.md"
+    assert "- D-001: Backups go to Google Drive" in file.read_text()
+    file.write_text(file.read_text().replace("Ask the owner what comes first", "Ask Hunter about the backups"))
+    await sync(client, apx)
+    await log("Backups go to Backblaze", instead_of="D-001")
+    res = await client.post(f"/api/projects/{apx['id']}/handoffs/auto")
+    assert res.status_code == 201, res.text
+    says = res.json()["next_model_should"]
+    assert "From the handoff of" in says and "Ask Hunter about the backups" in says
+    assert "- D-002: Backups go to Backblaze" in says and "D-001" not in says
+    assert says.count("Already decided") == 1
+
+
 # ── /decide ───────────────────────────────────────────────────────
 
 async def test_decide_logs_a_decision(bot, client, apx):  # noqa: F811
     assert await send(bot, "/decide apx Backups go to Google Drive because it is free up to 15 GB") == (
-        "D-001 logged for APEX Control: Backups go to Google Drive")
+        "D-001 logged for APEX Control: Backups go to Google Drive\nWhy: it is free up to 15 GB")
     reply = await send(bot, "/decide APX instead of D-1: Backblaze | Drive is full | It costs over $10")
-    assert reply == ("D-002 logged for APEX Control: Backblaze\nIt takes the place of D-001.")
+    assert reply == ("D-002 logged for APEX Control: Backblaze\nWhy: Drive is full\n"
+                     "Reopen if: It costs over $10\nIt takes the place of D-001.")
     today = datetime.now(zone()).date()
     day = f"{today.strftime('%b')} {today.day}, {today.year}"
     assert await send(bot, "/decide APX d-2") == (
@@ -249,6 +289,18 @@ async def test_decide_logs_a_decision(bot, client, apx):  # noqa: F811
 async def test_decide_reads_which_one_is_replaced(bot, apx, log, text, old):  # noqa: F811
     await log()
     assert ("takes the place of D-001" in await send(bot, f"/decide APX {text}")) is old
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Drive because it is free | It is full", ("Drive", "it is free", "It is full")),
+    ("Drive | it is free", ("Drive", "it is free", None)),
+    ("Drive because of the price | it is free | It is full",
+     ("Drive because of the price", "it is free", "It is full")),
+    ("Drive, because it is free because we use Google", ("Drive", "it is free because we use Google", None))])
+async def test_decide_takes_the_parts_as_they_were_meant(bot, client, apx, text, expected):  # noqa: F811
+    await send(bot, f"/decide APX {text}")
+    (made,) = (await client.get("/api/decisions")).json()["decisions"]
+    assert (made["decision_made"], made["rationale"], made["revisit_trigger"]) == expected
 
 
 async def test_decide_without_a_reason_logs_nothing(bot, db, apx):  # noqa: F811
@@ -291,6 +343,9 @@ def test_plain_words_without_a_reason_or_a_project_are_asked_back():
     asked = understood("log a decision: use SQLite because it is quick")
     assert asked.needs_key == "/decide {key} use SQLite because it is quick"
     assert "Which project is the decision for?" in asked.reply
+    for chat in ("make a decision for me: pizza or sushi", "take a decision because I can't",
+                 "make a decision for APX: a or b"):
+        assert understood(chat) is None
 
 
 @pytest.mark.parametrize("command, expected", [

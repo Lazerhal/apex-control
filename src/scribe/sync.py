@@ -166,6 +166,29 @@ def _compare_rows(changes: Changes, name: str, table: Table, spec: Field, was, v
             **row}))
 
 
+def _check_replaced(changes: Changes, now: dict) -> None:
+    """A decision's Replaced by must lead to one that stands, or the decision would be gone from every
+    list and handoff with nothing in its place."""
+    name, column = "decision-log", "replaced_by"
+    rows = (now.get(name) or {}).get(TABLES[name].field) or []
+    given = [(rows[index]["id"], values[column]) for section, index, values in changes.rows
+             if section == name and column in values]
+    given += [(row.get("id"), row[column]) for section, row in changes.new_rows
+              if section == name and row.get(column)]
+    leads = {row["id"]: row.get(column) for row in rows}
+    leads |= {row["id"]: row.get(column) for section, row in changes.new_rows
+              if section == name and row.get("id")}
+    leads |= {ref: by for ref, by in given if ref}
+    for ref, by in given:
+        seen = {ref}
+        while by and by in leads and by not in seen:
+            seen.add(by)
+            by = leads[by]
+        if by:  # not a decision of this project, or round in a circle
+            changes.problems.append(f"{load()[name].title}, {ref or 'a new row'}: Replaced by must be the "
+                                    "ID of a later decision here that stands, or empty")
+
+
 def check(changes: Changes, project_type: str, stage: str, now: dict, today) -> None:
     """Adds what is wrong with the new values. Not with the others: those are not being changed."""
     data: dict[str, dict] = {}
@@ -186,6 +209,7 @@ def check(changes: Changes, project_type: str, stage: str, now: dict, today) -> 
         changes.problems += [
             f"Handoff, {spec.title}: is missing" for spec in load()["handoff"].fields.values()
             if spec.required and is_missing(data["handoff"].get(spec.name))]
+    _check_replaced(changes, now)
     # The rules about more than one value are about the project, not about this change
     changes.problems += [re.sub(r"\brow \d+, ", "a new or changed row, ", str(p))
                          for p in validate(data, project_type, stage, today).problems
