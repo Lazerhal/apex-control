@@ -65,6 +65,23 @@ test('every page of decisions is read, and one that comes twice is kept once', a
   assert.equal((await lib.allDecisions(async (path) => ({ total: 9, decisions: path.includes('?') ? [] : list }))).length, 5);
 });
 
+test('one that was just saved is in the list without loading it again', () => {
+  const list = [
+    decision({ id: 'd3', ref: 'D-002', date: '2026-12-29' }),
+    decision({ id: 'd2', project: OLD, date: '2026-12-28' }),
+    decision({ date: '2026-12-28' }),
+  ];
+  const seen = (saved) => lib.withSaved(list, saved).map(d => `${d.id} ${d.replaced_by}`);
+  // A new one goes first in its day, and only its own project's D-001 is marked as replaced
+  assert.deepEqual(seen(decision({ id: 'd4', ref: 'D-003', date: '2026-12-28', replaces: ['D-001'] })),
+    ['d3 null', 'd4 null', 'd2 null', 'd1 D-003']);
+  // A corrected one stays where it is, and moves with its date
+  const corrected = lib.withSaved(list, decision({ date: '2026-12-28', title: 'Drive' }));
+  assert.deepEqual(corrected.map(d => d.title), ['Backups go to Drive', 'Backups go to Drive', 'Drive']);
+  assert.deepEqual(seen(decision({ date: '2026-12-30' })), ['d1 null', 'd3 null', 'd2 null']);
+  assert.equal(list[2].replaced_by, null); // the list it got is left as it was
+});
+
 test('a title is shown apart only when it is not how the decision starts', () => {
   assert.equal(lib.hasOwnTitle(decision()), false);
   assert.equal(lib.hasOwnTitle(decision({ title: 'Backups go…', decision_made: 'Backups  go\nto Drive' })), false);

@@ -16,6 +16,7 @@ import {
   projectLabel,
   projectsOf,
   saveError,
+  withSaved,
 } from '@/lib/decisions';
 
 const smallButton = {
@@ -170,10 +171,11 @@ export default function DecisionsPage() {
     setSaving(true);
     setFormError(null);
     try {
-      await apiFetch(decisionPath(edit?.decision.id), {
+      const saved: Decision = await apiFetch(decisionPath(edit?.decision.id), {
         method: edit ? 'PATCH' : 'POST',
         body: JSON.stringify(result.body),
       });
+      setDecisions(prev => withSaved(prev, saved));
       setActionError(null);
       setEditing(null);
       await load();
@@ -296,7 +298,7 @@ export default function DecisionsPage() {
                         <button style={smallButton} disabled={editing !== null} onClick={() => start({ kind: 'replace', decision: d, base: emptyForm(d.project.id) })}>Decide otherwise</button>
                       )}
                       <button style={smallButton} disabled={editing !== null} onClick={() => start({ kind: 'edit', decision: d, base: formOf(d) })}>Correct</button>
-                      <button style={{ ...smallButton, cursor: busy === d.id ? 'wait' : 'pointer' }} disabled={busy === d.id || editing !== null} onClick={() => remove(d)}>Delete</button>
+                      <button style={{ ...smallButton, cursor: busy === d.id ? 'wait' : 'pointer' }} disabled={busy !== null || editing !== null} onClick={() => remove(d)}>Delete</button>
                     </div>
                   </div>
                 )}

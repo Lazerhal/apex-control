@@ -69,6 +69,21 @@ async def test_a_decision_gets_the_next_number_a_title_and_the_owner(client, db,
     assert event["module"] == "scribe" and "Google" not in event["payload"]
 
 
+async def test_decisions_logged_and_deleted_at_once_take_turns(client, db, apx, log):
+    import asyncio
+    first = [await log(f"First {n}") for n in range(4)]
+    made = await asyncio.gather(*(log(f"Number {n}") for n in range(8)),
+                                *(client.delete(f"/api/decisions/{d['id']}") for d in first))
+    assert sorted(d["ref"] for d in made[:8]) == [f"D-{n:03d}" for n in range(5, 13)]
+    assert [res.status_code for res in made[8:]] == [200] * 4
+    assert await db.fetchval("select metadata->'decisions_deleted' = '[1, 2, 3, 4]' from projects")
+    # Two that take the place of the same one: only the first may
+    both = await asyncio.gather(*(client.post("/api/decisions", json={
+        "project_id": apx["id"], "decision_made": "Other", "rationale": "x", "instead_of": "D-5"})
+        for _ in range(2)))
+    assert sorted(res.status_code for res in both) == [201, 409]
+
+
 async def test_the_list_is_newest_first_and_can_be_searched(client, apx, log):
     other = (await client.post("/api/projects", json={"name": "games", "type": "saas", "key": "GGD"})).json()
     await log("Old one", date="2026-01-05")
@@ -341,6 +356,13 @@ async def test_a_long_list_in_telegram_is_cut(bot, apx, log):  # noqa: F811
         await log(f"Number {n}")
     reply = await send(bot, "/decide APX")
     assert "(12):\nD-012 Number 11\n" in reply and "… and 2 more, on the Decisions page" in reply
+
+
+async def test_a_long_decision_comes_in_messages_telegram_takes(bot, apx, log):  # noqa: F811
+    await log("one " * 1200, "two " * 1200)
+    pieces = (await send(bot, "/decide APX D-1")).split("\n---\n")
+    assert len(pieces) > 1 and all(len(piece) <= 4096 for piece in pieces)
+    assert " ".join(pieces).count("one") == 1200 and " ".join(pieces).count("two") == 1200
 
 
 @pytest.mark.parametrize("text, expected", [

@@ -34,6 +34,17 @@ export async function allDecisions(fetchPage: (path: string) => Promise<Decision
   }
 }
 
+// The list with one that was just saved, as the API gave it back: it shows even when the list can't be
+// loaded again after it, so nobody logs it a second time
+export function withSaved(decisions: Decision[], saved: Decision): Decision[] {
+  const others = decisions.map(d => (
+    d.project.id === saved.project.id && d.ref && saved.replaces.includes(d.ref) ? { ...d, replaced_by: saved.ref } : d));
+  const list = others.some(d => d.id === saved.id)
+    ? others.map(d => (d.id === saved.id ? saved : d))
+    : [saved, ...others];
+  return list.sort((a, b) => b.date.localeCompare(a.date)); // within a day the order stays
+}
+
 export function projectLabel(project: { key: string | null; apex_id: string }): string {
   return project.key || project.apex_id;
 }
