@@ -123,6 +123,8 @@ async def add(client, **body):
 @pytest.mark.parametrize("text, gone", [
     (f"use {GITHUB_KEY} here", GITHUB_KEY),
     ("nvapi-" + "a1b2c3d4" * 4, "a1b2c3d4"),
+    ("npm_" + "a1B2c3D4" * 5, "a1B2c3D4"), ("hf_" + "a1B2c3D4" * 5, "a1B2c3D4"),
+    ("pypi-" + "AgEIcHlwaS5vcmc" * 3, "AgEIcHlwaS5vcmc"),
     ("postgresql://me:hunter22@db/x", "hunter22"),
     ("123456789:" + "AbCdEfGhIj" * 3 + "abcde", "AbCdEfGhIj"),
     ('password = "correct horse battery"', "horse"),
