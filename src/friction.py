@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
 from src.db.models import (
-    ApprovalRequest, Event, KnownIssue, MachineAlert, Note, Project, Recommendation,
+    ApprovalRequest, Event, KnownIssue, MachineAlert, Note, Project, ProjectStage, Recommendation,
 )
 from src.findings_ingest.store import ref_of
 from src.machine.alerts import RULES
@@ -58,7 +58,7 @@ HIGH_REPORTS = 3
 # What APEX's own jobs and machine do belongs to this project, when there is a live one
 APEX_KEY = "APX"
 # A parked project's items are left out unless it is asked for
-PARKED = "parked"
+PARKED = ProjectStage.parked.value
 
 # The tags of a report's note: every report has the first; the first one of an item has its kind,
 # and each later one the id of that first note

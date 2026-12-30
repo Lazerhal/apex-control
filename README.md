@@ -132,6 +132,30 @@ high findings, stale docs, a low spec score or no commit for 30 days on a live o
 and a cost flag are worth watching). Oracle's written weekly review (Stage 5) and `/weekly` add
 their own words later; the page is the review's data until then.
 
+## Parked projects and hidden Forge requests
+
+Both take things out of view without deleting anything.
+
+**A parked project** has the stage `parked`, set from the stage menu on its own page (or `PATCH
+/api/projects/{id}`). Its tasks, findings, Forge requests, CI and pull requests stay out of the
+Tasks, Findings and Reports pages, the open-task and finding counts, `/recommend`, `/weekly` and the
+morning brief, and the overnight batch drafts nothing for it. The Projects page still lists it, marked
+`parked`, and money totals still include what it costs. Move it to any other stage and everything is
+back. To look without unparking: "Show parked projects" on the Tasks and Findings pages,
+`include_parked=true` on `GET /api/tasks`, `/api/findings` and `/api/friction`, or name it (`/recommend BAT`, `/task
+BAT`). Parking doesn't stop work: a request queued for it is still built, and its repo and services
+are still read (the Integrations and Forge pages show them). Its approvals always show, in the brief
+and on the Reports page too: the ones waiting for your answer, and what APEX did on its own (L4) with
+how to undo it. `parked` is APEX's own stage, not in the schema's list; its documents need what a
+project in planning does.
+
+**A hidden Forge request** is one that is over (merged, rejected, failed or cancelled) and was hidden
+with Hide on the Forge page or `/forge hide KEY-n`. It leaves the lists, the counts, the Reports page
+and `/weekly`; the request, its events and the logs stay. "Show hidden" on the Forge page lists hidden
+ones, dimmed and still not counted, each with Unhide (`/forge unhide KEY-n`). One that is queued again
+shows again by itself. `POST /api/change-requests/{ref}/hide` and `/unhide`;
+`GET /api/change-requests?include_hidden=true` lists them too.
+
 ## Google (Calendar and Gmail, read-only)
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes
@@ -358,7 +382,7 @@ recommend - Open findings: /recommend or /recommend KEY; /recommend ref status m
 weekly - What happened in the last 7 days: /weekly, or /weekly days
 friction - What keeps getting in the way: /friction, or /friction KEY text to log something
 costs - Costs and income, last 30 days
-forge - Queue a Forge change request: /forge KEY request, /forge status, or /forge cancel KEY-n
+forge - Queue a Forge change request: /forge KEY request, /forge status, /forge cancel KEY-n, or /forge hide KEY-n
 approvals - What is waiting for your yes or no
 approve - Approve a request: /approve A-n, optionally with a note
 reject - Reject a request: /reject A-n, optionally with a reason
@@ -1529,7 +1553,8 @@ From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), 
 <request>` (the same, for Forge Lite), `/forge
 status` (the last 5) and `/forge cancel <KEY-n>` (cancels a queued or building request through
 the API and replies with its new status; a running build is stopped by the worker; one that
-reached review is left alone). It tells Hunter when a request moves to `building`, `review` (with the PR
+reached review is left alone), and `/forge hide <KEY-n>` or `/forge unhide <KEY-n>` for a finished
+one (Parked projects and hidden Forge requests, above). It tells Hunter when a request moves to `building`, `review` (with the PR
 link) or `failed` (with the reason, redacted), by polling the API's Forge events every 15
 seconds. Changes made while the bot is down are not sent afterwards.
 

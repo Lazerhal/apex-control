@@ -48,9 +48,10 @@ export function frictionProject(item: Pick<FrictionItem, 'project'>): string {
 }
 
 // Without the findings: those are listed on the same page already, right above
-export function frictionPath(params: { includeClosed?: boolean; project?: string | null }): string {
+export function frictionPath(params: { includeClosed?: boolean; includeParked?: boolean; project?: string | null }): string {
   const q = new URLSearchParams({ include_findings: 'false' });
   if (params.includeClosed) q.set('include_closed', 'true');
+  if (params.includeParked) q.set('include_parked', 'true');
   if (params.project) q.set('project', params.project);
   return `/api/friction?${q.toString()}`;
 }

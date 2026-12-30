@@ -40,10 +40,11 @@ function failure(what: string, e: unknown): string {
 }
 
 // Oracle's friction log (src/friction.py): what keeps getting in the way, and a line to add to it.
-// label: the project the page is filtered by, or all; project: its key, null when it has none
-export default function FrictionSection({ projects, project, label }: { projects: ProjectChoice[] | null; project: string | null; label: string }) {
+// label: the project the page is filtered by, or all; project: its key, null when it has none;
+// showParked: the page's "Show parked projects"
+export default function FrictionSection({ projects, project, label, showParked }: { projects: ProjectChoice[] | null; project: string | null; label: string; showParked: boolean }) {
   const [showClosed, setShowClosed] = useState(false);
-  const path = frictionPath({ includeClosed: showClosed, project });
+  const path = frictionPath({ includeClosed: showClosed, includeParked: showParked, project });
   // The last answer, and what was asked for: one for other filters is never shown under these
   const [loaded, setLoaded] = useState<{ path: string; log: FrictionLog | null } | null>(null);
   const log = loaded?.path === path ? loaded.log : null;

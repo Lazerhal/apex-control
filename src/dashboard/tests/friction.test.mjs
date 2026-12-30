@@ -47,6 +47,8 @@ describe('frictionPath', () => {
     assert.equal(friction.frictionPath({ includeClosed: false, project: null }), '/api/friction?include_findings=false');
     assert.equal(friction.frictionPath({ includeClosed: true, project: 'APX' }),
       '/api/friction?include_findings=false&include_closed=true&project=APX');
+    assert.equal(friction.frictionPath({ includeParked: true }),
+      '/api/friction?include_findings=false&include_parked=true');
   });
 });
 

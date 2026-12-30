@@ -207,6 +207,14 @@ describe('findingQuery and markPath', () => {
       '?include_closed=true&project=APX&severity=high&limit=500');
   });
 
+  test('parked projects are asked for only when wanted, and marked among the choices', () => {
+    assert.equal(findings.findingQuery({ includeParked: true, limit: 50 }), '?include_parked=true&limit=50');
+    assert.equal(findings.findingQuery({ includeParked: false }), '');
+    assert.deepEqual(findings.projectChoices([
+      { key: 'BAT', apex_id: 'GOV-001', stage: 'parked' }, { key: 'APX', apex_id: 'INFRA-001', stage: 'live' },
+    ]), [{ label: 'APX', key: 'APX' }, { label: 'BAT', key: 'BAT', parked: true }]);
+  });
+
   test('markPath escapes the id', () => {
     assert.equal(findings.markPath({ id: 'abc' }), '/api/findings/abc');
     assert.equal(findings.markPath({ id: '../x?y' }), '/api/findings/..%2Fx%3Fy');
