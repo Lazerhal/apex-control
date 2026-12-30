@@ -94,7 +94,9 @@ SOURCES: dict[str, Source] = {
         lambda r: (r.project_id, r.title, _join(r.description, r.mitigation))),
     "scout": Source(
         lambda: select(ScoutReport).where(ScoutReport.sensitive.is_(False)),
-        lambda s: (s.project_id, s.question, _join(s.answer)),
+        # A question can be longer than a title: then all of it is in the text
+        lambda s: (s.project_id, s.question, _join(
+            s.question if len(s.question) > TITLE_CHARS else None, s.answer)),
         outlives_project=True),
 }
 KINDS = tuple(SOURCES)

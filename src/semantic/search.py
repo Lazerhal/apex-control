@@ -38,7 +38,7 @@ class Hit:
 _SQL = """
 WITH scored AS (
     SELECT c.kind, c.item_id, c.title, c.content,
-           CASE WHEN p.deleted_at IS NULL THEN c.project_id END AS project_id,
+           {project} AS project_id,
            1 - (CAST(c.embedding AS vector) <=> CAST(q.embedding AS vector)) AS score
     FROM semantic_chunks c
     CROSS JOIN ({query}) q
@@ -53,8 +53,9 @@ WITH scored AS (
 )
 SELECT * FROM best ORDER BY score DESC, kind, item_id LIMIT :limit
 """
-# As in read_items: these stay when their project is deleted, without it
-_OUTLIVING = [kind for kind, source in SOURCES.items() if source.outlives_project]
+# As in read_items: these stay when their project is deleted, without it, also for the filters
+_PROJECT = "CASE WHEN p.deleted_at IS NULL THEN c.project_id END"
+_OUTLIVING =[kind for kind, source in SOURCES.items() if source.outlives_project]
 _A_VECTOR ="SELECT CAST(:vector AS real[]) AS embedding"
 _AN_ITEM = ("SELECT embedding FROM semantic_chunks "
             "WHERE kind = :of_kind AND item_id = :of_id AND model = :model")
@@ -72,12 +73,13 @@ async def _search(db: AsyncSession, query: str, values: dict, model: str, *,
         filters.append("AND c.kind = ANY(CAST(:kinds AS text[]))")
         values["kinds"] = list(kinds)
     if project_id is not None:
-        filters.append("AND c.project_id = :project_id")
+        filters.append(f"AND {_PROJECT} = :project_id")
         values["project_id"] = project_id
     if not_project_id is not None:
-        filters.append("AND c.project_id IS DISTINCT FROM CAST(:not_project_id AS uuid)")
+        filters.append(f"AND {_PROJECT} IS DISTINCT FROM CAST(:not_project_id AS uuid)")
         values["not_project_id"] = not_project_id
-    rows = await db.execute(text(_SQL.format(query=query, filters=" ".join(filters))), values)
+    rows = await db.execute(text(_SQL.format(query=query, project=_PROJECT,
+                                             filters=" ".join(filters))), values)
     return [Hit(**row) for row in rows.mappings()
             if min_score is None or row["score"] >= min_score]
 

@@ -169,25 +169,30 @@ this, and the migration runs without it.
    a. Make a backup and stop everything that writes (the supervisor too, or it may start them again):
 
       ```sh
-      sudo systemctl start apex-backup && sudo systemctl stop apex-supervisor.timer apex-bot apex-forge-worker apex-api
+      sudo systemctl start apex-backup && sudo systemctl stop apex-supervisor.timer apex-supervisor.service && sudo systemctl stop apex-bot apex-forge-worker apex-api
       ```
 
    b. In Coolify, open APEX's Postgres. Its image is probably `postgres:16-alpine`: change it to
       `pgvector/pgvector:pg16`. With another number there, use that number (`postgres:17-alpine`:
       `pgvector/pgvector:pg17`), never a higher one: the data only opens in its own version.
    c. Save, restart the database there and wait until it is healthy.
-   d. Rebuild the indexes, then check every one of them (`APEX_DB_CONTAINER` as in
-      `infra/backup/settings.env.example`). It must end with a count, not with an error:
+   d. Rebuild the indexes, then check every one of them. The container is this PC's; for another
+      one run `export APEX_DB_CONTAINER=<its name>` first. It must end with a count, not with an
+      error:
 
       ```sh
-      DB=lbkx3r75w3gyostpl87xq2yc; docker exec "$DB" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE" -c "CREATE EXTENSION IF NOT EXISTS amcheck" -c "SELECT count(bt_index_check(c.oid)) AS indexes_ok FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = '"'btree'"' AND c.relkind = '"'i'"' AND c.relpersistence = '"'p'"'" -c "DROP EXTENSION amcheck"'
+      DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker exec "$DB" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE" -c "CREATE EXTENSION IF NOT EXISTS amcheck" -c "SELECT count(bt_index_check(c.oid)) AS indexes_ok FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = '"'btree'"' AND c.relkind = '"'i'"' AND c.relpersistence = '"'p'"'" -c "DROP EXTENSION amcheck"'
       ```
 
    e. Start APEX again: `sudo systemctl start apex-api apex-bot apex-forge-worker apex-supervisor.timer`
 
    To go back, do the same with the old image, step d included, after
    `DROP EXTENSION IF EXISTS vector` in the database.
-4. `.venv/bin/python -m src.semantic index`, then `check`: the model and pgvector say `ok`.
+4. Make the index, then check: the model and pgvector say `ok`.
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.semantic index; .venv/bin/python -m src.semantic check
+   ```
 
 A backup made from then on needs this image to restore without an error about `vector`. On another
 Postgres everything but the search is still restored.

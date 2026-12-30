@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from src.config import get_settings
-from src.llm import EmbeddingModel
+from src.llm import EmbeddingModel, ProviderError
 from src.scheduler.jobs import SKIPPED
 from src.semantic import __main__ as cli
 from src.semantic import index as index_module
@@ -155,17 +155,30 @@ async def test_what_outlives_its_project_stays_without_it(client, db, session, e
     await add_note(db, gone, "goes with it")
     await update_index(embedder)
 
-    async def found():
-        return {(h.kind, h.project_id) for h in await search_text(session, embedder, "anything")}
+    async def found(**filters):
+        return {(h.kind, h.project_id)
+                for h in await search_text(session, embedder, "anything", **filters)}
     assert await found() == {(kind, gone) for kind in ("project", "idea", "asset", "scout", "note")}
     await db.execute("update projects set deleted_at = now() where id = $1", gone)
     # The search knows it at once, the index after its next run
     assert await found() == {("idea", None), ("asset", None), ("scout", None)}
+    assert await found(project_id=gone) == set()
+    assert await found(not_project_id=gone) == {("idea", None), ("asset", None), ("scout", None)}
     outcome = await update_index(embedder)
     assert (outcome.indexed, outcome.removed) == (3, 2)
     assert await found() == {("idea", None), ("asset", None), ("scout", None)}
     await db.execute("update ideas set deleted_at = now()")
     assert await found() == {("asset", None), ("scout", None)}
+
+
+async def test_a_long_scout_question_is_searched_whole(client, db, session, embedder):
+    question = "What should " + "we compare here " * 25 + "about greenhouses?"
+    await db.execute("insert into scout_reports (id, question, provider_used, model, answer, "
+                     "requested_by) values (gen_random_uuid(), $1, 'local', 'm', 'Glass', 'x')",
+                     question)
+    await update_index(embedder)
+    (hit,) = await search_text(session, embedder, "greenhouses", min_score=0.01)
+    assert len(hit.title) <= 300 and hit.content == f"{question}\n\nGlass"
 
 
 async def test_only_what_changed_is_sent_again(client, db, embedder, model):
@@ -256,6 +269,28 @@ async def test_one_odd_item_does_not_keep_the_others_out(client, db, embedder, m
     assert outcome.error == "embed returned 500"
     model.refuse = None
     assert (await update_index(embedder)).indexed == 1
+
+
+async def test_the_error_is_the_failed_items_own(client, db, embedder, monkeypatch):
+    """Not that of a later batch whose items all worked out one by one."""
+    pid = await make_project(client, "AAA")
+    await db.execute("insert into notes (id, project_id, content) values ($1, $2, 'poison')",
+                     uuid.UUID(int=0), pid)
+    for n in range(40):
+        await add_note(db, pid, f"note {n}")
+    real, later = embedder.texts, []
+
+    async def texts(batch):
+        if any("poison" in text for text in batch):
+            raise ProviderError("the poison")
+        if len(batch) > 1 and not later:
+            later.append(batch)
+            raise ProviderError("a passing one")
+        return await real(batch)
+    monkeypatch.setattr(embedder, "texts", texts)
+    outcome = await update_index(embedder)
+    assert later and (outcome.indexed, outcome.failed, outcome.left) == (41, 1, 0)
+    assert outcome.error == "the poison"
 
 
 async def test_gives_up_when_the_model_is_down(client, db, embedder, model):

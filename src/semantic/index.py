@@ -120,11 +120,11 @@ async def _index(changed: list[tuple[Item, list[str]]], embedder: Embedder, sess
             outcome.stopped = str(e)
             break
         except ProviderError as e:
-            outcome.error = str(e)
             if len(batch) > 1:
                 queue.extendleft([one] for one in reversed(batch))
                 continue
             outcome.failed += 1
+            outcome.error = str(e)
             in_a_row += 1
             if in_a_row >= GIVE_UP_AFTER:
                 # The items or the model? They come first in the next run too, so going by them
