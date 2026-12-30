@@ -100,8 +100,11 @@ RUN_FILES = frozenset((
     "procfile", "railway.json", "railway.toml", "render.yaml", "vercel.json", "netlify.toml",
     "fly.toml", "nixpacks.toml", ".nvmrc", ".node-version", ".python-version", "runtime.txt"))
 # Not the code: documents, which may well name what is gone, and what a lock file brings along
+# What someone committed of their own settings isn't code either, and is never read
 NOT_CODE = (":(exclude)*.md", ":(exclude)*.lock", ":(exclude)*package-lock.json",
-            ":(exclude)*pnpm-lock.yaml")
+            ":(exclude)*pnpm-lock.yaml", ":(exclude)*.env", ":(exclude)*.env.local",
+            ":(exclude)*.env.*.local", ":(exclude)*.env.development", ":(exclude)*.env.staging",
+            ":(exclude)*.env.production", ":(exclude)*.env.test")
 
 # Services by the words that give them away in a dependency's or a variable's name
 KNOWN_SERVICES = {
@@ -705,10 +708,11 @@ async def check_all(save: bool = False, key: str | None = None) -> tuple[list[Re
     # A finding is only marked quiet by a check that could read all of the code
     covered = resting + [r.key for r in results if r.key and not r.checked.refused
                          and not r.checked.unsure]
-    if save and covered:
+    drafts = [r.draft for r in results if r.draft]
+    if save and (drafts or covered):
         from src.findings_ingest.store import save as save_findings
         async with AsyncSessionLocal() as session:
-            await save_findings(session, [r.draft for r in results if r.draft],
+            await save_findings(session, drafts,
                                 covered=[(project_key, FAMILY) for project_key in covered])
     return results, failed
 

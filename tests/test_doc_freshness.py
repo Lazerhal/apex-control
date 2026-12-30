@@ -373,6 +373,22 @@ async def test_nothing_is_gone_while_a_manifest_is_broken(docs, repo):
         SERVICES: ["Stripe went out of the code, still named here"]}
 
 
+async def test_a_finding_from_code_that_cannot_all_be_read(docs, repo):
+    """The only project there is, so nothing is covered. What is behind is still said."""
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"web/package.json": "{broken", "requirements.txt": "fastapi\nflask\nstripe\n"})
+    await freshness.run_job()
+    assert "new dependencies: stripe" in (await docs.finding())["rationale"]
+
+
+async def test_a_committed_env_file_is_not_code(docs, repo):
+    await docs.variables("OLD_KEY", "SHARED")
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"app.py": 'import os\nA = os.getenv("SHARED")\n',
+                          ".env": "OLD_KEY=x\n", "web/.env.production": "OLD_KEY=x\n"})
+    assert await docs.look() == {ENVIRONMENT: ["the code no longer reads OLD_KEY, still listed here"]}
+
+
 async def test_a_commit_without_a_date_is_not_up_to_date(docs, repo, monkeypatch):
     await docs.changed(ago(30))
     git = freshness._git

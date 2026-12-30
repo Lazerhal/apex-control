@@ -29,7 +29,7 @@ WATCHED = ("docs/tech-stack.md", "docs/environment-variables.md", "docs/integrat
 STAGES = ("active-development", "live")
 # Columns that say nothing about the code, and that other parts of APEX fill in
 NOT_ABOUT_CODE = {"services-integrations": {"monthly_cost_usd"}}
-EVENTS_LOOKED_AT = 200
+EVENTS_LOOKED_AT = 5000  # once for each project, when its documents are first watched
 
 
 def _is_time(value) -> bool:
