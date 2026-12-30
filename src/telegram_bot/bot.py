@@ -9,6 +9,7 @@ from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from telegram import Update
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
@@ -1322,6 +1323,7 @@ class LessonWatch:
         # the morning brief says how many lessons wait
         self.started = started or datetime.now(timezone.utc)
         self.seen: set | None = None
+        self.trying: set = set()  # the runs the tries below are about
         self.attempts = 0
         self.unconfirmed = 0  # of those, how many may have arrived all the same
 
@@ -1337,6 +1339,9 @@ async def lesson_notify_once(bot, watch: LessonWatch, now: datetime | None = Non
     new = [e for e in events if e["id"] not in watch.seen]
     if not new:
         return
+    if (ids := {e["id"] for e in new}) != watch.trying:
+        # Another run since: its lessons get their own tries, not what is left of the last one's
+        watch.trying, watch.attempts, watch.unconfirmed = ids, 0, 0
     waiting = (await api_json("GET", "/api/grok", "read Grok's state"))["lessons_proposed"]
     if waiting:  # none: Hunter has decided on them all already
         added = sum(len((e.get("payload") or {}).get("lessons") or ()) for e in new)
@@ -1346,6 +1351,10 @@ async def lesson_notify_once(bot, watch: LessonWatch, now: datetime | None = Non
         silent = not LESSON_SOUND_HOURS[0] <= hour < LESSON_SOUND_HOURS[1]
         try:
             await bot.send_message(chat_id=OWNER_ID, text=text, disable_notification=silent)
+        except RetryAfter:
+            # Telegram wants a pause, however long: not a failed try, and it didn't take this one
+            logger.warning("Grok lesson notice put off by Telegram; trying again")
+            return
         except Exception as e:
             watch.attempts += 1
             watch.unconfirmed += sending.may_have_arrived(e)
@@ -1355,7 +1364,6 @@ async def lesson_notify_once(bot, watch: LessonWatch, now: datetime | None = Non
                 return  # tried again next poll
             logger.error("Grok lesson notice given up after %d tries (%s)", watch.attempts,
                          type(e).__name__)
-    watch.attempts = watch.unconfirmed = 0
     watch.seen = {e["id"] for e in events}
 
 

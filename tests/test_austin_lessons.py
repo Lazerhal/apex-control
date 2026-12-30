@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from telegram.error import TimedOut
+from telegram.error import RetryAfter, TimedOut
 
 CHICAGO = ZoneInfo("America/Chicago")
 MORNING = datetime(2026, 12, 30, 5, 11, tzinfo=CHICAGO)
@@ -61,9 +61,16 @@ async def test_a_run_that_proposed_lessons_is_told_once(api, db):
                               "Read them with /grok lessons", False)]
 
 
-async def test_a_run_while_the_api_was_down_at_first_is_still_told(api, db):
+async def test_a_run_while_the_api_was_down_at_first_is_still_told(api, db, monkeypatch):
     from src.telegram_bot import bot
     watch, fake = bot.LessonWatch(), FakeBot()
+
+    async def down(*args, **kwargs):
+        raise bot.ApiProblem("Could not reach the APEX API.")
+    with monkeypatch.context() as patch:
+        patch.setattr(bot, "api_json", down)
+        with pytest.raises(bot.ApiProblem):  # lesson_watch logs it and goes on
+            await bot.lesson_notify_once(fake, watch, NOON)
     await propose(db, 1)
     await bot.lesson_notify_once(fake, watch, NOON)
     assert fake.sent == [("Grok proposed 1 new lesson. 1 Grok lesson is waiting for your OK.\n"
@@ -86,13 +93,36 @@ async def test_a_notice_that_fails_is_tried_again_and_given_up(api, db, monkeypa
     await bot.lesson_notify_once(fake, watch, NOON)
     assert fake.sent == []
     await bot.lesson_notify_once(fake, watch, NOON)
-    assert len(fake.sent) == 1 and watch.attempts == 0
+    assert len(fake.sent) == 1
 
     await propose(db, 1)
     fake = FakeBot(*[RuntimeError("away")] * 3)
     for _ in range(4):
         await bot.lesson_notify_once(fake, watch, NOON)
     assert fake.sent == [] and fake.errors == []  # three tries, then left to the brief
+
+
+async def test_a_run_during_the_retries_gets_its_own_tries(api, db, monkeypatch):
+    from src.telegram_bot import bot
+    monkeypatch.setattr(bot, "MAX_NOTIFY_ATTEMPTS", 3)
+    watch, fake = bot.LessonWatch(), FakeBot(*[RuntimeError("away")] * 3)
+    await propose(db, 1)
+    await bot.lesson_notify_once(fake, watch, NOON)
+    await bot.lesson_notify_once(fake, watch, NOON)
+    await propose(db, 1)
+    await bot.lesson_notify_once(fake, watch, NOON)  # the third failure in all, its first
+    await bot.lesson_notify_once(fake, watch, NOON)
+    assert [text.split(".")[0] for text, _ in fake.sent] == ["Grok proposed 2 new lessons"]
+
+
+async def test_a_pause_telegram_asks_for_is_not_a_failed_try(api, db, monkeypatch):
+    from src.telegram_bot import bot
+    monkeypatch.setattr(bot, "MAX_NOTIFY_ATTEMPTS", 2)
+    watch, fake = bot.LessonWatch(), FakeBot(*[RetryAfter(3600)] * 5)
+    await propose(db, 1)
+    for _ in range(6):
+        await bot.lesson_notify_once(fake, watch, NOON)
+    assert len(fake.sent) == 1
 
 
 async def test_a_notice_that_may_have_arrived_is_not_sent_over_and_over(api, db):
