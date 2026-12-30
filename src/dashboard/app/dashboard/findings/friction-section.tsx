@@ -45,10 +45,11 @@ function failure(what: string, e: unknown): string {
 export default function FrictionSection({ projects, project, label, showParked }: { projects: ProjectChoice[] | null; project: string | null; label: string; showParked: boolean }) {
   const [showClosed, setShowClosed] = useState(false);
   const path = frictionPath({ includeClosed: showClosed, includeParked: showParked, project });
-  // The last answer, and what was asked for: one for other filters is never shown under these
-  const [loaded, setLoaded] = useState<{ path: string; log: FrictionLog | null } | null>(null);
+  // The last list, and what was asked for: one for other filters is never shown under these. It
+  // stays when a later load fails
+  const [loaded, setLoaded] = useState<{ path: string; log: FrictionLog | null; failed: boolean } | null>(null);
   const log = loaded?.path === path ? loaded.log : null;
-  const loadFailed = loaded?.path === path && !loaded.log;
+  const loadFailed = loaded?.path === path && loaded.failed;
   // What the last button or the form did, good or bad. split: the call that undoes it when a
   // report was counted for an older one, by its words alone, so it may be the wrong one
   const [said, setSaid] = useState<{ ok: boolean; text: string; split?: string | null } | null>(null);
@@ -65,11 +66,12 @@ export default function FrictionSection({ projects, project, label, showParked }
     const id = ++latestLoad.current;
     return apiFetch(path).then(
       (data: FrictionLog) => {
-        if (id === latestLoad.current) setLoaded({ path, log: data });
+        if (id === latestLoad.current) setLoaded({ path, log: data, failed: false });
       },
       (e: unknown) => {
         console.error(e);
-        if (id === latestLoad.current) setLoaded({ path, log: null });
+        if (id !== latestLoad.current) return;
+        setLoaded(prev => ({ path, log: prev?.path === path ? prev.log : null, failed: true }));
       },
     );
   }, [path]);
@@ -174,7 +176,7 @@ export default function FrictionSection({ projects, project, label, showParked }
       )}
       {loadFailed && (
         <div role="alert" style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
-          Could not load the friction log.
+          {log ? 'Could not load the friction log again, so this list may be out of date.' : 'Could not load the friction log.'}
         </div>
       )}
 

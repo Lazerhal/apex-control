@@ -110,10 +110,12 @@ export function splitPath(answer: { counted: boolean; note_id: string; item: Pic
   return answer.counted ? `/api/friction/${answer.item.ref}/split?note=${answer.note_id}` : null;
 }
 
-// The message for a call that failed,from the API's status code and its own words
+// The message for a call that failed, from the API's status code (null: no answer) and its own words
 export function frictionError(what: string, status: number | null, detail: string | null): string {
   if (detail && (status === 404 || status === 409)) return detail;
   if (status === 422) return `The API refused it. Check the text and try again.`;
   if (status === 429) return 'Too many at once. Wait a minute and try again.';
+  // It may have been stored all the same, and a report sent twice counts twice
+  if (status === null || status >= 500) return `Could not ${what}, or its answer got lost. Check the list before you try again.`;
   return `Could not ${what}. Try again.`;
 }

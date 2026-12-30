@@ -115,8 +115,11 @@ describe('the form', () => {
 test('frictionError passes on the API’s own words only where they help', () => {
   assert.equal(friction.frictionError('mark it', 409, 'This one is a finding'), 'This one is a finding');
   assert.equal(friction.frictionError('mark it', 404, null), 'Could not mark it. Try again.');
-  assert.equal(friction.frictionError('mark it', 500, 'Traceback'), 'Could not mark it. Try again.');
+  // It may have been stored: sent again, it would count twice
+  for (const status of [null, 500, 502]) {
+    assert.equal(friction.frictionError('log it', status, 'Traceback'),
+      'Could not log it, or its answer got lost. Check the list before you try again.');
+  }
   assert.match(friction.frictionError('log it', 422, null), /refused/);
   assert.match(friction.frictionError('log it', 429, null), /Too many/);
-  assert.match(friction.frictionError('log it', null, null), /Could not log it/);
 });
