@@ -201,6 +201,18 @@ describe('vendor form', () => {
     assert.match(ledger.partlySaved('Could not save the vendor.', 2), /^Could not save the vendor\. The other changes before it were saved/);
   });
 
+  test('only a docs figure that differs can take Ledger\'s', () => {
+    const differs = { projects: [projectRow(GGD, [dep(GGD, { docs_monthly_usd: 20, docs_differ: true })])] };
+    const gap = { field: 'docs', text: 'which is right?', project: GGD, vendor_id: 'v1' };
+    assert.equal(ledger.docsFixPath(differs, gap), '/api/ledger/vendors/v1/projects/GGD/docs');
+    // Planned vendors and docs costs with no vendor have a docs gap too, with nothing to take
+    assert.equal(ledger.docsFixPath({ projects: [projectRow(GGD, [dep(GGD)])] }, gap), null);
+    assert.equal(ledger.docsFixPath(differs, { ...gap, vendor_id: null }), null);
+    assert.equal(ledger.docsFixPath(differs, { ...gap, field: 'amount' }), null);
+    assert.equal(ledger.docsFixPath(differs, { ...gap, project: { ...GGD, key: null } }), null);
+    assert.equal(ledger.docsFixPath(differs, { ...gap, project: DCL }), null);
+  });
+
   test('paths and errors', () => {
     assert.equal(ledger.vendorPath(), '/api/ledger/vendors');
     assert.equal(ledger.vendorPath('a b'), '/api/ledger/vendors/a%20b');

@@ -195,6 +195,15 @@ describe('income sources', () => {
   });
 });
 
+describe('incompleteNote', () => {
+  test('names the projects whose model spend is not all read', () => {
+    assert.equal(costs.incompleteNote([row('APX', { model_paid_incomplete: false })]), null);
+    const note = costs.incompleteNote([row('GGD', { model_paid_incomplete: true }),
+      row('DCL', { model_paid_incomplete: true }), row('APX', { model_paid_incomplete: false })]);
+    assert.match(note, /^Not all read yet for DCL, GGD:/);
+  });
+});
+
 describe('itemPrice and costsQuery', () => {
   test('reads each type plainly', () => {
     assert.equal(costs.itemPrice({ type: 'fixed-monthly', kind: 'recurring', amount_usd: 20, monthly_usd: 20 }), '$20.00 a month');

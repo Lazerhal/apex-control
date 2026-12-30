@@ -36,12 +36,14 @@ export type CostProjectRow = {
   project: CostProject;
   stage: string;
   monthly_cost_usd: number;
-  monthly_revenue_usd: number; // the estimate in its docs
+  // In its docs: the last 30 days' net income where Ledger reads it, otherwise an estimate
+  monthly_revenue_usd: number;
   income: IncomeFigures; // what came in, in the window
   cost_efficiency_flag: string;
   items_monthly_usd: number;
   per_use_items: number;
   model_paid_usd: number;
+  model_paid_incomplete: boolean; // its own API key's cost isn't all read yet
   model_plan_usd: number;
 };
 
@@ -84,6 +86,7 @@ export type CostTotals = {
   items_monthly_usd: number;
   revenue_monthly_usd: number;
   model_paid_usd: number;
+  model_paid_incomplete: boolean; // some project's is
   model_plan_usd: number;
   shared_model_paid_usd: number;
   income: IncomeFigures;
@@ -257,6 +260,14 @@ export function splitModels(models: ModelSpend[]): { paid: ModelSpend[]; plan: M
     paid: models.filter(m => !m.on_plan).sort(order),
     plan: models.filter(m => m.on_plan).sort(order),
   };
+}
+
+// Which projects' paid model spend is only what is known so far, or null when it is all there:
+// their own API keys' cost reports aren't read up to recent days yet, or aren't read at all
+export function incompleteNote(rows: Pick<CostProjectRow, 'project' | 'model_paid_incomplete'>[]): string | null {
+  const names = rows.filter(r => r.model_paid_incomplete).map(r => projectLabel(r.project)).sort();
+  if (names.length === 0) return null;
+  return `Not all read yet for ${names.join(', ')}: the API cost report is missing or behind, so what was paid can be more. Ledger's "To fill in" list below says why.`;
 }
 
 // Paid model runs that belong to no project: the only shared costs APEX can see so far. Runs on

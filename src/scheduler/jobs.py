@@ -239,9 +239,10 @@ JOBS = (
         run=claude_tokens, timeout_seconds=900, module="ledger", quiet=True),
     JobSpec(
         id="ledger-totals", name="Ledger totals into the docs",
-        description="Writes each project's monthly costs from Ledger's register into its docs, "
-                    "so the Projects page, the dashboard and the Costs page show one figure. "
-                    "A project with a cost still unknown is left as it is.",
+        description="Writes each project's monthly costs from Ledger's register, and its net "
+                    "income where Ledger reads it, into its docs, so the Projects page, the "
+                    "dashboard and the Costs page show one figure. A project's costs are left as "
+                    "they are while one is still unknown.",
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few queries and one docs write a project
         run=ledger_totals, timeout_seconds=300, module="ledger", quiet=True),

@@ -17,6 +17,7 @@ import {
   hasIncome,
   hasNoCosts,
   hasUsdIncome,
+  incompleteNote,
   incomeNote,
   itemPrice,
   netColor,
@@ -50,11 +51,12 @@ function Chip({ label, active, onClick }: { label: string; active: boolean; onCl
   );
 }
 
-function Stat({ label, value, color }: { label: string; value: string; color?: string }) {
+function Stat({ label, value, color, note }: { label: string; value: string; color?: string; note?: string }) {
   return (
     <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 18px', minWidth: '130px' }}>
       <div style={{ fontSize: '22px', fontWeight: '700', fontFamily: 'var(--mono)', color: color || 'var(--text-primary)' }}>{value}</div>
       <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</div>
+      {note && <div style={{ fontSize: '11px', color: 'var(--warning)', marginTop: '2px' }}>{note}</div>}
     </div>
   );
 }
@@ -193,6 +195,7 @@ export default function CostsPage() {
   const kinds = countKinds(data.items);
   const { paid, plan } = splitModels(data.models);
   const shared = sharedModels(data.models);
+  const incomplete = incompleteNote(data.projects);
   const live = projectOptions(data.projects);
   // A chosen project that has gone since (deleted) stays a chip, so the filter can be cleared
   const options = project === 'all' || live.includes(project) ? live : [...live, project];
@@ -211,14 +214,14 @@ export default function CostsPage() {
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Known cost a month" value={usd(knownMonthly)} />
         <Stat label={`Income, net, ${shownDays}d`} value={usd(data.totals.income.net_usd)} color={netColor(data.totals.income.net_usd)} />
-        <Stat label={`Paid to models, ${shownDays}d`} value={usd(data.totals.model_paid_usd)} color="var(--accent)" />
+        <Stat label={`Paid to models, ${shownDays}d`} value={usd(data.totals.model_paid_usd)} color="var(--accent)" note={data.totals.model_paid_incomplete ? 'not all read yet' : undefined} />
         <Stat label={`Plan runs at list price, ${shownDays}d`} value={usd(data.totals.model_plan_usd)} color="var(--text-muted)" />
         <Stat label={`Shared model spend, ${shownDays}d`} value={usd(data.totals.shared_model_paid_usd)} color="var(--warning)" />
       </div>
 
       {errorBox}
 
-      <Section title="By project" note="Monthly figures come from each project's docs; model spend and income (Stripe, Gumroad) are for the window above.">
+      <Section title="By project" note="Monthly figures come from each project's docs, which Ledger keeps to its own: costs once none is unknown, and income where it reads Stripe or Gumroad (the last 30 days, net). Model spend and income are for the window above.">
         {projects.length === 0 ? <Empty>No projects yet.</Empty> : (
           <div style={{ overflowX: 'auto' }}>
             <table style={table}>
@@ -227,7 +230,7 @@ export default function CostsPage() {
                   <th style={th}>Project</th>
                   <th style={thNum}>Estimate a month</th>
                   <th style={thNum}>Items a month</th>
-                  <th style={thNum}>Income estimate a month</th>
+                  <th style={thNum}>Income a month</th>
                   <th style={thNum}>Income, net</th>
                   <th style={thNum}>Models paid</th>
                   <th style={thNum}>Plan runs</th>
@@ -254,7 +257,10 @@ export default function CostsPage() {
                       {usd(r.income.net_usd)}
                       {incomeNote(r.income) && <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{incomeNote(r.income)}</div>}
                     </td>
-                    <td style={num}>{usd(r.model_paid_usd)}</td>
+                    <td style={num}>
+                      {usd(r.model_paid_usd)}
+                      {r.model_paid_incomplete && <div style={{ fontSize: '11px', color: 'var(--warning)' }}>not all read yet</div>}
+                    </td>
                     <td style={{ ...num, color: 'var(--text-muted)' }}>{usd(r.model_plan_usd)}</td>
                   </tr>
                 ))}
@@ -398,7 +404,8 @@ export default function CostsPage() {
         )}
       </Section>
 
-      <Section title={`Model spend, last ${shownDays} days`} note="Every model call APEX logs, paid through LiteLLM or on a plan.">
+      <Section title={`Model spend, last ${shownDays} days`} note="Every model call APEX logs, paid through LiteLLM or on a plan, and what the projects' own API keys cost.">
+        {incomplete && <p style={{ fontSize: '12px', color: 'var(--warning)', margin: '0 0 12px' }}>{incomplete}</p>}
         {data.models.length === 0 ? <Empty>No model runs in the last {shownDays} days.</Empty> : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <div>
@@ -429,7 +436,7 @@ export default function CostsPage() {
       </Section>
 
       <Section title="Ledger: costs, dependencies and status" note="Every project with what it depends on, what that costs, and what is still unknown.">
-        <LedgerSection days={shownDays} refresh={data.since} />
+        <LedgerSection days={shownDays} refresh={data.since} onSaved={() => load(days)} />
       </Section>
     </div>
   );

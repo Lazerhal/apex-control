@@ -111,7 +111,7 @@ export default function DashboardPage() {
         <StatCard label="Open Tasks" value={summary?.tasks.open ?? 0} sub={(summary?.tasks.critical ?? 0) + " critical"} />
         <StatCard label="New Ideas" value={summary?.ideas.new ?? 0} />
         <StatCard label="Monthly Cost" value={"$" + (summary?.financials.monthly_cost_usd.toFixed(2) ?? "0")} />
-        <StatCard label="Monthly P&L" value={(profit >= 0 ? "+" : "") + "$" + profit.toFixed(2)} sub={profit < 0 ? "pre-revenue" : "profitable"} />
+        <StatCard label="Monthly P&L" value={(profit >= 0 ? "+" : "") + "$" + profit.toFixed(2)} sub={profit >= 0 ? "profitable" : summary?.financials.monthly_revenue_usd ? "costs more than it earns" : "pre-revenue"} />
       </div>
       <ActivityFeed projectNames={Object.fromEntries(projects.map(p => [p.id, p.name]))} />
       <div>
