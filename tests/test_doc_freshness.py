@@ -1,4 +1,5 @@
 """The doc freshness monitor, with a real database and a real git repo."""
+import asyncio
 import json
 import os
 import subprocess
@@ -374,11 +375,130 @@ async def test_nothing_is_gone_while_a_manifest_is_broken(docs, repo):
 
 
 async def test_a_finding_from_code_that_cannot_all_be_read(docs, repo):
-    """The only project there is, so nothing is covered. What is behind is still said."""
     await docs.changed(ago(30))
-    repo.commit(ago(10), {"web/package.json": "{broken", "requirements.txt": "fastapi\nflask\nstripe\n"})
+    repo.commit(ago(10), {"web/package.json": "{broken", "requirements.txt": "fastapi\nflask\nhttpx\n"})
     await freshness.run_job()
-    assert "new dependencies: stripe" in (await docs.finding())["rationale"]
+    assert "new dependencies: httpx" in (await docs.finding())["rationale"]
+    # Said once, also when there is more of it, and next to what is new
+    repo.commit(ago(9), {"requirements.txt": "fastapi\nflask\nhttpx\nrich\n", "Dockerfile": "FROM a\n"})
+    assert await docs.look(save=True) == {TECH: [
+        "new dependencies: httpx", "changed files on how it runs or is hosted: Dockerfile"]}
+    # A changed document settles it, even if that file stays as it is for good
+    await docs.say("tech-stack", backend="Python + FastAPI, Flask, httpx and Rich, in Docker")
+    await docs.sync()
+    await freshness.run_job()
+    assert (await docs.finding())["severity"] == "low" and not await docs.warned()
+
+
+@pytest.mark.parametrize("files", [
+    {"requirements.txt": "fastapi\n", "package.json": '{"dependencies": ["flask"]}'},
+    {"requirements.txt": "fastapi\n", "package.json": '{"devDependencies": "flask"}'},
+    {"requirements.txt": "fastapi\n", "pyproject.toml": '[project]\ndependencies = "flask"\n'},
+    {"requirements.txt": "fastapi\n", "pyproject.toml": '[tool.poetry]\ndependencies = ["flask"]\n'},
+    {"requirements.txt": "fastapi\n", "pyproject.toml": '[dependency-groups]\nold = "flask"\n'},
+])
+async def test_a_manifest_written_wrong_does_not_say_none(docs, repo, files):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), files)
+    result = await freshness.check(docs.id)
+    assert result.checked.behind == {} and TECH in result.checked.unsure
+
+
+async def test_requirements_as_powershell_writes_them(docs, repo):
+    await docs.changed(ago(30))
+    (repo.path / "requirements.txt").write_bytes("fastapi\nflask\n".encode("utf-16"))
+    repo.git("add", "requirements.txt")
+    repo.commit(ago(10))
+    result = await freshness.check(docs.id)
+    assert result.checked.behind == {} and TECH in result.checked.unsure
+
+
+async def test_closing_while_a_manifest_is_broken_covers_only_what_was_shown(docs, repo, db):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"requirements.txt": "fastapi\nflask\nhttpx\n"})
+    await freshness.run_job()
+    repo.commit(ago(9), {"requirements.txt": "fastapi\nflask\nhttpx\nrich\n", "web/package.json": "{broken"})
+    await freshness.run_job()
+    assert "rich" not in (await docs.finding())["rationale"]
+    await close(docs)
+    repo.commit(ago(8), {"web/package.json": "{}"})
+    await freshness.run_job()
+    row = await newest(db)
+    assert row["status"] == "new" and "rich" in row["rationale"] and "httpx" not in row["rationale"]
+
+
+async def test_history_that_cannot_be_read_is_not_the_first_commit(docs, repo, monkeypatch):
+    await docs.changed(ago(30))
+    git = freshness._git
+
+    async def no_time(folder, *arguments):
+        return None if "-1" in arguments and arguments[0] == "rev-list" else await git(folder, *arguments)
+    monkeypatch.setattr(freshness, "_git", no_time)
+    with pytest.raises(freshness.GitFailed):
+        await freshness.check(docs.id, False)
+
+
+async def test_what_leaves_in_two_steps(docs, repo):
+    """First the code stops using it, and later the last place that has its name goes."""
+    use = 'import os\nA = os.getenv("SHARED")\nB = os.getenv("STRIPE_KEY")\n'
+    repo.commit(ago(40), {"app.py": use, "old.py": "# STRIPE_KEY was for the shop\n"})
+    await docs.variables("SHARED", "STRIPE_KEY")
+    await docs.services("Stripe")
+    await docs.changed(ago(30))
+    repo.commit(ago(20), {"app.py": 'import os\nA = os.getenv("SHARED")\n'})
+    assert await docs.look(save=True) == {}
+    repo.commit(ago(10), gone=["old.py"])
+    assert await docs.look(save=True) == {
+        ENVIRONMENT: ["the code no longer reads STRIPE_KEY, still listed here"],
+        SERVICES: ["Stripe went out of the code, still named here"]}
+
+
+async def test_what_is_half_gone_does_not_hide_the_rest(docs, repo):
+    """OLD_KEY stays in a comment for good, and flask is only for the tests now."""
+    app = 'import os\nA = os.getenv("SHARED")\n# old_key was here\n'
+    await docs.variables("OLD_KEY", "SHARED", "NEW_KEY")
+    await docs.changed(ago(30))
+    repo.commit(ago(20), {"app.py": app + 'os.getenv("NEW_KEY")\n', "requirements.txt": "fastapi\n",
+                          "requirements-dev.txt": "flask\n"})
+    assert await docs.look(save=True) == {}
+    memory = (await docs.memory())["docs"]
+    assert memory[ENVIRONMENT]["leaving"] == ["OLD_KEY"] and memory[TECH]["leaving"] == ["flask"]
+    repo.commit(ago(10), {"app.py": app, "requirements-dev.txt": "pytest\n"})
+    assert await docs.look(save=True) == {
+        ENVIRONMENT: ["the code no longer reads NEW_KEY, still listed here"],
+        TECH: ["no longer a dependency, still named here: flask"]}
+    await docs.variables("OLD_KEY", "SHARED")
+    assert ENVIRONMENT not in await docs.look(save=True)
+    repo.commit(ago(9), {"app.py": 'import os\nA = os.getenv("SHARED")\n'})
+    assert (await docs.look())[ENVIRONMENT] == ["the code no longer reads OLD_KEY, still listed here"]
+
+
+async def test_a_service_is_not_there_because_of_another_word(docs, repo):
+    repo.commit(ago(40), {"requirements.txt": "fastapi\nflask\nboto3\n", "a.py": "# it draws, and laws\n"})
+    await docs.services("AWS")
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"requirements.txt": "fastapi\nflask\n"})
+    assert await docs.look() == {SERVICES: ["AWS went out of the code, still named here"]}
+    for code in ("const awsClient = 1", "window.loadAws()", "AWS_REGION"):
+        repo.commit(ago(9), {"b.js": code})
+        assert await docs.look() == {}, code
+
+
+async def test_a_package_whose_name_starts_with_another_one(docs, repo):
+    """The documents name React Router."""
+    package = '{"dependencies": {"react": "1"%s}}'
+    repo.commit(ago(40), {"package.json": package % ', "react-router": "1"'})
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"package.json": package % ""})
+    assert await docs.look() == {TECH: ["no longer a dependency, still named here: react-router"]}
+
+
+async def test_variables_unpacked_over_several_lines(docs, repo):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"a.ts": "function f() { return 1 }\nconst {\n  ONE, // the first, not THE_LAST\n"
+                                  "  /** TWO is next */\n  TWO: two,// not, NOT_THIS\n  THREE = 'x',\n"
+                                  "} = process.env;\nconst { FOUR } =\n  process.env\n"})
+    assert await docs.look() == {ENVIRONMENT: ["the code reads FOUR, ONE, THREE, TWO, not listed here"]}
 
 
 async def test_a_committed_env_file_is_not_code(docs, repo):
@@ -538,6 +658,38 @@ async def test_without_a_checkout_githubs_time_counts(docs, db):
     assert await docs.look() == {}
 
 
+async def test_a_checkout_that_is_gone_settles_nothing(docs, db, repo):
+    await docs.changed(ago(30))
+    head = repo.commit(ago(10), {"new.py": 'import os\nos.environ["NEW_KEY"]\n'})
+    await activity(db, docs.id, head, ago(17))
+    await freshness.run_job()
+    before = await docs.finding()
+    repo.path.rename(repo.path.with_name("elsewhere"))
+    await freshness.run_job()
+    after = await docs.finding()
+    assert after["severity"] == "medium" and after["rationale"] == before["rationale"]
+    assert await docs.warned()
+    # Closed meanwhile, it stays closed when the checkout is back
+    await close(docs)
+    await freshness.run_job()
+    assert not await docs.warned()
+    repo.path.with_name("elsewhere").rename(repo.path)
+    await freshness.run_job()
+    assert (await docs.finding())["status"] == "done" and not await docs.warned()
+
+
+async def test_a_document_changed_while_the_checkout_is_gone(docs, db, repo):
+    await docs.changed(ago(30))
+    head = repo.commit(ago(10), {"new.py": 'import os\nos.environ["NEW_KEY"]\n'})
+    await activity(db, docs.id, head, ago(17))
+    await freshness.run_job()
+    repo.path.rename(repo.path.with_name("elsewhere"))
+    await docs.variables("OLD_KEY", "SHARED", "NEW_KEY")
+    await docs.sync()
+    await freshness.run_job()
+    assert (await docs.finding())["severity"] == "low" and not await docs.warned()
+
+
 async def test_a_checkout_behind_github_says_so(docs, db, repo):
     await docs.changed(ago(30))
     head = repo.commit(ago(5), {"new.py": 'import os\nos.environ["NEW_KEY"]\n'})
@@ -662,7 +814,7 @@ async def test_closing_after_a_finding_could_not_be_saved(stale, db, repo, monke
     async def broken(*arguments, **more):
         raise RuntimeError("no database")
     monkeypatch.setattr(store, "save", broken)
-    with pytest.raises(RuntimeError, match="no database"):
+    with pytest.raises(RuntimeError, match="projects' documents could not be checked"):
         await freshness.run_job()
     monkeypatch.setattr(store, "save", save)
     await close(stale)
@@ -708,9 +860,13 @@ async def test_an_emptied_document_is_not_forgotten(stale):
 @pytest.mark.parametrize("kept", [
     [], "text", {"docs": []}, {"docs": {ENVIRONMENT: {}}, "stale": {ENVIRONMENT: 1}, "round": "x"},
     {"docs": {ENVIRONMENT: {"digest": "a", "at": "2026-01-01T00:00:00", "from": "2026-01-01"}}},
+    {"docs": {TECH: {"digest": "a", "at": "2026-01-01T00:00:00Z", "from": "2026-01-01T00:00:00Z",
+                     "commit": "--output=x", "known": {"a": 1}}},
+     "stale": {TECH: {"digest": "a", "why": [1, None]}}, "round": True},
 ])
 async def test_a_memory_that_makes_no_sense_starts_again(docs, db, kept):
     await db.execute("update projects set metadata = $1", json.dumps({"docs": DOCS, doc_memory.KEY: kept}))
+    assert (await docs.client.get(f"{docs.url}/docs")).status_code == 200
     await docs.sync()
     await freshness.run_job()
     assert set((await docs.memory())["docs"]) == {TECH, ENVIRONMENT, SERVICES, WORKS}
@@ -742,6 +898,49 @@ async def test_a_change_during_the_check_is_not_lost(stale, monkeypatch, repo):
     memory = await stale.memory()
     assert doc_memory.behind(memory, "live") == {}
     assert datetime.fromisoformat(memory["docs"][ENVIRONMENT]["at"]) > ago(1)
+
+
+async def test_a_change_no_sync_has_seen_yet(docs, repo):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"new.py": 'import os\nos.environ["NEW_KEY"], os.environ["SECOND"]\n'})
+    await docs.variables("OLD_KEY", "SHARED", "NEW_KEY")
+    await freshness.run_job()
+    assert doc_memory.behind(await docs.memory(), "live") == {
+        ENVIRONMENT: ["the code reads SECOND, not listed here"]}
+    assert await docs.warned()
+
+
+async def test_an_older_check_does_not_bring_back_what_was_closed(stale, monkeypatch, db):
+    """Another check takes in that the finding was closed, while this one is looking at the code."""
+    look = freshness.look
+
+    async def slow(*arguments):
+        monkeypatch.setattr(freshness, "look", look)
+        await close(stale)
+        await freshness.run_job()
+        return await look(*arguments)
+    monkeypatch.setattr(freshness, "look", slow)
+    await freshness.run_job()
+    assert (await stale.memory())["stale"] == {} and not await stale.warned()
+    assert (await stale.finding())["status"] == "done"
+
+
+async def test_a_job_that_runs_out_of_time_keeps_what_it_found(docs, client, repo, monkeypatch):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"new.py": 'import os\nos.environ["NEW_KEY"]\n'})
+    res = await client.post("/api/projects", json={
+        "name": "Slow", "type": "saas", "key": "SLW", "stage": "live", "local_path": str(repo.path)})
+    assert res.status_code == 201
+    check = freshness.check
+
+    async def slow(project_id, *arguments):
+        if str(project_id) != str(docs.id):
+            raise asyncio.CancelledError
+        return await check(project_id, *arguments)
+    monkeypatch.setattr(freshness, "check", slow)
+    with pytest.raises(asyncio.CancelledError):
+        await freshness.run_job()
+    assert "NEW_KEY" in (await docs.finding())["rationale"]
 
 
 async def test_other_metadata_is_kept(stale):
@@ -802,6 +1001,28 @@ async def test_by_hand_every_name_is_listed(docs, repo):
 ])
 def test_mentions(text, name, there):
     assert freshness.mentions(text, name) is there
+
+
+@pytest.mark.parametrize("said, runtime, asked, fits", [
+    ("node 22", "Node", ">=22 <25", True), ("node 20", "Node", ">=22 <25", False),
+    ("node 25", "Node", ">=22 <25", False), ("node >=22", "Node", ">=22.4.0", True),
+    ("node 20\nport 22", "Node", ">=22", False), ("22 workers", "Node", ">=22", False),
+    ("node.js version 20 or 22", "Node", "^22.1.0", True), ("node.js: v18", "Node", "^20 || 22.x", False),
+    ("node 22", "Node", "^20 || 22.x", True), ("node 21", "Node", "20 - 22", True),
+    ("node 23", "Node", "20 - 22", False), ("node 24", "Node", "lts/*", True),
+    ("python 3.12", "Python", ">=3.11", True), ("python 3.12", "Python", "==3.12.*", True),
+    ("python 3.12", "Python", "~=3.13", False), ("python 3.13", "Python", ">=3.11,<3.13", False),
+    ("python 3", "Python", ">=3.11", True), ("python + fastapi 0.110", "Python", ">=3.11", False),
+    ("python3.12", "Python", ">=3.12", True), ("node22", "Node", ">=22", True),
+    ("nodejs22.x", "Node", "22.x", True), ("node version is 22", "Node", "22", True),
+    ("node 18, 20, and 22", "Node", "22", True), ("node 24.1", "Node", "^24.0.0-rc.1", True),
+    ("python 3.13", "Python", ">=3.13.0rc1", True), ("node 22", "Node", "20 || *", True),
+    ("node 18, @types/node 22", "Node", ">=22", False),
+    ("python 3.9\npython3 -m venv", "Python", ">=3.11", False),
+    ("nodemon 22", "Node", ">=22", False), ("python 3.11", "Python", ">3.11,!=3.12.1", False),
+])
+def test_whether_a_version_is_the_one_asked_for(said, runtime, asked, fits):
+    assert freshness._fits(said, runtime, asked) is fits
 
 
 def test_only_what_a_document_says_counts_as_its_words():

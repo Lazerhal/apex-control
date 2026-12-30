@@ -4,15 +4,18 @@ The files' own times can't say: APEX writes them again whenever anything in them
 sync takes a digest of what each of these documents says, and notes the time when it is another one.
 Kept in projects.metadata["doc_freshness"]:
 
-- docs: {path: {digest, at, from, commit, known}}. digest: None while nothing is in it. at: when the
+- docs: {path: {digest, at, from, commit, known, leaving}}. digest: None while nothing is in it. at: when the
   document last changed. from: when APEX began to watch it, or the time of the code (commit) that
-  someone said it is right for. known: the last commit that a check found it in line with
-- stale: {path: {digest, why, serious}}, what the last check found. It counts while the document is still the
-  one that was checked: changing it takes the mark away until the next check
+  someone said it is right for. known: the last commit that a check found it in line with. leaving:
+  what it names that was only half out of that code
+- stale: {path: {digest, why, serious, shown}}, what the last check found, and in which code (shown:
+  {line, commit, at}). It counts while the document is still the one that was checked: changing it
+  takes the mark away until the next check
 - round: goes up each time someone says that the documents are right
 """
 import hashlib
 import json
+import re
 from datetime import datetime
 
 from sqlalchemy import select
@@ -39,6 +42,19 @@ def _is_time(value) -> bool:
         return False
 
 
+def _is_commit(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40,64}", value) is not None
+
+
+def _are_words(value) -> bool:
+    return isinstance(value, list) and all(isinstance(word, str) for word in value)
+
+
+def _is_shown(value) -> bool:
+    return (isinstance(value, dict) and isinstance(value.get("line"), str) and _is_time(value.get("at"))
+            and "commit" in value and (value["commit"] is None or _is_commit(value["commit"])))
+
+
 def of(project: Project) -> dict:
     """The memory, without anything in it that isn't as this file writes it: a sync must not stop at
     a value someone changed by hand."""
@@ -47,14 +63,19 @@ def of(project: Project) -> dict:
         return {}
     memory = {}
     if isinstance(docs := kept.get("docs"), dict):
-        memory["docs"] = {path: doc for path, doc in docs.items() if path in WATCHED
-                          and isinstance(doc, dict) and "digest" in doc
-                          and _is_time(doc.get("at")) and _is_time(doc.get("from"))}
+        memory["docs"] = {
+            path: {name: value for name, value in doc.items()
+                   if (name not in ("commit", "known") or _is_commit(value))
+                   and (name != "leaving" or _are_words(value))}
+            for path, doc in docs.items() if path in WATCHED and isinstance(doc, dict)
+            and isinstance(doc.get("digest", 0), (str, type(None)))
+            and _is_time(doc.get("at")) and _is_time(doc.get("from"))}
     if isinstance(stale := kept.get("stale"), dict):
-        memory["stale"] = {path: found for path, found in stale.items() if path in WATCHED
-                           and isinstance(found, dict) and "digest" in found
-                           and isinstance(found.get("why"), list)}
-    if isinstance(kept.get("round"), int):
+        memory["stale"] = {
+            path: {name: value for name, value in found.items() if name != "shown" or _is_shown(value)}
+            for path, found in stale.items() if path in WATCHED and isinstance(found, dict)
+            and isinstance(found.get("digest"), str) and found.get("why") and _are_words(found["why"])}
+    if type(kept.get("round")) is int:
         memory["round"] = kept["round"]
     return memory
 
@@ -143,10 +164,11 @@ def reviewed(memory: dict, commit: str | None, at: datetime) -> dict:
     return {**memory, "docs": docs, "stale": {}, "round": memory.get("round", 0) + 1}
 
 
-def agreed(memory: dict, checked: dict[str, dict], behind, commit: str) -> dict:
+def agreed(memory: dict, checked: dict[str, dict], behind, commit: str,
+           leaving: dict[str, list[str]]) -> dict:
     """The check found these documents (as it had them, in checked) in line with that commit, but for
-    the ones behind: what comes or goes from then on is what counts."""
-    docs = {path: {**doc, "known": commit} if path not in behind and doc["digest"]
+    the ones behind: what comes or goes from then on is what counts, and what was half gone."""
+    docs = {path: {**doc, "known": commit, "leaving": leaving.get(path) or []} if path not in behind and doc["digest"]
             and doc["digest"] == checked.get(path, {}).get("digest") else doc
             for path, doc in (memory.get("docs") or {}).items()}
     return {**memory, "docs": docs}
