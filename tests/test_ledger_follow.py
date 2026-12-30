@@ -144,6 +144,49 @@ async def test_a_name_taken_is_still_refused_with_docs_lines(client, db):
     assert (await service(db, "Claude Pro"))[0] == 20
 
 
+async def names(db, table):
+    return {r["name"] for r in await db.fetch(f"select name from {table}")}
+
+
+async def test_a_new_name_never_counts_the_vendor_twice(client, db):
+    """Claude Pro at $20 becomes Claude Max at $100: the docs' lines go with it, also the one with
+    a figure of its own, so the project is $100 and not $100 and the old lines."""
+    apx = await new_project(client, "APX")
+    await add_service(db, apx, "Claude Pro", 20, tier="Pro")
+    await add_item(db, apx, "Claude Pro extra", "fixed-monthly", 35)
+    await add_item(db, apx, "Hosting", "fixed-monthly", 7)
+    claude = await add_vendor(client, "APX", name="Claude Pro")
+    assert (await shown(client, "APX"))[0] == 27
+    await patch(client, claude, name="Claude Max", plan="Max", amount_usd=100)
+    assert await service(db, "Claude Max") == (100, "Max")
+    assert await names(db, "cost_items") == {"Claude Max extra", "Hosting"}
+    assert (await shown(client, "APX"))[0] == 107
+
+
+async def test_a_new_name_leaves_out_the_old_plan(client, db):
+    apx = await new_project(client, "APX")
+    await add_service(db, apx, "Claude Pro", 20, tier="Pro")
+    await add_service(db, apx, "claude (API)", 5)
+    claude = await add_vendor(client, "APX")
+    await patch(client, claude, name="Anthropic", plan="Max")
+    assert await names(db, "services") == {"Anthropic", "Anthropic (API)"}
+    # A name that still covers its lines changes none of them
+    await patch(client, claude, name="ANTHROPIC")
+    assert await names(db, "services") == {"Anthropic", "Anthropic (API)"}
+
+
+async def test_a_new_name_that_is_taken_or_too_long_leaves_the_line(client, db):
+    apx = await new_project(client, "APX")
+    await add_service(db, apx, "Claude", 20)
+    await add_service(db, apx, "Claude Pro", 20)  # "Anthropic" too, without its old plan
+    long = "Claude " + "x" * 93
+    await add_item(db, apx, long, "fixed-monthly", 1)
+    claude = await add_vendor(client, "APX")
+    await patch(client, claude, name="Anthropic")
+    assert len(await names(db, "services")) == 2 and "Anthropic" in await names(db, "services")
+    assert await names(db, "cost_items") == {long}
+
+
 # ── "Use Ledger's figure in the docs" ─────────────────────────────
 
 async def test_docs_take_ledgers_figure_when_asked(client, db):
@@ -288,6 +331,33 @@ async def test_every_account_of_a_project_has_to_be_read(client, db):
     await income_read(db, source="gumroad", account="gumroad")
     await write_totals()
     assert (await shown(client, "VLF"))[1] == 8.0  # 5.00 + 3.00
+
+
+async def test_an_account_no_longer_read_stops_holding_the_revenue(client, db, monkeypatch):
+    """Gumroad's token taken out: its last sales count until they are a month old, and then the
+    Stripe key alone gives the revenue."""
+    from src.config import get_settings
+    from src.ledger.totals import write_totals
+    vlf = await new_project(client, "VLF", monthly_revenue_usd=8)
+    await add_income(db, vlf, "txn_1", 500, account="VLF")
+    await add_income(db, vlf, "sale_1", 300, source="gumroad", account="gumroad")
+    await income_read(db, account="VLF")
+    await income_read(db, source="gumroad", account="gumroad", through="20 days")
+    await write_totals()
+    assert (await shown(client, "VLF"))[1] == 8
+    await db.execute("update income_records set occurred_at = now() - interval '31 days' "
+                     "where source = 'gumroad'")
+    # With the token still set, its reads are only failing: sales may be missing
+    monkeypatch.setattr(get_settings(), "ledger_gumroad_token", "set")
+    await write_totals()
+    assert (await shown(client, "VLF"))[1] == 8
+    monkeypatch.setattr(get_settings(), "ledger_gumroad_token", "")
+    await write_totals()
+    assert (await shown(client, "VLF"))[1] == 5
+    # Stripe's key out as well: nothing is read any more, so the figure there stays
+    await db.execute("update income_records set occurred_at = now() - interval '31 days'")
+    await income_read(db, account="VLF", through="20 days")
+    assert (await write_totals()).changed == []
 
 
 # ── Two writers at once ───────────────────────────────────────────
