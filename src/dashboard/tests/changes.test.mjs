@@ -41,12 +41,14 @@ describe('a change', () => {
   });
 
   test('links to GitHub only when the repo is there', () => {
-    for (const repo of ['https://github.com/a/b', 'https://github.com/a/b.git', 'https://github.com/a/b/']) {
+    for (const repo of ['https://github.com/a/b', 'https://github.com/a/b.git', 'https://github.com/a/b/',
+      'a/b', 'git@github.com:a/b.git', 'https://www.GitHub.com/a/b', ' github.com/a/b ']) {
       assert.equal(changeLink(repo, change()), 'https://github.com/a/b/pull/114');
     }
     assert.equal(changeLink('https://github.com/a/b', change({ number: null })),
       'https://github.com/a/b/commit/4d4e0c6aa');
-    for (const repo of [null, undefined, '', 'https://example.com/a/b', 'javascript:alert(1)', 'https://github.com/a']) {
+    for (const repo of [null, undefined, '', 'https://example.com/a/b', 'javascript:alert(1)', 'https://github.com/a',
+      'git@gitlab.com:a/b.git', 'a/..', 'https://github.com/a/b/c']) {
       assert.equal(changeLink(repo, change()), null);
     }
   });

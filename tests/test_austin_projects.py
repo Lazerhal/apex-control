@@ -125,11 +125,11 @@ async def test_summary_shows_what_was_merged(bot, apx, client):
             "project_id": apx["id"], "payload": {
                 "commit": f"{n}" * 40, "number": n or None, "title": "T", "files": 1, "files_read": 1,
                 "merged_at": (now - timedelta(days=n)).isoformat(), "added": 1, "deleted": 0,
-                "headline": f"Change {n}", "points": [], "model": "qwen3:14b"}})
+                "headline": f"Change {n}", "points": [], "model": "qwen3:14b" if n != 1 else None}})
         assert res.status_code == 201, res.text
     reply = await send(bot, "/summary APX")
-    assert ("\n\nMerged in the last 14 days, as the local model reads it:\n0000000 Change 0\n"
-            "#1 Change 1\n#2 Change 2\n#3 Change 3\n#4 Change 4\n… and 2 more\n\n"
+    assert ("\n\nMerged in the last 14 days, summed up by the local model:\n0000000 Change 0\n"
+            "#1 Change 1 (its own title)\n#2 Change 2\n#3 Change 3\n#4 Change 4\n… and 2 more\n\n"
             "No unfinished tasks.") in reply
 
 

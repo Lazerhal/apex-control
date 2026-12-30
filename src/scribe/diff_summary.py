@@ -42,7 +42,7 @@ from src.config import get_settings
 from src.db.models import Event, Project
 from src.db.session import AsyncSessionLocal
 from src.events import emit
-from src.grok_guard import secret_path
+from src.grok_guard import guard, secret_path
 from src.grok_review import GENERATED, safe_diff
 from src.scribe.handoff import STAGES, GitFailed, _git as git, one_line
 from src.scribe.store import live_projects
@@ -71,6 +71,8 @@ MAX_PARTS = 3
 MAX_FILE = 12_000                     # of one file's diff: a large file must not hide the others
 MAX_FILES = 60
 MAX_STEPS, MAX_NAMES = 20, 40
+MAX_ABOUT = 7_000                     # of the title, the description, the steps and the files' names
+MAX_LOG = 5_000                       # steps of the main branch that are looked through
 MAX_HEADLINE, MAX_POINT, MAX_POINTS, MAX_NOTES = 200, 300, 4, 6
 
 DOCS, CODE_OR_CONFIG, TESTS = 0, 1, 2  # read in this order: a README says best what is new
@@ -125,6 +127,10 @@ class ChangeSummary(BaseModel):
 
 # ── The changes, from git ─────────────────────────────────────────
 
+class NoBranch(Exception):
+    """The checkout doesn't have the project's main branch, nor a default one from GitHub."""
+
+
 @dataclass(frozen=True)
 class Change:
     commit: str
@@ -156,17 +162,19 @@ class Material:
 
 async def changes(folder: Path, branch: str | None, since: datetime) -> list[Change]:
     """What was merged or committed on the main branch since then, the newest first."""
-    heads = []
-    for ref in (f"refs/remotes/origin/{branch or 'main'}", f"refs/heads/{branch or 'main'}"):
-        if head := await git(folder, "rev-parse", "--verify", "--quiet", ref):
-            heads.append(head.strip())
+    async def commit_of(ref: str) -> str:
+        return (await git(folder, "rev-parse", "--verify", "--quiet", ref) or "").strip()
+    heads = [head for head in [await commit_of(f"refs/remotes/origin/{branch or 'main'}"),
+                               await commit_of(f"refs/heads/{branch or 'main'}")] if head]
+    if not heads:  # then the one the repo itself says is its main one, for one that is on master
+        heads = [head for head in [await commit_of("refs/remotes/origin/HEAD")] if head]
     if not heads:
-        if await git(folder, "rev-parse", "--verify", "--quiet", "HEAD") is None:
+        if not await commit_of("HEAD"):
             return []  # nothing is committed yet
-        raise GitFailed(f"there is no branch {branch or 'main'}")
-    log = await git(folder, "log", "--first-parent", "--no-show-signature",
-                    "--format=%H%x1f%P%x1f%ct%x1f%s%x1f%b%x1e", f"--since={since.isoformat()}",
-                    *heads, "--", timeout=GIT_SECONDS)
+        raise NoBranch(f"its checkout has no branch {branch or 'main'}")
+    # Not with --since: git stops at the first older commit, and dates don't always go up
+    log = await git(folder, "log", "--first-parent", "--no-show-signature", f"-n{MAX_LOG}",
+                    "--format=%H%x1f%P%x1f%ct%x1f%s%x1f%b%x1e", *heads, "--", timeout=GIT_SECONDS)
     if log is None:
         raise GitFailed("git log")
     found = []
@@ -185,6 +193,7 @@ async def changes(folder: Path, branch: str | None, since: datetime) -> list[Cha
         elif squashed := re.search(r"\s*\(#(\d+)\)$", subject):
             number, title = int(squashed[1]), subject[:squashed.start()]
         parents = parents.split()
+        title, body = guard(title), guard(body)  # before they are cut, or half a key could stay
         found.append(Change(commit, parents[0] if parents else None, len(parents) > 1, merged_at,
                             number, one_line(title) or commit[:7], body.strip()))
     return found
@@ -245,8 +254,8 @@ async def material(folder: Path, change: Change) -> Material:
     # Tests repeat what the code says, so they count only in a change that is nothing else
     order = [f for f in order if rank(f) != TESTS] or order
     started = time.monotonic()
-    for file in order[:MAX_FILES]:
-        if found.read and time.monotonic() - started > READ_SECONDS:
+    for n, file in enumerate(order[:MAX_FILES]):
+        if n and time.monotonic() - started > READ_SECONDS:
             break
         paths = [f":(literal){path}" for path in dict.fromkeys((file.before, file.path))]
         text = await _diff(folder, change, "-p", "--", *paths)
@@ -268,15 +277,17 @@ async def material(folder: Path, change: Change) -> Material:
                         timeout=GIT_SECONDS)
         if log is None:
             raise GitFailed("git log")
-        steps = [one_line(step) for step in log.splitlines() if step.strip()]
+        steps = [one_line(guard(step)) for step in log.splitlines() if step.strip()]
     names = [f.path for f in found.files if not secret_path(f.path)]
     more = len(names) - MAX_NAMES
     found.about = "\n".join(line for line in (
         f"Title: {change.title}",
         one_line(change.text, 1000) and f"Description: {one_line(change.text, 1000)}",
         steps and "Steps:\n" + "\n".join(f"- {step}" for step in steps),
-        "Files: " + ", ".join(one_line(name) for name in names[:MAX_NAMES])
+        "Files: " + ", ".join(one_line(guard(name)) for name in names[:MAX_NAMES])
         + (f" and {more} more" if more > 0 else "")) if line)
+    if len(found.about) > MAX_ABOUT:
+        found.about = found.about[:MAX_ABOUT].rsplit(" ", 1)[0] + " …"
     return found
 
 
@@ -285,19 +296,20 @@ async def material(folder: Path, change: Change) -> Material:
 LINK = re.compile(r"https?://|\bwww\.", re.IGNORECASE)
 TICKED = re.compile(r"`([^`\n]*)`")
 # In ordinary words, what can only be a name or a number: with a digit or an underscore in it,
-# file.ext, camelCase, --option, /command
+# file.ext, camelCase, SETTING (shorter ones may be words like API), --option, /command
 PLAIN_NAME = re.compile(
-    r"\S*[\d_]\S*|[\w/-]*\w\.[A-Za-z]\w*|[a-z]+[A-Z]\w*|--?[a-z][\w-]*|/[a-z][\w/-]*")
+    r"\S*[\d_]\S*|[\w/-]*\w\.[A-Za-z]\w*|[a-z]+[A-Z]\w*|[A-Z]{5,}|--?[a-z][\w-]*|/[a-z][\w/-]*")
+PLAIN_CALL = re.compile(r"\W*([A-Za-z_][\w.]*)\((?!e?s\))")  # run() and run(job), not "file(s)"
 ABBREVIATIONS = {"e.g", "i.e"}
 EDGES = ".,;:!?()[]{}<>\"'“”‘’*…"
 GIT_LINES = re.compile(r"(?m)^(?:@@ [^\n]*? @@|index [^\n]*|similarity index [^\n]*)")
-NUMBER = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+NUMBER = re.compile(r"\d+(?:[,_]\d{3})*(?:\.\d+)?")  # code may have 25_000 for 25,000
 # As it stands in a text: 30 in "30s", but nothing in "qwen3"
 NUMBER_IN_TEXT = re.compile(rf"(?<![a-z_\d.]){NUMBER.pattern}")
 
 
 def _number(text: str) -> str:
-    return text.replace(",", "")
+    return text.replace(",", "").replace("_", "")
 
 
 @dataclass(frozen=True)
@@ -315,7 +327,10 @@ class Known:
     def has(self, word: str) -> bool:
         if NUMBER.fullmatch(word):
             return _number(word) in self.numbers
-        return word.casefold() in self.text
+        # As a whole name: retry_later in the change is no reason to believe in a retry
+        start = r"(?<!\w)" if re.match(r"\w", word) else ""
+        end = r"(?!\w)" if re.search(r"\w$", word) else ""
+        return re.search(start + re.escape(word.casefold()) + end, self.text) is not None
 
 
 def unknown_names(sentence: str, known: Known) -> list[str]:
@@ -325,6 +340,9 @@ def unknown_names(sentence: str, known: Known) -> list[str]:
         # `run(job)` and `/forge hide KEY`: each word by itself, a call by its name
         words += [re.sub(r"\(.*", "", word) for word in ticked.split()]
     for word in TICKED.sub(" ", sentence).split():
+        if call := PLAIN_CALL.match(word):
+            words.append(call[1])
+            continue
         word = word.strip(EDGES).removesuffix("'s").removesuffix("’s").lstrip("#$~±≤≥").rstrip("%+")
         # 80/100, 14-day, 5–10: each side by itself, unless it is a name as it stands
         if word in ABBREVIATIONS or known.has(word):
@@ -362,7 +380,7 @@ HEADLINE = re.compile(r"[\s*#-]*headline[\s*]*:[\s*]*(.*\S)\s*$", re.IGNORECASE)
 
 
 def bullets(answer: str) -> list[str]:
-    return [found[1].replace("**", "") for line in answer.splitlines()
+    return [found[1] for line in answer.splitlines()
             if not HEADLINE.match(line) and (found := BULLET.match(line))]
 
 
@@ -388,7 +406,9 @@ def read_answer(answer: str, known: Known) -> Reading:
 
 
 def _shown(sentence: str) -> str:
-    return " ".join(sentence.replace("`", "").replace("**", "").split())
+    """Without the marks for bold and code. ** stays inside code: 2**10, **options."""
+    plain = re.sub(r"`([^`\n]*)`|\*\*", lambda found: found[1] or "", sentence)
+    return " ".join(plain.replace("`", "").split())
 
 
 # ── One change ────────────────────────────────────────────────────
@@ -423,7 +443,7 @@ async def summarize(folder: Path, change: Change, model, project_id: uuid.UUID |
     else:
         notes = []
         for n, part in enumerate(found.parts, 1):
-            answer = await ask(NOTES, f"The change's title: {change.title}\n\nPart {n} of "
+            answer = await ask(NOTES, f"{fenced(f'Title: {change.title}', 'CHANGE')}\n\nPart {n} of "
                                       f"{len(found.parts)} of the diff:\n{fenced(part, 'DIFF')}")
             notes += [note for note in bullets(answer)[:MAX_NOTES]
                       if not problems_in(note, MAX_POINT, known)]
@@ -466,6 +486,7 @@ async def summaries(session: AsyncSession, project_id: uuid.UUID, since: datetim
 class Result:
     done: list[tuple[str, ChangeSummary]] = field(default_factory=list)  # with the project's key
     failed: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # what the owner has to set right: no failure
 
 
 async def _projects(key: str | None) -> list[Project]:
@@ -483,12 +504,15 @@ def folder_of_repo(project: Project) -> Path | None:
 
 
 async def new_changes(project: Project, folder: Path, now: datetime) -> list[Change]:
-    """The changes that have no summary yet, from LOOKS_BACK before the project's first summary was
-    made, but at most LATE_LOOKS_BACK. Not only those after the newest one with a summary: nothing
-    here fetches, so a merge can come into the checkout weeks after it was made, and after others."""
+    """The changes that have no summary yet, from LOOKS_BACK before the project's first run, but at
+    most LATE_LOOKS_BACK. Not only those after the newest one with a summary: nothing here fetches,
+    so a merge can come into the checkout weeks after it was made, and after others."""
     async with AsyncSessionLocal() as session:
-        first = await session.scalar(select(func.min(Event.created_at)).where(
-            Event.project_id == project.id, Event.kind == KIND, Event.source == SOURCE))
+        made = select(func.min(Event.created_at)).where(Event.kind == KIND, Event.source == SOURCE)
+        first = await session.scalar(made.where(Event.project_id == project.id))
+        if first is None and (first := await session.scalar(made)):
+            # A run that finds nothing leaves no trace. There were runs since any project's first
+            first = max(first, project.created_at)
         since = max((first or now) - LOOKS_BACK, now - LATE_LOOKS_BACK)
         have = await summaries(session, project.id, since)
     commits = {summary.commit for summary in have}
@@ -514,6 +538,10 @@ async def summarize_new(model, result: Result, key: str | None = None, pr: int |
                 found = [change for change in await changes(folder, project.primary_branch,
                                                             now - ONE_PR_LOOKS_BACK)
                          if change.number == pr][:1]
+        except NoBranch as e:
+            result.notes.append(f"{_name(project)}: {e}, so what was merged is not summed up. Set its "
+                                "main branch in APEX")
+            continue
         except (GitFailed, OSError) as e:
             result.failed.append(f"{_name(project)} changes: git could not say what was merged "
                                  f"({e if isinstance(e, GitFailed) else type(e).__name__})")
@@ -542,8 +570,10 @@ async def summarize_new(model, result: Result, key: str | None = None, pr: int |
             result.failed.append(f"summary of {what}: {e}")
             errors += 1
             if errors >= MODEL_ERRORS:
-                result.failed.append(f"summaries stopped after {MODEL_ERRORS} model errors in a row")
-                break
+                if not await _answers(model, project.id):
+                    result.failed.append(f"summaries stopped after {MODEL_ERRORS} model errors in a row")
+                    break
+                errors = 0  # it was these changes, and they must not keep the others waiting
             continue
         except Exception as e:  # one change's trouble must not cost the others their summary
             logger.exception("The summary of %s failed", what)
@@ -558,6 +588,18 @@ async def summarize_new(model, result: Result, key: str | None = None, pr: int |
             result.failed.append(f"summary of {what}: it could not be stored")
             continue
         result.done.append((_name(project), summary))
+
+
+async def _answers(model, project_id: uuid.UUID) -> bool:
+    """Whether the model answers a question that nothing can be wrong with."""
+    try:
+        await model.complete("Answer with one word.", "Is this a question?", task_type=TASK,
+                             sensitive=True, project_id=project_id)
+    except llm.GpuHeldError:
+        raise
+    except llm.ProviderError:
+        return False
+    return True
 
 
 def _name(project: Project) -> str:
@@ -594,9 +636,9 @@ async def _main(args) -> int:
         held = f"Stopped, the rest is for later: {e}"
     for key, summary in result.done:
         print(described(key, summary))
-    if not result.done and not result.failed and not held:
+    if not result.done and not result.failed and not result.notes and not held:
         print("There is nothing new to sum up." if args.pr is None else f"There is no PR #{args.pr}.")
-    for line in [*result.failed, *([held] if held else [])]:
+    for line in [*result.failed, *result.notes, *([held] if held else [])]:
         print(line, file=sys.stderr)
     return 1 if result.failed or held else 0
 

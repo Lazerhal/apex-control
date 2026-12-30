@@ -879,10 +879,13 @@ was summed up.
 
 A change is a merged pull request, or a commit made on the main branch directly, read with git from the
 checkout in `local_path` as it is: nothing is fetched, so a merge shows up once the checkout has it.
+If the checkout doesn't have the project's main branch, the one GitHub calls its main is read; without
+that either, the report says under "To set right" that the project's main branch is wrong in APEX.
 READMEs are read first, then code and settings; tests only when there is nothing else, and generated
 files never. A long file is cut, and a large change is read in up to three parts; the page says how many
 of the files were read. Files that may hold secrets are left out and anything shaped like a key is
-replaced, as for Grok (`src/grok_guard.py`), though nothing leaves the PC.
+replaced, in titles and names too, as for Grok (`src/grok_guard.py`), though the model is on this PC: the
+report goes to Telegram.
 
 The model's sentences are checked before they are kept: a file, function, setting, command or number in
 one must be in the change itself. An answer that fails is asked for once more, then the sentences that

@@ -195,9 +195,43 @@ async def test_after_a_long_pause_what_was_missed_is_caught_up_on(client, db, pr
 async def test_a_branch_that_is_not_there_is_reported(client, repo, tmp_path, run):
     await add_project(client, repo, primary_branch="trunk")
     await add_project(client, Repo(tmp_path / "empty"), key="NEW")  # nothing is committed: no trouble
+    merge(repo, 1, "Greet by name", {"app.py": CODE})
     model, result = await run()
-    assert not model.asked
-    assert result.failed == ["APX changes: git could not say what was merged (there is no branch trunk)"]
+    # Not as a failure: that would fail the whole night's job, every night
+    assert not model.asked and not result.failed
+    assert result.notes == ["APX: its checkout has no branch trunk, so what was merged is not summed "
+                            "up. Set its main branch in APEX"]
+    report = night_batch.Report(notes=result.notes)
+    assert report.message().endswith("To set right:\n- " + result.notes[0])
+    # What GitHub says is the main one is taken instead: a project on master that says main
+    repo.git("update-ref", "refs/remotes/origin/master", "main")
+    repo.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
+    _, result = await run()
+    assert [s.number for _, s in result.done] == [1] and not result.notes
+
+
+async def test_a_project_without_a_summary_goes_back_to_its_first_run(client, db, project, repo, tmp_path,
+                                                                      run):
+    now = datetime.now(timezone.utc)
+    other = Repo(tmp_path / "other")
+    quiet = await add_project(client, other, key="GGD")
+    merge(repo, 1, "Greet by name", {"app.py": CODE})
+    assert [key for key, _ in (await run())[1].done] == ["APX"]  # the first run of all
+    write(other, "a.py", CODE)
+    other.git("add", "-A")
+    other.commit("Fetched late", when=now - timedelta(days=25))
+    assert not (await run())[1].done
+    await db.execute("update events set created_at = $1", now - timedelta(days=20))
+    assert not (await run())[1].done  # the project came after that run
+    await db.execute("update projects set created_at = $1 where key = 'GGD'", now - timedelta(days=40))
+    assert [key for key, _ in (await run())[1].done] == ["GGD"] and quiet["key"] == "GGD"
+
+
+async def test_dates_that_go_back_hide_nothing(client, project, repo, run):
+    now = datetime.now(timezone.utc)
+    for n, days in ((1, 3), (2, 40), (3, 2)):  # a clock that was wrong, or a rebase
+        merge(repo, n, f"Step {n}", {f"f{n}.py": CODE}, when=now - timedelta(days=days))
+    assert [s.number for _, s in (await run())[1].done] == [3, 1]
 
 
 async def test_only_projects_being_worked_on(client, db, repo, tmp_path, run):
@@ -229,6 +263,21 @@ async def test_secrets_never_reach_the_model(client, project, repo, run):
     for hidden in ("do-not-read", "not-this", token, ".env", "server.key"):
         assert hidden not in question
     assert "[redacted]" in question and result.done[0][1].files == 4
+
+
+@pytest.mark.parametrize("kind", ["npm_", "hf_", "pypi-"])
+async def test_nor_do_those_in_titles_steps_and_names(client, db, project, repo, run, kind):
+    token = kind + "a1B2" * 9
+    # Only a picture: the title is all there is, and it goes to the page and to Telegram
+    merge(repo, 3, f"Use {token} now", {"logo.svg": "<svg/>\n"}, when=datetime.now(timezone.utc))
+    merge(repo, 4, f"Again {token}\n\n{'x' * 990} {token}", {f"{token}.py": CODE},
+          steps=(f"Try {token}", "Second " + "y" * 185 + f" {token}"))
+    model, result = await run()
+    assert len(result.done) == 2 and len(model.asked) == 1
+    assert token[:20] not in model.asked[0][1] and "Again [redacted]" in model.asked[0][1]
+    stored = await db.fetch("select payload::text from events where kind = 'change.summarized'")
+    assert all(token not in payload for (payload,) in stored)
+    assert "Use [redacted] now" in [s.headline for _, s in result.done]
 
 
 async def test_generated_files_are_not_read_and_tests_only_when_alone(client, project, repo, run):
@@ -287,6 +336,25 @@ async def test_reading_a_change_stops_when_it_takes_too_long(client, project, re
     monkeypatch.setattr(diff_summary, "READ_SECONDS", -1)
     summary = (await run())[1].done[0][1]
     assert (summary.files, summary.files_read) == (3, 1) and summary.model  # the page says 1 of 3
+    # Also when nothing was left of what was read
+    read = []
+
+    def nothing_left(text):
+        read.append(text)
+        return real("")
+    real = diff_summary.safe_diff
+    monkeypatch.setattr(diff_summary, "safe_diff", nothing_left)
+    merge(repo, 2, "Three more", {"d.py": CODE, "e.py": CODE, "f.py": CODE})
+    assert (await run())[1].done[0][1].files_read == 0 and len(read) == 1
+
+
+async def test_a_long_list_of_files_leaves_room_for_the_rules(client, project, repo, run):
+    names = {f"{'folder/' * 12}{'name' * 25}{n}.py": CODE for n in range(45)}
+    merge(repo, 1, "Many", names, steps=("Many " + "words " * 60,))
+    model, _ = await run()
+    about = model.asked[-1][1].split("=====")[2]
+    assert diff_summary.MAX_ABOUT - 300 < len(about) < diff_summary.MAX_ABOUT + 50
+    assert "Title: Many" in about and about.rstrip().endswith("…")
 
 
 async def test_a_repos_own_diff_programs_are_never_run(client, project, repo, run, tmp_path):
@@ -308,6 +376,8 @@ index 1234567..89abcde 100644
 +LIMIT = 80
 +TOTAL = 12500
 +WAIT = "30s"
++PART = 25_000
++def retry_later(**options):  # 2**10
 +def greet(name):  # /greet KEY --loud, GET /api/greetings, maxLength
 """)
 
@@ -319,6 +389,9 @@ index 1234567..89abcde 100644
     "A read-only and/or up-to-date 80-character greeting; see app.py's LIMIT.",
     "GET /api/greetings lists them, and maxLength is new.",
     "The Greeter's name isn't changed.",
+    "A part holds 25,000 characters (`PART` is 25_000), or 25000.",
+    "`retry_later(**options)` waits up to `2**10`, and retry_later() is new.",
+    "The API reads the file(s) of the TOTAL.",
 ])
 def test_what_is_in_the_change_may_be_said(sentence):
     assert problems_in(sentence, 300, KNOWN) == []
@@ -338,6 +411,11 @@ def test_what_is_in_the_change_may_be_said(sentence):
     ("It sets minLength", "minLength"),
     ("It holds 5-10 names", "5"),
     ("Version v2.1 is out", "v2.1"),
+    ("shout() is new", "shout"),              # also without the marks for code
+    ("It calls (shout(name)) now", "shout"),
+    ("The TIMEOUT is longer", "TIMEOUT"),
+    ("`retry()` is new", "retry"),            # only a part of a name
+    ("A part holds 25 characters", "25"),
 ])
 def test_what_is_not_in_the_change_may_not(sentence, named):
     [problem] = problems_in(sentence, 300, KNOWN)
@@ -356,6 +434,8 @@ def test_an_answer_is_read_in_the_shapes_models_give():
     assert reading.headline == "/greet is new" and not reading.problems
     assert reading.points == ["greet takes a name", "The limit is 80"]
     assert read_answer("- Headline: Greets\n- By name", KNOWN).points == ["By name"]
+    reading = read_answer("Headline: **Waits**\n- Up to `2**10`, **with** `**options`", KNOWN)
+    assert (reading.headline, reading.points) == ("Waits", ["Up to 2**10, with **options"])
     nothing = read_answer("The change is good.", KNOWN)
     assert not nothing.usable and len(nothing.problems) == 2
 
@@ -406,11 +486,20 @@ async def test_a_model_that_is_down_is_tried_again_the_next_night(client, db, pr
         merge(repo, n + 1, f"Step {n}", {f"f{n}.py": CODE})
     down = [llm.ProviderError("local timed out")] * 9
     model, result = await run(*down)
-    assert len(model.asked) == 3 and not result.done
+    assert len(model.asked) == 4 and not result.done  # the last only to see whether it is down
     assert result.failed[-1] == "summaries stopped after 3 model errors in a row"
     assert result.failed[0].endswith(": local timed out") and "APX #" in result.failed[0]
     assert await db.fetchval("select count(*) from events where kind = 'change.summarized'") == 0
     assert len((await run())[1].done) == 5
+
+
+async def test_changes_the_model_cannot_do_keep_no_others_waiting(client, project, repo, run):
+    now = datetime.now(timezone.utc)
+    for n in range(1, 6):
+        merge(repo, n, f"Step {n}", {f"f{n}.py": CODE}, when=now - timedelta(hours=9 - n))
+    model, result = await run(*[llm.ProviderError("the answer was empty")] * 3, "Yes")
+    assert [s.number for _, s in result.done] == [2, 1]
+    assert len(result.failed) == 3 and "stopped" not in "".join(result.failed)
 
 
 async def test_a_hold_on_the_gpu_stops_it_and_keeps_what_was_done(client, project, repo):

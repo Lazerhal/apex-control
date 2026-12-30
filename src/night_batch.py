@@ -116,6 +116,7 @@ class Report:
     changes: list[str] = field(default_factory=list)  # a line each: what a merged change did
     drafted: dict[str, list[str]] = field(default_factory=dict)
     failed: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # told beside the rest, and no failure
     held: str | None = None  # why the rest was left for the next night
 
     def message(self) -> str:
@@ -134,6 +135,9 @@ class Report:
         if self.failed:
             lines.append("Not done:")
             lines.extend(f"- {failure}" for failure in self.failed)
+        if self.notes:
+            lines.append("To set right:")
+            lines.extend(f"- {note}" for note in self.notes)
         return "\n".join(lines)
 
 
@@ -198,8 +202,10 @@ async def summarize_changes(report: Report, settings) -> None:
         raise GpuHeld(str(e)) from None
     finally:  # also what was done before a hold, or before the PC left Covert
         report.changes += [f"{key} {summary.label}: {summary.headline}"
+                           + ("" if summary.model else " (its own title)")
                            for key, summary in result.done]
         report.failed += result.failed
+        report.notes += result.notes
 
 
 def formats(name: str) -> str:

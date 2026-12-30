@@ -1492,13 +1492,15 @@ CHANGES_DAYS, CHANGES_SHOWN = 14, 5
 
 
 def change_lines(changes: list[dict]) -> list[str]:
-    """What was merged lately, in the overnight batch's words, the newest first."""
+    """What was merged lately, in the overnight batch's words, the newest first. A change it has no
+    words for has its own title."""
     if not changes:
         return []
-    lines = [f"Merged in the last {CHANGES_DAYS} days, as the local model reads it:"]
+    lines = [f"Merged in the last {CHANGES_DAYS} days, summed up by the local model:"]
     for change in changes[:CHANGES_SHOWN]:
         name = f"#{change['number']}" if change["number"] else change["commit"][:7]
-        lines.append(f"{name} {one_line(change['headline'], 200)}")
+        lines.append(f"{name} {one_line(change['headline'], 200)}"
+                     + ("" if change["model"] else " (its own title)"))
     if len(changes) > CHANGES_SHOWN:
         lines.append(f"… and {len(changes) - CHANGES_SHOWN} more")
     return [*lines, ""]
