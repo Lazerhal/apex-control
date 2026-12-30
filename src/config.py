@@ -462,7 +462,8 @@ class Settings(BaseSettings):
         for pair in filter(None, (p.strip() for p in value.split(","))):
             project, sep, amount = (part.strip() for part in pair.partition("="))
             if not sep or not re.fullmatch(PROJECT_KEY_PATTERN, project) \
-                    or not re.fullmatch(r"[0-9]{1,5}(\.[0-9]{1,2})?", amount):
+                    or not re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,2})?", amount) \
+                    or float(amount) > 100_000:  # as CREDIT_WATCHDOG_BUDGET
                 raise ValueError("CREDIT_WATCHDOG_BUDGETS must be KEY=amount pairs, comma "
                                  "separated, with each KEY a project key and each amount US "
                                  "dollars a month, e.g. DCL=20,GGD=2.50")

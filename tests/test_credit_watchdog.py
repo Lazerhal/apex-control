@@ -140,7 +140,10 @@ def test_the_finding_says_what_to_try():
     assert "CREDIT_WATCHDOG_BUDGETS" in draft.suggested_action
     assert draft.signals == [f"$8.10 {OLD_SONNET} (its own API key; 312 requests)"]
     assert draft.expected_benefit == "About $1.08 less a month"
-    assert draft.ref == "ledger credit-paid 80% of 10.00 2026-12-30"
+    assert draft.ref == "ledger credit-paid 80% of 10 2026-12-30"
+    for budget in (0.01, 5.555, 20.5, 100_000):  # it reads back as the same budget
+        ref = f"ledger credit-paid 80% of {watchdog.in_ref(budget)} 2026-12-30"
+        assert float(watchdog.REF.match(ref)[3]) == budget
     assert watchdog.REF.match(draft.ref) and draft.ref.startswith(draft.family)
 
 
@@ -159,6 +162,8 @@ def test_a_finding_with_nothing_cheaper_says_so():
     (80, 10, 80, 10, True), (50, 10, 80, 10, True), (100, 10, 80, 10, False),
     (80, 20, 80, 10, False),   # a raised budget: more dollars
     (100, 10, 80, 20, False),  # a lowered one: fewer, but over it now
+    (80, 9, 80, 10, False),    # a lowered one, at the same percent of it
+    (80, 5.555, 80, 5.555, True),
     (50, 20, 100, 10, True),
 ])
 def test_what_was_said_covers(level, budget, known_level, known_budget, dealt):
@@ -191,12 +196,14 @@ def test_budgets_are_read():
     assert watchdog.budget_for(s, "DCL") == 20
     assert watchdog.budget_for(s, "VLF") == watchdog.budget_for(s, None) == 5
     assert Settings().credit_budgets == {}
+    assert Settings(credit_watchdog_budgets="DCL=100000").credit_budgets == {"DCL": 100_000}
 
 
 @pytest.mark.parametrize("values", [
     {"credit_watchdog_budgets": "DCL"}, {"credit_watchdog_budgets": "dcl=5"},
     {"credit_watchdog_budgets": "DCL=-5"}, {"credit_watchdog_budgets": "DCL=nan"},
     {"credit_watchdog_budgets": "DCL=5,DCL=6"}, {"credit_watchdog_budget": -1},
+    {"credit_watchdog_budgets": "DCL=100000.01"},
     {"credit_watchdog_budget": float("nan")}, {"credit_watchdog_plan_budget": float("inf")},
 ])
 def test_bad_budgets_are_refused(values):
@@ -261,12 +268,13 @@ async def set_spend(db, project_id, amount, model=OLD_SONNET, read=True):
             project_id, KEY_ID, today - timedelta(days=60), today)
 
 
-async def add_tokens(db, project_id, model=OPUS, input=0, output=0, cache_read=0, days_ago=1):
+async def add_tokens(db, project_id, model=OPUS, input=0, output=0, cache_read=0, days_ago=1,
+                     origin="other"):
     await db.execute(
         "insert into claude_log_messages (key, session_id, project_id, origin, model, at, "
-        "input_tokens, output_tokens, cache_read_tokens) values ($1, 's1', $2, 'other', $3, $4, "
+        "input_tokens, output_tokens, cache_read_tokens) values ($1, 's1', $2, $8, $3, $4, "
         "$5, $6, $7)", uuid.uuid4().hex, project_id, model,
-        datetime.now(timezone.utc) - timedelta(days=days_ago), input, output, cache_read)
+        datetime.now(timezone.utc) - timedelta(days=days_ago), input, output, cache_read, origin)
 
 
 async def report(client):
@@ -314,7 +322,7 @@ async def test_the_report_has_the_costs_pages_figures(client, db, set_up):
 
 async def test_claude_code_is_valued_once_from_its_logs(client, db, set_up):
     apx = await new_project(client, "APEX", "APX")
-    await add_tokens(db, apx, OPUS, input=1_000_000, output=100_000)
+    await add_tokens(db, apx, OPUS, input=1_000_000, output=100_000, origin="worker")
     await add_tokens(db, apx, HAIKU, input=50_000)
     await add_tokens(db, apx, HAIKU, input=50_000, cache_read=60_000)  # a long prompt
     await add_tokens(db, apx, "claude-unheard-of", input=10)
@@ -337,10 +345,38 @@ async def test_without_the_logs_the_workers_own_figures_count(client, db, set_up
                   task="forge.build")
     (row,) = (await report(client))["projects"]
     assert row["plan_usd"] == 30 and row["models"][0]["routes"][0]["saves_usd"] == 15
-    # Nor do logs last read weeks ago stand in for a run of yesterday
-    await add_tokens(db, None, OPUS, input=1_000_000, days_ago=20)
-    apex_row, _ = (await report(client))["projects"]
-    assert apex_row["plan_usd"] == 30
+    # Nor does anything else in the logs stand in for the run: the worker's of weeks ago or for
+    # another project, or a session of Hunter's at the time
+    dcl = await new_project(client)
+    await add_tokens(db, apx, days_ago=20, origin="worker")
+    await add_tokens(db, apx, days_ago=0.5, origin="worker")
+    await add_tokens(db, dcl, origin="worker")
+    await add_tokens(db, apx)
+    rows = {p["project"]["key"]: p for p in (await report(client))["projects"] if p["project"]}
+    assert rows["APX"]["plan_usd"] == 30
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_a_long_run_is_found_in_the_logs(client, db, set_up, known):
+    """Its answers lie between its start and its end, when it was logged; a worktree the logs could
+    give no project counts too."""
+    apx = await new_project(client, "APEX", "APX")
+    await add_run(db, apx, model=OPUS, provider="anthropic", routing_class="plan", cost=30,
+                  task="forge.build")
+    await add_tokens(db, apx if known else None, OPUS, input=1_000_000, days_ago=1 + 1 / 24,
+                     origin="worker")
+    assert sum(p["plan_usd"] for p in (await report(client))["projects"]) == 34
+    await db.execute("update model_runs set duration_ms = 2 * 3600 * 1000")
+    assert sum(p["plan_usd"] for p in (await report(client))["projects"]) == 4
+
+
+async def test_a_cost_that_is_no_number_counts_as_unpriced(client, db, set_up):
+    dcl = await new_project(client)
+    await add_run(db, dcl, cost=2)
+    await add_run(db, dcl, cost=None)
+    await add_run(db, dcl, cost=float("nan"))
+    ((model,),) = [p["models"] for p in (await report(client))["projects"] if p["project"]]
+    assert (model["usd"], model["runs"], model["unpriced"]) == (2, 3, 2)
 
 
 async def test_a_budget_for_no_project_is_said(client, db, set_up, caplog):
@@ -469,6 +505,17 @@ async def test_a_lowered_budget_is_news(client, db, set_up):
     assert (await look()).told == []
 
 
+async def test_a_lowered_budget_is_news_at_the_same_percent(client, db, set_up):
+    sent = set_up()
+    await set_spend(db, await new_project(client), 8.1)
+    await look()
+    await db.execute("update recommendations set status = 'rejected', reviewed_at = now()")
+    assert (await look()).findings["made"] == 0
+    set_up(credit_watchdog_budgets="DCL=9")
+    result = await look(datetime.now(timezone.utc) + timedelta(hours=1))
+    assert result.findings["made"] == 1 and result.told == ["DCL"] and "(90%)" in sent[1]
+
+
 async def test_a_closed_finding_never_hides_the_open_one(client, db, set_up):
     """All in one day: rejected at 55%, a new one at 105%, and back to 55%."""
     dcl = await new_project(client)
@@ -592,7 +639,12 @@ async def test_the_job(client, db, set_up):
     set_up(credit_watchdog=False)
     assert await watchdog.run_job() == "skipped" and await findings(db) == []
     set_up()
-    assert await watchdog.run_job() is None and len(await findings(db)) == 1
+    set_up.send.works = False
+    with pytest.raises(watchdog.MessagesNotSent, match="DCL"):  # the run counts as failed
+        await watchdog.run_job()
+    assert len(await findings(db)) == 1  # which is saved all the same
+    set_up.send.works = True
+    assert await watchdog.run_job() is None
 
 
 async def test_by_hand_it_only_prints(client, db, set_up, capsys):

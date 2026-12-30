@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import and_, case, false, func, not_, select
+from sqlalchemy import and_, case, exists, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules, approvals
@@ -53,9 +53,9 @@ TELL_FROM = 80  # Austin says so from this percent on
 MIN_SAVING_USD = 0.10
 MIN_SAVING_SHARE = 0.05
 REPEAT_AFTER = timedelta(days=30)
-# The session logs are read every 15 minutes: a worker's run this long after their newest answer
-# isn't in them
-LOGS_LAG = timedelta(days=1)
+# A worker's run is logged as it ends: its answers in the session logs lie between its start and
+# then, give or take this much
+RUN_MARGIN = timedelta(minutes=5)
 TELL_TYPE = "ledger.track.credit"
 REQUESTED_BY = "ledger"
 # A message that waits for an OK (APEX paused) is old news after this, and is filed again
@@ -147,15 +147,25 @@ class Result:
     unsent: list[str] = field(default_factory=list)
 
 
+class MessagesNotSent(Exception):
+    """Telegram took no message: the job's run counts as failed, as the machine alerts' does."""
+
+
 def threshold(budget: float, pct: int) -> float:
     return round(budget * pct / 100, 6)
 
 
 def dealt_with(level: int, budget: float, known_level: int, known_budget: float) -> bool:
     """Whether what was said at known_level percent of known_budget covers this too: as high a
-    percent, and as many dollars. So a raised budget and a lowered one both make it news again."""
-    return known_level >= level and (threshold(known_budget, known_level)
-                                     >= threshold(budget, level))
+    percent, and as many dollars, of a budget that hasn't been lowered since (Hunter then wants to
+    spend less, so reaching the new one is news)."""
+    return (known_level >= level and budget >= known_budget
+            and threshold(known_budget, known_level) >= threshold(budget, level))
+
+
+def in_ref(budget: float) -> str:
+    """A budget as a finding's ref holds it: whole, so that it reads back as the same one."""
+    return f"{budget:.6f}".rstrip("0").rstrip(".")
 
 
 def dollars(value: float) -> str:
@@ -227,21 +237,23 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
         of(pid).lines.append(line)
 
     # APEX's own calls. The Forge worker's Claude Code runs are in the session logs too, and count
-    # once: from the logs for the time those cover, else (logs off, or not read lately) from here
+    # once: from the logs when those hold the run, else (logs off, or not read since) from here. A
+    # worktree the logs could give no project counts as the run's
     runs: dict[tuple, Line] = {}
     on_plan = (ModelRun.routing_class == ON_A_PLAN).label("on_plan")
-    oldest, newest = (await db.execute(select(
-        func.min(ClaudeLogMessage.at), func.max(ClaudeLogMessage.at)))).one()
-    in_logs = false() if oldest is None else and_(
-        on_plan, ModelRun.provider == "anthropic",
-        ModelRun.created_at.between(oldest, newest + LOGS_LAG))
+    started = ModelRun.created_at - func.make_interval(
+        0, 0, 0, 0, 0, 0, func.coalesce(ModelRun.duration_ms, 0) / 1000.0)
+    in_logs = and_(on_plan, ModelRun.provider == "anthropic", exists().where(
+        ClaudeLogMessage.origin == "worker",
+        ClaudeLogMessage.at.between(started - RUN_MARGIN, ModelRun.created_at + RUN_MARGIN),
+        or_(ClaudeLogMessage.project_id.is_(None),
+            ClaudeLogMessage.project_id == ModelRun.project_id)))
+    cost = case((ModelRun.cost_usd == Decimal("NaN"), None), else_=ModelRun.cost_usd)
     for row in (await db.execute(
             select(ModelRun.project_id, ModelRun.provider, ModelRun.model, ModelRun.task_type,
                    on_plan, func.count().label("runs"),
-                   func.count().filter(ModelRun.cost_usd.is_(None)).label("unpriced"),
-                   func.coalesce(func.sum(
-                       case((ModelRun.cost_usd == Decimal("NaN"), None), else_=ModelRun.cost_usd)),
-                       0).label("cost"))
+                   func.count().filter(cost.is_(None)).label("unpriced"),
+                   func.coalesce(func.sum(cost), 0).label("cost"))
             .where(ModelRun.created_at >= since, not_(in_logs))
             .group_by(ModelRun.project_id, ModelRun.provider, ModelRun.model, ModelRun.task_type,
                       on_plan)
@@ -390,7 +402,7 @@ def draft_of(watch: Watch, kind: str, moment: str) -> Draft | None:
                   "is /model.")
         benefit = "The plan's limits last longer"
     return Draft(source=SOURCE, project_key=key,
-                 ref=f"{SOURCE} {kind} {level}% of {budget:.2f} {moment}",
+                 ref=f"{SOURCE} {kind} {level}% of {in_ref(budget)} {moment}",
                  type="cost-reduction", severity=severity, title=title, rationale=rationale,
                  signals=[_signal(line) for line in _named(lines)], suggested_action=action,
                  expected_benefit=benefit or None, family=f"{SOURCE} {kind} ")
@@ -526,6 +538,8 @@ async def tell(db: AsyncSession, watch: Watch, now: datetime) -> str | None:
     # One that couldn't be sent before goes out with today's figures, not those of back then
     req.title, req.description, req.proposed_action = text[:200], text, about
     await db.commit()  # nothing stays held while Telegram answers
+    # Sent first, written down after: should that fail, the next run says it once more, which is
+    # better than a message that never went out counting as said
     if not await _send(text):
         return "unsent"
     req = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == number)
@@ -601,5 +615,5 @@ async def run_job() -> str | None:
     if result.told:
         logger.info("Credit watchdog: told Hunter about %s", ", ".join(result.told))
     if result.unsent:
-        logger.warning("Credit watchdog: no message about %s could be sent; the next run tries "
-                       "again", ", ".join(result.unsent))
+        raise MessagesNotSent(f"No message about {', '.join(result.unsent)} could be sent; the "
+                              "next run tries again")

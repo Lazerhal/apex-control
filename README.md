@@ -812,8 +812,8 @@ take the work. It only suggests: no model, key or budget is ever changed.
   instead. There is one open at a time: it is kept up to date, and marked quiet once the spend is
   under every threshold (while its cost report isn't all read, it is neither lowered nor
   marked). Rejected, it stays away until a higher threshold is reached; marked done, for 30 days.
-- **From 80%** Austin says so in Telegram too, once per threshold in 30 days (a changed budget has
-  thresholds of its own): an L4 action (`ledger.track.credit`), so the morning brief lists it, and
+- **From 80%** Austin says so in Telegram too, once per threshold in 30 days (after a lowered budget,
+  its thresholds are news again): an L4 action (`ledger.track.credit`), so the morning brief lists it, and
   while APEX is paused it waits. A project whose finding was rejected or marked done gets no message
   for that threshold either.
 - **Work on a plan** (Claude Code, Grok) costs nothing extra and is never added to the spend. Claude
