@@ -172,6 +172,14 @@ def test_an_edited_pr_text_still_gives_the_last_answer():
                                 "Do it") == "Did it."
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_a_heading_in_a_code_example_is_no_start(fence):
+    said = f"Added a template.\n\n{fence}md\n## What Claude Code did\n\nexample\n{fence}\n\nDone."
+    assert archive.builder_said(pr_body("Changed on GitHub", said), "Do it") == said
+    # A code example left open before it: better that heading than none
+    assert archive.builder_said(pr_body(f"{fence}\nopen", "Did it."), "Do it") == "Did it."
+
+
 @pytest.mark.parametrize("body", [None, "", "Something else", pr_body("Do it", "(no summary)")])
 def test_no_answer_in_the_pr_text(body):
     assert archive.builder_said(body, "Do it") is None
@@ -297,6 +305,21 @@ async def test_a_pr_the_login_cannot_see_yet_is_tried_again(client, forge, githu
     assert await read_results() == 0 and len(github.asked) == 5  # one 404 says nothing of the next
     github.pulls = {101 + n: {"commits": 1, "body": pr_body(f"n{n}", "Did.")} for n in range(5)}
     assert await read_results() == 5
+
+
+@pytest.mark.parametrize("answer", [None, [], "a page"])
+async def test_an_answer_that_is_no_pr_is_asked_for_again(client, forge, github, monkeypatch, answer):
+    await forge.request(text="one")
+    await collect()
+
+    async def gh_api(path):
+        return answer
+    with monkeypatch.context() as patched:
+        patched.setattr(archive, "gh_api", gh_api)
+        assert await read_results() == 0
+    assert (await listed(client))["items"][0]["result_pending"] is True
+    github.pulls[101] = {"commits": 1, "body": pr_body("one", "Did.")}
+    assert await read_results() == 1
 
 
 @pytest.mark.parametrize("link", [None, f"{REPO}/pull/7/files", f"{REPO}/pull/7"])

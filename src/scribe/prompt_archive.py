@@ -56,6 +56,7 @@ SCOUT_PROVIDERS = {"grok": "xai"}  # as model_runs names it; the others have one
 _REQUEST = "## The request\n\n"
 _DID = re.compile(r"^## What [^\n]{1,40} did\n\n", re.MULTILINE)
 _FILES = "\n\n## Files committed by the worker\n"
+_FENCE = re.compile(r"^ {0,3}(?:```|~~~)", re.MULTILINE)  # where a code example starts or ends
 NO_SUMMARY = "(no summary)"
 
 
@@ -114,8 +115,10 @@ def builder_said(body: str | None, request: str) -> str | None:
     before = body.find(_REQUEST + request + "\n\n")
     if before >= 0:
         found = _DID.match(body, before + len(_REQUEST) + len(request) + 2)
-    else:  # edited on GitHub: the last such heading
-        found = next(reversed(list(_DID.finditer(body))), None)
+    else:  # edited on GitHub: the last such heading, not one in a code example if there is another
+        headings = list(_DID.finditer(body))
+        plain = [m for m in headings if len(_FENCE.findall(body, 0, m.start())) % 2 == 0]
+        found = next(reversed(plain or headings), None)
     if found is None:
         return None
     end = body.rfind(_FILES, found.end())
@@ -218,8 +221,10 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
         try:
             if found := PR_LINK.fullmatch(link or ""):
                 pull = await gh_api(f"repos/{found[1]}/pulls/{found[2]}")
+                if not isinstance(pull, dict):
+                    raise GitHubError("GitHub's answer was not a PR.")
             else:
-                pull = None  # the request lost its PR since: nothing to read
+                pull = {}  # the request lost its PR since: nothing to read
         except NotFound as e:
             failures = 0
             # GitHub works, but the login may not see this repo yet: tried again like the others
@@ -245,8 +250,7 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
     return read
 
 
-def _from_pull(pull, request: str) -> dict:
-    pull = pull if isinstance(pull, dict) else {}
+def _from_pull(pull: dict, request: str) -> dict:
     values = {}
     if type(commits := pull.get("commits")) is int and 0 < commits < 2**31:
         values["pr_commits"] = commits

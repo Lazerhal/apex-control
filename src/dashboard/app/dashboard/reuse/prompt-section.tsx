@@ -22,6 +22,7 @@ import {
   routingText,
   sourceText,
   wasRedacted,
+  withSaved,
 } from '@/lib/prompts';
 
 const button: CSSProperties = {
@@ -118,8 +119,11 @@ export default function PromptSection() {
   const [limit, setLimit] = useState(PAGE);
   // The last list, and what was asked for: one for other filters is dimmed until theirs comes
   const [loaded, setLoaded] = useState<{ filters: string; list: PromptList | null; failed: boolean } | null>(null);
-  // The whole entry that is open; a closed one is read again when it opens
-  const [open, setOpen] = useState<{ id: string; entry: PromptDetail | null } | null>(null);
+  // The whole entry that is open; a closed one is read again when it opens. savedIn: the filters it
+  // was saved under, which show it even where they don't match it
+  const [open, setOpen] = useState<{ id: string; entry: PromptDetail | null; savedIn?: string } | null>(null);
+  // Counts what was asked about the open entry, so a slow older answer never overwrites a newer one
+  const asked = useRef(0);
   // null: no form; 'new': adding; otherwise the entry being edited, as it was
   const [editing, setEditing] = useState<'new' | PromptDetail | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -147,18 +151,21 @@ export default function PromptSection() {
     );
   }, [filters, path]);
   useEffect(() => { load(); }, [load]);
-  const latestLoad = useRef(load);
-  useEffect(() => { latestLoad.current = load; }, [load]);
+  // As they are when a save is done, not when it began
+  const now = useRef({ load, filters });
+  useEffect(() => { now.current = { load, filters }; }, [load, filters]);
 
   const show = async (item: PromptItem) => {
+    const id = ++asked.current;
     if (open?.id === item.id) { setOpen(null); return; }
     setSaid(null);
     setOpen({ id: item.id, entry: null });
     try {
       const entry: PromptDetail = await apiFetch(promptPath(item.id));
-      setOpen(prev => (prev?.id === item.id ? { id: item.id, entry } : prev));
+      if (id === asked.current) setOpen({ id: item.id, entry });
     } catch (e) {
-      setOpen(prev => (prev?.id === item.id ? null : prev));
+      if (id !== asked.current) return;
+      setOpen(null);
       setSaid({ ok: false, text: failure('open it', e) });
     }
   };
@@ -174,10 +181,11 @@ export default function PromptSection() {
       const entry: PromptDetail = await apiFetch(before ? promptPath(before.id) : '/api/prompts', {
         method: before ? 'PATCH' : 'POST', body: JSON.stringify(result.body),
       });
+      ++asked.current;
       setEditing(null);
-      setOpen({ id: entry.id, entry });
+      setOpen({ id: entry.id, entry, savedIn: now.current.filters });
       setSaid({ ok: true, text: wasRedacted(result.body, entry) ?`Saved. ${REDACTED_NOTE}` : 'Saved.' });
-      await latestLoad.current();
+      await now.current.load();
     } catch (e) {
       setFormError(failure('save it', e));
     }
@@ -185,6 +193,7 @@ export default function PromptSection() {
   };
 
   const copy = async (entry: PromptDetail) => {
+    const id = ++asked.current;
     setSaid(null);
     try {
       await navigator.clipboard.writeText(entry.prompt);
@@ -196,7 +205,7 @@ export default function PromptSection() {
     setSaid({ ok: true, text: 'Prompt copied.' });
     try {
       const used: PromptDetail = await apiFetch(promptPath(entry.id, 'used'), { method: 'POST' });
-      setOpen(prev => (prev?.id === entry.id ? { id: entry.id, entry: used } : prev));
+      if (id === asked.current) setOpen(prev => prev && { ...prev, entry: used });
     } catch (e) {
       console.error(e); // it was copied all the same
     }
@@ -208,17 +217,20 @@ export default function PromptSection() {
     setSaid(null);
     try {
       await apiFetch(promptPath(entry.id), { method: 'DELETE' });
+      ++asked.current;
       setOpen(null);
     } catch (e) {
       setSaid({ ok: false, text: failure('delete it', e) });
     }
-    await latestLoad.current();
+    await now.current.load();
     setBusy(false);
   };
 
   const older = loaded !== null && loaded.filters !== filters;
   // An empty list says nothing about other filters: wait for theirs
   const list = older && !loaded.list?.items.length ? null : loaded?.list ?? null;
+  const saved = open?.savedIn === filters ? open.entry : null;
+  const items = list || saved ? withSaved(list?.items ?? [], saved) : null;
   const failed = !older && loaded?.failed;
   const filtered = search.trim() !== '' || kind !== 'all';
 
@@ -276,15 +288,16 @@ export default function PromptSection() {
         </div>
       )}
 
-      {!list ? (!failed &&<div style={muted}>Loading...</div>) : list.items.length === 0 ? (
+      {!items ? (!failed &&<div style={muted}>Loading...</div>) : items.length === 0 ? (
         <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
           {filtered ? 'No archived prompt matches.' : 'Nothing is archived yet. Merged Forge requests come in within the hour.'}
         </div>
       ) : (
         <div aria-busy={older} style={{ display: 'flex', flexDirection: 'column', gap: '8px', opacity: older ? 0.5 : 1 }}>
-          {list.items.map(item => {
-            const expanded = open?.id === item.id;
+          {items.map(listed => {
+            const expanded = open?.id === listed.id;
             const entry = expanded ? open.entry : null;
+            const item = entry ?? listed; // its head says the same as the open part under it
             const cost = costText(item.cost_usd, item.on_a_plan);
             const build = buildText(item);
             return (
@@ -327,7 +340,7 @@ export default function PromptSection() {
               </div>
             );
           })}
-          {list.total > list.items.length && (limit < MAX_LIMIT
+          {list && list.total > list.items.length && (limit < MAX_LIMIT
             ? <button style={{ ...button, alignSelf: 'flex-start' }} onClick={() => setLimit(l => Math.min(l + PAGE, MAX_LIMIT))}>Show more ({list.total - list.items.length} left)</button>
             : <p style={{ ...muted, margin: 0 }}>{list.total - list.items.length} more: search to find them.</p>)}
         </div>

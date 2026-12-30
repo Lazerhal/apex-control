@@ -49,6 +49,12 @@ export type ModelRouting = {
 
 export type PromptList = { items: PromptItem[]; total: number; routing: ModelRouting[] };
 
+// The list with the entry that was just saved on top when it isn't in there: the search may not
+// match it, or the list could not be loaded again
+export function withSaved(items: PromptItem[], saved: PromptItem | null): PromptItem[] {
+  return !saved || items.some(item => item.id === saved.id) ? items : [saved, ...items];
+}
+
 // The same kinds as KINDS in src/scribe/prompt_rules.py (checked in the tests)
 export const KINDS = ['build', 'research', 'review', 'writing', 'planning', 'other'];
 export const PAGE = 20;

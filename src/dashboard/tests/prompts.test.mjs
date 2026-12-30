@@ -20,6 +20,15 @@ const entry = (extra = {}) => ({
   project: null, model: 'claude-x', link: null, tags: ['ui', 'page'], rating: null, note: null, ...extra,
 });
 
+test('what was just saved shows even when the list does not have it', () => {
+  const saved = entry({ id: 'e2' });
+  const ids = (items, one) => prompts.withSaved(items, one).map(item => item.id);
+  assert.deepEqual(ids([entry()], saved), ['e2', 'e1']);
+  assert.deepEqual(ids([entry(), saved], saved), ['e1', 'e2']);
+  assert.deepEqual(ids([], saved), ['e2']);
+  assert.deepEqual(ids([entry()], null), ['e1']);
+});
+
 describe('paths', () => {
   test('the list asks for what the filters say', () => {
     assert.equal(prompts.promptsPath({}), '/api/prompts?limit=20');
