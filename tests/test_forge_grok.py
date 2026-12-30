@@ -363,6 +363,8 @@ async def test_a_grok_that_says_nothing(lane):
 
 @pytest.mark.parametrize("events,expected", [
     ([init(["read_file", "bash!"]), said()], "tools it may not have (bash?)"),
+    ([init(["read_file", ["bash"]]), said()], "tools it may not have (?)"),
+    ([init(), used({"name": "read_file"}), said()], "used the tool ?"),
     ([init(mcp_servers=[{"name": "telegram"}]), said()], "no MCP servers"),
     ([{k: v for k, v in init().items() if k != "mcp_servers"}, said()], "no MCP servers"),
     ([used("read_file"), said()], "did not report its tools first"),
@@ -520,6 +522,12 @@ async def test_a_merged_job_counts_who_wrote_it(client, apx, worker, lane, repo,
     assert trial["allowance_used"] == 2.5 and trial["runs"] == 1 and trial["over_limit"] is False
 
 
+async def happened(db, kind, number, **payload):
+    await db.execute("insert into events (id, kind, source, module, payload) select gen_random_uuid(), $1, "
+                     "'forge-worker', 'forge', jsonb_build_object('change_request_id', id) || $3::text::jsonb "
+                     "from change_requests where number = $2", kind, number, json.dumps(payload))
+
+
 async def test_the_trial_ends_above_three_in_ten(client, apx, db):  # noqa: F811
     for n in range(7):
         await new_cr(client, text=str(n), model="grok")
@@ -527,6 +535,9 @@ async def test_the_trial_ends_above_three_in_ten(client, apx, db):  # noqa: F811
     await db.execute("update change_requests set status = 'merged' where number <= 3")
     await db.execute("update change_requests set status = 'failed' where number in (4, 8)")
     await db.execute("update change_requests set status = 'cancelled' where number in (5, 6)")
+    for number in (1, 2, 3):
+        await happened(db, "forge.pr_merged", number, others_commits=0)
+    await happened(db, "forge.grok_finished", 4)
     trial = (await client.get(f"{URL}/grok-trial")).json()
     # Cancelled with no PR is not a job that went wrong
     assert (trial["jobs"], trial["finished"], trial["rescued"], trial["waiting"]) == (7, 4, 1, 1)
@@ -534,6 +545,20 @@ async def test_the_trial_ends_above_three_in_ten(client, apx, db):  # noqa: F811
     await db.execute("update change_requests set pr_url = 'https://github.com/x/y/pull/1' where number = 5")
     trial = (await client.get(f"{URL}/grok-trial")).json()
     assert (trial["finished"], trial["closed"], trial["rescued"], trial["over_limit"]) == (5, 1, 2, True)
+
+
+async def test_the_trial_only_judges_what_grok_did(client, apx, db):  # noqa: F811
+    for n in range(7):
+        await new_cr(client, text=str(n), model="grok")
+    await db.execute("update change_requests set status = case when number <= 4 then 'merged' else 'failed' end")
+    for number in (1, 2, 3):
+        await happened(db, "forge.pr_merged", number, others_commits=0)
+    await happened(db, "forge.pr_merged", 4, others_commits=None)
+    await happened(db, "forge.grok_finished", 5)
+    trial = (await client.get(f"{URL}/grok-trial")).json()
+    # 6 and 7 failed before Grok started, and nobody knows who wrote 4
+    assert (trial["finished"], trial["failed"], trial["not_started"]) == (5, 1, 2)
+    assert (trial["merged_unknown"], trial["judged"], trial["rescued"], trial["over_limit"]) == (1, 4, 1, False)
 
 
 async def test_the_trial_needs_a_login(anon):

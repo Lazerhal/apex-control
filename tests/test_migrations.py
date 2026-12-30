@@ -103,7 +103,7 @@ async def test_grok_requests_survive_the_grok_builder_downgrade(db):
                          "values (gen_random_uuid(), $1, $2, $3, 'x', 'x', 'grok', $4)",
                          f"APX-{number}", number, project, status)
     try:
-        down = alembic("downgrade", "e8b3d61f0a27")
+        down = alembic("downgrade", "c9f4e1b72d35")
         assert down.returncode == 0, down.stderr
         rows = await db.fetch("select model, status from change_requests order by number")
         # Forge Lite must not build what was meant for Grok

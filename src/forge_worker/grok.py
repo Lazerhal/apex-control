@@ -311,7 +311,7 @@ class GrokRun(ClaudeRun):
             tools, servers = event.get("tools"), event.get("mcp_servers")
             if event.get("type") != "system" or event.get("subtype") != "init" or not isinstance(tools, list):
                 return "Grok did not report its tools first, so it was stopped"
-            if others := [tool for tool in tools if tool not in TOOLS]:
+            if others := [tool for tool in tools if not isinstance(tool, str) or tool not in TOOLS]:
                 return ("Grok started with tools it may not have ("
                         + ", ".join(_name(tool) for tool in others[:5]) + "), so it was stopped")
             if servers != []:
@@ -326,8 +326,9 @@ class GrokRun(ClaudeRun):
             # with "tool" in it (a search on xAI's side) is not one of the five
             if kind == "tool_result" or "tool" not in kind:
                 continue
-            if kind != "tool_use" or block.get("name") not in TOOLS:
-                return f"Grok used the tool {_name(block.get('name') or kind)}, which it may not, so it was stopped"
+            name = block.get("name")
+            if kind != "tool_use" or not isinstance(name, str) or name not in TOOLS:
+                return f"Grok used the tool {_name(name or kind)}, which it may not, so it was stopped"
         return ""
 
     def hide(self, text: str) -> str:

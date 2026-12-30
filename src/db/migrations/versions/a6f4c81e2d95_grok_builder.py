@@ -1,7 +1,7 @@
 """change requests built by Grok
 
 Revision ID: a6f4c81e2d95
-Revises: e8b3d61f0a27
+Revises: c9f4e1b72d35
 Create Date: 2026-12-30 15:00:00.000000
 
 Forge's Grok lane (src/forge_worker/grok.py) builds requests with the model 'grok'.
@@ -13,7 +13,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = 'a6f4c81e2d95'
-down_revision: Union[str, Sequence[str], None] = 'e8b3d61f0a27'
+down_revision: Union[str, Sequence[str], None] = 'c9f4e1b72d35'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

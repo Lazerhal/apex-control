@@ -17,7 +17,9 @@ from src.api.schemas import (
     FINDING_CLOSED_STATUSES, FindingItem, FindingUpdate, ProjectKeyRef, SafeText,
 )
 from src.config import get_settings
-from src.db.models import Event, JobsRegistry, Project, Recommendation, SchedulerJob
+from src.db.models import (
+    Event, JobsRegistry, Project, Recommendation, SchedulerJob, not_parked,
+)
 from src.db.session import get_db
 from src.events import emit
 
@@ -67,13 +69,15 @@ async def list_findings(
     type: SafeText | None = None,
     project: ProjectKeyRef | None = None,
     include_closed: bool = False,
+    include_parked: bool = False,
     limit: int = Query(200, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
     """Findings of every live project, most severe first, then newest first.
 
     Open findings only (not rejected or done), unless `include_closed` is set or a
-    `status` is named. `project` is a project key such as APX (lower case is accepted).
+    `status` is named. `project` is a project key such as APX (lower case is accepted). A parked
+    project's findings are left out, unless `include_parked` is set or `project` names it.
     """
     query = _live_findings()
     if status:
@@ -88,6 +92,8 @@ async def list_findings(
         query = query.where(Recommendation.type == type)
     if project:
         query = query.where(Project.key == project)
+    elif not include_parked:
+        query = query.where(not_parked())
     rank = case({name: n for n, name in enumerate(SEVERITY_ORDER)},
                 value=Recommendation.severity, else_=len(SEVERITY_ORDER))
     newest = Recommendation.generated_at.desc().nulls_last()

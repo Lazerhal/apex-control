@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,7 +11,7 @@ from src import grok_trial
 from src.api.schemas import (ChangeRequestCreate, ChangeRequestResponse, ChangeRequestUpdate,
                              CRStatus, ProjectKeyRef, SafeText)
 from src.auth import get_current_user_or_bot
-from src.db.models import ChangeRequest, Project
+from src.db.models import ChangeRequest, Project, not_parked
 from src.db.session import get_db
 from src.events import emit
 from src.forge_rules import FINISHED, TRANSITIONS, can_transition, model_refusal
@@ -74,6 +74,8 @@ async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, 
     if new is not None:
         cr.status = new
         cr.finished_at = datetime.now(timezone.utc) if new in FINISHED else None
+        if new not in FINISHED:
+            cr.hidden_at = None  # a hidden request queued again is work under way: shown
     await db.commit()
     await db.refresh(cr)
     if new is not None:
@@ -129,11 +131,19 @@ async def list_change_requests(
     project: ProjectKeyRef | None = None,
     limit: int = Query(100, ge=1, le=500),
     ended_since: datetime | None = None,
+    include_hidden: bool = False,
+    include_parked: bool = True,
     db: AsyncSession = Depends(get_db),
 ):
+    """Change requests, newest asked first. Hidden ones only with `include_hidden`. A parked
+    project's requests are listed unless `include_parked` is false (the morning brief)."""
     query = (select(ChangeRequest, Project.key)
              .join(Project, Project.id == ChangeRequest.project_id)
              .where(Project.deleted_at.is_(None)))
+    if not include_hidden:
+        query = query.where(ChangeRequest.hidden_at.is_(None))
+    if not include_parked:
+        query = query.where(not_parked())
     if status:
         query = query.where(ChangeRequest.status == status)
     if project:
@@ -181,3 +191,39 @@ async def cancel_change_request(ref: SafeText, db: AsyncSession = Depends(get_db
         raise HTTPException(status_code=409, detail=(
             f"{cr.key} is now {cr.status}: it can only be cancelled from {', '.join(only_from)}"))
     return await _change_status(db, cr, project_key, "cancelled", user)
+
+
+async def _set_hidden(db: AsyncSession, ref: str, hide: bool, user: dict) -> ChangeRequestResponse:
+    """Hides a finished request, or shows it again. Nothing is deleted: the request and its events
+    stay stored. One already that way is answered as it is, with no second event."""
+    cr, project_key = await _find(db, ref, lock=True)
+    if hide and cr.status not in FINISHED:
+        raise HTTPException(status_code=409, detail=(
+            f"{cr.key} is {cr.status}: only a request that is over (merged, rejected, failed or "
+            "cancelled) can be hidden"))
+    if (cr.hidden_at is not None) == hide:
+        return _response(cr, project_key)
+    # updated_at stays as it was: hiding is not news about the request
+    await db.execute(update(ChangeRequest).where(ChangeRequest.id == cr.id)
+                     .values(hidden_at=datetime.now(timezone.utc) if hide else None,
+                             updated_at=ChangeRequest.updated_at)
+                     .execution_options(synchronize_session=False))
+    await db.commit()
+    await db.refresh(cr)
+    await emit("change_request.hidden" if hide else "change_request.unhidden", "api",
+               module="forge", project_id=cr.project_id, actor=_requester(user)[:50],
+               payload={"change_request_id": str(cr.id), "key": cr.key})
+    return _response(cr, project_key)
+
+
+@router.post("/{ref}/hide", response_model=ChangeRequestResponse)
+async def hide_change_request(ref: SafeText, db: AsyncSession = Depends(get_db),
+                              user: dict = Depends(get_current_user_or_bot)):
+    """Takes a finished request out of the lists, the counts, the Reports page and /weekly."""
+    return await _set_hidden(db, ref, True, user)
+
+
+@router.post("/{ref}/unhide", response_model=ChangeRequestResponse)
+async def unhide_change_request(ref: SafeText, db: AsyncSession = Depends(get_db),
+                                user: dict = Depends(get_current_user_or_bot)):
+    return await _set_hidden(db, ref, False, user)
