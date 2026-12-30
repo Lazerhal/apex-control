@@ -18,7 +18,8 @@ PR, and Hunter merges. Nothing depends on Grok following its instructions:
 - The worker then checks what changed (may_change, change_problem) before it commits anything.
 
 Reviews come first: a job starts only while less than 100 - FORGE_GROK_RESERVE_PERCENT percent of
-the plan's allowance for the period is used, and at most FORGE_GROK_JOBS_PER_WEEK start in 7 days.
+the plan's allowance for the period is used (never, if Grok does not say how much is), and at most
+FORGE_GROK_JOBS_PER_WEEK start in 7 days.
 Grok's review leaves out a PR that Grok wrote (src/grok_review.py).
 """
 import asyncio
@@ -92,6 +93,9 @@ def change_problem(diff: str, key: str) -> str | None:
             in_hunk = False
         elif line.startswith("@@"):
             in_hunk = True
+        elif not in_hunk and re.fullmatch(r"new (file )?mode (?!100644).*", line):
+            # Its tools can't make one, but a link out of the worktree would pass may_change()
+            return "the changes add a link, a submodule or an executable file; nothing was committed or pushed"
         elif in_hunk and line[:1] in ("+", "-"):
             changed += 1
             if line[0] == "+":
@@ -423,12 +427,13 @@ async def check(settings) -> bool:
     _, left, no_login = login(own_folder())
     short = "" if no_login or left >= MIN_RUN_SECONDS + LOGIN_SPARE_SECONDS else " (too short; run grok login)"
     print(f"Login:     {no_login or f'good for {left / 60:.0f} more minutes{short}'}")
-    print(f"Allowance: {used or 'Grok did not say; only the weekly number of jobs limits the lane'}")
+    unknown = "" if used or not settings.grok_reserve_percent else ", so no job starts unless FORGE_GROK_RESERVE_PERCENT=0"
+    print(f"Allowance: {used or f'Grok did not say{unknown}'}")
     print(f"Limits:    builds stop at {100 - settings.grok_reserve_percent}% used, "
           f"{settings.grok_jobs_per_week} jobs in 7 days")
     print(f"Switch:    FORGE_GROK is {'on' if settings.grok else 'off'} in this shell "
           "(the worker reads its own from ~/.config/apex/forge-worker.env)")
-    return not (no_login or short)
+    return not (no_login or short or unknown)
 
 
 if __name__ == "__main__":

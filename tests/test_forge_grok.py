@@ -238,8 +238,14 @@ async def test_the_reserve_can_be_set(client, apx, worker, lane, settings, db): 
     assert (await run_grok(client, worker, db))["status"] == "review"
 
 
-async def test_an_unknown_allowance_leaves_the_weekly_limit(client, apx, worker, lane, settings, db):  # noqa: F811
+async def test_no_job_starts_on_an_unknown_allowance(client, apx, worker, lane, db):  # noqa: F811
     lane.allowance({"config": None})
+    await failed(client, worker, db, lane, "Grok did not say how much of its allowance is used")
+
+
+async def test_without_a_reserve_only_the_weekly_limit_holds(client, apx, worker, lane, settings, db):  # noqa: F811
+    lane.allowance({"config": None})
+    settings.grok_reserve_percent = 0
     assert (await run_grok(client, worker, db))["status"] == "review"
     (finished,) = [e for e in await worker_events(db) if e["kind"] == "forge.grok_finished"]
     assert finished["payload"]["allowance_before"] is None and finished["payload"]["allowance_after"] is None
@@ -432,6 +438,9 @@ def test_what_a_change_may_hold():
     assert change_problem(diff("fine") + f"\n {token}\n-{token}", KEY) is None
     assert change_problem(diff(*["x"] * 300, removed=300), KEY) is None
     assert "601 lines" in change_problem(diff(*["x"] * 300, removed=301), KEY)
+    for mode in ("new file mode 120000", "new file mode 160000", "new file mode 100755", "new mode 100755"):
+        assert "add a link" in change_problem(f"diff --git a/docs/x.md b/docs/x.md\n{mode}\n", KEY)
+    assert change_problem("diff --git a/docs/x.md b/docs/x.md\nnew file mode 100644\n@@ -0,0 +1 @@\n+hi", KEY) is None
 
 
 @pytest.mark.parametrize("name", [
@@ -534,6 +543,10 @@ async def test_the_check_says_what_is_ready(lane, settings, capsys):  # noqa: F8
     lane.login(soon(minutes=3))
     assert await grok.check(settings) is False
     assert "too short; run grok login" in capsys.readouterr().out
+    lane.login()
+    lane.allowance({"config": None})
+    assert await grok.check(settings) is False
+    assert "Grok did not say, so no job starts" in capsys.readouterr().out
 
 
 async def test_trying_it_out(lane, settings, capsys):  # noqa: F811

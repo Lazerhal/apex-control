@@ -1584,7 +1584,8 @@ Public code only, checked as for Forge Lite (so APX alone; on private repos Grok
 Reviews come first. Before each job the worker asks Grok how much of the plan's allowance is used
 (what `/usage` shows; asking uses none of it) and starts only below 100 minus
 `FORGE_GROK_RESERVE_PERCENT` (default 50). It also starts at most `FORGE_GROK_JOBS_PER_WEEK` (default
-10) in 7 days. If Grok does not say, only that second limit holds.
+10) in 7 days. If Grok does not say how much is used, no job starts, unless that percent is 0: then only
+the second limit holds.
 
 Needs Grok Build signed in and bubblewrap (see [Grok review](#grok-review)), and ripgrep. To check the
 setup without using any allowance, in the live folder, as the user the worker runs as:

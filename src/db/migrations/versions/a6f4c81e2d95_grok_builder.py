@@ -27,10 +27,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Downgrade schema. Grok's requests are kept, marked as for the other outside model, so the
-    old rule can come back: their PRs and events still say Grok. One still waiting to be built is
-    cancelled, or Forge Lite would build it."""
+    old rule can come back: their PRs and events still say Grok. One not built yet is cancelled,
+    or Forge Lite could build it."""
     op.execute("UPDATE change_requests SET status = 'cancelled', finished_at = now(), "
-               "error = 'the Grok lane was removed' WHERE model = 'grok' AND status = 'queued'")
+               "error = 'the Grok lane was removed' WHERE model = 'grok' "
+               "AND status IN ('queued', 'planning', 'building')")
     op.execute("UPDATE change_requests SET model = 'nemotron' WHERE model = 'grok'")
     op.drop_constraint('ck_change_requests_model', 'change_requests', type_='check')
     op.create_check_constraint('ck_change_requests_model', 'change_requests',

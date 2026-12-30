@@ -98,7 +98,7 @@ async def test_grok_requests_survive_the_grok_builder_downgrade(db):
     project = await db.fetchval(
         "insert into projects (id, apex_id, name, type, stage, owner, key) values "
         "(gen_random_uuid(), 'APEX-T-1', 'APEX', 'saas', 'live', 'o', 'APX') returning id")
-    for number, status in ((1, "merged"), (2, "queued")):
+    for number, status in ((1, "merged"), (2, "queued"), (3, "building")):
         await db.execute("insert into change_requests (id, key, number, project_id, requested_by, text, model, status) "
                          "values (gen_random_uuid(), $1, $2, $3, 'x', 'x', 'grok', $4)",
                          f"APX-{number}", number, project, status)
@@ -107,7 +107,7 @@ async def test_grok_requests_survive_the_grok_builder_downgrade(db):
         assert down.returncode == 0, down.stderr
         rows = await db.fetch("select model, status from change_requests order by number")
         # Forge Lite must not build what was meant for Grok
-        assert [tuple(row) for row in rows] == [("nemotron", "merged"), ("nemotron", "cancelled")]
+        assert [tuple(row) for row in rows] == [("nemotron", "merged"), *[("nemotron", "cancelled")] * 2]
     finally:
         up = alembic("upgrade", "head")
     assert up.returncode == 0, up.stderr
