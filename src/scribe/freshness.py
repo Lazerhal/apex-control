@@ -353,7 +353,7 @@ async def _services(said: str, was: Code, now: Code, still) -> Behind:
         s for s in now.services - was.services if not known(s)))
     if found.lacks:
         found.why.append(f"{named(found.lacks)} came into the code, not named here")
-    gone = [s for s in was.services - now.services if known(s)]
+    gone = [] if now.unread else [s for s in was.services - now.services if known(s)]
     left = await still({sign for service in gone for sign in KNOWN_SERVICES[service]}, whole=False)
     if gone := [service for service in gone if not left & set(KNOWN_SERVICES[service])]:
         found.why.append(f"{named(gone)} went out of the code, still named here")
@@ -381,7 +381,7 @@ def _tech_stack(said: str, was: Code, now: Code) -> Behind:
                 for number in re.findall(r"\d+(?:\.\d+)*", version)):
             found.why.append(f"{what} now asks for {one_line(version, 40)}, "
                              f"before {one_line(was.run_with[what], 40)}")
-    if scripts := {name for name in was.scripts - now.scripts if re.search(
+    if scripts := set() if now.unread else {name for name in was.scripts - now.scripts if re.search(
             rf"\b(?:npm|pnpm|yarn|bun)(?: run)? {re.escape(name.lower())}(?![\w:.-])", said)}:
         found.why.append(f"this script is gone, and the steps here run it: {named(scripts)}")
     found.serious = bool(gone or scripts)
@@ -451,7 +451,9 @@ async def look(project: Project, data: dict[str, dict], memory: dict, activity: 
         return _by_github_alone(docs, activity)
     commit = await _as_of(folder, tip, code_at)
     day = (await _git(folder, "log", "-1", "--no-show-signature", "--format=%cI", commit, "--") or "").strip()
-    checked = Checked(commit, day[:10] or None, project.primary_branch or "main")
+    if not day:
+        raise GitFailed("the date of its newest commit can't be read")
+    checked = Checked(commit, day[:10], project.primary_branch or "main")
     checked.lagging = activity is not None and bool(activity.last_commit_sha) and not await _has(
         folder, activity.last_commit_sha)
     codes: dict[str, Code] = {}
@@ -504,7 +506,7 @@ async def _works(folder: Path, commit: str, base: str, since: datetime, day: str
     if not (counted or "").strip().isdigit():
         raise GitFailed("the commits can't be counted")
     many = int(counted)
-    if many < MANY_CHANGES or not day or datetime.fromisoformat(day) - since < LONG_AFTER:
+    if many < MANY_CHANGES or datetime.fromisoformat(day) - since < LONG_AFTER:
         return Behind()
     return Behind([f"{many} changes were merged or committed since, the newest on {day[:10]}"])
 
@@ -640,7 +642,8 @@ async def check(project_id: uuid.UUID, save: bool = False, now: datetime | None 
 async def _save(project_id: uuid.UUID, result: Result, shown: tuple | None) -> None:
     checked = result.checked
     async with AsyncSessionLocal() as session:
-        # Locked as a sync locks it: both write the memory
+        # Locked as a sync locks it: both write the memory. This is FOR NO KEY UPDATE, which one
+        # holder at a time can have, not FOR KEY SHARE
         project = await session.scalar(
             select(Project).where(Project.id == project_id, Project.deleted_at.is_(None))
             .with_for_update(key_share=True))

@@ -359,6 +359,39 @@ async def test_a_broken_manifest_does_not_settle_the_finding(docs, repo):
     assert (await docs.finding())["severity"] == "low" and not await docs.warned()
 
 
+async def test_nothing_is_gone_while_a_manifest_is_broken(docs, repo):
+    await docs.say("local-run", run_steps=["npm run seed"])
+    await docs.services("Stripe")
+    package = '{"dependencies": {"stripe": "1"}, "scripts": {"seed": "node seed.js"}}'
+    repo.commit(ago(40), {"web/package.json": package})
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"web/package.json": "{broken"})
+    assert await docs.look(save=True) == {}
+    repo.commit(ago(9), {"web/package.json": "{}"})
+    assert await docs.look() == {
+        TECH: ["this script is gone, and the steps here run it: seed"],
+        SERVICES: ["Stripe went out of the code, still named here"]}
+
+
+async def test_a_commit_without_a_date_is_not_up_to_date(docs, repo, monkeypatch):
+    await docs.changed(ago(30))
+    git = freshness._git
+
+    async def no_log(folder, *arguments):
+        return None if arguments[0] == "log" else await git(folder, *arguments)
+    monkeypatch.setattr(freshness, "_git", no_log)
+    with pytest.raises(freshness.GitFailed):
+        await freshness.check(docs.id, False)
+
+
+async def test_the_memory_has_one_writer_at_a_time():
+    from sqlalchemy import select
+    from sqlalchemy.dialects import postgresql
+    from src.db.models import Project
+    lock = select(Project.id).with_for_update(key_share=True)
+    assert str(lock.compile(dialect=postgresql.dialect())).endswith("FOR NO KEY UPDATE")
+
+
 async def test_what_was_there_all_along_is_not_new(docs, repo):
     """The code that the document was in line with had a manifest that couldn't be read."""
     repo.commit(ago(40), {"web/package.json": '{"dependencies": {"stripe": "1",}}'})
