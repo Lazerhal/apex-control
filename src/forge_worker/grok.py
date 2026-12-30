@@ -1,0 +1,441 @@
+"""Forge's Grok lane: Grok Build, for small jobs on apex-control. A trial (Stage 5), off until
+FORGE_GROK=true.
+
+    python -m src.forge_worker.grok          # checks the setup; asks Grok nothing and builds nothing
+    python -m src.forge_worker.grok --try    # and has it make one file in a throwaway folder
+
+It works like Forge Lite (lite.py): the worker makes the worktree, commits, pushes and opens the
+PR, and Hunter merges. Nothing depends on Grok following its instructions:
+
+- It runs in Forge Lite's bubblewrap sandbox: the system's programs, the request's worktree (its
+  .git read-only) and nothing else. So none of Claude Code's settings, hooks or MCP servers, no
+  .env, no other repo, and nothing of Grok's own folder (~/.grok, with the reviews' sessions).
+- It keeps five tools: read_file, grep, list_dir, search_replace and write. No shell, no web, no
+  subagents. It reports its tools and MCP servers as it starts, and is stopped at once if there is
+  any other, or if it calls one.
+- Its login is this PC's Grok login without the part that renews it (login()): it ends by itself,
+  and the worker refuses to publish a change that holds it.
+- The worker then checks what changed (may_change, change_problem) before it commits anything.
+
+Reviews come first: a job starts only while less than 100 - FORGE_GROK_RESERVE_PERCENT percent of
+the plan's allowance for the period is used, and at most FORGE_GROK_JOBS_PER_WEEK start in 7 days.
+Grok's review leaves out a PR that Grok wrote (src/grok_review.py).
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Awaitable, Callable
+
+from src.forge_worker import lite
+from src.forge_worker.runner import (MAX_SUMMARY, ClaudeRun, _spawn, cut_text, run_claude, run_command,
+                                     scrub, stop)
+from src.grok_guard import PEM_LINE, PRIVATE_KEY, SECRET_SHAPES, guard
+from src.grok_rules import GROK_ENV
+
+logger = logging.getLogger(__name__)
+
+TOOLS = frozenset({"read_file", "grep", "list_dir", "search_replace", "write"})
+# --tools keeps only those it names, but MCP's own two tools always stay, and one name that Grok
+# does not know makes it keep every tool. So the rest are taken away by name too
+DENIED_TOOLS = (
+    "run_terminal_cmd", "web_search", "web_fetch", "x_search", "image_gen", "image_edit",
+    "image_to_video", "reference_to_video", "workflow", "monitor", "send_feedback", "search_tool",
+    "use_tool", "get_task_output", "kill_task", "ask_user_question", "enter_plan_mode",
+    "exit_plan_mode", "todo_write", "Agent",
+)
+# What Grok would otherwise load from a project or a home folder made for other tools
+COMPAT_OFF = {f"GROK_{vendor}_{what}_ENABLED": "false" for vendor in ("CLAUDE", "CURSOR")
+              for what in ("HOOKS", "MCPS", "RULES", "AGENTS", "SKILLS", "SESSIONS")}
+GROK_HOME = f"{lite.SANDBOX_HOME}/.grok"
+PROMPT_FILE = "/opt/prompt.md"
+
+START_SECONDS = 60  # until Grok has reported its tools, normally within 3 seconds
+CHECK_SECONDS = 0.5
+ALLOWANCE_SECONDS = 45
+RENEW_SECONDS = 45  # how long Grok gets to renew its login before a job
+MIN_RUN_SECONDS = 10 * 60  # a login that ends sooner than this is not started on
+LOGIN_SPARE_SECONDS = 60
+MAX_CHANGED_LINES = 600  # added and removed: a larger change is not a small job
+
+# What it may change: Forge Lite's files (docs, and the API's simplest routes with their tests) and
+# a few more that hold no safety rule and that the PR's checks test. Named one by one, for the
+# reasons given in lite.py. Nothing about sign-in, approvals, money, migrations, secrets, power or
+# Forge itself belongs here, nor the dashboard's pages, which no check builds.
+CODE_FILES = (*lite.CODE_FILES, *(
+    path for name in ("findings", "task_board")
+    for path in (f"src/api/routers/{name}.py", f"tests/test_{name}.py")), *(
+    path for name in ("event-feed", "findings", "ideas", "tasks")
+    for path in (f"src/dashboard/lib/{name}.ts", f"src/dashboard/tests/{name}.test.mjs")))
+ALLOWED_TEXT = f"docs (*.md, except CLAUDE.md and AGENTS.md) and these files: {', '.join(CODE_FILES)}"
+
+
+def may_change(name: str) -> bool:
+    return name in CODE_FILES or lite.may_change(name)
+
+
+def change_problem(diff: str, key: str) -> str | None:
+    """Why this staged diff may not be published, or None: Grok's login or another credential in
+    what it adds, or too large a change. Never quotes the diff."""
+    if key and key in diff:
+        return "the changes hold Grok's login; nothing was committed or pushed. Sign Grok out and in again"
+    added, changed, in_hunk = [], 0, False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line[:1] in ("+", "-"):
+            changed += 1
+            if line[0] == "+":
+                added.append(line[1:])
+    text = "\n".join(added)
+    if any(pattern.search(text) for pattern in (SECRET_SHAPES, PRIVATE_KEY, PEM_LINE)):
+        return "the changes add something shaped like a key or token; nothing was committed or pushed"
+    if changed > MAX_CHANGED_LINES:
+        return (f"the change is {changed} lines, more than the {MAX_CHANGED_LINES} a Grok job may be; "
+                "nothing was committed or pushed. Queue a smaller request, or this one for Claude")
+    return None
+
+
+# ── The sandbox ───────────────────────────────────────────────────
+
+def find_grok(name: str) -> str | None:
+    """Grok's real file. Its installer uses ~/.local/bin, which a service's PATH does not have."""
+    found = lite.find_program(name)
+    if found is None and os.sep not in name:
+        found = lite.find_program(str(Path.home() / ".local" / "bin" / name))
+    return found
+
+
+def own_folder() -> Path:
+    return Path(os.environ.get("GROK_HOME") or Path.home() / ".grok")
+
+
+def grok_command(bwrap: str, grok: str, worktree: Path, prompt_file: Path, max_turns: int,
+                 effort: str, model: str = "") -> list[str]:
+    return lite.sandbox(
+        bwrap, worktree, grok, "--prompt-file", PROMPT_FILE, "--verbatim",
+        "--output-format", "streaming-messages-json",
+        "--tools", ",".join(sorted(TOOLS)), "--disallowed-tools", ",".join(DENIED_TOOLS),
+        "--disable-web-search", "--no-subagents", "--no-memory", "--no-plan",
+        # Whatever would ask is refused, but for edits, which the sandbox keeps in the worktree.
+        # /proc holds Grok's own environment, and its login with it
+        "--permission-mode", "dontAsk", "--allow", "Edit", "--allow", "Write",
+        "--deny", "Bash", "--deny", "WebFetch", "--deny", "MCPTool",
+        "--deny", "Read(/proc/**)", "--deny", "Grep(/proc/**)",
+        "--max-turns", str(max_turns), "--reasoning-effort", effort,
+        *(["--model", model] if model else []),
+        also=("--ro-bind", str(prompt_file), PROMPT_FILE))
+
+
+def environment(login: dict) -> dict[str, str]:
+    """All that the sandbox gets. The login is in here and not in the arguments, which every
+    program on this PC can see."""
+    return {"HOME": lite.SANDBOX_HOME, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **GROK_ENV,
+            **COMPAT_OFF, "GROK_HOME": GROK_HOME, "GROK_AUTH": json.dumps(login),
+            # It cannot be renewed in there, so it is used up to its end
+            "GROK_AUTH_EARLY_INVALIDATION_SECS": "0"}
+
+
+async def setup_problem(bwrap_bin: str, grok_bin: str, timeout: float) -> str | None:
+    """Why Grok cannot be run in the sandbox, or None. Checked for each request, not when the
+    worker starts: requests for Claude do not need it."""
+    bwrap, grok = lite.find_program(bwrap_bin), find_grok(grok_bin)
+    for name, found in ((bwrap_bin, bwrap), (grok_bin, grok)):
+        if not found:
+            return f"{name} is not installed (see The Grok lane in the README)"
+    if not lite.RIPGREP.is_file():
+        return "ripgrep is not installed; run sudo apt install ripgrep"
+    with tempfile.TemporaryDirectory(prefix="forge-grok-") as folder:
+        Path(folder, ".git").mkdir()
+        started = await run_command(lite.sandbox(bwrap, Path(folder), grok, "--version"), folder, timeout,
+                                    gh_config=Path("/dev/null/no-gh-login"))
+    return None if started.ok else f"Grok does not start in the sandbox: {started.message()}"
+
+
+# ── The login and the allowance ───────────────────────────────────
+
+# What Grok needs of its login. Left out: refresh_token, which would let the sandbox renew the
+# login for ever (and renewing it there would sign the reviews out), the name and the email
+LOGIN_FIELDS = ("key", "auth_mode", "create_time", "user_id", "expires_at", "oidc_issuer",
+                "oidc_client_id", "principal_type", "principal_id", "team_id",
+                "coding_data_retention_opt_out")
+
+
+def _time(value) -> datetime | None:
+    try:
+        found = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return found if found.tzinfo else found.replace(tzinfo=timezone.utc)
+
+
+def login(folder: Path) -> tuple[dict, float, str | None]:
+    """This PC's Grok login without what renews it, how many seconds it still lasts, and why it
+    can't be used (or None). Only a grok.com login, as an API key would be paid for by use. Never
+    quotes the file."""
+    try:
+        stored = json.loads((folder / "auth.json").read_text())
+    except (OSError, ValueError) as e:
+        return {}, 0, f"could not read Grok's login ({type(e).__name__}); run grok login"
+    usable = [(ends, entry) for entry in (stored.values() if isinstance(stored, dict) else ())
+              if isinstance(entry, dict) and entry.get("auth_mode") == "oidc"
+              and isinstance(entry.get("key"), str) and len(entry["key"]) >= 20
+              and (ends := _time(entry.get("expires_at")))]
+    if not usable:
+        return {}, 0, "Grok has no grok.com login that ends at a set time here; run grok login"
+    ends, entry = max(usable, key=lambda found: found[0])
+    kept = {name: entry[name] for name in LOGIN_FIELDS if entry.get(name) is not None}
+    return kept, (ends - datetime.now(timezone.utc)).total_seconds(), None
+
+
+@dataclass(frozen=True)
+class Allowance:
+    """How much of the plan's allowance is used, as Grok's own /usage shows it."""
+    used: float  # percent
+    ends: str | None = None  # when the period ends and the count starts again
+
+    def __str__(self) -> str:
+        ends = _time(self.ends)
+        return f"{self.used:g}% used" + (f", new on {ends:%b} {ends.day}" if ends else "")
+
+
+def read_billing(answer) -> Allowance | None:
+    """The allowance in Grok's answer to x.ai/billing, or None if it does not say."""
+    answer = answer.get("result", answer) if isinstance(answer, dict) else {}
+    config = answer.get("config") if isinstance(answer, dict) else None
+    if not isinstance(config, dict):
+        return None
+    period = config.get("currentPeriod") if isinstance(config.get("currentPeriod"), dict) else {}
+    # Its server leaves out a number that is 0
+    used = config.get("creditUsagePercent", 0 if period.get("end") else None)
+    if isinstance(used, bool) or not isinstance(used, (int, float)) or not 0 <= used < 1000:
+        return None
+    return Allowance(float(used), period.get("end") if isinstance(period.get("end"), str) else None)
+
+
+async def read_allowance(grok: str, lasts: float = 0) -> Allowance | None:
+    """What Grok says is used, or None if it does not say. Asked over the protocol editors use
+    (grok agent stdio): no prompt, so nothing of the allowance goes to it. It runs outside the
+    sandbox, on its own login and in an empty folder, and also renews a login that would end
+    within `lasts` seconds: there only, so the reviews keep a login that works."""
+    folder = own_folder()
+    with tempfile.TemporaryDirectory(prefix="forge-grok-") as home:
+        env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "TZ") if name in os.environ}
+        env |= {**GROK_ENV, **COMPAT_OFF, "HOME": home, "GROK_HOME": str(folder),
+                "GROK_AUTH_EARLY_INVALIDATION_SECS": str(int(max(lasts, 300)))}
+        try:
+            proc = await _spawn([grok, "agent", "--no-leader", "stdio"], home, asyncio.subprocess.PIPE,
+                                env=env)
+        except OSError:
+            return None
+        errors = asyncio.ensure_future(proc.stderr.read())  # or a full pipe would block Grok
+        try:
+            await asyncio.wait_for(_ask(proc, 1, "initialize", {
+                "protocolVersion": 1, "clientCapabilities": {}}), ALLOWANCE_SECONDS)
+            found = read_billing(await asyncio.wait_for(_ask(proc, 2, "_x.ai/billing", {}),
+                                                        ALLOWANCE_SECONDS))
+        except (TimeoutError, OSError, ValueError):
+            found = None
+        try:
+            until = time.monotonic() + RENEW_SECONDS
+            # Never cut it off while it may be renewing: the new login would be lost, and the old
+            # one no longer works
+            while proc.returncode is None and time.monotonic() < until:
+                _, left, problem = login(folder)
+                if problem or left >= lasts:
+                    break
+                await asyncio.sleep(CHECK_SECONDS)
+        finally:
+            await stop(proc)
+            errors.cancel()
+    return found
+
+
+async def _ask(proc: asyncio.subprocess.Process, number: int, method: str, params: dict):
+    """One JSON-RPC request's result, or None if it was refused or Grok ended."""
+    request = {"jsonrpc": "2.0", "id": number, "method": method, "params": params}
+    proc.stdin.write(json.dumps(request).encode() + b"\n")
+    await proc.stdin.drain()
+    async for line in proc.stdout:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and message.get("id") == number and "method" not in message:
+            return message.get("result")
+    return None
+
+
+# ── One run ───────────────────────────────────────────────────────
+
+def _name(value) -> str:
+    """A tool's name as Grok reported it, safe to show: letters, digits, _ . - only."""
+    return re.sub(r"[^\w.-]", "?", value[:40]) if isinstance(value, str) else "?"
+
+
+@dataclass
+class GrokRun(ClaudeRun):
+    """What one Grok run did. Its events have the shape of Claude Code's."""
+    key: str = field(default="", repr=False)  # the login's, never to be shown
+    problem: str = ""  # a limit that did not hold
+    reported: bool = False  # it said which tools it has, and they are the right ones
+
+    def observe(self, line: bytes) -> None:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        if not self.problem:
+            self.problem = self.check(event)
+        super().observe(line)
+
+    def check(self, event: dict) -> str:
+        """What is wrong with this event, or "". Anything unknown counts as wrong."""
+        if not self.reported:
+            tools, servers = event.get("tools"), event.get("mcp_servers")
+            if event.get("type") != "system" or event.get("subtype") != "init" or not isinstance(tools, list):
+                return "Grok did not report its tools first, so it was stopped"
+            if others := [tool for tool in tools if tool not in TOOLS]:
+                return ("Grok started with tools it may not have ("
+                        + ", ".join(_name(tool) for tool in others[:5]) + "), so it was stopped")
+            if servers != []:
+                return "Grok did not report that it has no MCP servers, so it was stopped"
+            self.reported = True
+            return ""
+        message = event.get("message")
+        blocks = message.get("content") if isinstance(message, dict) else None
+        for block in blocks if isinstance(blocks, list) else []:
+            kind = str(block.get("type")) if isinstance(block, dict) else ""
+            # A tool_result has no name, and only answers a call that was checked. Any other kind
+            # with "tool" in it (a search on xAI's side) is not one of the five
+            if kind == "tool_result" or "tool" not in kind:
+                continue
+            if kind != "tool_use" or block.get("name") not in TOOLS:
+                return f"Grok used the tool {_name(block.get('name') or kind)}, which it may not, so it was stopped"
+        return ""
+
+    def hide(self, text: str) -> str:
+        return text.replace(self.key, "[redacted]") if self.key else text
+
+    @property
+    def succeeded(self) -> bool:
+        return super().succeeded and self.reported and not self.problem
+
+    @property
+    def summary(self) -> str:
+        if self.problem:
+            return self.problem
+        text = (self.result or {}).get("result")
+        if isinstance(text, str) and text.strip():
+            return cut_text(scrub(guard(self.hide(text.strip()))), MAX_SUMMARY)
+        self.stderr = self.hide(self.stderr)
+        return super().summary
+
+
+async def watch(run: GrokRun, changed: Awaitable[str]) -> str:
+    """Why the run must stop: what changed() says, or that a limit did not hold."""
+    waiting, started = asyncio.ensure_future(changed), time.monotonic()
+    try:
+        while not waiting.done():
+            if not run.reported and not run.problem and time.monotonic() - started > START_SECONDS:
+                run.problem = f"Grok did not report its tools within {START_SECONDS:g} seconds"
+            if run.problem:
+                return "a limit did not hold"
+            await asyncio.wait({waiting}, timeout=CHECK_SECONDS)
+        return waiting.result()
+    finally:
+        waiting.cancel()
+
+
+async def start(settings, run: GrokRun, login: dict, worktree: Path, limit: float,
+                changed: Callable[[], Awaitable[str]], asked: str) -> None:
+    """Runs Grok on this prompt in the sandbox until it ends, limit seconds pass, changed() says why
+    to stop, or a limit does not hold. What it did is in run."""
+    with tempfile.TemporaryDirectory(prefix="forge-grok-") as folder:
+        prompt_file = Path(folder, "prompt.md")
+        prompt_file.write_text(asked, encoding="utf-8")
+        args = grok_command(lite.find_program(settings.bwrap_bin), find_grok(settings.grok_bin), worktree,
+                            prompt_file, settings.max_turns, settings.grok_effort, settings.grok_model)
+        await run_claude(args, "", str(worktree), limit, watch=lambda: watch(run, changed()), run=run,
+                         env=environment(login))
+
+
+def prompt(key: str, project: str, request: str, rules: str) -> str:
+    """No handoff, unlike Claude's: that is not public."""
+    return guard(f"""You are Forge's Grok lane, working unattended on change request {key} for project {project}.
+You are in a checkout of the project. Your tools are read_file, grep, list_dir, search_replace and write.
+
+# The request
+{request}
+
+# How to work
+- Read the files involved before you change them, and follow the style around your change.
+- Keep the change small, and change nothing the request does not ask for.
+- When you change how code behaves, change or add its test too.
+- You may only change {ALLOWED_TEXT}. If the request needs any other file, change nothing and say so: it is then a job for Claude.
+- You cannot run commands or tests, so check your change by reading it again. Never say that you ran anything.
+- Never write a key, token or password, not even a made-up one.
+- Nobody can answer questions while you run. If a tool call is refused, don't try to work around it.
+- Don't commit: the Forge worker does that, and opens the pull request.
+- End with a short final message. Its first line is a one-line summary of the change, under 70 characters: it becomes the commit and PR title. Put any details after it.
+
+# The project's CLAUDE.md
+{rules}
+""")
+
+
+# ── The check by hand ─────────────────────────────────────────────
+
+async def try_out(settings) -> bool:
+    """One small job for the real Grok, in the sandbox but in a throwaway folder: whether this version
+    of Grok starts with the right tools and can edit. Uses a little of the allowance."""
+    found, left, problem = login(own_folder())
+    run = GrokRun(key=found.get("key", ""))
+    with tempfile.TemporaryDirectory(prefix="forge-grok-try-") as folder:
+        Path(folder, ".git").mkdir()
+        if not problem:
+            await start(settings, run, found, Path(folder), min(300, left), asyncio.Event().wait,
+                        "Use your write tool to make a file hello.md that holds the one word hello, then say Done.")
+        made = Path(folder, "hello.md")
+        works = run.succeeded and made.is_file() and "hello" in made.read_text()
+    print(f"Try:       {'Grok made its file, with only its five tools' if works else problem or run.summary or run.failure}")
+    return works
+
+
+async def check(settings) -> bool:
+    """Prints whether the lane could run now. True if nothing stands in its way but the switch."""
+    problem = await setup_problem(settings.bwrap_bin, settings.grok_bin, settings.command_timeout_seconds)
+    print(f"Sandbox:   {problem or 'Grok starts in it'}")
+    if problem:
+        return False
+    used = await read_allowance(find_grok(settings.grok_bin), settings.timeout_minutes * 60 + LOGIN_SPARE_SECONDS)
+    _, left, no_login = login(own_folder())
+    short = "" if no_login or left >= MIN_RUN_SECONDS + LOGIN_SPARE_SECONDS else " (too short; run grok login)"
+    print(f"Login:     {no_login or f'good for {left / 60:.0f} more minutes{short}'}")
+    print(f"Allowance: {used or 'Grok did not say; only the weekly number of jobs limits the lane'}")
+    print(f"Limits:    builds stop at {100 - settings.grok_reserve_percent}% used, "
+          f"{settings.grok_jobs_per_week} jobs in 7 days")
+    print(f"Switch:    FORGE_GROK is {'on' if settings.grok else 'off'} in this shell "
+          "(the worker reads its own from ~/.config/apex/forge-worker.env)")
+    return not (no_login or short)
+
+
+if __name__ == "__main__":
+    from src.forge_worker.settings import WorkerSettings
+
+    async def main() -> bool:
+        settings = WorkerSettings(database_url="")
+        return await check(settings) and ("--try" not in sys.argv[1:] or await try_out(settings))
+
+    sys.exit(0 if asyncio.run(main()) else 1)

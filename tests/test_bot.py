@@ -194,9 +194,36 @@ async def test_forge_lite_is_refused_for_a_private_repo(api, client, db):
     assert await db.fetchval("select count(*) from change_requests") == 0
 
 
+async def test_forge_grok_queues_for_grok_and_shows_the_trial(api, apx, db):
+    from src.telegram_bot import bot
+    update, replies = message("/forge grok")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["No Grok jobs yet. Queue one with /forge grok APX <request>."]
+    update, replies = message("/forge Grok apx Sort the ideas\nby score")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert replies == ["APX-1 queued for Grok"]
+    row = await db.fetchrow("select model, text from change_requests")
+    assert (row["model"], row["text"]) == ("grok", "Sort the ideas\nby score")
+    await db.execute("update change_requests set status = 'failed'")
+    update, replies = message("/forge grok")
+    await bot.cmd_forge(update, SimpleNamespace(args=None))
+    assert "1 of 1 jobs finished" in replies[0] and "Rescued: 1 of 1" in replies[0]
+    assert "Allowance used: Grok did not say" in replies[0] and "after v1" not in replies[0]
+
+
+def test_the_trial_text_says_when_to_stop():
+    from src.telegram_bot import bot
+    text = bot.grok_trial_text({
+        "jobs": 7, "finished": 6, "waiting": 0, "in_review": 1, "merged": 5, "merged_with_help": 2,
+        "merged_unknown": 1, "failed": 1, "closed": 0, "rescued": 3, "over_limit": True, "runs": 7,
+        "input_tokens": 1_000_000, "output_tokens": 50_000, "allowance_used": 12.5})
+    assert "Merged as Grok wrote it: 2" in text and "could not check who fixed what: 1" in text
+    assert "about 12.5% of a period, 1,050,000 tokens in 7 runs" in text and "More than 3 in 10" in text
+
+
 @pytest.mark.parametrize("text", ["/forge", "/forge APX", "/forge APX   ", "/forge ZZZ Add a thing",
                                   "/forge not-a-key Add a thing", "/forge lite", "/forge lite APX",
-                                  "/forge lite ZZZ Add a thing"])
+                                  "/forge lite ZZZ Add a thing", "/forge grok APX", "/forge grok ZZZ Add a thing"])
 async def test_forge_usage(api, apx, db, text):
     from src.telegram_bot import bot
     update, replies = message(text)

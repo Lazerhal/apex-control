@@ -56,7 +56,7 @@ from src.config import get_settings
 from src.db.models import ModelRun
 from src.forge_worker.runner import LINE_LIMIT, MAX_LOGGED, cut_text, run_command, scrub, stop
 from src.grok_guard import guard, guarded, secret_path, unsafe
-from src.grok_rules import DEFAULT_REPO, valid_repo
+from src.grok_rules import DEFAULT_REPO, GROK_ENV, commits_by, valid_repo
 from src.log_safety import redact_tokens
 from src.model_log import ON_A_PLAN, log_run, reported_usage
 
@@ -133,12 +133,6 @@ GROK_ARGS = ("--verbatim", "--output-format", "streaming-messages-json",
              "--permission-mode", "dontAsk", "--sandbox", "read-only", "--max-turns", "1",
              # Low still takes 2 to 4 minutes for a 10,000 character diff; medium, over 4
              "--reasoning-effort", "low")
-GROK_ENV = {
-    "GROK_TELEMETRY_ENABLED": "false", "GROK_TELEMETRY_TRACE_UPLOAD": "false",
-    "DISABLE_TELEMETRY": "1", "GROK_DISABLE_AUTOUPDATER": "1", "GROK_MEMORY": "0",
-    "GROK_SUBAGENTS": "0", "GROK_WEB_FETCH": "0", "GROK_WORKFLOWS": "0",
-    "GROK_MANAGED_MCPS_ENABLED": "false", "GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED": "false",
-}
 
 # The diff alone, for the local review (src/local_review.py)
 PROMPT = """You are reviewing a pull request of a Python (FastAPI, SQLAlchemy, Telegram bot) and \
@@ -258,7 +252,7 @@ async def gh(*args: str) -> str:
 
 async def read_pr(number: int, repo: str = REPO) -> dict:
     return json.loads(await gh("pr", "view", str(number), "-R", repo, "--json",
-                               "author,headRefOid,isCrossRepository,isDraft,state"))
+                               "author,commits,headRefOid,isCrossRepository,isDraft,state"))
 
 
 @dataclass(frozen=True)
@@ -966,7 +960,7 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
                   whole: bool = False, points: list[Point] | None = None,
                   checked: bool | None = None, secret_files: list[str] = (),
                   hidden_in: list[str] = (), lessons: int = 0, false_alarms: int = 0,
-                  lessons_had: int = 0, false_alarms_had: int = 0) -> str:
+                  lessons_had: int = 0, false_alarms_had: int = 0, grok_commits: int = 0) -> str:
     """Grok's points as it wrote them, in order: sure and likely first, then hunches under To
     check, then what the check step dropped, folded. Credentials are hidden, and no @ can notify
     a person or start a bot (@coderabbitai).
@@ -996,6 +990,9 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
     elif false_alarms_had:
         note += (f" It was told of none of the {false_alarms_had} earlier false alarm"
                  f"{'s' if false_alarms_had > 1 else ''}.")
+    if grok_commits:
+        note += (f" Grok also wrote {grok_commits} of this PR's commits, so for those this is not "
+                 "a second opinion.")
     parts = [f"### Grok review of {commit[:7]}",
              f"_Automated second opinion from Grok Build, which saw {saw}.{note} It can be wrong, "
              "and does not approve or block anything._"]
@@ -1046,6 +1043,11 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
     commit = pr["headRefOid"]
     if settled is not None and commit != settled:
         raise ReviewError(f"The PR moved on to {commit[:7]}; it is reviewed once it has settled.")
+    # Built by Forge's Grok lane (src/forge_worker/grok.py): Grok is never the reviewer of its own PR
+    grok_commits, other_commits = commits_by(pr.get("commits") or [])
+    if grok_commits and not other_commits:
+        raise NothingToReview("Grok wrote this PR, so Grok does not review it. Ask CodeRabbit, or run "
+                              "python -m src.local_review.")
     raw = await gh("pr", "diff", str(number), "-R", repo)
     safe = safe_diff(raw)
     diff, left_out = select_files(safe.diff)
@@ -1115,7 +1117,8 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
                             hidden_in=safe.hidden_in, lessons=len(pick_lessons(lessons)),
                             false_alarms=len(pick_lessons(false_alarms)),
                             lessons_had=len([one for one in lessons if one.strip()]),
-                            false_alarms_had=len([one for one in false_alarms if one.strip()]))
+                            false_alarms_had=len([one for one in false_alarms if one.strip()]),
+                            grok_commits=grok_commits)
     # That took minutes: the PR may be closed by now, or have new commits
     now = await read_pr(number, repo)
     check_pr(now, drafts)

@@ -7,6 +7,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src import grok_trial
 from src.api.schemas import (ChangeRequestCreate, ChangeRequestResponse, ChangeRequestUpdate,
                              CRStatus, ProjectKeyRef, SafeText)
 from src.auth import get_current_user_or_bot
@@ -144,6 +145,12 @@ async def list_change_requests(
                             >= ended_since)
     query = query.order_by(ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(limit)
     return [_response(cr, key) for cr, key in (await db.execute(query)).all()]
+
+
+@router.get("/grok-trial")  # before /{ref}, which would take it for a request's key
+async def get_grok_trial(db: AsyncSession = Depends(get_db)) -> dict:
+    """What the trial of Forge's Grok lane counts so far."""
+    return await grok_trial.summary(db)
 
 
 @router.get("/{ref}", response_model=ChangeRequestResponse)

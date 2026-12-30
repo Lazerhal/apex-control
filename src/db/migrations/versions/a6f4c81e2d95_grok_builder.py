@@ -1,0 +1,37 @@
+"""change requests built by Grok
+
+Revision ID: a6f4c81e2d95
+Revises: e8b3d61f0a27
+Create Date: 2026-12-30 15:00:00.000000
+
+Forge's Grok lane (src/forge_worker/grok.py) builds requests with the model 'grok'.
+"""
+from typing import Sequence, Union
+
+from alembic import op
+
+
+# revision identifiers, used by Alembic.
+revision: str = 'a6f4c81e2d95'
+down_revision: Union[str, Sequence[str], None] = 'e8b3d61f0a27'
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    op.drop_constraint('ck_change_requests_model', 'change_requests', type_='check')
+    op.create_check_constraint('ck_change_requests_model', 'change_requests',
+                               "model IN ('claude', 'nemotron', 'local', 'grok')")
+
+
+def downgrade() -> None:
+    """Downgrade schema. Grok's requests are kept, marked as for the other outside model, so the
+    old rule can come back: their PRs and events still say Grok. One still waiting to be built is
+    cancelled, or Forge Lite would build it."""
+    op.execute("UPDATE change_requests SET status = 'cancelled', finished_at = now(), "
+               "error = 'the Grok lane was removed' WHERE model = 'grok' AND status = 'queued'")
+    op.execute("UPDATE change_requests SET model = 'nemotron' WHERE model = 'grok'")
+    op.drop_constraint('ck_change_requests_model', 'change_requests', type_='check')
+    op.create_check_constraint('ck_change_requests_model', 'change_requests',
+                               "model IN ('claude', 'nemotron', 'local')")

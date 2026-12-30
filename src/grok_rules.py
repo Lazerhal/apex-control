@@ -1,6 +1,33 @@
 """Names shared by Grok's repo list and its lessons (src/grok_repos.py, src/grok_lessons.py), the
-database's checks and the API. No imports, so the models can load it."""
+database's checks and the API, and by Grok's review and Forge's Grok lane. No imports, so the
+models can load it, and the Forge worker without the app's settings."""
 import re
+
+# Grok Build's own switches, for every run of it here: no telemetry, updates, memory, subagents or
+# servers its maker manages
+GROK_ENV = {
+    "GROK_TELEMETRY_ENABLED": "false", "GROK_TELEMETRY_TRACE_UPLOAD": "false",
+    "DISABLE_TELEMETRY": "1", "GROK_DISABLE_AUTOUPDATER": "1", "GROK_MEMORY": "0",
+    "GROK_SUBAGENTS": "0", "GROK_WEB_FETCH": "0", "GROK_WORKFLOWS": "0",
+    "GROK_MANAGED_MCPS_ENABLED": "false", "GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED": "false",
+}
+# The line the Forge worker ends a commit with when Grok wrote the change
+GROK_TRAILER = "Assisted-by: Grok (Grok Build)"
+
+
+def commits_by(commits: list) -> tuple[int, int]:
+    """How many of a PR's commits (gh's --json commits) Grok wrote, and how many anyone else did.
+    A commit that only merges main in is neither."""
+    grok = others = 0
+    for commit in commits:
+        if not isinstance(commit, dict) or str(commit.get("messageHeadline", "")).startswith("Merge "):
+            continue
+        if GROK_TRAILER in str(commit.get("messageBody", "")).splitlines():
+            grok += 1
+        else:
+            others += 1
+    return grok, others
+
 
 # owner/name, as GitHub allows them
 REPO_PATTERN = r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$"

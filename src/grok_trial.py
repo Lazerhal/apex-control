@@ -1,0 +1,59 @@
+"""How Forge's Grok lane is doing (src/forge_worker/grok.py): what the trial counts, from what APEX
+already stores. For GET /api/change-requests/grok-trial and /forge grok in Telegram.
+
+A job counts as finished once its PR is merged or closed, or it failed. It needed rescuing if it
+failed, if its PR was closed unmerged, or if someone else's commits were needed before the merge.
+More than about 3 in 10 rescued ends the trial (the master plan); that decision is Hunter's.
+"""
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.db.models import ChangeRequest, Event, ModelRun
+
+MODEL = "grok"
+RESCUED_LIMIT = 0.3
+TRIAL_JOBS = (5, 10)
+
+
+async def _payloads(session: AsyncSession, kind: str) -> list[dict]:
+    rows = await session.scalars(select(Event.payload).where(Event.kind == kind).order_by(Event.seq))
+    return [payload for payload in rows if isinstance(payload, dict)]
+
+
+def _allowance_used(runs: list[dict]) -> float | None:
+    """Percent of the plan's allowance the jobs used, about: a review at the same moment counts in
+    it too. None if Grok never said."""
+    known = [(run["allowance_before"], run["allowance_after"]) for run in runs
+             if isinstance(run.get("allowance_before"), (int, float))
+             and isinstance(run.get("allowance_after"), (int, float))]
+    # Less afterwards: a new period began during the job
+    return round(sum(after - before if after >= before else after for before, after in known), 1) if known else None
+
+
+async def summary(session: AsyncSession) -> dict:
+    requests = (await session.execute(select(ChangeRequest.id, ChangeRequest.status, ChangeRequest.pr_url)
+                                      .where(ChangeRequest.model == MODEL))).all()
+    others = {payload.get("change_request_id"): payload.get("others_commits")
+              for payload in await _payloads(session, "forge.pr_merged")}
+    merged = [others.get(str(one.id)) for one in requests if one.status == "merged"]
+    helped = sum(1 for commits in merged if commits)
+    failed = sum(1 for one in requests if one.status == "failed")
+    # Cancelled before it had a PR: Hunter's own change of mind, not a job that went wrong
+    closed = sum(1 for one in requests if one.status in ("cancelled", "rejected") and one.pr_url)
+    finished = len(merged) + failed + closed
+    tokens = (await session.execute(select(
+        func.count(), func.coalesce(func.sum(ModelRun.input_tokens), 0),
+        func.coalesce(func.sum(ModelRun.output_tokens), 0))
+        .where(ModelRun.task_type == "forge.grok"))).one()
+    rescued = helped + failed + closed
+    return {
+        "jobs": len(requests), "finished": finished,
+        "waiting": sum(1 for one in requests if one.status in ("queued", "planning", "building")),
+        "in_review": sum(1 for one in requests if one.status in ("review", "approved")),
+        "merged": len(merged), "merged_with_help": helped,
+        "merged_unknown": sum(1 for commits in merged if commits is None),
+        "failed": failed, "closed": closed, "rescued": rescued,
+        "over_limit": finished >= TRIAL_JOBS[0] and rescued / finished > RESCUED_LIMIT,
+        "runs": tokens[0], "input_tokens": int(tokens[1]), "output_tokens": int(tokens[2]),
+        "allowance_used": _allowance_used(await _payloads(session, "forge.grok_finished")),
+    }
