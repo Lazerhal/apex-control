@@ -188,9 +188,10 @@ JOBS = (
         run=prompt_archive, timeout_seconds=600, grace_seconds=30 * 60, module="scribe", quiet=True),
     JobSpec(
         id="night-batch", name="Overnight batch",
-        description="Local reviews of open PRs and drafts of missing documents, on the local model. "
-                    "Does nothing until NIGHT_BATCH_ENABLED is true.",
-        # After the handoffs, before the 3:00 backup. At most 6 files a project, 2 tries each
+        description="Local reviews of open PRs, summaries of what was merged and drafts of missing "
+                    "documents, on the local model. Does nothing until NIGHT_BATCH_ENABLED is true.",
+        # After the handoffs, before the 3:00 backup. The summaries start no new one after 45
+        # minutes; of the drafts at most 6 files a project, 2 tries each
         trigger=lambda tz: CronTrigger(hour=1, minute=30, timezone=tz),
         run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
     JobSpec(

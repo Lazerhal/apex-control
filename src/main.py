@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 import math
 from src import log_safety
 from src.config import get_settings
-from src.api.routers import projects, tasks, notes, handoffs, ideas, dashboard, events
+from src.api.routers import projects, tasks, notes, handoffs, changes, ideas, dashboard, events
 from src.api.routers import (approvals, change_requests, costs, docs, findings, gpu, hermes,
                              integrations, machine, scout, task_board)
 from src.api.routers import prompt_archive, reports, reuse
@@ -84,6 +84,7 @@ app.include_router(task_board.router, dependencies=[Depends(get_current_user_or_
 app.include_router(findings.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(notes.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(handoffs.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(changes.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(docs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(ideas.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])
