@@ -8,9 +8,15 @@ is still unknown. Vendors nobody has given a figure stay unknown and are listed 
 Hunter keeps the register from the Costs page: vendors are added, changed and removed here, and
 each project's use of one is set or removed by the project's key. This only records what a
 vendor costs and who uses it: nothing here pays, changes or cancels anything at a vendor.
+
+A change carries through to the projects' docs, which the other pages show. In the same
+transaction, the docs' cost items and services that had Ledger's figure for the vendor take the
+new one (src/ledger/follow.py). Right after it, each project's monthly figures are written again
+(src/ledger/totals.py), as the hourly job does.
 """
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, text
@@ -25,8 +31,11 @@ from src.api.schemas import MessageResponse, TaskBoardProject
 from src.db.models import LedgerDependency, LedgerVendor, Project
 from src.db.session import get_db
 from src.events import emit
+from src.ledger import follow
 from src.ledger.load import load_register
+from src.ledger.lock import ledger_lock
 from src.ledger.register import amount
+from src.ledger.totals import after_edit
 
 router = APIRouter(prefix="/api/ledger", tags=["ledger"])
 
@@ -65,14 +74,27 @@ async def _commit(db: AsyncSession) -> None:
     try:
         await db.commit()
     except IntegrityError as e:
-        await db.rollback()
-        if "uq_ledger_vendors_name" in str(e.orig):
-            raise HTTPException(status_code=409, detail="A vendor with that name exists") from None
-        if "uq_ledger_dependencies_vendor_project" in str(e.orig):
-            raise HTTPException(status_code=409,
-                                detail="That project's use of this vendor changed meanwhile: "
-                                       "try again") from None
-        raise
+        await _refuse(db, e)
+
+
+async def _follow(db: AsyncSession, vendor: LedgerVendor, was: follow.Before) -> int:
+    """The docs lines that agreed with Ledger take its new figure (follow.after). It writes the
+    vendor's change first, so a name taken at the same moment is answered here, as in _commit."""
+    try:
+        return await follow.after(db, vendor, was)
+    except IntegrityError as e:
+        await _refuse(db, e)
+
+
+async def _refuse(db: AsyncSession, e: IntegrityError) -> NoReturn:
+    await db.rollback()
+    if "uq_ledger_vendors_name" in str(e.orig):
+        raise HTTPException(status_code=409, detail="A vendor with that name exists") from None
+    if "uq_ledger_dependencies_vendor_project" in str(e.orig):
+        raise HTTPException(status_code=409,
+                            detail="That project's use of this vendor changed meanwhile: "
+                                   "try again") from None
+    raise e
 
 
 def _gap(g, live: dict) -> LedgerGapItem:
@@ -164,6 +186,7 @@ async def _vendor_item(db: AsyncSession, vendor_id: uuid.UUID) -> LedgerVendorIt
 @router.post("/vendors", response_model=LedgerVendorItem, status_code=201)
 async def create_vendor(data: VendorCreate, db: AsyncSession = Depends(get_db)):
     """A vendor, with the projects that use it (by key)."""
+    await ledger_lock(db)
     if await _name_taken(db, data.name):
         raise HTTPException(status_code=409, detail="A vendor with that name exists")
     projects = [await _project(db, d.project) for d in data.projects]
@@ -177,6 +200,7 @@ async def create_vendor(data: VendorCreate, db: AsyncSession = Depends(get_db)):
     vendor_id, keys = vendor.id, [p.key for p in projects]
     await emit("ledger.vendor.created", "api", module="ledger",
                payload={"vendor_id": str(vendor_id), "projects": keys})
+    await after_edit()
     return await _vendor_item(db, vendor_id)
 
 
@@ -185,38 +209,48 @@ async def update_vendor(vendor_id: uuid.UUID, data: VendorUpdate,
                         db: AsyncSession = Depends(get_db)):
     """Changes only the fields sent. A vendor seeded by `python -m src.ledger seed` becomes
     Hunter's once he changes it, so a later seed leaves it alone (it does anyway)."""
+    await ledger_lock(db)
     vendor = await _vendor(db, vendor_id, lock=True)
     sent = data.model_fields_set & set(VENDOR_FIELDS)
     if "name" in sent and await _name_taken(db, data.name, other_than=vendor.id):
         raise HTTPException(status_code=409, detail="A vendor with that name exists")
+    was = await follow.before(db, vendor)
     for f in sent:
         setattr(vendor, f, getattr(data, f))
     if sent:
         vendor.source = "hunter"
+    followed = await _follow(db, vendor, was)
     await _commit(db)
     await emit("ledger.vendor.updated", "api", module="ledger",
-               payload={"vendor_id": str(vendor_id), "fields": sorted(sent)})
+               payload={"vendor_id": str(vendor_id), "fields": sorted(sent),
+                        "docs_lines": followed})
+    await after_edit()
     return await _vendor_item(db, vendor_id)
 
 
 @router.delete("/vendors/{vendor_id}", response_model=MessageResponse)
 async def delete_vendor(vendor_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     """Takes a vendor out of the register, with every project's use of it. Mark it cancelled
-    instead to keep the record."""
+    instead to keep the record. Docs lines for it stay, and count as the docs' own costs."""
+    await ledger_lock(db)
     vendor = await _vendor(db, vendor_id, lock=True)
     await db.delete(vendor)
     await _commit(db)
     await emit("ledger.vendor.deleted", "api", module="ledger",
                payload={"vendor_id": str(vendor_id)})
+    await after_edit()
     return {"message": "Vendor removed from the register"}
 
 
 @router.put("/vendors/{vendor_id}/projects/{key}", response_model=LedgerVendorItem)
 async def set_dependency(vendor_id: uuid.UUID, key: str, data: DependencyUpdate,
                          db: AsyncSession = Depends(get_db)):
-    """Says how a project uses a vendor: made, or replaced whole."""
+    """Says how a project uses a vendor: made, or replaced whole. Every project's share can move
+    with it, so docs lines that had a share follow."""
+    await ledger_lock(db)
     vendor = await _vendor(db, vendor_id, lock=True)
     project = await _project(db, key)
+    was = await follow.before(db, vendor)
     dependency = await db.scalar(select(LedgerDependency).where(
         LedgerDependency.vendor_id == vendor.id, LedgerDependency.project_id == project.id))
     if dependency is None:
@@ -226,23 +260,49 @@ async def set_dependency(vendor_id: uuid.UUID, key: str, data: DependencyUpdate,
     dependency.criticality = data.criticality
     dependency.status = data.status
     dependency.share_pct = data.share_pct
+    await _follow(db, vendor, was)
     await _commit(db)
     await emit("ledger.dependency.set", "api", module="ledger", project_id=project.id,
                payload={"vendor_id": str(vendor_id), "status": data.status})
+    await after_edit()
     return await _vendor_item(db, vendor_id)
 
 
 @router.delete("/vendors/{vendor_id}/projects/{key}", response_model=LedgerVendorItem)
 async def remove_dependency(vendor_id: uuid.UUID, key: str, db: AsyncSession = Depends(get_db)):
     """The project no longer uses the vendor. The vendor stays in the register."""
+    await ledger_lock(db)
     vendor = await _vendor(db, vendor_id, lock=True)
     project = await _project(db, key)
     dependency = await db.scalar(select(LedgerDependency).where(
         LedgerDependency.vendor_id == vendor.id, LedgerDependency.project_id == project.id))
     if dependency is None:
         raise HTTPException(status_code=404, detail=f"{project.key} does not use this vendor")
+    was = await follow.before(db, vendor)
     await db.delete(dependency)
+    await _follow(db, vendor, was)
     await _commit(db)
     await emit("ledger.dependency.removed", "api", module="ledger", project_id=project.id,
                payload={"vendor_id": str(vendor_id)})
+    await after_edit()
+    return await _vendor_item(db, vendor_id)
+
+
+@router.post("/vendors/{vendor_id}/projects/{key}/docs", response_model=LedgerVendorItem)
+async def docs_take_ledgers_figure(vendor_id: uuid.UUID, key: str,
+                                   db: AsyncSession = Depends(get_db)):
+    """Settles "the docs say X, Ledger has Y" for Ledger: the project's docs lines for the vendor
+    take its figure. 409 says why they can't (no figure, no line, or more than one)."""
+    await ledger_lock(db)
+    vendor = await _vendor(db, vendor_id, lock=True)
+    project = await _project(db, key)
+    try:
+        changed = await follow.take(db, vendor, project)
+    except follow.CantTake as e:
+        raise HTTPException(status_code=409, detail=str(e)) from None
+    project_id = project.id
+    await _commit(db)
+    await emit("ledger.docs.followed", "api", module="ledger", project_id=project_id,
+               payload={"vendor_id": str(vendor_id), "docs_lines": changed})
+    await after_edit()
     return await _vendor_item(db, vendor_id)

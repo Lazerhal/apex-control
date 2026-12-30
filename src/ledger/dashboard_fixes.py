@@ -16,7 +16,8 @@ skipped as done), so running it again changes nothing, and it never undoes an ed
 a value that is neither is listed as a problem and left alone. The Anthropic API vendor's amount
 stays unknown until Anthropic's cost report has stored complete days for every target named for
 DCL (its spend comes from there); run the command again after that and it sets the amount to 0.
-Only APEX's
+An applying run locks every row before it compares it, and takes Ledger's lock (src/ledger/lock.py),
+so an edit saved while it runs is seen and never written over, and two runs take turns. Only APEX's
 own database changes; nothing outside APEX is called. After --apply,
 `python -m src.ledger totals` (or the hourly job) writes Ledger's monthly figures into each
 project's docs.
@@ -31,6 +32,7 @@ from sqlalchemy.orm import selectinload
 from src.db.models import Event, LedgerDependency, LedgerVendor, Project, Service, Task
 from src.db.session import AsyncSessionLocal
 from src.ledger import spend
+from src.ledger.lock import ledger_lock
 from src.scribe.store import Store
 
 TODAY = "Dec 29, 2026"
@@ -130,6 +132,12 @@ class Result:
     # An applying run records them, and later runs leave alone any of them changed back since
     done: list[str] = field(default_factory=list)
     before: set = field(default_factory=set)  # the keys earlier applying runs recorded
+    # An applying run: every row is locked before its value is compared, until the commit
+    locks: bool = False
+
+    def locked(self, query, **options):
+        """The query, locking its rows when this run applies its changes."""
+        return query.with_for_update(**options) if self.locks else query
 
     def again(self, key: str, label: str) -> bool:
         """True, and a problem listed, when an earlier run made or found this fix and it has
@@ -151,9 +159,11 @@ def _usd(value) -> str:
     return "unknown" if value is None else f"${value}"
 
 
-async def _vendor(db, name: str):
-    return await db.scalar(select(LedgerVendor).options(selectinload(LedgerVendor.dependencies))
-                           .where(func.lower(LedgerVendor.name) == name.lower()))
+async def _vendor(db, name: str, result: Result):
+    """Its uses need no lock of their own: whoever changes one holds Ledger's lock."""
+    return await db.scalar(result.locked(
+        select(LedgerVendor).options(selectinload(LedgerVendor.dependencies))
+        .where(func.lower(LedgerVendor.name) == name.lower())))
 
 
 async def _anthropic_read(db, project, now: datetime) -> bool:
@@ -167,7 +177,7 @@ async def _anthropic_read(db, project, now: datetime) -> bool:
 
 async def _now_live(db, projects: dict, result: Result) -> None:
     for name, keys in NOW_LIVE.items():
-        vendor = await _vendor(db, name)
+        vendor = await _vendor(db, name, result)
         if vendor is None:
             result.problems.append(f"Ledger has no vendor {name}")
             continue
@@ -204,7 +214,7 @@ async def _now_live(db, projects: dict, result: Result) -> None:
 
 
 async def _domain(db, result: Result) -> None:
-    domain = await _vendor(db, DOMAIN)
+    domain = await _vendor(db, DOMAIN, result)
     if domain is None:
         result.problems.append(f"Ledger has no vendor {DOMAIN}")
     elif domain.billing == "fixed-annual" and _same(domain.amount_usd, DOMAIN_AMOUNT):
@@ -230,7 +240,7 @@ async def _new_vendors(db, projects: dict, result: Result, now: datetime) -> Non
         amount = new.amount_usd
         if new.name == ANTHROPIC and not await _anthropic_read(db, project, now):
             amount = None
-        vendor = await _vendor(db, new.name)
+        vendor = await _vendor(db, new.name, result)
         if vendor is not None:
             dep = next((d for d in vendor.dependencies
                         if project is not None and d.project_id == project.id), None)
@@ -243,9 +253,13 @@ async def _new_vendors(db, projects: dict, result: Result, now: datetime) -> Non
                 result.skipped.append(f"Ledger: {vendor.name} is there")
                 result.done += [f"vendor:{new.name}", ANTHROPIC_AMOUNT]
             elif _same(vendor.amount_usd, amount):
-                result.skipped.append(f"Ledger: {vendor.name} is there")
                 result.done.append(f"vendor:{new.name}")
-                if amount is None:
+                if amount is not None:
+                    result.skipped.append(f"Ledger: {vendor.name} is there")
+                elif not result.again(ANTHROPIC_AMOUNT, f"Ledger: {vendor.name}'s amount"):
+                    # Unknown because the report isn't read yet, not because an earlier run's $0
+                    # was cleared since: that one isn't set again when the report is read
+                    result.skipped.append(f"Ledger: {vendor.name} is there")
                     result.notes.append(_waiting(new))
             elif new.name == ANTHROPIC and vendor.amount_usd is None and amount is not None:
                 # The one fix a later run is meant for, recorded under its own key: if someone
@@ -385,8 +399,9 @@ async def _services(db, projects: dict, result: Result) -> None:
 
 async def _service(db, projects: dict, key: str, name: str, result: Result):
     project = projects.get(key)
-    found = [] if project is None else list(await db.scalars(select(Service).where(
-        Service.project_id == project.id, func.lower(Service.name) == name.lower())))
+    found = [] if project is None else list(await db.scalars(result.locked(select(Service).where(
+        Service.project_id == project.id, func.lower(Service.name) == name.lower())
+        .order_by(Service.id))))
     if len(found) != 1:
         result.problems.append(f"{key} docs: {len(found)} services named {name}, not one")
         return None
@@ -396,8 +411,9 @@ async def _service(db, projects: dict, key: str, name: str, result: Result):
 async def _tasks(db, projects: dict, result: Result, now: datetime) -> None:
     for key, title in DONE_TASKS:
         project = projects.get(key)
-        found = [] if project is None else list(await db.scalars(select(Task).where(
-            Task.project_id == project.id, Task.title == title)))
+        found = [] if project is None else list(await db.scalars(result.locked(
+            select(Task).where(Task.project_id == project.id, Task.title == title)
+            .order_by(Task.id))))
         if len(found) != 1:
             result.problems.append(f"{key}: {len(found)} tasks titled \"{title}\", not one")
             continue
@@ -417,10 +433,15 @@ async def _tasks(db, projects: dict, result: Result, now: datetime) -> None:
 async def run(apply: bool = False, session_factory=AsyncSessionLocal,
               now: datetime | None = None) -> Result:
     now = now or datetime.now(timezone.utc)
-    result = Result()
+    result = Result(locks=apply)
     async with session_factory() as db:
-        projects = {p.key: p for p in await db.scalars(
-            select(Project).where(Project.deleted_at.is_(None), Project.key.is_not(None)))}
+        if apply:
+            await ledger_lock(db)
+        # A project's row is what scribe-sync and the API lock to change its docs: its status
+        # note and cost items can't change under this run either
+        projects = {p.key: p for p in await db.scalars(result.locked(
+            select(Project).where(Project.deleted_at.is_(None), Project.key.is_not(None))
+            .order_by(Project.id), key_share=True))}
         result.before = await _done_before(db)
         await _now_live(db, projects, result)
         await _domain(db, result)
