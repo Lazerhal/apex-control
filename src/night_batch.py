@@ -622,8 +622,8 @@ async def _run(settings) -> str:
             await work(report, settings)
         outcome = LEFT if report.held == LEFT_COVERT else HELD if report.held else FINISHED
     finally:  # what was done is told even if the job is stopped (its time limit)
-        if (report.reviewed or report.changes or report.drafted or report.failed or report.held) \
-                and settings.telegram_bot_token:
+        if (report.reviewed or report.changes or report.drafted or report.failed or report.held
+                or report.notes) and settings.telegram_bot_token:
             for part in parts(report.message()):
                 told = await send(settings.telegram_bot_token, settings.telegram_owner_chat_id,
                                   part) and told
