@@ -118,6 +118,7 @@ class Item:
     status: str = "open"
     came_back: bool = False  # it happened again after it was marked fixed
     said: list[tuple[datetime, str]] = field(default_factory=list)  # a report's last times
+    notes: list[Note] = field(default_factory=list)  # a report's notes, oldest first, uncut
     # Where a finding or an issue is closed; None: it can be marked here
     close_in: str | None = None
 
@@ -176,11 +177,12 @@ async def _marks(db: AsyncSession) -> dict[str, Mark]:
     """The last mark of each item, by its ref."""
     rows = await db.execute(
         select(Event.target, Event.created_at, Event.payload).where(Event.kind == MARKED)
-        .distinct(Event.target).order_by(Event.target, Event.seq.desc()))
+        .order_by(Event.seq))
     marks = {}
     for ref, at, payload in rows:
         source, key = payload.get("source"), payload.get("key")
-        # Anyone signed in may post an event: one in another shape is not a mark
+        # Anyone signed in may post an event: one in another shape is not a mark, and leaves the
+        # one before it as it was
         if payload.get("status") in STATUSES and isinstance(source, str) \
                 and isinstance(key, list) and all(isinstance(part, str) for part in key) \
                 and ref_for(source, tuple(key)) == ref:
@@ -368,13 +370,15 @@ async def _report_items(db, marks, projects: dict,
             first_at=counted[0].created_at, last_at=counted[-1].created_at,
             status=status, came_back=fixed and bool(since_mark),
             said=[(n.created_at, one_line(n.content, DETAIL_CHARS))
-                  for n in reversed(counted[-SAID_SHOWN:])]))
+                  for n in reversed(counted[-SAID_SHOWN:])], notes=group))
     return items
 
 
 def _finding_kind(finding: Recommendation) -> str | None:
     """None: a finding about something else (more traffic, costs, docs), so no friction."""
     words = (ref_of(finding.supporting_signals) or "").split()
+    if finding.type == "bug-fix":  # nobody can make a plan at all: something broke
+        return "bug"
     if len(words) > 2 and (words[0], words[2]) in ADOPTION_REFS:
         return "adoption"
     return FINDING_KINDS.get(finding.type)
@@ -423,18 +427,21 @@ async def _projects(db: AsyncSession) -> dict:
 
 async def friction_log(db: AsyncSession, days: int = DEFAULT_DAYS, project: str | None = None,
                        kind: str | None = None, include_closed: bool = False,
-                       include_parked: bool = False, now: datetime | None = None) -> list[Item]:
+                       include_parked: bool = False, include_findings: bool = True,
+                       now: datetime | None = None) -> list[Item]:
     """The items, worst first: by severity, then by how many days and times they came up.
 
     days: how far back repeats are counted; reports, findings and issues count while they are
-    open, whatever their age. project: a key. Open items only, unless include_closed."""
+    open, whatever their age. project: a key. Open items only, unless include_closed.
+    include_findings: false for the Findings page, which lists those itself."""
     since = (now or datetime.now(timezone.utc)) - timedelta(days=days)
     projects, marks = await _projects(db), await _marks(db)
     items = [*await _report_items(db, marks, projects),
              *await _event_items(db, marks, projects, since),
              *await _approval_items(db, marks, projects, since),
              *await _alert_items(db, marks, projects, since),
-             *await _finding_items(db, projects), *await _issue_items(db, projects)]
+             *(await _finding_items(db, projects) if include_findings else ()),
+             *await _issue_items(db, projects)]
 
     def wanted(item: Item) -> bool:
         if project:
@@ -472,44 +479,80 @@ async def _take_turns(db: AsyncSession) -> None:
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:name))"), {"name": LOCK})
 
 
-async def report(db: AsyncSession, project_key: str, said: str, kind: str | None = None,
-                 source: str = "dashboard", again: str | None = None,
-                 separate: bool = False) -> tuple[Item, bool, Note]:
+def _closest(known: list[Item], said: str) -> Item | None:
+    """The report this one repeats, if any. Against each of the last times it was said, in full:
+    it may have been worded differently since."""
+    def like(item: Item) -> float:
+        return max(likeness(said, note.content) for note in item.notes[-SAID_SHOWN:])
+    best = max(known, default=None, key=like)
+    return best if best and like(best) >= SAME else None
+
+
+async def _find_report(db, marks, projects: dict, ref: str) -> Item:
+    try:
+        return find(await _report_items(db, marks, projects), ref)
+    except FrictionError as e:
+        if e.status != 404:
+            raise
+        raise FrictionError(404, f"No report of yours has the ref {ref}; everything else in the "
+                                 "log is counted by itself") from None
+
+
+async def report(db: AsyncSession, project_key: str | None, said: str | None,
+                 kind: str | None = None, source: str = "dashboard",
+                 again: str | None = None) -> tuple[Item, bool, Note]:
     """Stores what Hunter said about a project, in one commit. Returns the item it counts for,
     whether that one was there already, and the note.
 
-    again: the ref of the report this is about, however it is worded. separate: a new item even
-    if one sounds like it."""
+    again: instead of a project, the ref of the report this is about, however it is worded.
+    Without a text, its first words are said again."""
     await _take_turns(db)
+    projects, marks = await _projects(db), await _marks(db)
+    match = await _find_report(db, marks, projects, again) if again else None
     # The project's row stays locked until commit, so it cannot be deleted in between
     project_id = await db.scalar(
-        select(Project.id).where(Project.key == project_key, Project.deleted_at.is_(None))
+        select(Project.id).where(Project.id == match.project.id if match
+                                 else Project.key == project_key, Project.deleted_at.is_(None))
         .with_for_update(key_share=True))
     if project_id is None:
-        raise FrictionError(404, f"No live project with the key {project_key}")
-    projects, marks = await _projects(db), await _marks(db)
-    # Closed ones too: said again, a fixed or ignored item is open again
-    known = await _report_items(db, marks, projects, project_id)
-    match = None
-    if again:
-        match = find(known, again)
-    elif not separate:
-        # Against each of the last times it was said: it may have been worded differently since
-        best = max(known, default=None,
-                   key=lambda item: max(likeness(said, words) for _, words in item.said))
-        if best and max(likeness(said, words) for _, words in best.said) >= SAME:
-            match = best
-    tag = AGAIN_TAG + match.key[0] if match else KIND_TAG + (kind or "annoyance")
+        raise FrictionError(404, "Its project was deleted just now" if match
+                            else f"No live project with the key {project_key}")
+    if not match:
+        # Closed ones too: said again, a fixed or ignored item is open again. The projects once
+        # more, now that this one's row is locked: it may have been made or given its key since
+        projects = await _projects(db)
+        match = _closest(await _report_items(db, marks, projects, project_id), said)
+    # The kind also on one that counts for another: split() may make it an item of its own
+    tags = [TAG, KIND_TAG + (kind or "annoyance")] + ([AGAIN_TAG + match.key[0]] if match else [])
     # Not now(), the start of this transaction: it may have waited its turn behind a mark
-    note = Note(id=uuid.uuid4(), project_id=project_id, content=said, source=source,
-                tags=[TAG, tag], created_at=func.clock_timestamp())
+    note = Note(id=uuid.uuid4(), project_id=project_id, content=said or match.notes[0].content,
+                source=source, tags=tags, created_at=func.clock_timestamp())
     db.add(note)
     await db.flush()
-    key = match.key if match else (str(note.id),)
-    items = await _report_items(db, marks, projects, project_id)
-    item = next(item for item in items if item.key == key)
+    item = await _with_note(db, marks, projects, note)
     await db.commit()
     return item, match is not None, note
+
+
+async def _with_note(db, marks, projects: dict, note: Note) -> Item:
+    return next(item for item in await _report_items(db, marks, projects, note.project_id)
+                if any(n.id == note.id for n in item.notes))
+
+
+async def split(db: AsyncSession, ref: str) -> Item:
+    """The last thing counted for a report was about something else: makes it an item of its own,
+    in one commit, and returns that. The older item is then as it was before, closed ones too."""
+    await _take_turns(db)
+    projects, marks = await _projects(db), await _marks(db)
+    item = await _find_report(db, marks, projects, ref)
+    last = item.notes[-1]
+    if not any(t.startswith(AGAIN_TAG) for t in last.tags) or len(item.notes) < 2:
+        raise FrictionError(409, "That was said only once, so there is nothing to split off")
+    last.tags = [t for t in last.tags if not t.startswith(AGAIN_TAG)]
+    await db.flush()
+    made = await _with_note(db, marks, projects, last)
+    await db.commit()
+    return made
 
 
 async def mark(db: AsyncSession, ref: str, status: str, actor: str) -> Item:

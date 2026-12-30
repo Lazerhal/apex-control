@@ -18,27 +18,30 @@ class FrictionReport(RequestModel):
     """Something that got in Hunter's way, in his words."""
     model_config = ConfigDict(extra="forbid")
 
-    project: ProjectKeyRef
-    text: str = Field(max_length=MAX_SAID)
-    kind: Optional[FrictionKind] = None  # annoyance, unless it counts for one that is there
+    project: Optional[ProjectKeyRef] = None  # with again, the report's own
+    text: Optional[str] = Field(default=None, max_length=MAX_SAID)
+    # Annoyance if not given; one that counts for an older report has that one's kind
+    kind: Optional[FrictionKind] = None
     source: str = Field(default="dashboard", max_length=50)
-    # The ref of a report this is about, however it is worded
+    # The ref of a report this is about, however it is worded; its own words if there is no text
     again: Optional[str] = Field(default=None, pattern=REF_PATTERN)
-    # A new item, even if one sounds like it
-    separate: bool = False
 
     @field_validator("text")
     @classmethod
     def not_blank(cls, value):
+        if value is None:
+            return value
         value = value.strip()
         if not value:
             raise ValueError("cannot be blank")
         return value
 
     @model_validator(mode="after")
-    def one_or_the_other(self):
-        if self.again and self.separate:
-            raise ValueError("again and separate can't go together")
+    def says_something(self):
+        if self.again is None and (self.text is None or self.project is None):
+            raise ValueError("needs a project and a text, or the ref of a report (again)")
+        if self.again and self.project:
+            raise ValueError("a report said again is about its own project: leave project out")
         return self
 
 

@@ -1848,9 +1848,10 @@ FRICTION_USAGE = (
     "/friction <KEY> <text> — log something that bugs you, e.g. /friction APX deploys take too "
     "long. Said again in similar words, it counts for the same item\n"
     "Start the text with bug:, user: (it hurts users) or adoption: (it keeps people from using "
-    "it) for another kind, or with new: for an item of its own\n"
+    "it) for another kind\n"
     "/friction <ref> fixed, ignored or open — mark an item\n"
-    "/friction <ref> again [text] — count one of yours once more")
+    "/friction <ref> again [text] — count one of yours once more\n"
+    "/friction <ref> split — the last thing counted for it was something else")
 FRICTION_SHOWN = 10
 FRICTION_PREFIXES = {"bug": "bug", "user": "pain", "users": "pain", "pain": "pain",
                      "annoyance": "annoyance", "adoption": "adoption"}
@@ -1896,53 +1897,38 @@ def friction_reply(log: dict, title: str) -> str:
 
 
 def friction_parts(text: str) -> tuple[str, dict]:
-    """The text without its bug:, user:, adoption: or new: in front, and what those ask for."""
-    asked: dict = {}
-    while found := re.match(r"([a-z]+)\s*:\s*(?=\S)", text, re.IGNORECASE):
-        word = found.group(1).lower()
-        if word == "new" and "separate" not in asked:
-            asked["separate"] = True
-        elif word in FRICTION_PREFIXES and "kind" not in asked:
-            asked["kind"] = FRICTION_PREFIXES[word]
-        else:
-            break
-        text = text[found.end():]
-    return text, asked
+    """The text without its bug:, user: or adoption: in front, and the kind that asks for."""
+    found = re.match(r"([a-z]+)\s*:\s*(?=\S)", text, re.IGNORECASE)
+    kind = FRICTION_PREFIXES.get(found.group(1).lower()) if found else None
+    return (text[found.end():], {"kind": kind}) if kind else (text, {})
 
 
-async def log_friction(key: str, text: str, **asked) -> str:
-    answer = await api_json("POST", "/api/friction", "log it",
-                            json={"project": key, "text": text, "source": "telegram", **asked})
+async def log_friction(**said) -> str:
+    answer = await api_json("POST", "/api/friction", "log it", json={"source": "telegram", **said})
     item, ref = answer["item"], answer["item"]["ref"][:6]
     if not answer["counted"]:
         return f"Logged for {friction_where(item)}: {one_line(item['title'])} ({ref}, {item['kind']})"
-    # Its own command to undo a wrong guess, since only words were compared
+    # A way to undo a wrong guess, since only words were compared
     return (f"Counted for {ref}, {plural(item['times'], 'time')} now: {one_line(item['title'])}"
-            + ("" if "again" in asked
-               else f"\nSomething else? Send it as /friction {friction_where(item)} new: ..."))
+            + ("" if "again" in said else f"\nSomething else? /friction {ref} split"))
 
 
-async def mark_or_repeat_friction(ref: str, words: list[str], text: str) -> str:
-    what = words[2].lower() if len(words) > 2 else ""
-    if what in ("fixed", "ignored", "open") and len(words) == 3:
-        item = await api_json("PATCH", f"/api/friction/{ref}", "mark it", json={"status": what})
-        after = {"fixed": ". It comes back if it happens again", "ignored": ". It stays away",
-                 "open": ""}[what]
-        return f"{item['ref'][:6]} marked {what}: {one_line(item['title'])}{after}"
-    if what != "again":
+async def change_friction(ref: str, what: str, text: str) -> str:
+    """/friction <ref> and what to do with it."""
+    if what == "again":
+        return await log_friction(again=ref, **({"text": text} if text else {}))
+    if text or what not in ("fixed", "ignored", "open", "split"):
         raise ApiProblem(FRICTION_USAGE)
-    log = await api_json("GET", "/api/friction", "fetch the friction log",
-                         params={"include_closed": "true", "include_parked": "true", "days": 90,
-                                 "limit": 500})
-    found = [i for i in log["items"] if i["ref"].startswith(ref)]
-    if len(found) != 1:
-        raise ApiProblem(f"No friction item {ref}." if not found else
-                         f"More than one item starts with {ref}: give more of its ref.")
-    item = found[0]
-    if item["source"] != "report":
-        raise ApiProblem("That one is counted by itself. Only what you logged yourself takes "
-                         "again.")
-    return await log_friction(item["project"]["key"], text or item["title"], again=item["ref"])
+    if what == "split":
+        item = await api_json("POST", f"/api/friction/{ref}/split", "split it",
+                              check_first=" Check /friction before sending it again.")
+        return f"An item of its own now: {one_line(item['title'])} ({item['ref'][:6]})"
+    item = await api_json("PATCH", f"/api/friction/{ref}", "mark it", json={"status": what})
+    # What APEX counts by itself needs a few repeats before it is an item again
+    after = {"fixed": (". It comes back if you say it again" if item["source"] == "report"
+                       else ". It comes back if it keeps happening"),
+             "ignored": ". It stays away", "open": ""}[what]
+    return f"{item['ref'][:6]} marked {what}: {one_line(item['title'])}{after}"
 
 
 @owner_only
@@ -1959,8 +1945,9 @@ async def cmd_friction(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif FRICTION_REF.fullmatch(parts[1].lower()):
             if is_edit(update):
                 raise ApiProblem(NOT_DECIDED_ON_EDIT)
-            reply = await mark_or_repeat_friction(parts[1].lower(), words,
-                                                  words[3].strip() if len(words) > 3 else "")
+            reply = await change_friction(parts[1].lower(),
+                                          words[2].lower() if len(words) > 2 else "",
+                                          words[3].strip() if len(words) > 3 else "")
         else:
             key = parts[1].upper()
             if not re.fullmatch(PROJECT_KEY_PATTERN, key):
@@ -1973,8 +1960,8 @@ async def cmd_friction(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 if is_edit(update):
                     raise ApiProblem(NOT_ADDED_AGAIN)
-                text, asked = friction_parts(parts[2].strip())
-                reply = await log_friction(key, text, **asked)
+                text, kind = friction_parts(parts[2].strip())
+                reply = await log_friction(project=key, text=text, **kind)
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):

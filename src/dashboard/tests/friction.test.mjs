@@ -42,11 +42,11 @@ describe('the lists', () => {
 });
 
 describe('frictionPath', () => {
-  test('leaves out what is off', () => {
-    assert.equal(friction.frictionPath({}), '/api/friction');
-    assert.equal(friction.frictionPath({ includeClosed: false, project: null }), '/api/friction');
-    assert.equal(friction.frictionPath({ includeClosed: true, includeParked: true, project: 'APX' }),
-      '/api/friction?include_closed=true&include_parked=true&project=APX');
+  test('always leaves the findings to the list above, and the rest as asked', () => {
+    assert.equal(friction.frictionPath({}), '/api/friction?include_findings=false');
+    assert.equal(friction.frictionPath({ includeClosed: false, project: null }), '/api/friction?include_findings=false');
+    assert.equal(friction.frictionPath({ includeClosed: true, project: 'APX' }),
+      '/api/friction?include_findings=false&include_closed=true&project=APX');
   });
 });
 
@@ -74,9 +74,12 @@ describe('an item', () => {
   });
 });
 
-test('the section leaves the findings to the list above it', () => {
-  const items = [item(), item({ source: 'finding' }), item({ source: 'issue' })];
-  assert.deepEqual(friction.sectionItems(items).map(i => i.source), ['report', 'issue']);
+test('filterFriction also filters by a project without a key', () => {
+  const loose = item({ project: { ...item().project, key: null, apex_id: 'PROD-002' } });
+  const items = [item(), loose, item({ project: null })];
+  assert.equal(friction.filterFriction(items, 'all').length, 3);
+  assert.deepEqual(friction.filterFriction(items, 'APX'), [items[0]]);
+  assert.deepEqual(friction.filterFriction(items, 'PROD-002'), [loose]);
 });
 
 describe('the form', () => {

@@ -47,18 +47,17 @@ export function frictionProject(item: Pick<FrictionItem, 'project'>): string {
   return item.project ? item.project.key || item.project.apex_id : 'APEX';
 }
 
-export function frictionPath(params: { includeClosed?: boolean; includeParked?: boolean; project?: string | null }): string {
-  const q = new URLSearchParams();
+// Without the findings: those are listed on the same page already, right above
+export function frictionPath(params: { includeClosed?: boolean; project?: string | null }): string {
+  const q = new URLSearchParams({ include_findings: 'false' });
   if (params.includeClosed) q.set('include_closed', 'true');
-  if (params.includeParked) q.set('include_parked', 'true');
   if (params.project) q.set('project', params.project);
-  const query = q.toString();
-  return `/api/friction${query ? `?${query}` : ''}`;
+  return `/api/friction?${q.toString()}`;
 }
 
-// The findings are listed on the same page already, right above
-export function sectionItems(items: FrictionItem[]): FrictionItem[] {
-  return items.filter(item => item.source !== 'finding');
+// The page's project filter. The API filters by key; a project without one is known by its label
+export function filterFriction(items: FrictionItem[], label: string): FrictionItem[] {
+  return label === 'all' ? items : items.filter(item => frictionProject(item) === label);
 }
 
 // How often it came up, or what it is when APEX does not count it

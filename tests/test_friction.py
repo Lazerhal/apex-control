@@ -27,7 +27,8 @@ async def log(client, **params):
 
 
 async def say(client, text, project="APX", **more):
-    res = await client.post("/api/friction", json={"project": project, "text": text, **more})
+    about = {} if "again" in more else {"project": project}
+    res = await client.post("/api/friction", json={**about, "text": text, **more})
     assert res.status_code == 201, res.text
     return res.json()
 
@@ -112,14 +113,47 @@ async def test_another_project_s_report_is_another_item(client, apx, ggd):
     assert len(await log(client)) == 2
 
 
-async def test_again_and_separate_overrule_the_words(client, apx):
-    first = (await say(client, "Deploys take too long"))["item"]
-    assert (await say(client, "Deploys take too long", separate=True))["counted"] is False
+async def test_again_overrules_the_words(client, apx, db):
+    first = (await say(client, "Deploys take too long\n" + "really " * 60))["item"]
     counted = await say(client, "waited ten minutes for a one line fix", again=first["ref"][:6])
     assert counted["item"]["ref"] == first["ref"] and counted["item"]["times"] == 2
-    res = await client.post("/api/friction", json={"project": "APX", "text": "x",
-                                                   "again": "abcdef"})
-    assert res.status_code == 404
+    # Without a text: the first words again, in full, not as the list cuts them
+    counted = await say(client, None, again=first["ref"])
+    assert counted["item"]["times"] == 3
+    said = [r["content"] for r in await db.fetch("select content from notes order by created_at")]
+    assert said[2] == said[0] and len(said[0]) > friction.TITLE_CHARS
+    res = await client.post("/api/friction", json={"text": "x", "again": "abcdef"})
+    assert res.status_code == 404 and "No report of yours" in res.json()["detail"]
+
+
+async def test_the_whole_text_is_compared_not_what_the_list_shows(client, apx):
+    long = " ".join(f"word{n}" for n in range(120))
+    secret = "the key ghp_" + "a1B2" * 8 + " keeps expiring"
+    for text in (long, secret):
+        ref = (await say(client, text))["item"]["ref"]
+        again = await say(client, text)
+        assert again["counted"] is True and again["item"]["ref"] == ref
+
+
+async def test_a_wrong_guess_is_split_off_again(client, apx, db):
+    pdf = (await say(client, "can't export the cut list to PDF"))["item"]
+    await mark(client, pdf["ref"], "fixed")
+    csv = await say(client, "can't export the cut list to CSV", kind="bug")
+    assert csv["counted"] is True and csv["item"]["came_back"] is True
+    res = await client.post(f"/api/friction/{pdf['ref'][:6]}/split")
+    assert res.status_code == 200, res.text
+    made = res.json()
+    assert (made["title"], made["kind"], made["times"], made["status"], made["came_back"]) == (
+        "can't export the cut list to CSV", "bug", 1, "open", False)
+    # As it was before: fixed, said once
+    assert [(i["ref"], i["status"], i["times"]) for i in await log(client, include_closed=True)
+            if i["ref"] != made["ref"]] == [(pdf["ref"], "fixed", 1)]
+    assert await db.fetchval("select count(*) from notes") == 2
+    for ref in (pdf["ref"], made["ref"]):  # nothing left to split off
+        assert (await client.post(f"/api/friction/{ref}/split")).status_code == 409
+    assert (await client.post("/api/friction/abcdef/split")).status_code == 404
+    # The next one in those words counts for the closest
+    assert (await say(client, "can't export the cut list to CSV"))["item"]["ref"] == made["ref"]
 
 
 async def test_two_reports_at_once_make_one_item(client, apx):
@@ -132,8 +166,8 @@ async def test_two_reports_at_once_make_one_item(client, apx):
     ({"project": "ZZZ", "text": "x"}, 404), ({"project": "APX", "text": "  "}, 422),
     ({"project": "APX", "text": "x" * 1001}, 422), ({"project": "APX", "text": "a\u0000"}, 422),
     ({"project": "APX", "text": "x", "kind": "rage"}, 422),
-    ({"project": "APX", "text": "x", "again": "nope"}, 422),
-    ({"project": "APX", "text": "x", "again": "abcdef", "separate": True}, 422),
+    ({"text": "x", "again": "nope"}, 422), ({"text": "x"}, 422), ({"project": "APX"}, 422),
+    ({"project": "APX", "text": "x", "again": "abcdef"}, 422),
 ])
 async def test_a_bad_report_is_refused(client, apx, db, body, status):
     assert (await client.post("/api/friction", json=body)).status_code == status
@@ -262,6 +296,7 @@ async def test_open_findings_about_bugs_and_visitors_who_stop(client, apx, ggd, 
                   signals=["Source: sentry hal/ggd/12"])
     await finding(db, ggd, "plans down", "ux-improvement",
                   signals=["Source: posthog 77 plans 2026-12-29"])
+    await finding(db, ggd, "no plans at all", signals=["Source: posthog 77 plans 2026-12-29"])
     await finding(db, ggd, "bounce up", "ux-improvement",
                   signals=["Source: plausible ggd.com bounce 2026-12-29"])
     await finding(db, ggd, "Slow page", "performance")
@@ -273,7 +308,8 @@ async def test_open_findings_about_bugs_and_visitors_who_stop(client, apx, ggd, 
     items = await log(client)
     assert {(i["title"], i["kind"]) for i in items} == {
         ("Sentry: TypeError", "bug"), ("plans down", "adoption"), ("bounce up", "adoption"),
-        ("Slow page", "pain")}
+        ("no plans at all", "bug"), ("Slow page", "pain")}
+    assert await log(client, include_findings=False) == []
     assert items[0]["title"] == "Sentry: TypeError"  # the most severe first
     assert items[0]["times"] is None and items[0]["close_in"] == "findings"
     assert [i["title"] for i in await log(client, kind="pain")] == ["Slow page"]
@@ -377,15 +413,17 @@ async def test_marking_what_is_not_there(client, apx):
     assert (await client.patch(f"/api/friction/{ref}", json={"status": "gone"})).status_code == 422
 
 
-async def test_an_event_in_another_shape_is_no_mark(client, apx):
+@pytest.mark.parametrize("before", ["open", "ignored"])
+async def test_an_event_in_another_shape_is_no_mark(client, apx, before):
     ref = (await say(client, "slow"))["item"]["ref"]
+    await mark(client, ref, before)
     for payload in ({}, {"status": "fixed"}, {"status": "fixed", "source": "report", "key": "x"},
                     {"status": "fixed", "source": "report", "key": [1]},
                     {"status": "fixed", "source": "report", "key": ["another"]}):
         res = await client.post("/api/events", json={
             "kind": friction.MARKED, "source": "bot", "target": ref, "payload": payload})
         assert res.status_code == 201, res.text
-    assert [i["status"] for i in await log(client)] == ["open"]
+    assert [i["status"] for i in await log(client, include_closed=True)] == [before]
 
 
 # ── Which projects ────────────────────────────────────────────────
@@ -432,7 +470,7 @@ async def test_austin_logs_lists_and_marks(bot, apx, client, db):
     assert await db.fetchval("select source from notes") == "telegram"
     reply = await send(bot, "/friction APX the deploy takes long")
     assert reply == (f"Counted for {ref}, 2 times now: Deploys take too long\n"
-                     "Something else? Send it as /friction APX new: ...")
+                     f"Something else? /friction {ref} split")
     now = datetime.now(timezone.utc).astimezone(bot.local_zone())
     listed = await send(bot, "/friction")
     assert listed == (
@@ -442,25 +480,25 @@ async def test_austin_logs_lists_and_marks(bot, apx, client, db):
         "Mark one: /friction <ref> fixed (or ignored, open)")
     assert (await send(bot, "/friction APX")).startswith("Friction in APEX Control (1)")
     assert await send(bot, f"/friction {ref.upper()} fixed") == (
-        f"{ref} marked fixed: Deploys take too long. It comes back if it happens again")
+        f"{ref} marked fixed: Deploys take too long. It comes back if you say it again")
     assert (await send(bot, "/friction APX")).startswith("Friction in APEX Control: nothing.")
     assert await send(bot, f"/friction {ref} again waited ten minutes") == (
         f"Counted for {ref}, 1 time now: Deploys take too long")
     assert "Back after it was marked fixed" in await send(bot, "/friction")
     await send(bot, f"/friction {ref} again")
     assert (await log(client))[0]["times"] == 2
+    split = await send(bot, f"/friction {ref} split")
+    assert split.startswith("An item of its own now: Deploys take too long (") and ref not in split
 
 
-async def test_austin_kinds_and_new(bot, apx, client):
+async def test_austin_kinds(bot, apx, client):
     await send(bot, "/friction APX bug: the page is blank")
     await send(bot, "/friction APX User: sign-up is confusing")
     await send(bot, "/friction APX adoption: nobody finds the export")
-    await send(bot, "/friction APX new: bug: the page is blank")
     await send(bot, "/friction APX note: this colon stays")
     assert sorted((i["kind"], i["title"]) for i in await log(client)) == [
         ("adoption", "nobody finds the export"), ("annoyance", "note: this colon stays"),
-        ("bug", "the page is blank"), ("bug", "the page is blank"),
-        ("pain", "sign-up is confusing")]
+        ("bug", "the page is blank"), ("pain", "sign-up is confusing")]
 
 
 async def test_austin_says_what_is_wrong(bot, apx, client, db):
@@ -468,11 +506,13 @@ async def test_austin_says_what_is_wrong(bot, apx, client, db):
     ref = (await log(client))[0]["ref"][:6]
     assert "counted by itself" in await send(bot, f"/friction {ref} again")
     assert "Usage:" in await send(bot, f"/friction {ref}")
-    assert "Usage:" in await send(bot, f"/friction {ref} fixed now")
+    for wrong in ("fixed now", "split it", "maybe"):
+        assert "Usage:" in await send(bot, f"/friction {ref} {wrong}")
+    assert "counted by itself" in await send(bot, f"/friction {ref} split")
     assert "Usage:" in await send(bot, "/friction toolongkey x")
     assert "No project with the key ZZZ" in await send(bot, "/friction ZZZ slow")
     assert "No friction item ffffff" in await send(bot, "/friction ffffff fixed")
-    assert "No friction item ffffff" in await send(bot, "/friction ffffff again")
+    assert "No report of yours has the ref ffffff" in await send(bot, "/friction ffffff again")
     assert "Edited messages" in await send(bot, "/friction APX slow", edited=True)
     assert "Edited messages" in await send(bot, f"/friction {ref} fixed", edited=True)
     assert await db.fetchval("select count(*) from notes") == 0
@@ -482,6 +522,7 @@ async def test_austin_says_what_is_wrong(bot, apx, client, db):
     found = next(i for i in await log(client) if i["source"] == "finding")
     assert f"/recommend {issue.hex[:6]} done" in await send(
         bot, f"/friction {found['ref'][:6]} fixed")
+    assert (await send(bot, f"/friction {ref} fixed")).endswith("It comes back if it keeps happening")
 
 
 def test_plain_words_for_friction():

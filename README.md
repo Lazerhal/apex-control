@@ -422,8 +422,8 @@ users (`pain`), bugs, what annoys you (`annoyance`), and what keeps people from 
 - what you log: `/friction APX deploys take too long`, or the line on the Findings page. Start the
   text with `bug:`, `user:` or `adoption:` for another kind than annoyance. Said again in similar
   words, it counts for the same item, and from the third time it is high. Only words are compared,
-  so Austin says which item it counted for: `/friction APX new: ...` makes it one of its own, and
-  `/friction ref again` counts a report once more however you would word it;
+  so Austin says which item it counted for: `/friction ref split` takes the last one out again, as
+  an item of its own, and `/friction ref again` counts a report once more however you word it;
 - errors that repeat on the event bus (3 times or more: a scheduled job, Forge, Scout, voice
   memos), types of approval request you turn down or correct (twice or more), and machine alerts
   that keep starting (3 times or more), each in the last 30 days;
@@ -431,8 +431,8 @@ users (`pain`), bugs, what annoys you (`annoyance`), and what keeps people from 
   and the open known issues in each project's documents.
 
 `/friction` lists it, worst first; `/friction KEY` is one project's. `/friction ref fixed` closes
-an item, and it comes back if it happens again after that; `ignored` keeps it away; `open` takes
-either back. A finding or a known issue is closed where it lives (`/recommend`, or
+an item. It comes back if you say it again, or, for what APEX counts by itself, once it repeats as
+often again after that. `ignored` keeps it away; `open` takes either back. A finding or a known issue is closed where it lives (`/recommend`, or
 `docs/known-issues.md`). A parked project's items are left out unless you ask for that project.
 
 There is no table for it and no setting: a report is a note on the project with the tag

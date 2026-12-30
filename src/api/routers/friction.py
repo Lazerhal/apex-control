@@ -35,14 +35,17 @@ async def list_friction(
     kind: FrictionKind | None = None,
     include_closed: bool = False,
     include_parked: bool = False,
+    include_findings: bool = True,
     limit: int = Query(200, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
     """What keeps getting in the way, worst first. Open items only, unless `include_closed`.
 
     `days` is how far back repeated errors, refusals and alerts are counted. A parked project's
-    items are left out, unless `include_parked` is set or `project` names it."""
-    items = await friction.friction_log(db, days, project, kind, include_closed, include_parked)
+    items are left out, unless `include_parked` is set or `project` names it. The Findings page
+    lists the findings itself, so it asks for the rest (`include_findings=false`)."""
+    items = await friction.friction_log(db, days, project, kind, include_closed, include_parked,
+                                        include_findings)
     return FrictionLog(days=days, items=[_item(i) for i in items[:limit]],
                        more=max(0, len(items) - limit))
 
@@ -53,7 +56,7 @@ async def report_friction(data: FrictionReport, db: AsyncSession = Depends(get_d
     that one, and opens it again if it was closed."""
     try:
         item, counted, note = await friction.report(
-            db, data.project, data.text, data.kind, data.source, data.again, data.separate)
+            db, data.project, data.text, data.kind, data.source, data.again)
     except friction.FrictionError as e:
         raise HTTPException(status_code=e.status, detail=str(e)) from None
     answer = FrictionReported(item=_item(item), counted=counted, note_id=note.id)
@@ -61,6 +64,16 @@ async def report_friction(data: FrictionReport, db: AsyncSession = Depends(get_d
                project_id=note.project_id,
                payload={"note_id": str(note.id), "kind": item.kind, "times": item.times})
     return answer
+
+
+@router.post("/{ref}/split", response_model=FrictionItem)
+async def split_friction(ref: Annotated[str, Path(pattern=REF_PATTERN)],
+                         db: AsyncSession = Depends(get_db)):
+    """Undoes a wrong guess: the last thing counted for this report becomes an item of its own."""
+    try:
+        return _item(await friction.split(db, ref))
+    except friction.FrictionError as e:
+        raise HTTPException(status_code=e.status, detail=str(e)) from None
 
 
 @router.patch("/{ref}", response_model=FrictionItem)

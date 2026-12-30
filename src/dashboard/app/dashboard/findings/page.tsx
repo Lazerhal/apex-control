@@ -330,7 +330,7 @@ export default function FindingsPage() {
         </div>
       )}
 
-      <FrictionSection projects={projects} project={projectKey} />
+      <FrictionSection projects={projects} project={projectKey} label={project} />
     </div>
   );
 }

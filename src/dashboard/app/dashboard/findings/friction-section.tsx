@@ -8,6 +8,7 @@ import {
   type FrictionLog,
   KINDS,
   closeHint,
+  filterFriction,
   frictionActions,
   frictionCount,
   frictionError,
@@ -17,7 +18,6 @@ import {
   frictionProject,
   kindLabel,
   loggedMessage,
-  sectionItems,
 } from '@/lib/friction';
 
 const button: CSSProperties = {
@@ -39,13 +39,17 @@ function failure(what: string, e: unknown): string {
 }
 
 // Oracle's friction log (src/friction.py): what keeps getting in the way, and a line to add to it.
-// project: the key the page is filtered by, or null for every project
-export default function FrictionSection({ projects, project }: { projects: ProjectChoice[] | null; project: string | null }) {
-  const [log, setLog] = useState<FrictionLog | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  // What the last button or the form did, good or bad
-  const [said, setSaid] = useState<{ ok: boolean; text: string } | null>(null);
+// label: the project the page is filtered by, or all; project: its key, null when it has none
+export default function FrictionSection({ projects, project, label }: { projects: ProjectChoice[] | null; project: string | null; label: string }) {
   const [showClosed, setShowClosed] = useState(false);
+  const path = frictionPath({ includeClosed: showClosed, project });
+  // The last answer, and what was asked for: one for other filters is never shown under these
+  const [loaded, setLoaded] = useState<{ path: string; log: FrictionLog | null } | null>(null);
+  const log = loaded?.path === path ? loaded.log : null;
+  const loadFailed = loaded?.path === path && !loaded.log;
+  // What the last button or the form did, good or bad. split: the item a report was counted for,
+  // by its words alone, so it may be the wrong one
+  const [said, setSaid] = useState<{ ok: boolean; text: string; split?: string } | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -57,59 +61,65 @@ export default function FrictionSection({ projects, project }: { projects: Proje
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
-    return apiFetch(frictionPath({ includeClosed: showClosed, project })).then(
+    return apiFetch(path).then(
       (data: FrictionLog) => {
-        if (id !== latestLoad.current) return;
-        setLog(data);
-        setLoadError(null);
+        if (id === latestLoad.current) setLoaded({ path, log: data });
       },
       (e: unknown) => {
-        if (id !== latestLoad.current) return;
         console.error(e);
-        setLoadError('Could not load the friction log.');
+        if (id === latestLoad.current) setLoaded({ path, log: null });
       },
     );
-  }, [showClosed, project]);
+  }, [path]);
 
   useEffect(() => { load(); }, [load]);
 
-  const mark = async (item: FrictionItem, status: string) => {
+  // The newest load, so a refresh after a change uses the filters as they are by then
+  const latestLoadFn = useRef(load);
+  useEffect(() => { latestLoadFn.current = load; }, [load]);
+
+  // One change at a time, then the list again, whether it worked or not
+  const change = async (what: string, call: () => Promise<{ ok: boolean; text: string; split?: string } | null>) => {
     setBusy(true);
     setSaid(null);
     try {
-      await apiFetch(`/api/friction/${item.ref}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+      setSaid(await call());
     } catch (e) {
-      setSaid({ ok: false, text: failure('mark it', e) });
+      setSaid({ ok: false, text: failure(what, e) });
     }
-    await load();
+    await latestLoadFn.current();
     setBusy(false);
   };
+
+  const mark = (item: FrictionItem, status: string) => change('mark it', async () => {
+    await apiFetch(`/api/friction/${item.ref}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+    return null;
+  });
+
+  const split = (ref: string) => change('split it off', async () => {
+    const made: FrictionItem = await apiFetch(`/api/friction/${ref}/split`, { method: 'POST' });
+    return { ok: true, text: `An item of its own now: ${made.title}` };
+  });
 
   const keys = (projects ?? []).filter(p => p.key).map(p => p.key as string);
   // The project the page is filtered by, unless another was picked here
   const chosen = picked || project || '';
 
-  const add = async () => {
+  const add = () => {
     const form = { project: chosen, text, kind };
     const problem = frictionFormError(form);
     if (problem) {
       setSaid({ ok: false, text: problem });
       return;
     }
-    setBusy(true);
-    setSaid(null);
-    try {
+    change('log it', async () => {
       const answer = await apiFetch('/api/friction', { method: 'POST', body: JSON.stringify(frictionPayload(form)) });
-      setSaid({ ok: true, text: loggedMessage(answer) });
       setText('');
-    } catch (e) {
-      setSaid({ ok: false, text: failure('log it', e) });
-    }
-    await load();
-    setBusy(false);
+      return { ok: true, text: loggedMessage(answer), split: answer.counted ? answer.item.ref : undefined };
+    });
   };
 
-  const items = sectionItems(log?.items ?? []);
+  const items = filterFriction(log?.items ?? [], label);
   const shown = showAll ? items : items.slice(0, FIRST_SHOWN);
 
   return (
@@ -153,15 +163,20 @@ export default function FrictionSection({ projects, project }: { projects: Proje
       {said && (
         <div role={said.ok ? 'status' : 'alert'} style={{ marginBottom: '12px', fontSize: '13px', color: said.ok ? 'var(--text-secondary)' : '#EF4444' }}>
           {said.text}
+          {said.split && (
+            <button disabled={busy} onClick={() => split(said.split as string)} style={{ ...button, marginLeft: '10px' }}>
+              That was something else
+            </button>
+          )}
         </div>
       )}
-      {loadError && (
+      {loadFailed && (
         <div role="alert" style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
-          {loadError}
+          Could not load the friction log.
         </div>
       )}
 
-      {!log ? (!loadError && <div style={muted}>Loading...</div>) : items.length === 0 ? (
+      {!log ? (!loadFailed &&<div style={muted}>Loading...</div>) : items.length === 0 ? (
         <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
           Nothing has kept getting in the way in the last {log.days} days.
         </div>
