@@ -97,6 +97,7 @@ export type Report = {
   intake: { ideas: number; findings: number; scout_reports: number; approvals_requested: number };
   machine: { alerts_started: number; critical_alerts: number; open_alerts: number };
   projects: ProjectHealth[];
+  parked: ReportProject[]; // left out of all the above but the money totals
 };
 
 // The same periods and levels as REPORT_PERIODS and HEALTH_LEVELS in src/api/schemas.py
@@ -145,8 +146,8 @@ export function headline(report: Report): string {
 // How many project rows the Money section lists
 export const SPEND_ROWS = 6;
 
-// Model spend not in the rows shown: projects past SPEND_ROWS and deleted projects, which the
-// total counts but the rows leave out. 0 when the rows add up to the total
+// Model spend not in the rows shown: projects past SPEND_ROWS, and parked and deleted projects,
+// which the total counts but the rows leave out. 0 when the rows add up to the total
 export function otherSpend(m: Report['money']): number {
   const shown = m.spend_by_project.slice(0, SPEND_ROWS).reduce((sum, s) => sum + s.cost_usd, 0);
   const rest = m.model_cost_usd - shown;

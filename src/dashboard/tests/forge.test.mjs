@@ -79,6 +79,13 @@ describe('statusGroup and canCancel', () => {
     assert.equal(forge.canCancel({ status: 'merged' }), false);
     assert.equal(forge.canCancel({ status: 'cancelled' }), false);
   });
+  test('offers hide only for a finished request that still shows', () => {
+    for (const s of forge.STATUS_ORDER) {
+      assert.equal(forge.canHide({ status: s, hidden_at: null }), forge.GROUP_STATUSES.finished.includes(s), s);
+      assert.equal(forge.canHide({ status: s, hidden_at: '2026-12-30T00:00:00Z' }), false, s);
+    }
+    assert.equal(forge.canHide({ status: 'paused', hidden_at: null }), false);
+  });
 });
 
 describe('safePrUrl', () => {
@@ -162,6 +169,12 @@ describe('counts and options', () => {
     ]);
     assert.deepEqual(counts, { total: 7, review: 1, merge: 1, active: 2, finished: 3, failed: 2 });
   });
+  test('never counts a hidden request, also while the page shows it', () => {
+    const counts = forge.countRequests([
+      { status: 'failed', hidden_at: '2026-12-30T00:00:00Z' }, { status: 'failed', hidden_at: null },
+    ]);
+    assert.deepEqual(counts, { total: 1, review: 0, merge: 0, active: 0, finished: 1, failed: 1 });
+  });
   test('lists each project key once, sorted', () => {
     assert.deepEqual(forge.projectOptions([{ project_key: 'GGD' }, { project_key: 'APX' }, { project_key: 'GGD' }]),
       ['APX', 'GGD']);
@@ -190,6 +203,17 @@ describe('queries and errors', () => {
   test('requestQuery sets the limit', () => {
     assert.equal(forge.requestQuery({ limit: 500 }), '?limit=500');
     assert.equal(forge.requestQuery({}), '');
+  });
+  test('requestQuery asks for hidden requests only when wanted', () => {
+    assert.equal(forge.requestQuery({ limit: 500, includeHidden: true }), '?include_hidden=true&limit=500');
+    assert.equal(forge.requestQuery({ includeHidden: false }), '');
+  });
+  test('hidePath uses the id, and hideError says what happened', () => {
+    assert.equal(forge.hidePath({ id: 'a/b' }, true), '/api/change-requests/a%2Fb/hide');
+    assert.equal(forge.hidePath({ id: 'x' }, false), '/api/change-requests/x/unhide');
+    assert.match(forge.hideError('APX-3', true, 409), /APX-3 is under way again/);
+    assert.match(forge.hideError('APX-3', true, 404), /no longer exists/);
+    assert.equal(forge.hideError('APX-3', false, null), 'Could not unhide APX-3.');
   });
   test('cancelQuery cancels only from the status shown', () => {
     assert.equal(forge.cancelQuery('review'), '?only_from=review');
