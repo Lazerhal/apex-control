@@ -175,6 +175,14 @@ export default function LedgerSection({ days, refresh, onSaved }: { days: number
 
   useEffect(() => { load(days); }, [load, days, refresh]);
 
+  // After a change here: the window shown by now, which can be another one than when it started
+  const shownDays = useRef(days);
+  useEffect(() => { shownDays.current = days; }, [days]);
+  const reload = async () => {
+    await load(shownDays.current);
+    onSaved?.();
+  };
+
   const startEdit = (vendor: LedgerVendor | null) => {
     if (!data) return;
     const form = vendor ? vendorFormOf(vendor, data) : emptyVendorForm();
@@ -238,8 +246,7 @@ export default function LedgerSection({ days, refresh, onSaved }: { days: number
       }
     }
     setSaving(false);
-    await load(days);
-    onSaved?.();
+    await reload();
   };
 
   const takeLedgersFigure = async (path: string) => {
@@ -252,8 +259,7 @@ export default function LedgerSection({ days, refresh, onSaved }: { days: number
       setActionError(saveError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));
     }
     setSettling(null);
-    await load(days);
-    onSaved?.();
+    await reload();
   };
 
   const remove = async (vendor: LedgerVendor) => {
@@ -266,8 +272,7 @@ export default function LedgerSection({ days, refresh, onSaved }: { days: number
       if (!(e instanceof ApiError && e.status === 404)) setActionError(`Could not remove "${vendor.name}".`);
     }
     if (editing === vendor.id) setEditing(null);
-    await load(days);
-    onSaved?.();
+    await reload();
   };
 
   if (loadError && !data) return <Empty>{loadError}</Empty>;
