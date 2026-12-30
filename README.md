@@ -685,13 +685,31 @@ case) is left as it is, with its projects, and running it again adds nothing.
 ```
 
 **One figure everywhere.** The Projects page, the dashboard, the Costs page's projects table,
-the reports and Telegram show each project's monthly total from its docs (the costs section).
-The `ledger-totals` job writes Ledger's figures there every hour (`src/ledger/totals.py`): the
-monthly fixed and variable costs (per-use vendors and paid model spend are variable), the
-monthly total and the annual estimate, for each live project whose register has nothing
-unknown. A project with a cost still unknown keeps its docs as they are until it is filled in.
-Only APEX's database changes, through Scribe's store, so the docs folder follows at the next
-scribe-sync.
+the reports and Telegram show each project's monthly total and revenue from its docs (the costs
+and metrics sections). The `ledger-totals` job writes Ledger's figures there every hour, and so
+does every change saved in the Costs page's Ledger section, right away (`src/ledger/totals.py`):
+
+- **Costs:** the monthly fixed and variable costs (per-use vendors and paid model spend are
+  variable), the monthly total and the annual estimate, for each live project whose register has
+  nothing unknown. A project with a cost still unknown keeps its docs as they are until it is
+  filled in. One whose last recorded cost goes away (its only vendor removed, its model spend out
+  of the window) goes to $0 once, so Ledger's old figure doesn't stay; a figure typed in after
+  that is left alone.
+- **Revenue:** the net income of the last 30 days, for each project Ledger has read US dollar
+  income of, once every Stripe or Gumroad account it came from has been read whole for those 30
+  days and in the last day. Any other project keeps the estimate in its docs.
+
+A vendor's own lines in the docs follow it too (`src/ledger/follow.py`). When its price, plan or
+shares change on the Costs page, each cost item and service of that vendor that had Ledger's old
+figure (the project's share, or the whole bill) takes the new one, and a service's tier that was
+the old plan becomes the new plan. A line with another figure is someone's own: it stays, and
+"To fill in" lists the difference with two buttons, one to change Ledger and one to use Ledger's
+figure in the docs (`POST /api/ledger/vendors/{id}/projects/{KEY}/docs`).
+
+Only APEX's database changes, through Scribe's store or its rows, so the docs folder follows at
+the next scribe-sync. Ledger's writers (these saves, the job and `fixes --apply`) take turns
+(`src/ledger/lock.py`), and lock what they compare first, so none of them writes over an edit
+made meanwhile.
 
 ```sh
 .venv/bin/python -m src.ledger totals --dry-run   # what it would change, saving nothing
@@ -712,7 +730,10 @@ found done or made, so a later run never redoes one that was changed back or tak
 (it lists it instead); the Anthropic API amount is the one fix a later run is for. The totals job also leaves alone a project with nothing in use recorded (no
 in-use vendor, docs cost or paid model spend), one with a key in `ANTHROPIC_COST_TARGETS`
 whose cost history isn't complete up to the last two days, since its missing days would count
-as $0, and one that uses the Anthropic API vendor with no key named at all.
+as $0, and one that uses the Anthropic API vendor with no key named at all. Until then the Costs
+page and `/costs` mark that project's paid model spend as not all read yet. The spend of a key
+that is up to date is counted over its last 30 (or 7, or 90) complete days, ending where its
+history does, so a report that is a day late doesn't lower the month.
 
 ## Claude Code tokens (Ledger)
 
@@ -1189,7 +1210,7 @@ own address: no proxy, no redirects followed, never in a log, an error or the pa
 | Supabase | The project's status (healthy, paused, coming up), Postgres version and region, and the health of db, auth, rest and storage | `SUPABASE_PROJECTS=DCL=ref`, `SUPABASE_ACCESS_TOKEN=sbp_...` | A scoped access token (Account, Access tokens): start from No access, give Project admin: Read on the one project, nothing else |
 | Search Console | Clicks, impressions, click rate and average position for the 7 days ending 3 days ago (Google's data lags), the change on the 7 days before, and the top 3 queries. Every 6 hours | `SEARCH_CONSOLE_SITES=GGD=sc-domain:example.com` (or `https://example.com/` for a URL-prefix property) | None: the Google login from `scripts/google_auth.py`, which now also asks for `webmasters.readonly`. Turn on the Google Search Console API in the Google Cloud project first, then run the script again |
 | GA4 | Users, sessions, page views and engagement rate for the last 7 full days (GA4's own "7daysAgo" to "yesterday", in the property's time zone), the change on the 7 days before, the top 3 pages by views and the top 3 channels by sessions. A week with no visits needs a look: the GA4 tag may have come off the site. Every 6 hours | `GA4_PROPERTIES=GGD=123456789`: the property ID, the number in GA4's Admin, Property details (not the `G-...` measurement ID) | None: the same Google login, which now also asks for `analytics.readonly`. Turn on the Google Analytics Data API in the Google Cloud project first, then run the script again. The Google account needs at least Viewer on the property. After adding `GA4_PROPERTIES` to `.env`, restart the API (`sudo systemctl restart apex-api`) before reading by hand: the scheduled job runs in the API and reads the settings when it starts, so until then it takes the GA4 row for one taken out of the settings and drops it |
-| Anthropic API | What the project's own API key (or workspace) cost on each of the last 30 full UTC days, per model, from Anthropic's Usage and Cost Analytics API (`GET /v1/organizations/analytics/cost`). The page shows the 30-day and 7-day cost, the top models and how far Anthropic's data is complete (it lands within 4 to 24 hours). Each read replaces those days in `api_spend_days`, only days Anthropic says are complete (a partial day is read again next time, and a 30-day piece that comes back empty with no completeness date leaves its stored days alone), and Ledger adds them to the project's paid model spend (Costs page and `/costs`). `api_spend_reads` keeps how far each target's history is complete: a read starts there, or 30 days back if that is earlier, so a gap left by an outage is filled. Until it has complete days, a read goes back to Jan 1, 2026 (Anthropic's first day; up to 365 days) in 30-day requests, so Ledger's longer windows have the history. Costs without a completeness date are refused rather than stored. The days stay while the target is named in `ANTHROPIC_COST_TARGETS`, even with the admin key taken out; they go with the target. List key IDs or workspaces, not both, or a key inside a listed workspace would count twice. Every 6 hours | `ANTHROPIC_COST_TARGETS=DCL=apikey_...` (the key's ID, shown with the key in the Claude Console's API keys list; never the key itself) or `DCL=wrkspc_...` for a whole workspace, `ANTHROPIC_ADMIN_KEY=sk-ant-admin...` | An Admin API key (Claude Console, Settings, Admin keys; only an organization's admins can make one, and an individual Console account has to set up an organization first). It can read and manage the whole organization, so it goes into Bitwarden first; APEX sends it only to that one cost address, with GET. Give it an expiry and rotate it |
+| Anthropic API | What the project's own API key (or workspace) cost on each of the last 30 full UTC days, per model, from Anthropic's Usage and Cost Analytics API (`GET /v1/organizations/analytics/cost`). The page shows the 30-day and 7-day cost, the top models and how far Anthropic's data is complete (it lands within 4 to 24 hours). Each read replaces those days in `api_spend_days`, only days Anthropic says are complete (a partial day is read again next time, and a 30-day piece that comes back empty with no completeness date leaves its stored days alone), and Ledger adds them to the project's paid model spend (Costs page and `/costs`). `api_spend_reads` keeps how far each target's history is complete: a read starts there, or 30 days back if that is earlier, so a gap left by an outage is filled. Until it has complete days, a read goes back to Jan 1, 2026 (Anthropic's first day; up to 365 days) in 30-day requests, so Ledger's longer windows have the history. Costs without a completeness date, a longer report with a page that has none, and an answer that doesn't say whether there is more are refused rather than stored. The feed needs a look when the first days it asked for aren't vouched for, since the history can't move past them. The days stay while the target is named in `ANTHROPIC_COST_TARGETS`, even with the admin key taken out; they go with the target. List key IDs or workspaces, not both, or a key inside a listed workspace would count twice. Every 6 hours | `ANTHROPIC_COST_TARGETS=DCL=apikey_...` (the key's ID, shown with the key in the Claude Console's API keys list; never the key itself) or `DCL=wrkspc_...` for a whole workspace, `ANTHROPIC_ADMIN_KEY=sk-ant-admin...` | An Admin API key (Claude Console, Settings, Admin keys; only an organization's admins can make one, and an individual Console account has to set up an organization first). It can read and manage the whole organization, so it goes into Bitwarden first; APEX sends it only to that one cost address, with GET. Give it an expiry and rotate it |
 
 Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
 project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not

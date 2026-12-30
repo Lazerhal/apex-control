@@ -443,6 +443,9 @@ async def test_totals_write_ledgers_figure_into_the_docs(client, db):
     await add_vendor(client, name="geargamedaily.com domain", category="domain",
                      billing="fixed-annual", amount_usd=12, projects=[{"project": "GGD"}])
     await add_vendor(client, name="Render", projects=[{"project": "OTH"}])  # no amount yet
+    # Each save wrote the figures already (tests/test_ledger_follow.py): back to the docs' old ones
+    await db.execute("update projects set monthly_cost_usd = 6.25, metadata = '{}' "
+                     "where key = 'GGD'")
 
     dry = await write_totals(dry_run=True)
     assert [c.key for c in dry.changed] == ["GGD"] and dry.unknown == ["OTH"]
@@ -699,6 +702,12 @@ async def test_a_cleared_anthropic_amount_isnt_set_again(client, db, anthropic_s
     assert again.changes == [] and any("Anthropic API's amount" in p for p in again.problems)
     assert await db.fetchval("select amount_usd from ledger_vendors where name = "
                              "'Anthropic API'") is None
+    # The same while the cost history is behind: changed back, not "waiting for the report"
+    await db.execute("update api_spend_reads set read_to = current_date - 20")
+    waiting = await fixes(apply=True)
+    assert waiting.changes == [] and waiting.notes == []
+    assert any("Anthropic API's amount" in p for p in waiting.problems)
+    assert not any("Anthropic API" in s for s in waiting.skipped if s.startswith("Ledger"))
 
 
 async def test_a_cancelled_anthropic_vendor_doesnt_hold_totals(client, db, anthropic_settings):
@@ -741,6 +750,51 @@ async def test_the_page_shows_only_days_the_read_replaced():
     assert read.spend_covers[-1] == (date(2026, 12, 27), date(2026, 12, 29))
     assert (date(2026, 11, 27), date(2026, 12, 27)) not in read.spend_replaces
     assert read.status == "last 2 days" and read.health == "warn"
+    # Two days aren't a week's spend: no fact says so
+    assert [f.label for f in read.facts if "7 days" in f.label] == []
+
+
+async def test_a_first_piece_nobody_vouched_for_asks_for_a_look():
+    """The stored history can't move past it, so the feed isn't good however recent the rest is."""
+    def handler(request):
+        start = request.url.params["starting_at"]
+        refreshed = ("2025-12-30T00:00:00Z" if start.startswith("2026-10-28")
+                     else "2026-12-29T16:00:00Z")
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": refreshed})
+    async with mock(handler) as client:
+        read = await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, date(2026, 10, 28))
+    assert read.spend_covers[0][0] == date(2026, 11, 27)
+    assert read.health == "warn" and "from 2026-10-28 to 2026-11-26" in read.note
+    assert run.complete_through(date(2026, 1, 1), date(2026, 10, 28), read.spend_covers,
+                                read.spend_start) == (date(2026, 1, 1), date(2026, 10, 28))
+
+
+@pytest.mark.parametrize("has_more", [None, "false", 0, "missing"])
+async def test_an_answer_that_doesnt_say_if_there_is_more_fails_the_read(has_more):
+    def handler(request):
+        answer = {"data": [cost_row("2026-12-27", "m", "100.0")], "has_more": has_more,
+                  "data_refreshed_at": "2026-12-29T16:00:00Z"}
+        if has_more == "missing":
+            del answer["has_more"]
+        return httpx.Response(200, json=answer)
+    async with mock(handler) as client:
+        with pytest.raises(IngestError, match="not readable"):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
+
+
+async def test_every_page_of_a_longer_report_needs_a_date():
+    """An empty last page with no date may be a report cut short: nothing is replaced."""
+    def handler(request):
+        if "page" not in request.url.params:
+            return httpx.Response(200, json={
+                "data": [cost_row("2026-12-27", "m", "100.0")], "has_more": True,
+                "next_page": "p2", "data_refreshed_at": "2026-12-29T16:00:00Z"})
+        return httpx.Response(200, json={"data": [], "has_more": False,
+                                         "data_refreshed_at": None})
+    async with mock(handler) as client:
+        with pytest.raises(IngestError, match="how complete"):
+            await anthropic_cost.read(client, ADMIN_KEY, KEY_ID, NOW, RECENT)
 
 
 async def test_the_earliest_completeness_date_across_pages_counts():
@@ -775,9 +829,9 @@ async def test_a_vendor_already_there_at_the_first_run_isnt_added_back(client, d
 async def test_totals_wait_for_complete_spend_history(client, db, anthropic_settings):
     from src.ledger.totals import write_totals
     dcl = await new_project(client, "DIY Cut List", "DCL", monthly_cost_usd=6)
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
     await add_vendor(client, name="diycutlist.com domain", category="domain",
                      billing="fixed-annual", amount_usd=12, projects=[{"project": "DCL"}])
-    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
     # Its key has no complete history yet: missing days would count as $0
     assert "DCL" in (await write_totals()).unknown
     pid = uuid.UUID(dcl["id"])
@@ -858,8 +912,47 @@ async def test_the_register_shows_spend_not_complete_as_unknown(client, db, anth
     anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
     (p,) = (await client.get("/api/ledger")).json()["projects"]
     assert p["unknown"] == 1
-    gaps = (await client.get("/api/ledger")).json()["gaps"]
-    assert any(g["field"] == "model_spend" for g in gaps)
+    body = (await client.get("/api/ledger")).json()
+    assert any(g["field"] == "model_spend" for g in body["gaps"])
+    assert body["totals"]["unknown"] == 1  # the register's own count has it too, once
+    # The Costs page marks what it shows as paid to models by the same rule
+    costs = (await client.get("/api/costs")).json()
+    assert costs["projects"][0]["model_paid_incomplete"] is True
+    assert costs["totals"]["model_paid_incomplete"] is True
+
+
+@pytest.mark.parametrize("read_to, expected", [
+    (date(2026, 12, 29), (date(2026, 11, 29), date(2026, 12, 29))),  # up to today: 30 whole days
+    (date(2026, 12, 27), (date(2026, 11, 27), date(2026, 12, 27))),  # two days late: still 30
+    (date(2026, 12, 26), (date(2026, 11, 29), None)),  # behind: what there is, marked unknown
+    (None, (date(2026, 11, 29), None)),
+])
+def test_spend_is_counted_over_whole_days_the_report_holds(read_to, expected):
+    from src.ledger import spend
+    target = (uuid.uuid4(), "anthropic", KEY_ID)
+    read = {} if read_to is None else {target: read_to}
+    assert spend.windows({target}, read, NOW, 30) == {target: expected}
+
+
+async def test_a_late_report_doesnt_lower_the_months_spend(client, db, anthropic_settings):
+    """$1 a day, read up to two days ago: a month is $30, not $28 for the 28 days read."""
+    dcl = await new_project(client, "DIY Cut List", "DCL")
+    anthropic_settings(anthropic_cost_targets=f"DCL={KEY_ID}", anthropic_admin_key=ADMIN_KEY)
+    pid, today = uuid.UUID(dcl["id"]), datetime.now(timezone.utc).date()
+    await db.execute("insert into api_spend_reads (project_id, source, target, read_from, "
+                     "read_to, read_at) values ($1, 'anthropic', $2, '2026-01-01', $3, now())",
+                     pid, KEY_ID, today - timedelta(days=2))
+    await db.executemany(
+        "insert into api_spend_days (id, project_id, source, target, day, model, amount_usd, "
+        "requests, read_at) values (gen_random_uuid(), $1, 'anthropic', $2, $3, 'm', 1, 1, now())",
+        [(pid, KEY_ID, today - timedelta(days=n)) for n in range(3, 60)])
+    (p,) = (await client.get("/api/ledger")).json()["projects"]
+    assert p["unknown"] == 0 and p["model_paid_usd"] == 30 and p["total_monthly_usd"] == 30
+    costs = (await client.get("/api/costs")).json()
+    assert costs["projects"][0]["model_paid_usd"] == 30
+    assert costs["projects"][0]["model_paid_incomplete"] is False
+    week = (await client.get("/api/ledger?days=7")).json()["projects"][0]
+    assert week["model_paid_usd"] == 7 and week["total_monthly_usd"] == 30
 
 
 def test_a_zero_cost_item_counts_as_recorded():

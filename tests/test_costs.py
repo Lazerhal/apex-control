@@ -62,8 +62,8 @@ async def test_empty(client):
     assert body["income_sources"] == []
     assert body["totals"] == {
         "projects_monthly_usd": 0, "items_monthly_usd": 0, "revenue_monthly_usd": 0,
-        "model_paid_usd": 0, "model_plan_usd": 0, "shared_model_paid_usd": 0,
-        "income": NO_INCOME, "shared_income": NO_INCOME}
+        "model_paid_usd": 0, "model_paid_incomplete": False, "model_plan_usd": 0,
+        "shared_model_paid_usd": 0, "income": NO_INCOME, "shared_income": NO_INCOME}
 
 
 async def test_cost_items_by_kind_with_a_monthly_figure(client, db):
