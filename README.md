@@ -22,6 +22,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
 - `src/scout/` — Scout: web research with sources
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
+- `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -118,6 +119,78 @@ key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A pa
 project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
 findings of type `reuse-suggestion`. Oracle's registry work (Stage 5) seeds and checks the
 registry and writes those suggestions; until then the page starts empty.
+
+## Semantic search
+
+`src/semantic/` finds what APEX holds about every project by meaning: "checkout breaks on phones"
+finds a finding called "Cart button does nothing on iOS". It covers projects, registry entries,
+findings, ideas, tasks, notes, decisions, known issues, risks and Scout reports of every live project
+(not private Scout reports, handoffs or Scribe's files; `sources.py` says why). It is the ground
+for Oracle's registry work, cross-project suggestions and finding de-duplication, which come later.
+
+- **The model** is `qwen3-embedding:0.6b` in Ollama, `embed` in LiteLLM. It turns a text into 1,024
+  numbers, on this PC's GPU only, through the GPU broker: a search goes ahead of batch work, and the
+  index is batch work. Each call is in `model_runs` (`semantic.search`, `semantic.index`), without its
+  text.
+- **The index** is the table `semantic_chunks`. The `semantic-index` job brings it up to date every
+  hour and sends the model only what is new or changed. A `/gpu` hold stops it; the next run goes on.
+  The table can always be made again, so nothing is lost with it.
+- **The search** is done by pgvector in APEX's Postgres. It compares every vector, so it always finds
+  the true closest ones; 5,000 pieces take about 50 ms.
+
+`POST /api/search` with `{"query": "...", "kinds": ["finding"], "project": "GGD", "limit": 10}` (only
+`query` is needed) gives the closest items with a score, 1 being the same meaning. The closest come
+back even when none really fits. By hand:
+
+    .venv/bin/python -m src.semantic check             # what is set up and what is missing
+    .venv/bin/python -m src.semantic index             # what the hourly job does, now
+    .venv/bin/python -m src.semantic search "checkout breaks on phones" --kind finding
+
+`SEMANTIC_SEARCH=false` in `.env` turns it off.
+
+### Setting it up (once)
+
+Until step 3 the job is skipped and a search says what is missing. Nothing else in APEX needs any of
+this, and the migration runs without it.
+
+1. Get the model (about 640 MB): `ollama pull qwen3-embedding:0.6b`
+2. After the deploy, let LiteLLM and APEX's key know it:
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && docker compose restart litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+   ```
+
+   It says `apex: ready` and `hermes: ready`.
+3. Give APEX's Postgres pgvector. The database stays where it is; only the image changes, to the
+   official one with pgvector for the same Postgres version. That image sorts text in another way than
+   the `alpine` one, so **every index has to be rebuilt before APEX writes again** (step d), or rows
+   can seem to be missing and doubles can slip in. APEX is down for a few minutes.
+
+   a. Make a backup and stop everything that writes (the supervisor too, or it may start them again):
+
+      ```sh
+      sudo systemctl start apex-backup && sudo systemctl stop apex-supervisor.timer apex-bot apex-forge-worker apex-api
+      ```
+
+   b. In Coolify, open APEX's Postgres. Its image is probably `postgres:16-alpine`: change it to
+      `pgvector/pgvector:pg16`. With another number there, use that number (`postgres:17-alpine`:
+      `pgvector/pgvector:pg17`), never a higher one: the data only opens in its own version.
+   c. Save, restart the database there and wait until it is healthy.
+   d. Rebuild the indexes, then check every one of them (`APEX_DB_CONTAINER` as in
+      `infra/backup/settings.env.example`). It must end with a count, not with an error:
+
+      ```sh
+      DB=lbkx3r75w3gyostpl87xq2yc; docker exec "$DB" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE" -c "CREATE EXTENSION IF NOT EXISTS amcheck" -c "SELECT count(bt_index_check(c.oid)) AS indexes_ok FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = '"'btree'"' AND c.relkind = '"'i'"' AND c.relpersistence = '"'p'"'" -c "DROP EXTENSION amcheck"'
+      ```
+
+   e. Start APEX again: `sudo systemctl start apex-api apex-bot apex-forge-worker apex-supervisor.timer`
+
+   To go back, do the same with the old image, step d included, after
+   `DROP EXTENSION IF EXISTS vector` in the database.
+4. `.venv/bin/python -m src.semantic index`, then `check`: the model and pgvector say `ok`.
+
+A backup made from then on needs this image to restore without an error about `vector`. On another
+Postgres everything but the search is still restored.
 
 ## Reports page
 
@@ -502,13 +575,16 @@ after the last one), with the measurements behind them.
 ### GPU broker
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
-waits for its turn there: the `local` model (Scout, local reviews, the overnight batch) and Hermes.
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), Hermes and
+semantic search.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
-  local model) go ahead of the overnight batch and the local reviews. Batch work never takes the
-  last of Ollama's two slots, so a question from Hunter never waits behind it.
-- **One model at a time.** Jobs for the loaded model share its two slots. A job for the other model
-  (qwen3:14b for `local`, gpt-oss:20b for Hermes) waits until the GPU is clear.
+  local model) and a semantic search go ahead of the overnight batch, the local reviews and the
+  semantic index. Batch work never takes the last of Ollama's two slots, so a question from Hunter
+  never waits behind it.
+- **One model at a time.** Jobs for the loaded model share its two slots. A job for another model
+  (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-embedding:0.6b for semantic search) waits
+  until the GPU is clear.
 - **Memory first.** Before a model is loaded, the broker reads the card's free memory with
   `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
   and waits until the model fits. Without `nvidia-smi` that check is left out.

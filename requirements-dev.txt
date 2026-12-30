@@ -1,5 +1,5 @@
 # Everything needed to run the tests: the app's own dependencies plus the test tools.
-# Postgres itself comes from Docker (postgres:16-alpine), not from pip.
+# Postgres itself comes from Docker (pgvector/pgvector:pg16: Postgres 16 with pgvector), not from pip.
 -r requirements.txt
 pytest==9.1.1
 pytest-asyncio==1.4.0
