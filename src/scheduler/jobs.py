@@ -64,6 +64,11 @@ async def context_packs() -> str | None:
     return None if await pack_all() else SKIPPED
 
 
+async def prompt_archive() -> None:
+    from src.scribe.prompt_archive import run_job
+    await run_job()
+
+
 async def night_batch() -> None:
     from src.night_batch import run_night_batch
     await run_night_batch()
@@ -174,6 +179,13 @@ JOBS = (
         # (REPOMIX_TIMEOUT_SECONDS): over before the overnight batch
         trigger=lambda tz: CronTrigger(hour=23, minute=55, timezone=tz),
         run=context_packs, timeout_seconds=45 * 60, module="scribe"),
+    JobSpec(
+        id="prompt-archive", name="Prompt archive",
+        description="Archives each merged Forge request: what was asked, what the builder said it "
+                    "did (read from its PR), and which model it took. No model is asked.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # At most 15 gh calls (READ_LIMIT), 30 s each
+        run=prompt_archive, timeout_seconds=600, grace_seconds=30 * 60, module="scribe", quiet=True),
     JobSpec(
         id="night-batch", name="Overnight batch",
         description="Local reviews of open PRs and drafts of missing documents, on the local model. "
