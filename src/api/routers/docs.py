@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.schemas import DocsResponse
 from src.db.models import DocSyncState, Project
 from src.db.session import get_db
+from src.scribe import doc_memory
 from src.scribe.schema import load
 from src.scribe.store import Store, zone
 from src.scribe.sync import folder_of, sync_project
@@ -30,7 +31,9 @@ async def _state(db: AsyncSession, project_id: uuid.UUID) -> dict:
         "score": report.score, "accepted": report.accepted,
         "missing": [{"section": load()[name].title, "fields": [
             load()[name].fields[f].title for f in fields]} for name, fields in report.missing.items()],
-        "problems": [{"severity": p.severity, "text": str(p)} for p in report.problems],
+        "problems": [{"severity": p.severity, "text": str(p)} for p in report.problems] + [
+            {"severity": "warning", "text": f"{path}: behind the code: {'; '.join(why)}"}
+            for path, why in doc_memory.behind(doc_memory.of(project), project.stage).items()],
         # Without files nothing is in sync: a new project, or one whose folder gets its new key's name
         "sync_status": state.sync_status if state and folder.is_dir() else "db_ahead",
         "sync_details": (state.conflict_details or "").splitlines() if state else [],

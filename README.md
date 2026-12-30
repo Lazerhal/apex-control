@@ -835,6 +835,39 @@ wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/d
 what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
 is only written, never read.
 
+### Documents behind the code
+
+The `doc-freshness` job (`src/scribe/freshness.py`) looks every hour, for each project in development
+or live, whether its code changed and its documents didn't. By hand:
+
+    .venv/bin/python -m src.scribe.freshness          # every active project, saves nothing
+    .venv/bin/python -m src.scribe.freshness GGD      # one
+    .venv/bin/python -m src.scribe.freshness --save   # what the job does, now
+
+Each document is compared with what the main branch did since that document last changed:
+
+| Document | Behind when |
+| --- | --- |
+| Environment variables | the code or a committed `.env.example` reads a name that isn't listed, or no longer reads one that is |
+| Tech stack (with how to run and deploy) | a dependency came, or one it names went; another Node or Python; changed start scripts, Docker or hosting files |
+| Integrations | a known service (`KNOWN_SERVICES`) came into the code, or one it names left it |
+| What works | 10 or more changes on the main branch, the newest 14 days or more after the document's |
+
+Only what changed since then counts, so a name that was always left out is not reported. The code is
+looked at as it was a day ago: a session has that day to write its documents. It is read with git
+from the checkout in `local_path`, without fetching, and never from the working folder; from a
+`.env.example` only the names before the `=` are taken. No model is involved. A project without a
+checkout has only GitHub's newest commit to go by (the GitHub ingestor's): 14 days after the
+documents' last change counts as behind.
+
+It shows in three places: "its docs are out of date" on the Reports page, a warning in
+`GET /api/projects/{id}/docs` and `/missing`, and one `doc-fix` finding for the project. Change the
+documents and the first two clear at the next sync, and the finding is marked quiet within the hour. If the
+documents are right as they are, mark the finding done or rejected: the next check starts from the
+code this one saw. The first time, a document counts as last changed when APEX last read it in or
+imported it, or else from now on. All of this is kept in the project's metadata (`doc_freshness`),
+and the documents themselves are never changed by it. The event `docs.stale` names the files.
+
 ### Documents kept in a project's repo
 
 A project's repo can keep its own copy of the documents (`APEX.md` and the same `docs/` files, in
