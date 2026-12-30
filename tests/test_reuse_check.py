@@ -88,7 +88,7 @@ async def page(client):
     return {a["id"]: a for a in body["assets"]}, body["checks"]
 
 
-async def kept(db, key="DCL"):
+async def kept(db, key="SHP"):
     return json.loads(await db.fetchval("select metadata->'reuse' from projects where key = $1", key))
 
 
@@ -210,8 +210,8 @@ async def test_without_apex_itself_the_entries_have_no_path(client, db):
 
 
 async def test_looking_saves_nothing(client, db, repo, capsys):
-    await new_project(client, db, "DCL", repo.folder)
-    assert await check._main("dcl", save=False) == 0
+    await new_project(client, db, "SHP", repo.folder)
+    assert await check._main("shp", save=False) == 0
     said = capsys.readouterr().out
     assert "Sign-in and sessions: server/auth.js" in said and "Interface components: web/components" in said
     assert await page(client) == ({}, [])
@@ -222,26 +222,26 @@ async def test_looking_saves_nothing(client, db, repo, capsys):
 # ── Finding the patterns ──────────────────────────────────────────
 
 async def test_finds_where_a_project_has_each(client, db, repo):
-    await new_project(client, db, "DCL", repo.folder, github_repo="https://github.com/o/shop")
+    await new_project(client, db, "SHP", repo.folder, github_repo="https://github.com/o/shop")
     await check.check_all(save=True, today=TODAY)
     entries, checks = await page(client)
     # Only committed code of its own: no test, no package, no document, no uncommitted file, and
     # nothing from a folder that may hold secrets
-    assert places(entries[AUTH]) == {"DCL": ["server/auth.js"]}
+    assert places(entries[AUTH]) == {"SHP": ["server/auth.js"]}
     assert entries[AUTH]["found_in"][0]["places"][0]["url"] == (
         "https://github.com/o/shop/blob/main/server/auth.js")
-    assert places(entries[str(BY_SLUG["billing"].id)]) == {"DCL": ["server/pay.js"]}
-    assert places(entries[str(BY_SLUG["components"].id)]) == {"DCL": ["web/components", "web/components/ui"]}
-    assert places(entries[str(BY_SLUG["deploy"].id)]) == {"DCL": ["render.yaml"]}
+    assert places(entries[str(BY_SLUG["billing"].id)]) == {"SHP": ["server/pay.js"]}
+    assert places(entries[str(BY_SLUG["components"].id)]) == {"SHP": ["web/components", "web/components/ui"]}
+    assert places(entries[str(BY_SLUG["deploy"].id)]) == {"SHP": ["render.yaml"]}
     assert places(entries[str(BY_SLUG["telegram"].id)]) == {}
-    assert [(c["project"]["key"], c["checked"], c["refused"]) for c in checks] == [("DCL", "2026-12-30", None)]
+    assert [(c["project"]["key"], c["checked"], c["refused"]) for c in checks] == [("SHP", "2026-12-30", None)]
 
 
 async def test_the_plainest_places_first_and_the_rest_counted(client, db, tmp_path):
     repo = Repo(tmp_path / "many")
     repo.commit({f"src/deep/{n}/login.js": "x\n" for n in "abcd"} | {
         "z/auth.js": LOGIN + "bcrypt.hash(p)\n", "auth.js": "x\n"})
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     found = (await kept(db))["found"]["auth"]
     # The others have only their name to go by
@@ -251,13 +251,13 @@ async def test_the_plainest_places_first_and_the_rest_counted(client, db, tmp_pa
 async def test_the_patterns_themselves_are_no_place(client, db, tmp_path):
     repo = Repo(tmp_path / "apex")
     repo.commit({"src/reuse/patterns.py": (ROOT / "src/reuse/patterns.py").read_text()})
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     assert (await kept(db))["found"] == {}
 
 
 async def test_the_same_code_is_not_read_again(client, db, repo, monkeypatch):
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     read, real = [], check.look_for
 
@@ -279,16 +279,16 @@ async def test_the_same_code_is_not_read_again(client, db, repo, monkeypatch):
 async def test_the_branch_as_github_has_it(client, db, repo):
     git(repo.folder, "update-ref", "refs/remotes/origin/main", "HEAD")
     repo.commit({"server/session.js": LOGIN + "bcrypt.hash(p)\n"})  # not pushed
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     assert (await kept(db))["found"]["auth"]["places"] == ["server/auth.js"]
 
 
 async def test_a_parked_project_counts_and_a_deleted_one_does_not(client, db, repo):
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await db.execute("update projects set stage = 'parked'")
     await check.check_all(save=True, today=TODAY)
-    assert places((await page(client))[0][AUTH]) == {"DCL": ["server/auth.js"]}
+    assert places((await page(client))[0][AUTH]) == {"SHP": ["server/auth.js"]}
     await db.execute("update projects set deleted_at = now()")
     entries, checks = await page(client)
     assert entries[AUTH]["found_in"] == [] and checks == []
@@ -299,13 +299,13 @@ async def test_a_parked_project_counts_and_a_deleted_one_does_not(client, db, re
 
 async def add(client, **body):
     res = await client.post("/api/reuse", json={"name": "x", "type": "code", "description": "d",
-                                                "source_project": "DCL", **body})
+                                                "source_project": "SHP", **body})
     assert res.status_code == 201, res.text
     return res.json()["id"]
 
 
 async def test_checks_what_the_entries_point_to(client, db, repo):
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     file = await add(client, repo_path="./server/auth.js")
     folder = await add(client, repo_path="web/components/")
     later = await add(client, repo_path="server/pay.js", last_validated="2027-01-15")
@@ -336,8 +336,8 @@ async def test_checks_what_the_entries_point_to(client, db, repo):
 
 
 async def test_pointing_an_entry_elsewhere_clears_when_it_was_checked(client, db, repo):
-    await new_project(client, db, "DCL", repo.folder)
-    await new_project(client, db, "GGD")
+    await new_project(client, db, "SHP", repo.folder)
+    await new_project(client, db, "TOY")
     entry = await add(client, repo_path="server/auth.js")
     await check.check_all(save=True, today=TODAY)
 
@@ -345,27 +345,27 @@ async def test_pointing_an_entry_elsewhere_clears_when_it_was_checked(client, db
         res = await client.patch(f"/api/reuse/{entry}", json=fields)
         assert res.status_code == 200, res.text
         return res.json()["last_validated"]
-    assert await change(name="Login", repo_path="server/auth.js", source_project="DCL") == "2026-12-30"
+    assert await change(name="Login", repo_path="server/auth.js", source_project="SHP") == "2026-12-30"
     assert await change(repo_path="server/auht.js") is None
     assert await change(repo_path="server/pay.js", last_validated="2026-12-29") == "2026-12-29"
-    assert await change(source_project="GGD") is None
+    assert await change(source_project="TOY") is None
 
 
 # ── When something is not as it should be ─────────────────────────
 
 async def test_a_project_that_cannot_be_looked_at_keeps_what_was_found(client, db, repo):
-    await new_project(client, db, "DCL", repo.folder)
-    await new_project(client, db, "GGD")
+    await new_project(client, db, "SHP", repo.folder)
+    await new_project(client, db, "TOY")
     await check.check_all(save=True, today=TODAY)
-    await db.execute("update projects set primary_branch = 'trunk' where key = 'DCL'")
+    await db.execute("update projects set primary_branch = 'trunk' where key = 'SHP'")
     await check.run_job()
     entries, checks = await page(client)
-    assert places(entries[AUTH]) == {"DCL": ["server/auth.js"]}
+    assert places(entries[AUTH]) == {"SHP": ["server/auth.js"]}
     assert [(c["project"]["key"], c["checked"], c["refused"]) for c in checks] == [
-        ("DCL", "2026-12-30", "its checkout has no branch trunk"),
-        ("GGD", None, "it has no checkout on this PC")]
+        ("SHP", "2026-12-30", "its checkout has no branch trunk"),
+        ("TOY", None, "it has no checkout on this PC")]
     # And is looked at again as soon as it can be
-    await db.execute("update projects set primary_branch = 'main' where key = 'DCL'")
+    await db.execute("update projects set primary_branch = 'main' where key = 'SHP'")
     await check.check_all(save=True, today=TODAY)
     assert (await page(client))[1][0]["refused"] is None
 
@@ -375,34 +375,34 @@ async def test_one_that_fails_does_not_stop_the_others(client, db, repo, tmp_pat
     broken.commit({"auth.js": LOGIN})
     shutil.rmtree(broken.folder / ".git" / "objects")
     (broken.folder / ".git" / "objects").mkdir()
-    await new_project(client, db, "GGD", broken.folder)
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "TOY", broken.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     assert (await kept(db))["found"]["auth"]["places"] == ["server/auth.js"]
     assert [(c["project"]["key"], bool(c["refused"])) for c in (await page(client))[1]] == [
-        ("DCL", False), ("GGD", True)]
+        ("SHP", False), ("TOY", True)]
 
 
 async def test_a_project_git_cannot_read_fails_the_job_and_is_named_on_the_page(
         client, db, repo, monkeypatch):
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     entry = await add(client, repo_path="server/auth.js")
 
     async def fails(folder, commit):
         raise check.GitFailed("no answer in time")
     monkeypatch.setattr(check, "tree", fails)
-    with pytest.raises(RuntimeError, match="DCL: no answer in time"):
+    with pytest.raises(RuntimeError, match="SHP: no answer in time"):
         await check.run_job()
     entries, checks = await page(client)
     assert [(c["checked"], c["refused"]) for c in checks] == [("2026-12-30", "git: no answer in time")]
-    assert places(entries[AUTH]) == {"DCL": ["server/auth.js"]}
+    assert places(entries[AUTH]) == {"SHP": ["server/auth.js"]}
     # Nothing is known of an entry that couldn't be checked
     assert entries[entry]["last_validated"] is None and entries[entry]["path_missing"] is False
 
 
 async def test_what_others_keep_with_the_project_stays(client, db, repo):
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await db.execute("""update projects set metadata = '{"docs": {"a": 1}}'""")
     changed = await db.fetchval("select updated_at from projects")
     await check.check_all(save=True, today=TODAY)
@@ -420,13 +420,13 @@ async def test_what_others_keep_with_the_project_stays(client, db, repo):
     '{"found": {"auth": {"places": "x"}, "billing": 1, "deploy": {"places": [1], "more": "z"}}, "checked": "soon"}',
 ], ids=["text", "list", "wrong", "wronger"])
 async def test_a_value_changed_by_hand_does_not_stop_the_page(client, db, repo, value):
-    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "SHP", repo.folder)
     await check.check_all(save=True, today=TODAY)
     await db.execute(f"update projects set metadata = '{json.dumps({'reuse': json.loads(value)})}'")
     entries, checks = await page(client)
     assert checks == [] and all(e["found_in"] == [] for e in entries.values())
     await check.check_all(save=True, today=TODAY)
-    assert places((await page(client))[0][AUTH]) == {"DCL": ["server/auth.js"]}
+    assert places((await page(client))[0][AUTH]) == {"SHP": ["server/auth.js"]}
 
 
 def test_the_job_is_scheduled():
