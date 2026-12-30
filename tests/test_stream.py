@@ -218,7 +218,7 @@ async def test_load_timeout_ends_stream(server, auth, db, monkeypatch, caplog):
     assert await no_listeners(db)
 
 
-async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch):
+async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch, caplog):
     from src.db.session import engine
     monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.2)
     for _ in range(35):  # more than pool_size + max_overflow
@@ -229,6 +229,8 @@ async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch):
     monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 5)
     assert await stream_module._load_event_json(str(uuid.uuid4())) is None
     assert await wait_until(lambda: engine.pool.checkedout() == 0)
+    # A close that is itself cut off loses a place in the pool now and then
+    assert "Exception terminating connection" not in caplog.text
 
 
 # ── Bounded queue ─────────────────────────────────────────────────

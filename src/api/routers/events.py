@@ -28,8 +28,10 @@ LISTEN_DSN = db_url.replace("postgresql+asyncpg://", "postgresql://")
 async def _load_event_json(event_id: str) -> str | None:
     """JSON for one event, or None if it no longer exists. Raises if it cannot be loaded."""
     # Shielded so a client disconnect cannot interrupt a pooled connection mid-query
-    with anyio.fail_after(DB_TIMEOUT_SECONDS, shield=True):
-        async with AsyncSessionLocal() as session:
+    with anyio.CancelScope(shield=True):
+        # Not anyio's own timeout: that cancels again and again, also while the pool closes the
+        # connection, which now and then left its place in the pool taken for good
+        async with asyncio.timeout(DB_TIMEOUT_SECONDS), AsyncSessionLocal() as session:
             event = await session.get(Event, uuid.UUID(event_id))
         if event is None:
             return None
