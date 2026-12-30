@@ -113,9 +113,8 @@ def builder_said(body: str | None, request: str) -> str | None:
     before it in that text and may hold any heading, so it is stepped over first."""
     body, request = storable(body or ""), storable(request)
     before = body.find(_REQUEST + request + "\n\n")
-    if before >= 0:
-        found = _DID.match(body, before + len(_REQUEST) + len(request) + 2)
-    else:  # edited on GitHub: the last such heading, not one in a code example if there is another
+    found = _DID.match(body, before + len(_REQUEST) + len(request) + 2) if before >= 0 else None
+    if found is None:  # edited on GitHub: the last such heading, not one in a code example if there is another
         headings = list(_DID.finditer(body))
         plain = [m for m in headings if len(_FENCE.findall(body, 0, m.start())) % 2 == 0]
         found = next(reversed(plain or headings), None)
@@ -330,8 +329,7 @@ async def add(db: AsyncSession, project_id: uuid.UUID | None, fields: dict) -> P
 
 
 async def find(db: AsyncSession, entry_id: uuid.UUID, lock: bool = False) -> PromptArchive:
-    query = select(PromptArchive).where(PromptArchive.id == entry_id,
-                                        PromptArchive.dropped_at.is_(None))
+    query = select(PromptArchive).where(PromptArchive.id == entry_id, _shown())
     entry = (await db.execute(query.with_for_update() if lock else query)).scalar_one_or_none()
     if entry is None:
         raise ArchiveError(404, "Archive entry not found")

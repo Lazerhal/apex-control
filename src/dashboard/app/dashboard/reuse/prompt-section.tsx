@@ -119,9 +119,10 @@ export default function PromptSection() {
   const [limit, setLimit] = useState(PAGE);
   // The last list, and what was asked for: one for other filters is dimmed until theirs comes
   const [loaded, setLoaded] = useState<{ filters: string; list: PromptList | null; failed: boolean } | null>(null);
-  // The whole entry that is open; a closed one is read again when it opens. savedIn: the filters it
-  // was saved under, which show it even where they don't match it
-  const [open, setOpen] = useState<{ id: string; entry: PromptDetail | null; savedIn?: string } | null>(null);
+  // The whole entry that is open; a closed one is read again when it opens
+  const [open, setOpen] = useState<{ id: string; entry: PromptDetail | null } | null>(null);
+  // The last one saved, shown until the filters change even where the list doesn't have it
+  const [saved, setSaved] = useState<{ filters: string; entry: PromptDetail } | null>(null);
   // Counts what was asked about the open entry, so a slow older answer never overwrites a newer one
   const asked = useRef(0);
   // null: no form; 'new': adding; otherwise the entry being edited, as it was
@@ -183,7 +184,8 @@ export default function PromptSection() {
       });
       ++asked.current;
       setEditing(null);
-      setOpen({ id: entry.id, entry, savedIn: now.current.filters });
+      setOpen({ id: entry.id, entry });
+      setSaved({ filters: now.current.filters, entry });
       setSaid({ ok: true, text: wasRedacted(result.body, entry) ?`Saved. ${REDACTED_NOTE}` : 'Saved.' });
       await now.current.load();
     } catch (e) {
@@ -205,7 +207,7 @@ export default function PromptSection() {
     setSaid({ ok: true, text: 'Prompt copied.' });
     try {
       const used: PromptDetail = await apiFetch(promptPath(entry.id, 'used'), { method: 'POST' });
-      if (id === asked.current) setOpen(prev => prev && { ...prev, entry: used });
+      if (id === asked.current) setOpen({ id: entry.id, entry: used });
     } catch (e) {
       console.error(e); // it was copied all the same
     }
@@ -219,6 +221,7 @@ export default function PromptSection() {
       await apiFetch(promptPath(entry.id), { method: 'DELETE' });
       ++asked.current;
       setOpen(null);
+      setSaved(prev => (prev?.entry.id === entry.id ? null : prev));
     } catch (e) {
       setSaid({ ok: false, text: failure('delete it', e) });
     }
@@ -229,8 +232,8 @@ export default function PromptSection() {
   const older = loaded !== null && loaded.filters !== filters;
   // An empty list says nothing about other filters: wait for theirs
   const list = older && !loaded.list?.items.length ? null : loaded?.list ?? null;
-  const saved = open?.savedIn === filters ? open.entry : null;
-  const items = list || saved ? withSaved(list?.items ?? [], saved) : null;
+  const kept = saved?.filters === filters ? saved.entry : null;
+  const items = list || kept ? withSaved(list?.items ?? [], kept) : null;
   const failed = !older && loaded?.failed;
   const filtered = search.trim() !== '' || kind !== 'all';
 

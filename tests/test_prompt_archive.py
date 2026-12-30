@@ -170,6 +170,8 @@ def test_a_request_with_the_same_headings_does_not_confuse_it():
 def test_an_edited_pr_text_still_gives_the_last_answer():
     assert archive.builder_said(pr_body("Changed on GitHub", "Did it.", "Forge Lite"),
                                 "Do it") == "Did it."
+    # Something was added right after the request
+    assert archive.builder_said(pr_body("Do it\n\nAnd this", "Did it."), "Do it") == "Did it."
 
 
 @pytest.mark.parametrize("fence", ["```", "~~~"])
@@ -341,6 +343,7 @@ async def test_a_request_hidden_on_the_forge_page_is_left_out(client, forge, git
     assert await collect() == 0
     await db.execute("update change_requests set hidden_at = null")
     assert await collect() == 1
+    [entry] = (await listed(client))["items"]
     await add(client, kind="build", model="claude-x")
     # Hidden after it was archived: gone from the list and the totals until it is shown again
     for hide, found, routed in (("now()", 1, 1), ("null", 2, 2)):
@@ -348,6 +351,8 @@ async def test_a_request_hidden_on_the_forge_page_is_left_out(client, forge, git
         page = await listed(client)
         assert page["total"] == len(page["items"]) == found
         assert sum(r["kept"] for r in page["routing"]) == routed
+        gone = await client.get(f"/api/prompts/{entry['id']}")
+        assert gone.status_code == (404 if hide == "now()" else 200)
 
 
 async def test_a_request_costs_what_all_its_builds_did(client, forge, github):
