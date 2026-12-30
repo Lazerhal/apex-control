@@ -121,6 +121,11 @@ async def claude_tokens() -> None:
     await run_job()
 
 
+async def ledger_totals() -> None:
+    from src.ledger.totals import run_job
+    await run_job()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -232,6 +237,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
         # The first run reads every log there is
         run=claude_tokens, timeout_seconds=900, module="ledger", quiet=True),
+    JobSpec(
+        id="ledger-totals", name="Ledger totals into the docs",
+        description="Writes each project's monthly costs from Ledger's register into its docs, "
+                    "so the Projects page, the dashboard and the Costs page show one figure. "
+                    "A project with a cost still unknown is left as it is.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A few queries and one docs write a project
+        run=ledger_totals, timeout_seconds=300, module="ledger", quiet=True),
     JobSpec(
         id="findings-ingest", name="Findings from Sentry and Plausible",
         description="Turns Sentry errors of the last 24 hours and Plausible's week-on-week "

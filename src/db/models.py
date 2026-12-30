@@ -1148,6 +1148,50 @@ class ServiceRead(Base):
     )
 
 
+class ApiSpendDay(Base):
+    """What a project paid a model provider on one UTC day for one model, as the provider's own
+    cost report says (src/service_ingest/anthropic_cost.py: Anthropic's Usage and Cost Analytics
+    API). Calls APEX makes itself are in model_runs; these are the projects' own API keys, such as
+    DCL's backend. Ledger adds them to each project's paid model spend. One row per project,
+    source, target, day and model; each read replaces the days it covered."""
+    __tablename__ = "api_spend_days"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"),
+                        nullable=False)
+    source = Column(String(20), nullable=False)  # as service_reads.source: anthropic
+    target = Column(String(300), nullable=False)  # as service_reads.target: an id, never a key
+    day = Column(Date, nullable=False)
+    model = Column(String(100), nullable=False, default="", server_default="")  # "": none named
+    amount_usd = Column(Numeric(12, 6), nullable=False)  # after discounts, before credits
+    requests = Column(Integer)
+    read_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "source", "target", "day", "model",
+                         name="uq_api_spend_days_row"),
+        CheckConstraint("amount_usd >= 0", name="ck_api_spend_days_amount"),
+        Index("idx_api_spend_days_project_day", "project_id", "day"),
+    )
+
+
+class ApiSpendRead(Base):
+    """How far one target's cost report has been read into api_spend_days: every day in
+    [read_from, read_to) is complete and stored (a day with no spend has no row). The next read
+    starts at read_to, or 30 days back if that is earlier, so a gap left by an outage is filled
+    and a day the provider revised is corrected. No row: no complete day stored yet, so the next
+    read goes back as far as the report allows."""
+    __tablename__ = "api_spend_reads"
+
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"),
+                        primary_key=True)
+    source = Column(String(20), primary_key=True)
+    target = Column(String(300), primary_key=True)
+    read_from = Column(Date, nullable=False)
+    read_to = Column(Date, nullable=False)
+    read_at = Column(DateTime(timezone=True), nullable=False)
+
+
 # ── Project Type Extensions ───────────────────────────────────────
 
 class ProjectExtProductTool(Base):

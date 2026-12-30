@@ -1278,7 +1278,7 @@ class FeedStatus(BaseModel):
     last read failed; the data shown is the last good one). health is the service's own state:
     good, warn (deploying, a failed deploy with an older one live), bad (down, suspended,
     paused) or unknown."""
-    source: Literal["railway", "render", "supabase", "search_console", "ga4", "stripe", "gumroad"]
+    source: Literal["railway", "render", "supabase", "search_console", "ga4", "anthropic", "stripe", "gumroad"]
     source_name: str
     target: str
     name: Optional[str] = None

@@ -4,10 +4,14 @@
     .venv/bin/python -m src.ledger sync    # what the hourly job does, now
     .venv/bin/python -m src.ledger seed    # adds the vendors APEX knows to the register
     .venv/bin/python -m src.ledger tokens  # reads Claude Code's session logs now, as the job does
+    .venv/bin/python -m src.ledger totals [--dry-run]  # Ledger's monthly figures into the docs
+    .venv/bin/python -m src.ledger fixes [--apply]     # the Dec 29 dashboard check's data fixes
 
 check and sync only read from Stripe and Gumroad, and neither prints a key. seed only adds to
 the register (src/ledger/seed.py) and calls nothing outside APEX. tokens reads only the token
 counts in Claude Code's logs on this PC (src/ledger/claude_tokens.py) and prints only counts.
+totals (src/ledger/totals.py) and fixes (src/ledger/dashboard_fixes.py) change only APEX's own
+database: totals --dry-run and fixes without --apply save nothing.
 """
 import asyncio
 import sys
@@ -18,7 +22,8 @@ from src.ledger.read import ReadError
 from src.ledger.sync import accounts, new_client, note, sync_all
 
 CHECK_DAYS = 7
-USAGE = "Usage: python -m src.ledger check | sync | seed | tokens"
+USAGE = ("Usage: python -m src.ledger check | sync | seed | tokens | totals [--dry-run] | "
+         "fixes [--apply]")
 
 
 async def check() -> int:
@@ -93,14 +98,60 @@ async def tokens() -> int:
     return 1 if result.errors else 0
 
 
-COMMANDS = {"check": check, "sync": sync, "seed": seed_register, "tokens": tokens}
+async def totals(dry_run: bool = False) -> int:
+    from src.ledger.totals import write_totals
+    result = await write_totals(dry_run=dry_run)
+    for change in result.changed:
+        parts = ", ".join(f"{name.replace('_usd', '').replace('_', ' ')} "
+                          f"{'none' if was is None else f'${was:,.2f}'} → ${now:,.2f}"
+                          for name, (was, now) in change.fields.items())
+        print(f"{change.key}: {parts}")
+    if result.unknown:
+        print("Left as they are, a cost still unknown or none recorded (see the Costs page): "
+              + ", ".join(result.unknown))
+    verb = "would change" if dry_run else "changed"
+    print(f"{len(result.changed)} projects' docs {verb}, {result.same} already right."
+          + (" Nothing was saved." if dry_run else ""))
+    return 0
+
+
+async def fixes(apply: bool = False) -> int:
+    from src.ledger.dashboard_fixes import run
+    result = await run(apply=apply)
+    for line in result.changes:
+        print(("Changed: " if apply else "Would change: ") + line)
+    for line in result.skipped:
+        print("Already done: " + line)
+    for line in result.problems:
+        print("Left alone, not as expected: " + line)
+    for line in result.notes:
+        print("Still to do: " + line)
+    if apply:
+        print(f"{len(result.changes)} changes saved. Next: python -m src.ledger totals")
+    else:
+        print(f"{len(result.changes)} changes listed; nothing was saved. Run it again with "
+              "--apply to make them.")
+    return 1 if result.problems else 0
+
+
+COMMANDS = {"check": check, "sync": sync, "seed": seed_register, "tokens": tokens,
+            "totals": totals, "fixes": fixes}
+# Commands that take one flag, and the flag
+FLAGS = {"totals": ("--dry-run", "dry_run"), "fixes": ("--apply", "apply")}
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1 or argv[0] not in COMMANDS:
+    if not argv or argv[0] not in COMMANDS or len(argv) > 2:
         print(USAGE)
         return 2
-    return asyncio.run(COMMANDS[argv[0]]())
+    kwargs = {}
+    if len(argv) == 2:
+        flag = FLAGS.get(argv[0])
+        if flag is None or argv[1] != flag[0]:
+            print(USAGE)
+            return 2
+        kwargs[flag[1]] = True
+    return asyncio.run(COMMANDS[argv[0]](**kwargs))
 
 
 if __name__ == "__main__":

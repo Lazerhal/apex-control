@@ -44,6 +44,25 @@ def same_name(a: str | None, b: str | None) -> bool:
     return bool(a and b) and a.strip().casefold() == b.strip().casefold()
 
 
+def covers(vendor_name: str | None, docs_name: str | None) -> bool:
+    """Whether a docs cost item or service is that vendor: the same name, or the vendor's name
+    followed by more words or a bracket ("Claude Pro" is Claude, "Plausible (self-hosted CE)" is
+    Plausible, "Gumroad fees" is Gumroad). "Claudette" is not Claude."""
+    if not (vendor_name and docs_name):
+        return False
+    vendor, docs = vendor_name.strip().casefold(), docs_name.strip().casefold()
+    return bool(vendor) and (docs == vendor or (docs.startswith(vendor)
+                                                 and docs[len(vendor)] in " ("))
+
+
+def owner(docs_name: str | None, vendor_names) -> str | None:
+    """The vendor a docs cost item or service belongs to, of those named: the one with the
+    longest name that covers it, so "Google Analytics 4" goes to Google Analytics and never to a
+    vendor called Google. None when no vendor covers it."""
+    found = [name for name in vendor_names if covers(name, docs_name)]
+    return max(found, key=lambda name: len(name.strip())) if found else None
+
+
 def vendor_monthly(billing: str | None, amount_usd, status: str) -> float | None:
     """What a vendor costs a month now. None: not known yet (no billing, or no amount where
     one is needed). Only active and cancelling vendors are billed now; one-time costs are no
@@ -103,7 +122,8 @@ def split(in_use: list[tuple[uuid.UUID, float | None]]) -> Split:
 @dataclass(frozen=True)
 class Gap:
     """One thing Ledger can't know until Hunter says: shown on the Costs page as a to-do."""
-    field: str  # amount, billing, renews_on, projects, dependencies, shares, docs, status_note
+    # amount, billing, renews_on, projects, dependencies, shares, docs, status_note, model_spend
+    field: str
     text: str
     project_id: uuid.UUID | None = None
     vendor_id: uuid.UUID | None = None
@@ -141,6 +161,7 @@ class ProjectLedger:
     has_income: bool = False
     unknown: int = 0  # vendors and docs costs it has whose monthly cost isn't known
     docs_unknown: int = 0  # the docs costs among them
+    recorded: bool = False  # anything in use recorded, even at $0 (build says what counts)
     total_usd: float = 0.0  # a month, model spend scaled from the window
     net_usd: float = 0.0  # a month: income scaled from the window, less total_usd
     money: str = "nothing"
@@ -176,20 +197,23 @@ def money_status(p: ProjectLedger) -> str:
     return "covered" if p.net_usd >= 0 else "short"
 
 
-def _docs_monthly(item_monthly, services, name: str) -> float | None:
-    """What a project's docs say a vendor costs a month: its cost items with the vendor's name
-    that have a monthly figure, or else its services with that name that have one. None when
-    the docs name it nowhere, or give it no figure (a per-use item is no figure, not $0)."""
+def _docs_monthly(item_monthly, services, name: str, vendor_names) -> float | None:
+    """What a project's docs say a vendor costs a month: its cost items that belong to the
+    vendor (owner()) and have a monthly figure, or else its services that do. None when the
+    docs name it nowhere, or give it no figure (a per-use item is no figure, not $0).
+    vendor_names: every vendor the project has, so a name goes to one vendor only."""
     figures = [month for item_name, month in item_monthly
-               if same_name(item_name, name) and month is not None]
+               if month is not None and same_name(owner(item_name, vendor_names), name)]
     if not figures:
-        figures = [value for service in services if same_name(service.name, name)
+        figures = [value for service in services
+                   if same_name(owner(service.name, vendor_names), name)
                    and (value := amount(service.monthly_cost_usd)) is not None]
     return round(sum(figures), 4) if figures else None
 
 
 def build(*, projects, vendors, items_by_project, services_by_project, model_paid,
-          income_net, today: date, days: int = MONTH_DAYS) -> Register:
+          income_net, today: date, days: int = MONTH_DAYS, spend_behind: dict | None = None,
+          spend_reported: set | None = None) -> Register:
     """projects: live projects in the order to show them. vendors: every LedgerVendor, with
     .dependencies loaded. items_by_project: project id to [(cost item name, monthly or None,
     kind)] for its active cost items (src/api/routers/costs.monthly and item_kind).
@@ -199,7 +223,12 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
 
     Vendor and docs costs are a month; model spend and income are the window's. A project's
     total and net are a month: the window's model spend and income are scaled to MONTH_DAYS
-    first, so a 90-day window's income is never set against one month's costs."""
+    first, so a 90-day window's income is never set against one month's costs.
+
+    spend_behind: project id to the API cost-report targets whose history isn't complete yet
+    (src/ledger/spend.behind): that project's model spend is unknown. spend_reported: the
+    projects with a cost-report target named, which counts as something recorded."""
+    spend_behind, spend_reported = spend_behind or {}, spend_reported or set()
     per_month = MONTH_DAYS / days
     live = {p.id: p for p in projects}
     rows: list[VendorRow] = []
@@ -266,9 +295,14 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
         # Only a vendor the project uses now stands in for its docs' figure: a planned one
         # costs nothing yet, so the docs' cost still counts (and is listed to check, below)
         names = [line.vendor.name for line in mine if line.dependency.status == "in-use"]
+        # A docs name goes to the register vendor it fits best, whether or not this project
+        # uses it: "Google Analytics 4" is Google Analytics even when only a "Google" vendor is
+        # linked here, and then nothing this project uses covers it
+        every_name = [v.name for v in vendors]
         item_pairs = [(name, month) for name, month, _ in items]
         for line in mine:
-            line.docs_monthly_usd = _docs_monthly(item_pairs, services, line.vendor.name)
+            line.docs_monthly_usd = _docs_monthly(item_pairs, services, line.vendor.name,
+                                                  every_name)
             if line.dependency.status == "planned":
                 if line.docs_monthly_usd:
                     pl.gaps.append(Gap(
@@ -296,10 +330,14 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                                         else "") + ": which is right?",
                         project_id=p.id, vendor_id=line.vendor.id))
         pl.dependencies = mine
-        # The docs' own costs, less what the register covers (by name), each counted once:
-        # a cost item first, a service only when no cost item has its name
+        # The docs' own costs, less what the register covers (by name: covers()), each counted
+        # once: a cost item first, a service only when no cost item has its name. A name that
+        # belongs to a vendor this project doesn't use now (planned, or not linked) isn't covered
+        def in_use(docs_name) -> bool:
+            return owner(docs_name, every_name) in names
+
         for item_name, month, kind in items:
-            if any(same_name(item_name, n) for n in names):
+            if in_use(item_name):
                 pl.docs_named += 1
             elif month is not None:
                 pl.docs_usd += month
@@ -315,7 +353,7 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                     "docs", f"{item_name}: {p.name}'s docs list it {how}: add it as a vendor "
                     "with what a month costs", project_id=p.id))
         for service in services:
-            if any(same_name(service.name, n) for n in names):
+            if in_use(service.name):
                 pl.docs_named += 1
             elif not any(same_name(service.name, item_name) for item_name, _, _ in items):
                 value = amount(service.monthly_cost_usd)
@@ -329,6 +367,19 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                         "docs", f"{service.name}: {p.name}'s docs give it no monthly cost: add "
                         "it as a vendor with what it costs", project_id=p.id))
         pl.model_paid_usd = round(model_paid.get(p.id, 0.0), 6)
+        if p.id in spend_behind:
+            # Its missing days would count as $0: the spend isn't known yet
+            pl.unknown += 1
+            targets = spend_behind[p.id]
+            pl.gaps.append(Gap(
+                "model_spend", f"{p.name}: " + (
+                    "its API cost report isn't complete for recent days yet: Ledger waits for "
+                    "it" if targets else "it uses the Anthropic API, but no key of it is set "
+                    "in ANTHROPIC_COST_TARGETS: its spend isn't read"), project_id=p.id))
+        # Anything in use recorded, even at $0: an in-use vendor, a docs cost item or service,
+        # paid model spend, or a cost report read for it
+        pl.recorded = (any(line.dependency.status == "in-use" for line in mine) or bool(items)
+                       or bool(services) or pl.model_paid_usd > 0 or p.id in spend_reported)
         net, any_income = income_net.get(p.id, (0.0, False))
         pl.income_net_usd, pl.has_income = round(net, 2), any_income
         pl.vendors_usd = round(pl.vendors_usd, 4)
