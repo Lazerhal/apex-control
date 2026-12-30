@@ -93,12 +93,12 @@ class Docs:
     async def memory(self):
         return json.loads(await self.db.fetchval("select metadata from projects"))[doc_memory.KEY]
 
-    async def changed(self, when):
-        """As if every document was last changed then."""
+    async def changed(self, when, watched=None):
+        """As if every document was last changed then, and is watched since (or since `watched`)."""
         await self.sync()
         kept = json.loads(await self.db.fetchval("select metadata from projects"))
         for doc in kept[doc_memory.KEY]["docs"].values():
-            doc["at"] = when.isoformat()
+            doc["at"], doc["from"] = when.isoformat(), (watched or when).isoformat()
         await self.db.execute("update projects set metadata = $1", json.dumps(kept))
 
     async def sync(self):
@@ -193,12 +193,37 @@ async def test_environment_variables(docs, repo):
     repo.commit(ago(10), {
         "app.py": 'import os\nos.environ.get("NEW_KEY")\nos.getenv("SHARED")\nos.environ["CI"]\n',
         "web/main.ts": "const a = import.meta.env.VITE_URL;\nprocess.env.NODE_ENV",
+        "web/server.js": 'const { ONE: x, TWO = "THREE" } = process.env;\nprocess.env["FOUR"]; process.env?.FIVE',
         ".env.example": "# LISTED_KEY=not-this-value\nexport OTHER=1\nnot a name=2\n",
         "tests/test_app.py": 'import os\nos.environ["ONLY_IN_A_TEST"]\n'})
     found = await docs.look()
     assert found == {ENVIRONMENT: [
-        "the code reads LISTED_KEY, NEW_KEY, OTHER, VITE_URL, not listed here",
+        "the code reads FIVE, FOUR, LISTED_KEY, NEW_KEY, ONE, OTHER, TWO, VITE_URL, not listed here",
         "the code no longer reads OLD_KEY, still listed here"]}
+
+
+async def test_a_name_read_in_another_way_is_not_gone(docs, repo):
+    """A settings class, for one: no pattern knows its fields, but the name is still in the code."""
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"app.py": "class Settings(BaseSettings):\n    old_key: str\n    shared: str\n",
+                          "README.md": "Set OLD_KEY\n"})
+    assert await docs.look() == {}
+    repo.commit(ago(9), {"app.py": "class Settings(BaseSettings):\n    shared: str\n"})
+    assert await docs.look() == {ENVIRONMENT: ["the code no longer reads OLD_KEY, still listed here"]}
+
+
+async def test_editing_a_document_does_not_hide_what_it_still_has_wrong(docs, repo):
+    """However often it is changed, and also when that is before the first check sees the code."""
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"app.py": 'import os\nos.getenv("SHARED"), os.getenv("NEW_KEY")\n',
+                          "requirements.txt": "fastapi\n"})
+    await docs.variables("OLD_KEY", "SHARED", "UNRELATED")
+    await docs.say("tech-stack", backend="Python, FastAPI and Flask, edited")
+    await docs.changed(ago(5), watched=ago(30))
+    assert await docs.look() == {
+        TECH: ["no longer a dependency, still named here: flask"],
+        ENVIRONMENT: ["the code reads NEW_KEY, not listed here",
+                      "the code no longer reads OLD_KEY, still listed here"]}
 
 
 async def test_values_never_come_along(docs, repo):
@@ -228,15 +253,16 @@ async def test_tech_stack(docs, repo):
     repo.commit(ago(40), {
         "server/package.json": json.dumps({"dependencies": {"express": "4", "pg": "8"},
                                            "engines": {"node": ">=20"},
-                                           "scripts": {"start": "node .", "test": "a"}}),
+                                           "scripts": {"serve": "node .", "old:job": "a"}}),
         "render.yaml": "a: 1\n", "infra/deep/Dockerfile": "FROM a\n"})
+    await docs.say("local-run", run_steps=["cd server", "npm run serve", "npm start"])
     await docs.changed(ago(30))
     repo.commit(ago(10), {
         "requirements.txt": "fastapi==0.2\nstructlog\n-r other.txt\n", "requirements-dev.txt": "pytest\n",
         "server/package.json": json.dumps({
             "dependencies": {"express": "5", "@types/pg": "1", "react-router": "7", "@scope/thing": "1"},
             "devDependencies": {"vite": "1"}, "engines": {"node": ">=24"},
-            "scripts": {"start": "node server.js", "test": "b", "dev": "new"}}),
+            "scripts": {"start": "node server.js"}}),
         "render.yaml": "a: 2\n", "Dockerfile": "FROM b\n", "infra/deep/Dockerfile": "FROM c\n"})
     found = await docs.look()
     # Not pg, which the document doesn't name; nor React Router, which it does
@@ -244,8 +270,34 @@ async def test_tech_stack(docs, repo):
         "new dependencies: @scope/thing, structlog",
         "no longer a dependency, still named here: flask",
         "Node, server/package.json now asks for >=24, before >=20",
-        "changed scripts: server/package.json: start",
+        "this script is gone, and the steps here run it: serve",
         "changed files on how it runs or is hosted: Dockerfile, render.yaml"]}
+    # Said in the document by now, the version too
+    await docs.say("tech-stack", backend="FastAPI, structlog", frontend="Thing\nby @scope",
+                   language_versions={"node": "24"})
+    await docs.say("local-run", run_steps=["npm start"])
+    await docs.changed(ago(5), watched=ago(30))
+    assert await docs.look() == {}
+
+
+async def test_a_document_written_before_its_pr_was_merged(docs, repo):
+    await docs.changed(ago(11), watched=ago(30))
+    repo.commit(ago(10), {"Dockerfile": "FROM a\n"})
+    assert await docs.look() == {}
+    repo.commit(ago(8), {"Dockerfile": "FROM b\n"})
+    assert await docs.look() == {TECH: ["changed files on how it runs or is hosted: Dockerfile"]}
+
+
+async def test_one_package_of_a_family_that_stays(docs, repo):
+    def package(*names):
+        return {"package.json": json.dumps({"dependencies": {name: "1" for name in names}})}
+    repo.commit(ago(40), package("@radix-ui/react-dialog", "@radix-ui/react-menu", "@sentry/react"))
+    await docs.say("tech-stack", frontend="React with Radix UI, Sentry")
+    await docs.changed(ago(30))
+    repo.commit(ago(10), package("@radix-ui/react-menu", "@sentry/nextjs"))
+    assert await docs.look() == {}
+    repo.commit(ago(9), package("@radix-ui/react-menu"))
+    assert await docs.look() == {TECH: ["no longer a dependency, still named here: @sentry/react"]}
 
 
 async def test_pyproject_and_broken_manifests(docs, repo):
@@ -403,7 +455,7 @@ async def test_changing_the_document_settles_it(stale):
     assert not await stale.warned()  # at once, without another check
     await freshness.run_job()
     row = await stale.finding()
-    assert row["severity"] == "low" and row["rationale"].startswith("The documents were changed since")
+    assert row["severity"] == "low" and row["rationale"].startswith("Not behind the code any more")
     assert row["status"] == "new"  # Hunter's to close
 
 
@@ -427,6 +479,7 @@ async def test_closing_the_finding_says_the_documents_are_right(stale, client, d
     assert (await stale.finding())["status"] == status
     memory = await stale.memory()
     assert memory["round"] == 1 and memory["docs"][ENVIRONMENT]["commit"] == repo.git("rev-parse", "HEAD")
+    assert datetime.fromisoformat(memory["docs"][ENVIRONMENT]["at"]) == ago(30)  # it did not change
     await freshness.run_job()
     assert (await stale.memory())["round"] == 1
     # Newer code makes a new finding, also when it came just before the finding was closed
@@ -435,6 +488,18 @@ async def test_closing_the_finding_says_the_documents_are_right(stale, client, d
     rows = await db.fetch("select status, rationale from recommendations order by created_at")
     assert [r["status"] for r in rows] == [status, "new"]
     assert "THIRD" in rows[1]["rationale"] and "SECOND" not in rows[1]["rationale"]
+
+
+async def test_closing_does_not_bring_back_what_a_document_already_covers(stale, client, repo):
+    """The code a check saw is a day old: a document changed since may know newer code."""
+    repo.commit(ago(0.2), {"Dockerfile": "FROM b\n"})
+    await stale.say("tech-stack", backend="Python + FastAPI + Flask, in Docker")
+    await stale.sync()
+    await freshness.run_job()
+    row = await stale.finding()
+    await client.patch(f"/api/findings/{row['id']}", json={"status": "done"})
+    await freshness.run_job()
+    assert await stale.look(now=NOW + timedelta(days=2)) == {}
 
 
 async def test_a_change_during_the_check_is_not_lost(stale, monkeypatch, repo):
@@ -464,6 +529,9 @@ async def test_a_project_no_one_works_on_is_left_alone(stale, db, stage):
     assert await freshness.check_all() == ([], [])
     await stale.sync()
     assert not await stale.warned()
+    await freshness.run_job()
+    row = await stale.finding()
+    assert row["severity"] == "low" and "no longer worked on" in row["rationale"]
 
 
 async def test_one_project_that_fails_does_not_stop_the_others(stale, client, db, tmp_path, caplog):
@@ -503,10 +571,19 @@ async def test_by_hand_every_name_is_listed(docs, repo):
 @pytest.mark.parametrize("text, name, there", [
     ("uses react router 7", "react-router", True), ("uses react", "react-router", False),
     ("sentry for errors", "@sentry/node", True), ("fastapi", "api", False),
-    ("psycopg2-binary", "psycopg2_binary", True), ("a node.js server", "@scope/server", True),
+    ("psycopg2-binary", "psycopg2_binary", True), ("a node.js server", "@scope/server", False),
+    ("first line\nflask", "Flask", True),
 ])
 def test_mentions(text, name, there):
     assert freshness.mentions(text, name) is there
+
+
+def test_only_what_a_document_says_counts_as_its_words():
+    said = freshness._said({"tech-stack": {
+        "backend": "Line one\nFlask", "language_versions": {"Python": 3.12}, "hosting": ["Here"]},
+        "services-integrations": {"services": [{"name": "Stripe", "criticality": "critical"}]}})
+    assert "\nflask" in said and "python 3.12" in said and "stripe" in said
+    assert "backend" not in said and "criticality" not in said
 
 
 def test_services_of_dependencies_and_variables():

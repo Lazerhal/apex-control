@@ -4,12 +4,13 @@ The files' own times can't say: APEX writes them again whenever anything in them
 sync takes a digest of what each of these documents says, and notes the time when it is another one.
 Kept in projects.metadata["doc_freshness"]:
 
-- docs: {path: {digest, at, commit}}. commit is only there once someone said that the document is
-  still right: it was right for the code at that commit
-- stale: {path: {digest, why, open}}, what the last check found. It counts while the document is
-  still the one that was checked: changing it takes the mark away
-- seen: {commit, at}, the code the last check looked at
-- round: goes up each time someone says that the documents are still right
+- docs: {path: {digest, at, from, commit}}. at: when the document last changed. from: the code from
+  before then counts as known to it. That is when APEX began to watch it, or the code the last check
+  saw (commit) when someone said that the documents are right
+- stale: {path: {digest, why}}, what the last check found. It counts while the document is still the
+  one that was checked: changing it takes the mark away until the next check
+- seen: {commit, at}, the code the last check looked at, and from when that is
+- round: goes up each time someone says that the documents are right
 """
 import hashlib
 import json
@@ -87,8 +88,11 @@ async def remember(session, project: Project, data: dict[str, dict], now: dateti
         if (mark := digest(data, path)) is None:
             continue
         was = (known or {}).get(path)
-        docs[path] = was if was and was.get("digest") == mark else {
-            "digest": mark, "at": earlier.get(path, now).isoformat()}
+        if was is None:
+            at = earlier.get(path, now).isoformat()
+            docs[path] = {"digest": mark, "at": at, "from": at}
+        else:
+            docs[path] = was if was["digest"] == mark else {**was, "digest": mark, "at": now.isoformat()}
     return memory if docs == known else {**memory, "docs": docs}
 
 
@@ -103,13 +107,11 @@ def behind(memory: dict, stage: str) -> dict[str, list[str]]:
 
 
 def reviewed(memory: dict) -> dict:
-    """Someone said that the documents are right as they are: from now on they are compared with
-    the code that the last check saw. One changed after that check keeps its own time."""
-    seen = memory.get("seen") or {}
-    docs = {}
-    for path, doc in (memory.get("docs") or {}).items():
-        if seen and datetime.fromisoformat(doc["at"]) <= datetime.fromisoformat(seen["at"]):
-            doc = {"digest": doc["digest"], "at": seen["at"],
-                   **({"commit": seen["commit"]} if seen.get("commit") else {})}
-        docs[path] = doc
+    """Someone said that the documents are right as they are: from now on the code that the last
+    check saw counts as known to them."""
+    docs = memory.get("docs") or {}
+    if seen := memory.get("seen"):
+        docs = {path: {"digest": doc["digest"], "at": doc["at"], "from": seen["at"],
+                       **({"commit": seen["commit"]} if seen.get("commit") else {})}
+                for path, doc in docs.items()}
     return {**memory, "docs": docs, "stale": {}, "round": memory.get("round", 0) + 1}

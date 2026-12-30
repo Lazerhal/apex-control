@@ -38,7 +38,7 @@ QUIET_RATIONALE = {
     "plausible": "Back within the usual range at the last read. Before: ",
     "posthog": "Back within the usual range at the last read. Before: ",
     # src/scribe/freshness.py
-    "scribe": "The documents were changed since, or the code went back. Before: ",
+    "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
 }
 
 

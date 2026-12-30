@@ -4,19 +4,24 @@
     .venv/bin/python -m src.scribe.freshness GGD      # one
     .venv/bin/python -m src.scribe.freshness --save   # what the hourly job does, now
 
-Each document that describes the code (doc_memory.WATCHED) is compared with what the code did since
-that document last changed. The code is the main branch in the project's checkout, as it was a day
-ago, so that a session has the day to write its documents. It is only read, with git: nothing is
-fetched, and the working folder and .env files are never opened. No model is involved, so nothing is
-guessed:
+Each document that describes the code (doc_memory.WATCHED) is compared with the code. That is the main
+branch in the project's checkout, as it was a day ago, so that a session has the day to write its
+documents. It is only read, with git: nothing is fetched, and the working folder and .env files are
+never opened. No model is involved, so nothing is guessed.
 
-- environment variables: names the code or a committed .env.example now reads and the document
-  doesn't list, and listed ones the code stopped reading
-- tech stack (and how to run and deploy it): dependencies that came or that went while the document
-  still names them, another Node or Python, changed start scripts, changed Docker and hosting files
-- integrations: a known service that came into the code, or left it
-- what works: MANY_CHANGES or more on the main branch, the newest LONG_AFTER or more after the
-  document's last change
+What came into the code, or went out of it, since APEX began to watch the document is held against
+what the document says now, however often it was changed in between:
+
+- environment variables: names the code or a committed .env.example reads and the document doesn't
+  list, and listed ones that are nowhere in the code any more
+- tech stack (and how to run and deploy it): dependencies it doesn't name, or still names; another
+  Node or Python than it gives; a package script it tells to run that is gone
+- integrations: a known service it doesn't name, or still names
+
+What the document can't be read for is held against the time it last changed:
+
+- tech stack: changed Docker and hosting files, more than WRITTEN_AHEAD after it
+- what works: MANY_CHANGES or more on the main branch, the newest LONG_AFTER or more after it
 
 Without a checkout on this PC there is only the time of the newest commit on GitHub, from the GitHub
 ingestor, to set against the documents' last change.
@@ -24,8 +29,8 @@ ingestor, to set against the documents' last change.
 What it finds goes three ways: the project's freshness warning (the Reports page), its documents'
 warnings (GET /docs, /missing in Austin), and one doc-fix finding for the project, kept up to date
 and marked quiet once the documents are changed. Marking that finding done or rejected says that the
-documents are right as they are: the next check starts from the code this one saw. The documents
-themselves are never changed here.
+documents are right as they are: what the code was at that check counts as known from then on. The
+documents themselves are never changed here.
 """
 import argparse
 import asyncio
@@ -56,6 +61,9 @@ logger = logging.getLogger(__name__)
 
 TECH, ENVIRONMENT, SERVICES, WORKS = doc_memory.WATCHED
 GRACE = timedelta(days=1)
+# A document is often written with the PR, and the PR merged later: what is merged this soon after
+# the document changed was most likely in it
+WRITTEN_AHEAD = timedelta(days=2)
 MANY_CHANGES = 10
 LONG_AFTER = timedelta(days=14)
 CLOSED = ("done", "rejected")
@@ -67,9 +75,10 @@ MANIFESTS_READ = 40
 # ── What the code says ────────────────────────────────────────────
 
 CODE = tuple(f"*.{ending}" for ending in ("py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "vue"))
-# The same names as night_batch.ENV_NAME finds, written for git grep
-ENV_READ = (r"(process\.env\.|import\.meta\.env\.|os\.environ(\.get)?\(?\[?[\"']|getenv\([\"'])"
-            r"[A-Z][A-Z0-9_]+")
+# The names night_batch.ENV_NAME finds and a few more forms, written for git grep
+ENV_READ = (r"(process\.env\??\.|process\.env\[[\"']|import\.meta\.env\.|os\.environ(\.get)?\(?\[?[\"']"
+            r"|getenv\([\"'])[A-Z][A-Z0-9_]+")
+ENV_UNPACKED = r"\{[^{}]*\} *= *(process|import\.meta)\.env"   # const { A, B: b } = process.env
 # Committed lists of names, with no real values in them. Only "NAME=" ever leaves git
 ENV_LISTS = ("*.env.example", "*.env.sample", "*.env.template")
 ENV_LISTED = r"^[# ]*(export )?[A-Z][A-Z0-9_]+="
@@ -88,7 +97,9 @@ RUN_FILES = frozenset((
     "dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
     "procfile", "railway.json", "railway.toml", "render.yaml", "vercel.json", "netlify.toml",
     "fly.toml", "nixpacks.toml", ".nvmrc", ".node-version", ".python-version", "runtime.txt"))
-SCRIPTS = ("start", "dev", "build")
+# Not the code: documents, which may well name what is gone, and what a lock file brings along
+NOT_CODE = (":(exclude)*.md", ":(exclude)*.lock", ":(exclude)*package-lock.json",
+            ":(exclude)*pnpm-lock.yaml")
 
 # Services by the words that give them away in a dependency's or a variable's name
 KNOWN_SERVICES = {
@@ -114,7 +125,7 @@ class Code:
     dependencies: set[str] = field(default_factory=set)
     run_files: dict[str, str] = field(default_factory=dict)   # path: what is in it, as git's hash
     run_with: dict[str, str] = field(default_factory=dict)    # "Node, server/package.json": ">=20"
-    scripts: dict[str, str] = field(default_factory=dict)     # "server/package.json: start"
+    scripts: set[str] = field(default_factory=set)            # what "npm run" takes
     docs: dict[str, str] = field(default_factory=dict)        # the repo's own copies
 
     @property
@@ -130,16 +141,38 @@ def _ours(path: str) -> bool:
     return not SKIPPED & set(folders) and not TEST_FILE.match(name)
 
 
-async def _grep(folder: Path, commit: str, pattern: str, places: tuple[str, ...]) -> set[str]:
-    """The names in what the pattern finds in the commit's files."""
-    found = await _git(folder, "grep", "-zoIE", "-e", pattern, commit, "--", *places) or ""
-    names = set()
+async def _grep(folder: Path, commit: str, options: str, patterns, places) -> list[str]:
+    """What git finds in the commit's files, the project's own only."""
+    asked = [part for pattern in patterns for part in ("-e", pattern)]
+    found = await _git(folder, "grep", f"-zoI{options}", *asked, commit, "--", *places) or ""
+    matches = []
     for line in found.split("\n"):
         path, _, match = line.removeprefix(f"{commit}:").partition("\0")
-        # The last: "process.env.X" has only one, and "export X=" too
-        if match and _ours(path) and (seen := NAME.findall(match)):
-            names.add(seen[-1])
+        if match and _ours(path):
+            matches.append(match)
+    return matches
+
+
+async def _env_names(folder: Path, commit: str) -> set[str]:
+    names = set()
+    for match in (await _grep(folder, commit, "E", [ENV_READ], CODE)
+                  + await _grep(folder, commit, "E", [ENV_LISTED], ENV_LISTS)):
+        names.add(NAME.findall(match)[-1])
+    for match in await _grep(folder, commit, "E", [ENV_UNPACKED], CODE):
+        for part in match[1:].split("}")[0].split(","):
+            if name := NAME.match(part.strip()):  # not what it is called here, or its default
+                names.add(name[0])
     return names - NOT_SETTINGS
+
+
+async def still_there(folder: Path, commit: str, words: set[str], whole: bool = True) -> set[str]:
+    """Those of the words that are anywhere in the commit's code, in any case: a name can be read in
+    ways that no pattern knows, such as a field of a settings class."""
+    if not words:
+        return set()
+    found = {match.lower() for match in await _grep(
+        folder, commit, "wiF" if whole else "iF", sorted(words), (".", *NOT_CODE))}
+    return {word for word in words if word.lower() in found}
 
 
 def _package_json(code: Code, path: str, text: str) -> None:
@@ -156,9 +189,7 @@ def _package_json(code: Code, path: str, text: str) -> None:
                           if PACKAGE.fullmatch(name) and not name.startswith("@types/")}
     if isinstance(node := part("engines").get("node"), str):
         code.run_with[f"Node, {path}"] = node
-    for name in SCRIPTS:
-        if isinstance(script := part("scripts").get(name), str):
-            code.scripts[f"{path}: {name}"] = script
+    code.scripts |= {name for name in part("scripts") if re.fullmatch(r"[\w:.-]+", name)}
 
 
 def _python_names(lines) -> set[str]:
@@ -207,8 +238,7 @@ async def read_code(folder: Path, commit: str) -> Code:
             _pyproject(code, path, text)
         else:
             code.dependencies |= _python_names(text.splitlines())
-    code.env = (await _grep(folder, commit, ENV_READ, CODE)
-                | await _grep(folder, commit, ENV_LISTED, ENV_LISTS))
+    code.env = await _env_names(folder, commit)
     return code
 
 
@@ -218,7 +248,7 @@ async def read_code(folder: Path, commit: str) -> Code:
 class Behind:
     """One document that is behind the code."""
     why: list[str] = field(default_factory=list)
-    open: list[str] = field(default_factory=list)  # names it still lacks after it is changed again
+    lacks: list[str] = field(default_factory=list)  # the names to add, all of them
     serious: bool = False  # someone who goes by the document would get it wrong
 
 
@@ -228,63 +258,91 @@ def named(names) -> str:
     return ", ".join(names[:NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
 
 
-def mentions(text: str, name: str) -> bool:
-    """Whether the document's text (in small letters) names it, also as React Router for react-router
-    and as Sentry for @sentry/node."""
-    scope = name[1:].split("/")[0] if name.startswith("@") else None
-    for wanted in (name.split("/")[-1], scope):
-        if wanted:
-            words = [re.escape(word) for word in re.split(r"[-_. ]+", wanted.lower()) if word]
-            if re.search(rf"(?<![a-z0-9]){'[-_. ]?'.join(words)}(?![a-z0-9])", text):
-                return True
-    return False
+def text_of(said) -> str:
+    """The words of a document, in small letters: what is written in it, without its columns' names."""
+    if isinstance(said, dict):
+        return "\n".join(f"{str(key).lower()} {text_of(value)}" for key, value in said.items())
+    if isinstance(said, list):
+        return "\n".join(text_of(list(entry.values()) if isinstance(entry, dict) else entry)
+                         for entry in said)
+    return str(said).lower()
 
 
-def _environment(said: dict, was: Code, now: Code, still_open: set[str]) -> Behind:
+def _said(contents: dict) -> str:
+    return "\n".join(text_of(value) for fields in contents.values() for value in fields.values())
+
+
+def mentions(text: str, name: str, family: bool = True) -> bool:
+    """Whether the document's text (in small letters) names it, also as React Router for react-router.
+    family: naming only Sentry is enough for @sentry/node."""
+    name = name.lower()
+    if name.startswith("@"):
+        if name in text:
+            return True
+        if not family:
+            return False
+        name = name[1:].split("/")[0]
+    words = [re.escape(word) for word in re.split(r"[-_. ]+", name) if word]
+    return bool(re.search(rf"(?<![a-z0-9]){'[-_. ]?'.join(words)}(?![a-z0-9])", text))
+
+
+# Each of these holds what changed between the two commits against what the document says now
+
+async def _environment(said: dict, was: Code, now: Code, still) -> Behind:
     rows = (said.get("environment-variables") or {}).get("variables") or []
     # A row may be about several: "SMTP_HOST, SMTP_PORT"
     listed = {name for row in rows if isinstance(row, dict)
               for name in NAME.findall(str(row.get("name") or ""))}
-    found = Behind(open=sorted(((now.env - was.env) | (still_open & now.env)) - listed))
-    if found.open:
-        found.why.append(f"the code reads {named(found.open)}, not listed here")
-    if gone := (listed & was.env) - now.env:
+    found = Behind(lacks=sorted(now.env - was.env - listed))
+    if found.lacks:
+        found.why.append(f"the code reads {named(found.lacks)}, not listed here")
+    gone = (listed & was.env) - now.env
+    if gone := gone - await still(gone):
         found.why.append(f"the code no longer reads {named(gone)}, still listed here")
     found.serious = bool(found.why)
     return found
 
 
-def _services(said: str, was: Code, now: Code, still_open: set[str]) -> Behind:
+async def _services(said: str, was: Code, now: Code, still) -> Behind:
     def known(service):
         return any(mentions(said, sign) for sign in (service, *KNOWN_SERVICES[service]))
-    came = (now.services - was.services) | (still_open & now.services)
-    found = Behind(open=sorted(service for service in came if not known(service)))
-    if found.open:
-        found.why.append(f"{named(found.open)} came into the code, not named here")
-    if gone := {service for service in was.services - now.services if known(service)}:
+    found = Behind(lacks=sorted(s for s in now.services - was.services if not known(s)))
+    if found.lacks:
+        found.why.append(f"{named(found.lacks)} came into the code, not named here")
+    gone = [s for s in was.services - now.services if known(s)]
+    left = await still({sign for service in gone for sign in KNOWN_SERVICES[service]}, whole=False)
+    if gone := [service for service in gone if not left & set(KNOWN_SERVICES[service])]:
         found.why.append(f"{named(gone)} went out of the code, still named here")
     found.serious = bool(found.why)
     return found
 
 
 def _tech_stack(said: str, was: Code, now: Code) -> Behind:
-    found = Behind()
-    if came := {name for name in now.dependencies - was.dependencies if not mentions(said, name)}:
-        found.why.append(f"new dependencies: {named(came)}")
-    if gone := {name for name in was.dependencies - now.dependencies if mentions(said, name)}:
+    found = Behind(lacks=sorted(name for name in now.dependencies - was.dependencies
+                                if not mentions(said, name)))
+    if found.lacks:
+        found.why.append(f"new dependencies: {named(found.lacks)}")
+    families = {name.split("/")[0] for name in now.dependencies if name.startswith("@")}
+    if gone := {name for name in was.dependencies - now.dependencies
+                if mentions(said, name, family=name.split("/")[0] not in families)}:
         found.why.append(f"no longer a dependency, still named here: {named(gone)}")
-        found.serious = True
     for what, version in now.run_with.items():
-        if what in was.run_with and was.run_with[what] != version:
+        if was.run_with.get(what, version) != version and not all(
+                re.search(rf"(?<![\d.]){re.escape(number)}(?!\d)", said)
+                for number in re.findall(r"\d+(?:\.\d+)*", version)):
             found.why.append(f"{what} now asks for {one_line(version, 40)}, "
                              f"before {one_line(was.run_with[what], 40)}")
-    if scripts := [name for name, script in now.scripts.items()
-                   if name in was.scripts and was.scripts[name] != script]:
-        found.why.append(f"changed scripts: {named(scripts)}")
-    paths = was.run_files.keys() | now.run_files.keys()
-    if files := [path for path in paths if was.run_files.get(path) != now.run_files.get(path)]:
-        found.why.append(f"changed files on how it runs or is hosted: {named(files)}")
+    if scripts := {name for name in was.scripts - now.scripts if re.search(
+            rf"\b(?:npm|pnpm|yarn|bun)(?: run)? {re.escape(name.lower())}(?![\w:.-])", said)}:
+        found.why.append(f"this script is gone, and the steps here run it: {named(scripts)}")
+    found.serious = bool(gone or scripts)
     return found
+
+
+def _run_files(was: Code, now: Code) -> list[str]:
+    paths = was.run_files.keys() | now.run_files.keys()
+    files = [path for path in paths if was.run_files.get(path) != now.run_files.get(path)]
+    return [f"changed files on how it runs or is hosted: {named(files)}"] if files else []
 
 
 # ── One project ───────────────────────────────────────────────────
@@ -327,16 +385,21 @@ def _title(path: str) -> str:
     return title_of(PurePosixPath(path).stem)
 
 
+def _changed(doc: dict) -> datetime:
+    """When the document last changed, or was last said to be right."""
+    return max(datetime.fromisoformat(doc["at"]), datetime.fromisoformat(doc["from"]))
+
+
 async def look(project: Project, data: dict[str, dict], memory: dict, activity: RepoActivity | None,
                now: datetime) -> Checked:
     """Compares the documents with the code. Only reads."""
-    docs = memory.get("docs") or {}
+    docs, code_at = memory.get("docs") or {}, now - GRACE
     folder = Path(project.local_path).expanduser() if project.local_path else None
     tip = (await _tip(folder, project.primary_branch or "main")
            if folder and (folder / ".git").exists() else None)
     if tip is None:
         return _by_github_alone(docs, activity)
-    commit = await _as_of(folder, tip, now - GRACE)
+    commit = await _as_of(folder, tip, code_at)
     day = (await _git(folder, "log", "-1", "--no-show-signature", "--format=%cI", commit, "--") or "").strip()
     checked = Checked(commit, day[:10] or None, project.primary_branch or "main")
     checked.lagging = activity is not None and bool(activity.last_commit_sha) and not await _has(
@@ -347,25 +410,28 @@ async def look(project: Project, data: dict[str, dict], memory: dict, activity: 
         if at not in codes:
             codes[at] = await read_code(folder, at)
         return codes[at]
+
+    async def still(words: set[str], whole: bool = True) -> set[str]:
+        return await still_there(folder, commit, words, whole)
     for path, doc in docs.items():
-        since = datetime.fromisoformat(doc["at"])
-        base = (doc["commit"] if await _has(folder, doc.get("commit"))
-                else await _as_of(folder, tip, since))
+        since, start = _changed(doc), datetime.fromisoformat(doc["from"])
+        # The code when APEX began to watch the document, or when it was last said to be right; and
+        # the code when it last changed. Never newer than the code that is looked at
+        known = (doc["commit"] if await _has(folder, doc.get("commit"))
+                 else await _as_of(folder, tip, min(start, code_at)))
+        base = known if since == start else await _as_of(folder, tip, min(since, code_at))
         said = doc_memory.contents(data, path)
-        text = json.dumps(said, default=str, ensure_ascii=False).lower()
-        still_open = set(((memory.get("stale") or {}).get(path) or {}).get("open") or ())
-        # A document changed within the last day may be newer than the code that is looked at
-        ahead = base != commit and await _git(
-            folder, "merge-base", "--is-ancestor", commit, base) is not None
-        was = await code(commit if ahead else base)
         if path == WORKS:
             found = await _works(folder, commit, base, since, day)
         elif path == ENVIRONMENT:
-            found = _environment(said, was, await code(commit), still_open)
+            found = await _environment(said, await code(known), await code(commit), still)
         elif path == SERVICES:
-            found = _services(text, was, await code(commit), still_open)
+            found = await _services(_said(said), await code(known), await code(commit), still)
         else:
-            found = _tech_stack(text, was, await code(commit))
+            found = _tech_stack(_said(said), await code(known), await code(commit))
+            written = base if since == start else await _as_of(
+                folder, tip, min(since + WRITTEN_AHEAD, code_at))
+            found.why += _run_files(await code(written), await code(commit))
         if found.why:
             checked.behind[path] = found
             own = (await code(tip)).docs.get(path)
@@ -388,7 +454,7 @@ def _by_github_alone(docs: dict, activity: RepoActivity | None) -> Checked:
     if activity is None or activity.last_commit_at is None:
         return Checked(refused="its main branch isn't on this PC, and no commit was read from GitHub")
     checked = Checked(day=activity.last_commit_at.date().isoformat())
-    last = max((datetime.fromisoformat(doc["at"]) for doc in docs.values()), default=None)
+    last = max((_changed(doc) for doc in docs.values()), default=None)
     if last and activity.last_commit_at - last >= LONG_AFTER:
         # Which one is behind can't be said, so it is the one that lists what the project does
         path = WORKS if WORKS in docs else next(iter(docs))
@@ -423,8 +489,8 @@ class Result:
         for path, found in c.behind.items():
             lines.append(f"  - {_title(path)} (last changed {self.memory['docs'][path]['at'][:10]}): "
                          + "; ".join(found.why))
-            if len(found.open) > NAMES_SHOWN:  # a finding has no room for them
-                lines.append(f"    All {len(found.open)} to add: {', '.join(found.open)}")
+            if len(found.lacks) > NAMES_SHOWN:  # a finding has no room for them
+                lines.append(f"    All {len(found.lacks)} to add: {', '.join(found.lacks)}")
         return lines
 
 
@@ -440,7 +506,7 @@ def _draft(project: Project, checked: Checked, memory: dict) -> Draft | None:
         signals.append("The checkout on this PC is behind GitHub: newer changes are not in this")
     files = ", ".join(checked.behind)
     action = f"Bring {files} up to date in {folder_of(project)}: the next sync reads the change in."
-    if any(len(found.open) > NAMES_SHOWN for found in checked.behind.values()):
+    if any(len(found.lacks) > NAMES_SHOWN for found in checked.behind.values()):
         action += f" python -m src.scribe.freshness {project.key} lists every name."
     if checked.in_repo:
         action += (f" The repo's own {', '.join(checked.in_repo)} changed since, so look there first: "
@@ -453,8 +519,8 @@ def _draft(project: Project, checked: Checked, memory: dict) -> Draft | None:
         rationale="The code changed and these documents did not. " + ". ".join(signals[:len(checked.behind)])
                   + ".",
         signals=signals,
-        suggested_action=action + " If they are right as they are, mark this finding done: the check "
-                         "then starts again from the code it saw.",
+        suggested_action=action + " If they are right as they are, mark this finding done: what is "
+                         "named here then counts as known.",
         expected_benefit="A session that starts from the documents sees the project as it is")
 
 
@@ -476,18 +542,20 @@ async def check(project_id: uuid.UUID, save: bool = False, now: datetime | None 
             select(Project).where(Project.id == project_id, Project.deleted_at.is_(None)))
         if project is None:
             return None
-        store = await Store(session, project).load()
-        memory = await doc_memory.remember(session, project, store.data, now)
-        closed = await _closed(session, project, memory)
-        if closed:
-            memory = doc_memory.reviewed(memory)
-        activity = await session.scalar(
-            select(RepoActivity).where(RepoActivity.project_id == project_id))
-        if activity and activity.repo.lower() != (repo_name(project.github_repo) or "").lower():
-            activity = None  # of the repo it had before
-        checked = await look(project, store.data, memory, activity, now)
-        result = Result(project.key or project.apex_id, checked, memory, project.key,
-                        _draft(project, checked, memory))
+        with session.no_autoflush:  # only looking: nothing here is stored
+            store = await Store(session, project).load()
+            memory = await doc_memory.remember(session, project, store.data, now)
+            closed = await _closed(session, project, memory)
+            activity = await session.scalar(
+                select(RepoActivity).where(RepoActivity.project_id == project_id))
+    # Git may take a while, and what was read needs no connection any more
+    if closed:
+        memory = doc_memory.reviewed(memory)
+    if activity and activity.repo.lower() != (repo_name(project.github_repo) or "").lower():
+        activity = None  # of the repo it had before
+    checked = await look(project, store.data, memory, activity, now)
+    result = Result(project.key or project.apex_id, checked, memory, project.key,
+                    _draft(project, checked, memory))
     if save and (closed or not checked.refused):
         await _save(project_id, result, closed, now)
     return result
@@ -509,9 +577,10 @@ async def _save(project_id: uuid.UUID, result: Result, closed: bool, now: dateti
             memory = doc_memory.reviewed(memory)
         before = set(doc_memory.behind(stored, project.stage))
         if not checked.refused:
-            memory = {**memory, "seen": {"commit": checked.commit, "at": now.isoformat()}, "stale": {
-                path: {"digest": result.memory["docs"][path]["digest"], "why": found.why,
-                       "open": found.open} for path, found in checked.behind.items()}}
+            memory = {
+                **memory, "seen": {"commit": checked.commit, "at": (now - GRACE).isoformat()},
+                "stale": {path: {"digest": result.memory["docs"][path]["digest"], "why": found.why}
+                          for path, found in checked.behind.items()}}
         after = set(doc_memory.behind(memory, project.stage))
         if memory != stored:
             await session.execute(
@@ -537,6 +606,10 @@ async def check_all(save: bool = False, key: str | None = None) -> tuple[list[Re
             one = await session.scalar(select(Project.id).where(
                 Project.key == key.upper(), Project.deleted_at.is_(None)))
             ids = [project_id for project_id in ids if project_id == one]
+        # Not checked, so an open finding of theirs says nothing any more
+        resting = [] if key else list(await session.scalars(select(Project.key).where(
+            Project.key.is_not(None), Project.deleted_at.is_(None),
+            Project.stage.not_in(doc_memory.STAGES))))
     results, failed = [], []
     for project_id in ids:
         try:
@@ -548,11 +621,12 @@ async def check_all(save: bool = False, key: str | None = None) -> tuple[list[Re
         except Exception as e:
             logger.exception("The documents of project %s could not be checked", project_id)
             failed.append(f"{project_id}: {type(e).__name__}")
-    if save and results:
+    covered = resting + [r.key for r in results if r.key and not r.checked.refused]
+    if save and covered:
         from src.findings_ingest.store import save as save_findings
         async with AsyncSessionLocal() as session:
-            await save_findings(session, [r.draft for r in results if r.draft], covered=[
-                (r.key, FAMILY) for r in results if r.key and not r.checked.refused])
+            await save_findings(session, [r.draft for r in results if r.draft],
+                                covered=[(project_key, FAMILY) for project_key in covered])
     return results, failed
 
 

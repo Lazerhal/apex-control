@@ -844,17 +844,18 @@ or live, whether its code changed and its documents didn't. By hand:
     .venv/bin/python -m src.scribe.freshness GGD      # one
     .venv/bin/python -m src.scribe.freshness --save   # what the job does, now
 
-Each document is compared with what the main branch did since that document last changed:
+Each document is held against the main branch:
 
 | Document | Behind when |
 | --- | --- |
-| Environment variables | the code or a committed `.env.example` reads a name that isn't listed, or no longer reads one that is |
-| Tech stack (with how to run and deploy) | a dependency came, or one it names went; another Node or Python; changed start scripts, Docker or hosting files |
-| Integrations | a known service (`KNOWN_SERVICES`) came into the code, or one it names left it |
-| What works | 10 or more changes on the main branch, the newest 14 days or more after the document's |
+| Environment variables | the code or a committed `.env.example` came to read a name that isn't listed, or one that is listed is nowhere in the code any more |
+| Tech stack (with how to run and deploy) | a dependency came that it doesn't name, or one it names went; another Node or Python than it gives; a package script it says to run is gone; Docker or hosting files changed more than 2 days after it |
+| Integrations | a known service (`KNOWN_SERVICES`) came into the code that it doesn't name, or one it names left |
+| What works | 10 or more changes on the main branch since it changed, the newest 14 days or more after |
 
-Only what changed since then counts, so a name that was always left out is not reported. The code is
-looked at as it was a day ago: a session has that day to write its documents. It is read with git
+Only what came or went since APEX began to watch the document counts, so a name that was always left
+out is not reported, and what is still wrong stays reported however often the document is edited. The
+code is looked at as it was a day ago: a session has that day to write its documents. It is read with git
 from the checkout in `local_path`, without fetching, and never from the working folder; from a
 `.env.example` only the names before the `=` are taken. No model is involved. A project without a
 checkout has only GitHub's newest commit to go by (the GitHub ingestor's): 14 days after the
@@ -862,10 +863,11 @@ documents' last change counts as behind.
 
 It shows in three places: "its docs are out of date" on the Reports page, a warning in
 `GET /api/projects/{id}/docs` and `/missing`, and one `doc-fix` finding for the project. Change the
-documents and the first two clear at the next sync, and the finding is marked quiet within the hour. If the
-documents are right as they are, mark the finding done or rejected: the next check starts from the
-code this one saw. The first time, a document counts as last changed when APEX last read it in or
-imported it, or else from now on. All of this is kept in the project's metadata (`doc_freshness`),
+documents and the first two clear at the next sync; the finding is marked quiet at the next check, or
+says what is left. If the
+documents are right as they are, mark the finding done or rejected: what the code was at that check
+counts as known from then on. APEX begins to watch a document from when it last read it in or
+imported it, or else from the first sync. All of this is kept in the project's metadata (`doc_freshness`),
 and the documents themselves are never changed by it. The event `docs.stale` names the files.
 
 ### Documents kept in a project's repo
