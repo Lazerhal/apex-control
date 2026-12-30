@@ -299,11 +299,15 @@ async def test_grok_gets_public_code_only(repo, settings, repomix, github, tmp_p
     pack = await cp.build(apex, cp.GROK)
     assert "private plans" not in pack.text and "unpushed" not in pack.text
     assert "See \uff20src/app.py" in pack.text and "@" not in pack.text
-    for visibility, said in (("PRIVATE", "does not say"), (None, "could not say")):
+    made = (await cp.write_pack(apex, cp.GROK)).file
+    given = len(repomix.given)
+    # Only a clear no takes the earlier pack away
+    for visibility, said, stays in ((None, "could not say", True), ("PRIVATE", "does not say", False)):
         github.visibility = visibility
         with pytest.raises(cp.PackRefused, match=said):
-            await cp.build(apex, cp.GROK)
-    assert len(repomix.given) == 1  # refused before anything was read
+            await cp.write_pack(apex, cp.GROK)
+        assert made.exists() is stays
+    assert len(repomix.given) == given  # refused before anything was read
 
 
 # ── Files, the job and the command ────────────────────────────────
@@ -317,8 +321,9 @@ async def test_the_file_is_the_owners_alone_and_replaced_whole(repo, settings, r
     repo.commit({"src/app.py": "def again():\n    pass\n"})
     await cp.write_pack(project(repo))
     part = await cp.write_pack(project(repo), only=("src",))
-    assert "def again():" in pack.file.read_text() and part.file.name == "part.xml"
-    assert sorted(file.name for file in pack.file.parent.iterdir()) == ["for-claude.xml", "part.xml"]
+    assert "def again():" in pack.file.read_text() and part.file.exists()
+    assert sorted(file.name for file in pack.file.parent.iterdir()) == [
+        "for-claude-part.xml", "for-claude.xml"]
 
 
 async def add(client, repo, key, **more):

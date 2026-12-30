@@ -6,8 +6,8 @@
     .venv/bin/python -m src.scribe.context_pack check                   # is Repomix installed
 
 The packs are files on this PC, in SCRIBE_PACKS_DIR/<KEY>/ (for-claude.xml, for-grok.xml and
-part.xml). Nothing is sent anywhere: whoever wants a pack hands it over. The context-packs job
-writes the first two again every night, after the handoffs.
+for-claude-part.xml for --only). Nothing is sent anywhere: whoever wants a pack hands it over. The
+context-packs job writes the first two again every night, after the handoffs.
 
 What goes in comes from the main branch as committed, read with git: never the working folder, so
 no .env, nothing untracked and nothing half done. By the rules in rule_for():
@@ -111,6 +111,10 @@ class PackRefused(Exception):
 
 
 class NotInstalled(PackRefused):
+    pass
+
+
+class NotPublic(PackRefused):
     pass
 
 
@@ -512,18 +516,18 @@ async def check_public(key: str, folder: Path) -> None:
     any: Hunter's yes to Grok reading private repos was for reviews of their PRs."""
     public = PUBLIC_REPOS.get(key)
     if not public:
-        raise PackRefused(f"{key} is not one of the public repos ({', '.join(sorted(PUBLIC_REPOS))}), "
-                          "so there is no pack of it for Grok")
+        raise NotPublic(f"{key} is not one of the public repos ({', '.join(sorted(PUBLIC_REPOS))}), "
+                        "so there is no pack of it for Grok")
     origin = await _git(folder, "remote", "get-url", "--all", "origin")
     if (origin or b"").decode("utf-8", "replace").strip().removesuffix(".git") != public:
-        raise PackRefused(f"the checkout's origin is not {public}, so there is no pack of it for Grok")
+        raise NotPublic(f"the checkout's origin is not {public}, so there is no pack of it for Grok")
     from src.grok_review import ReviewError, gh
     try:
         seen = json.loads(await gh("repo", "view", public, "--json", "visibility"))
     except (ReviewError, ValueError):
         raise PackRefused(f"GitHub could not say whether {public} is public") from None
     if seen.get("visibility") != "PUBLIC":
-        raise PackRefused(f"GitHub does not say {public} is public")
+        raise NotPublic(f"GitHub does not say {public} is public")
 
 
 def _places(only: tuple[str, ...], blobs: list[Blob]) -> tuple[str, ...]:
@@ -610,9 +614,8 @@ async def build(project: Project, audience: str = CLAUDE, only: tuple[str, ...] 
 
 
 def _file(project: Project, audience: str, part: bool = False) -> Path:
-    name = "part" if part else f"for-{audience}"
     return (Path(get_settings().scribe_packs_dir).expanduser() / (project.key or project.apex_id)
-            / f"{name}.xml")
+            / f"for-{audience}{'-part' if part else ''}.xml")
 
 
 def _save(file: Path, text: str) -> None:
@@ -630,7 +633,13 @@ def _save(file: Path, text: str) -> None:
 
 async def write_pack(project: Project, audience: str = CLAUDE, only: tuple[str, ...] = (),
                      tokens: int | None = None) -> Pack:
-    pack = await build(project, audience, only, tokens)
+    try:
+        pack = await build(project, audience, only, tokens)
+    except NotPublic:
+        # Made while it was public, and not to be handed over any more
+        for part in (False, True):
+            _file(project, GROK, part).unlink(missing_ok=True)
+        raise
     pack.file = _file(project, audience, bool(pack.only))
     await asyncio.to_thread(_save, pack.file, pack.text)
     return pack

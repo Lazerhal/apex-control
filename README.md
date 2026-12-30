@@ -878,7 +878,7 @@ starts with the project in view instead of digging for it:
     .venv/bin/python -m src.scribe.context_pack APX --tokens 200000     # a longer one
     .venv/bin/python -m src.scribe.context_pack check                   # is Repomix installed
 
-The packs are `for-claude.xml`, `for-grok.xml` and `part.xml` (the last `--only`) in
+The packs are `for-claude.xml` and `for-grok.xml` (with `--only`, `for-claude-part.xml`) in
 `~/.local/state/apex/packs/<KEY>/` (`SCRIBE_PACKS_DIR`), readable only by the user APEX runs as.
 APEX sends them nowhere: give Claude Code the path, or attach the file to a chat. The `context-packs`
 job writes the first two again every night at 23:55, after the handoffs, for each project in
