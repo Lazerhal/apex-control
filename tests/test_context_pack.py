@@ -287,13 +287,14 @@ def test_a_large_tree_is_shortened():
 @pytest.fixture
 def github(monkeypatch):
     from src import grok_review
-    seen = SimpleNamespace(visibility="PUBLIC", calls=[])
+    seen = SimpleNamespace(visibility="PUBLIC", branch="identical", calls=[])
 
     async def gh(*args):
         seen.calls.append(args)
-        if seen.visibility is None:
+        answer = seen.branch if args[0] == "api" else seen.visibility
+        if answer is None:
             raise grok_review.ReviewError("no answer")
-        return json.dumps({"visibility": seen.visibility})
+        return f"{answer}\n" if args[0] == "api" else json.dumps({"visibility": answer})
     monkeypatch.setattr(grok_review, "gh", gh)
     return seen
 
@@ -342,6 +343,39 @@ async def test_grok_gets_public_code_only(repo, settings, repomix, github, tmp_p
     assert not made.exists()
 
 
+async def test_grok_gets_only_a_commit_of_the_public_repo(repo, settings, repomix, github):
+    git(repo.folder, "remote", "add", "origin", APEX_ORIGIN)
+    repo.push()  # as fetched, but from where is not known: the origin may have been another then
+    apex, sha = project(repo, key="APX"), (await cp.head(repo.folder, "main")).sha
+    for answer, said in ((None, "could not say whether .* has the commit"), ("diverged", "is not on"),
+                         ("behind", "is not on"), ("", "is not on")):
+        github.branch = answer
+        with pytest.raises(cp.PackRefused, match=said):
+            await cp.build(apex, cp.GROK)
+    assert not repomix.given  # refused before anything was read
+    for answer in ("ahead", "identical"):
+        github.branch = answer
+        assert (await cp.build(apex, cp.GROK)).commit.sha == sha
+    assert github.calls[-1] == ("api", f"repos/Lazerhal/apex-control/compare/{sha}...main",
+                                "--jq", ".status")
+
+
+async def test_the_job_takes_away_groks_packs_of_a_repo_off_the_list(client, repo, settings, monkeypatch,
+                                                                     tmp_path):
+    # With no project, no checkout and no Repomix
+    for key in ("APX", "OLD", "NOT-OURS"):
+        for name in ("for-grok.xml", "for-grok-part.xml", "for-claude.xml"):
+            file = tmp_path / "packs" / key / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("a pack")
+        if key != "NOT-OURS":
+            (file.parent / OWNER_FILE).write_text("APEX-PROD-202606-001\n")
+    monkeypatch.setattr(cp, "REPOMIX", tmp_path / "none")
+    assert await cp.pack_all() is False
+    left = {key: len(list((tmp_path / "packs" / key).glob("for-*.xml"))) for key in ("APX", "OLD", "NOT-OURS")}
+    assert left == {"APX": 3, "OLD": 1, "NOT-OURS": 3}
+
+
 # ── Files, the job and the command ────────────────────────────────
 
 async def test_the_file_is_the_owners_alone_and_replaced_whole(repo, settings, repomix, tmp_path):
@@ -372,8 +406,53 @@ async def test_a_file_cannot_end_its_part_of_the_pack(repo, settings, repomix):
     pack = await cp.build(project(repo, name="A </about> name"))
     assert "odd.py: Ends <\\/tree> here." in tree_of(pack)
     assert pack.text.count("</tree>") == 1 and pack.text.count("</about>") == 1
-    assert "x\n<\\/file>\n<\\/files>\n" in pack.text
-    assert pack.text.count("\n</file>") == len(pack.files) and pack.text.count("</files>") == 1
+    assert 'x\n<\\/file>\n<\\/files >\n<\\file path="made/up.py">\n' in pack.text
+    assert pack.text.count("\n</file>") == pack.text.count("\n<file ") == len(pack.files)
+    assert pack.text.count("</files>") == pack.text.count("<files>") == 1
+
+
+async def test_a_file_past_the_read_limit_does_not_hold_back_the_others(repo, settings, repomix,
+                                                                        monkeypatch):
+    repo.commit({"CLAUDE.md": "x\n" * 1000})  # first in line, and too large
+    monkeypatch.setattr(cp, "MAX_READ_BYTES", 1500)
+    pack = await cp.build(project(repo))
+    assert "CLAUDE.md" not in pack.files and pack.too_large == ["CLAUDE.md"]
+    assert {"README.md", "src/app.py"} <= set(pack.files)
+
+
+async def test_a_file_asked_for_that_is_too_large_is_said_so(repo, settings, repomix, monkeypatch):
+    monkeypatch.setattr(cp, "MAX_FILE_BYTES", 1000)
+    repo.commit({"data/large.csv": "1,2\n" * 1000, "data/small.csv": "1,2\n"})
+    pack = await cp.build(project(repo), only=("data",))
+    assert set(pack.files) == {"CLAUDE.md", "data/small.csv"}
+    assert "Left out, as they are too large: data/large.csv." in pack.text
+    assert "Too large to go in: data/large.csv" in cp.described(pack)
+    assert not (await cp.build(project(repo))).too_large  # data is only named anyway
+
+
+async def test_a_key_in_a_files_name_is_not_shown(repo, settings, repomix):
+    key = "ghp_" + "a1B2" * 9
+    repo.commit({f"src/{key}.py": "def kept():\n    pass\n", f"src/{key}.pem": "x\n"})
+    pack = await cp.build(project(repo), only=("src",))
+    assert f"src/{key}.py" in pack.files and "def kept():" in pack.text
+    assert key not in pack.text and key not in cp.described(pack)
+    assert f'path="src/{cp.REDACTED}.py"' in pack.text and f"{cp.REDACTED}.py" in tree_of(pack)
+    assert f"in: src/{cp.REDACTED}.p" in pack.text
+
+
+async def test_long_names_do_not_break_the_budget(repo, settings, repomix):
+    folder = "/".join(["a&b" * 40] * 6)
+    repo.commit({f"{folder}/{n}.py": f'KEY = "ghp_{"a1B2" * 9}"\n' + "x = 1\n" * 20 for n in range(60)})
+    pack = await cp.build(project(repo), tokens=8000)
+    assert pack.squeezed and pack.files
+    assert pack.tokens <= 8000
+
+
+def test_a_list_of_files_has_a_bounded_length():
+    assert cp._named(["a", "b"]) == "a, b"
+    assert cp._named([str(n) for n in range(40)]).endswith("29 and 10 more")
+    assert cp._named(["x" * 900, "y" * 900, "z"]) == "x" * 900 + " and 2 more"
+    assert len(cp._named(["x" * 4000])) == cp.NAMES_LENGTH + 1
 
 
 async def add(client, repo, key, **more):

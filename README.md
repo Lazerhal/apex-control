@@ -896,10 +896,11 @@ A pack holds, in at most about `SCRIBE_PACK_TOKENS` tokens (default 80,000):
 
 Tests, migrations, lock files, data and styles are only named in the tree. `--only` leaves out the
 documents and gives the files under those paths in full, tests too. A file that doesn't fit gets an
-outline, or only its name, and the command says which.
+outline, or only its name, and one over 400,000 bytes is left out: the command says which.
 
 It reads the main branch as committed, as the checkout last fetched it, and says which commit that
-is. It never reads the working folder, so nothing uncommitted and no `.env` can get in. The rules of
+is. If the checkout has never fetched that branch, a pack for Claude is made of the local one, which
+may have commits that aren't pushed; a pack for Grok never is. It never reads the working folder, so nothing uncommitted and no `.env` can get in. The rules of
 [what never goes to Grok](#what-never-goes-to-grok) hold for every pack, for Claude too: files that
 may hold secrets are left out, and anything shaped like a key or token becomes `[redacted]`.
 Repomix's own secret check runs after that, and a file it objects to is left out. Repomix itself
@@ -907,7 +908,9 @@ only gets a throwaway folder with the chosen files, without APEX's environment o
 Repomix settings.
 
 A pack for Grok is only made of a repo in `PUBLIC_REPOS` (`src/forge_rules.py`) whose origin is
-that repo, while GitHub says it is public, from what has been pushed, and without Scribe's documents.
+that repo, while GitHub says it is public, from a commit that GitHub has on that repo's main branch,
+and without Scribe's documents. When a repo is taken off that list, the nightly job deletes the packs
+made for Grok.
 
 Repomix needs Node 22 or newer and is installed once, by hand, with everything it needs pinned in
 `infra/repomix/package-lock.json`:
