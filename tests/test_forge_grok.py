@@ -48,7 +48,7 @@ sys.exit(plan.get("exit", 0))
 
 # Plays grok agent stdio, outside the sandbox: says what is used and renews the login if asked to
 FAKE_GROK = """#!{python}
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 here = pathlib.Path(__file__).parent
 plan = json.loads((here / "allowance_plan.json").read_text())
 with open(here / "allowance_calls.jsonl", "a") as f:
@@ -59,7 +59,7 @@ if plan.get("renewed"):
     auth = pathlib.Path(os.environ["GROK_HOME"], "auth.json")
     stored = json.loads(auth.read_text())
     next(iter(stored.values()))["expires_at"] = plan["renewed"]
-    auth.write_text(json.dumps(stored))
+    auth.write_text("{{" if plan.get("writes_slowly") else json.dumps(stored))
 print("not json")
 for line in sys.stdin:
     asked = json.loads(line)
@@ -69,6 +69,9 @@ for line in sys.stdin:
         answer = plan["answers"].pop(0) if len(plan["answers"]) > 1 else plan["answers"][0]
         (here / "allowance_plan.json").write_text(json.dumps(plan))
     print(json.dumps({{"jsonrpc": "2.0", "id": asked["id"], "result": answer}}), flush=True)
+    if asked["method"] == "_x.ai/billing" and plan.get("writes_slowly"):
+        time.sleep(1)
+        auth.write_text(json.dumps(stored))
 """
 
 
@@ -298,6 +301,13 @@ async def test_a_login_that_ends_soon_is_renewed_outside_the_sandbox(client, apx
     assert "GROK_AUTH" not in before["env"]
 
 
+async def test_grok_is_not_stopped_while_it_writes_its_new_login(client, apx, worker, lane, settings, db):  # noqa: F811
+    settings.timeout_minutes = 45
+    lane.login(soon(minutes=5))
+    lane.allowance(10, renewed=soon(hours=5), writes_slowly=True)
+    assert (await run_grok(client, worker, db))["status"] == "review"
+
+
 async def test_a_login_that_is_not_renewed_is_not_used(client, apx, worker, lane, settings, db):  # noqa: F811
     settings.timeout_minutes = 45
     lane.login(soon(minutes=5))
@@ -486,6 +496,9 @@ def commit(trailer="", headline="APX-1: x"):
 def test_whose_commits_they_are():
     assert commits_by([commit(GROK_TRAILER), commit("Why\n\n" + GROK_TRAILER), commit(), commit(
         headline="Merge branch 'main' into forge/APX-1")]) == (2, 1)
+    assert commits_by([commit(GROK_TRAILER, headline="Merge the two date helpers"), commit(
+        headline="Merge the two sort helpers"), commit(headline="Merge pull request #12 from x/y"),
+        commit(headline="Merge remote-tracking branch 'origin/main'")]) == (1, 1)
     # Only a line of its own counts, not a mention
     assert commits_by([commit(f"Fixes what `{GROK_TRAILER}` broke")]) == (0, 1)
 

@@ -13,6 +13,8 @@ GROK_ENV = {
 }
 # The line the Forge worker ends a commit with when Grok wrote the change
 GROK_TRAILER = "Assisted-by: Grok (Grok Build)"
+# As git and GitHub word a merge; "Merge the two helpers" is somebody's change
+MERGE_HEADLINE = re.compile(r"Merge (remote-tracking )?(branch|commit|tag) '|Merge pull request #\d")
 
 
 def commits_by(commits: list) -> tuple[int, int]:
@@ -20,11 +22,11 @@ def commits_by(commits: list) -> tuple[int, int]:
     A commit that only merges main in is neither."""
     grok = others = 0
     for commit in commits:
-        if not isinstance(commit, dict) or str(commit.get("messageHeadline", "")).startswith("Merge "):
+        if not isinstance(commit, dict):
             continue
         if GROK_TRAILER in str(commit.get("messageBody", "")).splitlines():
             grok += 1
-        else:
+        elif not MERGE_HEADLINE.match(str(commit.get("messageHeadline", ""))):
             others += 1
     return grok, others
 

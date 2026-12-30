@@ -232,6 +232,7 @@ async def read_allowance(grok: str, lasts: float = 0) -> Allowance | None:
     sandbox, on its own login and in an empty folder, and also renews a login that would end
     within `lasts` seconds: there only, so the reviews keep a login that works."""
     folder = own_folder()
+    renewable = not login(folder)[2]
     with tempfile.TemporaryDirectory(prefix="forge-grok-") as home:
         env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "TZ") if name in os.environ}
         env |= {**GROK_ENV, **COMPAT_OFF, "HOME": home, "GROK_HOME": str(folder),
@@ -252,10 +253,10 @@ async def read_allowance(grok: str, lasts: float = 0) -> Allowance | None:
         try:
             until = time.monotonic() + RENEW_SECONDS
             # Never cut it off while it may be renewing: the new login would be lost, and the old
-            # one no longer works
-            while proc.returncode is None and time.monotonic() < until:
+            # one no longer works. A file that can't be read for a moment is one being written
+            while renewable and proc.returncode is None and time.monotonic() < until:
                 _, left, problem = login(folder)
-                if problem or left >= lasts:
+                if not problem and left >= lasts:
                     break
                 await asyncio.sleep(CHECK_SECONDS)
         finally:
