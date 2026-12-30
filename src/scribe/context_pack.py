@@ -212,7 +212,9 @@ async def changes(folder: Path, commit: str) -> Counter:
     """How many of the last commits changed each file."""
     named = await _git(folder, "log", "--format=", "--name-only", "-z", "--no-show-signature",
                        f"-n{COMMITS_LOOKED_AT}", commit, "--")
-    return Counter(name.strip("\n") for name in (named or b"").decode("utf-8", "replace").split("\0")
+    if named is None:
+        raise GitFailed("the last commits can't be read")
+    return Counter(name.strip("\n") for name in named.decode("utf-8", "replace").split("\0")
                    if name.strip("\n"))
 
 
@@ -226,9 +228,10 @@ async def contents(folder: Path, blobs: list[Blob]) -> dict[str, str]:
         raise GitFailed("the files can't be read")
     texts, at = {}, 0
     for blob in blobs:
-        end = answer.index(b"\n", at)
-        found = answer[at:end].split()
-        if len(found) != 3:  # "<sha> missing": a partial clone
+        end = answer.find(b"\n", at)
+        found = answer[at:max(end, at)].split()
+        # Not all there: "<sha> missing" (a partial clone), or an answer that was cut short
+        if len(found) != 3 or not found[2].isdigit() or len(answer) <= end + int(found[2]):
             raise GitFailed("the checkout doesn't have every file")
         start, size = end + 1, int(found[2])
         at = start + size + 1
@@ -401,12 +404,15 @@ def compose(pack: Pack, name: str, tree_shown: str, now: datetime) -> str:
                      f"{_named(pack.hidden)}.")
     if pack.audience == GROK:
         lines.append("- Every at sign is shown as @.")
-    out = ["<about>", *lines, "</about>", "", "<tree>", tree_shown, "</tree>", ""]
+
+    def inside(text: str) -> str:
+        """So that no name or file can end the part of the pack it is in."""
+        return OWN_TAGS.sub(r"<\\/\1>", text)
 
     def tagged(tag: str, path: str, text: str, more: str = "") -> list[str]:
-        # So that a file can't end its own part of the pack
-        body = OWN_TAGS.sub(r"<\\/\1>", text.strip("\n"))
-        return [f'<{tag} path="{html.escape(path)}"{more}>', body, f"</{tag}>", ""]
+        return [f'<{tag} path="{html.escape(path)}"{more}>', inside(text.strip("\n")), f"</{tag}>", ""]
+    out = ["<about>", inside("\n".join(lines)), "</about>", "",
+           "<tree>", inside(tree_shown), "</tree>", ""]
     if pack.docs:
         out += ["<project_docs>", ""]
         for path, text in pack.docs.items():
@@ -654,13 +660,17 @@ def _save(file: Path, text: str) -> None:
 
 async def write_pack(project: Project, audience: str = CLAUDE, only: tuple[str, ...] = (),
                      tokens: int | None = None) -> Pack:
+    def no_longer_public() -> None:
+        # Made while it was, and not to be handed over any more
+        for part in (False, True):
+            _file(project, GROK, part).unlink(missing_ok=True)
     await asyncio.to_thread(_claim, _file(project, audience).parent, project.apex_id)
+    if project.key not in PUBLIC_REPOS:  # the job only makes Claude's then, and asks no further
+        no_longer_public()
     try:
         pack = await build(project, audience, only, tokens)
     except NotPublic:
-        # Made while it was public, and not to be handed over any more
-        for part in (False, True):
-            _file(project, GROK, part).unlink(missing_ok=True)
+        no_longer_public()
         raise
     pack.file = _file(project, audience, bool(pack.only))
     await asyncio.to_thread(_save, pack.file, pack.text)
