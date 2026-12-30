@@ -1,0 +1,94 @@
+// Tests for lib/decisions.ts: the Decisions page's filters and its form.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const modulePath = fileURLToPath(new URL('../lib/decisions.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const lib = compiled.exports;
+
+const APX = { id: 'p1', apex_id: 'APEX-1', key: 'APX', name: 'APEX' };
+const OLD = { id: 'p2', apex_id: 'APEX-2', key: null, name: 'Loose' };
+
+const decision = (extra = {}) => ({
+  id: 'd1', ref: 'D-001', project: APX, date: '2026-12-30', title: 'Backups go to Drive',
+  decision_made: 'Backups go to Drive', rationale: 'Free up to 15 GB', context: null,
+  options_considered: ['A NAS'], revisit_trigger: null, made_by: 'Hunter', replaced_by: null, replaces: [],
+  ...extra,
+});
+
+describe('filterDecisions', () => {
+  const list = [
+    decision({ id: 'd3', ref: 'D-002', title: 'Backblaze', decision_made: 'Backblaze', options_considered: [] }),
+    decision({ replaced_by: 'D-002' }),
+    decision({ id: 'd2', project: OLD, title: 'No ads', decision_made: 'No ads', options_considered: [] }),
+  ];
+  const ids = (filter) => lib.filterDecisions(list, filter).map(d => d.id);
+
+  test('replaced ones only when asked for, by project and by words', () => {
+    assert.deepEqual(ids({}), ['d3', 'd2']);
+    assert.deepEqual(ids({ replaced: true }), ['d3', 'd1', 'd2']);
+    assert.deepEqual(ids({ project: 'p2' }), ['d2']);
+    assert.deepEqual(ids({ project: 'all', replaced: true, search: 'NAS 15' }), ['d1']);
+    assert.deepEqual(ids({ search: 'd-002' }), ['d3']);
+  });
+
+  test('the projects that have some, once each', () => {
+    assert.deepEqual(lib.projectsOf(list).map(lib.projectLabel), ['APEX-2', 'APX']);
+  });
+});
+
+test('a title is shown apart only when it is not how the decision starts', () => {
+  assert.equal(lib.hasOwnTitle(decision()), false);
+  assert.equal(lib.hasOwnTitle(decision({ title: 'Backups go…', decision_made: 'Backups  go\nto Drive' })), false);
+  assert.equal(lib.hasOwnTitle(decision({ title: 'Backups' , decision_made: 'They go to Drive' })), true);
+});
+
+test('a day is the same in every time zone', () => {
+  assert.equal(lib.dayLabel('2026-12-30'), 'Dec 30, 2026');
+  assert.equal(lib.dayLabel('2026-01-01'), 'Jan 1, 2026');
+  assert.equal(lib.dayLabel('soon'), 'soon');
+});
+
+describe('the form', () => {
+  const typed = (extra = {}) => ({ ...lib.emptyForm('p1'), decision_made: ' Backblaze ', rationale: 'Full', ...extra });
+
+  test('a new decision', () => {
+    const { body } = lib.bodyOf(typed({ options_considered: 'S3\n\n A NAS ' }), 'D-001');
+    assert.deepEqual(body, {
+      project_id: 'p1', decision_made: 'Backblaze', rationale: 'Full', title: null, context: null,
+      options_considered: ['S3', 'A NAS'], revisit_trigger: null, made_by: null, date: null, instead_of: 'D-001',
+    });
+    assert.equal(lib.bodyOf(typed()).body.instead_of, null);
+    assert.match(lib.bodyOf(typed({ project_id: '' })).error, /project/);
+    assert.match(lib.bodyOf(typed({ decision_made: ' ' })).error, /what was decided/);
+    assert.match(lib.bodyOf(typed({ rationale: '' })).error, /why/);
+  });
+
+  test('a correction sends only what changed', () => {
+    const base = lib.formOf(decision({ options_considered: ['A\nNAS', 'S3'] }));
+    assert.equal(base.options_considered, 'A NAS\nS3');
+    assert.deepEqual(lib.patchOf(base, base), { body: {} });
+    assert.deepEqual(lib.patchOf(base, { ...base, rationale: 'It is free ', title: '' }),
+      { body: { rationale: 'It is free', title: null } });
+    assert.deepEqual(lib.patchOf(base, { ...base, options_considered: '' }), { body: { options_considered: [] } });
+    assert.match(lib.patchOf(base, { ...base, date: '' }).error, /date/);
+    assert.match(lib.patchOf(base, { ...base, rationale: ' ' }).error, /why/);
+  });
+
+  test('the API says what is wrong where it can', () => {
+    assert.equal(lib.saveError(409, 'D-001 was already replaced by D-002.'), 'D-001 was already replaced by D-002.');
+    assert.equal(lib.saveError(422, null), 'Could not save the decision.');
+    assert.equal(lib.saveError(500, 'trace'), 'Could not save the decision.');
+    assert.equal(lib.decisionPath('a b'), '/api/decisions/a%20b');
+    assert.equal(lib.decisionPath(), '/api/decisions');
+  });
+});

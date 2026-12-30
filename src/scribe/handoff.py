@@ -18,6 +18,7 @@ from sqlalchemy import and_, or_, select, update
 from src.db.models import ChangeRequest, Decision, DocSyncState, Handoff, KnownIssue, Note, Project, Task
 from src.db.session import AsyncSessionLocal
 from src.events import emit
+from src.scribe.decisions import in_words, newest_first
 from src.scribe.schema import load
 from src.scribe.store import AUTO_TOOL, Store, live_projects, zone
 from src.scribe.sync import sync_project
@@ -38,6 +39,9 @@ REMEMBERED = 300
 TASK_DAYS = timedelta(days=3)
 HANDOFF_FILE = "docs/handoff.md"
 LEFT_OUT = "(left out: it looks like it holds a key, token or password)"
+DECISIONS_NAMED = 8   # of the ones that stand, in every handoff
+DECIDED = ("Already decided, so not to be opened again without a new reason (docs/decisions.md says why, "
+           "and what would reopen each):")
 UNDER_WAY = ("queued", "planning", "building", "review", "approved")
 
 
@@ -170,7 +174,7 @@ async def what_happened(session, project: Project, since: datetime,
     for issue in await rows(KnownIssue, KnownIssue.resolved_at > since, order=KnownIssue.resolved_at):
         lines.append(f"Issue solved: {one_line(issue.description)}")
     for decision in await rows(Decision, Decision.created_at > since, order=Decision.created_at):
-        lines.append(f"Decided: {one_line(decision.title)}: {one_line(decision.decision_made)}")
+        lines.append(f"Decided: {one_line(in_words(decision))}")
     for note in await rows(Note, Note.created_at > since, order=Note.created_at):
         lines.append(f"Note: {one_line(note.content)}")
     return [requests, tasks, lines], names
@@ -215,6 +219,13 @@ def compose(happened: str, store: Store, requests: list[ChangeRequest],
             f"\n{one_line(free.description, 500)}" if free.description else "")
     else:
         following = "Ask the owner what comes first: APEX has no open task that can be started."
+    stand = sorted((d for d in store.rows["decision-log"] if not d.replaced_by),
+                   key=newest_first, reverse=True)
+    decided = listed([f"{d.apex_decision_id}: {one_line(d.title, 120)}" for d in stand[:DECISIONS_NAMED]]
+                     + ([f"and {len(stand) - DECISIONS_NAMED} earlier ones"]
+                        if len(stand) > DECISIONS_NAMED else []))
+    if decided:
+        decided = f"{DECIDED}\n{decided}"
 
     def both(*parts):
         return "\n\n".join(part for part in parts if part)
@@ -222,7 +233,7 @@ def compose(happened: str, store: Store, requests: list[ChangeRequest],
             "what_remains": both(remains, _quote(last, "what_remains")),
             "what_is_blocked": both(blocked, _quote(last, "what_is_blocked"))
             or "Nothing that APEX knows of",
-            "next_model_should": both(following, _quote(last, "next_model_should"))}
+            "next_model_should": both(following, decided, _quote(last, "next_model_should"))}
 
 
 # ── One project ───────────────────────────────────────────────────

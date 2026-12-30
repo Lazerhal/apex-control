@@ -25,10 +25,10 @@ RUN, ASK, REFUSE, UNCLEAR = "run", "ask", "refuse", "unclear"
 READ_ONLY = frozenset({"status", "projects", "today", "inbox", "costs", "approvals", "help",
                        "brief", "weekly", "recommend"})
 # Read only without an argument; with one, they change something
-READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task"})
+READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task", "decide"})
 READ_ONLY_KEYED = frozenset({"project", "summary", "missing"})  # /<name> KEY
 CHANGES = frozenset({"task", "note", "idea", "forge", "scout", "mode", "pause", "resume", "gpu",
-                     "shutdown", "reboot", "new", "build"})
+                     "shutdown", "reboot", "new", "build", "decide"})
 # Decisions on an approval request: only ever typed
 TYPED_ONLY = frozenset({"approve", "reject", "confirm", "promote"})
 # Words the rules read as part of a request, never as a project's name
@@ -39,7 +39,7 @@ RESERVED = frozenset(
        "computer", "conversation", "research", "privately", "offline", "yes", "no", "please",
        "austin", "hermes", "normal", "quiet", "covert", "high", "performance", "gaming",
        "today", "tomorrow", "weekly", "review", "summary", "missing", "docs", "documents",
-       "recommendations", "status", "brief", "briefing", "inbox", "help", "change", "requests",
+       "recommendations", "decision", "decisions", "decided", "status", "brief", "briefing", "inbox", "help", "change", "requests",
        # The small words the rules are made of
        "the", "for", "and", "add", "off", "turn", "make", "put", "set", "show", "list", "what",
        "how", "this", "that", "with", "into", "from", "about", "my", "new", "create", "log",
@@ -55,6 +55,8 @@ MAX_GPU_HOURS = 24
 IDEA_TITLE_CHARS = 120  # IdeaCreate.title
 TYPED_ONLY_REPLY = ("Decisions on approval requests are only taken as typed commands, so a "
                     "misheard number never decides the wrong one. Send /{name} yourself.")
+DECISION_WHY = ("Why? The decision journal keeps the reason too. Say it again with \"because\", e.g. "
+                "log a decision for {key}: ... because ...")
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,10 @@ _KEYED_READS = [
     (_KEY + r"(?:'s)?\s+(?:open\s+|unfinished\s+)?tasks", "task"),
     (r"(?:show|list|read)\s+(?:me\s+)?(?:the\s+)?(?:last\s+)?notes\s+(?:for|in|on)\s+" + _KEY, "note"),
     (_KEY + r"(?:'s)?\s+notes", "note"),
+    (r"(?:show|list|read|what\s+are)\s+(?:me\s+)?(?:the\s+)?decisions\s+(?:for|in|on|about)\s+" + _KEY,
+     "decide"),
+    (_KEY + r"(?:'s)?\s+decisions", "decide"),
+    (r"what\s+(?:did|have)\s+(?:i|we)\s+decided?\s+(?:for|in|on|about)\s+" + _KEY, "decide"),
     (r"(?:show\s+(?:me\s+)?|open\s+|tell\s+me\s+about\s+|how(?:'s| is)\s+|what(?:'s| is)\s+up\s+with\s+)"
      + _KEY + r"(?:\s+(?:doing|going|looking))?", "project"),
     (_KEY + r"(?:\s+status)?", "project"),
@@ -163,6 +169,11 @@ _KEYED_CHANGES = [
     (r"(?:" + _ADD + r"\s+(?:a\s+)?note)" + _SEP + r"(?P<rest>.+?)\s+(?:to|for|in|on|under)\s+"
      + _KEY + r"(?:'s)?(?:\s+notes)?", "note"),
     (_KEY + r"\s+note" + _SEP + r"(?P<rest>.+)", "note"),
+    # /decide KEY <what> because <why>
+    (r"(?:" + _ADD + r"\s+(?:a\s+)?(?:new\s+)?decision|decision)\s+(?:to|for|in|on|under|about)\s+" + _KEY
+     + _SEP + r"(?P<rest>.+)", "decide"),
+    (_KEY + r"\s+decision" + _SEP + r"(?P<rest>.+)", "decide"),
+    (r"(?:i|we)(?:\s+have|'ve)?\s+decided\s+(?:for|in|on)\s+" + _KEY + _SEP + r"(?P<rest>.+)", "decide"),
     # /forge KEY <request>
     (r"(?:have|ask|tell|get)\s+forge\s+(?:to\s+)?(?P<rest>.+?)\s+(?:in|on|for)\s+" + _KEY
      + r"(?:'s)?(?:\s+repo)?", "forge"),
@@ -217,6 +228,7 @@ _GPU_CLEAR = re.compile(r"(?:i(?:'m|\s+am)\s+)?(?:done|finished)\s+(?:gaming|pla
                         r"|(?:clear|free)\s+the\s+gpu|gpu\s+clear", re.IGNORECASE)
 _NEW = re.compile(r"(?:start\s+(?:a\s+)?new\s+conversation|new\s+conversation|start\s+over|"
                   r"forget\s+(?:this|our)\s+conversation)", re.IGNORECASE)
+_HAS_WHY = re.compile(r"\S[\s,;]+because\s+\S|\S\s*\|\s*\S", re.IGNORECASE)  # as /decide reads it
 _DECISION = re.compile(r"(?P<name>approve|reject|confirm|promote)\b", re.IGNORECASE)
 _NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
 
@@ -329,12 +341,19 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
                 if m.group("key").isupper() and len(m.group("key")) <= 6:
                     return _which_project(command, m.group("key"), keys, rest)
                 continue
+            if command == "decide" and not _HAS_WHY.search(rest):
+                return Understood(UNCLEAR, reply=DECISION_WHY.format(key=key))
             return Understood(ASK, f"/{command} {key} {rest}")
-    # A task or note with no project named at all
-    if m := re.fullmatch(r"(?:" + _ADD + r"\s+(?:a\s+|an\s+)?(?:new\s+)?(?P<what>task|note)|new\s+(?P<what2>task))"
+    # A task, note or decision with no project named at all
+    if m := re.fullmatch(r"(?:" + _ADD + r"\s+(?:a\s+|an\s+)?(?:new\s+)?(?P<what>task|note|decision)|new\s+(?P<what2>task))"
                          + _SEP + r"(?P<rest>.+)", said, re.IGNORECASE):
         rest = m.group("rest").strip(" ,.:;-–—\"'")
-        return _which_project((m.group("what") or m.group("what2")).lower(), None, keys, rest)
+        command = (m.group("what") or m.group("what2")).lower()
+        if command == "decision":
+            command = "decide"
+            if not _HAS_WHY.search(rest):
+                return Understood(UNCLEAR, reply=DECISION_WHY.format(key="<KEY>"))
+        return _which_project(command, None, keys, rest)
     if m := _IDEA.fullmatch(said):
         rest = m.group("rest").strip(" ,.:;-–—\"'")
         if rest:
@@ -384,7 +403,7 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
 def _which_project(command: str, said_key: str | None, keys: frozenset[str],
                    rest: str = "") -> Understood:
     known = ", ".join(sorted(keys)) or "none yet"
-    what = {"task": "task", "note": "note", "forge": "Forge request"}[command]
+    what = {"task": "task", "note": "note", "forge": "Forge request", "decide": "decision"}[command]
     start = (f"There is no project with the key {said_key.upper()[:10]}. " if said_key
              else "")
     if not rest or not keys:
@@ -453,13 +472,15 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     if name in READ_ONLY_BARE and not args:
         return Understood(RUN, f"/{name}")
-    if name in ("task", "note") and len(args) == 1:  # the project's tasks or notes
+    if name in ("task", "note", "decide") and len(args) == 1:  # the project's tasks, notes or decisions
         return Understood(RUN, f"/{name} {key}") if (key := _key_in(args[0], keys)) else None
     if name == "forge" and args[:1] == ["status"] and len(args) == 1:
         return Understood(RUN, "/forge status")
     if name not in CHANGES:
         return None
-    if name in ("task", "note", "forge"):
+    if name == "decide" and not (len(args) == 2 and _HAS_WHY.search(args[1])):
+        return None
+    if name in ("task", "note", "forge", "decide"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
                 "status", "cancel", "lite", "hide", "unhide"):
             return None

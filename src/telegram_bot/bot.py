@@ -61,6 +61,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/project <KEY> — one project and its unfinished tasks\n"
         "/task <KEY> <title> — add a task (without a title: the unfinished tasks)\n"
         "/note <KEY> <text> — add a note (without a text: the last notes)\n"
+        "/decide <KEY> <what> because <why> — log a decision (without a text: the ones that stand)\n"
         "/summary <KEY> — last handoff, documents score and open tasks\n"
         "/missing <KEY> — what the project's documents still lack\n"
         "/idea <title> | <description> — log an idea\n"
@@ -1558,6 +1559,91 @@ async def cmd_task(project: dict, text: str) -> str:
     return f"{task['apex_task_id']} added to {project['name']}: {one_line(task['title'])}"
 
 
+# ── /decide: the decision journal ─────────────────────────────────
+
+DECIDE_USAGE = ("Usage:\n/decide <KEY> <what> because <why> — log a decision, e.g. /decide APX Backups go to "
+                "Google Drive because it is free up to 15 GB\n"
+                "/decide <KEY> <what> | <why> | <what would reopen it> — the same, in parts\n"
+                "/decide <KEY> instead of D-12: <what> because <why> — it takes D-12's place\n"
+                "/decide <KEY> — the decisions that stand\n"
+                "/decide <KEY> D-12 — one, with its reasons\n"
+                "/decide <KEY> ? <words> — find some, replaced ones too")
+DECIDE_WHY = ("Not logged: say why too, so it isn't opened again later. For example:\n"
+              "/decide {key} {what} because ...")
+DECISIONS_SHOWN = 10
+DECISION_REF = re.compile(r"D-?\d{1,7}", re.IGNORECASE)
+INSTEAD_OF = re.compile(r"(?:instead\s+of|replac(?:e|es|ing))\s+(D-?\d{1,7})(?:\s+with\s+|\s*[:,]\s*|\s+)(.+)",
+                        re.IGNORECASE | re.DOTALL)
+BECAUSE = re.compile(r"[\s,;]+because\s+", re.IGNORECASE)
+
+
+def decision_day(decision: dict) -> str:
+    day = date.fromisoformat(decision["date"])
+    return f"{day.strftime('%b')} {day.day}, {day.year}"
+
+
+def decision_text(decision: dict) -> str:
+    """One decision with all there is to it."""
+    made = f" by {decision['made_by']}" if decision["made_by"] else ""
+    lines = [f"{decision['ref'] or 'D-?'} on {decision['project']['name']}, {decision_day(decision)}{made}"]
+    if decision["replaced_by"]:
+        lines.append(f"No longer stands: {decision['replaced_by']} took its place.")
+    if decision["replaces"]:
+        lines.append(f"Took the place of {', '.join(decision['replaces'])}.")
+    lines += ["", decision["decision_made"], "", f"Why: {decision['rationale']}"]
+    lines += [f"{label}: {text}" for label, text in (
+        ("What it was about", decision["context"]),
+        ("Also considered", "; ".join(decision["options_considered"])),
+        ("Reopen if", decision["revisit_trigger"])) if text]
+    return "\n".join(lines)
+
+
+def decision_list(found: dict, title: str) -> list[str]:
+    shown = found["decisions"]
+    lines = [f"{title} ({found['total']}):"]
+    for decision in shown:
+        gone = f" (replaced by {decision['replaced_by']})" if decision["replaced_by"] else ""
+        lines.append(f"{decision['ref'] or 'D-?'} {one_line(decision['title'], 120)}{gone}")
+    if found["total"] > len(shown):
+        lines.append(f"… and {found['total'] - len(shown)} more, on the Decisions page")
+    return lines
+
+
+@project_command(DECIDE_USAGE, adds=True)
+async def cmd_decide(project: dict, text: str) -> str:
+    chosen = {"project_id": project["id"]}
+    if not text or text.startswith("?"):
+        words = text.removeprefix("?").strip()
+        found = await api_json(
+            "GET", "/api/decisions", "fetch the decisions",
+            params={**chosen, "limit": DECISIONS_SHOWN, **({"q": words} if words else {"standing": True})})
+        if not found["decisions"]:
+            return (f"No decision on {project['name']} has all of those words." if words
+                    else f"No decisions are logged for {project['name']} yet.\n\n{DECIDE_USAGE}")
+        title = "Decisions with those words" if words else "Decisions that stand"
+        return "\n".join([project["name"], *decision_list(found, title), "",
+                          f"/decide {project['key']} {found['decisions'][0]['ref'] or 'D-n'} says why."])
+    if DECISION_REF.fullmatch(text):
+        return decision_text(await api_json("GET", f"/api/decisions/{text}", "find the decision",
+                                            params=chosen))
+    old = None
+    if instead := INSTEAD_OF.fullmatch(text):
+        old, text = instead[1], instead[2]
+    parts = text.split("|", 2) if "|" in text else BECAUSE.split(text, maxsplit=1)
+    what, why, reopen = [*(part.strip() for part in parts), "", ""][:3]
+    if not what:
+        return DECIDE_USAGE
+    if not why:
+        return DECIDE_WHY.format(key=project["key"], what=one_line(what, 200))
+    made = await api_json("POST", "/api/decisions", "log the decision", json={
+        **chosen, "decision_made": what, "rationale": why, "revisit_trigger": reopen or None,
+        "instead_of": old})
+    lines = [f"{made['ref']} logged for {project['name']}: {one_line(made['title'], 200)}"]
+    if made["replaces"]:
+        lines.append(f"It takes the place of {', '.join(made['replaces'])}.")
+    return "\n".join(lines)
+
+
 # ── /missing and /summary ─────────────────────────────────────────
 
 MISSING_USAGE = ("Usage:\n/missing <KEY> — what a project's documents still lack, and their score, "
@@ -2877,6 +2963,7 @@ COMMANDS = {
     "project": (cmd_project, True),
     "note": (cmd_note, True),
     "task": (cmd_task, True),
+    "decide": (cmd_decide, True),
     "missing": (cmd_missing, True),
     "summary": (cmd_summary, True),
     "recommend": (cmd_recommend, True),

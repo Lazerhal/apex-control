@@ -374,6 +374,7 @@ projects - List projects
 project - One project and its unfinished tasks: /project KEY
 task - Add a task: /task KEY title, or /task KEY for the unfinished ones
 note - Add a note: /note KEY text, or /note KEY for the last ones
+decide - Log a decision: /decide KEY what because why, or /decide KEY for the ones that stand
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
@@ -911,6 +912,37 @@ in `local_path`, without fetching), finished tasks, change requests, decisions, 
 notes. No model is involved. The last handoff a person or a session wrote is quoted for 30 days. There
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
+
+### Decision journal
+
+What was decided on each project and why, so that a new session goes on from it instead of opening it
+again (`src/scribe/decisions.py`). It is the project's decision log, `docs/decisions.md`, which had
+to be edited by hand before. Three ways to add to it, all with the reason:
+
+- Telegram: `/decide APX Backups go to Google Drive because it is free up to 15 GB`, or in parts,
+  `/decide APX what | why | what would reopen it`. Plain words and voice memos work too ("log a
+  decision for APX: ... because ..."), after your yes. `/decide APX` lists the ones that stand,
+  `/decide APX D-12` shows one with its reasons, and `/decide APX ? backup` searches them.
+- The dashboard's Decisions page, for all projects, with the fields the short form leaves out: what
+  else was considered, what it was about, who decided it and when.
+- A Claude session on this PC, which says who decided it:
+
+      .venv/bin/python -m src.scribe.decisions add APX "Backups go to Google Drive" \
+          --why "Free up to 15 GB" --reopen "They grow past 15 GB" --by "Claude Code"
+      .venv/bin/python -m src.scribe.decisions list APX backup    # also: show APX D-12
+
+When you decide otherwise, log the new one in the old one's place: `/decide APX instead of D-12: ...
+because ...`, "Decide otherwise" on the page, or `--instead-of D-12`. The old one stays in the journal
+as replaced. "Correct" on the page is for how one is written down, and "Delete" for one logged by
+mistake; what a deleted one had replaced stands again.
+
+Sessions meet it by themselves: the nightly handoff names the newest eight that stand and says not to
+open them again without a new reason, and the context pack for Claude holds `docs/decisions.md`. The
+file follows within 15 minutes, and can still be edited: emptying Replaced by makes a decision stand
+again. Text shaped like a key or password is refused. No model is involved. `GET`/`POST
+/api/decisions`, `GET /api/decisions/{D-n}?project_id=`, `PATCH`/`DELETE /api/decisions/{id}`; module
+`scribe` events `decision.created`, `.updated`, `.deleted`, without the words. Replaced by, and that a
+decision's context may be left out, are APEX's own, not yet in `apex-project-templates`.
 
 ### Context packs (Repomix)
 
