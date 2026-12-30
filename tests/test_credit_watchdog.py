@@ -123,6 +123,7 @@ def watch(*lines, budget=10.0, plan_budget=500.0, project=True, **more):
     (20, 10, 200), (85, 10, 800),  # past the budget, each doubling
     (0, 10, None), (3, 0, None),  # a budget of 0 isn't watched
     (0, 0.004, None), (0.002, 0.004, 50),
+    (3, 1e-7, None),  # nor one that rounds to nothing (and the doubling ends)
 ])
 def test_levels(usd, budget, level):
     assert watch(line(usd=usd), budget=budget).level == level

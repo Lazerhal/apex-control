@@ -125,7 +125,8 @@ class Watch:
     def level(self) -> int | None:
         """The highest threshold the paid spend has reached: one of LEVELS, or 200, 400, 800...%
         once it has doubled past the budget. None: under them all."""
-        if self.budget_usd <= 0 or self.paid_usd <= 0:
+        # A budget too small for a threshold of its own (rounded to nothing) counts as none
+        if threshold(self.budget_usd, LEVELS[-1][0]) <= 0 or self.paid_usd <= 0:
             return None
         reached = next((pct for pct, _ in LEVELS
                         if self.paid_usd >= threshold(self.budget_usd, pct)), None)
