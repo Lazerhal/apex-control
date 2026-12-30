@@ -343,6 +343,40 @@ async def test_a_broken_manifest_settles_nothing(docs, repo):
     assert await docs.look(save=True) == {TECH: ["no longer a dependency, still named here: flask"]}
 
 
+async def test_a_broken_manifest_does_not_settle_the_finding(docs, repo):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"requirements.txt": "fastapi\n"})
+    await freshness.run_job()
+    before = await docs.finding()
+    assert before["severity"] == "medium" and "flask" in before["rationale"]
+    repo.commit(ago(5), {"web/package.json": "{broken"})
+    await freshness.run_job()
+    after = await docs.finding()
+    assert after["severity"] == "medium" and after["rationale"] == before["rationale"]
+    assert await docs.warned()
+    repo.commit(ago(4), {"web/package.json": "{}", "requirements.txt": "fastapi\nflask\n"})
+    await freshness.run_job()
+    assert (await docs.finding())["severity"] == "low" and not await docs.warned()
+
+
+async def test_what_was_there_all_along_is_not_new(docs, repo):
+    """The code that the document was in line with had a manifest that couldn't be read."""
+    repo.commit(ago(40), {"web/package.json": '{"dependencies": {"stripe": "1",}}'})
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"web/package.json": '{"dependencies": {"stripe": "1"}}'})
+    assert await docs.look(save=True) == {}
+    repo.commit(ago(9), {"web/package.json": '{"dependencies": {"stripe": "1", "next": "1"}}'})
+    assert await docs.look() == {TECH: ["new dependencies: next"]}
+
+
+async def test_more_manifests_than_are_read(docs, repo, monkeypatch):
+    monkeypatch.setattr(freshness, "MANIFESTS_READ", 1)
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"a/package.json": "{}"})  # takes the place of requirements.txt
+    assert await docs.look(save=True) == {}
+    assert (await docs.memory())["docs"][TECH].get("known") is None
+
+
 @pytest.mark.parametrize("setting", ["grep.lineNumber", "grep.column", "color.ui", "color.grep"])
 async def test_the_users_git_settings_change_nothing(docs, repo, setting):
     await docs.changed(ago(30))
@@ -424,12 +458,12 @@ async def test_the_repos_own_document_is_pointed_to(docs, repo):
 async def test_the_main_branch_as_github_has_it_and_not_the_working_folder(docs, repo, tmp_path):
     await docs.changed(ago(30))
     copy = tmp_path / "copy"
-    subprocess.run(["git", "clone", "-q", str(repo.path), str(copy)], check=True, capture_output=True)
+    repo.git("clone", "-q", str(repo.path), str(copy))
     await docs.db.execute("update projects set local_path = $1", str(copy))
     (copy / "app.py").write_text('import os\nos.environ["NOT_COMMITTED"]\n')
     repo.commit(ago(5), {"new.py": 'import os\nos.environ["NEW_KEY"]\n'})
     assert await docs.look() == {}  # nothing is fetched
-    subprocess.run(["git", "-C", str(copy), "fetch", "-q"], check=True, capture_output=True)
+    repo.git("-C", str(copy), "fetch", "-q")
     assert await docs.look() == {ENVIRONMENT: ["the code reads NEW_KEY, not listed here"]}
 
 

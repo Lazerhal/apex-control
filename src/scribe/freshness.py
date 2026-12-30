@@ -72,7 +72,7 @@ SOURCE = "scribe"
 FAMILY = f"{SOURCE} docs "  # and the memory's round: what its finding is found by
 COMPARED = "Compared with "
 NAMES_SHOWN = 8
-MANIFESTS_READ = 40
+MANIFESTS_READ = 60
 
 # ── What the code says ────────────────────────────────────────────
 
@@ -126,7 +126,7 @@ class Code:
     env: set[str] = field(default_factory=set)
     dependencies: set[str] = field(default_factory=set)       # what it runs with
     declared: set[str] = field(default_factory=set)           # those, and for tests, tools and extras
-    unread: bool = False                                      # a manifest that makes no sense
+    unread: bool = False                                      # not all: one makes no sense, or too many
     run_files: dict[str, str] = field(default_factory=dict)   # path: what is in it, as git's hash
     run_with: dict[str, str] = field(default_factory=dict)    # "Node, server/package.json": ">=20"
     scripts: set[str] = field(default_factory=set)            # what "npm run" takes
@@ -260,6 +260,7 @@ async def read_code(folder: Path, commit: str) -> Code:
         if depth <= 2 and (name in ("package.json", "pyproject.toml")
                            or name.startswith("requirements") and name.endswith(".txt")):
             manifests.append((path, name, parts[2]))
+    code.unread = len(manifests) > MANIFESTS_READ
     for path, name, blob in manifests[:MANIFESTS_READ]:
         if (text := await _git(folder, "cat-file", "blob", blob)) is None:
             raise GitFailed("a file can't be read")
@@ -347,7 +348,9 @@ async def _environment(said: dict, was: Code, now: Code, still) -> Behind:
 async def _services(said: str, was: Code, now: Code, still) -> Behind:
     def known(service):
         return any(mentions(said, sign) for sign in (service, *KNOWN_SERVICES[service]))
-    found = Behind(lacks=sorted(s for s in now.services - was.services if not known(s)))
+    # Next to a commit that couldn't be read whole, what was there all along would seem new
+    found = Behind(lacks=[] if was.unread else sorted(
+        s for s in now.services - was.services if not known(s)))
     if found.lacks:
         found.why.append(f"{named(found.lacks)} came into the code, not named here")
     gone = [s for s in was.services - now.services if known(s)]
@@ -359,8 +362,8 @@ async def _services(said: str, was: Code, now: Code, still) -> Behind:
 
 
 def _tech_stack(said: str, was: Code, now: Code) -> Behind:
-    found = Behind(lacks=sorted(name for name in now.dependencies - was.dependencies
-                                if not mentions(said, name)))
+    found = Behind(lacks=[] if was.unread else sorted(
+        name for name in now.dependencies - was.dependencies if not mentions(said, name)))
     if found.lacks:
         found.why.append(f"new dependencies: {named(found.lacks)}")
     families = {name.split("/")[0] for name in now.declared if name.startswith("@")}
@@ -477,12 +480,17 @@ async def look(project: Project, data: dict[str, dict], memory: dict, activity: 
             found = await _services(_said(said), await code(known), await code(commit), still)
         else:
             found = _tech_stack(_said(said), await code(known), await code(commit))
-            if (await code(commit)).unread:
-                checked.unsure.add(path)
             # Someone who says that it is right says so of that code, and not of what comes after
             written = base if start > datetime.fromisoformat(doc["at"]) else await _as_of(
                 folder, tip, min(since + WRITTEN_AHEAD, code_at))
             found.why += _run_files(await code(written), await code(commit))
+        if path in (TECH, SERVICES) and (await code(commit)).unread:
+            checked.unsure.add(path)
+            # What the last check said stands until the code can be read whole again
+            before = (memory.get("stale") or {}).get(path) or {}
+            if before.get("digest") == doc["digest"]:
+                found.why = list(dict.fromkeys(before["why"] + found.why))
+                found.serious = found.serious or bool(before.get("serious"))
         if found.why:
             checked.behind[path] = found
             own = (await code(tip)).docs.get(path)
@@ -646,8 +654,8 @@ async def _save(project_id: uuid.UUID, result: Result, shown: tuple | None) -> N
         before = set(doc_memory.behind(stored, project.stage))
         if not checked.refused:
             memory = {**memory, "stale": {
-                path: {"digest": result.memory["docs"][path]["digest"], "why": found.why}
-                for path, found in checked.behind.items()}}
+                path: {"digest": result.memory["docs"][path]["digest"], "why": found.why,
+                       "serious": found.serious} for path, found in checked.behind.items()}}
         if checked.commit:
             memory = doc_memory.agreed(memory, result.memory["docs"],
                                        checked.unsure | checked.behind.keys(), checked.commit)
@@ -691,7 +699,9 @@ async def check_all(save: bool = False, key: str | None = None) -> tuple[list[Re
         except Exception as e:
             logger.exception("The documents of project %s could not be checked", project_id)
             failed.append(f"{project_id}: {type(e).__name__}")
-    covered = resting + [r.key for r in results if r.key and not r.checked.refused]
+    # A finding is only marked quiet by a check that could read all of the code
+    covered = resting + [r.key for r in results if r.key and not r.checked.refused
+                         and not r.checked.unsure]
     if save and covered:
         from src.findings_ingest.store import save as save_findings
         async with AsyncSessionLocal() as session:

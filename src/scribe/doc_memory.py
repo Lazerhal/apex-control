@@ -7,7 +7,7 @@ Kept in projects.metadata["doc_freshness"]:
 - docs: {path: {digest, at, from, commit, known}}. digest: None while nothing is in it. at: when the
   document last changed. from: when APEX began to watch it, or the time of the code (commit) that
   someone said it is right for. known: the last commit that a check found it in line with
-- stale: {path: {digest, why}}, what the last check found. It counts while the document is still the
+- stale: {path: {digest, why, serious}}, what the last check found. It counts while the document is still the
   one that was checked: changing it takes the mark away until the next check
 - round: goes up each time someone says that the documents are right
 """
