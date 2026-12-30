@@ -153,10 +153,12 @@ async def _routing(db: AsyncSession, cr: ChangeRequest) -> dict:
     if not runs or runs[-1].status != "ok" or runs[-1].created_at < builds[-1][0]:
         return routing
     routing |= {name: getattr(runs[-1], name) for name in ("model", "provider", "routing_class")}
+    # A build that was stopped has no tokens or cost, and one cut off with the worker not even a
+    # row: then the total isn't known either
+    all_there = all(any(start <= run.created_at <= end for run in runs) for start, end in builds)
     for name in ("input_tokens", "output_tokens", "cost_usd", "duration_ms"):
         amounts = [getattr(run, name) for run in runs]
-        # A build that was stopped has no tokens or cost: then the total isn't known either
-        routing[name] = None if None in amounts else sum(amounts)
+        routing[name] = sum(amounts) if all_there and None not in amounts else None
     return routing
 
 
@@ -213,10 +215,12 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
     for entry_id, link, request in waiting:  # each committed: nothing stays open while gh runs
         values = {"checked_at": now}
         try:
-            if (found := PR_LINK.fullmatch(link or "")) is None:
-                raise NotFound("the request has no PR any more")
-            pull = await gh_api(f"repos/{found[1]}/pulls/{found[2]}")
+            if found := PR_LINK.fullmatch(link or ""):
+                pull = await gh_api(f"repos/{found[1]}/pulls/{found[2]}")
+            else:
+                pull = None  # the request lost its PR since: nothing to read
         except NotFound as e:
+            failures = 0
             # GitHub works, but the login may not see this repo yet: tried again like the others
             logger.info("Prompt archive: %s not read: %s", link, e)
         except GitHubError as e:
@@ -331,12 +335,13 @@ async def find(db: AsyncSession, entry_id: uuid.UUID, lock: bool = False) -> Pro
 async def change(db: AsyncSession, entry_id: uuid.UUID, fields: dict) -> PromptArchive:
     """Changes only the fields given."""
     entry = await find(db, entry_id, lock=True)
-    cleaned, _ = _clean_fields(fields)
+    cleaned, hidden = _clean_fields(fields)
     for name, value in cleaned.items():
         setattr(entry, name, value)
-    # As its texts are now: one whose [redacted] part was written over is whole again
+    # One whose [redacted] part was written over is whole again
     texts = [getattr(entry, name) or "" for name in TEXTS] + list(entry.tags or [])
-    entry.redacted = any(REDACTED in text or LEFT_OUT in text for text in texts)
+    entry.redacted = hidden or (entry.redacted and any(
+        REDACTED in text or LEFT_OUT in text for text in texts))
     await db.commit()
     await db.refresh(entry)
     return entry

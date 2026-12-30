@@ -21,6 +21,7 @@ import {
   promptsPath,
   routingText,
   sourceText,
+  wasRedacted,
 } from '@/lib/prompts';
 
 const button: CSSProperties = {
@@ -116,7 +117,7 @@ export default function PromptSection() {
   const [best, setBest] = useState(false);
   const [limit, setLimit] = useState(PAGE);
   // The last list, and what was asked for: one for other filters is dimmed until theirs comes
-  const [loaded, setLoaded] = useState<{ path: string; list: PromptList | null; failed: boolean } | null>(null);
+  const [loaded, setLoaded] = useState<{ filters: string; list: PromptList | null; failed: boolean } | null>(null);
   // The whole entry that is open; a closed one is read again when it opens
   const [open, setOpen] = useState<{ id: string; entry: PromptDetail | null } | null>(null);
   // null: no form; 'new': adding; otherwise the entry being edited, as it was
@@ -130,19 +131,21 @@ export default function PromptSection() {
     return () => clearTimeout(timer);
   }, [typed]);
 
+  // How many are asked for is no filter: a list stays when Show more fails
+  const filters = promptsPath({ search, kind, best });
   const path = promptsPath({ search, kind, best, limit });
   // Only the newest load's answer is used, so a slow older one never overwrites it
   const latest = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latest.current;
     return apiFetch(path).then(
-      (list: PromptList) => { if (id === latest.current) setLoaded({ path, list, failed: false }); },
+      (list: PromptList) => { if (id === latest.current) setLoaded({ filters, list, failed: false }); },
       (e: unknown) => {
         console.error(e);
-        if (id === latest.current) setLoaded(prev => ({ path, list: prev?.path === path ? prev.list : null, failed: true }));
+        if (id === latest.current) setLoaded(prev => ({ filters, list: prev?.filters === filters ? prev.list : null, failed: true }));
       },
     );
-  }, [path]);
+  }, [filters, path]);
   useEffect(() => { load(); }, [load]);
   const latestLoad = useRef(load);
   useEffect(() => { latestLoad.current = load; }, [load]);
@@ -173,7 +176,7 @@ export default function PromptSection() {
       });
       setEditing(null);
       setOpen({ id: entry.id, entry });
-      setSaid({ ok: true, text: entry.redacted && !before?.redacted ? `Saved. ${REDACTED_NOTE}` : 'Saved.' });
+      setSaid({ ok: true, text: wasRedacted(result.body, entry) ?`Saved. ${REDACTED_NOTE}` : 'Saved.' });
       await latestLoad.current();
     } catch (e) {
       setFormError(failure('save it', e));
@@ -213,7 +216,7 @@ export default function PromptSection() {
     setBusy(false);
   };
 
-  const older = loaded !== null && loaded.path !== path;
+  const older = loaded !== null && loaded.filters !== filters;
   // An empty list says nothing about other filters: wait for theirs
   const list = older && !loaded.list?.items.length ? null : loaded?.list ?? null;
   const failed = !older && loaded?.failed;
@@ -317,7 +320,7 @@ export default function PromptSection() {
                     <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                       <button style={primary} onClick={() => copy(entry)}>Copy prompt</button>
                       <button style={button} disabled={busy || editing !== null} onClick={() => { setEditing(entry); setFormError(null); setSaid(null); }}>Edit</button>
-                      <button style={{ ...button, cursor: busy ? 'wait' : 'pointer' }} disabled={busy} onClick={() => remove(entry)}>Delete</button>
+                      <button style={{ ...button, cursor: busy ? 'wait' : 'pointer' }} disabled={busy || editing !== null} onClick={() => remove(entry)}>Delete</button>
                     </div>
                   </div>
                 )}

@@ -269,6 +269,23 @@ async def test_a_run_stops_asking_when_github_keeps_failing(client, forge, githu
     assert len(github.asked) == archive.FAILURES_IN_A_ROW
 
 
+async def test_a_404_shows_that_github_answers(client, forge, github):
+    for n in range(6):
+        await forge.request(text=f"n{n}")
+        github.pulls[101 + n] = GitHubError("down") if n % 2 else NotFound("no such PR")
+    await collect()
+    await read_results()
+    assert len(github.asked) == 6
+
+
+async def test_a_request_that_lost_its_pr_waits_no_more(client, forge, github, db):
+    await forge.request()
+    await collect()
+    await db.execute("update change_requests set pr_url = null")
+    await read_results()
+    assert github.asked == [] and (await listed(client))["items"][0]["result_pending"] is False
+
+
 async def test_a_pr_the_login_cannot_see_yet_is_tried_again(client, forge, github):
     """GitHub answers 404 for a private repo the login has no access to."""
     for n in range(5):
@@ -321,6 +338,15 @@ async def test_an_unknown_cost_of_one_build_leaves_the_total_unknown(client, for
     await collect()
     [entry] = (await listed(client))["items"]
     assert (entry["cost_usd"], entry["input_tokens"], entry["model"]) == (None, 2000, "claude-x")
+
+
+async def test_a_build_cut_off_without_a_row_leaves_the_totals_unknown(client, forge, github, db):
+    await forge.built(tries=2)
+    await db.execute("delete from model_runs where status = 'failed'")
+    await collect()
+    [entry] = (await listed(client))["items"]
+    assert (entry["cost_usd"], entry["input_tokens"], entry["duration_ms"], entry["tries"],
+            entry["model"]) == (None, None, None, 2, "claude-x")
 
 
 async def test_a_result_typed_in_meanwhile_stays(client, forge, github):
@@ -462,6 +488,9 @@ async def test_writing_over_the_redacted_part_makes_it_whole(client):
     path = f"/api/prompts/{entry['id']}"
     assert (await client.patch(path, json={"rating": 5})).json()["redacted"] is True
     assert (await client.patch(path, json={"prompt": "Use the key"})).json()["redacted"] is False
+    # The word itself, typed by hand, is nothing taken out
+    assert (await client.patch(path, json={"note": "Shows [redacted]"})).json()["redacted"] is False
+    assert (await client.patch(path, json={"result": GITHUB_KEY})).json()["redacted"] is True
 
 
 async def test_using_one_counts(client):

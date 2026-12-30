@@ -85,6 +85,14 @@ describe('the form', () => {
     assert.deepEqual(prompts.bodyOf({ ...before, model: '' }, before), { body: { model: null } });
     assert.match(prompts.bodyOf({ ...before, title: ' ' }, before).error, /title/);
   });
+  test('only what this save took out is told', () => {
+    const saved = entry({ prompt: 'Use [redacted]', result: 'ok', tags: ['[redacted]'], project: { key: 'APX' } });
+    assert.equal(prompts.wasRedacted({ prompt: 'Use ghp_x' }, saved), true);
+    assert.equal(prompts.wasRedacted({ prompt: 'Use [redacted]' }, saved), false);
+    assert.equal(prompts.wasRedacted({ tags: ['ghp_x'] }, saved), true);
+    assert.equal(prompts.wasRedacted({ result: 'ok', project: 'APX', rating: 5 }, saved), false);
+    assert.equal(prompts.wasRedacted({ note: null }, saved), false);
+  });
   test('a stored value the form would refuse does not block another edit', () => {
     const before = prompts.formOf(entry({ link: 'http://[redacted]@x/ y' }));
     assert.deepEqual(prompts.bodyOf({ ...before, note: 'n' }, before), { body: { note: 'n' } });

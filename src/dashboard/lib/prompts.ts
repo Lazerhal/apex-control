@@ -198,4 +198,11 @@ export function promptError(what: string, status: number | null, detail: string 
   return `Could not ${what}.`;
 }
 
-export const REDACTED_NOTE = 'Something in it looked like a key or password, so it was replaced with [redacted].';
+// Whether saving took something out of what was sent, by the [redacted] in what came back
+export function wasRedacted(sent: Partial<PromptBody>, saved: PromptDetail): boolean {
+  const marks = (value: unknown) => JSON.stringify(value ?? '').split('[redacted]').length - 1;
+  return (Object.keys(sent) as (keyof PromptBody)[]).some(
+    key => key !== 'project' && marks(saved[key]) > marks(sent[key]));
+}
+
+export const REDACTED_NOTE ='Something in it looked like a key or password, so it was replaced with [redacted].';
