@@ -868,7 +868,9 @@ leave it, and nothing it makes is used without a person:
 
 1. Every open PR of this repo by the owner or the worker without a local review of its latest
    commit gets one (see Local review).
-2. For each project with a local repo, each of these documents that Scribe shows as missing
+2. What was merged into each project lately is summed up in plain words (see What merged changes
+   did).
+3. For each project with a local repo, each of these documents that Scribe shows as missing
    something is drafted from the repo: project overview, repo access, tech stack, environment
    variables (names only, read from the code; `.env` files are never read), integrations and what
    works. A draft is kept only if Scribe reads it back without a problem, and goes to
@@ -877,7 +879,7 @@ leave it, and nothing it makes is used without a person:
    it changes.
 
 Austin then tells the owner what was done and what failed. Each question is logged in model_runs
-as `local.review` or `night.doc_draft`.
+as `local.review`, `scribe.diff_summary` or `night.doc_draft`.
 
 It is also Covert mode's night shift. The `covert-batch` job looks every minute: once the PC has
 switched to Covert (`/mode covert`, or the Machine page), it starts the batch, once for that
@@ -902,6 +904,40 @@ through Austin how many seconds after the switch away it stopped: it passes with
 (one 30-second look plus a read), timed from the first switch away after the switch to
 Covert. It leaves the batch's record of which switch had its run alone,
 so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
+
+### What merged changes did
+
+`src/scribe/diff_summary.py` says in plain words what each change merged into a project did: a
+headline and up to four points, from its diff, by the `local` model (qwen3:14b on this PC, so private
+code stays here and it costs nothing). The overnight batch does it for every project in development or
+live, at most 20 changes and 45 minutes a night, each project's newest first and the projects in turns.
+A project's first run goes back 14 days. After that it catches up on whatever has been missed since
+then, also a merge that was fetched late, as long as it is not older than 60 days. By hand, from the
+live folder:
+
+    .venv/bin/python -m src.scribe.diff_summary                         # the same, now
+    .venv/bin/python -m src.scribe.diff_summary APX --pr 114 --dry-run  # one PR (again), only printed
+    .venv/bin/python -m src.scribe.diff_summary APX --show              # those there are
+
+They show in Austin's report of the batch, in `/summary KEY`, on the project's page ("What was
+merged") and at `GET /api/projects/{id}/changes?days=30`. The days count from the merge, not from when it
+was summed up.
+
+A change is a merged pull request, or a commit made on the main branch directly, read with git from the
+checkout in `local_path` as it is: nothing is fetched, so a merge shows up once the checkout has it.
+If the checkout doesn't have the project's main branch, the one GitHub calls its main is read; without
+that either, the report says under "To set right" that the project's main branch is wrong in APEX.
+READMEs are read first, then code and settings; tests only when there is nothing else, and generated
+files never. A long file is cut, and a large change is read in up to three parts; the page says how many
+of the files were read. Files that may hold secrets are left out and anything shaped like a key is
+replaced, in titles and names too, as for Grok (`src/grok_guard.py`), though the model is on this PC: the
+report goes to Telegram.
+
+The model's sentences are checked before they are kept: a file, function, setting, command or number in
+one must be in the change itself. An answer that fails is asked for once more, then the sentences that
+fail are dropped, and without a good headline the change shows under its own title. That stops invented
+names, not a wrong reading, so take a summary as a pointer to the pull request. Each one is an event
+(`change.summarized`) with the commit, so a change is summed up once.
 
 ## Project documents (Scribe)
 
@@ -957,6 +993,61 @@ in `local_path`, without fetching), finished tasks, change requests, decisions, 
 notes. No model is involved. The last handoff a person or a session wrote is quoted for 30 days. There
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
+
+### Context packs (Repomix)
+
+`src/scribe/context_pack.py` packs a project's repo into one file, so that a Claude or Grok session
+starts with the project in view instead of digging for it:
+
+    .venv/bin/python -m src.scribe.context_pack APX                     # the whole project, for Claude
+    .venv/bin/python -m src.scribe.context_pack APX --only src/ledger   # that part, in full
+    .venv/bin/python -m src.scribe.context_pack APX --for grok          # public repos only
+    .venv/bin/python -m src.scribe.context_pack APX --tokens 200000     # a longer one
+    .venv/bin/python -m src.scribe.context_pack check                   # is Repomix installed
+
+The packs are `for-claude.xml` and `for-grok.xml` (with `--only`, `for-claude-part.xml`) in
+`~/.local/state/apex/packs/<KEY>/` (`SCRIBE_PACKS_DIR`), readable only by the user APEX runs as.
+APEX sends them nowhere: give Claude Code the path, or attach the file to a chat. The `context-packs`
+job writes the first two again every night at 23:55, after the handoffs, for each project in
+development or live that has a checkout on this PC.
+
+A pack holds, in at most about `SCRIBE_PACK_TOKENS` tokens (default 80,000):
+
+- the tree of the whole repo, with the first line of what each code file says it is;
+- for Claude, the project's documents from Scribe that help with the code: the last handoff first,
+  then the overview, known issues, tasks, decisions, tech stack and environment variables (names
+  only); never costs or metrics;
+- `CLAUDE.md`, `AGENTS.md`, the README (cut when it is very long) and the manifests in full;
+- the code as an outline (imports, classes and signatures), the files changed most often in the last
+  300 commits first, until the room is used up.
+
+Tests, migrations, lock files, data and styles are only named in the tree. `--only` leaves out the
+documents and gives the files under those paths in full, tests too. A file that doesn't fit gets an
+outline, or only its name, and one over 400,000 bytes is left out: the command says which.
+
+It reads the main branch as committed, as the checkout last fetched it, and says which commit that
+is. If the checkout has never fetched that branch, a pack for Claude is made of the local one, which
+may have commits that aren't pushed; a pack for Grok never is. It never reads the working folder, so nothing uncommitted and no `.env` can get in. The rules of
+[what never goes to Grok](#what-never-goes-to-grok) hold for every pack, for Claude too: files that
+may hold secrets are left out, and anything shaped like a key or token becomes `[redacted]`.
+Repomix's own secret check runs after that, and a file it objects to is left out. Repomix itself
+only gets a throwaway folder with the chosen files, without APEX's environment or the repo's own
+Repomix settings.
+
+A pack for Grok is only made of a repo in `PUBLIC_REPOS` (`src/forge_rules.py`) whose origin is
+that repo, while GitHub says it is public, from a commit that GitHub has on that repo's main branch,
+and without Scribe's documents. When a repo is taken off that list, the nightly job deletes the packs
+made for Grok.
+
+Repomix needs Node 22 or newer and is installed once, by hand, with everything it needs pinned in
+`infra/repomix/package-lock.json`:
+
+    cd ~/repos/apex-control/infra/repomix && npm ci --ignore-scripts
+
+Until then the job does nothing. A service's PATH may not have Node: the packer also looks at nvm's,
+newest first, and `SCRIBE_NODE_BIN` names another. To move to a newer Repomix, change the version in
+`infra/repomix/package.json`, run `npm install --package-lock-only` there and then the line above,
+and run `tests/test_context_pack.py` on a PC that has it (CI skips the tests that need it).
 
 ## Newsletter and lists (Listmonk)
 

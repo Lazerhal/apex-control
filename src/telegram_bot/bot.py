@@ -1522,6 +1522,24 @@ def open_task_lines(tasks: list[dict]) -> list[str]:
     return lines
 
 
+CHANGES_DAYS, CHANGES_SHOWN = 14, 5
+
+
+def change_lines(changes: list[dict]) -> list[str]:
+    """What was merged lately, in the overnight batch's words, the newest first. A change it has no
+    words for has its own title."""
+    if not changes:
+        return []
+    lines = [f"Merged in the last {CHANGES_DAYS} days, summed up by the local model:"]
+    for change in changes[:CHANGES_SHOWN]:
+        name = f"#{change['number']}" if change["number"] else change["commit"][:7]
+        lines.append(f"{name} {one_line(change['headline'], 200)}"
+                     + ("" if change["model"] else " (its own title)"))
+    if len(changes) > CHANGES_SHOWN:
+        lines.append(f"… and {len(changes) - CHANGES_SHOWN} more")
+    return [*lines, ""]
+
+
 def project_command(usage: str, adds: bool):
     """For a command that takes a project's key and maybe a text: the handler gets the project and
     the text, and what goes wrong is told to the owner. adds: whether a text adds something."""
@@ -1644,6 +1662,7 @@ async def cmd_summary(project: dict, text: str) -> str:
     base = f"/api/projects/{project['id']}"
     handoffs = await api_json("GET", f"{base}/handoffs", "fetch the handoffs")
     docs = await api_json("GET", f"{base}/docs", "fetch the documents")
+    changes = await api_json("GET", f"{base}/changes?days={CHANGES_DAYS}", "fetch what was merged")
     tasks = await api_json("GET", f"{base}/tasks", "fetch the tasks")
     lines = [f"{project['name']} ({project['key']})", f"Stage: {project['stage']}"]
     if project["status_note"]:
@@ -1658,7 +1677,7 @@ async def cmd_summary(project: dict, text: str) -> str:
             ("Blocked", "what_is_blocked"), ("Next", "next_model_should"))]
     else:
         lines += ["", "No handoff yet."]
-    return "\n".join([*lines, "", *open_task_lines(tasks)])
+    return "\n".join([*lines, "", *change_lines(changes), *open_task_lines(tasks)])
 
 
 # ── /recommend, /weekly and /build ────────────────────────────────

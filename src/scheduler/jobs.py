@@ -59,6 +59,11 @@ async def write_handoffs() -> None:
     await write()
 
 
+async def context_packs() -> str | None:
+    from src.scribe.context_pack import pack_all
+    return None if await pack_all() else SKIPPED
+
+
 async def night_batch() -> None:
     from src.night_batch import run_night_batch
     await run_night_batch()
@@ -166,10 +171,20 @@ JOBS = (
         trigger=lambda tz: CronTrigger(hour=23, minute=40, timezone=tz),
         run=write_handoffs, timeout_seconds=600, module="scribe"),
     JobSpec(
+        id="context-packs", name="Context packs",
+        description="Packs each active project's repo into one file for Claude, and a public "
+                    "one for Grok too, kept on this PC. Does nothing until Repomix is installed "
+                    "(infra/repomix).",
+        # After the handoffs, which go in. A pack takes a few seconds, and at most about 3 minutes
+        # (REPOMIX_TIMEOUT_SECONDS): over before the overnight batch
+        trigger=lambda tz: CronTrigger(hour=23, minute=55, timezone=tz),
+        run=context_packs, timeout_seconds=45 * 60, module="scribe"),
+    JobSpec(
         id="night-batch", name="Overnight batch",
-        description="Local reviews of open PRs and drafts of missing documents, on the local model. "
-                    "Does nothing until NIGHT_BATCH_ENABLED is true.",
-        # After the handoffs, before the 3:00 backup. At most 6 files a project, 2 tries each
+        description="Local reviews of open PRs, summaries of what was merged and drafts of missing "
+                    "documents, on the local model. Does nothing until NIGHT_BATCH_ENABLED is true.",
+        # After the handoffs, before the 3:00 backup. The summaries start no new one after 45
+        # minutes; of the drafts at most 6 files a project, 2 tries each
         trigger=lambda tz: CronTrigger(hour=1, minute=30, timezone=tz),
         run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
     JobSpec(
