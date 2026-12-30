@@ -771,6 +771,47 @@ block of `~/.claude/settings.json` (the Forge worker reads that file too), with 
 Leave `OTEL_LOGS_EXPORTER`, `OTEL_LOG_USER_PROMPTS` and `OTEL_RESOURCE_ATTRIBUTES` out of it:
 APEX takes no logs or prompts, and a launch's own labels must not be overwritten.
 
+## Credit watchdog (Ledger)
+
+Every hour the `credit-watchdog` job (`src/ledger/watchdog.py`) sets what each project paid for
+models in the last 30 days against its budget a month, and names the cheaper models that could
+take the work. It only suggests: no model, key or budget is ever changed.
+
+- **Spend per model per project:** the same figure as the Costs page and Ledger: APEX's own paid
+  calls (`model_runs`, every call through LiteLLM; Langfuse charts the same ones, so it isn't
+  asked) and what the project's own API keys cost (Service ingestors: Anthropic API). Calls of no
+  live project are one row, "shared".
+- **Budgets:** `CREDIT_WATCHDOG_BUDGET` ($5 a month, as LiteLLM's own limit on APEX's key), and
+  `CREDIT_WATCHDOG_BUDGETS` for projects with another one (`DCL=20,GGD=2`). 0: not watched.
+- **At 50, 80 and 100%** the project gets one finding (cost-reduction; low, medium, high) with the
+  models that cost most and what to try instead. It is kept up to date, and marked quiet once
+  the spend is back under every threshold (not while its cost report isn't all read). Rejected, it
+  stays away until a higher threshold is reached; marked done, for 30 days.
+- **From 80%** Austin says so in Telegram too, once per threshold in 30 days: an L4 action
+  (`ledger.track.credit`), so the morning brief lists it, and while APEX is paused it waits.
+- **Work on a plan** (Claude Code, Grok) costs nothing extra and is never added to the spend. Claude
+  Code's session logs are valued at list price beside it (its cache writes at the 5-minute price,
+  so a little low), and once 30 days of a project's use are worth `CREDIT_WATCHDOG_PLAN_BUDGET` ($500)
+  one low finding names a cheaper model that makes the plan's limits last longer. No Telegram
+  message. 0: never.
+
+The cheaper models are the newest Claude of the same kind (Opus 4.8 to Opus 5.6), then the newest of
+the next kind down (Opus to Sonnet, Sonnet to Haiku), and for APEX's own calls the local model. One
+is named when it saves at least 5% and $0.10 a month. What it saves is for all of that model's work, so the
+most there is: try a few real requests first. From Claude 4.6 or older to a newer model it counts
+30% more tokens for the same text, as Anthropic says to.
+
+Anthropic's prices are in `src/ledger/prices.py`, with the day they were read. Change them there when
+they change or a model comes out: a model that isn't in it shows "no known price", never a guess.
+
+The Costs page shows it under Model budgets (`GET /api/costs/watchdog`), and `/costs` lists the
+projects past half of their budget. `CREDIT_WATCHDOG=false` stops the findings and messages and keeps
+the figures. By hand, saving and sending nothing:
+
+```sh
+.venv/bin/python -m src.ledger watchdog
+```
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is

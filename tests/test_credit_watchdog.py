@@ -1,0 +1,511 @@
+"""The credit watchdog (src/ledger/watchdog.py): what each project spends on each model against its
+budget, the cheaper models it names (src/ledger/prices.py), its findings and Telegram messages, and
+GET /api/costs/watchdog."""
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from pydantic import ValidationError
+
+from src.config import Settings, get_settings
+from src.ledger import prices, watchdog
+from src.ledger.watchdog import APEX, ON_PLAN, OWN_KEY, Line, Watch
+from src.telegram_bot import bot
+
+KEY_ID = "apikey_01Rj2N8SVvo6BePZj99NhmiT"
+SONNET, OPUS, HAIKU = "claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"
+OLD_SONNET = "claude-sonnet-4-6"
+
+
+# ── Prices ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("name, known_as", [
+    ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+    ("claude-opus-5-6[1m]", OPUS),
+    ("anthropic/claude-sonnet-5-6", SONNET),
+    ("Claude-Sonnet-5-6 ", SONNET),
+    ("grok", "grok"), ("", ""), (None, ""),
+])
+def test_model_names(name, known_as):
+    assert prices.model_id(name) == known_as
+
+
+def test_every_price_is_whole():
+    for name, price in prices.PRICES.items():
+        assert price.tier in prices.TIERS and name.startswith(f"claude-{price.tier}")
+        # What share_left relies on when a report gives no tokens
+        assert price.output == pytest.approx(5 * price.input)
+        assert 0 < price.cache_read < price.input < price.cache_write < price.output
+    assert set(prices.NEWEST) == set(prices.TIERS)
+    assert all(prices.PRICES[name].tier == tier for tier, name in prices.NEWEST.items())
+
+
+def test_what_tokens_cost():
+    million = 1_000_000
+    tokens = prices.Tokens(million, million, million, million)
+    assert prices.cost(prices.PRICES[OPUS], [tokens]) == pytest.approx(4 + 20 + 0.2 + 5)
+    # Haiku 5.5 costs five times as much for a long prompt; a model with one price doesn't
+    long = prices.Tokens(input=million, long=True)
+    assert prices.cost(prices.PRICES[HAIKU], [long]) == pytest.approx(0.5)
+    assert prices.cost(prices.PRICES[OPUS], [long]) == pytest.approx(4)
+
+
+def test_what_a_cheaper_model_leaves():
+    assert prices.share_left(OPUS, SONNET) == pytest.approx(0.5)
+    # A new tokenizer counts more tokens for the same text: $3 to $2 isn't a third less
+    assert prices.share_left(OLD_SONNET, SONNET) == pytest.approx(2 * 1.3 / 3)
+    # With the tokens known: mostly cache reads, where these two cost the same
+    reads = [prices.Tokens(cache_read=1_000_000)]
+    assert prices.share_left("claude-fable-5-2", OPUS, reads) == pytest.approx(1)
+    assert prices.share_left("grok", SONNET) is None
+    assert prices.share_left(OPUS, "grok") is None
+
+
+@pytest.mark.parametrize("name, routes", [
+    ("claude-fable-5-1", ["claude-fable-5-2", OPUS]),
+    ("claude-opus-4-8", [OPUS, SONNET]),
+    (OPUS, [SONNET]),
+    (OLD_SONNET, [SONNET, HAIKU]),
+    ("claude-haiku-4-5", [HAIKU]),
+    (HAIKU, []),
+    ("grok", []),
+])
+def test_which_models_are_cheaper(name, routes):
+    assert prices.cheaper(name) == routes
+
+
+# ── Routes and words ──────────────────────────────────────────────
+
+def line(model=OLD_SONNET, usd=8.0, source=OWN_KEY, provider="anthropic", **more):
+    found = Line(model=model, provider=provider, source=source, usd=usd, **more)
+    found.routes = watchdog.routes_for(found)
+    return found
+
+
+def test_routes_name_what_is_saved():
+    sonnet, haiku = line().routes
+    assert (sonnet.model, sonnet.saves_usd, sonnet.saves_pct) == (SONNET, 1.0667, 13.3)
+    assert haiku.model == HAIKU and haiku.saves_usd == pytest.approx(8 * (1 - 0.13 / 3), abs=1e-3)
+    assert "100,000 tokens" in haiku.note and sonnet.note is None
+
+
+def test_small_savings_are_not_named():
+    assert line(usd=0.5).routes[0].model == HAIKU  # 7 cents a month on Sonnet 5.6 isn't worth it
+    assert line(usd=0.05).routes == []
+    assert line(usd=0).routes == [] and line(usd=None).routes == []
+    assert line(model=SONNET).routes[0].model == HAIKU
+
+
+def test_only_apexs_own_calls_can_go_to_the_local_model():
+    assert "qwen3:14b" not in [r.model for r in line().routes]
+    local = line(model="some/hosted-model", provider="nvidia", source=APEX, usd=3).routes
+    assert [(r.model, r.saves_usd, r.saves_pct) for r in local] == [("qwen3:14b", 3, 100)]
+    assert line(model="grok", provider="xai", source=ON_PLAN).routes == []
+
+
+class FakeProject:
+    def __init__(self, key="DCL"):
+        self.id, self.key, self.apex_id, self.name = uuid.uuid4(), key, "PRJ-1", key
+
+
+def watch(*lines, budget=10.0, plan_budget=500.0, project=True, **more):
+    return Watch(FakeProject() if project else None, budget, plan_budget, list(lines), **more)
+
+
+@pytest.mark.parametrize("usd, budget, level", [
+    (4.99, 10, None), (5, 10, 50), (7.999, 10, 50), (8, 10, 80), (10, 10, 100), (25, 10, 100),
+    (0, 10, None), (3, 0, None),  # a budget of 0 isn't watched
+])
+def test_levels(usd, budget, level):
+    assert watch(line(usd=usd), budget=budget).level == level
+
+
+def test_plan_use_is_never_spend():
+    w = watch(line(usd=4), line(OPUS, usd=900, source=ON_PLAN))
+    assert (w.paid_usd, w.plan_usd, w.level, w.over_plan_budget) == (4, 900, None, True)
+    assert not watch(line(OPUS, usd=900, source=ON_PLAN), plan_budget=0).over_plan_budget
+
+
+def test_the_finding_says_what_to_try():
+    draft = watchdog.draft_of(watch(line(usd=8.1, runs=312), incomplete=True), watchdog.PAID,
+                              "2026-12-30")
+    assert draft.title == "Model spend at 81% of its $10.00 a month"
+    assert (draft.type, draft.severity) == ("cost-reduction", "medium")
+    assert "DCL paid $8.10" in draft.rationale and "isn't all read yet" in draft.rationale
+    assert f"For {OLD_SONNET}, try {SONNET}: up to about $1.08 less a month" in draft.suggested_action
+    assert "CREDIT_WATCHDOG_BUDGETS" in draft.suggested_action
+    assert draft.signals == [f"$8.10 {OLD_SONNET} (its own API key; 312 requests)"]
+    assert draft.expected_benefit == "Up to about $1.08 less a month"
+    assert draft.ref == "ledger credit-paid 8.00 2026-12-30"
+    assert watchdog.REF.match(draft.ref) and draft.ref.startswith(draft.family)
+
+
+def test_a_finding_with_nothing_cheaper_says_so():
+    draft = watchdog.draft_of(watch(line(HAIKU, usd=12)), watchdog.PAID, "2026-12-30")
+    assert draft.severity == "high" and draft.expected_benefit is None
+    assert "No cheaper Claude model is known" in draft.suggested_action
+
+
+def test_plan_findings_need_a_cheaper_model():
+    opus = line(OPUS, usd=900, source=ON_PLAN)
+    draft = watchdog.draft_of(watch(opus), watchdog.PLAN, "2026-12-30")
+    assert draft.severity == "low" and "Nothing extra was paid" in draft.rationale
+    assert f"{SONNET}: about 50% less of the plan" in draft.suggested_action
+    grok = line("grok", usd=900, source=ON_PLAN, provider="xai")
+    assert watchdog.draft_of(watch(grok), watchdog.PLAN, "2026-12-30") is None
+    assert watchdog.draft_of(watch(project=False), watchdog.PAID, "2026-12-30") is None
+
+
+def test_the_telegram_message():
+    text = watchdog.message(watch(line(usd=8.1)))
+    assert text == (f"💸 DCL has used $8.10 of $10.00 a month on models (81%). Most: {OLD_SONNET} "
+                    f"$8.10. {SONNET} instead of {OLD_SONNET} would save up to about $1.08 a month.")
+    assert watchdog.message(watch(line(usd=8.1), project=False)).startswith(
+        "💸 Shared model calls have used")
+
+
+# ── Settings ──────────────────────────────────────────────────────
+
+def test_budgets_are_read():
+    s = Settings(credit_watchdog_budgets=" DCL=20, GGD=2.50 ")
+    assert s.credit_budgets == {"DCL": 20, "GGD": 2.5}
+    assert watchdog.budget_for(s, "DCL") == 20
+    assert watchdog.budget_for(s, "VLF") == watchdog.budget_for(s, None) == 5
+    assert Settings().credit_budgets == {}
+
+
+@pytest.mark.parametrize("values", [
+    {"credit_watchdog_budgets": "DCL"}, {"credit_watchdog_budgets": "dcl=5"},
+    {"credit_watchdog_budgets": "DCL=-5"}, {"credit_watchdog_budgets": "DCL=nan"},
+    {"credit_watchdog_budgets": "DCL=5,DCL=6"}, {"credit_watchdog_budget": -1},
+    {"credit_watchdog_budget": float("nan")}, {"credit_watchdog_plan_budget": float("inf")},
+])
+def test_bad_budgets_are_refused(values):
+    with pytest.raises(ValidationError):
+        Settings(**values)
+
+
+# ── From the database ─────────────────────────────────────────────
+
+@pytest.fixture
+def set_up(monkeypatch):
+    """Budgets and targets for one test, and Telegram answered here: sent holds the messages."""
+    current = get_settings()
+    values = {"credit_watchdog": True, "credit_watchdog_budget": 5.0,
+              "credit_watchdog_budgets": "DCL=10", "credit_watchdog_plan_budget": 500.0,
+              "anthropic_cost_targets": f"DCL={KEY_ID}"}
+    sent = []
+
+    async def send(text):
+        sent.append(text)
+        return send.works
+    send.works = True
+    monkeypatch.setattr(watchdog, "_send", send)
+
+    def apply(**more):
+        for name, value in {**values, **more}.items():
+            monkeypatch.setattr(current, name, value)
+        return sent
+    apply.send = send
+    apply()
+    return apply
+
+
+async def new_project(client, name="DIY Cutlist", key="DCL"):
+    res = await client.post("/api/projects", json={"name": name, "type": "saas", "key": key})
+    assert res.status_code == 201, res.text
+    return uuid.UUID(res.json()["id"])
+
+
+async def add_run(db, project_id=None, model="big/hosted", cost=1.0, provider="nvidia",
+                  routing_class="1.5", task="scout.research", days_ago=1):
+    await db.execute(
+        "insert into model_runs (id, project_id, task_type, model, provider, routing_class, "
+        "cost_usd, status, created_at) values ($1, $2, $3, $4, $5, $6, $7, 'ok', $8)",
+        uuid.uuid4(), project_id, task, model, provider, routing_class, cost,
+        datetime.now(timezone.utc) - timedelta(days=days_ago))
+
+
+async def set_spend(db, project_id, amount, model=OLD_SONNET, read=True):
+    """What the project's own key cost yesterday, by Anthropic's report, read up to today."""
+    today = datetime.now(timezone.utc).date()
+    await db.execute("delete from api_spend_days where project_id = $1 and model = $2",
+                     project_id, model)
+    await db.execute(
+        "insert into api_spend_days (id, project_id, source, target, day, model, amount_usd, "
+        "requests, read_at) values ($1, $2, 'anthropic', $3, $4, $5, $6, 40, now())",
+        uuid.uuid4(), project_id, KEY_ID, today - timedelta(days=1), model, amount)
+    if read:
+        await db.execute(
+            "insert into api_spend_reads (project_id, source, target, read_from, read_to, read_at) "
+            "values ($1, 'anthropic', $2, $3, $4, now()) on conflict do nothing",
+            project_id, KEY_ID, today - timedelta(days=60), today)
+
+
+async def add_tokens(db, project_id, model=OPUS, input=0, output=0, cache_read=0, days_ago=1):
+    await db.execute(
+        "insert into claude_log_messages (key, session_id, project_id, origin, model, at, "
+        "input_tokens, output_tokens, cache_read_tokens) values ($1, 's1', $2, 'other', $3, $4, "
+        "$5, $6, $7)", uuid.uuid4().hex, project_id, model,
+        datetime.now(timezone.utc) - timedelta(days=days_ago), input, output, cache_read)
+
+
+async def report(client):
+    res = await client.get("/api/costs/watchdog")
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+async def look(now=None):
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        return await watchdog.look(db, now)
+
+
+async def findings(db):
+    return await db.fetch("select * from recommendations order by created_at, title")
+
+
+async def test_the_report_has_the_costs_pages_figures(client, db, set_up):
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 8.1)
+    await add_run(db, dcl, cost=0.4)
+    await add_run(db, dcl, cost=0.2, task="idea.spec")
+    await add_run(db, cost=1.5)                         # no project
+    await add_run(db, dcl, cost=50, days_ago=31)        # before the month
+    await add_run(db, dcl, model="grok", provider="xai", routing_class="plan", cost=2)
+    body = await report(client)
+    costs = (await client.get("/api/costs?days=30")).json()
+    row, shared = body["projects"]
+    assert row["project"]["key"] == "DCL" and shared["project"] is None
+    assert row["paid_usd"] == pytest.approx(8.7) == costs["projects"][0]["model_paid_usd"]
+    assert row["plan_usd"] == 2 == costs["projects"][0]["model_plan_usd"]
+    assert shared["paid_usd"] == 1.5 == costs["totals"]["shared_model_paid_usd"]
+    assert (row["budget_usd"], row["percent"], row["level"]) == (10, 87, 80)
+    assert (shared["budget_usd"], shared["percent"], shared["level"]) == (5, 30, None)
+    own, apex, grok = row["models"]
+    assert (own["model"], own["source"], own["runs"]) == (OLD_SONNET, "api-key", 40)
+    assert [r["model"] for r in own["routes"]] == [SONNET, HAIKU]
+    assert (apex["source"], apex["usd"], apex["runs"]) == ("apex", 0.6, 2)
+    assert [r["model"] for r in apex["routes"]] == ["qwen3:14b"]
+    assert (grok["source"], grok["routes"]) == ("plan", [])
+    assert row["suggestion"].startswith(f"For {OLD_SONNET}, try {SONNET}")
+    assert body["levels"] == [100, 80, 50] and body["on"] is True
+
+
+async def test_claude_code_is_valued_once_from_its_logs(client, db, set_up):
+    apx = await new_project(client, "APEX", "APX")
+    await add_tokens(db, apx, OPUS, input=1_000_000, output=100_000)
+    await add_tokens(db, apx, HAIKU, input=50_000)
+    await add_tokens(db, apx, HAIKU, input=50_000, cache_read=60_000)  # a long prompt
+    await add_tokens(db, apx, "claude-unheard-of", input=10)
+    await add_tokens(db, None, OPUS, input=1_000_000)
+    # The worker's run is in the logs too
+    await add_run(db, apx, model=OPUS, provider="anthropic", routing_class="plan", cost=30,
+                  task="forge.build")
+    apex_row, other = (await report(client))["projects"]
+    models = {m["model"]: m for m in apex_row["models"]}
+    assert models[OPUS]["usd"] == pytest.approx(6) and models[OPUS]["tokens"] == 1_100_000
+    assert models[HAIKU]["usd"] == pytest.approx(0.005 + 0.025 + 0.003)
+    assert models["claude-unheard-of"]["usd"] is None
+    assert apex_row["plan_usd"] == pytest.approx(6.033) and apex_row["paid_usd"] == 0
+    assert other["project"] is None and other["plan_usd"] == 4
+
+
+async def test_without_the_logs_the_workers_own_figures_count(client, db, set_up):
+    apx = await new_project(client, "APEX", "APX")
+    await add_run(db, apx, model=OPUS, provider="anthropic", routing_class="plan", cost=30,
+                  task="forge.build")
+    (row,) = (await report(client))["projects"]
+    assert row["plan_usd"] == 30 and row["models"][0]["routes"][0]["saves_usd"] == 15
+
+
+async def test_a_deleted_projects_calls_are_shared(client, db, set_up):
+    gone = await new_project(client, "Old", "OLD")
+    await add_run(db, gone, cost=2)
+    await add_tokens(db, gone, OPUS, input=1_000_000)
+    await db.execute("update projects set deleted_at = now() where id = $1", gone)
+    (row,) = (await report(client))["projects"]
+    assert row["project"] is None and (row["paid_usd"], row["plan_usd"]) == (2, 4)
+
+
+async def test_the_report_needs_a_login(anon):
+    assert (await anon.get("/api/costs/watchdog")).status_code == 401
+
+
+async def test_a_finding_and_a_message_at_80_percent(client, db, set_up):
+    sent = set_up()
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 8.1)
+    result = await look()
+    assert result.findings["made"] == 1 and result.told == ["DCL"]
+    (f,) = await findings(db)
+    assert (f["project_id"], f["severity"], f["status"]) == (dcl, "medium", "new")
+    assert len(sent) == 1 and "DCL has used $8.10" in sent[0]
+    req = await db.fetchrow("select * from approval_requests")
+    assert (req["type"], req["level"], req["outcome"]) == ("ledger.track.credit", "L4", "ok")
+    event = await db.fetchrow("select * from events where kind = 'finding.created'")
+    assert (event["source"], event["module"]) == ("credit-watchdog", "ledger")
+    # An hour later nothing new is said, and the figure is kept up to date
+    await set_spend(db, dcl, 8.4)
+    result = await look()
+    assert result.findings["updated"] == 1 and result.told == [] and len(sent) == 1
+    # The next threshold is news again, on the same finding
+    await set_spend(db, dcl, 10.2)
+    result = await look()
+    assert result.told == ["DCL"] and len(sent) == 2 and "(102%)" in sent[1]
+    (f,) = await findings(db)
+    assert f["severity"] == "high"
+
+
+async def test_half_a_budget_is_a_finding_only(client, db, set_up):
+    sent = set_up()
+    await set_spend(db, await new_project(client), 5.5)
+    result = await look()
+    assert result.findings["made"] == 1 and not sent
+    assert (await findings(db))[0]["severity"] == "low"
+
+
+async def test_back_under_the_thresholds_the_finding_goes_quiet(client, db, set_up):
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 8.1)
+    await look()
+    await set_spend(db, dcl, 1)
+    result = await look()
+    (f,) = await findings(db)
+    assert result.findings["quieted"] == 1 and f["severity"] == "low"
+    assert f["rationale"].startswith("Back under its threshold")
+    await set_spend(db, dcl, 8.1)
+    assert (await look()).findings["updated"] == 1
+    assert (await findings(db))[0]["severity"] == "medium"
+
+
+async def test_spend_not_all_read_never_looks_like_a_drop(client, db, set_up):
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 8.1)
+    await look()
+    await db.execute("delete from api_spend_reads")
+    await set_spend(db, dcl, 1, read=False)
+    result = await look()
+    assert result.findings["quieted"] == 0
+    (row,) = (await report(client))["projects"]
+    assert row["incomplete"] is True
+
+
+async def test_a_rejected_finding_stays_rejected_until_the_next_threshold(client, db, set_up):
+    sent = set_up()
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 5.5)
+    await look()
+    await db.execute("update recommendations set status = 'rejected', reviewed_at = now()")
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert (await look(later)).findings["made"] == 0 and len(await findings(db)) == 1
+    await set_spend(db, dcl, 8.2)
+    result = await look(later)
+    assert result.findings["made"] == 1 and result.told == ["DCL"] and len(sent) == 1
+    # Rejected at 80%: quiet in Telegram too, and back at 55% nothing is made again
+    await db.execute("update recommendations set status = 'rejected', reviewed_at = now()")
+    await db.execute("delete from approval_requests")
+    assert (await look(later)).told == []
+    await set_spend(db, dcl, 5.5)
+    assert (await look(later)).findings["made"] == 0
+
+
+async def test_a_finding_marked_done_comes_back_after_a_month(client, db, set_up):
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 5.5)
+    await look()
+    await db.execute("update recommendations set status = 'done', reviewed_at = now()")
+    assert (await look()).findings["made"] == 0
+    # As if it all happened a month ago: its ref holds the day it was made
+    await db.execute(
+        "update recommendations set reviewed_at = now() - interval '31 days', supporting_signals = "
+        "array_remove(supporting_signals, supporting_signals[array_upper(supporting_signals, 1)]) "
+        "|| 'Source: ledger credit-paid 5.00 2026-01-02'::text")
+    assert (await look()).findings["made"] == 1
+
+
+async def test_shared_calls_have_a_message_and_no_finding(client, db, set_up):
+    sent = set_up()
+    await add_run(db, cost=5)
+    result = await look()
+    assert result.told == ["shared"] and "Shared model calls" in sent[0]
+    assert await findings(db) == []
+
+
+async def test_a_message_that_failed_goes_out_next_time(client, db, set_up):
+    sent = set_up()
+    set_up.send.works = False
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 8.1)
+    assert (await look()).unsent == ["DCL"]
+    set_up.send.works = True
+    await set_spend(db, dcl, 8.4)
+    assert (await look()).told == ["DCL"]
+    assert len(sent) == 2 and "$8.40" in sent[1]  # today's figure
+    assert await db.fetchval("select count(*) from approval_requests") == 1
+    assert "$8.40" in await db.fetchval("select description from approval_requests")
+
+
+async def test_while_apex_is_paused_the_message_waits_for_an_ok(client, db, set_up):
+    sent = set_up()
+    await set_spend(db, await new_project(client), 8.1)
+    await db.execute("insert into control_state (id, paused) values (1, true) "
+                     "on conflict (id) do update set paused = true")
+    assert (await look()).waiting == ["DCL"]
+    assert (await look()).waiting == ["DCL"] and not sent
+    assert await db.fetchval("select count(*) from approval_requests") == 1
+    # Expired before Austin's notice went out: filed again. After it: he knows
+    await db.execute("update approval_requests set status = 'expired'")
+    assert (await look()).waiting == ["DCL"]
+    await db.execute("update approval_requests set status = 'expired', telegram_message_id = '7'")
+    result = await look()
+    assert (result.waiting, result.told) == ([], []) and not sent
+
+
+async def test_plan_use_is_one_low_finding_and_no_message(client, db, set_up):
+    sent = set_up(credit_watchdog_plan_budget=5.0)
+    apx = await new_project(client, "APEX", "APX")
+    await add_tokens(db, apx, OPUS, input=1_000_000, output=100_000)
+    assert (await look()).findings["made"] == 1 and not sent
+    (f,) = await findings(db)
+    assert f["severity"] == "low" and f["title"] == "Plan use worth $5.00+ a month at list price"
+    assert (await look()).findings["unchanged"] == 1
+
+
+async def test_without_telegram_nothing_is_filed(client, db, set_up, monkeypatch):
+    monkeypatch.setattr(get_settings(), "telegram_bot_token", "")
+    await set_spend(db, await new_project(client), 8.1)
+    result = await look()
+    assert result.findings["made"] == 1
+    assert await db.fetchval("select count(*) from approval_requests") == 0
+
+
+async def test_the_job(client, db, set_up):
+    await set_spend(db, await new_project(client), 8.1)
+    set_up(credit_watchdog=False)
+    assert await watchdog.run_job() == "skipped" and await findings(db) == []
+    set_up()
+    assert await watchdog.run_job() is None and len(await findings(db)) == 1
+
+
+async def test_by_hand_it_only_prints(client, db, set_up, capsys):
+    from src.ledger.__main__ import watchdog as by_hand
+    sent = set_up()
+    await set_spend(db, await new_project(client), 8.1)
+    assert await by_hand() == 0
+    out = capsys.readouterr().out
+    assert "DCL: $8.10 paid, 81% of its $10.00 budget" in out and f"{SONNET}: 13% less" in out
+    assert not sent and await findings(db) == []
+
+
+# ── /costs ────────────────────────────────────────────────────────
+
+async def test_costs_in_telegram_names_the_full_budgets(client, db, set_up):
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 1)
+    assert "every project is under 50% of its budget" in bot.budgets_text(await report(client))
+    await set_spend(db, dcl, 8.1)
+    text = bot.budgets_text(await report(client))
+    assert "DCL: $8.10 of $10.00 (81%)" in text
+    assert f"try {SONNET} for {OLD_SONNET}: up to about $1.08 less a month" in text
