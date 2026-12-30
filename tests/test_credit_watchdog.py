@@ -59,6 +59,10 @@ def test_what_a_cheaper_model_leaves():
     # With the tokens known: mostly cache reads, where these two cost the same
     reads = [prices.Tokens(cache_read=1_000_000)]
     assert prices.share_left("claude-fable-5-2", OPUS, reads) == pytest.approx(1)
+    # A prompt that is long only once the new tokenizer counts it has the long prompts' price then
+    near = [prices.Tokens(input=1_000_000, long_recounted=True)]
+    assert prices.share_left("claude-haiku-4-5", HAIKU, near) == pytest.approx(0.5 * 1.3)
+    assert prices.share_left(SONNET, HAIKU, near) == pytest.approx(0.1 / 2)  # counted alike
     assert prices.share_left("grok", SONNET) is None
     assert prices.share_left(OPUS, "grok") is None
 
@@ -151,6 +155,9 @@ def test_a_finding_with_nothing_cheaper_says_so():
     draft = watchdog.draft_of(watch(line(HAIKU, usd=12)), watchdog.PAID, "2026-12-30")
     assert draft.severity == "high" and draft.expected_benefit is None
     assert "No cheaper Claude model is known" in draft.suggested_action
+    # One that would save too little is known all the same
+    little = watchdog.draft_of(watch(line(OPUS, usd=0.15), budget=0.1), watchdog.PAID, "2026-12-30")
+    assert "would save next to nothing" in little.suggested_action
     # A model with no price isn't said to be the cheapest there is, nor unpriced calls to be free
     unknown = line("claude-unheard-of", usd=12, runs=9, unpriced=3)
     draft = watchdog.draft_of(watch(unknown), watchdog.PAID, "2026-12-30")
@@ -183,7 +190,12 @@ def test_plan_findings_need_a_cheaper_model():
 def test_the_telegram_message():
     text = watchdog.message(watch(line(usd=8.1)))
     assert text == (f"💸 DCL has used $8.10 of $10.00 a month on models (81%). Most: {OLD_SONNET} "
-                    f"$8.10. {SONNET} instead of {OLD_SONNET} would save about $1.08 a month.")
+                    f"$8.10. {SONNET} instead of {OLD_SONNET}: about $1.08 less a month.")
+    # A saving that holds for short prompts only says so, in the finding too
+    haiku = watch(line("claude-haiku-4-5", usd=8.1))
+    assert "less a month (for prompts up to 100,000 tokens)." in watchdog.message(haiku)
+    benefit = watchdog.draft_of(haiku, watchdog.PAID, "2026-12-30").expected_benefit
+    assert benefit == "About $7.05 less a month (for prompts up to 100,000 tokens)"
     assert watchdog.message(watch(line(usd=8.1), project=False)).startswith(
         "💸 Shared model calls have used")
 
@@ -358,8 +370,8 @@ async def test_without_the_logs_the_workers_own_figures_count(client, db, set_up
 
 @pytest.mark.parametrize("known", [True, False])
 async def test_a_long_run_is_found_in_the_logs(client, db, set_up, known):
-    """Its answers lie between its start and its end, when it was logged; a worktree the logs could
-    give no project counts too."""
+    """Its answers lie between its start and its end, when it was logged. From a worktree the logs
+    could give no project, the run's own figure counts, for its project."""
     apx = await new_project(client, "APEX", "APX")
     await add_run(db, apx, model=OPUS, provider="anthropic", routing_class="plan", cost=30,
                   task="forge.build")
@@ -367,7 +379,17 @@ async def test_a_long_run_is_found_in_the_logs(client, db, set_up, known):
                      origin="worker")
     assert sum(p["plan_usd"] for p in (await report(client))["projects"]) == 34
     await db.execute("update model_runs set duration_ms = 2 * 3600 * 1000")
-    assert sum(p["plan_usd"] for p in (await report(client))["projects"]) == 4
+    (row,) = (await report(client))["projects"]
+    assert row["project"]["key"] == "APX" and row["plan_usd"] == (4 if known else 30)
+
+
+async def test_tokens_that_save_nothing_name_no_model(client, db, set_up):
+    """What the tokens say stands: the prices alone would call this work half as dear on Opus."""
+    apx = await new_project(client, "APEX", "APX")
+    await add_tokens(db, apx, "claude-fable-5-2", input=100_000, output=10_000,
+                     cache_read=100_000_000)
+    ((model,),) = [p["models"] for p in (await report(client))["projects"]]
+    assert model["usd"] == pytest.approx(21.2) and model["routes"] == []
 
 
 async def test_a_cost_that_is_no_number_counts_as_unpriced(client, db, set_up):
@@ -450,7 +472,8 @@ async def test_spend_not_all_read_never_looks_like_a_drop(client, db, set_up):
     dcl = await new_project(client)
     await set_spend(db, dcl, 8.1)
     await look()
-    await db.execute("delete from api_spend_reads")
+    today = datetime.now(timezone.utc).date()
+    await db.execute("update api_spend_reads set read_to = $1", today - timedelta(days=4))
     await set_spend(db, dcl, 1, read=False)
     result = await look()
     assert result.findings["quieted"] == 0
@@ -461,6 +484,34 @@ async def test_spend_not_all_read_never_looks_like_a_drop(client, db, set_up):
     await look()
     (f,) = await findings(db)
     assert f["severity"] == "medium" and "81%" in f["title"]
+    # A report that can't be read for a week isn't waited for: what is known is said
+    await db.execute("update api_spend_reads set read_to = $1", today - timedelta(days=8))
+    await look()
+    (f,) = await findings(db)
+    assert f["severity"] == "low" and "55%" in f["title"]
+    assert "isn't all read yet" in f["rationale"]
+
+
+async def test_spend_that_is_never_read_holds_no_finding(client, db, set_up):
+    """A project on the Anthropic API with no target named: its report is never read."""
+    set_up(anthropic_cost_targets="")
+    dcl = await new_project(client)
+    vendor = uuid.uuid4()
+    await db.execute("insert into ledger_vendors (id, name, category, status) values "
+                     "($1, 'Anthropic API', 'ai', 'active')", vendor)
+    await db.execute("insert into ledger_dependencies (id, vendor_id, project_id, status) values "
+                     "($1, $2, $3, 'in-use')", uuid.uuid4(), vendor, dcl)
+    await add_run(db, dcl, cost=8.1)
+    await look()
+    await db.execute("update model_runs set cost_usd = 1")
+    assert (await look()).findings["quieted"] == 1
+    (row,) = (await report(client))["projects"]
+    assert row["incomplete"] is True
+    # Nor do the shared calls wait for a deleted project's
+    await db.execute("update projects set deleted_at = now()")
+    await add_run(db, cost=1)
+    (row,) = (await report(client))["projects"]
+    assert row["project"] is None and row["incomplete"] is False
 
 
 async def test_a_rejected_finding_stays_rejected_until_the_next_threshold(client, db, set_up):
@@ -581,6 +632,23 @@ async def test_a_late_message_about_less_doesnt_count_as_the_one_about_more(clie
     assert (await look()).told == ["DCL"] and "(105%)" in sent[-1]
 
 
+async def test_what_was_told_isnt_told_again_after_one_that_failed(client, db, set_up):
+    """80% was told, 100% couldn't be, and it is 80% again: nothing new, until it is 100% again."""
+    sent = set_up()
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 8.1)
+    assert (await look()).told == ["DCL"]
+    set_up.send.works = False
+    await set_spend(db, dcl, 10.2)
+    assert (await look()).unsent == ["DCL"]
+    set_up.send.works = True
+    await set_spend(db, dcl, 8.1)
+    result = await look()
+    assert result.told == result.unsent == [] and len(sent) == 2
+    await set_spend(db, dcl, 10.2)
+    assert (await look()).told == ["DCL"] and "(102%)" in sent[-1]
+
+
 async def test_a_pause_holds_an_unsent_message(client, db, set_up):
     sent = set_up()
     set_up.send.works = False
@@ -667,6 +735,14 @@ async def test_costs_in_telegram_names_the_full_budgets(client, db, set_up):
     text = bot.budgets_text(await report(client))
     assert "DCL: $8.10 of $10.00 (81%)" in text
     assert f"try {SONNET} for {OLD_SONNET}: about $1.08 less a month" in text
+    # What a saving holds for is said, and a project that isn't watched isn't called fine
+    await set_spend(db, dcl, 0)
+    await set_spend(db, dcl, 8.1, model="claude-haiku-4-5")
+    assert "less a month (for prompts up to 100,000 tokens)" in bot.budgets_text(await report(client))
+    set_up(credit_watchdog_budgets="DCL=0")
+    assert "every project with a budget is under 50% of it" in bot.budgets_text(await report(client))
+    set_up()
+    await db.execute("delete from api_spend_days where model = 'claude-haiku-4-5'")
     # Spend that isn't read yet is never called fine
     await set_spend(db, dcl, 1)
     await db.execute("delete from api_spend_reads")

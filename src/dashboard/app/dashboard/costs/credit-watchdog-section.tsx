@@ -12,6 +12,7 @@ import {
   barWidth,
   budgetText,
   budgetTone,
+  modelKey,
   routeTexts,
   rowKey,
   watchdogNote,
@@ -87,7 +88,7 @@ function Project({ row }: { row: WatchedProject }) {
             </thead>
             <tbody>
               {row.models.map(m => (
-                <tr key={`${m.provider}/${m.model}/${m.source}`}>
+                <tr key={modelKey(m)}>
                   <td style={td}><span style={{ color: 'var(--text-muted)' }}>{m.provider} / </span>{m.model}</td>
                   <td style={{ ...td, ...small }}>{SOURCE_LABELS[m.source]}</td>
                   <td style={{ ...num, color: 'var(--text-muted)' }}>

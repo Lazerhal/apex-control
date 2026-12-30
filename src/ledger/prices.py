@@ -77,6 +77,7 @@ class Tokens:
     cache_read: int = 0
     cache_write: int = 0
     long: bool = False
+    long_recounted: bool = False  # over it only once a new tokenizer counts them
 
     @property
     def total(self) -> int:
@@ -97,10 +98,12 @@ def price_of(name: str | None) -> Price | None:
 
 
 def cost(price: Price, parts: list[Tokens], times: float = 1.0) -> float:
-    """What these tokens cost at list price. times: that many times the tokens."""
+    """What these tokens cost at list price. times: that many times the tokens (NEW_TOKENIZER, for
+    the ones an older model counted)."""
     total = 0.0
     for t in parts:
-        p = price.long if t.long and price.long else price
+        long = t.long or (times > 1 and t.long_recounted)
+        p = price.long if long and price.long else price
         total += (t.input * p.input + t.output * p.output + t.cache_read * p.cache_read
                   + t.cache_write * p.cache_write)
     return total * times / 1_000_000

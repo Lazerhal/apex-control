@@ -74,6 +74,12 @@ test('rows have a key each, the shared calls too', () => {
   assert.equal(lib.rowKey({ project: null }), 'shared');
 });
 
+test('gives the logs and the runs of one model a key each', () => {
+  const plan = { source: 'plan' };
+  assert.notEqual(lib.modelKey(model({ ...plan, tokens: 0 })), lib.modelKey(model(plan)));
+  assert.notEqual(lib.modelKey(model(plan)), lib.modelKey(model()));
+});
+
 test('knows every place spend comes from', () => {
   const kinds = python('api/credit_watchdog_schemas.py').match(/source: Literal\[([^\]]+)\]/)[1];
   assert.deepEqual(Object.keys(lib.SOURCE_LABELS).sort(),

@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import and_, case, exists, func, not_, or_, select
+from sqlalchemy import and_, case, exists, func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules, approvals
@@ -54,8 +54,11 @@ MIN_SAVING_USD = 0.10
 MIN_SAVING_SHARE = 0.05
 REPEAT_AFTER = timedelta(days=30)
 # A worker's run is logged as it ends: its answers in the session logs lie between its start and
-# then, give or take this much
-RUN_MARGIN = timedelta(minutes=5)
+# then, give or take this much (on one PC, so on one clock)
+RUN_MARGIN = timedelta(minutes=1)
+# How long a finding is held as it is while the cost report can't be read: after that, what is
+# known is said
+HOLD_DAYS = 7
 TELL_TYPE = "ledger.track.credit"
 REQUESTED_BY = "ledger"
 # A message that waits for an OK (APEX paused) is old news after this, and is filed again
@@ -104,6 +107,7 @@ class Watch:
     plan_budget_usd: float
     lines: list[Line] = field(default_factory=list)
     incomplete: bool = False  # its API cost report isn't all read yet
+    held: bool = False  # and was a few days ago, so its spend may only look lower
 
     def total(self, on_plan: bool) -> float:
         return round(sum(line.usd or 0.0 for line in self.lines
@@ -220,8 +224,13 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
     # project's report rows are gone with it, and named_ids leaves its targets out
     kept = await spend.named_ids(db, settings)
     read = await spend.reads(db)
-    for pid in await spend.behind(db, now, settings, kept=kept, read=read):
-        of(pid).incomplete = True
+    held_from = now.astimezone(timezone.utc).date() - timedelta(days=HOLD_DAYS)
+    for pid, targets in (await spend.behind(db, now, settings, kept=kept, read=read)).items():
+        if pid in watches:  # a deleted project's report is nobody's to wait for
+            watches[pid].incomplete = True
+            # With no target named, or none read lately, there is nothing to wait for either
+            watches[pid].held = any(read.get((pid, spend.SOURCE, t), held_from) > held_from
+                                    for t in targets)
     spans = spend.windows(kept, read, now, MONTH_DAYS)
     for row in (await db.execute(spend.by_model(spans))).all():
         of(row.project_id).lines.append(Line(
@@ -237,17 +246,11 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
         of(pid).lines.append(line)
 
     # APEX's own calls. The Forge worker's Claude Code runs are in the session logs too, and count
-    # once: from the logs when those hold the run, else (logs off, or not read since) from here. A
-    # worktree the logs could give no project counts as the run's
+    # once: from the logs when those hold the run, else (logs off, or not read since) from here
     runs: dict[tuple, Line] = {}
     on_plan = (ModelRun.routing_class == ON_A_PLAN).label("on_plan")
-    started = ModelRun.created_at - func.make_interval(
-        0, 0, 0, 0, 0, 0, func.coalesce(ModelRun.duration_ms, 0) / 1000.0)
-    in_logs = and_(on_plan, ModelRun.provider == "anthropic", exists().where(
-        ClaudeLogMessage.origin == "worker",
-        ClaudeLogMessage.at.between(started - RUN_MARGIN, ModelRun.created_at + RUN_MARGIN),
-        or_(ClaudeLogMessage.project_id.is_(None),
-            ClaudeLogMessage.project_id == ModelRun.project_id)))
+    in_logs = and_(_worker_run(), exists().where(
+        _answer_of_run(), ClaudeLogMessage.project_id.is_not_distinct_from(ModelRun.project_id)))
     cost = case((ModelRun.cost_usd == Decimal("NaN"), None), else_=ModelRun.cost_usd)
     for row in (await db.execute(
             select(ModelRun.project_id, ModelRun.provider, ModelRun.model, ModelRun.task_type,
@@ -273,7 +276,8 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
     found = [*watches.values(), shared]
     for watch in found:
         for line in watch.lines:
-            line.routes = line.routes or routes_for(line)
+            if line.tokens is None:  # from tokens they were worked out above, even if to none
+                line.routes = routes_for(line)
         watch.lines.sort(key=lambda x: (x.source == ON_PLAN, -(x.usd or 0.0), -(x.tokens or 0),
                                         -x.runs, x.provider, x.model))
     return found
@@ -284,20 +288,39 @@ async def _claude_code(db: AsyncSession, since: datetime, live: set
     """{(project_id, model): tokens} of Claude Code's session logs, requests with long prompts
     apart. A project that isn't live counts as none."""
     m = ClaudeLogMessage
-    long = (m.input_tokens + m.cache_read_tokens + m.cache_creation_tokens
-            > prices.LONG_PROMPT_TOKENS).label("long")
+    prompt = m.input_tokens + m.cache_read_tokens + m.cache_creation_tokens
+    long = (prompt > prices.LONG_PROMPT_TOKENS).label("long")
+    recounted = (prompt * prices.NEW_TOKENIZER > prices.LONG_PROMPT_TOKENS).label("recounted")
+    # The worker's answers from a worktree the logs could give no project: the run itself says
+    # whose it was, so its own figure counts
+    from_run = and_(m.project_id.is_(None), exists().where(
+        _worker_run(), ModelRun.project_id.is_not(None), _answer_of_run()))
     rows = (await db.execute(
-        select(m.project_id, m.model, long, func.sum(m.input_tokens).label("input"),
+        select(m.project_id, m.model, long, recounted, func.sum(m.input_tokens).label("input"),
                func.sum(m.output_tokens).label("output"),
                func.sum(m.cache_read_tokens).label("cache_read"),
                func.sum(m.cache_creation_tokens).label("cache_write"))
-        .where(m.at >= since).group_by(m.project_id, m.model, long))).all()
+        .where(m.at >= since, not_(from_run))
+        .group_by(m.project_id, m.model, long, recounted))).all()
     found = defaultdict(list)
     for row in rows:
         found[(row.project_id if row.project_id in live else None, row.model)].append(prices.Tokens(
             int(row.input), int(row.output), int(row.cache_read), int(row.cache_write),
-            bool(row.long)))
+            bool(row.long), bool(row.recounted)))
     return dict(found)
+
+
+def _worker_run():
+    """The Forge worker's Claude Code runs, on the plan."""
+    return and_(ModelRun.routing_class == ON_A_PLAN, ModelRun.provider == "anthropic")
+
+
+def _answer_of_run():
+    """An answer in the worker's session logs from between a run's start and its end."""
+    started = ModelRun.created_at - func.make_interval(
+        0, 0, 0, 0, 0, 0, func.coalesce(ModelRun.duration_ms, 0) / 1000.0)
+    return and_(ClaudeLogMessage.origin == "worker", ClaudeLogMessage.at.between(
+        started - RUN_MARGIN, ModelRun.created_at + RUN_MARGIN))
 
 
 # ── What it says ──────────────────────────────────────────────────
@@ -317,6 +340,12 @@ def _route_words(route: Route, plan: bool) -> str:
     amount_words = (f"about {route.saves_pct:.0f}% less of the plan" if plan
                     else f"about {dollars(route.saves_usd)} less a month")
     return f"{route.model}{note}: {amount_words}"
+
+
+def _saves(route: Route) -> str:
+    """"about $1.08 less a month", with what that holds for."""
+    return f"about {dollars(route.saves_usd)} less a month" + (f" ({route.note})" if route.note
+                                                               else "")
 
 
 def suggestion(lines: list[Line], plan: bool = False) -> str | None:
@@ -354,6 +383,8 @@ def _nothing_cheaper(lines: list[Line]) -> str:
     if unknown:
         return ("APEX has no price for " + ", ".join(unknown) + ", so it can't name a cheaper "
                 "model (src/ledger/prices.py). ")
+    if any(prices.cheaper(line.model) for line in _named(lines)):
+        return "A cheaper Claude model would save next to nothing here. "
     return "No cheaper Claude model is known for this work. "
 
 
@@ -386,7 +417,7 @@ def draft_of(watch: Watch, kind: str, moment: str) -> Draft | None:
                   else _nothing_cheaper(lines))
         action += (f"If the spend is right, raise {key}'s budget in CREDIT_WATCHDOG_BUDGETS.")
         best = _saving(lines)
-        benefit = best and f"About {dollars(best[1].saves_usd)} less a month"
+        benefit = best and "A" + _saves(best[1])[1:]
     else:
         lines = plan_lines(watch)
         advice = suggestion(lines, plan=True)
@@ -417,8 +448,7 @@ def message(watch: Watch) -> str:
         text += " Most: " + ", ".join(f"{x.model} {dollars(x.usd)}" for x in top) + "."
     if best := _saving(paid_lines(watch)):
         line, route = best
-        text += (f" {route.model} instead of {line.model} would save about "
-                 f"{dollars(route.saves_usd)} a month.")
+        text += f" {route.model} instead of {line.model}: {_saves(route)}."
     return text + _caveats(watch)
 
 
@@ -482,10 +512,10 @@ async def _send(text: str) -> bool:
 
 async def _last_request(db: AsyncSession, who: str, watch: Watch, now: datetime
                         ) -> tuple[ApprovalRequest | None, list[ApprovalRequest]]:
-    """The newest message that covers this threshold, or was never sent and can still carry it;
-    and those that wait for an OK about less, which it replaces. One that expired before Austin's
-    notice of it went out, or that was withdrawn here, doesn't count."""
-    waiting = []
+    """The newest message that covers this threshold, else one never sent, which can still carry
+    it; and those that wait for an OK about less, which it replaces. One that expired before
+    Austin's notice of it went out, or that was withdrawn here, doesn't count."""
+    waiting, unsent = [], None
     for req in await db.scalars(
             select(ApprovalRequest).where(ApprovalRequest.type == TELL_TYPE,
                                           ApprovalRequest.created_at > now - REPEAT_AFTER)
@@ -495,12 +525,14 @@ async def _last_request(db: AsyncSession, who: str, watch: Watch, now: datetime
         if about.get("who") != who or req.decided_by == REQUESTED_BY \
                 or (req.status == "expired" and req.telegram_message_id is None):
             continue
-        if _unsent(req) or dealt_with(watch.level, watch.budget_usd, int(about.get("level") or 0),
-                                      float(about.get("budget_usd") or 0)):
+        if _unsent(req):
+            unsent = unsent or req
+        elif dealt_with(watch.level, watch.budget_usd, int(about.get("level") or 0),
+                        float(about.get("budget_usd") or 0)):
             return req, waiting
-        if req.status in approval_rules.OPEN and req.telegram_message_id is None:
+        elif req.status in approval_rules.OPEN and req.telegram_message_id is None:
             waiting.append(req)
-    return None, waiting
+    return unsent, waiting
 
 
 def _unsent(req: ApprovalRequest) -> bool:
@@ -570,9 +602,9 @@ async def look(db: AsyncSession, now: datetime | None = None, settings=None) -> 
         for kind in (PAID, PLAN):
             mine = [k for k in known[watch.project.id] if k.kind == kind]
             draft = draft_of(watch, kind, moment)
-            # While its report isn't all read the spend only looks lower: a finding about more
-            # stays as it is, and none is marked quiet
-            unread = kind == PAID and watch.incomplete
+            # While its report isn't all read the spend may only look lower: for some days a finding
+            # about more stays as it is, and none is marked quiet
+            unread = kind == PAID and watch.held
             if draft is None:
                 if not unread:
                     covered.append((watch.project.key, f"{SOURCE} {kind} "))

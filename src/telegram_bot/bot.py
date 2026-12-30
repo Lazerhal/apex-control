@@ -265,10 +265,13 @@ def budgets_text(body: dict) -> str:
             if model["source"] != "plan" and model["routes"]:
                 route = model["routes"][0]
                 lines.append(f"    try {route['model']} for {model['model']}: about "
-                             f"{dollars(route['saves_usd'])} less a month")
+                             f"{dollars(route['saves_usd'])} less a month"
+                             + (f" ({route['note']})" if route["note"] else ""))
                 break
     if len(lines) == 1:
-        lines.append(f"  every project is under {BUDGET_SHOWN_FROM}% of its budget")
+        unwatched = any(row["percent"] is None for row in body["projects"])
+        lines.append(f"  every project {'with a budget ' if unwatched else ''}is under "
+                     f"{BUDGET_SHOWN_FROM}% of {'it' if unwatched else 'its budget'}")
     return "\n".join(lines)
 
 

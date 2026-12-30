@@ -92,6 +92,12 @@ export function watchdogNote(data: Pick<CreditWatchdog, 'on' | 'levels' | 'tell_
   return `Findings at ${list}% of a budget and each time it doubles after that; Austin says so in Telegram from ${data.tell_from}%.`;
 }
 
+// A model's key in its project. The same one can have two rows on a plan: what the session logs
+// hold, and the worker's runs they don't
+export function modelKey(model: Pick<WatchedModel, 'provider' | 'model' | 'source' | 'tokens'>): string {
+  return [model.provider, model.model, model.source, model.tokens === null ? 'runs' : 'logs'].join('/');
+}
+
 // A row's key: the shared calls have no project
 export function rowKey(row: Pick<WatchedProject, 'project'>): string {
   return row.project?.id ?? 'shared';
