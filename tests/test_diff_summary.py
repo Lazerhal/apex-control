@@ -164,8 +164,8 @@ async def test_projects_take_turns_and_empty_commits_take_no_place(client, proje
     for n in range(1, 4):
         merge(repo, n, f"Step {n}", {f"f{n}.py": CODE}, when=now - timedelta(hours=9 - n))
         repo.commit("Nothing in it", when=now - timedelta(hours=9 - n))
-    _, result = await run(most=3)
-    assert [(key, s.number) for key, s in result.done] == [("APX", 3), ("GGD", None), ("APX", 2)]
+    _, result = await run(most=3)  # APX's newest is an empty commit: that is only a lost turn
+    assert [(key, s.number) for key, s in result.done] == [("GGD", None), ("APX", 3), ("APX", 2)]
 
 
 async def test_a_merge_that_came_into_the_checkout_late_counts_too(client, db, project, repo, run):
