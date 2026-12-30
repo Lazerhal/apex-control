@@ -664,6 +664,17 @@ async def test_a_failed_check_drops_nothing(fakes):
     assert SURE in fakes.comment and "Its points were not checked" in fakes.comment
 
 
+async def test_slow_searches_for_the_check_do_not_hold_up_the_review(fakes, monkeypatch):
+    async def slow(*args):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(grok_review, "point_code", slow)
+    monkeypatch.setattr(grok_review, "CHECK_TIMEOUT", 0.05)
+    fakes.grok_answers(SURE)
+    await grok_review.review(39)
+    assert len(fakes.calls) == 1  # Grok's second look is left out
+    assert SURE in fakes.comment and "Its points were not checked" in fakes.comment
+
+
 async def test_a_stuck_check_does_not_hold_up_the_review(fakes, monkeypatch):
     assert grok_review.CHECK_TIMEOUT < grok_review.GROK_TIMEOUT
     monkeypatch.setattr(grok_review, "CHECK_TIMEOUT", 3)

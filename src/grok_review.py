@@ -835,16 +835,22 @@ async def check_points(code: Code, points: list[Point], changed: list[str],
     """Has Grok keep or drop each point, after it sees the code the point names. False if there
     was nothing to show it."""
     found, room = [], MAX_CHECK
-    for point in points:
-        text = await point_code(code, point, changed) if room > 0 else ""
-        room -= len(text)
-        found.append(text)
+    until = time.monotonic() + CHECK_TIMEOUT  # for the searches and Grok's answer together
+    try:
+        async with asyncio.timeout(CHECK_TIMEOUT):
+            for point in points:
+                text = await point_code(code, point, changed) if room > 0 else ""
+                room -= len(text)
+                found.append(text)
+    except TimeoutError:
+        raise ReviewError("Finding the code that the points name took too long.") from None
     if not any(found):
         return False
     repo = repo or Repo(REPO, "APX", DEFAULT_ABOUT)
     run = new_run("grok.review_check")
     try:
-        answer = await ask_grok(build_check_prompt(points, found, repo.described), CHECK_TIMEOUT, run=run)
+        answer = await ask_grok(build_check_prompt(points, found, repo.described),
+                                max(1, until - time.monotonic()), run=run)
     finally:
         if run.duration_ms is not None:
             await log_run(run, one_session, project_key=repo.project_key)
