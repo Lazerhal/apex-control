@@ -240,7 +240,8 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
         table = TABLES[section]
         if table.prefix and row.get(table.key) and await store.has_id(section, row[table.key]):
             plan.problems.append(f"{_title(section)}: {row[table.key]} is used by a row that APEX "
-                                 "keeps out of the files. Leave the ID empty to get the next one")
+                                 "keeps out of the files, or was one's that is deleted. Leave the ID "
+                                 "empty to get the next one")
             continue
         taken.new_rows.append((section, row))
         if table.prefix and row.get(table.key):

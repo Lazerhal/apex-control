@@ -23,9 +23,9 @@ from src.scribe.validate import as_day
 
 DONE_TASKS_SHOWN = timedelta(days=30)
 AUTO_TOOL = "APEX (automatic)"   # the tool of a handoff that APEX wrote (handoff.py)
-# In projects.metadata: the highest number a deleted decision had. It isn't given out again, as a
-# handoff or a commit may still name it (decisions.py)
-DECISIONS_NUMBERED = "decisions_numbered"
+# In projects.metadata: the numbers of deleted decisions. No other one gets them, as a handoff or a
+# commit may still name them (decisions.py)
+DECISIONS_DELETED = "decisions_deleted"
 
 # Fields with a column of their own in projects, by section: {field: column}
 PROJECT_COLUMNS = {
@@ -185,7 +185,7 @@ class Store:
         numbers = [int(i[len(table.prefix) + 1:]) for i in ids
                    if re.fullmatch(rf"{table.prefix}-\d+", i)]
         if table.model is Decision:
-            numbers.append((self.project.metadata_ or {}).get(DECISIONS_NUMBERED) or 0)
+            numbers += (self.project.metadata_ or {}).get(DECISIONS_DELETED) or []
         return f"{table.prefix}-{max(numbers, default=0) + 1:03d}"
 
     async def _load_handoff(self) -> None:
@@ -247,7 +247,11 @@ class Store:
         await self.session.flush()  # so that the next row gets the next number
 
     async def has_id(self, section: str, row_id: str) -> bool:
+        """Whether a row has this ID, or a decision that was deleted had it."""
         table = TABLES[section]
+        deleted = (self.project.metadata_ or {}).get(DECISIONS_DELETED) or []
+        if table.model is Decision and row_id.removeprefix("D-").lstrip("0") in map(str, deleted):
+            return True
         column = getattr(table.model, table.column(table.key))
         return await self.session.scalar(select(table.model.id).where(
             table.model.project_id == self.project.id, column == row_id).limit(1)) is not None

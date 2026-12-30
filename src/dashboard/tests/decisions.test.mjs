@@ -46,6 +46,25 @@ describe('filterDecisions', () => {
   });
 });
 
+test('every page of decisions is read, and one that comes twice is kept once', async () => {
+  const list = ['a', 'b', 'c', 'd', 'e'].map(id => decision({ id }));
+  const asked = [];
+  const pages = (total) => async (path) => {
+    asked.push(path);
+    const offset = Number(new URL(path, 'http://x').searchParams.get('offset') ?? 0);
+    // Another was logged after the first page: the second starts one earlier
+    const from = offset ? offset - 1 : 0;
+    return { total, decisions: list.slice(from, from + 2) };
+  };
+  assert.deepEqual((await lib.allDecisions(pages(5))).map(d => d.id), ['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual(asked, ['/api/decisions', '/api/decisions?offset=2', '/api/decisions?offset=4']);
+  asked.length = 0;
+  assert.equal((await lib.allDecisions(pages(2))).length, 2);
+  assert.deepEqual(asked, ['/api/decisions']);
+  // Fewer than it said: it stops at an empty page
+  assert.equal((await lib.allDecisions(async (path) => ({ total: 9, decisions: path.includes('?') ? [] : list }))).length, 5);
+});
+
 test('a title is shown apart only when it is not how the decision starts', () => {
   assert.equal(lib.hasOwnTitle(decision()), false);
   assert.equal(lib.hasOwnTitle(decision({ title: 'Backups go…', decision_made: 'Backups  go\nto Drive' })), false);

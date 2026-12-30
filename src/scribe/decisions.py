@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.db.models import Decision, Project
 from src.db.session import AsyncSessionLocal
 from src.events import emit
-from src.scribe.store import DECISIONS_NUMBERED, zone
+from src.scribe.store import DECISIONS_DELETED, zone
 from src.scribe.validate import SECRET, validate
 
 SECTION = "decision-log"
@@ -41,7 +41,7 @@ NAMES = {"title": "The title", "made_by": "Who decided it", "decision_made": "Th
 NEEDED = {"decision_made": "Say what was decided.",
           "rationale": "Say why: without the reason it would only be opened again."}
 TITLE_CHARS = 120   # of a title made from the decision itself
-_REF = re.compile(r"(?:D-?)?0*(\d{1,7})", re.IGNORECASE)
+_REF = re.compile(r"(?:D-?)?(\d{1,8})", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(\S+)[.!?]\s+(?=[^a-z\s\d])")
 # Before a full stop, these don't end a sentence, nor does a word with a full stop in it (U.S.)
 _SHORT = {"no", "nos", "st", "vs", "approx", "etc", "mr", "mrs", "ms", "dr", "inc", "ltd", "co", "min", "max"}
@@ -103,14 +103,19 @@ async def _all(session: AsyncSession, project_id: uuid.UUID) -> list[Decision]:
     return list(await session.scalars(select(Decision).where(Decision.project_id == project_id)))
 
 
+def _number(ref: str | None) -> int:
+    """12 for D-012, d-12 or 12; 0 for anything else."""
+    number = _REF.fullmatch(ref or "")
+    return int(number[1]) if number else 0
+
+
 def _named(decisions: list[Decision], ref: str) -> Decision | None:
     """The decision a person means with D-012, d-12 or 12."""
     ref = ref.strip()
     if exact := next((d for d in decisions if d.apex_decision_id == ref.upper()), None):
         return exact
-    number = _REF.fullmatch(ref)
-    return next((d for d in decisions if number and (own := _REF.fullmatch(d.apex_decision_id or ""))
-                 and own[1] == number[1]), None)
+    number = _number(ref)
+    return next((d for d in decisions if number and _number(d.apex_decision_id) == number), None)
 
 
 async def find(session: AsyncSession, project_id: uuid.UUID, ref: str) -> Decision | None:
@@ -170,14 +175,9 @@ def _check(decision: Decision, project: Project) -> None:
                               else f"Not saved: {problem.message.removeprefix('row 1, ')}.")
 
 
-def _number(decision: Decision) -> int:
-    own = _REF.fullmatch(decision.apex_decision_id or "")
-    return int(own[1]) if own else 0
-
-
 def _next_ref(project: Project, decisions: list[Decision]) -> str:
-    deleted = (project.metadata_ or {}).get(DECISIONS_NUMBERED) or 0
-    return f"D-{max([deleted, *map(_number, decisions)]) + 1:03d}"
+    deleted = (project.metadata_ or {}).get(DECISIONS_DELETED) or []
+    return f"D-{max([0, *deleted, *(_number(d.apex_decision_id) for d in decisions)]) + 1:03d}"
 
 
 async def record(session: AsyncSession, project: Project, values: dict,
@@ -230,11 +230,11 @@ async def remove(session: AsyncSession, project: Project, decision: Decision) ->
         if decision.apex_decision_id and other.replaced_by == decision.apex_decision_id:
             other.replaced_by = decision.replaced_by
     metadata = project.metadata_ or {}
-    numbered = max(metadata.get(DECISIONS_NUMBERED) or 0, _number(decision))
+    deleted = {*(metadata.get(DECISIONS_DELETED) or []), _number(decision.apex_decision_id)} - {0}
     await session.execute(
         update(Project).where(Project.id == project.id)
         # Not a change to the project, so its updated_at stays
-        .values(metadata_={**metadata, DECISIONS_NUMBERED: numbered}, updated_at=Project.updated_at)
+        .values(metadata_={**metadata, DECISIONS_DELETED: sorted(deleted)}, updated_at=Project.updated_at)
         .execution_options(synchronize_session=False))
     await session.delete(decision)
 

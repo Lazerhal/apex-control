@@ -77,12 +77,13 @@ def _refused(problem: journal.DecisionProblem) -> HTTPException:
 @router.get("", response_model=DecisionList)
 async def list_decisions(project_id: uuid.UUID | None = None, q: SafeText = "", standing: bool = False,
                          limit: int = Query(default=MAX_LISTED, ge=1, le=MAX_LISTED),
+                         offset: int = Query(default=0, ge=0, le=1_000_000),
                          db: AsyncSession = Depends(get_db)):
     """The decisions of every project that isn't deleted, or of one, the newest first. q: words that
     must all be in it. standing: without those a later decision replaced."""
     query = journal.listing(project_id, q, standing)
     total = await db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
-    rows = [(d, project) for d, project in await db.execute(query.limit(limit))]
+    rows = [(d, project) for d, project in await db.execute(query.limit(limit).offset(offset))]
     return DecisionList(total=total, decisions=await _items(db, rows))
 
 

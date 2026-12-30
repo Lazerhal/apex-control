@@ -84,6 +84,8 @@ async def test_the_list_is_newest_first_and_can_be_searched(client, apx, log):
     assert await refs(client, q="100%") == ["D-003"] and await refs(client, q="100_") == []
     page = (await client.get("/api/decisions", params={"limit": 1})).json()
     assert page["total"] == 4 and len(page["decisions"]) == 1
+    page = (await client.get("/api/decisions", params={"offset": 3})).json()
+    assert page["total"] == 4 and [d["title"] for d in page["decisions"]] == ["Old one"]
     await client.delete(f"/api/projects/{other['id']}")
     assert len(await refs(client)) == 3
 
@@ -215,6 +217,23 @@ async def test_replaced_by_in_a_file_must_lead_to_one_that_stands(client, apx, l
     assert ("D-001" in await refs(client, standing=True)) is not fine
     if not fine:
         assert "Decision log, D-001: Replaced by must be the ID of a later decision" in str(docs["sync_details"])
+
+
+async def test_a_deleted_ones_number_is_not_taken_in_a_file_either(client, apx, log, base):
+    await log("One")
+    two = await log("Two")
+    await client.delete(f"/api/decisions/{two['id']}")
+    await sync(client, apx)
+    file = base / "APX" / "docs" / "decisions.md"
+    text = file.read_text()
+
+    async def add(ref):
+        row = next(line for line in text.splitlines() if line.startswith("| D-001 "))
+        file.write_text(text.rstrip() + "\n" + row.replace("| D-001 ", f"| {ref} ").replace("One", "By hand") + "\n")
+        return await sync(client, apx)
+    assert "a new row has an ID that is already used" in str((await add("D-002"))["sync_details"])
+    assert (await add(""))["sync_status"] == "in_sync"
+    assert await refs(client) == ["D-003", "D-001"]
 
 
 async def test_a_file_from_before_the_journal_is_only_written_anew(client, db, apx, log, base):

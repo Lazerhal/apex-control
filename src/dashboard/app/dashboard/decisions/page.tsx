@@ -3,8 +3,8 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, api, apiFetch, type Project } from '@/lib/api';
 import {
   type Decision,
-  type DecisionData,
   type DecisionForm,
+  allDecisions,
   bodyOf,
   dayLabel,
   decisionPath,
@@ -69,7 +69,8 @@ function Editor({ initial, projects, about, saving, error, onSave, onCancel }: {
   return (
     <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px', marginBottom: '16px' }}>
       {about && <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '12px' }}>{about}</div>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+      {/* Off while it is saved: what is typed then would be in neither the request nor the form after it */}
+      <fieldset disabled={saving} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', border: 'none', margin: 0, padding: 0, minWidth: 0 }}>
         {projects && (
           <Field label="Project">
             <select value={form.project_id} onChange={set('project_id')} style={input}>
@@ -94,7 +95,7 @@ function Editor({ initial, projects, about, saving, error, onSave, onCancel }: {
         <Field label="Title (optional)"><input value={form.title} onChange={set('title')} maxLength={200} placeholder="Its first sentence" style={input} /></Field>
         <Field label="Decided by"><input value={form.made_by} onChange={set('made_by')} maxLength={100} placeholder="The project's owner" style={input} /></Field>
         <Field label="Date"><input type="date" value={form.date} onChange={set('date')} style={input} /></Field>
-      </div>
+      </fieldset>
       {error && <div role="alert" style={{ marginTop: '10px', color: '#EF4444', fontSize: '13px' }}>{error}</div>}
       <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '12px' }}>
         <button style={smallButton} onClick={onCancel} disabled={saving}>Cancel</button>
@@ -118,7 +119,7 @@ function Line({ label, children }: { label: string; children: ReactNode }) {
 type Editing = { kind: 'new' } | { kind: 'replace' | 'edit'; decision: Decision; base: DecisionForm };
 
 export default function DecisionsPage() {
-  const [data, setData] = useState<DecisionData>({ total: 0, decisions: [] });
+  const [decisions, setDecisions] = useState<Decision[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -135,10 +136,10 @@ export default function DecisionsPage() {
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
-    return Promise.all([apiFetch('/api/decisions'), api.getProjects()]).then(
-      ([body, all]: [DecisionData, Project[]]) => {
+    return Promise.all([allDecisions(apiFetch), api.getProjects()]).then(
+      ([found, all]: [Decision[], Project[]]) => {
         if (id !== latestLoad.current) return;
-        setData(body);
+        setDecisions(found);
         setProjects([...all].sort((a, b) => projectLabel(a).localeCompare(projectLabel(b))));
         setLoadError(null);
         setLoading(false);
@@ -201,8 +202,8 @@ export default function DecisionsPage() {
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
 
-  const shown = filterDecisions(data.decisions, { project, search, replaced });
-  const named = projectsOf(data.decisions);
+  const shown = filterDecisions(decisions, { project, search, replaced });
+  const named = projectsOf(decisions);
   const editor = editing && (
     <Editor
       key={editing.kind === 'new' ? 'new' : `${editing.kind}-${editing.decision.id}`}
@@ -255,15 +256,9 @@ export default function DecisionsPage() {
         />
       </div>
 
-      {data.total > data.decisions.length && (
-        <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '12px' }}>
-          The newest {data.decisions.length} of {data.total}. /decide KEY ? words in Telegram searches them all.
-        </div>
-      )}
-
       {loadError && shown.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
-          {data.decisions.length === 0 ? (
+          {decisions.length === 0 ? (
             <>
               No decisions yet.<br />
               Log one here, or in Telegram: /decide APX what was decided because why.

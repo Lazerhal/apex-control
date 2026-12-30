@@ -22,6 +22,18 @@ export type Decision = {
 
 export type DecisionData = { total: number; decisions: Decision[] };
 
+// Every decision, a page at a time, so that the filters and the search on the page miss none. One
+// that comes twice, because another was logged between two pages, is kept once
+export async function allDecisions(fetchPage: (path: string) => Promise<DecisionData>): Promise<Decision[]> {
+  const found = new Map<string, Decision>();
+  for (let offset = 0; ;) {
+    const page = await fetchPage(offset ? `/api/decisions?offset=${offset}` : '/api/decisions');
+    for (const d of page.decisions) found.set(d.id, d);
+    offset += page.decisions.length;
+    if (page.decisions.length === 0 || offset >= page.total) return Array.from(found.values());
+  }
+}
+
 export function projectLabel(project: { key: string | null; apex_id: string }): string {
   return project.key || project.apex_id;
 }
