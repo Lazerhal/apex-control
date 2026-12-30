@@ -16,6 +16,6 @@ router = APIRouter(prefix="/api/projects/{project_id}/changes", tags=["changes"]
 @router.get("", response_model=list[ChangeSummary])
 async def list_changes(project_id: uuid.UUID, days: int = Query(30, ge=1, le=365),
                        db: AsyncSession = Depends(get_db)):
-    """The newest change first."""
+    """What was merged in the last `days` days and has a summary, the newest first."""
     await require_project(db, project_id)
     return await summaries(db, project_id, datetime.now(timezone.utc) - timedelta(days=days))

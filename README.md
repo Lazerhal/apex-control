@@ -865,15 +865,17 @@ so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
 headline and up to four points, from its diff, by the `local` model (qwen3:14b on this PC, so private
 code stays here and it costs nothing). The overnight batch does it for every project in development or
 live, at most 20 changes and 45 minutes a night, each project's newest first and the projects in turns.
-It goes back 14 days, or to a project's last summary if that is longer ago (at most 60 days). By hand,
-from the live folder:
+A project's first run goes back 14 days. After that it catches up on whatever has been missed since
+then, also a merge that was fetched late, as long as it is not older than 60 days. By hand, from the
+live folder:
 
     .venv/bin/python -m src.scribe.diff_summary                         # the same, now
     .venv/bin/python -m src.scribe.diff_summary APX --pr 114 --dry-run  # one PR (again), only printed
     .venv/bin/python -m src.scribe.diff_summary APX --show              # those there are
 
 They show in Austin's report of the batch, in `/summary KEY`, on the project's page ("What was
-merged") and at `GET /api/projects/{id}/changes?days=30`.
+merged") and at `GET /api/projects/{id}/changes?days=30`. The days count from the merge, not from when it
+was summed up.
 
 A change is a merged pull request, or a commit made on the main branch directly, read with git from the
 checkout in `local_path` as it is: nothing is fetched, so a merge shows up once the checkout has it.

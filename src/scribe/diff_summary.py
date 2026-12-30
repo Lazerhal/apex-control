@@ -34,7 +34,7 @@ from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 
 from pydantic import AwareDatetime, BaseModel, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import llm
@@ -54,13 +54,14 @@ KIND, SOURCE = "change.summarized", "scribe"
 TASK = "scribe.diff_summary"          # in model_runs
 MODEL = "local"
 
-LOOKS_BACK = timedelta(days=14)       # an older change is no longer news...
-LATE_LOOKS_BACK = timedelta(days=60)  # ...unless it is after the newest one with a summary
+LOOKS_BACK = timedelta(days=14)       # from a project's first run: what is older is no longer news
+LATE_LOOKS_BACK = timedelta(days=60)  # from now, for what was missed since that first run
 ONE_PR_LOOKS_BACK = timedelta(days=365)
 MOST_AT_ONCE = 20                     # changes in one run, each project's newest first, in turns
 MINUTES = 45                          # no new change is started after this, or the drafts wait too long
 MODEL_ERRORS = 3                      # in a row, before a run stops
-GIT_SECONDS = 60
+GIT_SECONDS = 60                      # for one git command
+READ_SECONDS = 120                    # no other file of a change is read after this
 
 # "local" has 16,384 tokens of context, and Ollama drops the start of a longer question without a
 # word. Dense code is about 2.5 characters a token, so a part takes at most 10,000 of them, which
@@ -160,10 +161,12 @@ async def changes(folder: Path, branch: str | None, since: datetime) -> list[Cha
         if head := await git(folder, "rev-parse", "--verify", "--quiet", ref):
             heads.append(head.strip())
     if not heads:
-        return []
+        if await git(folder, "rev-parse", "--verify", "--quiet", "HEAD") is None:
+            return []  # nothing is committed yet
+        raise GitFailed(f"there is no branch {branch or 'main'}")
     log = await git(folder, "log", "--first-parent", "--no-show-signature",
                     "--format=%H%x1f%P%x1f%ct%x1f%s%x1f%b%x1e", f"--since={since.isoformat()}",
-                    *heads, "--")
+                    *heads, "--", timeout=GIT_SECONDS)
     if log is None:
         raise GitFailed("git log")
     found = []
@@ -241,14 +244,18 @@ async def material(folder: Path, change: Change) -> Material:
                    key=lambda f: (rank(f), -(f.added + f.deleted), f.path))
     # Tests repeat what the code says, so they count only in a change that is nothing else
     order = [f for f in order if rank(f) != TESTS] or order
+    started = time.monotonic()
     for file in order[:MAX_FILES]:
+        if found.read and time.monotonic() - started > READ_SECONDS:
+            break
         paths = [f":(literal){path}" for path in dict.fromkeys((file.before, file.path))]
         text = await _diff(folder, change, "-p", "--", *paths)
         text = _cut(safe_diff(text).diff, MAX_FILE)  # nothing is left of one with a private key
         if not text.strip():
             continue
-        if found.parts and len(found.parts[-1]) + len(text) <= PART:
-            found.parts[-1] += text
+        room = next((n for n, part in enumerate(found.parts) if len(part) + len(text) <= PART), None)
+        if room is not None:
+            found.parts[room] += text
         elif len(found.parts) < MAX_PARTS:
             found.parts.append(text)
         else:
@@ -257,7 +264,8 @@ async def material(folder: Path, change: Change) -> Material:
     steps = []
     if change.merge:
         log = await git(folder, "log", "--no-merges", "--no-show-signature", "--format=%s",
-                        f"-n{MAX_STEPS}", f"{change.parent}..{change.commit}", "--")
+                        f"-n{MAX_STEPS}", f"{change.parent}..{change.commit}", "--",
+                        timeout=GIT_SECONDS)
         if log is None:
             raise GitFailed("git log")
         steps = [one_line(step) for step in log.splitlines() if step.strip()]
@@ -475,12 +483,14 @@ def folder_of_repo(project: Project) -> Path | None:
 
 
 async def new_changes(project: Project, folder: Path, now: datetime) -> list[Change]:
-    """The changes that have no summary yet: those of the last days (LOOKS_BACK), and any after the
-    newest one that has a summary. Nothing here fetches, so a merge can come into the checkout
-    weeks after it was made."""
+    """The changes that have no summary yet, from LOOKS_BACK before the project's first summary was
+    made, but at most LATE_LOOKS_BACK. Not only those after the newest one with a summary: nothing
+    here fetches, so a merge can come into the checkout weeks after it was made, and after others."""
     async with AsyncSessionLocal() as session:
-        have = await summaries(session, project.id, now - LATE_LOOKS_BACK)
-    since = min(now - LOOKS_BACK, have[0].merged_at) if have else now - LOOKS_BACK
+        first = await session.scalar(select(func.min(Event.created_at)).where(
+            Event.project_id == project.id, Event.kind == KIND, Event.source == SOURCE))
+        since = max((first or now) - LOOKS_BACK, now - LATE_LOOKS_BACK)
+        have = await summaries(session, project.id, since)
     commits = {summary.commit for summary in have}
     return [change for change in await changes(folder, project.primary_branch, since)
             if change.commit not in commits]

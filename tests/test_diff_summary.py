@@ -177,6 +177,27 @@ async def test_a_merge_that_came_into_the_checkout_late_counts_too(client, db, p
     merge(repo, 2, "Merged long ago, fetched just now", {"f2.py": CODE}, when=now - timedelta(days=20))
     assert [s.number for _, s in (await run())[1].done] == [2]
     assert not (await run())[0].asked
+    # Older than the newest one that has a summary
+    merge(repo, 3, "Fetched last, merged before that", {"f3.py": CODE}, when=now - timedelta(days=25))
+    assert [s.number for _, s in (await run())[1].done] == [3]
+
+
+async def test_after_a_long_pause_what_was_missed_is_caught_up_on(client, db, project, repo, run):
+    now = datetime.now(timezone.utc)
+    merge(repo, 1, "Before the pause", {"f1.py": CODE}, when=now - timedelta(days=90))
+    await run(key="APX", pr=1)
+    await db.execute("update events set created_at = $1", now - timedelta(days=90))
+    merge(repo, 2, "Too long ago by now", {"f2.py": CODE}, when=now - timedelta(days=61))
+    merge(repo, 3, "Missed", {"f3.py": CODE}, when=now - timedelta(days=40))
+    assert [s.number for _, s in (await run())[1].done] == [3]
+
+
+async def test_a_branch_that_is_not_there_is_reported(client, repo, tmp_path, run):
+    await add_project(client, repo, primary_branch="trunk")
+    await add_project(client, Repo(tmp_path / "empty"), key="NEW")  # nothing is committed: no trouble
+    model, result = await run()
+    assert not model.asked
+    assert result.failed == ["APX changes: git could not say what was merged (there is no branch trunk)"]
 
 
 async def test_only_projects_being_worked_on(client, db, repo, tmp_path, run):
@@ -247,6 +268,25 @@ async def test_a_large_change_is_read_in_parts(client, project, repo, run):
     assert "value_1 " not in last  # the notes, not the diff again
     summary = result.done[0][1]
     assert summary.files == 10 and 5 <= summary.files_read < 10
+
+
+async def test_a_file_goes_into_any_part_with_room(client, project, repo, run, monkeypatch):
+    monkeypatch.setattr(diff_summary, "PART", 1000)
+    # Read in the order of their lines. Only the first part has room for the last file
+    merge(repo, 5, "Four files", {"a.py": ("x" * 80 + "\n") * 4, "b.py": ("x" * 250 + "\n") * 3,
+                                  "c.py": ("x" * 380 + "\n") * 2, "d.py": "x" * 80 + "\n"})
+    [change] = await diff_summary.changes(repo.path, "main",
+                                          datetime.now(timezone.utc) - timedelta(days=1))
+    found = await diff_summary.material(repo.path, change)
+    assert found.read == 4 and [part.count("diff --git") for part in found.parts] == [2, 1, 1]
+    assert "b/d.py" in found.parts[0]
+
+
+async def test_reading_a_change_stops_when_it_takes_too_long(client, project, repo, run, monkeypatch):
+    merge(repo, 1, "Greet by name", {"app.py": CODE, "b.py": CODE, "c.py": CODE})
+    monkeypatch.setattr(diff_summary, "READ_SECONDS", -1)
+    summary = (await run())[1].done[0][1]
+    assert (summary.files, summary.files_read) == (3, 1) and summary.model  # the page says 1 of 3
 
 
 async def test_a_repos_own_diff_programs_are_never_run(client, project, repo, run, tmp_path):
