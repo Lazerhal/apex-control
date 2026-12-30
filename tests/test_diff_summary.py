@@ -154,6 +154,31 @@ async def test_the_newest_come_first_and_the_rest_the_next_night(client, project
     assert [c["number"] for c in await shown(client, project)] == [3, 2, 1]
 
 
+async def test_projects_take_turns_and_empty_commits_take_no_place(client, project, repo, tmp_path, run):
+    now = datetime.now(timezone.utc)
+    other = Repo(tmp_path / "other")
+    await add_project(client, other, key="GGD")
+    write(other, "a.py", CODE)
+    other.git("add", "-A")
+    other.commit("Older, but the only one", when=now - timedelta(days=3))
+    for n in range(1, 4):
+        merge(repo, n, f"Step {n}", {f"f{n}.py": CODE}, when=now - timedelta(hours=9 - n))
+        repo.commit("Nothing in it", when=now - timedelta(hours=9 - n))
+    _, result = await run(most=3)
+    assert [(key, s.number) for key, s in result.done] == [("APX", 3), ("GGD", None), ("APX", 2)]
+
+
+async def test_a_merge_that_came_into_the_checkout_late_counts_too(client, db, project, repo, run):
+    now = datetime.now(timezone.utc)
+    merge(repo, 1, "Before", {"f1.py": CODE}, when=now - timedelta(days=30))
+    assert not (await run())[1].done  # too old, and nothing says where to go on from
+    await run(key="APX", pr=1)
+    await db.execute("update events set created_at = $1", now - timedelta(days=30))
+    merge(repo, 2, "Merged long ago, fetched just now", {"f2.py": CODE}, when=now - timedelta(days=20))
+    assert [s.number for _, s in (await run())[1].done] == [2]
+    assert not (await run())[0].asked
+
+
 async def test_only_projects_being_worked_on(client, db, repo, tmp_path, run):
     merge(repo, 1, "Greet by name", {"app.py": CODE})
     await add_project(client, repo, stage="paused")
@@ -369,6 +394,19 @@ async def test_one_repos_trouble_does_not_stop_the_others(client, db, project, r
     assert result.failed == ["BAD changes: git could not say what was merged (the repo can't be read)"]
 
 
+async def test_steps_that_cannot_be_read_are_not_taken_for_none(client, project, repo, run, monkeypatch):
+    merge(repo, 1, "Greet by name", {"app.py": CODE})
+    real = diff_summary.git
+
+    async def git(folder, *arguments, **options):
+        return None if "--no-merges" in arguments else await real(folder, *arguments, **options)
+    monkeypatch.setattr(diff_summary, "git", git)
+    model, result = await run()
+    assert not model.asked and result.failed == ["summary of APX #1: git log"]
+    monkeypatch.setattr(diff_summary, "git", real)
+    assert (await run())[1].done
+
+
 async def test_a_summary_that_cannot_be_stored_is_reported(client, project, repo, run, monkeypatch):
     merge(repo, 1, "Greet by name", {"app.py": CODE})
 
@@ -399,7 +437,9 @@ async def test_the_api_shows_the_days_asked_for_and_nothing_else(client, db, pro
     merge(repo, 1, "Greet by name", {"app.py": CODE}, when=when)
     await run()
     # What anyone may post as an event is not taken for a summary
-    for payload in ({"commit": "x"}, {}):
+    real = json.loads(await db.fetchval("select payload from events where kind = 'change.summarized'"))
+    no_zone = {**real, "commit": "y", "merged_at": when.replace(tzinfo=None).isoformat()}
+    for payload in ({"commit": "x"}, {}, no_zone):
         res = await client.post("/api/events", json={
             "kind": "change.summarized", "source": "scribe", "module": "scribe",
             "project_id": project["id"], "payload": payload})

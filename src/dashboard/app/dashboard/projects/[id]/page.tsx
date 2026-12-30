@@ -172,7 +172,7 @@ export default function ProjectDetailPage() {
               <p style={{ fontSize: '14px', color: 'var(--text-secondary)', lineHeight: '1.6', margin: 0 }}>{project.goal}</p>
             </Section>
           )}
-          <ProjectChanges projectId={project.id} repo={project.github_repo} />
+          <ProjectChanges key={project.id} projectId={project.id} repo={project.github_repo} />
           <Section title="Details">
             <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden' }}>
               {[

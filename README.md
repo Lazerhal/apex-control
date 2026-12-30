@@ -843,8 +843,9 @@ so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
 `src/scribe/diff_summary.py` says in plain words what each change merged into a project did: a
 headline and up to four points, from its diff, by the `local` model (qwen3:14b on this PC, so private
 code stays here and it costs nothing). The overnight batch does it for every project in development or
-live, at most 20 changes and 45 minutes a night, the newest first, going back 14 days. By hand, from
-the live folder:
+live, at most 20 changes and 45 minutes a night, each project's newest first and the projects in turns.
+It goes back 14 days, or to a project's last summary if that is longer ago (at most 60 days). By hand,
+from the live folder:
 
     .venv/bin/python -m src.scribe.diff_summary                         # the same, now
     .venv/bin/python -m src.scribe.diff_summary APX --pr 114 --dry-run  # one PR (again), only printed

@@ -30,9 +30,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AwareDatetime, BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,9 +54,10 @@ KIND, SOURCE = "change.summarized", "scribe"
 TASK = "scribe.diff_summary"          # in model_runs
 MODEL = "local"
 
-LOOKS_BACK = timedelta(days=14)       # an older change is no longer news
+LOOKS_BACK = timedelta(days=14)       # an older change is no longer news...
+LATE_LOOKS_BACK = timedelta(days=60)  # ...unless it is after the newest one with a summary
 ONE_PR_LOOKS_BACK = timedelta(days=365)
-MOST_AT_ONCE = 20                     # changes in one run, the newest first; the next takes the rest
+MOST_AT_ONCE = 20                     # changes in one run, each project's newest first, in turns
 MINUTES = 45                          # no new change is started after this, or the drafts wait too long
 MODEL_ERRORS = 3                      # in a row, before a run stops
 GIT_SECONDS = 60
@@ -106,7 +108,7 @@ class ChangeSummary(BaseModel):
     commit: str
     number: int | None              # of the pull request
     title: str                      # its own: of the pull request or the commit
-    merged_at: datetime
+    merged_at: AwareDatetime
     files: int
     files_read: int                 # how many of them the model saw, at least in part
     added: int
@@ -256,7 +258,9 @@ async def material(folder: Path, change: Change) -> Material:
     if change.merge:
         log = await git(folder, "log", "--no-merges", "--no-show-signature", "--format=%s",
                         f"-n{MAX_STEPS}", f"{change.parent}..{change.commit}", "--")
-        steps = [one_line(step) for step in (log or "").splitlines() if step.strip()]
+        if log is None:
+            raise GitFailed("git log")
+        steps = [one_line(step) for step in log.splitlines() if step.strip()]
     names = [f.path for f in found.files if not secret_path(f.path)]
     more = len(names) - MAX_NAMES
     found.about = "\n".join(line for line in (
@@ -470,12 +474,16 @@ def folder_of_repo(project: Project) -> Path | None:
     return folder if folder and (folder / ".git").exists() else None
 
 
-async def new_changes(project: Project, folder: Path, since: datetime) -> list[Change]:
-    """The changes since then that have no summary yet."""
-    found = await changes(folder, project.primary_branch, since)
+async def new_changes(project: Project, folder: Path, now: datetime) -> list[Change]:
+    """The changes that have no summary yet: those of the last days (LOOKS_BACK), and any after the
+    newest one that has a summary. Nothing here fetches, so a merge can come into the checkout
+    weeks after it was made."""
     async with AsyncSessionLocal() as session:
-        have = {summary.commit for summary in await summaries(session, project.id, since)}
-    return [change for change in found if change.commit not in have]
+        have = await summaries(session, project.id, now - LATE_LOOKS_BACK)
+    since = min(now - LOOKS_BACK, have[0].merged_at) if have else now - LOOKS_BACK
+    commits = {summary.commit for summary in have}
+    return [change for change in await changes(folder, project.primary_branch, since)
+            if change.commit not in commits]
 
 
 async def summarize_new(model, result: Result, key: str | None = None, pr: int | None = None,
@@ -483,15 +491,15 @@ async def summarize_new(model, result: Result, key: str | None = None, pr: int |
     """Sums up what was merged and has no summary yet, in every project being worked on or live, or
     in one. pr: that pull request, also if it has one. Raises llm.GpuHeldError when a hold on the
     GPU stops it; what was done until then is in `result`."""
-    waiting: list[tuple[Project, Path, Change]] = []
-    now, started = datetime.now(timezone.utc), time.monotonic()
+    waiting: list[list[tuple[Project, Path, Change]]] = []  # a list for each project
+    now = datetime.now(timezone.utc)
     for project in await _projects(key):
         folder = folder_of_repo(project)
         if folder is None:
             continue
         try:
             if pr is None:
-                found = await new_changes(project, folder, now - LOOKS_BACK)
+                found = await new_changes(project, folder, now)
             else:
                 found = [change for change in await changes(folder, project.primary_branch,
                                                             now - ONE_PR_LOOKS_BACK)
@@ -500,14 +508,21 @@ async def summarize_new(model, result: Result, key: str | None = None, pr: int |
             result.failed.append(f"{_name(project)} changes: git could not say what was merged "
                                  f"({e if isinstance(e, GitFailed) else type(e).__name__})")
             continue
-        waiting += [(project, folder, change) for change in found]
-    waiting.sort(key=lambda item: item[2].merged_at, reverse=True)
-    errors = 0
-    for project, folder, change in waiting[:most]:
+        if found:
+            waiting.append([(project, folder, change) for change in sorted(
+                found, key=lambda change: change.merged_at, reverse=True)])
+    # The projects take turns, or one with many merges could use up every night
+    waiting.sort(key=lambda items: items[0][2].merged_at, reverse=True)
+    turns = [item for turn in zip_longest(*waiting) for item in turn if item]
+    errors, taken, started = 0, 0, time.monotonic()
+    for project, folder, change in turns:
+        if taken >= most:
+            break
         if time.monotonic() - started > MINUTES * 60:
             logger.info("The other changes are summed up next time: %s minutes are over", MINUTES)
             break
         what = f"{_name(project)} {f'#{change.number}' if change.number else change.commit[:7]}"
+        taken += 1
         try:
             summary = await summarize(folder, change, model, project.id)
             errors = 0
@@ -525,7 +540,8 @@ async def summarize_new(model, result: Result, key: str | None = None, pr: int |
             result.failed.append(f"summary of {what}: "
                                  f"{e if isinstance(e, GitFailed) else type(e).__name__}")
             continue
-        if summary is None:
+        if summary is None:  # it changed no file: looked at again each time, and never counted
+            taken -= 1
             continue
         if save and await emit(KIND, SOURCE, module="scribe", project_id=project.id,
                                target=summary.label, payload=summary.model_dump(mode="json")) is None:
