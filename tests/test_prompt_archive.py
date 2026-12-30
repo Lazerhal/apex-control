@@ -273,11 +273,12 @@ async def test_a_run_stops_asking_when_github_keeps_failing(client, forge, githu
 
 async def test_a_404_shows_that_github_answers(client, forge, github):
     for n in range(6):
-        await forge.request(text=f"n{n}")
+        await forge.request(text=f"n{n}", hours_ago=30 - n)
         github.pulls[101 + n] = GitHubError("down") if n % 2 else NotFound("no such PR")
     await collect()
     await read_results()
-    assert len(github.asked) == 6
+    # The oldest first, so the failures never come three in a row
+    assert [path.rsplit("/", 1)[1] for path in github.asked] == [str(101 + n) for n in range(6)]
 
 
 async def test_a_request_that_lost_its_pr_waits_no_more(client, forge, github, db):

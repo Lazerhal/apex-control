@@ -208,7 +208,8 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
         select(PromptArchive.id, ChangeRequest.pr_url, ChangeRequest.text)
         .join(ChangeRequest, ChangeRequest.id == PromptArchive.source_id)
         .where(PromptArchive.result_pending, PromptArchive.dropped_at.is_(None))
-        .order_by(PromptArchive.checked_at.nulls_first(), PromptArchive.created_at)
+        .order_by(PromptArchive.checked_at.nulls_first(), PromptArchive.created_at,
+                  PromptArchive.worked_at, PromptArchive.id)  # one run's entries share created_at
         .limit(READ_LIMIT))).all()
     await db.commit()
     read = failures = 0
