@@ -170,9 +170,10 @@ JOBS = (
         description="Packs each active project's repo into one file for Claude, and a public "
                     "one for Grok too, kept on this PC. Does nothing until Repomix is installed "
                     "(infra/repomix).",
-        # After the handoffs, which go in. A project takes a few seconds
+        # After the handoffs, which go in. A pack takes a few seconds, and at most about 3 minutes
+        # (REPOMIX_TIMEOUT_SECONDS): over before the overnight batch
         trigger=lambda tz: CronTrigger(hour=23, minute=55, timezone=tz),
-        run=context_packs, timeout_seconds=900, module="scribe"),
+        run=context_packs, timeout_seconds=45 * 60, module="scribe"),
     JobSpec(
         id="night-batch", name="Overnight batch",
         description="Local reviews of open PRs and drafts of missing documents, on the local model. "

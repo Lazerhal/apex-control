@@ -51,7 +51,7 @@ from src.forge_rules import PUBLIC_REPOS
 from src.grok_guard import REDACTED, guard, secret_path, unsafe
 from src.scribe.handoff import STAGES, GitFailed, one_line
 from src.scribe.store import live_projects, zone
-from src.scribe.sync import folder_of, owner_of, read_files
+from src.scribe.sync import OWNER_FILE, folder_of, owner_of, read_files
 from src.scribe.validate import SECRETS
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,9 @@ OPENING = re.compile(
     r"|/\*+[ \t]*(?:\n[ \t]*\*?[ \t]*)?(?P<block>[^\n]*?)\s*(?:\*/|\n|$)"
     r"|//+[ \t]*(?P<line>[^\n]*))")
 MAX_WORDS = 140
+OWN_TAGS = re.compile(r"</(about|tree|project_docs|doc|files|file)\s*>")
+# The ways git may write a GitHub address
+GITHUB = re.compile(r"(?:https://github\.com/|(?:ssh://)?git@github\.com[:/])([\w.-]+/[\w.-]+?)(?:\.git)?/?")
 
 
 class PackRefused(Exception):
@@ -251,13 +254,15 @@ def under(path: str, places: tuple[str, ...]) -> bool:
 def rule_for(path: str, only: tuple[str, ...] = ()) -> tuple[int, str]:
     """(its place in line, how much of it goes in) for a file. only: the parts asked for in full."""
     *folders, name = path.lower().split("/")
-    if name in INSTRUCTIONS:
-        return 0, WHOLE
     if GENERATED.search(name) or name == "package-lock.json":
         return 9, LISTED
-    if only:
-        return (1, WHOLE) if under(path, only) else (9, LISTED)
+    if under(path, only):
+        return 1, WHOLE
     if OTHER_FOLDERS & set(folders) or TEST_FOLDERS & set(folders) or TEST_FILE.match(name):
+        return 9, LISTED
+    if name in INSTRUCTIONS:
+        return 0, WHOLE
+    if only:
         return 9, LISTED
     if not folders and name in README:
         return 1, WHOLE
@@ -385,6 +390,7 @@ def compose(pack: Pack, name: str, tree_shown: str, now: datetime) -> str:
         "- The tree has every file, with the first words of the code files. One that is only there "
         "was left out for its kind (tests, migrations, data, lock files) or for lack of room: open "
         "it in the repo when it matters.",
+        r"- A closing tag of the pack's own that is part of a file is shown with a backslash: <\/file>.",
     ]
     if pack.docs:
         lines.append("- project_docs is what APEX knows about the project: its last handoff first.")
@@ -398,7 +404,9 @@ def compose(pack: Pack, name: str, tree_shown: str, now: datetime) -> str:
     out = ["<about>", *lines, "</about>", "", "<tree>", tree_shown, "</tree>", ""]
 
     def tagged(tag: str, path: str, text: str, more: str = "") -> list[str]:
-        return [f'<{tag} path="{html.escape(path)}"{more}>', text.strip("\n"), f"</{tag}>", ""]
+        # So that a file can't end its own part of the pack
+        body = OWN_TAGS.sub(r"<\\/\1>", text.strip("\n"))
+        return [f'<{tag} path="{html.escape(path)}"{more}>', body, f"</{tag}>", ""]
     if pack.docs:
         out += ["<project_docs>", ""]
         for path, text in pack.docs.items():
@@ -519,7 +527,10 @@ async def check_public(key: str, folder: Path) -> None:
         raise NotPublic(f"{key} is not one of the public repos ({', '.join(sorted(PUBLIC_REPOS))}), "
                         "so there is no pack of it for Grok")
     origin = await _git(folder, "remote", "get-url", "--all", "origin")
-    if (origin or b"").decode("utf-8", "replace").strip().removesuffix(".git") != public:
+    if origin is None:
+        raise PackRefused("git could not say what the checkout's origin is")
+    found = GITHUB.fullmatch(origin.decode("utf-8", "replace").strip())  # and no second address
+    if not found or found[1].lower() != GITHUB.fullmatch(public)[1].lower():
         raise NotPublic(f"the checkout's origin is not {public}, so there is no pack of it for Grok")
     from src.grok_review import ReviewError, gh
     try:
@@ -618,9 +629,19 @@ def _file(project: Project, audience: str, part: bool = False) -> Path:
             / f"for-{audience}{'-part' if part else ''}.xml")
 
 
+def _claim(folder: Path, apex_id: str) -> None:
+    """Makes the folder this project's. The packs in it go if they are another project's: a deleted
+    one's that had the same key."""
+    for made in (folder.parent, folder):  # each: a parent mkdir makes along the way gets no mode
+        made.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if owner_of(folder)[0] != apex_id:
+        for pack in folder.glob("for-*.xml"):
+            pack.unlink()
+        (folder / OWNER_FILE).write_text(f"{apex_id}\n", encoding="utf-8")
+
+
 def _save(file: Path, text: str) -> None:
     """All of it or nothing, and only for the user APEX runs as."""
-    file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle, name = tempfile.mkstemp(dir=file.parent, prefix=f".{file.name}.")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as temporary:
@@ -633,6 +654,7 @@ def _save(file: Path, text: str) -> None:
 
 async def write_pack(project: Project, audience: str = CLAUDE, only: tuple[str, ...] = (),
                      tokens: int | None = None) -> Pack:
+    await asyncio.to_thread(_claim, _file(project, audience).parent, project.apex_id)
     try:
         pack = await build(project, audience, only, tokens)
     except NotPublic:
@@ -695,7 +717,7 @@ def described(pack: Pack) -> str:
 
 async def _main(args) -> int:
     try:
-        if args.key.lower() == "check":
+        if args.key == "check":  # CHECK could be a project's key
             version = installed()
             print(f"Repomix {version} is installed and {await find_node()} can run it.")
             return 0
