@@ -121,6 +121,11 @@ async def ledger_income() -> None:
     raise_if_failed(await sync_all())
 
 
+async def reuse_check() -> None:
+    from src.reuse.check import run_job
+    await run_job()
+
+
 async def claude_tokens() -> None:
     from src.ledger.claude_tokens import run_job
     await run_job()
@@ -270,6 +275,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
+    JobSpec(
+        id="reuse-check", name="Reuse registry",
+        description="Puts the known cross-project patterns in the reuse registry, finds where each "
+                    "project has one, and checks that what the entries point to is still there. "
+                    "Reads each project's main branch on this PC, with git only.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A few seconds for a project whose code changed, almost nothing for the others
+        run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "

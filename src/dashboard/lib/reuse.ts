@@ -1,7 +1,8 @@
 // The Reuse page's data and the pure helpers it uses (tested in tests/reuse.test.mjs).
 // The reuse registry (reusable_assets) holds code, components, prompts and the like that one
-// project has and others can use. Hunter keeps it from this page; Oracle's registry work
-// (Stage 5) seeds and checks it later. Suggestions are Oracle's open reuse-suggestion findings.
+// project has and others can use. Hunter keeps it from this page; the hourly reuse-check job
+// (src/reuse) seeds it with the known patterns, finds which projects have one, and checks what the
+// entries point to. Suggestions are Oracle's open reuse-suggestion findings.
 import type { Finding } from './findings';
 
 export type ReuseProject = {
@@ -10,6 +11,16 @@ export type ReuseProject = {
   key: string | null;
   name: string;
 };
+
+// Where a project has a known pattern: the plainest places, and how many more there are
+export type ReuseFound = {
+  project: ReuseProject;
+  places: { path: string; url: string | null }[];
+  more: number;
+};
+
+// How the last look at a project went. refused: why it couldn't be looked at
+export type ReuseCheck = { project: ReuseProject; checked: string | null; refused: string | null };
 
 export type ReuseAsset = {
   id: string;
@@ -24,11 +35,13 @@ export type ReuseAsset = {
   tags: string[];
   quality_score: number | null;
   last_validated: string | null;
+  path_missing: boolean; // repo_path is not on the source project's main branch
+  found_in: ReuseFound[];
   created_at: string | null;
   updated_at: string | null;
 };
 
-export type ReuseData = { assets: ReuseAsset[]; suggestions: Finding[] };
+export type ReuseData = { assets: ReuseAsset[]; checks: ReuseCheck[]; suggestions: Finding[] };
 
 // The same kinds as REUSE_TYPES in src/api/schemas.py (checked in the tests)
 export const TYPES = ['code', 'component', 'prompt', 'template', 'workflow', 'config', 'doc', 'other'];
@@ -49,20 +62,23 @@ export function projectLabel(project: ReuseProject): string {
 
 export type ReuseFilter = {
   type?: string; // a type, or 'all'
-  project?: string; // a project key: from it or used by it; or 'all'
+  project?: string; // a project key: from it, used by it or found in it; or 'all'
   search?: string;
 };
+
+function labelsOf(asset: ReuseAsset): string[] {
+  const projects = [asset.source_project, ...asset.used_by, ...asset.found_in.map(f => f.project)];
+  return projects.filter((p): p is ReuseProject => p !== null).map(projectLabel);
+}
 
 export function filterAssets(assets: ReuseAsset[], filter: ReuseFilter): ReuseAsset[] {
   const words = (filter.search ?? '').toLowerCase().split(/\s+/).filter(Boolean);
   return assets.filter(a => {
     if (filter.type && filter.type !== 'all' && a.type !== filter.type) return false;
-    if (filter.project && filter.project !== 'all') {
-      const keys = [a.source_project, ...a.used_by].filter(Boolean).map(p => projectLabel(p as ReuseProject));
-      if (!keys.includes(filter.project)) return false;
-    }
+    if (filter.project && filter.project !== 'all' && !labelsOf(a).includes(filter.project)) return false;
     if (words.length) {
-      const text = [a.name, a.description, a.repo_path ?? '', ...a.tags].join(' ').toLowerCase();
+      const places = a.found_in.flatMap(f => f.places.map(p => p.path));
+      const text = [a.name, a.description, a.repo_path ?? '', ...a.tags, ...places].join(' ').toLowerCase();
       if (!words.every(w => text.includes(w))) return false;
     }
     return true;
@@ -71,12 +87,24 @@ export function filterAssets(assets: ReuseAsset[], filter: ReuseFilter): ReuseAs
 
 // The project labels found on the entries, sorted
 export function projectOptions(assets: ReuseAsset[]): string[] {
-  const labels = new Set<string>();
-  for (const a of assets) {
-    if (a.source_project) labels.add(projectLabel(a.source_project));
-    for (const p of a.used_by) labels.add(projectLabel(p));
+  return Array.from(new Set(assets.flatMap(labelsOf))).sort();
+}
+
+// What the checks come to, in at most two lines. The date is the oldest one, so that it is true of
+// every project it names
+export function checkLines(checks: ReuseCheck[]): string[] {
+  const looked = checks.filter(c => !c.refused && c.checked);
+  const refused = checks.filter(c => c.refused);
+  const lines: string[] = [];
+  if (looked.length) {
+    const since = looked.map(c => c.checked as string).sort()[0];
+    lines.push(`Looked through on ${since}: ${looked.map(c => projectLabel(c.project)).join(', ')}`);
   }
-  return Array.from(labels).sort();
+  if (refused.length) {
+    lines.push(`Not looked through: ${refused.map(c =>
+      `${projectLabel(c.project)} (${c.refused}${c.checked ? `; last on ${c.checked}` : ''})`).join(', ')}`);
+  }
+  return lines;
 }
 
 export function countByType(assets: ReuseAsset[]): Record<string, number> {

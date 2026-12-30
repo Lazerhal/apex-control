@@ -21,7 +21,8 @@ const GGD = { id: 'p2', apex_id: 'CONT-001', key: 'GGD', name: 'GearGame Daily' 
 const asset = (extra = {}) => ({
   id: 'a1', name: 'Auth helper', type: 'code', description: 'JWT login', source_project: APX,
   repo_path: 'src/auth.py', repo_url: null, used_by: [], used_by_gone: 0, tags: ['auth'],
-  quality_score: null, last_validated: null, created_at: null, updated_at: null, ...extra,
+  quality_score: null, last_validated: null, path_missing: false, found_in: [], created_at: null,
+  updated_at: null, ...extra,
 });
 
 const schemas = readFileSync(fileURLToPath(new URL('../../api/schemas.py', import.meta.url)), 'utf8');
@@ -59,6 +60,32 @@ describe('filterAssets', () => {
   test('projects and counts', () => {
     assert.deepEqual(reuse.projectOptions(list), ['APX', 'GGD']);
     assert.deepEqual(reuse.countByType(list), { code: 1, prompt: 1 });
+  });
+
+  test('a project that has its own version counts too', () => {
+    const DCL = { id: 'p3', apex_id: 'SAAS-002', key: 'DCL', name: 'Cut lists' };
+    const found = [asset({ found_in: [
+      { project: APX, places: [{ path: 'src/auth.py', url: null }], more: 0 },
+      { project: DCL, places: [{ path: 'server/session.js', url: null }], more: 2 }] })];
+    assert.deepEqual(reuse.projectOptions(found), ['APX', 'DCL']);
+    assert.equal(reuse.filterAssets(found, { project: 'DCL' }).length, 1);
+    assert.equal(reuse.filterAssets(found, { project: 'GGD' }).length, 0);
+    assert.equal(reuse.filterAssets(found, { search: 'session.js' }).length, 1);
+  });
+});
+
+describe('checkLines', () => {
+  test('says which projects were looked through, and why the others were not', () => {
+    assert.deepEqual(reuse.checkLines([]), []);
+    assert.deepEqual(reuse.checkLines([
+      { project: APX, checked: '2026-12-30', refused: null },
+      { project: GGD, checked: '2026-12-29', refused: null },
+      { project: { ...APX, key: null }, checked: null, refused: 'it has no checkout on this PC' },
+      { project: { ...APX, key: 'DCL' }, checked: '2026-12-01', refused: 'gone' },
+    ]), [
+      'Looked through on 2026-12-29: APX, GGD',
+      'Not looked through: SAAS-001 (it has no checkout on this PC), DCL (gone; last on 2026-12-01)',
+    ]);
   });
 });
 
