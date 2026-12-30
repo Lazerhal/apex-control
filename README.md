@@ -945,6 +945,61 @@ notes. No model is involved. The last handoff a person or a session wrote is quo
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
 
+### Context packs (Repomix)
+
+`src/scribe/context_pack.py` packs a project's repo into one file, so that a Claude or Grok session
+starts with the project in view instead of digging for it:
+
+    .venv/bin/python -m src.scribe.context_pack APX                     # the whole project, for Claude
+    .venv/bin/python -m src.scribe.context_pack APX --only src/ledger   # that part, in full
+    .venv/bin/python -m src.scribe.context_pack APX --for grok          # public repos only
+    .venv/bin/python -m src.scribe.context_pack APX --tokens 200000     # a longer one
+    .venv/bin/python -m src.scribe.context_pack check                   # is Repomix installed
+
+The packs are `for-claude.xml` and `for-grok.xml` (with `--only`, `for-claude-part.xml`) in
+`~/.local/state/apex/packs/<KEY>/` (`SCRIBE_PACKS_DIR`), readable only by the user APEX runs as.
+APEX sends them nowhere: give Claude Code the path, or attach the file to a chat. The `context-packs`
+job writes the first two again every night at 23:55, after the handoffs, for each project in
+development or live that has a checkout on this PC.
+
+A pack holds, in at most about `SCRIBE_PACK_TOKENS` tokens (default 80,000):
+
+- the tree of the whole repo, with the first line of what each code file says it is;
+- for Claude, the project's documents from Scribe that help with the code: the last handoff first,
+  then the overview, known issues, tasks, decisions, tech stack and environment variables (names
+  only); never costs or metrics;
+- `CLAUDE.md`, `AGENTS.md`, the README (cut when it is very long) and the manifests in full;
+- the code as an outline (imports, classes and signatures), the files changed most often in the last
+  300 commits first, until the room is used up.
+
+Tests, migrations, lock files, data and styles are only named in the tree. `--only` leaves out the
+documents and gives the files under those paths in full, tests too. A file that doesn't fit gets an
+outline, or only its name, and one over 400,000 bytes is left out: the command says which.
+
+It reads the main branch as committed, as the checkout last fetched it, and says which commit that
+is. If the checkout has never fetched that branch, a pack for Claude is made of the local one, which
+may have commits that aren't pushed; a pack for Grok never is. It never reads the working folder, so nothing uncommitted and no `.env` can get in. The rules of
+[what never goes to Grok](#what-never-goes-to-grok) hold for every pack, for Claude too: files that
+may hold secrets are left out, and anything shaped like a key or token becomes `[redacted]`.
+Repomix's own secret check runs after that, and a file it objects to is left out. Repomix itself
+only gets a throwaway folder with the chosen files, without APEX's environment or the repo's own
+Repomix settings.
+
+A pack for Grok is only made of a repo in `PUBLIC_REPOS` (`src/forge_rules.py`) whose origin is
+that repo, while GitHub says it is public, from a commit that GitHub has on that repo's main branch,
+and without Scribe's documents. When a repo is taken off that list, the nightly job deletes the packs
+made for Grok.
+
+Repomix needs Node 22 or newer and is installed once, by hand, with everything it needs pinned in
+`infra/repomix/package-lock.json`:
+
+    cd ~/repos/apex-control/infra/repomix && npm ci --ignore-scripts
+
+Until then the job does nothing. A service's PATH may not have Node: the packer also looks at nvm's,
+newest first, and `SCRIBE_NODE_BIN` names another. To move to a newer Repomix, change the version in
+`infra/repomix/package.json`, run `npm install --package-lock-only` there and then the line above,
+and run `tests/test_context_pack.py` on a PC that has it (CI skips the tests that need it).
+
 ## Newsletter and lists (Listmonk)
 
 `infra/listmonk` runs Listmonk, the one newsletter and list manager for every project: lists,
