@@ -659,7 +659,7 @@ async def test_other_metadata_is_kept(stale):
     assert kept["docs"] == DOCS
 
 
-@pytest.mark.parametrize("stage", ["paused", "planning"])
+@pytest.mark.parametrize("stage", ["paused", "parked", "planning"])
 async def test_a_project_no_one_works_on_is_left_alone(stale, db, stage):
     await db.execute("update projects set stage = $1", stage)
     assert await freshness.check_all() == ([], [])
