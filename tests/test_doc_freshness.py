@@ -284,6 +284,8 @@ async def test_a_document_written_before_its_pr_was_merged(docs, repo):
     await docs.changed(ago(11), watched=ago(30))
     repo.commit(ago(10), {"Dockerfile": "FROM a\n"})
     assert await docs.look() == {}
+    await docs.changed(ago(11))  # also when it is the first time
+    assert await docs.look() == {}
     repo.commit(ago(8), {"Dockerfile": "FROM b\n"})
     assert await docs.look() == {TECH: ["changed files on how it runs or is hosted: Dockerfile"]}
 
@@ -298,6 +300,49 @@ async def test_one_package_of_a_family_that_stays(docs, repo):
     assert await docs.look() == {}
     repo.commit(ago(9), package("@radix-ui/react-menu"))
     assert await docs.look() == {TECH: ["no longer a dependency, still named here: @sentry/react"]}
+
+
+async def test_a_dependency_that_only_moved_is_not_gone(docs, repo):
+    repo.commit(ago(40), {"web/package.json": json.dumps({"dependencies": {"vite": "1", "pg": "1"}})})
+    await docs.say("tech-stack", frontend="Vite, pg", notable_dependencies=["FastAPI", "Flask", "Rich"])
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {
+        "web/package.json": json.dumps({"devDependencies": {"vite": "1"}, "peerDependencies": {"pg": "1"}}),
+        "pyproject.toml": '[project.optional-dependencies]\nweb = ["fastapi"]\n'
+                          '[tool.poetry.group.old.dependencies]\nflask = "2"\n'}, gone=["requirements.txt"])
+    assert await docs.look() == {}
+
+
+async def test_a_renamed_package_can_be_written_down(docs, repo):
+    old = {"dependencies": {"tailwindcss": "3"}}
+    repo.commit(ago(40), {"requirements.txt": "psycopg2\n", "package.json": json.dumps(old)})
+    await docs.say("tech-stack", backend="psycopg2", frontend="tailwindcss")
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"requirements.txt": "psycopg2-binary\ngit+https://x.org/a.git\nhttps://x.org/b.whl\n",
+                          "package.json": json.dumps({"dependencies": {"@tailwindcss/vite": "4"}})})
+    assert await docs.look() == {TECH: [
+        "new dependencies: psycopg2-binary",  # the document names the other one's family
+        "no longer a dependency, still named here: psycopg2, tailwindcss"]}
+    await docs.say("tech-stack", backend="psycopg2-binary", frontend="@tailwindcss/vite")
+    await docs.changed(ago(5), watched=ago(30))
+    assert await docs.look() == {}
+
+
+async def test_a_broken_manifest_settles_nothing(docs, repo):
+    await docs.changed(ago(30))
+    repo.commit(ago(10), {"pyproject.toml": "not = [toml", "requirements.txt": "fastapi\n"})
+    assert await docs.look(save=True, now=ago(5)) == {}
+    repo.commit(ago(4), {"pyproject.toml": "[project]\n"})
+    assert await docs.look(save=True) == {TECH: ["no longer a dependency, still named here: flask"]}
+
+
+@pytest.mark.parametrize("setting", ["grep.lineNumber", "grep.column", "color.ui", "color.grep"])
+async def test_the_users_git_settings_change_nothing(docs, repo, setting):
+    await docs.changed(ago(30))
+    repo.git("config", setting, "always" if "color" in setting else "true")
+    repo.commit(ago(10), {"app.py": "class S(BaseSettings):\n    old_key: str\n    shared: str\n",
+                          "a.js": "const { ONE, TWO } = process.env"})
+    assert await docs.look() == {ENVIRONMENT: ["the code reads ONE, TWO, not listed here"]}
 
 
 async def test_pyproject_and_broken_manifests(docs, repo):
@@ -478,8 +523,10 @@ async def test_closing_the_finding_says_the_documents_are_right(stale, client, d
     assert not await stale.warned()
     assert (await stale.finding())["status"] == status
     memory = await stale.memory()
-    assert memory["round"] == 1 and memory["docs"][ENVIRONMENT]["commit"] == repo.git("rev-parse", "HEAD")
-    assert datetime.fromisoformat(memory["docs"][ENVIRONMENT]["at"]) == ago(30)  # it did not change
+    doc = memory["docs"][ENVIRONMENT]
+    assert memory["round"] == 1 and doc["commit"] == repo.git("rev-parse", "HEAD")
+    assert datetime.fromisoformat(doc["from"]) == ago(10)
+    assert datetime.fromisoformat(doc["at"]) == ago(30)  # it did not change
     await freshness.run_job()
     assert (await stale.memory())["round"] == 1
     # Newer code makes a new finding, also when it came just before the finding was closed
@@ -488,6 +535,95 @@ async def test_closing_the_finding_says_the_documents_are_right(stale, client, d
     rows = await db.fetch("select status, rationale from recommendations order by created_at")
     assert [r["status"] for r in rows] == [status, "new"]
     assert "THIRD" in rows[1]["rationale"] and "SECOND" not in rows[1]["rationale"]
+
+
+async def close(stale):
+    row = await stale.finding()
+    res = await stale.client.patch(f"/api/findings/{row['id']}", json={"status": "done"})
+    assert res.status_code == 200, res.text
+
+
+async def newest(db):
+    return await db.fetchrow("select status, rationale from recommendations order by created_at desc")
+
+
+async def test_closing_covers_only_what_the_finding_said(stale, db, repo, monkeypatch):
+    """Closed while a check is reading newer code: whoever closed it didn't see that."""
+    repo.commit(ago(8), {"third.py": 'import os\nos.environ["THIRD"]\n'})
+    look = freshness.look
+
+    async def slow(*arguments):
+        await close(stale)
+        return await look(*arguments)
+    monkeypatch.setattr(freshness, "look", slow)
+    await freshness.run_job()
+    monkeypatch.setattr(freshness, "look", look)
+    assert "THIRD" not in (await stale.finding())["rationale"]
+    await freshness.run_job()
+    row = await newest(db)
+    assert row["status"] == "new" and "THIRD" in row["rationale"] and "SECOND" not in row["rationale"]
+
+
+async def test_closing_after_a_finding_could_not_be_saved(stale, db, repo, monkeypatch):
+    from src.findings_ingest import store
+    repo.commit(ago(8), {"third.py": 'import os\nos.environ["THIRD"]\n'})
+    save = store.save
+
+    async def broken(*arguments, **more):
+        raise RuntimeError("no database")
+    monkeypatch.setattr(store, "save", broken)
+    with pytest.raises(RuntimeError, match="no database"):
+        await freshness.run_job()
+    monkeypatch.setattr(store, "save", save)
+    await close(stale)
+    await freshness.run_job()
+    assert "THIRD" in (await newest(db))["rationale"]
+
+
+async def test_closing_without_a_checkout(docs, db):
+    await db.execute("update projects set local_path = null")
+    await docs.changed(ago(30))
+    await activity(db, docs.id, "a" * 40, ago(3))
+    await freshness.run_job()
+    await close(docs)
+    await freshness.run_job()
+    assert not await docs.warned() and (await docs.finding())["status"] == "done"
+
+
+async def test_what_came_and_went_since(docs, repo):
+    """What a check found in line is where the next one starts."""
+    await docs.changed(ago(30))
+    first = {"app.py": 'import os\nos.getenv("SHARED"), os.getenv("REDIS_URL")\n'}
+    repo.commit(ago(20), first)
+    await docs.variables("SHARED", "REDIS_URL")
+    await docs.services("Redis")
+    await docs.changed(ago(19), watched=ago(30))
+    assert await docs.look(save=True, now=ago(15)) == {}
+    repo.commit(ago(10), {"app.py": 'import os\nos.getenv("SHARED"), os.getenv("OLD_KEY")\n'})
+    assert await docs.look(save=True) == {
+        ENVIRONMENT: ["the code reads OLD_KEY, not listed here",
+                      "the code no longer reads REDIS_URL, still listed here"],
+        SERVICES: ["Redis went out of the code, still named here"]}
+
+
+async def test_an_emptied_document_is_not_forgotten(stale):
+    await stale.variables()
+    await stale.sync()
+    assert await stale.look() == {} and not await stale.warned()
+    await stale.variables("OLD_KEY", "SHARED", "NEW_KEY")
+    await stale.sync()
+    assert await stale.look() == {ENVIRONMENT: ["the code reads SECOND, not listed here"]}
+
+
+@pytest.mark.parametrize("kept", [
+    [], "text", {"docs": []}, {"docs": {ENVIRONMENT: {}}, "stale": {ENVIRONMENT: 1}, "round": "x"},
+    {"docs": {ENVIRONMENT: {"digest": "a", "at": "2026-01-01T00:00:00", "from": "2026-01-01"}}},
+])
+async def test_a_memory_that_makes_no_sense_starts_again(docs, db, kept):
+    await db.execute("update projects set metadata = $1", json.dumps({"docs": DOCS, doc_memory.KEY: kept}))
+    await docs.sync()
+    await freshness.run_job()
+    assert set((await docs.memory())["docs"]) == {TECH, ENVIRONMENT, SERVICES, WORKS}
 
 
 async def test_closing_does_not_bring_back_what_a_document_already_covers(stale, client, repo):
