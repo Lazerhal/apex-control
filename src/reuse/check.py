@@ -201,7 +201,9 @@ async def look(project: Project, today: date) -> Look:
     except PackRefused:
         return _refused(project, f"its checkout has no branch {branch}")
     blobs = await tree(folder, commit.sha)
-    if before.commit == commit.sha and before.rules == RULES:
+    # Not when memory_of had to leave something out: that would be gone for as long as the code stays
+    whole = before.stored() == (project.metadata_ or {}).get(KEY) if before.commit else False
+    if whole and before.commit == commit.sha and before.rules == RULES:
         found = before.found  # the same code and the same patterns: nothing can be different
     else:
         found = await look_for(folder, blobs)
@@ -298,21 +300,24 @@ async def check_all(save: bool = False, key: str | None = None, today: date | No
             if key is None or project.key == key.upper()]
     for project in projects:
         name = project.key or project.apex_id
+        # When it can't be looked at, the page says so too, next to what is still there from before
         try:
-            try:
-                looked = await look(project, today)
-            except GitFailed as e:
-                logger.warning("%s could not be looked through for the reuse registry: %s", name, e)
-                result.failed.append(f"{name}: {e}")
-                # The page says so too, next to what is still there from before
-                looked = _refused(project, f"git: {e}")
-            else:
-                result.looks.append(looked)
-            if save:
-                await _save(project.id, looked, today)
+            looked = await look(project, today)
+            result.looks.append(looked)
+        except GitFailed as e:
+            logger.warning("%s could not be looked through for the reuse registry: %s", name, e)
+            result.failed.append(f"{name}: {e}")
+            looked = _refused(project, f"git: {e}")
         except Exception as e:
             logger.exception("%s could not be looked through for the reuse registry", name)
             result.failed.append(f"{name}: {type(e).__name__}")
+            looked = _refused(project, f"an error, {type(e).__name__}: APEX's log has the rest")
+        if save:
+            try:
+                await _save(project.id, looked, today)
+            except Exception as e:
+                logger.exception("What %s has could not be saved for the reuse registry", name)
+                result.failed.append(f"{name}: not saved, {type(e).__name__}")
     if result.seeded:
         await emit("reuse.registry.seeded", "oracle", module="oracle",
                    payload={"entries": result.seeded})

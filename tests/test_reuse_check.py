@@ -401,6 +401,30 @@ async def test_a_project_git_cannot_read_fails_the_job_and_is_named_on_the_page(
     assert entries[entry]["last_validated"] is None and entries[entry]["path_missing"] is False
 
 
+async def test_any_other_error_is_named_on_the_page_too(client, db, repo, monkeypatch):
+    await new_project(client, db, "SHP", repo.folder)
+    await check.check_all(save=True, today=TODAY)
+
+    async def fails(folder, commit):
+        raise PermissionError(13, "no")
+    monkeypatch.setattr(check, "tree", fails)
+    with pytest.raises(RuntimeError, match="SHP: PermissionError"):
+        await check.run_job()
+    entries, checks = await page(client)
+    assert [c["refused"] for c in checks] == ["an error, PermissionError: APEX's log has the rest"]
+    assert places(entries[AUTH]) == {"SHP": ["server/auth.js"]}
+
+
+async def test_a_place_lost_by_hand_is_found_again_though_the_code_is_the_same(client, db, repo):
+    await new_project(client, db, "SHP", repo.folder)
+    await check.check_all(save=True, today=TODAY)
+    before = await kept(db, "SHP")
+    await db.execute("""update projects set metadata = jsonb_set(metadata, '{reuse,found,auth}', '"x"')""")
+    assert places((await page(client))[0][AUTH]) == {}
+    await check.check_all(save=True, today=TODAY)
+    assert await kept(db, "SHP") == before
+
+
 async def test_what_others_keep_with_the_project_stays(client, db, repo):
     await new_project(client, db, "SHP", repo.folder)
     await db.execute("""update projects set metadata = '{"docs": {"a": 1}}'""")
