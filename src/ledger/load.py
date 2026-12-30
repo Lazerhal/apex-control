@@ -57,8 +57,10 @@ async def load_register(db: AsyncSession, now: datetime, days: int) -> Register:
     # since its missing days would count as $0. Checked before the spend is read, so an ingest
     # committing in between can only make this stricter
     kept = await spend.named_ids(db)
-    spend_behind = await spend.behind(db, now, kept=kept)
-    for pid, cost in (await db.execute(spend.by_project(since, kept))).all():
+    read = await spend.reads(db)
+    spend_behind = await spend.behind(db, now, kept=kept, read=read)
+    spans = spend.windows(kept, read, now, days)
+    for pid, cost in (await db.execute(spend.by_project(spans))).all():
         model_paid[pid] += amount(cost) or 0.0
 
     income_rows = (await db.execute(

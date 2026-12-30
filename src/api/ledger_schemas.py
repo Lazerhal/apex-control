@@ -201,7 +201,9 @@ class LedgerTotals(BaseModel):
     projects_monthly_usd: float  # every project's total, shared part not included
     model_paid_usd: float
     income_net_usd: float
-    unknown: int  # billed vendors with no monthly figure, each once, and docs costs with none
+    # Billed vendors with no monthly figure, each once, docs costs with none, and projects whose
+    # API spend isn't all read yet
+    unknown: int
     gaps: int
 
 
