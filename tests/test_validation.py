@@ -120,7 +120,7 @@ async def test_optional_project_fields_can_be_cleared(client, project):
 
 
 TYPES = ["product-tool", "content-engine", "saas", "governed-system", "infrastructure", "idea"]
-STAGES = ["idea", "planning", "active-development", "live", "paused", "retired"]
+STAGES = ["idea", "planning", "active-development", "live", "paused", "parked", "retired"]
 
 
 @pytest.mark.parametrize("project_type", TYPES)

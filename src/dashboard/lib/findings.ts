@@ -167,15 +167,18 @@ function statusActions(finding: Pick<Finding, 'status'>): MarkAction[] {
   }
 }
 
-export type ProjectChoice = { label: string; key: string | null };
+export type ProjectChoice = { label: string; key: string | null; parked?: boolean };
 
 // One filter chip per live project, from the projects list, so a project shows even when
-// none of its findings is loaded. Only a project with a key can be filtered by the API.
-export function projectChoices(projects: { key?: string | null; apex_id: string }[]): ProjectChoice[] {
+// none of its findings is loaded. Only a project with a key can be filtered by the API. A parked
+// one is marked: the page offers it only with Show parked on
+export function projectChoices(projects: { key?: string | null; apex_id: string; stage?: string }[]): ProjectChoice[] {
   const seen = new Map<string, ProjectChoice>();
   for (const p of projects) {
     const label = p.key || p.apex_id;
-    if (!seen.has(label)) seen.set(label, { label, key: p.key || null });
+    if (!seen.has(label)) {
+      seen.set(label, { label, key: p.key || null, ...(p.stage === 'parked' && { parked: true }) });
+    }
   }
   return Array.from(seen.values()).sort((a, b) => a.label.localeCompare(b.label));
 }
@@ -202,12 +205,14 @@ export function typeOptions(findings: Finding[]): string[] {
 // nothing leaves that filter off.
 export function findingQuery(params: {
   includeClosed?: boolean;
+  includeParked?: boolean;
   limit?: number;
   project?: string | null;
   severity?: string;
 }): string {
   const q = new URLSearchParams();
   if (params.includeClosed) q.set('include_closed', 'true');
+  if (params.includeParked) q.set('include_parked', 'true');
   if (params.project && params.project !== 'all') q.set('project', params.project);
   if (params.severity && params.severity !== 'all') q.set('severity', params.severity);
   if (params.limit) q.set('limit', String(params.limit));

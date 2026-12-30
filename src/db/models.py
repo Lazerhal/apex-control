@@ -39,6 +39,9 @@ class ProjectStage(str, enum.Enum):
     active_development = "active-development"
     live = "live"
     paused = "paused"
+    # Set aside: listed on the Projects page, left out of the Tasks, Findings and Reports pages,
+    # the counts and the morning brief (not_parked below) until it moves to another stage
+    parked = "parked"
     retired = "retired"
 
 class TaskPriority(str, enum.Enum):
@@ -125,6 +128,12 @@ class Project(Base):
         # A deleted project's key may be reused
         Index("uq_projects_key_live", "key", unique=True, postgresql_where=text("deleted_at IS NULL")),
     )
+
+
+def not_parked():
+    """For a query's where(): leaves out parked projects, whose tasks, findings and requests stay
+    stored and come back when the project moves to another stage."""
+    return Project.stage != ProjectStage.parked.value
 
 
 class Idea(Base):
@@ -1069,6 +1078,8 @@ class ChangeRequest(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
     finished_at = Column(DateTime(timezone=True))
+    # When Hunter took this finished request out of the lists and counts. Null: shown
+    hidden_at = Column(DateTime(timezone=True))
 
     project = relationship("Project", back_populates="change_requests")
 
