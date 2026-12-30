@@ -1,0 +1,11 @@
+{
+  "name": "apex-repomix",
+  "private": true,
+  "description": "Repomix for Scribe's context packer (src/scribe/context_pack.py), pinned here with everything it needs",
+  "dependencies": {
+    "repomix": "1.19.0"
+  },
+  "overrides": {
+    "tar": "8.2.3"
+  }
+}

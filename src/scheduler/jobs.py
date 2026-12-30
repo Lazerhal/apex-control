@@ -59,6 +59,11 @@ async def write_handoffs() -> None:
     await write()
 
 
+async def context_packs() -> str | None:
+    from src.scribe.context_pack import pack_all
+    return None if await pack_all() else SKIPPED
+
+
 async def night_batch() -> None:
     from src.night_batch import run_night_batch
     await run_night_batch()
@@ -160,6 +165,14 @@ JOBS = (
         description="Writes a handoff for each project something happened in since its last one.",
         trigger=lambda tz: CronTrigger(hour=23, minute=40, timezone=tz),
         run=write_handoffs, timeout_seconds=600, module="scribe"),
+    JobSpec(
+        id="context-packs", name="Context packs",
+        description="Packs each active project's repo into one file for Claude, and a public "
+                    "one for Grok too, kept on this PC. Does nothing until Repomix is installed "
+                    "(infra/repomix).",
+        # After the handoffs, which go in. A project takes a few seconds
+        trigger=lambda tz: CronTrigger(hour=23, minute=55, timezone=tz),
+        run=context_packs, timeout_seconds=900, module="scribe"),
     JobSpec(
         id="night-batch", name="Overnight batch",
         description="Local reviews of open PRs and drafts of missing documents, on the local model. "
