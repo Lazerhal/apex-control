@@ -8,7 +8,7 @@ own words on top; until then this is the review's data.
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, case, func, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.approval_rules import OPEN as APPROVAL_OPEN
@@ -187,6 +187,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         select(Project).where(Project.deleted_at.is_(None))
         .order_by(Project.key.is_(None), Project.key, Project.name, Project.id))).scalars().all()
     projects = [p for p in everyone if p.stage != PARKED]
+    parked = [p for p in everyone if p.stage == PARKED]
     live = and_(Project.deleted_at.is_(None), not_parked())
 
     # Shipped: tasks done, Forge requests merged
@@ -313,10 +314,12 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
         monthly_cost_usd=float(sum((p.monthly_cost_usd or 0) for p in everyone)),
         monthly_revenue_usd=float(sum((p.monthly_revenue_usd or 0) for p in everyone)))
 
-    # Activity on the event bus
+    # Activity on the event bus: all of it but the parked projects' own
     module_rows = (await db.execute(
         select(Event.module, func.count(), func.count().filter(Event.status == "error"))
-        .where(in_period(Event.created_at)).group_by(Event.module))).all()
+        .where(in_period(Event.created_at),
+               or_(Event.project_id.is_(None), Event.project_id.not_in([p.id for p in parked])))
+        .group_by(Event.module))).all()
     activity = ReportActivity(events=sum(r[1] for r in module_rows),
                               errors=sum(r[2] for r in module_rows),
                               by_module={m: n for m, n, _ in sorted(module_rows,
@@ -356,4 +359,4 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
                           ci_failing=ci_failing),
         next_up=next_up, money=money, activity=activity, intake=intake, machine=machine,
         projects=await _projects_health(db, projects, until),
-        parked=[_ref(p) for p in everyone if p.stage == PARKED])
+        parked=[_ref(p) for p in parked])

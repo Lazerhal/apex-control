@@ -79,7 +79,7 @@ async def test_the_projects_list_still_has_it(client, bat):
     assert (project["key"], project["stage"]) == ("BAT", "parked")
 
 
-async def test_the_reports_page(client, bat):
+async def test_the_reports_page(client, bat, db):
     async def report():
         res = await client.get("/api/reports?period=week")
         assert res.status_code == 200, res.text
@@ -98,8 +98,14 @@ async def test_the_reports_page(client, bat):
     assert not parked["stuck"]["stale_prs_partial"] and not parked["shipped"]["commits_7d_capped"]
     assert [p["key"] for p in parked["parked"]] == ["BAT"]
     assert parked["money"]["monthly_cost_usd"] == before["money"]["monthly_cost_usd"] == 7
+    # Its own events are left out of the activity; the ones about no project stay
+    total = await db.fetchval("select count(*) from events")
+    own = await db.fetchval("select count(*) from events where project_id = $1::uuid", bat["id"])
+    assert own > 0 and parked["activity"]["events"] == total - own
     await set_stage(client, bat, "live")
-    assert seen(await report()) == seen(before)
+    back = await report()
+    assert seen(back) == seen(before)
+    assert back["activity"]["events"] == await db.fetchval("select count(*) from events")
 
 
 async def test_weekly(client, bat):

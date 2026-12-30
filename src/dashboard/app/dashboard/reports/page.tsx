@@ -246,7 +246,7 @@ export default function ReportsPage() {
                 </Row>
               ))}
               {otherSpend(r.money) > 0 && (
-                <Row><Muted>other and deleted projects</Muted><span style={{ flex: 1 }} /><span style={{ fontFamily: 'var(--mono)' }}>{usd(otherSpend(r.money))}</span></Row>
+                <Row><Muted>other, parked and deleted projects</Muted><span style={{ flex: 1 }} /><span style={{ fontFamily: 'var(--mono)' }}>{usd(otherSpend(r.money))}</span></Row>
               )}
               {r.money.income.length === 0
                 ? <Row><span style={{ flex: 1 }}>Income</span><Muted>none recorded</Muted></Row>
