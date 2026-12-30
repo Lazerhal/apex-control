@@ -134,7 +134,8 @@ async def _git(folder: Path, *arguments: str, timeout: float | None = None) -> s
         if isinstance(e, TimeoutError):
             raise GitFailed("no answer in time") from None
         raise
-    if process.returncode != 0 and arguments[0] == "rev-parse" and process.returncode != 1:
+    # These two say 1 for "nothing found", and anything else is trouble
+    if process.returncode not in (0, 1) and arguments[0] in ("rev-parse", "grep"):
         raise GitFailed("the repo can't be read")
     return output.decode("utf-8", "replace") if process.returncode == 0 else None
 

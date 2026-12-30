@@ -40,7 +40,11 @@ QUIET_RATIONALE = {
     # The credit watchdog (src/ledger/watchdog.py)
     "ledger": "Not at a threshold at the last look (what is spent, watched or read changed). "
               "Before: ",
+    # src/scribe/freshness.py
+    "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
 }
+# The module a source's findings come from, when it isn't sentinel
+MODULES = {"ledger": "ledger", "scribe": "scribe"}
 
 
 def ref_of(signals) -> str | None:
@@ -90,12 +94,12 @@ def quiet(finding: Recommendation, now: datetime) -> bool:
 
 async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
                covered: list[tuple[str, str]] = (), keys_read: list[str] = (),
-               made_by: str = "findings-ingest", module: str = "sentinel") -> dict:
+               made_by: str = "findings-ingest") -> dict:
     """Makes and updates findings from the drafts, in one commit; covered lists the (project
     key, ref start) of each source read whole, whose open findings with no draft are marked
     quiet; keys_read, the project keys read with or without a finding. Returns the counts:
     made, updated, reopened, unchanged, quieted, left (rejected or done) and unknown_projects
-    (keys with no live project, which get nothing). made_by and module: who the events of new
+    (keys with no live project, which get nothing). made_by: the source the events of new
     findings name (the credit watchdog saves its own here too)."""
     now = now or datetime.now(timezone.utc)
     # One save at a time, the hourly job and a hand run alike, until commit: two at once would
@@ -188,7 +192,8 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
 
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):
         for finding, draft in items:
-            await emit(kind, made_by, module=module, project_id=finding.project_id,
+            await emit(kind, made_by, project_id=finding.project_id,
+                       module=MODULES.get(draft.source, "sentinel"),
                        payload={"finding_id": str(finding.id), "source": draft.source,
                                 "severity": draft.severity, "type": draft.type})
     if unknown:

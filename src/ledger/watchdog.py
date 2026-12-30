@@ -621,8 +621,7 @@ async def look(db: AsyncSession, now: datetime | None = None, settings=None) -> 
             draft.ref = next((k.ref for k in mine
                               if k.open and (k.level, k.budget) == (level, budget)), draft.ref)
             drafts.append(draft)
-    result.findings = await save(db, drafts, now, covered, made_by="credit-watchdog",
-                                 module="ledger")
+    result.findings = await save(db, drafts, now, covered, made_by="credit-watchdog")
     if unused := unused_budgets(watches, settings):
         logger.warning("CREDIT_WATCHDOG_BUDGETS names no live project: %s", ", ".join(unused))
 

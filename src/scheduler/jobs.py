@@ -54,6 +54,11 @@ async def sync_documents() -> None:
     await sync_all()
 
 
+async def doc_freshness() -> None:
+    from src.scribe.freshness import run_job
+    await run_job()
+
+
 async def write_handoffs() -> None:
     from src.scribe.handoff import write_handoffs as write
     await write()
@@ -165,6 +170,13 @@ JOBS = (
         description="Reads in changed documents, writes them out again and scores them.",
         trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
         run=sync_documents, timeout_seconds=300, module="scribe", quiet=True),
+    JobSpec(
+        id="doc-freshness", name="Document freshness",
+        description="Compares each active project's documents with its code, and makes a finding "
+                    "when the code changed more than a day ago and they didn't.",
+        # Reads the checkouts with git, a few seconds a project
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        run=doc_freshness, timeout_seconds=600, module="scribe", quiet=True),
     JobSpec(
         id="auto-handoff", name="Automatic handoffs",
         description="Writes a handoff for each project something happened in since its last one.",
