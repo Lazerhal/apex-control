@@ -9,6 +9,7 @@ from src import grok_auto_review as auto
 from src import grok_review as gr
 from src.config import get_settings
 from src.grok_review import ReviewError
+from src.scheduler.jobs import StillFailing
 from tests.test_grok_review import INIT, SHA, pull
 from tests.test_grok_review import fakes  # noqa: F401 (a fixture)
 
@@ -27,7 +28,7 @@ class Clock:
 @pytest.fixture(autouse=True)
 async def fresh(monkeypatch):
     for memory in (auto._first_seen, auto._tries, auto._wait_until, auto._reviewed, auto._given_up,
-                   auto._running):
+                   auto._reported, auto._running):
         memory.clear()
     settings = get_settings()
     monkeypatch.setattr(auto, "get_settings", lambda: settings)
@@ -302,12 +303,58 @@ async def test_every_pr_given_up_on_is_named_until_the_supervisor_has_looked(fak
     await look_twice(clock)  # the first failures are only logged
     clock.now += auto.RETRY_SECONDS
     await look(clock)  # the last ones come after this run of the job
-    for _ in range(2):
-        with pytest.raises(ReviewError, match=r"PR #39 .*; Lazerhal/apex-control PR #41 "):
-            await look(clock)
-        clock.now += auto.REPORT_SECONDS - 1
+    named = r"PR #39 .*; Lazerhal/apex-control PR #41 "
+    with pytest.raises(ReviewError, match=named):
+        await look(clock)
+    clock.now += auto.REPORT_SECONDS - 1
+    with pytest.raises(StillFailing, match=named):  # no second job.failed event
+        await look(clock)
     clock.now += 1
     await look(clock)
+
+
+async def test_a_pr_given_up_on_is_reported_no_more_once_it_has_a_new_commit(fakes, monkeypatch):
+    monkeypatch.setattr(auto, "TRIES", 1)
+    fakes.github(open=[listed()])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview(failing={39}))
+    await look_twice(clock)
+    with pytest.raises(ReviewError, match="PR #39"):
+        await look(clock)
+    fakes.github(open=[listed(commit="e" * 40)])
+    await look(clock)
+
+
+async def test_a_look_that_hangs_does_not_block_the_next(fakes, held, monkeypatch):
+    fakes.github(open=[listed(number=39), listed(number=41)])
+    clock = Clock()
+    await begin(clock)
+    clock.now += SETTLE
+    await begin(clock)
+    real = gr.allowed_repos
+
+    async def hangs():
+        await asyncio.sleep(60)
+    monkeypatch.setattr(gr, "allowed_repos", hangs)
+    monkeypatch.setattr(auto, "LOOK_LIMIT_SECONDS", 0.05)
+    await held.end(39)
+    assert held.numbers == [39]
+    monkeypatch.setattr(gr, "allowed_repos", real)
+    await begin(clock)
+    assert held.numbers == [39, 41]
+
+
+async def test_what_is_known_stays_while_the_list_of_repos_cannot_be_read(fakes, monkeypatch):
+    fakes.allowed["lazerhal/voltforge"] = gr.Repo("Lazerhal/voltforge")
+    fakes.github(open=[listed()])
+    clock = Clock()
+    monkeypatch.setattr(auto, "review", FakeReview())
+    await look_twice(clock)
+    known = set(auto._reviewed)
+    assert ("lazerhal/voltforge", 39, SHA) in known
+    del fakes.allowed["lazerhal/voltforge"]  # as allowed_repos() answers without the database
+    await look(clock)
+    assert auto._reviewed == known
 
 
 async def test_a_failed_review_waits_before_its_next_try(fakes, monkeypatch):
@@ -442,7 +489,7 @@ def test_the_job_looks_every_5_minutes_and_a_review_may_take_every_step_to_its_l
     from src.scheduler.jobs import JOBS
     job = next(job for job in JOBS if job.id == "grok-review")
     assert job.trigger(timezone.utc).interval == timedelta(minutes=5)
-    assert auto.REVIEW_LIMIT_SECONDS >= auto.REVIEW_MOST_SECONDS + gr.GIT_TIMEOUT + 5 * 60
+    assert auto.REVIEW_LIMIT_SECONDS >= auto.REVIEW_MOST_SECONDS + gr.COPY_WAIT + 5 * 60
 
 
 async def test_the_daily_cap_stops_part_way(fakes, monkeypatch, fresh, db):
@@ -589,7 +636,7 @@ async def test_a_repo_that_cannot_be_read_does_not_stop_the_others(fakes, monkey
     with pytest.raises(ReviewError, match="Lazerhal/gone: its PRs could not be read"):
         await look(clock)
     clock.now += SETTLE
-    with pytest.raises(ReviewError, match="Lazerhal/gone"):
+    with pytest.raises(StillFailing, match="Lazerhal/gone"):
         await look(clock)
     assert ("lazerhal/apex-control", 39, SHA) in auto._reviewed
 

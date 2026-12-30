@@ -1514,13 +1514,14 @@ after the push.
 
 The reviews run in the background, one at a time (`GROK_REVIEWS_AT_ONCE`, below), so new commits are
 noticed during a long one, and the next review starts as soon as one ends. The job itself is over in
-seconds: `pgrep -af "grok --prompt-file"` shows whether Grok is at work. A PR never has two reviews at
-the same time: a hand run during an automatic review of the same PR says so and stops, and the job
-leaves a PR alone while a hand run has it. A review that takes more than 55 minutes is stopped. A
-failed review is tried once more 15 minutes later, and the other PRs get theirs meanwhile; if it
-fails again, the job fails for 25 minutes, so that the supervisor reports it. A repo whose PRs can't
-be read does not stop the others; the job fails and names it. A review that a restart of the API cuts
-off starts over after it.
+seconds: `lslocks -u -n -o PATH | grep pr-` lists the reviews under way, by hand or not, and says
+nothing when there are none. A PR never has two reviews at the same time: a hand run during an
+automatic review of the same PR says so and stops, and the job leaves a PR alone while a hand run has
+it. A review that takes more than an hour is stopped. A failed review is tried once more 15 minutes
+later, and the other PRs get theirs meanwhile; if it fails again, the PR gets no review until its next
+commit or a restart of the API, and the job fails for 25 minutes, so that the supervisor reports it. A
+repo whose PRs can't be read does not stop the others; the job fails and names it. A review that a
+restart of the API cuts off starts over after it.
 
 It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 100; 0
 turns it off too) caps the reviews a day across every repo, counted from model_runs since midnight
@@ -1541,7 +1542,7 @@ together, then asks a third time with what is left:
     grok -p "Reply with the word ready"
 
 Three times "ready": put `GROK_REVIEWS_AT_ONCE=2` in `.env` and restart the API. Anything about signing
-in: run `grok login` and leave it at 1.
+in: leave it at 1, run `grok login`, then restart the API so that it tries again what failed meanwhile.
 
 ## Local review
 

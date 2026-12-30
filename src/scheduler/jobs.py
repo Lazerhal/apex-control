@@ -20,6 +20,11 @@ HEARTBEAT = "heartbeat"
 SKIPPED = "skipped"
 
 
+class StillFailing(Exception):
+    """Raised by a job that fails for nothing but what an earlier run of it already failed for: the
+    run is recorded as failed, for the supervisor, but sends no second job.failed event."""
+
+
 @dataclass(frozen=True)
 class JobSpec:
     id: str  # keep it: the stored times hang on it

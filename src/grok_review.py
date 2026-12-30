@@ -99,7 +99,8 @@ def repo_url(repo: str) -> str:
 GIT_LOGIN = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
 GH_TIMEOUT = 60
 GIT_TIMEOUT = 300  # the first copy of the repo is about 20 MB
-LOCK_WAIT = 0.5  # between looks at whether another run is done with the copy of the repo
+COPY_WAIT = 2 * GIT_TIMEOUT + 60  # for another run to be done with the copy: a clone and a fetch
+LOCK_WAIT = 0.5  # between looks at whether it is
 GROK_TIMEOUT = 1200
 # The check of the points normally takes half a minute to 2.5 minutes. A stuck one must not hold up
 # the other PRs: the review is posted without it
@@ -563,7 +564,7 @@ def only_review(repo: str, number: int):
 async def _copy_lock(folder: Path):
     """Only one run at a time makes or updates the copy of a repo. Reading it needs no lock: git
     only adds to it."""
-    until = time.monotonic() + GIT_TIMEOUT
+    until = time.monotonic() + COPY_WAIT
     try:
         while (held := _lock(folder.with_name(f"{folder.name}.fetch.lock"))) is None:
             if time.monotonic() >= until:

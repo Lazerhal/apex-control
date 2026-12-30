@@ -26,7 +26,7 @@ from src.config import get_settings, migration_database_url
 from src.db.models import JobsRegistry
 from src.db.session import AsyncSessionLocal
 from src.events import emit
-from src.scheduler.jobs import JOBS, SKIPPED, JobSpec
+from src.scheduler.jobs import JOBS, SKIPPED, JobSpec, StillFailing
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +78,12 @@ async def run_job(job_id: str) -> None:
     await record(job_id, "running")
     started = time.monotonic()
     error = outcome = None
+    told = False
     try:
         outcome = await asyncio.wait_for(spec.run(), spec.timeout_seconds)
+    except StillFailing as e:
+        logger.warning("The job %s still fails: %s", job_id, e)
+        error, told = type(e).__name__, True
     except Exception as e:
         # The message may hold private text: it goes to the log only
         logger.exception("The job %s failed", job_id)
@@ -87,7 +91,8 @@ async def run_job(job_id: str) -> None:
     latency_ms = max(0, int((time.monotonic() - started) * 1000))
     await record(job_id, "failed" if error else SKIPPED if outcome == SKIPPED else "ok", error)
     if error:
-        await emit_event("failed", spec, error=error, latency_ms=latency_ms)
+        if not told:
+            await emit_event("failed", spec, error=error, latency_ms=latency_ms)
     elif not spec.quiet and outcome != SKIPPED:
         await emit_event("completed", spec, latency_ms=latency_ms)
 

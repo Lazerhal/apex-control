@@ -34,6 +34,7 @@ from src.db.models import ModelRun
 from src import grok_review as gr
 from src.grok_review import (AUTHORS, AlreadyReviewed, AlreadyRunning, NothingToReview, Repo,
                              ReviewError, gh, has_review, one_session, review)
+from src.scheduler.jobs import StillFailing
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,8 @@ REVIEW_MOST_SECONDS = (6 * gr.GH_TIMEOUT + 2 * gr.GIT_TIMEOUT + gr.GROK_TIMEOUT 
                        + 2 * gr.EXIT_TIMEOUT)
 # A review that takes longer than this is stopped, and that counts as a try. Per-file git calls and
 # a wait for another run's copy of the repo come on top of the above
-REVIEW_LIMIT_SECONDS = 55 * 60
+REVIEW_LIMIT_SECONDS = 60 * 60
+LOOK_LIMIT_SECONDS = 10 * 60  # a few gh calls, 60 seconds each at most
 TRIES = 2
 RETRY_SECONDS = 15 * 60  # what made a review fail (Grok, GitHub) gets this long to pass
 # The supervisor looks every 20 minutes at how each job's last run went, and this job runs far
@@ -60,6 +62,7 @@ _tries: dict[Seen, int] = {}
 _wait_until: dict[Seen, float] = {}  # -> no new try before this
 _reviewed: set[Seen] = set()  # those with a review comment
 _given_up: dict[Seen, tuple[float, str]] = {}  # -> when, and what the job says about it
+_reported: set[str] = set()  # what the job's last run failed for
 _running: set[tuple[str, int]] = set()  # the PRs being reviewed now: (repo, number)
 _tasks: set[asyncio.Task] = set()  # asyncio itself keeps no hold on running tasks
 _looking = asyncio.Lock()  # one look at a time, or two could start the same review
@@ -120,8 +123,12 @@ async def review_new_commits(now=time.monotonic) -> None:
         if given_up := _given_up_lately(now()):
             raise ReviewError("; ".join([*given_up, f"then {type(e).__name__}: {e}"])) from e
         raise
-    if problems := [*_given_up_lately(now()), *problems]:
-        raise ReviewError("; ".join(problems))
+    problems = [*_given_up_lately(now()), *problems]
+    new = set(problems) - _reported
+    _reported.clear()
+    _reported.update(problems)
+    if problems:
+        raise (ReviewError if new else StillFailing)("; ".join(problems))
 
 
 def _given_up_lately(at: float) -> list[str]:
@@ -140,22 +147,24 @@ async def _look(now) -> list[str]:
         allowed = await gr.allowed_repos()
         prs: list[dict] = []
         unread: list[str] = []
-        kept: set[str] = set()  # the unread repos' names in lower case: what is known of them stays
+        read: set[str] = set()  # the repos that could be read, their names in lower case
         for repo in sorted(allowed.values(), key=lambda repo: repo.name.lower()):
             try:
                 prs += sorted((pr for pr in await open_prs(repo.name) if wanted(pr)),
                               key=lambda pr: pr["number"])
+                read.add(repo.name.lower())
             except (ReviewError, ValueError) as e:
                 logger.warning("Grok reviews: the PRs of %s could not be read: %s", repo.name, e)
                 unread.append(f"{repo.name}: its PRs could not be read ({e})")
-                kept.add(repo.name.lower())
+        # What is out of date is forgotten. What is known of a repo that was not read stays: also of
+        # one missing from allowed_repos(), which has only one repo while the database is down
         latest = {_seen(pr) for pr in prs}
-        for memory in (_first_seen, _tries, _wait_until):
+        for memory in (_first_seen, _tries, _wait_until, _given_up):
             for seen in memory.keys() - latest:
-                if seen[0] not in kept:
+                if seen[0] in read:
                     del memory[seen]
         for seen in _reviewed - latest:
-            if seen[0] not in kept:
+            if seen[0] in read:
                 _reviewed.discard(seen)
         for pr in prs:
             _first_seen.setdefault(_seen(pr), now() - _untouched(pr))
@@ -209,7 +218,9 @@ async def _review_then_look(pr: dict, allowed: dict[str, Repo], now) -> None:
     finally:
         _running.discard(_seen(pr)[:2])
     try:
-        await _look(now)  # there is room for the next one now
+        # There is room for the next one now. No job limits this look, and one that hangs would keep
+        # all others waiting
+        await asyncio.wait_for(_look(now), LOOK_LIMIT_SECONDS)
     except Exception as e:
         # The job's next run meets the same trouble if it lasts, and reports it
         logger.warning("Grok reviews: the look after %s failed (%s)", _name(pr), type(e).__name__)

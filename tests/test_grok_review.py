@@ -579,7 +579,7 @@ async def test_runs_take_turns_to_update_the_copy_of_the_repo(fakes, monkeypatch
 
 async def test_a_copy_kept_busy_means_a_diff_only_review(fakes, monkeypatch):
     monkeypatch.setattr(grok_review, "LOCK_WAIT", 0.01)
-    monkeypatch.setattr(grok_review, "GIT_TIMEOUT", 0.05)
+    monkeypatch.setattr(grok_review, "COPY_WAIT", 0.05)
     async with grok_review._copy_lock(grok_review.cache_folder()):
         await grok_review.review(39)
     assert "which saw only the diff." in fakes.comment
