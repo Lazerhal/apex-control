@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from sqlalchemy import cast, func, or_, select, update
+from sqlalchemy import case, cast, func, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -268,7 +268,8 @@ async def _save(project_id: uuid.UUID, looked: Look, today: date) -> None:
                     .values(last_validated=today, updated_at=ReusableAsset.updated_at)
                     .execution_options(synchronize_session=False))
         # Only this key, in one step: other parts of APEX keep theirs in the same column
-        kept = func.coalesce(Project.metadata_, cast({}, JSONB))
+        kept = case((func.jsonb_typeof(Project.metadata_) == "object", Project.metadata_),
+                    else_=cast({}, JSONB))  # none, or a JSON null
         new = cast({KEY: memory.stored()}, JSONB)
         await session.execute(
             update(Project).where(Project.id == project_id, Project.deleted_at.is_(None),

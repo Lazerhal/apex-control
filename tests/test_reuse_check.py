@@ -399,9 +399,10 @@ async def test_what_others_keep_with_the_project_stays(client, db, repo):
     await check.check_all(save=True, today=TODAY)
     assert json.loads(await db.fetchval("select metadata->'docs' from projects")) == {"a": 1}
     assert await db.fetchval("select updated_at from projects") == changed
-    await db.execute("update projects set metadata = null")
-    await check.check_all(save=True, today=TODAY)
-    assert (await kept(db))["commit"]
+    for nothing in ("null", "'null'::jsonb"):
+        await db.execute(f"update projects set metadata = {nothing}")
+        await check.check_all(save=True, today=TODAY)
+        assert (await kept(db))["commit"]
 
 
 @pytest.mark.parametrize("value", [
