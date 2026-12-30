@@ -230,6 +230,12 @@ async def stop_scheduler(scheduler: Scheduler) -> None:
         await stop_background()
     except Exception as e:  # stopping must go on: the lock is given up either way
         logger.error("The overnight batch could not be stopped: %s", type(e).__name__)
+    # Grok's reviews run in the background too
+    from src.grok_auto_review import stop_reviews
+    try:
+        await stop_reviews()
+    except Exception as e:
+        logger.error("Grok's reviews could not be stopped: %s", type(e).__name__)
     if scheduler.lock:
         scheduler.lock.close()
 
