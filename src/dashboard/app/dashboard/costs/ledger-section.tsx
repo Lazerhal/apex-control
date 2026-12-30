@@ -27,6 +27,7 @@ import {
   renewalText,
   saveError,
   usedByText,
+  docsFixPath,
   vendorBodyOf,
   vendorFormOf,
   vendorPath,
@@ -127,7 +128,7 @@ function VendorEditor({ initial, saving, error, onSave, onCancel }: {
         </Field>
       </div>
       <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '10px 0 0' }}>
-        Leave a value empty when you don&apos;t know it: Ledger lists it to fill in and never guesses. Projects without a share split what is left evenly; a vendor nobody uses is shared.
+        Saving also updates the projects&apos; monthly costs on every page, and their docs&apos; lines for this vendor where they had its old cost. Leave a value empty when you don&apos;t know it: Ledger lists it to fill in and never guesses. Projects without a share split what is left evenly; a vendor nobody uses is shared.
       </p>
       {error && <div role="alert" style={{ marginTop: '10px', color: '#EF4444', fontSize: '13px' }}>{error}</div>}
       <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '12px' }}>
@@ -140,8 +141,9 @@ function VendorEditor({ initial, saving, error, onSave, onCancel }: {
   );
 }
 
-// refresh: changes whenever the Costs page reloads (its timer or Refresh), so Ledger reloads too
-export default function LedgerSection({ days, refresh }: { days: number; refresh?: string }) {
+// refresh: changes whenever the Costs page reloads (its timer or Refresh), so Ledger reloads too.
+// onSaved: called after a change here, which moves figures in the rest of the page as well
+export default function LedgerSection({ days, refresh, onSaved }: { days: number; refresh?: string; onSaved?: () => void }) {
   const [data, setData] = useState<Ledger | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -151,6 +153,8 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
+  // The docs line being set to Ledger's figure, by the path it saves to
+  const [settling, setSettling] = useState<string | null>(null);
   const latestLoad = useRef(0);
 
   const load = useCallback((span: number): Promise<void> => {
@@ -170,6 +174,14 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
   }, []);
 
   useEffect(() => { load(days); }, [load, days, refresh]);
+
+  // After a change here: the window shown by now, which can be another one than when it started
+  const shownDays = useRef(days);
+  useEffect(() => { shownDays.current = days; }, [days]);
+  const reload = async () => {
+    await load(shownDays.current);
+    onSaved?.();
+  };
 
   const startEdit = (vendor: LedgerVendor | null) => {
     if (!data) return;
@@ -234,7 +246,20 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
       }
     }
     setSaving(false);
-    await load(days);
+    await reload();
+  };
+
+  const takeLedgersFigure = async (path: string) => {
+    setActionError(null);
+    setSettling(path);
+    try {
+      await apiFetch(path, { method: 'POST' });
+    } catch (e) {
+      console.error(e);
+      setActionError(saveError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));
+    }
+    setSettling(null);
+    await reload();
   };
 
   const remove = async (vendor: LedgerVendor) => {
@@ -247,7 +272,7 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
       if (!(e instanceof ApiError && e.status === 404)) setActionError(`Could not remove "${vendor.name}".`);
     }
     if (editing === vendor.id) setEditing(null);
-    await load(days);
+    await reload();
   };
 
   if (loadError && !data) return <Empty>{loadError}</Empty>;
@@ -266,10 +291,16 @@ export default function LedgerSection({ days, refresh }: { days: number; refresh
           <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px', lineHeight: 1.7 }}>
             {data.gaps.map((g, i) => {
               const v = g.vendor_id ? vendorById.get(g.vendor_id) : undefined;
+              const fix = docsFixPath(data, g);
               return (
                 <li key={`${g.field}/${g.vendor_id ?? ''}/${g.project?.id ?? ''}/${i}`}>
                   {g.text}{' '}
-                  {v && <button style={{ ...smallButton, padding: '2px 8px', fontSize: '11px' }} onClick={() => startEdit(v)}>Fill in</button>}
+                  {v && <button style={{ ...smallButton, padding: '2px 8px', fontSize: '11px' }} onClick={() => startEdit(v)}>{fix ? 'Change Ledger' : 'Fill in'}</button>}
+                  {fix && (
+                    <button style={{ ...smallButton, padding: '2px 8px', fontSize: '11px', marginLeft: '6px' }} disabled={settling !== null} onClick={() => takeLedgersFigure(fix)}>
+                      {settling === fix ? 'Saving...' : "Use Ledger's figure in the docs"}
+                    </button>
+                  )}
                 </li>
               );
             })}

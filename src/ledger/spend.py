@@ -9,7 +9,7 @@ Only the targets ANTHROPIC_COST_TARGETS names now count: a target taken out stop
 once, even before the next ingest run deletes its rows (or with the ingest switched off). A
 named target still counts with the admin key taken out, so its history isn't lost.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import and_, false, func, or_, select
 
@@ -43,39 +43,71 @@ async def named_ids(db, settings=None) -> set[tuple]:
     return {(projects[key], SOURCE, target) for key, target in targets if key in projects}
 
 
-def _kept(kept: set[tuple]):
-    if not kept:
+async def reads(db) -> dict[tuple, date]:
+    """{(project_id, source, target): the day after its last complete day} for every target whose
+    history is stored."""
+    return {(pid, source, target): read_to for pid, source, target, read_to in (await db.execute(
+        select(ApiSpendRead.project_id, ApiSpendRead.source, ApiSpendRead.target,
+               ApiSpendRead.read_to))).all()}
+
+
+def _due(now: datetime) -> date:
+    """The day a target's history has to reach to be up to date."""
+    return now.astimezone(timezone.utc).date() - timedelta(days=BEHIND_DAYS)
+
+
+def windows(kept: set[tuple], read: dict[tuple, date], now: datetime, days: int) -> dict:
+    """{target: (first day, the day after the last one)}: the days its spend is counted over.
+
+    The report gives whole days and lags, so a target's window is its last `days` complete days,
+    ending where its history does (`read`, from reads()), not the `days` days before now: those
+    would hold a day or two nobody has read yet, and count them as $0. A target that is behind
+    has no such window. What it has since `days` days ago is counted (no last day: None), and
+    behind() says that it isn't all."""
+    since = (now - timedelta(days=days)).astimezone(timezone.utc).date()
+    found = {}
+    for target in kept:
+        read_to = read.get(target)
+        found[target] = ((since, None) if read_to is None or read_to < _due(now)
+                         else (read_to - timedelta(days=days), read_to))
+    return found
+
+
+def _counted(spans: dict):
+    if not spans:
         return false()
     return or_(*(and_(ApiSpendDay.project_id == pid, ApiSpendDay.source == source,
-                      ApiSpendDay.target == target) for pid, source, target in kept))
+                      ApiSpendDay.target == target, ApiSpendDay.day >= first,
+                      *(() if end is None else (ApiSpendDay.day < end,)))
+                 for (pid, source, target), (first, end) in spans.items()))
 
 
-def by_model(since: datetime, kept: set[tuple]):
-    """(project_id, source, model, cost, requests) for every day from since's day on, of the
-    targets kept (named_ids): each UTC day is in the window or not, as the report gives whole
-    days."""
+def by_model(spans: dict):
+    """(project_id, source, model, cost, requests) of each target's days in its window
+    (windows())."""
     return (select(ApiSpendDay.project_id, ApiSpendDay.source, ApiSpendDay.model,
                    func.coalesce(func.sum(ApiSpendDay.amount_usd), 0).label("cost"),
                    func.coalesce(func.sum(ApiSpendDay.requests), 0).label("requests"))
-            .where(ApiSpendDay.day >= since.date(), _kept(kept))
+            .where(_counted(spans))
             .group_by(ApiSpendDay.project_id, ApiSpendDay.source, ApiSpendDay.model))
 
 
-def by_project(since: datetime, kept: set[tuple]):
-    """(project_id, cost) for every project with spend of the targets kept, from since's day."""
+def by_project(spans: dict):
+    """(project_id, cost) of each target's days in its window (windows())."""
     return (select(ApiSpendDay.project_id,
                    func.coalesce(func.sum(ApiSpendDay.amount_usd), 0).label("cost"))
-            .where(ApiSpendDay.day >= since.date(), _kept(kept))
+            .where(_counted(spans))
             .group_by(ApiSpendDay.project_id))
 
 
-async def behind(db, now: datetime, settings=None, kept: set[tuple] | None = None) -> dict:
+async def behind(db, now: datetime, settings=None, kept: set[tuple] | None = None,
+                 read: dict[tuple, date] | None = None) -> dict:
     """{project_id: [targets]} for each named target whose stored history isn't complete up to
     recent days: never read well, newly added, or its reads failing. Its missing days would
     count as $0, so the project's spend isn't known yet. A project that uses the register's
     Anthropic API vendor (whose spend comes from the report; still billed: active or
     cancelling) with no target named is in it too, with no targets: its spend isn't read at
-    all. kept: named_ids, when the caller has it."""
+    all. kept: named_ids, and read: reads(), when the caller has them."""
     kept = await named_ids(db, settings) if kept is None else kept
     users = set(await db.scalars(
         select(LedgerDependency.project_id).join(LedgerVendor)
@@ -84,12 +116,9 @@ async def behind(db, now: datetime, settings=None, kept: set[tuple] | None = Non
     found: dict = {pid: [] for pid in users - {pid for pid, _, _ in kept}}
     if not kept:
         return found
-    reads = {(pid, target): read_to for pid, target, read_to in (await db.execute(
-        select(ApiSpendRead.project_id, ApiSpendRead.target, ApiSpendRead.read_to)
-        .where(ApiSpendRead.source == SOURCE))).all()}
-    due = now.astimezone(timezone.utc).date() - timedelta(days=BEHIND_DAYS)
-    for pid, _, target in sorted(kept, key=str):
-        read_to = reads.get((pid, target))
-        if read_to is None or read_to < due:
+    read = await reads(db) if read is None else read
+    for pid, source, target in sorted(kept, key=str):
+        read_to = read.get((pid, source, target))
+        if read_to is None or read_to < _due(now):
             found.setdefault(pid, []).append(target)
     return found

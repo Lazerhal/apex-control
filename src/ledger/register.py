@@ -182,7 +182,9 @@ class Register:
     shared_usd: float  # the parts of known vendor costs no project takes
     shared_unknown: int  # shared vendors whose cost isn't known
     unknown_vendors: int  # billed vendors whose cost isn't known, each counted once
-    unknown_total: int  # those vendors, and every project's docs costs with no monthly figure
+    # Those vendors, every project's docs costs with no monthly figure, and each project whose API
+    # spend isn't all read yet (once, however many keys)
+    unknown_total: int
     renewals: list[Renewal]
     gaps: list[Gap]  # every gap: the projects' first, then the vendors' own
 
@@ -409,6 +411,7 @@ def build(*, projects, vendors, items_by_project, services_by_project, model_pai
                           if r.monthly_usd is None and r.vendor.status in BILLED_STATUSES)
     return Register(vendors=rows, projects=ledgers, shared_usd=round(shared_usd, 4),
                     shared_unknown=shared_unknown, unknown_vendors=unknown_vendors,
-                    unknown_total=unknown_vendors + sum(pl.docs_unknown for pl in ledgers),
+                    unknown_total=unknown_vendors + sum(
+                        pl.docs_unknown + (pl.project.id in spend_behind) for pl in ledgers),
                     renewals=renewals,
                     gaps=project_gaps + vendor_gaps)
