@@ -190,6 +190,9 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     projects = [p for p in everyone if p.stage != PARKED]
     parked = [p for p in everyone if p.stage == PARKED]
     live = and_(Project.deleted_at.is_(None), not_parked())
+    # For rows that may be about no project: those stay
+    not_of_parked = lambda project_id: or_(  # noqa: E731
+        project_id.is_(None), project_id.not_in([p.id for p in parked]))
 
     # Shipped: tasks done, Forge requests merged
     done = select(Task, Project).join(Project, Task.project_id == Project.id).where(
@@ -318,8 +321,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     # Activity on the event bus: all of it but the parked projects' own
     module_rows = (await db.execute(
         select(Event.module, func.count(), func.count().filter(Event.status == "error"))
-        .where(in_period(Event.created_at),
-               or_(Event.project_id.is_(None), Event.project_id.not_in([p.id for p in parked])))
+        .where(in_period(Event.created_at), not_of_parked(Event.project_id))
         .group_by(Event.module))).all()
     activity = ReportActivity(events=sum(r[1] for r in module_rows),
                               errors=sum(r[2] for r in module_rows),
@@ -335,7 +337,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
             .where(live, in_period(func.coalesce(Recommendation.generated_at,
                                                  Recommendation.created_at)))) or 0,
         scout_reports=await db.scalar(select(func.count(ScoutReport.id)).where(
-            in_period(ScoutReport.created_at))) or 0,
+            in_period(ScoutReport.created_at), not_of_parked(ScoutReport.project_id))) or 0,
         approvals_requested=await db.scalar(select(func.count(ApprovalRequest.id)).where(
             in_period(ApprovalRequest.created_at))) or 0)
 

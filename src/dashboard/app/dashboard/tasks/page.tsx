@@ -159,7 +159,8 @@ export default function TasksPage() {
           <input type="checkbox" checked={showFinished} onChange={e => setShowFinished(e.target.checked)} />
           Show finished
         </label>
-        {projects?.some(p => p.parked) && (
+        {/* Also while the projects can't be read: a parked one may be among them */}
+        {(!projects || projects.some(p => p.parked)) && (
           <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
             <input type="checkbox" checked={showParked} onChange={e => toggleParked(e.target.checked)} />
             Show parked projects

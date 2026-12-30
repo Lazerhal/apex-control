@@ -144,8 +144,10 @@ morning brief, and the overnight batch drafts nothing for it. The Projects page 
 back. To look without unparking: "Show parked projects" on the Tasks and Findings pages,
 `include_parked=true` on `GET /api/tasks` and `/api/findings`, or name it (`/recommend BAT`, `/task
 BAT`). Parking doesn't stop work: a request queued for it is still built, and its repo and services
-are still read (the Integrations and Forge pages show them). `parked` is APEX's own stage, not in the
-schema's list; its documents need what a project in planning does.
+are still read (the Integrations and Forge pages show them). Its approvals always show, in the brief
+and on the Reports page too: the ones waiting for your answer, and what APEX did on its own (L4) with
+how to undo it. `parked` is APEX's own stage, not in the schema's list; its documents need what a
+project in planning does.
 
 **A hidden Forge request** is one that is over (merged, rejected, failed or cancelled) and was hidden
 with Hide on the Forge page or `/forge hide KEY-n`. It leaves the lists, the counts, the Reports page

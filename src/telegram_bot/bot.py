@@ -2584,7 +2584,8 @@ BRIEF_AUTOMATIC_SHOWN = 10
 
 
 async def brief_automatic_lines(now: datetime) -> list[str]:
-    """What APEX did on its own (L4) in the last day, with how to undo it where it can be."""
+    """What APEX did on its own (L4) in the last day, with how to undo it where it can be. A parked
+    project's too, on purpose: Hunter hears of everything done without his yes."""
     since = (now - timedelta(days=1)).astimezone(timezone.utc).isoformat()
     try:
         done = await api_json("GET", "/api/approvals", "fetch the automatic actions",
@@ -2614,7 +2615,8 @@ async def brief_automatic_lines(now: datetime) -> list[str]:
 
 # ── The brief across projects: what needs attention, Forge's work and open pull requests ──
 # Each part reads stored data through the API's own lists, and a part that can't be read is one
-# line: the rest of the brief still comes. A parked project is in none of them
+# line: the rest of the brief still comes. A parked project is in none of them; only its approval
+# requests still count, since each waits for a yes or no
 
 BRIEF_FORGE_SHOWN = 8
 BRIEF_PRS_SHOWN = 5   # per project

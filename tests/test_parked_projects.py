@@ -1,10 +1,13 @@
 """The parked stage: a parked project and its tasks and findings stay out of the Tasks, Findings and
 Reports pages, the counts, /weekly and the morning brief. Nothing is deleted, the Projects page still
 lists it, and it all comes back when the project moves to another stage."""
+from datetime import datetime, timezone
+
 import pytest
 
 from src import night_batch
 from src.scribe.schema import load
+from tests.test_approvals import file
 from tests.test_austin_build_weekly import add_finding, ref
 from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
 from tests.test_change_requests import new_cr
@@ -90,8 +93,14 @@ async def test_the_reports_page(client, bat, db):
         return (shipped["tasks_done_count"], shipped["commits_7d"], stuck["forge_failed_count"],
                 stuck["stale_pr_count"], len(stuck["ci_failing"]), len(body["next_up"]),
                 body["intake"]["findings"], len(body["projects"]))
+    # One Scout report about BATCH, one about no project
+    await db.executemany(
+        "insert into scout_reports (id, question, project_id, provider_used, model, answer, "
+        "requested_by) values (gen_random_uuid(), 'Q?', $1::uuid, 'local', 'm', 'A', 'tester')",
+        [(bat["id"],), (None,)])
     before = await report()
     assert seen(before) == (1, 3, 1, 1, 1, 1, 1, 1) and before["parked"] == []
+    assert before["intake"]["scout_reports"] == 2
     await set_stage(client, bat, "parked")
     parked = await report()
     assert seen(parked) == (0, 0, 0, 0, 0, 0, 0, 0)
@@ -102,6 +111,7 @@ async def test_the_reports_page(client, bat, db):
     total = await db.fetchval("select count(*) from events")
     own = await db.fetchval("select count(*) from events where project_id = $1::uuid", bat["id"])
     assert own > 0 and parked["activity"]["events"] == total - own
+    assert parked["intake"]["scout_reports"] == 1
     await set_stage(client, bat, "live")
     back = await report()
     assert seen(back) == seen(before)
@@ -126,6 +136,16 @@ async def test_the_morning_brief(bot, client, bat):  # noqa: F811
     assert "BAT" not in parked and "bat" not in parked and "Tasks: 0 open, 0 critical" in parked
     await set_stage(client, bat, "planning")
     assert await brief() == before
+
+
+async def test_the_morning_brief_still_tells_of_its_approvals(bot, client, bat):  # noqa: F811
+    await set_stage(client, bat, "parked")
+    await file(client, project="BAT")
+    done = await file(client, "scribe.doc_fix", title="Fixed the docs", undo="git revert", project="BAT")
+    now = datetime.now(timezone.utc)
+    assert "1 approval request is waiting for you: /approvals" in await bot.brief_attention_lines(now)
+    assert (await bot.brief_automatic_lines(now))[1] == (
+        f"{done['key']} Fixed the docs (no result reported yet) — undo: git revert")
 
 
 async def test_the_pages_that_list_every_project_or_request_keep_it(client, bat):
