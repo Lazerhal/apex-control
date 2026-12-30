@@ -196,7 +196,8 @@ async def sync(client, project):
 
 
 async def test_the_journal_is_in_the_projects_file_and_is_read_back(client, apx, log, base):
-    await log("Backups go to Google Drive | for now", options_considered=["None", "A NAS"])
+    await log("Backups go to Google Drive | for now", "It is free\n\n- up to 15 GB\n| and | quick |",
+              context="Two\nlines", options_considered=["None", "A NAS"])
     await log("Backups go to Backblaze", "Drive is full", instead_of="D-001")
     assert (await sync(client, apx))["sync_status"] == "in_sync"
     file = base / "APX" / "docs" / "decisions.md"
@@ -286,7 +287,9 @@ async def test_a_quoted_handoff_does_not_name_a_replaced_decision(client, db, ap
     await client.post(f"/api/projects/{apx['id']}/handoffs/auto")
     file = base / "APX" / "docs" / "handoff.md"
     assert "- D-001: Backups go to Google Drive" in file.read_text()
-    file.write_text(file.read_text().replace("Ask the owner what comes first", "Ask Hunter about the backups"))
+    file.write_text(file.read_text().replace("Ask the owner what comes first", "Ask Hunter about the backups")
+                    .replace("- D-001: Backups go to Google Drive",
+                             "- D-001: Backups go to Google Drive\n- Look at the tests first"))
     await sync(client, apx)
     await log("Backups go to Backblaze", instead_of="D-001")
     res = await client.post(f"/api/projects/{apx['id']}/handoffs/auto")
@@ -294,7 +297,7 @@ async def test_a_quoted_handoff_does_not_name_a_replaced_decision(client, db, ap
     says = res.json()["next_model_should"]
     assert "From the handoff of" in says and "Ask Hunter about the backups" in says
     assert "- D-002: Backups go to Backblaze" in says and "D-001" not in says
-    assert says.count("Already decided") == 1
+    assert says.count("Already decided") == 1 and "- Look at the tests first" in says
 
 
 # ── /decide ───────────────────────────────────────────────────────

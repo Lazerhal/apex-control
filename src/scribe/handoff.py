@@ -42,7 +42,8 @@ LEFT_OUT = "(left out: it looks like it holds a key, token or password)"
 DECISIONS_NAMED = 8   # of the ones that stand, in every handoff
 DECIDED = ("Already decided, so not to be opened again without a new reason (docs/decisions.md says why, "
            "and what would reopen each):")
-_DECIDED_BLOCK = re.compile(re.escape(DECIDED) + r"[ \t]*(?:\n- .*)*\n*")
+# Only the lines compose writes under it: one that somebody typed right after them is theirs
+_DECIDED_BLOCK = re.compile(re.escape(DECIDED) + r"[ \t]*(?:\n- (?:D-\d+: |and \d+ earlier|\(left out).*)*\n*")
 UNDER_WAY = ("queued", "planning", "building", "review", "approved")
 
 
