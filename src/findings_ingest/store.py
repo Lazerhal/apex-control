@@ -37,6 +37,8 @@ QUIET_RATIONALE = {
     "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
     "plausible": "Back within the usual range at the last read. Before: ",
     "posthog": "Back within the usual range at the last read. Before: ",
+    # src/scribe/freshness.py
+    "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
 }
 
 
@@ -183,7 +185,8 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
 
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):
         for finding, draft in items:
-            await emit(kind, "findings-ingest", module="sentinel", project_id=finding.project_id,
+            await emit(kind, "findings-ingest", project_id=finding.project_id,
+                       module="scribe" if draft.source == "scribe" else "sentinel",
                        payload={"finding_id": str(finding.id), "source": draft.source,
                                 "severity": draft.severity, "type": draft.type})
     if unknown:
