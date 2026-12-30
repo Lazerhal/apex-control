@@ -6,7 +6,9 @@ from the register, but the Costs page, the project's page and the docs folder al
 line. So when Hunter changes a vendor on the Costs page, its lines follow, if they had Ledger's
 figure before (the project's share, or the vendor's whole bill): a line with another figure is
 someone's own, and stays as it is and listed as a difference ("which is right?"). For those the
-Costs page offers "Use Ledger's figure", which is take() here.
+Costs page offers "Use Ledger's figure", which is take() here. A new name carries through to every
+line of the vendor, whatever its figure: a line is the vendor's by its name, so one left with the
+old name would count a second time, as a cost of the docs' own.
 
 Only APEX's own database changes. The caller holds Ledger's lock (src/ledger/lock.py) and commits.
 """
@@ -41,8 +43,11 @@ class Line:
 
 @dataclass
 class Before:
-    """A vendor's docs lines that agreed with Ledger, and its plan, before a change."""
+    """A vendor's docs lines that agreed with Ledger, all its lines, its name and its plan, before
+    a change."""
     lines: list[Line]
+    rows: list  # every CostItem and Service that is the vendor's by its name
+    name: str
     plan: str | None
 
 
@@ -107,23 +112,45 @@ def _set_plan(row, plan: str | None) -> None:
 async def before(db: AsyncSession, vendor: LedgerVendor) -> Before:
     """To call before the vendor or its uses change."""
     now = await figures(db, vendor)
-    lines = []
-    for row in await _rows(db, vendor, now.shares):
+    lines, rows = [], await _rows(db, vendor, now.shares)
+    for row in rows:
         month = _monthly(row)
         if _same(month, now.shares[row.project_id]):
             lines.append(Line(row, row.project_id, whole=False))
         elif _same(month, now.whole):
             lines.append(Line(row, row.project_id, whole=True))
-    return Before(lines, vendor.plan)
+    return Before(lines, rows, vendor.name, vendor.plan)
+
+
+async def _rename(db: AsyncSession, vendor: LedgerVendor, was: Before) -> set[uuid.UUID]:
+    """The vendor's lines its new name doesn't cover take that name, with what followed the old
+    one ("Gumroad fees"), unless that was the old plan ("Claude Pro"). A line stays as it is when
+    the new name is too long, already there, or another vendor's. Returns the ids of those changed."""
+    names = list(await db.scalars(select(LedgerVendor.name)))
+    changed = set()
+    for row in was.rows:
+        if same_name(owner(row.name, names), vendor.name):
+            continue
+        model, rest = type(row), row.name.strip()[len(was.name.strip()):]
+        name = vendor.name if same_name(rest, was.plan) else vendor.name + rest
+        taken = await db.scalars(select(model.name).where(
+            model.project_id == row.project_id, model.id != row.id))
+        if (len(name) <= model.name.type.length and same_name(owner(name, names), vendor.name)
+                and not any(same_name(name, other) for other in taken)):
+            row.name = name
+            changed.add(row.id)
+            await db.flush()  # so that the next line sees this name as taken
+    return changed
 
 
 async def after(db: AsyncSession, vendor: LedgerVendor, was: Before) -> int:
     """To call after the change, before the commit: the lines that agreed take the new figure,
     and a tier that was the old plan takes the new one. A project that stopped using the vendor
-    keeps its lines, and so does every line when the cost isn't known any more. Returns how many
-    lines changed."""
+    keeps its lines, and so does every line when the cost isn't known any more. A new name goes to
+    every line (_rename). Returns how many lines changed."""
     await db.flush()
-    now, changed = await figures(db, vendor), 0
+    changed = await _rename(db, vendor, was) if vendor.name != was.name else set()
+    now = await figures(db, vendor)
     for line in was.lines:
         value = now.whole if line.whole else now.shares.get(line.project_id)
         if line.project_id not in now.shares or value is None:
@@ -133,8 +160,9 @@ async def after(db: AsyncSession, vendor: LedgerVendor, was: Before) -> int:
             _set(line.row, value)
         if same_name(shown[1], was.plan) and not same_name(vendor.plan, was.plan):
             _set_plan(line.row, vendor.plan)
-        changed += shown != (_monthly(line.row), getattr(line.row, "tier", None))
-    return changed
+        if shown != (_monthly(line.row), getattr(line.row, "tier", None)):
+            changed.add(line.row.id)
+    return len(changed)
 
 
 async def take(db: AsyncSession, vendor: LedgerVendor, project: Project) -> int:

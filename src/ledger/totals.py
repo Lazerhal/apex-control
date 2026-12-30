@@ -31,7 +31,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from src.db.models import IncomeRecord, IncomeSource, Project
 from src.db.session import AsyncSessionLocal
@@ -39,6 +39,7 @@ from src.events import emit
 from src.ledger.load import load_register
 from src.ledger.lock import ledger_lock
 from src.ledger.register import MONTH_DAYS, ProjectLedger
+from src.ledger.sync import accounts as income_accounts
 from src.scribe.store import Store
 
 logger = logging.getLogger(__name__)
@@ -95,21 +96,30 @@ def _number(value) -> float | None:
 
 async def _income_known(db, now: datetime) -> set[uuid.UUID]:
     """The projects whose income Ledger reads: a US dollar record at any time, and every account
-    those came from read whole for the last MONTH_DAYS days and up to INCOME_FRESH ago."""
-    accounts: dict = {}
-    for pid, source, account in (await db.execute(
-            select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account)
-            .where(IncomeRecord.project_id.is_not(None), IncomeRecord.currency == "usd")
-            .distinct())).all():
-        accounts.setdefault(pid, set()).add((source, account))
-    if not accounts:
-        return set()
+    those came from read whole for the last MONTH_DAYS days and up to INCOME_FRESH ago. An account
+    whose key was taken out no longer counts once its records are older than that: it can't be
+    read again, and would keep the project's old revenue there for good."""
     month_ago = now - timedelta(days=MONTH_DAYS)
+    read_now = {(a.source, a.account) for a in income_accounts()}
+    seen: dict = {}  # project id: every account it had income from
+    needed: dict = {}  # project id: those that have to be read whole
+    for pid, source, account, last in (await db.execute(
+            select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
+                   func.max(IncomeRecord.occurred_at))
+            .where(IncomeRecord.project_id.is_not(None), IncomeRecord.currency == "usd")
+            .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account))).all():
+        seen.setdefault(pid, set()).add((source, account))
+        if (source, account) in read_now or last >= month_ago:
+            needed.setdefault(pid, set()).add((source, account))
+    if not seen:
+        return set()
     whole = {(s.source, s.account) for s in await db.scalars(select(IncomeSource))
              if s.read_through is not None and s.read_through >= now - INCOME_FRESH
              and (s.backfilled_at is not None
                   or (s.backfill_until is not None and s.backfill_until <= month_ago))}
-    return {pid for pid, needed in accounts.items() if needed <= whole}
+    # With none of its accounts read any more Ledger knows nothing of its income now
+    return {pid for pid, accounts in seen.items()
+            if accounts & whole and needed.get(pid, set()) <= whole}
 
 
 async def write_totals(session_factory=AsyncSessionLocal, now: datetime | None = None,
