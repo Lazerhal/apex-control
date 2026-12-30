@@ -130,7 +130,8 @@ async def write_totals(session_factory=AsyncSessionLocal, now: datetime | None =
         if not dry_run:
             # Every live project's row locked before anything is read, as scribe-sync and the API
             # do to change one: the figures are worked out from what is there once no edit is
-            # under way, and a project deleted meanwhile isn't in them
+            # under way, and a project deleted meanwhile isn't in them. key_share=True alone is
+            # FOR NO KEY UPDATE, which waits for any UPDATE; FOR KEY SHARE would need read=True
             await ledger_lock(db)
             await db.execute(select(Project.id).where(Project.deleted_at.is_(None))
                              .order_by(Project.id).with_for_update(key_share=True))

@@ -175,16 +175,19 @@ async def test_a_new_name_leaves_out_the_old_plan(client, db):
     assert await names(db, "services") == {"Anthropic", "Anthropic (API)"}
 
 
-async def test_a_new_name_that_is_taken_or_too_long_leaves_the_line(client, db):
+async def test_a_new_name_that_is_taken_or_too_long(client, db):
+    """Every line still goes with the vendor: the old plan is kept where the name without it is
+    another line's, and a long name is cut."""
     apx = await new_project(client, "APX")
-    await add_service(db, apx, "Claude", 20)
-    await add_service(db, apx, "Claude Pro", 20)  # "Anthropic" too, without its old plan
-    long = "Claude " + "x" * 93
-    await add_item(db, apx, long, "fixed-monthly", 1)
+    await add_service(db, apx, "Claude Pro", 20)
+    await add_service(db, apx, "Anthropic", 5)  # there already, and the vendor's from now on
+    await add_item(db, apx, "Claude " + "x" * 93, "fixed-monthly", 1)
     claude = await add_vendor(client, "APX")
+    assert (await shown(client, "APX"))[0] == 25
     await patch(client, claude, name="Anthropic")
-    assert len(await names(db, "services")) == 2 and "Anthropic" in await names(db, "services")
-    assert await names(db, "cost_items") == {long}
+    assert await names(db, "services") == {"Anthropic", "Anthropic Pro"}
+    assert await names(db, "cost_items") == {"Anthropic " + "x" * 90}
+    assert (await shown(client, "APX"))[0] == 20
 
 
 # ── "Use Ledger's figure in the docs" ─────────────────────────────

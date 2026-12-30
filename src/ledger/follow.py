@@ -66,7 +66,7 @@ async def figures(db: AsyncSession, vendor: LedgerVendor) -> Figures:
 async def _rows(db: AsyncSession, vendor: LedgerVendor, project_ids) -> list:
     """The active cost items and services of these projects that belong to the vendor, by the
     same names Ledger goes by (register.owner). Their projects are locked first, as scribe-sync
-    does, so a docs change being read in is never written over."""
+    does (FOR NO KEY UPDATE), so a docs change being read in is never written over."""
     ids = sorted(project_ids, key=str)
     if not ids:
         return []
@@ -124,22 +124,25 @@ async def before(db: AsyncSession, vendor: LedgerVendor) -> Before:
 
 async def _rename(db: AsyncSession, vendor: LedgerVendor, was: Before) -> set[uuid.UUID]:
     """The vendor's lines its new name doesn't cover take that name, with what followed the old
-    one ("Gumroad fees"), unless that was the old plan ("Claude Pro"). A line stays as it is when
-    the new name is too long, already there, or another vendor's. Returns the ids of those changed."""
+    one ("Gumroad fees"), cut to fit; the old plan ("Claude Pro") goes, unless that name is there
+    already. Only a line whose every new name is another line's or another vendor's stays as it
+    is. Returns the ids of those changed."""
     names = list(await db.scalars(select(LedgerVendor.name)))
     changed = set()
     for row in was.rows:
         if same_name(owner(row.name, names), vendor.name):
             continue
         model, rest = type(row), row.name.strip()[len(was.name.strip()):]
-        name = vendor.name if same_name(rest, was.plan) else vendor.name + rest
-        taken = await db.scalars(select(model.name).where(
-            model.project_id == row.project_id, model.id != row.id))
-        if (len(name) <= model.name.type.length and same_name(owner(name, names), vendor.name)
-                and not any(same_name(name, other) for other in taken)):
-            row.name = name
-            changed.add(row.id)
-            await db.flush()  # so that the next line sees this name as taken
+        taken = list(await db.scalars(select(model.name).where(
+            model.project_id == row.project_id, model.id != row.id)))
+        for name in ([vendor.name] if same_name(rest, was.plan) else []) + [vendor.name + rest]:
+            name = name[:model.name.type.length].strip()
+            if (same_name(owner(name, names), vendor.name)
+                    and not any(same_name(name, other) for other in taken)):
+                row.name = name
+                changed.add(row.id)
+                await db.flush()  # so that the next line sees this name as taken
+                break
     return changed
 
 

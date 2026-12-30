@@ -166,6 +166,12 @@ export default function CostsPage() {
     return () => clearInterval(timer);
   }, [days, load]);
 
+  // A save in Ledger ends some time after it starts, and another window can be chosen meanwhile:
+  // the reload after it is of the window chosen by then
+  const chosenDays = useRef(days);
+  useEffect(() => { chosenDays.current = days; }, [days]);
+  const reloadAfterSave = useCallback(() => { load(chosenDays.current); }, [load]);
+
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
 
   const header = (
@@ -436,7 +442,7 @@ export default function CostsPage() {
       </Section>
 
       <Section title="Ledger: costs, dependencies and status" note="Every project with what it depends on, what that costs, and what is still unknown.">
-        <LedgerSection days={shownDays} refresh={data.since} onSaved={() => load(days)} />
+        <LedgerSection days={shownDays} refresh={data.since} onSaved={reloadAfterSave} />
       </Section>
     </div>
   );
