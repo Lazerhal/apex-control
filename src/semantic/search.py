@@ -85,5 +85,6 @@ async def closest(db: AsyncSession, vector: list[float], model: str, **filters) 
 async def similar_items(db: AsyncSession, model: str, kind: str, item_id: uuid.UUID,
                         **filters) -> list[Hit]:
     """The items closest to an indexed one, without it; filters as in closest(). Uses the stored
-    vectors, so it needs no GPU. Nothing for an item that is not indexed yet."""
+    vectors, so it needs no GPU. Nothing for an item that is not indexed yet. Of two long items the
+    two closest pieces count, so a shared part is found wherever it stands in either."""
     return await _search(db, _AN_ITEM, {"of_kind": kind, "of_id": item_id}, model, **filters)

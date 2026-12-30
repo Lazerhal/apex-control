@@ -141,6 +141,27 @@ async def test_left_out(client, db, embedder, model):
     assert "private" not in str(model.texts) and "deleted" not in str(model.texts).lower()
 
 
+async def test_what_outlives_its_project_stays_without_it(client, db, session, embedder):
+    """Ideas, registry entries and Scout reports of a deleted project, as on their own pages."""
+    gone = await make_project(client, "BBB", "Gone")
+    await db.execute("insert into ideas (id, title, raw_description, promoted_to_project_id) "
+                     "values (gen_random_uuid(), 'an idea', 'x', $1)", gone)
+    await db.execute("insert into reusable_assets (id, name, type, description, "
+                     "source_project_id) values (gen_random_uuid(), 'an asset', 'code', 'x', $1)",
+                     gone)
+    await db.execute("insert into scout_reports (id, project_id, question, provider_used, model, "
+                     "answer, requested_by) values (gen_random_uuid(), $1, 'a question', 'local', "
+                     "'m', 'a', 'x')", gone)
+    await add_note(db, gone, "goes with it")
+    await update_index(embedder)
+    await db.execute("update projects set deleted_at = now() where id = $1", gone)
+    outcome = await update_index(embedder)
+    assert (outcome.indexed, outcome.removed) == (3, 2)
+    hits = await search_text(session, embedder, "anything")
+    assert {(h.kind, h.project_id) for h in hits} == {
+        ("idea", None), ("asset", None), ("scout", None)}
+
+
 async def test_only_what_changed_is_sent_again(client, db, embedder, model):
     pid = await make_project(client, "AAA")
     note = await add_note(db, pid, "first words")
@@ -232,7 +253,21 @@ async def test_gives_up_when_the_model_is_down(client, db, embedder, model):
     model.refuse = ""
     outcome = await update_index(embedder)
     assert (outcome.indexed, outcome.failed, outcome.left) == (0, 3, 98)
-    assert outcome.stopped == "embed returned 500" and len(model.calls) == 4
+    # A batch, three single items and the plain text
+    assert outcome.stopped == "embed returned 500" and len(model.calls) == 5
+
+
+async def test_odd_items_at_the_front_do_not_block_the_rest_for_good(client, db, embedder, model):
+    """They are never stored, so they come first in every run."""
+    pid = await make_project(client, "AAA")
+    for n in range(8):
+        await db.execute("insert into notes (id, project_id, content) values ($1, $2, 'poison')",
+                         uuid.UUID(int=n), pid)
+    good = await add_note(db, pid, "good one")
+    model.refuse = "poison"
+    outcome = await update_index(embedder)
+    assert (outcome.indexed, outcome.failed, outcome.left, outcome.stopped) == (2, 8, 0, None)
+    assert await db.fetchval("select count(*) from semantic_chunks where item_id = $1", good) == 1
 
 
 async def test_a_hold_stops_the_run_and_the_next_goes_on(client, db, embedder, model):

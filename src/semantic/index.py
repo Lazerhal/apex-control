@@ -24,8 +24,9 @@ logger = logging.getLogger(__name__)
 BATCH_PIECES = 32   # sent in one call. Between two calls a question from Hunter gets its turn
 # Raise it when how an item is cut up or worded changes: everything is then indexed again
 FORMAT = 1
-# This many single items in a row that the model gave nothing for: it is down, not the items
-GIVE_UP_AFTER = 3
+# After this many single items in a row that the model gave nothing for, it is asked for a plain
+# text: if that fails too the model is down, and the run stops
+GIVE_UP_AFTER, PROBE = 3, "test"
 DELETE_AT_ONCE = 1_000
 
 
@@ -125,8 +126,14 @@ async def _index(changed: list[tuple[Item, list[str]]], embedder: Embedder, sess
             outcome.failed += 1
             in_a_row += 1
             if in_a_row >= GIVE_UP_AFTER:
-                outcome.stopped = str(e)
-                break
+                # The items or the model? They come first in the next run too, so going by them
+                # alone could keep all that follow out for good
+                try:
+                    await embedder.texts([PROBE])
+                except ProviderError as down:
+                    outcome.stopped = str(down)
+                    break
+                in_a_row = 0
             continue
         in_a_row = 0
         async with session_factory() as db:

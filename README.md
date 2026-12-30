@@ -124,8 +124,8 @@ registry and writes those suggestions; until then the page starts empty.
 
 `src/semantic/` finds what APEX holds about every project by meaning: "checkout breaks on phones"
 finds a finding called "Cart button does nothing on iOS". It covers projects, registry entries,
-findings, ideas, tasks, notes, decisions, known issues, risks and Scout reports of every live project
-(not private Scout reports, handoffs or Scribe's files; `sources.py` says why). It is the ground
+findings, ideas, tasks, notes, decisions, known issues, risks and Scout reports, without what went with a
+deleted project (nor private Scout reports, handoffs or Scribe's files; `sources.py` says why). It is the ground
 for Oracle's registry work, cross-project suggestions and finding de-duplication, which come later.
 
 - **The model** is `qwen3-embedding:0.6b` in Ollama, `embed` in LiteLLM. It turns a text into 1,024
