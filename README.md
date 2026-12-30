@@ -128,7 +128,8 @@ The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no m
 - **Finds** which projects have each pattern, and where, by file names and common libraries. "Found
   in" on the page means that a project has its own version; "used by" is what you filled in.
 - **Checks** that the path of every entry is still on its project's main branch. It sets "last
-  checked" to today, or the page says "not on the main branch".
+  checked" to today, or the page says "not in this PC's copy of the main branch" (`git fetch` in the
+  checkout if it is on GitHub). Changing where an entry points clears its "last checked".
 
 It reads each project's main branch in its checkout on this PC (`local_path`), as last fetched: not
 the working folder, never an `.env`. A project without a checkout is named at the bottom of the page.

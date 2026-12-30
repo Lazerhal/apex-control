@@ -51,7 +51,7 @@ PATTERNS = (
                     "guards a page or an API route. APEX's version signs JWTs, takes them from a "
                     "header or a cookie, and also lets its own bot in with a key.",
         source=("APX", "src/auth.py"),
-        names="auth|login|signin|sign in|oauth",
+        names="auth|log ?in|sign ?in|o ?auth",
         signs=(_any(r"\bjwt\.(?:sign|verify|encode|decode)\b", r"\bjsonwebtoken\b", r"\bjose\b"),
                _any(r"\bbcrypt", r"\bargon2", r"\bscrypt\b"),
                _any(r"\bsupabase\.auth\b", r"\bnext-auth\b", r"@clerk/", r"\bauth0\b", r"\bpassport\b"),
@@ -63,7 +63,7 @@ PATTERNS = (
                     "limits of a free plan. The parts worth sharing are checking the webhook's "
                     "signature, handling the same event twice, and one place that says what a plan "
                     "allows.",
-        names="billing|checkout|subscriptions?|paywall|payments?",
+        names="billing|check ?out|subscriptions?|pay ?wall|payments?|pay ?pal",
         signs=(_any(r"\bcheckout\.sessions?\b", r"\bbilling_?portal\b", r"\bpaypal\b"),
                _any(r"\bconstruct_?event\b", r"\bstripe-signature\b"),
                _any(r"\bsubscriptions?\.(?:create|update|cancel|retrieve|deleted)\b"),
@@ -76,7 +76,7 @@ PATTERNS = (
                     "what stands out into findings; src/service_ingest reads Google Analytics and "
                     "Search Console.",
         source=("APX", "src/findings_ingest"),
-        names="analytics|ga4|gtag|plausible|posthog|sentry|search console",
+        names="analytics|ga4|gtag|plausible|post ?hog|sentry|search console",
         signs=(_any(r"\bgtag\(", r"googletagmanager\.com", r"\banalyticsdata\b"),
                _any(r"\bposthog\b"),
                _any(r"\bplausible\b"),
@@ -124,10 +124,13 @@ PATTERNS = (
                     "host's settings, systemd units and deploy scripts. APEX's version keeps each "
                     "service in its own folder with pinned images, closed networks and a README.",
         source=("APX", "infra"),
-        files=_any(r"(?:^|/)(?:[\w-]+\.)?dockerfile$", r"(?:^|/)(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml$",
+        files=_any(r"(?:^|/)(?:[\w-]+\.)?dockerfile(?:\.[\w-]+)?$", r"(?:^|/)(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml$",
                    r"(?:^|/)(?:procfile|render\.yaml|railway\.(?:json|toml)|vercel\.json|netlify\.toml"
                    r"|fly\.toml|nixpacks\.toml)$",
-                   r"\.(?:service|timer)$", r"(?:^|/)deploy[\w.-]*\.(?:sh|ps1|ya?ml|py|m?js)$")),
+                   r"\.(?:service|timer)$", r"(?:^|/)deploy(?:[_.-][\w.-]+)?\.(?:sh|ps1|ya?ml)$",
+                   # Code by that name is a page or a route as often as a script: only where scripts are
+                   r"(?:^|(?:^|/)(?:scripts?|bin|tools|ops|infra|deploy)/)"
+                   r"deploy(?:[_.-][\w.-]+)?\.(?:py|[cm]?js|ts)$")),
     Pattern(
         slug="affiliate", name="Affiliate links", type="code", tags=("affiliate", "links", "revenue"),
         description="Turning a product link into one that earns: adding the tag in one place, "
@@ -157,16 +160,19 @@ PATTERNS = (
 )
 BY_ID = {pattern.id: pattern for pattern in PATTERNS}
 
+# Raise it when the code below, or which files check.look_for goes through, changes
+SEARCH = 1
 # Another one when what counts as a place changed: then every project is looked through again, also
 # those whose code didn't change
 RULES = hashlib.sha256(repr([
     (p.slug, p.names, [s.pattern for s in p.signs], p.files and p.files.pattern, p.by_folder)
-    for p in PATTERNS] + [ENOUGH, FOR_ITS_NAME]).encode()).hexdigest()[:12]
+    for p in PATTERNS] + [ENOUGH, FOR_ITS_NAME, SEARCH]).encode()).hexdigest()[:12]
 
 
 def words_of(path: str) -> str:
     """The words of a path without its ending, in small letters, each between spaces:
-    "src/AuthContext.tsx" is " src auth context "."""
+    "src/AuthContext.tsx" is " src auth context ". A name with a capital inside is two words
+    (PostHog, SignIn), so `names` has those with " ?" in it."""
     path = re.sub(r"\.\w+$", "", path)
     path = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", path)
     return f" {' '.join(re.findall(r'[a-z0-9]+', path.lower()))} "

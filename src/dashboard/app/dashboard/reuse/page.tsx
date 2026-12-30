@@ -313,7 +313,7 @@ export default function ReusePage() {
                       {a.repo_path && (a.repo_url
                         ? <a href={a.repo_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</a>
                         : <span style={{ fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</span>)}
-                      {a.path_missing && <span style={{ color: '#F59E0B' }}>not on the main branch</span>}
+                      {a.path_missing && <span style={{ color: '#F59E0B' }}>not in this PC&apos;s copy of the main branch</span>}
                       {a.found_in.length > 0 && <span>found in {a.found_in.map(f => projectLabel(f.project)).join(', ')}</span>}
                       {a.used_by.length > 0 && <span>used by {a.used_by.map(projectLabel).join(', ')}</span>}
                       {a.used_by_gone > 0 && <span>+{a.used_by_gone} deleted</span>}

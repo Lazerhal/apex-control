@@ -171,6 +171,7 @@ async def update_asset(asset_id: uuid.UUID, data: ReuseAssetUpdate,
     if asset is None:
         raise HTTPException(status_code=404, detail="Registry entry not found")
     sent = data.model_fields_set
+    pointed_to = (asset.source_project_id, asset.repo_path)
     for field in ("name", "type", "description", "repo_path", "tags", "quality_score",
                   "last_validated"):
         if field in sent:
@@ -178,6 +179,8 @@ async def update_asset(asset_id: uuid.UUID, data: ReuseAssetUpdate,
     if "source_project" in sent:
         source = (await _by_keys(db, [data.source_project]))[0] if data.source_project else None
         asset.source_project_id = source.id if source else None
+    if "last_validated" not in sent and pointed_to != (asset.source_project_id, asset.repo_path):
+        asset.last_validated = None  # what was checked is not what it points to now
     if "used_by" in sent:
         named = [p.id for p in await _by_keys(db, data.used_by)]
         # Projects in the list that no key can name (keyless or deleted) are kept

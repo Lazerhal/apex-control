@@ -62,6 +62,9 @@ def repo(tmp_path):
         "server/index.js": "// see the login page; jwt.sign is elsewhere\n",
         "web/components/Card.tsx": "export const Card = () => null;\n",
         "web/components/ui/Tile.tsx": "export const Tile = () => null;\n",
+        "web/stories/Card.stories.tsx": "x\n",
+        "web/stories/components/Card.stories.tsx": "x\n",
+        "scripts/deploy.test.js": "x\n",
         "tests/auth.test.js": LOGIN,
         "node_modules/auth/login.js": LOGIN,
         "docs/auth.md": "jwt.sign bcrypt\n",
@@ -126,7 +129,9 @@ def test_the_words_of_a_path():
     ("auth", "src/author.py", "", False), ("auth", "src/x.py", "jwt.encode(x)", False),
     ("auth", "src/x.py", "jwt.encode(x)\npwd = bcrypt.hash(p)", True),
     ("billing", "api/billing.ts", "", True), ("billing", "api/hooks.ts", CHECKOUT, True),
-    ("analytics", "lib/posthog.ts", "", True), ("analytics", "app/layout.tsx", "<a>posthog</a>", False),
+    ("billing", "web/PayPalButton.tsx", "", True), ("billing", "web/checkOut.js", "", True),
+    ("auth", "web/LogIn.tsx", "", True), ("analytics", "src/PostHogProvider.tsx", "", True),
+    ("analytics", "lib/posthog.ts", "", True),("analytics", "app/layout.tsx", "<a>posthog</a>", False),
     ("telegram", "bot.py", "from telegram.ext import CommandHandler", True),
     ("telegram", "contact.js", "t.me", False),
     ("markdown", "lib/front-matter.js", "", True), ("markdown", "a.ts", "import matter from 'gray-matter'", False),
@@ -144,6 +149,9 @@ def test_what_counts_as_a_place(slug, path, text, is_one):
 @pytest.mark.parametrize("path, is_one", [
     ("Dockerfile", True), ("api/dev.dockerfile", True), ("docker-compose.prod.yml", True),
     ("compose.yaml", True), ("infra/x.service", True), (".github/workflows/deploy.yml", True),
+    ("docker/Dockerfile.prod", True), ("deploy.py", True), ("scripts/deploy-site.mjs", True),
+    ("deploy_all.sh", True), ("src/api/deployments.py", False), ("src/api/deploy_status.py", False),
+    ("web/deployed-items.js", False), ("docs/Dockerfile.notes.md", False),
     ("render.yaml", True), ("src/composer.yml", False), ("docs/deploying.md", False),
     ("src/services/order.service.ts", False),
 ])
@@ -231,6 +239,14 @@ async def test_the_plainest_places_first_and_the_rest_counted(client, db, tmp_pa
     assert found == {"places": ["z/auth.js", "auth.js", "src/deep/a/login.js"], "more": 3}
 
 
+async def test_the_patterns_themselves_are_no_place(client, db, tmp_path):
+    repo = Repo(tmp_path / "apex")
+    repo.commit({"src/reuse/patterns.py": (ROOT / "src/reuse/patterns.py").read_text()})
+    await new_project(client, db, "DCL", repo.folder)
+    await check.check_all(save=True, today=TODAY)
+    assert (await kept(db))["found"] == {}
+
+
 async def test_the_same_code_is_not_read_again(client, db, repo, monkeypatch):
     await new_project(client, db, "DCL", repo.folder)
     await check.check_all(save=True, today=TODAY)
@@ -310,6 +326,22 @@ async def test_checks_what_the_entries_point_to(client, db, repo):
     assert (await page(client))[0][gone]["path_missing"] is True
 
 
+async def test_pointing_an_entry_elsewhere_clears_when_it_was_checked(client, db, repo):
+    await new_project(client, db, "DCL", repo.folder)
+    await new_project(client, db, "GGD")
+    entry = await add(client, repo_path="server/auth.js")
+    await check.check_all(save=True, today=TODAY)
+
+    async def change(**fields):
+        res = await client.patch(f"/api/reuse/{entry}", json=fields)
+        assert res.status_code == 200, res.text
+        return res.json()["last_validated"]
+    assert await change(name="Login", repo_path="server/auth.js", source_project="DCL") == "2026-12-30"
+    assert await change(repo_path="server/auht.js") is None
+    assert await change(repo_path="server/pay.js", last_validated="2026-12-29") == "2026-12-29"
+    assert await change(source_project="GGD") is None
+
+
 # ── When something is not as it should be ─────────────────────────
 
 async def test_a_project_that_cannot_be_looked_at_keeps_what_was_found(client, db, repo):
@@ -336,19 +368,28 @@ async def test_one_that_fails_does_not_stop_the_others(client, db, repo, tmp_pat
     (broken.folder / ".git" / "objects").mkdir()
     await new_project(client, db, "GGD", broken.folder)
     await new_project(client, db, "DCL", repo.folder)
-    result = await check.check_all(save=True, today=TODAY)
+    await check.check_all(save=True, today=TODAY)
     assert (await kept(db))["found"]["auth"]["places"] == ["server/auth.js"]
-    assert len(result.looks) + len(result.failed) == 2
+    assert [(c["project"]["key"], bool(c["refused"])) for c in (await page(client))[1]] == [
+        ("DCL", False), ("GGD", True)]
 
 
-async def test_the_job_fails_when_a_project_could_not_be_read(client, db, repo, monkeypatch):
+async def test_a_project_git_cannot_read_fails_the_job_and_is_named_on_the_page(
+        client, db, repo, monkeypatch):
     await new_project(client, db, "DCL", repo.folder)
+    await check.check_all(save=True, today=TODAY)
+    entry = await add(client, repo_path="server/auth.js")
 
     async def fails(folder, commit):
         raise check.GitFailed("no answer in time")
     monkeypatch.setattr(check, "tree", fails)
     with pytest.raises(RuntimeError, match="DCL: no answer in time"):
         await check.run_job()
+    entries, checks = await page(client)
+    assert [(c["checked"], c["refused"]) for c in checks] == [("2026-12-30", "git: no answer in time")]
+    assert places(entries[AUTH]) == {"DCL": ["server/auth.js"]}
+    # Nothing is known of an entry that couldn't be checked
+    assert entries[entry]["last_validated"] is None and entries[entry]["path_missing"] is False
 
 
 async def test_what_others_keep_with_the_project_stays(client, db, repo):

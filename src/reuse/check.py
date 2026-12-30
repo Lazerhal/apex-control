@@ -36,10 +36,10 @@ from src.db.models import Event, Project, ReusableAsset
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.grok_guard import secret_path
-from src.reuse.patterns import BY_ID, ENOUGH, PATTERNS, RULES, points
+from src.reuse.patterns import BY_ID, ENOUGH, NAMESPACE, PATTERNS, RULES, points
 from src.scribe.context_pack import (
-    MAX_FILE_BYTES, OTHER_FOLDERS, OUTLINE, TEST_FOLDERS, Blob, PackRefused, contents, head,
-    rule_for, tree,
+    MAX_FILE_BYTES, OTHER_FOLDERS, OUTLINE, TEST_FILE, TEST_FOLDERS, Blob, PackRefused, contents,
+    head, rule_for, tree,
 )
 from src.scribe.handoff import GitFailed
 from src.scribe.store import live_projects, zone
@@ -119,12 +119,15 @@ def inside(repo_path: str | None) -> str | None:
 
 
 def _ours(path: str) -> bool:
-    """Not a test, and not something the repo only contains."""
-    return not (OTHER_FOLDERS | TEST_FOLDERS) & set(path.lower().split("/")[:-1])
+    """Not a test or a story, and not something the repo only contains."""
+    *folders, name = path.lower().split("/")
+    return not (OTHER_FOLDERS | TEST_FOLDERS) & set(folders) and not TEST_FILE.match(name)
 
 
 def _count(batch: dict[str, str], scores: dict[str, dict[str, int]]) -> None:
     for path, text in batch.items():
+        if str(NAMESPACE) in text:  # patterns.py, which has every sign in it
+            continue
         for pattern in PATTERNS:
             if (pattern.names or pattern.signs) and (n := points(pattern, path, text)) >= ENOUGH:
                 scores[pattern.slug][path] = n
@@ -179,21 +182,24 @@ class Look:
         return lines if len(lines) > 1 else [f"{lines[0]} none of the known patterns"]
 
 
+def _refused(project: Project, why: str) -> Look:
+    """With what the last check that could look found."""
+    memory = memory_of(project)
+    memory.refused = why
+    return Look(project, memory)
+
+
 async def look(project: Project, today: date) -> Look:
     """Compares a project's main branch with the patterns. Only reads."""
     before = memory_of(project)
     folder = Path(project.local_path).expanduser() if project.local_path else None
-
-    def refused(why: str) -> Look:
-        before.refused = why
-        return Look(project, before)
     if folder is None or not (folder / ".git").exists():
-        return refused("it has no checkout on this PC")
+        return _refused(project, "it has no checkout on this PC")
     branch = project.primary_branch or "main"
     try:
         commit = await head(folder, branch)
     except PackRefused:
-        return refused(f"its checkout has no branch {branch}")
+        return _refused(project, f"its checkout has no branch {branch}")
     blobs = await tree(folder, commit.sha)
     if before.commit == commit.sha and before.rules == RULES:
         found = before.found  # the same code and the same patterns: nothing can be different
@@ -292,13 +298,17 @@ async def check_all(save: bool = False, key: str | None = None, today: date | No
     for project in projects:
         name = project.key or project.apex_id
         try:
-            looked = await look(project, today)
+            try:
+                looked = await look(project, today)
+            except GitFailed as e:
+                logger.warning("%s could not be looked through for the reuse registry: %s", name, e)
+                result.failed.append(f"{name}: {e}")
+                # The page says so too, next to what is still there from before
+                looked = _refused(project, f"git: {e}")
+            else:
+                result.looks.append(looked)
             if save:
                 await _save(project.id, looked, today)
-            result.looks.append(looked)
-        except GitFailed as e:
-            logger.warning("%s could not be looked through for the reuse registry: %s", name, e)
-            result.failed.append(f"{name}: {e}")
         except Exception as e:
             logger.exception("%s could not be looked through for the reuse registry", name)
             result.failed.append(f"{name}: {type(e).__name__}")
