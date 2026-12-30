@@ -226,6 +226,12 @@ export default function ReusePage() {
         <Stat label="Suggestions" value={data.suggestions.length} color="#8B5CF6" />
       </div>
 
+      {data.checks.length > 0 && (
+        <div style={{ margin: '-8px 0 20px', fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.6 }}>
+          {checkLines(data.checks).map(line => <div key={line}>{line}</div>)}
+        </div>
+      )}
+
       {[actionError, loadError].filter(Boolean).map(message => (
         <div key={message} role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
           {message}
@@ -349,12 +355,6 @@ export default function ReusePage() {
               </div>
             );
           })}
-        </div>
-      )}
-
-      {data.checks.length > 0 && (
-        <div style={{ marginTop: '16px', fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.6 }}>
-          {checkLines(data.checks).map(line => <div key={line}>{line}</div>)}
         </div>
       )}
     </div>

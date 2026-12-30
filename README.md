@@ -132,7 +132,7 @@ The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no m
   checkout if it is on GitHub). Changing where an entry points clears its "last checked".
 
 It reads each project's main branch in its checkout on this PC (`local_path`), as last fetched: not
-the working folder, never an `.env`. A project without a checkout is named at the bottom of the page.
+the working folder, never an `.env`. A project without a checkout is named at the top of the page.
 Only paths are kept, in the database (`projects.metadata`), so nothing of a private repo comes into
 this one. To see it without waiting for the job:
 
