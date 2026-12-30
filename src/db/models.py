@@ -1011,6 +1011,8 @@ class PromptArchive(Base):
     # A Forge entry whose PR is still to be read for what the builder said it did
     result_pending = Column(Boolean, nullable=False, default=False, server_default="false")
     checked_at = Column(DateTime(timezone=True))  # when that was last tried
+    # Hunter wrote or emptied the result: the PR's text never takes its place
+    result_edited = Column(Boolean, nullable=False, default=False, server_default="false")
     worked_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

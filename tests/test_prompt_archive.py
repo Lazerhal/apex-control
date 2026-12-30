@@ -317,6 +317,13 @@ async def test_a_request_hidden_on_the_forge_page_is_left_out(client, forge, git
     assert await collect() == 0
     await db.execute("update change_requests set hidden_at = null")
     assert await collect() == 1
+    await add(client, kind="build", model="claude-x")
+    # Hidden after it was archived: gone from the list and the totals until it is shown again
+    for hide, found, routed in (("now()", 1, 1), ("null", 2, 2)):
+        await db.execute(f"update change_requests set hidden_at = {hide}")
+        page = await listed(client)
+        assert page["total"] == len(page["items"]) == found
+        assert sum(r["kept"] for r in page["routing"]) == routed
 
 
 async def test_a_request_costs_what_all_its_builds_did(client, forge, github):
@@ -360,6 +367,19 @@ async def test_a_result_typed_in_meanwhile_stays(client, forge, github):
     await read_results()
     whole = (await client.get(f"/api/prompts/{entry['id']}")).json()
     assert (whole["result"], whole["pr_commits"], whole["redacted"]) == ("Mine", 2, False)
+
+
+async def test_a_result_emptied_meanwhile_stays_empty(client, forge, github):
+    await forge.request(text="one")
+    await collect()
+    [entry] = (await listed(client))["items"]
+    for result in ("Mine", ""):
+        res = await client.patch(f"/api/prompts/{entry['id']}", json={"result": result})
+        assert res.status_code == 200
+    github.pulls[101] = {"commits": 2, "body": pr_body("one", "password=hunter2hunter2")}
+    await read_results()
+    whole = (await client.get(f"/api/prompts/{entry['id']}")).json()
+    assert (whole["result"], whole["pr_commits"], whole["redacted"]) == (None, 2, False)
 
 
 async def test_a_deleted_one_loses_its_texts_and_does_not_come_back(client, forge, github, db):

@@ -21,7 +21,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import case, exists, func, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -230,11 +230,12 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
             failures = 0
             read += 1
             values |= {"result_pending": False, **_from_pull(pull, request)}
-        # One Hunter filled in or deleted meanwhile keeps what he did
+        # One Hunter filled in, emptied or deleted meanwhile keeps what he did
         if "result" in values:
             if values.pop("redacted"):
-                values["redacted"] = or_(PromptArchive.redacted, PromptArchive.result.is_(None))
-            values["result"] = func.coalesce(PromptArchive.result, values["result"])
+                values["redacted"] = or_(PromptArchive.redacted, ~PromptArchive.result_edited)
+            values["result"] = case((PromptArchive.result_edited, PromptArchive.result),
+                                    else_=values["result"])
         await db.execute(update(PromptArchive).where(
             PromptArchive.id == entry_id, PromptArchive.dropped_at.is_(None)).values(**values))
         await db.commit()
@@ -338,6 +339,8 @@ async def change(db: AsyncSession, entry_id: uuid.UUID, fields: dict) -> PromptA
     cleaned, hidden = _clean_fields(fields)
     for name, value in cleaned.items():
         setattr(entry, name, value)
+    if "result" in cleaned:
+        entry.result_edited = True
     # One whose [redacted] part was written over is whole again
     texts = [getattr(entry, name) or "" for name in TEXTS] + list(entry.tags or [])
     entry.redacted = hidden or (entry.redacted and any(
@@ -372,8 +375,16 @@ async def remove(db: AsyncSession, entry_id: uuid.UUID) -> PromptArchive:
 
 # ── Finding them again ────────────────────────────────────────────
 
+def _shown():
+    """The entries that are neither deleted nor made from a request that is hidden on the Forge
+    page now, though it was archived before."""
+    return and_(PromptArchive.dropped_at.is_(None), ~exists().where(
+        PromptArchive.source == "forge", ChangeRequest.id == PromptArchive.source_id,
+        ChangeRequest.hidden_at.is_not(None)))
+
+
 def _matching(q: str | None, kind: str | None, project: str | None, source: str | None):
-    query = select(PromptArchive).where(PromptArchive.dropped_at.is_(None))
+    query = select(PromptArchive).where(_shown())
     if kind:
         query = query.where(PromptArchive.kind == kind)
     if source:
@@ -417,7 +428,7 @@ async def routing_table(db: AsyncSession) -> list[dict]:
                func.avg(PromptArchive.rating).label("rating"),
                func.percentile_cont(0.5).within_group(PromptArchive.cost_usd).label("cost_usd"),
                func.bool_and(PromptArchive.routing_class == "plan").label("on_a_plan"))
-        .where(PromptArchive.dropped_at.is_(None), PromptArchive.model.is_not(None))
+        .where(_shown(), PromptArchive.model.is_not(None))
         .group_by(PromptArchive.kind, PromptArchive.model)
         .order_by(PromptArchive.kind, kept.desc(), PromptArchive.model))
     return [dict(row._mapping) for row in rows]

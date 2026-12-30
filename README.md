@@ -980,7 +980,7 @@ It is the "Prompts that worked" part of the Reuse page (table `prompt_archive`, 
   again for two weeks. The routing comes from `model_runs` and the events: the model, how many builds it
   took, the tokens, time and cost of them all (not known when a build was stopped), and how many
   commits the PR had at the merge (one: merged as it was built). A request hidden on the Forge page
-  is left out.
+  is left out, until it is shown there again.
 - **By hand:** a Scout answer, with "Keep as one that worked" on the Scout page (never a private
   question), and any other prompt, such as one from a Claude chat, with "Add prompt".
 

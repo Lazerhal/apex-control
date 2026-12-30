@@ -52,6 +52,7 @@ def upgrade() -> None:
         sa.Column('redacted', sa.Boolean(), server_default='false', nullable=False),
         sa.Column('result_pending', sa.Boolean(), server_default='false', nullable=False),
         sa.Column('checked_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('result_edited', sa.Boolean(), server_default='false', nullable=False),
         sa.Column('worked_at', sa.DateTime(timezone=True), server_default=sa.text('now()'),
                   nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'),
