@@ -15,10 +15,12 @@ CREDIT_WATCHDOG_PLAN_BUDGET a low finding says which cheaper model would make th
 
 It only suggests (oracle.finding, L1): no model, key, budget or plan is ever changed here.
 
+Past the budget it speaks up again each time the spend doubles: at 200, 400, 800%.
+
 What was said is remembered in what it said it with, so there is no table of its own. A finding's
-ref (its last supporting signal) holds the dollars it was about. One that Hunter rejected is not
+ref (its last supporting signal) holds the threshold it was about. One that Hunter rejected is not
 made again until the spend passes a higher threshold; one he marked done, not for REPEAT_AFTER
-either. A Telegram message is an approval request (Telling Hunter is ledger.track, L4) that holds
+either. A Telegram message is an approval request (telling Hunter is ledger.track, L4) that holds
 the same, and is not sent again for REPEAT_AFTER at the same threshold.
 """
 import logging
@@ -29,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, false, func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules, approvals
@@ -51,6 +53,9 @@ TELL_FROM = 80  # Austin says so from this percent on
 MIN_SAVING_USD = 0.10
 MIN_SAVING_SHARE = 0.05
 REPEAT_AFTER = timedelta(days=30)
+# The session logs are read every 15 minutes: a worker's run this long after their newest answer
+# isn't in them
+LOGS_LAG = timedelta(days=1)
 TELL_TYPE = "ledger.track.credit"
 REQUESTED_BY = "ledger"
 # A message that waits for an OK (APEX paused) is old news after this, and is filed again
@@ -59,7 +64,7 @@ SOURCE = "ledger"
 PAID, PLAN = "credit-paid", "credit-plan"  # the two kinds of finding
 SHARED = "shared"
 MODELS_NAMED = 3  # in a finding or a message
-REF = re.compile(r"^ledger (credit-paid|credit-plan) (\d+\.\d\d) (\d{4}-\d\d-\d\d)$")
+REF = re.compile(r"^ledger (credit-paid|credit-plan) (\d+)% of (\d+(?:\.\d+)?) (\S+)$")
 
 # Where a line's spend comes from
 OWN_KEY, APEX, ON_PLAN = "api-key", "apex", "plan"
@@ -114,11 +119,16 @@ class Watch:
 
     @property
     def level(self) -> int | None:
-        """The highest of LEVELS the paid spend has reached. None: under them all."""
-        if self.budget_usd <= 0:
+        """The highest threshold the paid spend has reached: one of LEVELS, or 200, 400, 800...%
+        once it has doubled past the budget. None: under them all."""
+        if self.budget_usd <= 0 or self.paid_usd <= 0:
             return None
-        return next((pct for pct, _ in LEVELS if self.paid_usd >= threshold(self.budget_usd, pct)),
-                    None)
+        reached = next((pct for pct, _ in LEVELS
+                        if self.paid_usd >= threshold(self.budget_usd, pct)), None)
+        if reached == 100:
+            while self.paid_usd >= threshold(self.budget_usd, reached * 2):
+                reached *= 2
+        return reached
 
     @property
     def over_plan_budget(self) -> bool:
@@ -138,7 +148,14 @@ class Result:
 
 
 def threshold(budget: float, pct: int) -> float:
-    return round(budget * pct / 100, 2)
+    return round(budget * pct / 100, 6)
+
+
+def dealt_with(level: int, budget: float, known_level: int, known_budget: float) -> bool:
+    """Whether what was said at known_level percent of known_budget covers this too: as high a
+    percent, and as many dollars. So a raised budget and a lowered one both make it news again."""
+    return known_level >= level and (threshold(known_budget, known_level)
+                                     >= threshold(budget, level))
 
 
 def dollars(value: float) -> str:
@@ -201,8 +218,7 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
             model=row.model or "other", provider=row.source, source=OWN_KEY,
             usd=round(amount(row.cost) or 0.0, 6), runs=int(row.requests or 0)))
 
-    claude_code = await _claude_code(db, since, set(watches))
-    for (pid, model), tokens in claude_code.items():
+    for (pid, model), tokens in (await _claude_code(db, since, set(watches))).items():
         price = prices.price_of(model)
         line = Line(model=model, provider="anthropic", source=ON_PLAN,
                     usd=None if price is None else round(prices.cost(price, tokens), 6),
@@ -211,9 +227,14 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
         of(pid).lines.append(line)
 
     # APEX's own calls. The Forge worker's Claude Code runs are in the session logs too, and count
-    # once: from the logs whenever those are read
+    # once: from the logs for the time those cover, else (logs off, or not read lately) from here
     runs: dict[tuple, Line] = {}
     on_plan = (ModelRun.routing_class == ON_A_PLAN).label("on_plan")
+    oldest, newest = (await db.execute(select(
+        func.min(ClaudeLogMessage.at), func.max(ClaudeLogMessage.at)))).one()
+    in_logs = false() if oldest is None else and_(
+        on_plan, ModelRun.provider == "anthropic",
+        ModelRun.created_at.between(oldest, newest + LOGS_LAG))
     for row in (await db.execute(
             select(ModelRun.project_id, ModelRun.provider, ModelRun.model, ModelRun.task_type,
                    on_plan, func.count().label("runs"),
@@ -221,12 +242,10 @@ async def load(db: AsyncSession, now: datetime, settings=None) -> list[Watch]:
                    func.coalesce(func.sum(
                        case((ModelRun.cost_usd == Decimal("NaN"), None), else_=ModelRun.cost_usd)),
                        0).label("cost"))
-            .where(ModelRun.created_at >= since)
+            .where(ModelRun.created_at >= since, not_(in_logs))
             .group_by(ModelRun.project_id, ModelRun.provider, ModelRun.model, ModelRun.task_type,
                       on_plan)
             .order_by(ModelRun.task_type))).all():
-        if row.on_plan and row.provider == "anthropic" and claude_code:
-            continue
         pid = row.project_id if row.project_id in watches else None
         source = ON_PLAN if row.on_plan else APEX
         key = (pid, row.provider, row.model, source)
@@ -284,7 +303,7 @@ def _saving(lines: list[Line]) -> tuple[Line, Route] | None:
 def _route_words(route: Route, plan: bool) -> str:
     note = f" ({route.note})" if route.note else ""
     amount_words = (f"about {route.saves_pct:.0f}% less of the plan" if plan
-                    else f"up to about {dollars(route.saves_usd)} less a month")
+                    else f"about {dollars(route.saves_usd)} less a month")
     return f"{route.model}{note}: {amount_words}"
 
 
@@ -307,6 +326,25 @@ def percent(watch: Watch) -> int:
     return int(100 * watch.paid_usd / watch.budget_usd + 1e-9)
 
 
+def _caveats(watch: Watch) -> str:
+    """What the paid figure leaves out, when it can be more than it says."""
+    text = ""
+    if watch.incomplete:
+        text += " Its API cost report isn't all read yet, so it can be more."
+    if unpriced := sum(line.unpriced for line in paid_lines(watch)):
+        text += (f" {unpriced:,} {'call' if unpriced == 1 else 'calls'} reported no cost, so it "
+                 "can be more.")
+    return text
+
+
+def _nothing_cheaper(lines: list[Line]) -> str:
+    unknown = [line.model for line in _named(lines) if prices.price_of(line.model) is None]
+    if unknown:
+        return ("APEX has no price for " + ", ".join(unknown) + ", so it can't name a cheaper "
+                "model (src/ledger/prices.py). ")
+    return "No cheaper Claude model is known for this work. "
+
+
 def _signal(line: Line) -> str:
     words = [SOURCE_WORDS[line.source]]
     if line.runs:
@@ -317,34 +355,33 @@ def _signal(line: Line) -> str:
     return f"{dollars(line.usd or 0.0)} {line.model} ({'; '.join(words)})"
 
 
-def draft_of(watch: Watch, kind: str, day: str) -> Draft | None:
-    """The finding a project's paid spend, or its use of a plan, calls for now. None: none."""
+def draft_of(watch: Watch, kind: str, moment: str) -> Draft | None:
+    """The finding a project's paid spend, or its use of a plan, calls for now. None: none.
+    moment: when, as its ref says it, so that no two findings share a ref."""
     if watch.project is None or not watch.project.key:
         return None
     key = watch.project.key
     if kind == PAID:
         if watch.level is None:
             return None
-        lines, severity = paid_lines(watch), dict(LEVELS)[watch.level]
-        at = threshold(watch.budget_usd, watch.level)
-        title = f"Model spend at {percent(watch)}% of its {dollars(watch.budget_usd)} a month"
+        lines, level, budget = paid_lines(watch), watch.level, watch.budget_usd
+        severity = dict(LEVELS).get(level, "high")
+        title = f"Model spend at {percent(watch)}% of its {dollars(budget)} a month"
         rationale = (f"{key} paid {dollars(watch.paid_usd)} for models in the last {MONTH_DAYS} "
-                     f"days, {percent(watch)}% of its {dollars(watch.budget_usd)} budget.")
-        if watch.incomplete:
-            rationale += " Its API cost report isn't all read yet, so it can be more."
+                     f"days, {percent(watch)}% of its {dollars(budget)} budget.{_caveats(watch)}")
         advice = suggestion(lines)
         action = (f"{advice}. Check a few real requests on it first. " if advice
-                  else "No cheaper Claude model is known for this work. ")
+                  else _nothing_cheaper(lines))
         action += (f"If the spend is right, raise {key}'s budget in CREDIT_WATCHDOG_BUDGETS.")
         best = _saving(lines)
-        benefit = best and f"Up to about {dollars(best[1].saves_usd)} less a month"
+        benefit = best and f"About {dollars(best[1].saves_usd)} less a month"
     else:
         lines = plan_lines(watch)
         advice = suggestion(lines, plan=True)
         if not watch.over_plan_budget or advice is None:
             return None  # nothing extra is paid, so with nothing cheaper there is nothing to say
-        severity, at = "low", round(watch.plan_budget_usd, 2)
-        title = f"Plan use worth {dollars(at)}+ a month at list price"
+        severity, level, budget = "low", 100, watch.plan_budget_usd
+        title = f"Plan use worth {dollars(budget)}+ a month at list price"
         rationale = (f"{key}'s work on a plan (Claude Code, Grok) in the last {MONTH_DAYS} days "
                      f"would have cost {dollars(watch.plan_usd)} at the API's list price. Nothing "
                      "extra was paid, but it uses up the plan's limits.")
@@ -352,7 +389,8 @@ def draft_of(watch: Watch, kind: str, day: str) -> Draft | None:
                   "architecture. The Forge worker's model is FORGE_CLAUDE_MODEL; in a session it "
                   "is /model.")
         benefit = "The plan's limits last longer"
-    return Draft(source=SOURCE, project_key=key, ref=f"{SOURCE} {kind} {at:.2f} {day}",
+    return Draft(source=SOURCE, project_key=key,
+                 ref=f"{SOURCE} {kind} {level}% of {budget:.2f} {moment}",
                  type="cost-reduction", severity=severity, title=title, rationale=rationale,
                  signals=[_signal(line) for line in _named(lines)], suggested_action=action,
                  expected_benefit=benefit or None, family=f"{SOURCE} {kind} ")
@@ -367,24 +405,37 @@ def message(watch: Watch) -> str:
         text += " Most: " + ", ".join(f"{x.model} {dollars(x.usd)}" for x in top) + "."
     if best := _saving(paid_lines(watch)):
         line, route = best
-        text += (f" {route.model} instead of {line.model} would save up to about "
+        text += (f" {route.model} instead of {line.model} would save about "
                  f"{dollars(route.saves_usd)} a month.")
-    if watch.incomplete:
-        text += " Its API cost report isn't all read yet, so it can be more."
-    return text
+    return text + _caveats(watch)
 
 
 # ── Findings and Telegram ─────────────────────────────────────────
 
-def closed_for(findings: list[Recommendation], kind: str, at: float, now: datetime) -> bool:
-    """Whether Hunter has dealt with this threshold: he rejected a finding for this much or more,
-    or marked one done less than REPEAT_AFTER ago. One still open says it itself, so then no."""
-    known = [(f, match) for f in findings
-             if (match := REF.match(ref_of(f.supporting_signals) or "")) and match[1] == kind]
-    if any(f.status is None or f.status in FINDING_OPEN for f, _ in known):
+@dataclass
+class Known:
+    """A finding the watchdog made before, and the threshold its ref says it was about."""
+    finding: Recommendation
+    ref: str
+    kind: str
+    level: int
+    budget: float
+
+    @property
+    def open(self) -> bool:
+        return self.finding.status is None or self.finding.status in FINDING_OPEN
+
+
+def closed_for(known: list[Known], kind: str, level: int, budget: float, now: datetime) -> bool:
+    """Whether Hunter has dealt with this threshold: he rejected a finding about it or a higher
+    one, or marked one done less than REPEAT_AFTER ago. One still open says it itself, so then
+    no."""
+    known = [k for k in known if k.kind == kind]
+    if any(k.open for k in known):
         return False
-    for finding, match in known:
-        if float(match[2]) < at:
+    for k in known:
+        finding = k.finding
+        if not dealt_with(level, budget, k.level, k.budget):
             continue
         if finding.status == "rejected":
             return True
@@ -394,12 +445,15 @@ def closed_for(findings: list[Recommendation], kind: str, at: float, now: dateti
     return False
 
 
-async def _findings(db: AsyncSession) -> dict[uuid.UUID, list[Recommendation]]:
+async def _findings(db: AsyncSession) -> dict[uuid.UUID, list[Known]]:
     found = defaultdict(list)
     for finding in await db.scalars(
             select(Recommendation).where(Recommendation.type == "cost-reduction")
             .execution_options(populate_existing=True)):
-        found[finding.project_id].append(finding)
+        ref = ref_of(finding.supporting_signals) or ""
+        if match := REF.match(ref):
+            found[finding.project_id].append(
+                Known(finding, ref, match[1], int(match[2]), float(match[3])))
     return found
 
 
@@ -414,22 +468,31 @@ async def _send(text: str) -> bool:
     return await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, text)
 
 
-async def _last_request(db: AsyncSession, who: str, at: float, now: datetime
-                        ) -> ApprovalRequest | None:
-    """The newest message about this much or more that still counts: not one that expired before
-    Austin's notice of it went out."""
+async def _last_request(db: AsyncSession, who: str, watch: Watch, now: datetime
+                        ) -> tuple[ApprovalRequest | None, list[ApprovalRequest]]:
+    """The newest message that covers this threshold, or was never sent and can still carry it;
+    and those that wait for an OK about less, which it replaces. One that expired before Austin's
+    notice of it went out, or that was withdrawn here, doesn't count."""
+    waiting = []
     for req in await db.scalars(
             select(ApprovalRequest).where(ApprovalRequest.type == TELL_TYPE,
                                           ApprovalRequest.created_at > now - REPEAT_AFTER)
             .order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.number.desc())
             .execution_options(populate_existing=True)):
         about = req.proposed_action or {}
-        if about.get("who") != who or float(about.get("threshold_usd") or 0) < at:
+        if about.get("who") != who or req.decided_by == REQUESTED_BY \
+                or (req.status == "expired" and req.telegram_message_id is None):
             continue
-        if req.status == "expired" and req.telegram_message_id is None:
-            continue
-        return req
-    return None
+        if _unsent(req) or dealt_with(watch.level, watch.budget_usd, int(about.get("level") or 0),
+                                      float(about.get("budget_usd") or 0)):
+            return req, waiting
+        if req.status in approval_rules.OPEN and req.telegram_message_id is None:
+            waiting.append(req)
+    return None, waiting
+
+
+def _unsent(req: ApprovalRequest) -> bool:
+    return req.status == "approved" and req.level == "L4" and req.outcome is None
 
 
 async def tell(db: AsyncSession, watch: Watch, now: datetime) -> str | None:
@@ -438,23 +501,30 @@ async def tell(db: AsyncSession, watch: Watch, now: datetime) -> str | None:
     "waiting" (APEX is paused, or the level was lowered: Austin's approval notice is the message),
     "unsent" (tried again next time), or None when it was told before."""
     who = str(watch.project.id) if watch.project else SHARED
-    at = threshold(watch.budget_usd, watch.level)
     text = message(watch)
-    req = await _last_request(db, who, at, now)
+    about = {"notify_only": True, "who": who, "level": watch.level, "budget_usd": watch.budget_usd,
+             "paid_usd": watch.paid_usd}
+    req, waiting = await _last_request(db, who, watch, now)
     if req is None:
+        for old in [r.id for r in waiting]:
+            locked = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == old)
+                                     .with_for_update().execution_options(populate_existing=True))
+            if locked.status in approval_rules.OPEN and locked.telegram_message_id is None:
+                await approvals.cancel(db, locked, REQUESTED_BY)
         req = await approvals.create(
             db, kind=TELL_TYPE, title=text[:200], description=text, requested_by=REQUESTED_BY,
-            project_id=watch.project.id if watch.project else None,
-            proposed_action={"notify_only": True, "who": who, "threshold_usd": at,
-                             "budget_usd": watch.budget_usd, "paid_usd": watch.paid_usd},
+            project_id=watch.project.id if watch.project else None, proposed_action=about,
             expires_in_minutes=REQUEST_EXPIRES_MINUTES)
     if req.status in approval_rules.OPEN:
         return "waiting"
-    if not (req.status == "approved" and req.level == "L4" and req.outcome is None):
+    if not _unsent(req):
         return None
+    if (await approvals.control_state(db)).paused:
+        await db.commit()
+        return "waiting"  # approved before the pause but never sent: it goes out once APEX resumes
     number = req.id
     # One that couldn't be sent before goes out with today's figures, not those of back then
-    req.title, req.description = text[:200], text
+    req.title, req.description, req.proposed_action = text[:200], text, about
     await db.commit()  # nothing stays held while Telegram answers
     if not await _send(text):
         return "unsent"
@@ -466,6 +536,11 @@ async def tell(db: AsyncSession, watch: Watch, now: datetime) -> str | None:
     return "told"
 
 
+def unused_budgets(watches: list[Watch], settings) -> list[str]:
+    """Keys in CREDIT_WATCHDOG_BUDGETS that no live project has (a typo, or a key since changed)."""
+    return sorted(set(settings.credit_budgets) - {w.project.key for w in watches if w.project})
+
+
 async def look(db: AsyncSession, now: datetime | None = None, settings=None) -> Result:
     """One look: findings made, brought up to date and marked quiet, then the messages."""
     now = now or datetime.now(timezone.utc)
@@ -473,32 +548,37 @@ async def look(db: AsyncSession, now: datetime | None = None, settings=None) -> 
     result = Result()
     watches = await load(db, now, settings)
     known = await _findings(db)
-    day = now.date().isoformat()
+    moment = now.astimezone(timezone.utc).isoformat(timespec="seconds")
     drafts, covered, silent = [], [], set()
     for watch in watches:
         if watch.project is None or not watch.project.key:
             continue
         for kind in (PAID, PLAN):
-            draft = draft_of(watch, kind, day)
-            if draft is not None:
-                match = REF.match(draft.ref)
-                if closed_for(known[watch.project.id], kind, float(match[2]), now):
-                    if kind == PAID:
-                        silent.add(watch.project.id)
-                    continue
-                # The day it was first said stays in the ref, so an unchanged finding is left be
-                same = next((r for f in known[watch.project.id]
-                             if (r := ref_of(f.supporting_signals) or "").startswith(
-                                 f"{SOURCE} {kind} {match[2]} ")
-                             and (f.status is None or f.status in FINDING_OPEN)), None)
-                draft.ref = same or draft.ref
-                drafts.append(draft)
-            elif not (kind == PAID and watch.incomplete):
-                # Back under its thresholds: its open finding is marked quiet. Not while the
-                # report isn't all read: then the spend only looks lower
-                covered.append((watch.project.key, f"{SOURCE} {kind} "))
+            mine = [k for k in known[watch.project.id] if k.kind == kind]
+            draft = draft_of(watch, kind, moment)
+            # While its report isn't all read the spend only looks lower: a finding about more
+            # stays as it is, and none is marked quiet
+            unread = kind == PAID and watch.incomplete
+            if draft is None:
+                if not unread:
+                    covered.append((watch.project.key, f"{SOURCE} {kind} "))
+                continue
+            about = REF.match(draft.ref)
+            level, budget = int(about[2]), float(about[3])
+            if unread and any(k.open and k.budget == budget and k.level > level for k in mine):
+                continue
+            if closed_for(mine, kind, level, budget, now):
+                if kind == PAID:
+                    silent.add(watch.project.id)
+                continue
+            # The moment it was first said stays in the ref, so an unchanged finding is left be
+            draft.ref = next((k.ref for k in mine
+                              if k.open and (k.level, k.budget) == (level, budget)), draft.ref)
+            drafts.append(draft)
     result.findings = await save(db, drafts, now, covered, made_by="credit-watchdog",
                                  module="ledger")
+    if unused := unused_budgets(watches, settings):
+        logger.warning("CREDIT_WATCHDOG_BUDGETS names no live project: %s", ", ".join(unused))
 
     if can_send():
         for watch in watches:

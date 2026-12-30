@@ -38,7 +38,8 @@ QUIET_RATIONALE = {
     "plausible": "Back within the usual range at the last read. Before: ",
     "posthog": "Back within the usual range at the last read. Before: ",
     # The credit watchdog (src/ledger/watchdog.py)
-    "ledger": "Back under its threshold at the last look. Before: ",
+    "ledger": "Not at a threshold at the last look (what is spent, watched or read changed). "
+              "Before: ",
 }
 
 

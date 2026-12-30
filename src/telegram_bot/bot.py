@@ -249,11 +249,12 @@ BUDGET_SHOWN_FROM = 50  # percent
 
 
 def budgets_text(body: dict) -> str:
-    """/costs' credit watchdog part: each project past half of its model budget, and the first
-    cheaper model to try for it."""
+    """/costs' credit watchdog part: each project past half of its model budget (or whose spend
+    isn't all read, so it could be), and the first cheaper model to try for it."""
     lines = [f"\nModel budgets, last {body['days']} days"]
     for row in body["projects"]:
-        if row["percent"] is None or row["percent"] < BUDGET_SHOWN_FROM:
+        if row["percent"] is None or (row["percent"] < BUDGET_SHOWN_FROM
+                                      and not row["incomplete"]):
             continue
         label = (row["project"]["key"] or row["project"]["apex_id"]) if row["project"] else "shared"
         lines.append(f"  {label}: {dollars(row['paid_usd'])} of {dollars(row['budget_usd'])} "
@@ -262,7 +263,7 @@ def budgets_text(body: dict) -> str:
         for model in row["models"]:
             if model["source"] != "plan" and model["routes"]:
                 route = model["routes"][0]
-                lines.append(f"    try {route['model']} for {model['model']}: up to about "
+                lines.append(f"    try {route['model']} for {model['model']}: about "
                              f"{dollars(route['saves_usd'])} less a month")
                 break
     if len(lines) == 1:

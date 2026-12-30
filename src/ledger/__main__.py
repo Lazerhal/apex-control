@@ -138,6 +138,7 @@ async def fixes(apply: bool = False) -> int:
 async def watchdog() -> int:
     """What the credit watchdog sees now. Prints only: the hourly job makes the findings and the
     messages."""
+    from src.config import get_settings
     from src.db.session import AsyncSessionLocal
     from src.ledger import watchdog as credit
     async with AsyncSessionLocal() as db:
@@ -156,6 +157,8 @@ async def watchdog() -> int:
             for route in line.routes:
                 print(f"    {route.model}: {route.saves_pct:.0f}% less"
                       + (f" ({route.note})" if route.note else ""))
+    if unused := credit.unused_budgets(watches, get_settings()):
+        print("CREDIT_WATCHDOG_BUDGETS names no live project: " + ", ".join(unused))
     print("Nothing was saved or sent.")
     return 0
 

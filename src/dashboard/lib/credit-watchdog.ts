@@ -77,7 +77,7 @@ export function routeTexts(model: WatchedModel, usd: (n: number) => string): str
   return model.routes.map(r => {
     const note = r.note ? `, ${r.note}` : '';
     // On a plan nothing is paid, so no dollars are saved: only its limits last longer
-    const saved = model.source === 'plan' ? '' : ` (up to ${usd(r.saves_usd)})`;
+    const saved = model.source === 'plan' ? '' : ` (${usd(r.saves_usd)})`;
     return `${r.model}: ${Math.round(r.saves_pct)}% less${saved}${note}`;
   });
 }
@@ -89,7 +89,7 @@ export function watchdogNote(data: Pick<CreditWatchdog, 'on' | 'levels' | 'tell_
   const list = levels.length > 1
     ? `${levels.slice(0, -1).join(', ')} and ${levels[levels.length - 1]}`
     : String(levels[0] ?? '');
-  return `Findings at ${list}% of a budget; Austin says so in Telegram from ${data.tell_from}%.`;
+  return `Findings at ${list}% of a budget and each time it doubles after that; Austin says so in Telegram from ${data.tell_from}%.`;
 }
 
 // A row's key: the shared calls have no project

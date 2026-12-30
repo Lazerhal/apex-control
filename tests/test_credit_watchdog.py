@@ -22,6 +22,7 @@ OLD_SONNET = "claude-sonnet-4-6"
 @pytest.mark.parametrize("name, known_as", [
     ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
     ("claude-opus-5-6[1m]", OPUS),
+    ("claude-sonnet-4-20250514", "claude-sonnet-4"), ("claude-opus-4-0", "claude-opus-4"),
     ("anthropic/claude-sonnet-5-6", SONNET),
     ("Claude-Sonnet-5-6 ", SONNET),
     ("grok", "grok"), ("", ""), (None, ""),
@@ -32,7 +33,8 @@ def test_model_names(name, known_as):
 
 def test_every_price_is_whole():
     for name, price in prices.PRICES.items():
-        assert price.tier in prices.TIERS and name.startswith(f"claude-{price.tier}")
+        assert price.tier in prices.TIERS and name == prices.model_id(name)
+        assert name.startswith((f"claude-{price.tier}", "claude-mythos"))
         # What share_left relies on when a report gives no tokens
         assert price.output == pytest.approx(5 * price.input)
         assert 0 < price.cache_read < price.input < price.cache_write < price.output
@@ -113,8 +115,10 @@ def watch(*lines, budget=10.0, plan_budget=500.0, project=True, **more):
 
 
 @pytest.mark.parametrize("usd, budget, level", [
-    (4.99, 10, None), (5, 10, 50), (7.999, 10, 50), (8, 10, 80), (10, 10, 100), (25, 10, 100),
+    (4.99, 10, None), (5, 10, 50), (7.999, 10, 50), (8, 10, 80), (10, 10, 100), (19.99, 10, 100),
+    (20, 10, 200), (85, 10, 800),  # past the budget, each doubling
     (0, 10, None), (3, 0, None),  # a budget of 0 isn't watched
+    (0, 0.004, None), (0.002, 0.004, 50),
 ])
 def test_levels(usd, budget, level):
     assert watch(line(usd=usd), budget=budget).level == level
@@ -132,11 +136,11 @@ def test_the_finding_says_what_to_try():
     assert draft.title == "Model spend at 81% of its $10.00 a month"
     assert (draft.type, draft.severity) == ("cost-reduction", "medium")
     assert "DCL paid $8.10" in draft.rationale and "isn't all read yet" in draft.rationale
-    assert f"For {OLD_SONNET}, try {SONNET}: up to about $1.08 less a month" in draft.suggested_action
+    assert f"For {OLD_SONNET}, try {SONNET}: about $1.08 less a month" in draft.suggested_action
     assert "CREDIT_WATCHDOG_BUDGETS" in draft.suggested_action
     assert draft.signals == [f"$8.10 {OLD_SONNET} (its own API key; 312 requests)"]
-    assert draft.expected_benefit == "Up to about $1.08 less a month"
-    assert draft.ref == "ledger credit-paid 8.00 2026-12-30"
+    assert draft.expected_benefit == "About $1.08 less a month"
+    assert draft.ref == "ledger credit-paid 80% of 10.00 2026-12-30"
     assert watchdog.REF.match(draft.ref) and draft.ref.startswith(draft.family)
 
 
@@ -144,6 +148,21 @@ def test_a_finding_with_nothing_cheaper_says_so():
     draft = watchdog.draft_of(watch(line(HAIKU, usd=12)), watchdog.PAID, "2026-12-30")
     assert draft.severity == "high" and draft.expected_benefit is None
     assert "No cheaper Claude model is known" in draft.suggested_action
+    # A model with no price isn't said to be the cheapest there is, nor unpriced calls to be free
+    unknown = line("claude-unheard-of", usd=12, runs=9, unpriced=3)
+    draft = watchdog.draft_of(watch(unknown), watchdog.PAID, "2026-12-30")
+    assert "APEX has no price for claude-unheard-of" in draft.suggested_action
+    assert "3 calls reported no cost" in draft.rationale
+
+
+@pytest.mark.parametrize("level, budget, known_level, known_budget, dealt", [
+    (80, 10, 80, 10, True), (50, 10, 80, 10, True), (100, 10, 80, 10, False),
+    (80, 20, 80, 10, False),   # a raised budget: more dollars
+    (100, 10, 80, 20, False),  # a lowered one: fewer, but over it now
+    (50, 20, 100, 10, True),
+])
+def test_what_was_said_covers(level, budget, known_level, known_budget, dealt):
+    assert watchdog.dealt_with(level, budget, known_level, known_budget) is dealt
 
 
 def test_plan_findings_need_a_cheaper_model():
@@ -159,7 +178,7 @@ def test_plan_findings_need_a_cheaper_model():
 def test_the_telegram_message():
     text = watchdog.message(watch(line(usd=8.1)))
     assert text == (f"💸 DCL has used $8.10 of $10.00 a month on models (81%). Most: {OLD_SONNET} "
-                    f"$8.10. {SONNET} instead of {OLD_SONNET} would save up to about $1.08 a month.")
+                    f"$8.10. {SONNET} instead of {OLD_SONNET} would save about $1.08 a month.")
     assert watchdog.message(watch(line(usd=8.1), project=False)).startswith(
         "💸 Shared model calls have used")
 
@@ -318,6 +337,17 @@ async def test_without_the_logs_the_workers_own_figures_count(client, db, set_up
                   task="forge.build")
     (row,) = (await report(client))["projects"]
     assert row["plan_usd"] == 30 and row["models"][0]["routes"][0]["saves_usd"] == 15
+    # Nor do logs last read weeks ago stand in for a run of yesterday
+    await add_tokens(db, None, OPUS, input=1_000_000, days_ago=20)
+    apex_row, _ = (await report(client))["projects"]
+    assert apex_row["plan_usd"] == 30
+
+
+async def test_a_budget_for_no_project_is_said(client, db, set_up, caplog):
+    set_up(credit_watchdog_budgets="DCL=10,DCX=4")
+    await new_project(client)
+    await look()
+    assert "names no live project: DCX" in caplog.text
 
 
 async def test_a_deleted_projects_calls_are_shared(client, db, set_up):
@@ -374,7 +404,7 @@ async def test_back_under_the_thresholds_the_finding_goes_quiet(client, db, set_
     result = await look()
     (f,) = await findings(db)
     assert result.findings["quieted"] == 1 and f["severity"] == "low"
-    assert f["rationale"].startswith("Back under its threshold")
+    assert f["rationale"].startswith("Not at a threshold at the last look")
     await set_spend(db, dcl, 8.1)
     assert (await look()).findings["updated"] == 1
     assert (await findings(db))[0]["severity"] == "medium"
@@ -390,6 +420,11 @@ async def test_spend_not_all_read_never_looks_like_a_drop(client, db, set_up):
     assert result.findings["quieted"] == 0
     (row,) = (await report(client))["projects"]
     assert row["incomplete"] is True
+    # Nor does a part of it bring a finding down a level
+    await set_spend(db, dcl, 5.5, read=False)
+    await look()
+    (f,) = await findings(db)
+    assert f["severity"] == "medium" and "81%" in f["title"]
 
 
 async def test_a_rejected_finding_stays_rejected_until_the_next_threshold(client, db, set_up):
@@ -411,6 +446,45 @@ async def test_a_rejected_finding_stays_rejected_until_the_next_threshold(client
     assert (await look(later)).findings["made"] == 0
 
 
+async def test_runaway_spend_is_news_even_after_a_rejection_at_the_budget(client, db, set_up):
+    sent = set_up()
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 10.2)
+    await look()
+    await db.execute("update recommendations set status = 'rejected', reviewed_at = now()")
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    await set_spend(db, dcl, 19)
+    assert (await look(later)).findings["made"] == 0 and len(sent) == 1
+    await set_spend(db, dcl, 500)
+    result = await look(later)
+    assert result.findings["made"] == 1 and result.told == ["DCL"] and "(5000%)" in sent[1]
+
+
+async def test_a_lowered_budget_is_news(client, db, set_up):
+    sent = set_up(credit_watchdog_budgets="DCL=20")
+    await set_spend(db, await new_project(client), 16.5)
+    assert (await look()).told == ["DCL"]
+    set_up(credit_watchdog_budgets="DCL=10")
+    assert (await look()).told == ["DCL"] and "(165%)" in sent[1]
+    assert (await look()).told == []
+
+
+async def test_a_closed_finding_never_hides_the_open_one(client, db, set_up):
+    """All in one day: rejected at 55%, a new one at 105%, and back to 55%."""
+    dcl = await new_project(client)
+    start = datetime.now(timezone.utc)
+    await set_spend(db, dcl, 5.5)
+    await look(start)
+    await db.execute("update recommendations set status = 'rejected', reviewed_at = now()")
+    await set_spend(db, dcl, 10.5)
+    await look(start + timedelta(hours=1))
+    await set_spend(db, dcl, 5.5)
+    result = await look(start + timedelta(hours=2))
+    assert result.findings["updated"] == 1 and result.findings["left"] == 0
+    rows = await findings(db)
+    assert [(r["status"], r["severity"]) for r in rows] == [("rejected", "low"), ("new", "low")]
+
+
 async def test_a_finding_marked_done_comes_back_after_a_month(client, db, set_up):
     dcl = await new_project(client)
     await set_spend(db, dcl, 5.5)
@@ -421,7 +495,7 @@ async def test_a_finding_marked_done_comes_back_after_a_month(client, db, set_up
     await db.execute(
         "update recommendations set reviewed_at = now() - interval '31 days', supporting_signals = "
         "array_remove(supporting_signals, supporting_signals[array_upper(supporting_signals, 1)]) "
-        "|| 'Source: ledger credit-paid 5.00 2026-01-02'::text")
+        "|| 'Source: ledger credit-paid 50% of 10.00 2026-01-02'::text")
     assert (await look()).findings["made"] == 1
 
 
@@ -447,6 +521,32 @@ async def test_a_message_that_failed_goes_out_next_time(client, db, set_up):
     assert "$8.40" in await db.fetchval("select description from approval_requests")
 
 
+async def test_a_late_message_about_less_doesnt_count_as_the_one_about_more(client, db, set_up):
+    sent = set_up()
+    set_up.send.works = False
+    dcl = await new_project(client)
+    await set_spend(db, dcl, 10.2)
+    await look()  # 102%, never sent
+    set_up.send.works = True
+    await set_spend(db, dcl, 8.5)
+    assert (await look()).told == ["DCL"] and "(85%)" in sent[-1]
+    await set_spend(db, dcl, 10.5)
+    assert (await look()).told == ["DCL"] and "(105%)" in sent[-1]
+
+
+async def test_a_pause_holds_an_unsent_message(client, db, set_up):
+    sent = set_up()
+    set_up.send.works = False
+    await set_spend(db, await new_project(client), 8.1)
+    await look()
+    set_up.send.works = True
+    await db.execute("insert into control_state (id, paused) values (1, true) "
+                     "on conflict (id) do update set paused = true")
+    assert (await look()).waiting == ["DCL"] and len(sent) == 1
+    await db.execute("update control_state set paused = false")
+    assert (await look()).told == ["DCL"] and len(sent) == 2
+
+
 async def test_while_apex_is_paused_the_message_waits_for_an_ok(client, db, set_up):
     sent = set_up()
     await set_spend(db, await new_project(client), 8.1)
@@ -455,6 +555,12 @@ async def test_while_apex_is_paused_the_message_waits_for_an_ok(client, db, set_
     assert (await look()).waiting == ["DCL"]
     assert (await look()).waiting == ["DCL"] and not sent
     assert await db.fetchval("select count(*) from approval_requests") == 1
+    # At the next threshold the one that waits is withdrawn for a new one
+    await set_spend(db, await db.fetchval("select id from projects"), 10.4)
+    assert (await look()).waiting == ["DCL"]
+    rows = await db.fetch("select status, title from approval_requests order by number")
+    assert [r["status"] for r in rows] == ["cancelled", "pending"] and "104%" in rows[1]["title"]
+    await db.execute("delete from approval_requests where status = 'cancelled'")
     # Expired before Austin's notice went out: filed again. After it: he knows
     await db.execute("update approval_requests set status = 'expired'")
     assert (await look()).waiting == ["DCL"]
@@ -508,4 +614,10 @@ async def test_costs_in_telegram_names_the_full_budgets(client, db, set_up):
     await set_spend(db, dcl, 8.1)
     text = bot.budgets_text(await report(client))
     assert "DCL: $8.10 of $10.00 (81%)" in text
-    assert f"try {SONNET} for {OLD_SONNET}: up to about $1.08 less a month" in text
+    assert f"try {SONNET} for {OLD_SONNET}: about $1.08 less a month" in text
+    # Spend that isn't read yet is never called fine
+    await set_spend(db, dcl, 1)
+    await db.execute("delete from api_spend_reads")
+    text = bot.budgets_text(await report(client))
+    assert "DCL: $1.00 of $10.00 (10%) so far (not all read yet)" in text
+    assert "every project" not in text

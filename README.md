@@ -783,12 +783,15 @@ take the work. It only suggests: no model, key or budget is ever changed.
   live project are one row, "shared".
 - **Budgets:** `CREDIT_WATCHDOG_BUDGET` ($5 a month, as LiteLLM's own limit on APEX's key), and
   `CREDIT_WATCHDOG_BUDGETS` for projects with another one (`DCL=20,GGD=2`). 0: not watched.
-- **At 50, 80 and 100%** the project gets one finding (cost-reduction; low, medium, high) with the
-  models that cost most and what to try instead. It is kept up to date, and marked quiet once
-  the spend is back under every threshold (not while its cost report isn't all read). Rejected, it
-  stays away until a higher threshold is reached; marked done, for 30 days.
-- **From 80%** Austin says so in Telegram too, once per threshold in 30 days: an L4 action
-  (`ledger.track.credit`), so the morning brief lists it, and while APEX is paused it waits.
+- **At 50, 80 and 100%**, and past that each time the spend doubles (200, 400%...), the project gets
+  a finding (cost-reduction; low, medium, high) with the models that cost most and what to try
+  instead. There is one open at a time: it is kept up to date, and marked quiet once the spend is
+  under every threshold (while its cost report isn't all read, it is neither lowered nor
+  marked). Rejected, it stays away until a higher threshold is reached; marked done, for 30 days.
+- **From 80%** Austin says so in Telegram too, once per threshold in 30 days (a changed budget has
+  thresholds of its own): an L4 action (`ledger.track.credit`), so the morning brief lists it, and
+  while APEX is paused it waits. A project whose finding was rejected or marked done gets no message
+  for that threshold either.
 - **Work on a plan** (Claude Code, Grok) costs nothing extra and is never added to the spend. Claude
   Code's session logs are valued at list price beside it (its cache writes at the 5-minute price,
   so a little low), and once 30 days of a project's use are worth `CREDIT_WATCHDOG_PLAN_BUDGET` ($500)
@@ -797,9 +800,11 @@ take the work. It only suggests: no model, key or budget is ever changed.
 
 The cheaper models are the newest Claude of the same kind (Opus 4.8 to Opus 5.6), then the newest of
 the next kind down (Opus to Sonnet, Sonnet to Haiku), and for APEX's own calls the local model. One
-is named when it saves at least 5% and $0.10 a month. What it saves is for all of that model's work, so the
-most there is: try a few real requests first. From Claude 4.6 or older to a newer model it counts
-30% more tokens for the same text, as Anthropic says to.
+is named when it saves at least 5% and $0.10 a month. What it saves is an estimate for all of that
+model's work: try a few real requests first. For work on a plan it comes from the tokens used. A
+cost report gives no tokens, so there it comes from the input and output prices, and prompts read
+from the cache can save more or less. From Claude 4.6 or older to a newer model it counts 30% more
+tokens for the same text, as Anthropic says to.
 
 Anthropic's prices are in `src/ledger/prices.py`, with the day they were read. Change them there when
 they change or a model comes out: a model that isn't in it shows "no known price", never a guess.

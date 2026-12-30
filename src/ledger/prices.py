@@ -46,6 +46,9 @@ PRICES = {
     "claude-fable-5-2": _price("fable", 8, 40, 0.20),
     "claude-fable-5-1": _price("fable", 10, 50, 0.25),
     "claude-fable-5": _price("fable", 10, 50, 1.00),
+    "claude-mythos-5-2": _price("fable", 8, 40, 0.20),
+    "claude-mythos-5-1": _price("fable", 10, 50, 0.25),
+    "claude-mythos-5": _price("fable", 10, 50, 1.00),
     "claude-opus-5-6": _price("opus", 4, 20, 0.20),
     "claude-opus-5-5": _price("opus", 4, 20, 0.20),
     "claude-opus-5": _price("opus", 5, 25, 0.50),
@@ -54,11 +57,13 @@ PRICES = {
     "claude-opus-4-6": _price("opus", 5, 25, 0.50, new_tokenizer=False),
     "claude-opus-4-5": _price("opus", 5, 25, 0.50, new_tokenizer=False),
     "claude-opus-4-1": _price("opus", 15, 75, 1.50, new_tokenizer=False),
+    "claude-opus-4": _price("opus", 15, 75, 1.50, new_tokenizer=False),
     "claude-sonnet-5-6": _price("sonnet", 2, 10, 0.10),
     "claude-sonnet-5-5": _price("sonnet", 2, 10, 0.10),
     "claude-sonnet-5": _price("sonnet", 2, 10, 0.20),
     "claude-sonnet-4-6": _price("sonnet", 3, 15, 0.30, new_tokenizer=False),
     "claude-sonnet-4-5": _price("sonnet", 3, 15, 0.30, new_tokenizer=False),
+    "claude-sonnet-4": _price("sonnet", 3, 15, 0.30, new_tokenizer=False),
     "claude-haiku-5-5": _price("haiku", 0.10, 0.50, 0.01, long=_price("haiku", 0.50, 2.50, 0.05)),
     "claude-haiku-4-5": _price("haiku", 1, 5, 0.10, new_tokenizer=False),
 }
@@ -80,10 +85,11 @@ class Tokens:
 
 def model_id(name: str | None) -> str:
     """The model's own id: without a provider before it, a date after it ("claude-haiku-4-5-
-    20251001") or Claude Code's mark for a long context ("claude-opus-5-6[1m]")."""
+    20251001"), Claude 4's other name ("claude-sonnet-4-0") or Claude Code's mark for a long context
+    ("claude-opus-5-6[1m]")."""
     name = (name or "").strip().lower().rsplit("/", 1)[-1]
     name = re.sub(r"\[[^\]]*\]$", "", name)
-    return re.sub(r"-\d{8}$", "", name)
+    return re.sub(r"(-\d{8}|(?<=-4)-0)$", "", name)
 
 
 def price_of(name: str | None) -> Price | None:
@@ -103,7 +109,8 @@ def cost(price: Price, parts: list[Tokens], times: float = 1.0) -> float:
 def share_left(name: str, to: str, parts: list[Tokens] | None = None) -> float | None:
     """What part of the model's cost is left when `to` does the same work (0.5: half). From the
     tokens it used when they are known; else from the two input prices, since every Claude model's
-    output costs five times its input. None when either has no price."""
+    output costs five times its input (what is read from the cache can then save another part:
+    those prices have ratios of their own). None when either has no price."""
     old, new = price_of(name), price_of(to)
     if old is None or new is None:
         return None

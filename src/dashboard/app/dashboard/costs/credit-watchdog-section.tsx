@@ -140,7 +140,7 @@ export default function CreditWatchdogSection({ refresh }: { refresh?: string })
     <div>
       {loadError && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>{loadError}</div>}
       <p style={{ ...small, margin: '0 0 14px' }}>
-        {watchdogNote(data)} Savings are for all of a model&apos;s work, from Anthropic&apos;s{' '}
+        {watchdogNote(data)} Savings are estimates for all of a model&apos;s work, from Anthropic&apos;s{' '}
         <a href={data.prices_url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>price list</a>{' '}
         as read on {data.prices_read}: try a few real requests first.
       </p>

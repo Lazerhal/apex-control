@@ -50,8 +50,8 @@ describe('cheaper models', () => {
   test('say what they save, and their condition', () => {
     assert.deepEqual(
       lib.routeTexts(model({ routes: [route, { ...route, note: 'for prompts up to 100,000 tokens' }] }), usd),
-      ['claude-haiku-5-5: 96% less (up to $7.65)',
-        'claude-haiku-5-5: 96% less (up to $7.65), for prompts up to 100,000 tokens']);
+      ['claude-haiku-5-5: 96% less ($7.65)',
+        'claude-haiku-5-5: 96% less ($7.65), for prompts up to 100,000 tokens']);
     assert.deepEqual(lib.routeTexts(model(), usd), []);
   });
 
@@ -64,7 +64,7 @@ describe('cheaper models', () => {
 describe('the note', () => {
   test('says when it speaks up, lowest threshold first', () => {
     assert.equal(lib.watchdogNote({ on: true, levels: [100, 80, 50], tell_from: 80 }),
-      'Findings at 50, 80 and 100% of a budget; Austin says so in Telegram from 80%.');
+      'Findings at 50, 80 and 100% of a budget and each time it doubles after that; Austin says so in Telegram from 80%.');
     assert.match(lib.watchdogNote({ on: false, levels: [100], tell_from: 80 }), /off \(CREDIT_WATCHDOG\)/);
   });
 });
