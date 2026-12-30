@@ -80,7 +80,8 @@ async def update_index(embedder: Embedder, session_factory=None) -> Outcome:
         from src.db.session import AsyncSessionLocal as session_factory
     async with session_factory() as holder:
         # One run at a time, the job's or a hand run's: held by this connection's transaction,
-        # which nothing else uses, until the run ends however it ends
+        # which nothing else uses, until the run ends however it ends. Idle like this it holds no
+        # snapshot, so vacuum goes on
         if not await holder.scalar(text(
                 "SELECT pg_try_advisory_xact_lock(hashtext('apex.semantic_index'))")):
             raise SemanticError("another index run is going")

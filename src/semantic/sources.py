@@ -39,8 +39,8 @@ class Source:
     query: Callable[[], Select]
     # The item's project, title and text, from its row
     read: Callable[[object], tuple[uuid.UUID | None, str, str]]
-    # Its numbers change by themselves (Sentry's event counts, every hour): a change in digits
-    # alone is not indexed again
+    # The numbers in its text change by themselves (Sentry's event counts, every hour): a change in
+    # those alone is not indexed again
     ignore_digits: bool = False
     # Stays when its project is deleted, without a project, as its own page shows it. The others
     # go with their project
@@ -114,8 +114,8 @@ async def read_items(db: AsyncSession) -> list[Item]:
             title = _line(title)
             if not title and not body:
                 continue
-            seen = f"{title}\n{body}"
-            items.append(Item(
-                kind=kind, id=row.id, project_id=project_id, title=title or kind, text=body,
-                fingerprint=re.sub(r"\d+", "0", seen) if source.ignore_digits else seen))
+            # A number in the title says what it is about (HTTP 404), so it always counts
+            seen = re.sub(r"\d+(?:[.,]\d+)*", "0", body) if source.ignore_digits else body
+            items.append(Item(kind=kind, id=row.id, project_id=project_id, title=title or kind,
+                              text=body, fingerprint=f"{title}\n{seen}"))
     return sorted(items, key=lambda i: (i.kind, str(i.id)))

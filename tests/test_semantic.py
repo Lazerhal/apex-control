@@ -185,13 +185,19 @@ async def test_a_findings_new_numbers_alone_are_not_sent_again(client, db, embed
     finding = await add_finding(db, pid, "TypeError in cart", "12 events in 24 hours")
     await update_index(embedder)
     model.calls.clear()
-    await db.execute("update recommendations set rationale = '1840 events in 24 hours' "
+    await db.execute("update recommendations set rationale = '1,840 events in 24 hours' "
                      "where id = $1", finding)
     assert (await update_index(embedder)).indexed == 0
+    # In the title they say what it is about
+    await db.execute("update recommendations set title = 'HTTP 404 in cart' where id = $1", finding)
+    assert (await update_index(embedder)).indexed == 1
+    await db.execute("update recommendations set title = 'HTTP 500 in cart' where id = $1", finding)
+    assert (await update_index(embedder)).indexed == 1
+    model.calls.clear()
     await db.execute("update recommendations set rationale = 'Quiet: 0 events' where id = $1",
                      finding)
     assert (await update_index(embedder)).indexed == 1
-    assert model.texts == ["TypeError in cart\n\nQuiet: 0 events"]
+    assert model.texts == ["HTTP 500 in cart\n\nQuiet: 0 events"]
 
 
 async def test_another_model_indexes_everything_again(client, db, embedder, monkeypatch):
