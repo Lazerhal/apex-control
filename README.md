@@ -1681,7 +1681,7 @@ outside this PC. It is L1: it only suggests.
 | A hosted part is down | Railway, Render or Supabase says so for a project in development or live | critical when live, else medium |
 | Checks fail on the main branch | As the GitHub ingestor last read it | high when live, else medium |
 | GA4 counts nobody | No visits in 7 days while Google's search sent 10 clicks or more: the tag is gone, not the visitors | high |
-| Fewer visitors | GA4's visitors (from 50) or Google's clicks (from 20) down 30% or more on the 7 days before; one finding for both | high from 50%, else medium |
+| Fewer visitors | GA4's visitors (from 50) or Google's clicks (from 20) down 30% or more on the 7 days before, or to nothing; one finding for both | high from 50%, else medium |
 | Seen on Google, not clicked | 300 views or more in 7 days: on the first page with under 2% clicking, or on the second page | medium, low |
 | Visitors, but no income | 100 visitors or more in 7 days and no income in 30, as Ledger and the documents know it | medium when it costs something, else low |
 | A renewal nobody needs | A paid vendor renews within 14 days, only paused, parked or retired projects use it and no project plans to | medium from $10, else low |
@@ -1697,7 +1697,8 @@ and the list names it with the reason ("GitHub for GGD: last read Dec 28"). A fi
 stays as it is: it is only marked quiet when its sources were read and it isn't so any more (not while
 checks are still running, or a host is being deployed). What isn't set up is listed apart.
 
-**Not the same thing every day.** Each thing has one finding (`Source: daily ci 2026-12-31`), kept up to date
+**Not the same thing every day.** Each thing has one finding (`Source: daily ci 2026-12-31`), and each hosted
+part, task and site its own, so an answer about one hides no other. It is kept up to date
 by the same store as the other findings. At most 3 new ones are made a day and 8 may wait unanswered
 (critical ones always come); the rest gets its turn on another day. "Done" and "rejected" stand for a while
 (1 and 7 days for something broken, mostly 14 and 90 for the rest: `RULES`), then what is still so gets a new

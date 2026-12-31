@@ -113,6 +113,12 @@ def change(now: float, before: float | None) -> str:
     return f" ({'+' if pct >= 0 else ''}{pct}% on the 7 days before)"
 
 
+def week_before(label: str, before: float | None) -> list[Fact]:
+    """What a 7-day figure that is now nothing was on the 7 days before: -100% doesn't tell a small
+    figure from a big one."""
+    return [Fact(label=f"{label} the 7 days before", value=f"{int(before):,}")] if before else []
+
+
 def iso(value) -> str | None:
     """An ISO time from a service, as ISO again (UTC), or None for anything else."""
     from datetime import datetime, timezone

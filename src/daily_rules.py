@@ -80,6 +80,11 @@ class Host:
     at: datetime
     url: str | None = None
     deploying: bool = False  # nothing runs yet, but it is on its way
+    id: str = ""             # tells it apart from the project's other parts
+
+    @property
+    def subject(self) -> str:
+        return slug(self.id or self.name)
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,7 @@ class Visits:
     users: int
     change: int | None = None
     channels: str | None = None
+    was: int | None = None  # the 7 days before, where change can't tell it: at nothing
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,7 @@ class Search:
     rate: float      # percent
     position: float
     top_query: str | None = None
+    was: int | None = None  # its clicks the 7 days before, as in Visits
 
 
 @dataclass(frozen=True)
@@ -233,6 +240,9 @@ def _visits(v: Visits) -> Evidence:
 
 
 def _search(s: Search) -> Evidence:
+    if not s.views:
+        return Evidence(SEARCH, f"{s.site}, {s.days}: Google showed it to nobody"
+                                + (f", after {count(s.was, 'click')} the 7 days before" if s.was else ""), s.at)
     return Evidence(SEARCH, f"{s.site}, {s.days}: {count(s.clicks, 'click')}{_changed(s.clicks_change)} "
                             f"from {count(s.views, 'view')}{_changed(s.views_change)}, a click rate of "
                             f"{s.rate:g}% at average position {s.position:g}", s.at)
@@ -249,23 +259,22 @@ def _newest_commit(code: Code) -> Evidence | None:
 # ── The rules ─────────────────────────────────────────────────────
 
 def down(f: Facts) -> list[Candidate]:
+    """One for each part: an answer about one says nothing about the others."""
     bad = [h for h in f.hosts if h.health == "bad"]
-    if not bad:
-        return []
-    evidence = [Evidence(h.source, f"{h.name}: {h.status}" + (f", {h.url}" if h.url else ""), h.at)
-                for h in bad]
-    if f.code and (commit := _newest_commit(f.code)):
-        evidence.append(commit)
-    first, others = bad[0], len(bad) - 1
+    others = len(bad) - 1
+    too = f", and {count(others, 'other hosted part is', 'other hosted parts are')} down too" if others else ""
+    commit = _newest_commit(f.code) if f.code else None
     return [Candidate(
-        "down", "bug-fix", "critical" if f.live else "medium",
-        f"{first.name} is down on {first.source}" + (f", and {others} more" if others else ""),
-        f"{first.source} says {first.status} for {first.name}"
-        + (f", and {count(others, 'other hosted part is', 'other hosted parts are')} down too" if others else "")
-        + (". The project is live, so its visitors may see it." if f.live else "."),
-        f"Open {first.name} on {first.source} and read the log of its last deploy. If the newest change "
+        "down", "bug-fix", "critical" if f.live else "medium", f"{h.name} is down on {h.source}",
+        f"{h.source} says {h.status} for {h.name}{too}."
+        + (" The project is live, so its visitors may see it." if f.live else ""),
+        f"Open {h.name} on {h.source} and look at its status and logs. If the project is paused, restore it there."
+        if h.source == "Supabase" else
+        f"Open {h.name} on {h.source} and read the log of its last deploy. If the newest change "
         "broke it, go back to the last deploy that worked.",
-        evidence, "It works again")]
+        [Evidence(h.source, f"{h.name}: {h.status}" + (f", {h.url}" if h.url else ""), h.at),
+         *([commit] if commit else [])],
+        "It works again", subject=h.subject) for h in bad]
 
 
 def ci(f: Facts) -> list[Candidate]:
@@ -307,7 +316,7 @@ def tag(f: Facts) -> list[Candidate]:
 def _worst(items, change: str, now: str, least: int):
     """The item that fell most, of those that had enough the week before."""
     fell = [i for i in items if (getattr(i, change) or 0) <= FALL
-            and (before(getattr(i, now), getattr(i, change)) or 0) >= least]
+            and (i.was or before(getattr(i, now), getattr(i, change)) or 0) >= least]
     return min(fell, key=lambda i: getattr(i, change), default=None)
 
 
@@ -334,6 +343,8 @@ def traffic(f: Facts) -> list[Candidate]:
         v = None  # Plausible's own finding says so, or may
     # With one property or site unread, the visitors may have moved there
     v, s = None if GA4 in f.unread else v, None if SEARCH in f.unread else s
+    if v and not v.users and tag(f):
+        v = None  # it isn't the visitors that are gone
     if v is None and s is None:
         return []
     title = (f"Visitors down {-v.change}%, to {v.users:,} in 7 days" if v else
@@ -346,6 +357,11 @@ def traffic(f: Facts) -> list[Candidate]:
         why = "Google shows the site about as often as the week before, but fewer people click."
         step = ("In Search Console, compare the two weeks by query, and look at the title and the text Google "
                 "shows for the one that lost most clicks.")
+    elif not v.users:
+        why = (f"GA4 counted nobody, after {count(v.was or 0, 'visitor')} the week before. Either nobody can reach "
+               "the site, or it doesn't load the GA4 tag any more.")
+        step = ("Open the site. If it works, look for the request to google-analytics.com in the browser's "
+                "network tab, and put the GA4 tag back if there is none.")
     else:
         why = "Fewer people came than the week before" + _from_google(f)
         step = ("In GA4, open Traffic acquisition and compare the two weeks: the channel that fell says where "
@@ -367,28 +383,29 @@ def search(f: Facts) -> list[Candidate]:
     """Shown in Google often, but clicked seldom or a page too far down."""
     if not f.for_visitors:
         return []
+    found = []  # one for each site: an answer about one says nothing about the others
     for s in sorted(f.search, key=lambda s: -s.views):
         if s.views < VIEWS_ENOUGH or s is _fewer_clicks(f):  # a fall comes first: traffic()
             continue
         query = f' for "{s.top_query}"' if s.top_query else ""
         if s.position <= FIRST_PAGE and s.rate < LOW_CLICK_RATE:
-            return [Candidate(
+            found.append(Candidate(
                 "search", "traffic-opportunity", "medium",
                 f"Shown {s.views:,} times on Google, clicked {count(s.clicks, 'time')}",
                 f"The site stands on Google's first page on average (position {s.position:g}), but only "
                 f"{s.rate:g}% click. The title or the text under it doesn't say what they look for.",
                 f"Rewrite the title and the description of the page that Google shows{query}, and look at the "
                 "click rate again in two weeks.",
-                [_search(s)], "More visitors from the same place in Google")]
-        if FIRST_PAGE < s.position <= SECOND_PAGE:
-            return [Candidate(
+                [_search(s)], "More visitors from the same place in Google", subject=slug(s.site)))
+        elif FIRST_PAGE < s.position <= SECOND_PAGE:
+            found.append(Candidate(
                 "search", "traffic-opportunity", "low",
                 f"Almost on Google's first page: {s.views:,} views at position {s.position:g}",
                 "Google shows the site often, but mostly on its second page, where few people look.",
                 f"Add to the page that Google shows{query}: answer that search more fully, and link to it from "
                 "the site's other pages.",
-                [_search(s)], "A place on the first page brings most of the clicks")]
-    return []
+                [_search(s)], "A place on the first page brings most of the clicks", subject=slug(s.site)))
+    return found
 
 
 def earns(f: Facts) -> list[Candidate]:
@@ -426,20 +443,19 @@ TASK_KINDS = {"bug": "bug-fix", "security": "security", "documentation": "doc-fi
 
 
 def tasks(f: Facts) -> list[Candidate]:
-    late = [t for t in f.tasks if t.days >= TASK_DAYS.get(t.priority, 10 ** 6)]
-    if not late or f.code is None or not f.code.commits_7d:
+    """One for each: an answer about one task says nothing about the others."""
+    if f.code is None or not f.code.commits_7d:
         return []
-    first = late[0]
-    more = f" {count(len(late) - 1, 'more urgent task has', 'more urgent tasks have')} been open too long." if len(late) > 1 else ""
     return [Candidate(
-        "tasks", TASK_KINDS.get(first.type, "ux-improvement"),
-        "medium" if first.priority == "critical" else "low",
-        f"A {first.priority} task has been open for {first.days} days: {first.title}",
-        f"Work goes on in this project, but not on this.{more}",
+        "tasks", TASK_KINDS.get(t.type, "ux-improvement"),
+        "medium" if t.priority == "critical" else "low",
+        f"A {t.priority} task has been open for {t.days} days: {t.title}",
+        "Work goes on in this project, but not on this.",
         "Do it next, or lower its priority if it isn't that urgent any more.",
-        [*(Evidence(TASKS, f"{t.priority}, open for {t.days} days: {t.title}") for t in late[:3]),
+        [Evidence(TASKS, f"{t.priority}, open for {t.days} days: {t.title}"),
          Evidence(GITHUB, f"{count(f.code.commits_7d, 'commit')} on {f.code.branch} in 7 days", f.code.at)],
-        "What matters most is done first", subject=slug(first.id))]
+        "What matters most is done first", subject=slug(t.id))
+        for t in f.tasks if t.days >= TASK_DAYS.get(t.priority, 10 ** 6)]
 
 
 FRICTION_STEPS = {
@@ -527,13 +543,11 @@ def look(f: Facts) -> list[Candidate]:
 
 
 def _unsure(f: Facts) -> set[str]:
-    """The rules that can't say that what they found before is over: checks still run, a host is just
-    being deployed, or nobody is counted at all any more, which is no recovery."""
+    """The rules that can't say that what they found before is over: checks still run, or nobody is
+    counted at all any more, which is no recovery."""
     unsure = set()
     if f.code and f.code.ci not in ("success", "failure", "none") and not f.code.said_elsewhere:
         unsure.add("ci")
-    if any(h.deploying for h in f.hosts):
-        unsure.add("down")
     if any(not v.users for v in f.visits) or any((s.clicks_change or 0) <= -100 for s in f.search) \
             or (f.nobody_on_google and not f.visits):
         unsure.add("traffic")
@@ -543,5 +557,10 @@ def _unsure(f: Facts) -> set[str]:
 def settled(f: Facts) -> list[str]:
     """The start of the refs whose open findings are over if no rule wants them today: not those of a
     rule that lacked something it reads, or that can't tell yet."""
-    return [f"{SOURCE} {name} " for name, rule in RULES.items()
-            if not f.unread & set(rule.sources) and name not in _unsure(f)]
+    starts = [f"{SOURCE} {name} " for name, rule in RULES.items()
+              if not f.unread & set(rule.sources) and name not in _unsure(f)]
+    if any(h.deploying for h in f.hosts) and (whole := f"{SOURCE} down ") in starts:
+        # The part that is being deployed may still be down; the others are known
+        starts.remove(whole)
+        starts += [f"{whole}{h.subject} " for h in f.hosts if not h.deploying]
+    return starts

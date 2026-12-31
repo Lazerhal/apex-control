@@ -31,6 +31,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from hashlib import sha1
 from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, BaseModel, ValidationError
@@ -244,6 +245,12 @@ def figure(value: str | None) -> tuple[int, int | None]:
     return int(found[1].replace(",", "")), int(found[2]) if found[2] else None
 
 
+def week_before(values: dict, label: str) -> int | None:
+    """What a figure that is nothing now was the 7 days before, where the ingestor could tell."""
+    value = values.get(f"{label} the 7 days before")
+    return figure(value)[0] if value else None
+
+
 def decimal(value: str | None) -> float:
     found = _DECIMAL.match(value or "")
     if not found:
@@ -254,7 +261,7 @@ def decimal(value: str | None) -> float:
 async def read_services(db: AsyncSession, loaded: Loaded) -> None:
     """The hosts, GA4 and Search Console, as Sentinel's service ingestors last read them."""
     from src.api.routers.integrations import feed_from_row
-    from src.service_ingest import railway, render
+    from src.service_ingest import railway, render, supabase
     from src.service_ingest.run import targets
     failed_deploys = railway.FAILED | render.FAILED
     ids = {project.key: pid for pid, project in loaded.projects.items()}
@@ -275,23 +282,34 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
         facts, values = loaded.facts[pid], {fact.label: fact.value for fact in feed.facts}
         try:
             if row.source == "ga4":
-                users, change = (0, None) if feed.status == "no visits" else figure(values.get("Users"))
-                facts.visits.append(Visits(feed.ok_at, users, change, values.get("Visits from")))
+                was = week_before(values, "Users")
+                users, change = (0, was and -100) if feed.status == "no visits" else figure(values.get("Users"))
+                facts.visits.append(Visits(feed.ok_at, users, change, values.get("Visits from"), was))
             elif row.source == "search_console":
                 if feed.status == "no data":
                     facts.nobody_on_google = True
+                    if was := week_before(values, "Clicks"):
+                        facts.search.append(Search(feed.ok_at, safe(row.name or row.target, 60), "in 7 days", 0, -100,
+                                                   0, -100, rate=0, position=0, was=was))
                 else:
                     facts.search.append(Search(
                         feed.ok_at, safe(row.name or row.target, 60), safe(feed.status, 40),
                         *figure(values.get("Clicks")), *figure(values.get("Impressions")),
                         rate=decimal(values.get("Click rate")),
                         position=decimal(values.get("Average position")),
-                        top_query=safe((values.get("Top queries") or "").split(", ")[0], 60) or None))
+                        top_query=safe((values.get("Top queries") or "").split(", ")[0], 60) or None,
+                        was=week_before(values, "Clicks")))
             else:
-                facts.hosts.append(Host(name, safe(feed.name or row.target, 60), safe(feed.status, 40),
+                status = feed.status
+                if feed.health == "bad" and status == supabase.HEALTHY:
+                    # The project is up, but a service of it isn't
+                    status = ", ".join(s for s in (values.get("Services") or "").split(", ")
+                                       if not s.endswith(" ok")) or "unhealthy"
+                facts.hosts.append(Host(name, safe(feed.name or row.target, 60), safe(status, 60),
                                         feed.health, feed.ok_at, feed.url,
                                         # "warn" is also a failed deploy with an older one running
-                                        deploying=feed.health == "warn" and feed.status not in failed_deploys))
+                                        deploying=feed.health == "warn" and feed.status not in failed_deploys,
+                                        id=sha1(f"{row.source} {row.target}".encode()).hexdigest()[:12]))
         except ValueError:  # what is stored isn't as the ingestor writes it
             loaded.skip(name, "what was read is not in the shape expected", pid)
             continue
@@ -674,6 +692,8 @@ async def pick(db: AsyncSession, loaded: Loaded, choice: Choice) -> tuple[list[P
     made = {(c.project_key, ref) for c, ref in choice.new}
     read_at = {word: loaded.ok[name][0] for words, name, _ in OTHERS.values() if name in loaded.ok
                for word in words}
+    deploying = {(pid, f"down {h.subject}"): h for pid, f in loaded.facts.items()
+                 for h in f.hosts if h.deploying}
     found, unsure, dated = [], set(), set()
     for finding, project in await db.execute(
             select(Recommendation, Project).join(Project, Recommendation.project_id == Project.id)
@@ -692,7 +712,10 @@ async def pick(db: AsyncSession, loaded: Loaded, choice: Choice) -> tuple[list[P
             evidence = [Proof(source=NAMES.get(word, "Finding"), text=safe(s), at=read_at.get(word))
                         for s in finding.supporting_signals or [] if not s.startswith(REF_PREFIX)]
             worth = points(finding.severity, project.stage == ProjectStage.live.value)
-            if word == SOURCE:
+            if word == SOURCE and (host := deploying.get((project.id, " ".join(ref.split()[1:3])))):
+                evidence.insert(0, Proof(source=host.source, at=host.at, text=f"a new deploy of {host.name} is "
+                                         f"under way ({host.status}), so it may be over soon"))
+            elif word == SOURCE:
                 # What it rests on couldn't be read today, or can't tell yet: it stays open, but the list
                 # doesn't say it as if it were still so
                 unsure.add(finding.id)

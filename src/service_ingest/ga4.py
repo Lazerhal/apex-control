@@ -9,7 +9,7 @@ property's time zone, so today's unfinished day is left out.
 import asyncio
 
 from src.integrations import google
-from src.service_ingest.base import TIMEOUT_SECONDS, Fact, IngestError, ServiceRead, change, text
+from src.service_ingest.base import TIMEOUT_SECONDS, Fact, IngestError, ServiceRead, change, text, week_before
 from src.service_ingest.google_read import google_errors, need_scope
 
 NAME = "GA4"
@@ -124,6 +124,7 @@ def summarize(property_id: str, this: dict | None, before: dict | None,
     # anything else
     if this is None or not this["sessions"]:
         return ServiceRead(status="no visits", health="warn", url=url,
+                           facts=week_before("Users", before and before["activeUsers"]),
                            note="GA4 recorded no visits in the last 7 days: check that the site "
                                 "still loads the GA4 tag.")
     users, sessions, views = (int(this[k]) for k in ("activeUsers", "sessions", "screenPageViews"))

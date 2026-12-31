@@ -52,14 +52,16 @@ def test_a_healthy_project_gets_nothing():
 def test_a_hosted_part_that_is_down():
     hosts = [Host("Render", "web", "suspended", "bad", AT, "https://dashboard.render.com/web/srv-1"),
              Host("Supabase", "db", "INACTIVE", "bad", AT), Host("Render", "api", "live", "good", AT)]
-    (one,) = look(facts(hosts=hosts, code=CODE))
+    one, db = look(facts(hosts=hosts, code=CODE))  # one each: an answer about one is no answer about the other
+    assert (one.family, db.family) == ("daily down web ", "daily down db ")
+    assert "look at its status and logs" in db.step and "last deploy" in one.step
     assert (one.rule, one.severity, one.type) == ("down", "critical", "bug-fix")
-    assert one.title == "web is down on Render, and 1 more"
+    assert one.title == "web is down on Render"
     assert one.why == ("Render says suspended for web, and 1 other hosted part is down too. The project is "
                        "live, so its visitors may see it.")
-    assert [e.source for e in one.evidence] == ["Render", "Supabase", "GitHub"]
+    assert [e.source for e in one.evidence] == ["Render", "GitHub"]
     assert "https://dashboard.render.com/web/srv-1" in one.evidence[0].text and one.evidence[0].at == AT
-    assert "Add the plan page" in one.evidence[2].text
+    assert "Add the plan page" in one.evidence[1].text
     assert found(hosts=hosts, stage="active-development")["down"].severity == "medium"
     assert found(hosts=hosts, stage="paused") == {}  # nobody expects it to run
 
@@ -124,6 +126,20 @@ def test_what_google_sent_is_only_said_as_it_is():
             "Fewer people came than the week before.")
 
 
+def test_a_fall_to_nothing_is_a_fall():
+    nobody = Visits(AT, 0, -100, was=120)
+    one = found(visits=[nobody])["traffic"]
+    assert one.title == "Visitors down 100%, to 0 in 7 days" and one.severity == "high"
+    assert one.why.startswith("GA4 counted nobody, after 120 visitors the week before.") and "GA4 tag" in one.step
+    assert found(visits=[replace(nobody, was=49)]) == {}
+    # Google still sends people: it is the tag, and that is said once
+    assert set(found(visits=[nobody], search=[SITE])) == {"tag"}
+    gone = replace(SITE, clicks=0, clicks_change=-100, views=0, views_change=-100, was=40)
+    one = found(search=[gone], nobody_on_google=True)["traffic"]
+    assert one.title == "Clicks from Google down 100%, to 0 in 7 days" and "Pages under Indexing" in one.step
+    assert one.evidence[0].text.endswith("Google showed it to nobody, after 40 clicks the 7 days before")
+
+
 def test_small_numbers_and_what_plausible_says_already_are_no_fall():
     assert found(visits=[Visits(AT, 20, -40)]) == {}  # 33 the week before
     assert found(visits=[Visits(AT, 60, -29)]) == {}
@@ -139,6 +155,8 @@ def test_seen_in_google_but_not_clicked():
     near = found(search=[replace(SITE, position=13.2, rate=0.4)])["search"]
     assert near.severity == "low" and "Almost on Google's first page" in near.title
     assert found(search=[replace(SITE, position=35.0, rate=0.1)]) == {}
+    two = look(facts(search=[replace(SITE, rate=0.6), replace(SITE, site="b.example", rate=0.6)]))
+    assert len({c.family for c in two}) == 2  # an answer about one site is no answer about the other
     # A fall from 10 clicks to 6 is no finding of its own, so it hides nothing
     assert "search" in found(search=[replace(SITE, clicks=6, clicks_change=-40, rate=0.6)])
     assert "search" not in found(search=[replace(SITE, clicks=15, clicks_change=-40, rate=1.5)])
@@ -159,10 +177,10 @@ def test_an_urgent_task_waits_only_while_other_work_goes_on():
     late = [Waiting("1a2b3c4d", "Fix the login", "critical", "bug", 9),
             Waiting("2a2b3c4d", "Back up", "high", "infrastructure", 30),
             Waiting("3a2b3c4d", "Later", "high", "feature", 20)]
-    one = found(tasks=late, code=CODE)["tasks"]
+    one, two = look(facts(tasks=late, code=CODE))  # one each, as for the hosted parts
+    assert (two.subject, two.severity) == ("2a2b3c4d", "low")
     assert one.title == "A critical task has been open for 9 days: Fix the login"
     assert (one.severity, one.type, one.subject) == ("medium", "bug-fix", "1a2b3c4d")
-    assert "1 more urgent task has been open too long" in one.why
     assert found(tasks=late, code=replace(CODE, commits_7d=0)) == {}
     assert found(tasks=late) == {} and found(tasks=late[2:], code=CODE) == {}
 
@@ -212,7 +230,8 @@ def test_checks_that_still_run_settle_nothing(ci, over):
 def test_a_host_that_is_being_deployed_settles_nothing():
     host = Host("Render", "web", "build_failed", "warn", AT)  # an older deploy still serves
     assert "daily down " in settled(facts(hosts=[host, Host("Render", "job", "no deploys", "unknown", AT)]))
-    assert "daily down " not in settled(facts(hosts=[replace(host, deploying=True)]))
+    over = settled(facts(hosts=[replace(host, deploying=True), replace(host, name="api")]))
+    assert "daily down " not in over and "daily down web " not in over and "daily down api " in over
 
 
 def test_a_fall_to_nothing_is_no_recovery():
@@ -338,6 +357,48 @@ async def test_the_same_thing_is_one_finding_and_is_named_once(ggd, db):
     assert (daily.picks, daily.still_open) == ([], 1)  # named yesterday
     text = (await shown()).message
     assert "Nothing new to look at." in text and "1 more open finding: /recommend" in text
+
+
+async def test_an_answer_about_one_part_hides_no_other(ggd, db):
+    await put(service(ggd, "render", "suspended", "bad", name="web"))
+    await look_now()
+    await db.execute("update recommendations set status = 'rejected'")
+    await put(service(ggd, "supabase", "ACTIVE_HEALTHY", "bad", name="db",
+                      Services="db ok, auth unhealthy, rest coming_up"))
+    daily, _ = await look_now()
+    assert [p.title for p in daily.picks] == ["db is down on Supabase"]
+    assert daily.picks[0].why.startswith("Supabase says auth unhealthy, rest coming_up for db, and 1 other")
+
+
+async def test_an_outage_stays_on_the_list_while_a_fix_is_being_deployed(ggd, db):
+    await put(service(ggd, "railway", "CRASHED", "bad", name="web"))
+    await look_now()
+    await db.execute("update service_reads set status = 'BUILDING', health = 'warn'")
+    daily, counts = await _again(1)
+    assert counts["quieted"] == 0 and [p.title for p in daily.picks] == ["web is down on Railway"]
+    assert daily.picks[0].evidence[0].text == "a new deploy of web is under way (BUILDING), so it may be over soon"
+    await db.execute("update service_reads set status = 'SUCCESS', health = 'good'")
+    daily, counts = await _again(2)
+    assert counts["quieted"] == 1 and daily.picks == []
+
+
+async def test_a_week_with_nobody_after_one_with_many_is_told(ggd, db):
+    await put(service(ggd, "ga4", "no visits", "warn", Users_the_7_days_before="1,240"),
+              service(ggd, "search_console", "no data", "unknown", Clicks_the_7_days_before="80"))
+    daily, _ = await look_now()
+    assert daily.picks[0].title == "Visitors down 100%, to 0 in 7 days"
+    assert {e.source for e in daily.picks[0].evidence} == {"GA4", "Search Console"}
+
+
+async def test_an_answer_about_one_task_hides_no_other(ggd, db):
+    old = NOW - timedelta(days=40)
+    await put(repo(ggd, commits_7d=3), *(Task(project_id=ggd, title=t, status="open", priority="high", created_at=old)
+                                         for t in ("Back up", "Clean up")))
+    await look_now()
+    await db.execute("update recommendations set status = 'rejected' where title like '%Back up'")
+    daily, counts = await look_now()
+    assert counts["made"] == 0 and [p.title for p in daily.picks] == [
+        "A high task has been open for 40 days: Clean up"]
 
 
 async def test_what_was_over_is_news_when_it_is_back(ggd, db):
