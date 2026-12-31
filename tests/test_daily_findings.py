@@ -239,6 +239,11 @@ def test_a_fall_to_nothing_is_no_recovery():
                  {"nobody_on_google": True}):
         assert found(**gone) == {} and "daily traffic " not in settled(facts(**gone))
     assert "daily traffic " in settled(facts(visits=[Visits(AT, 90, 2)], nobody_on_google=True))
+    # Another property that lost its last visitors is no recovery either, but one that never had any is
+    # no reason to wait
+    assert "daily traffic " not in settled(facts(visits=[Visits(AT, 90, 2), Visits(AT, 0, -100, was=5)]))
+    assert "daily traffic " in settled(facts(visits=[Visits(AT, 90, 2), Visits(AT, 0)]))
+    assert "daily traffic " in settled(facts(search=[SITE], nobody_on_google=True))
 
 
 # ── Reading and saving ────────────────────────────────────────────

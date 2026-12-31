@@ -548,8 +548,10 @@ def _unsure(f: Facts) -> set[str]:
     unsure = set()
     if f.code and f.code.ci not in ("success", "failure", "none") and not f.code.said_elsewhere:
         unsure.add("ci")
-    if any(not v.users for v in f.visits) or any((s.clicks_change or 0) <= -100 for s in f.search) \
-            or (f.nobody_on_google and not f.visits):
+    # One property or site that never had anybody says nothing beside another that has
+    if any(v.was and not v.users for v in f.visits) or any((s.clicks_change or 0) <= -100 for s in f.search) \
+            or (f.visits and not any(v.users for v in f.visits)) \
+            or (f.nobody_on_google and not f.visits and not any(s.clicks for s in f.search)):
         unsure.add("traffic")
     return unsure
 

@@ -889,7 +889,8 @@ def _left_out(s: SkippedSource) -> str:
 
 
 def message(daily: DailyList, picks: list[ShownPick]) -> str:
-    """The list as Austin sends it on /recommend today."""
+    """The list as Austin sends it on /recommend today, whatever its length: the bot cuts it into messages
+    (split_message), as it does the brief."""
     waiting = [p for p in picks if p.status not in FINDING_CLOSED_STATUSES]
     lines = [f"Oracle's findings for {daily.day:%A, %b} {daily.day.day}"]
     if not waiting:
