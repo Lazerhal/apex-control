@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "oracle"
 MOST_PAGES = 25
-RUN_SECONDS = 25 * 60   # then the rest waits for the next day (the job has 45 minutes)
+RUN_SECONDS = 20 * 60   # then the rest waits for the next day (the job has 45 minutes)
 AGAIN_SECONDS = 20      # between the two looks at a page that looked broken
 ANSWER_SECONDS = 20
 HOPS = 10               # redirects followed
@@ -238,7 +238,11 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
             continue
         if last.where == SERVER and page in out.served:
             out.served.remove(page)  # it was, before the looks that count
-        if not last.problems:
+        if not last.problems and last.walled:
+            # Not fine either: that wall may be all there was to see, so an open finding stays
+            out.unsure.append(f"{page.key} {page.url}: the site turns programs away; nothing looks "
+                              "broken on what it showed")
+        elif not last.problems:
             out.fine.append(page)
         elif last.problems == (NO_ANSWER,):
             silent.append((page, first, last))
@@ -265,8 +269,10 @@ async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], client: ht
         out.errors.append(f"{len(silent)} did not answer and GitHub does not either, so this PC may be "
                           "offline")
         return
-    for page, first, last in silent:
-        if await still(page.url):
+    # All at once: one after the other could outlast the job, which would then save nothing
+    states = await asyncio.gather(*(still(page.url) for page, *_ in silent))
+    for (page, first, last), is_silent in zip(silent, states, strict=True):
+        if is_silent:
             out.drafts.append(draft(page, first, last))
         else:
             out.unsure.append(f"{page.key} {page.url}: did not answer twice, then did")
