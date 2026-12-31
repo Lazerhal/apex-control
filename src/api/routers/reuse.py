@@ -4,8 +4,8 @@ reuse suggestions.
 The registry holds code, components, prompts and the like that one project has and others can
 use. Hunter keeps it from the page; the reuse-check job (src/reuse) seeds it with the known
 patterns, finds where each project has one and checks that what an entry points to is still there.
-Suggestions are Oracle's open findings of type reuse-suggestion, so the list is empty until Oracle
-writes some.
+Suggestions are Oracle's open findings of type reuse-suggestion, which the daily reuse-suggestions
+job makes (src/reuse/suggest.py). Dismissing one marks its finding rejected (PATCH /api/findings/{id}).
 """
 import uuid
 from urllib.parse import quote
@@ -26,10 +26,10 @@ from src.events import emit
 from src.github_ingest import repo_name
 from src.reuse.check import DELETED, inside, memory_of
 from src.reuse.patterns import BY_ID
+from src.reuse.suggest import SUGGESTION_TYPE
 
 router = APIRouter(prefix="/api/reuse", tags=["reuse"])
 
-SUGGESTION_TYPE = "reuse-suggestion"
 SUGGESTION_LIMIT = 100
 
 

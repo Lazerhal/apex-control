@@ -70,7 +70,8 @@ def fill(finding: Recommendation, draft: Draft, rationale: str | None = None) ->
     """Brings the finding's words and numbers up to date. True when anything changed."""
     values = {"type": draft.type, "severity": draft.severity, "title": draft.title,
               "rationale": rationale or draft.rationale, "supporting_signals": draft.all_signals(),
-              "suggested_action": draft.suggested_action, "expected_benefit": draft.expected_benefit}
+              "suggested_action": draft.suggested_action, "expected_benefit": draft.expected_benefit,
+              "estimated_effort": draft.estimated_effort}
     changed = False
     for name, value in values.items():
         if getattr(finding, name) != value:
