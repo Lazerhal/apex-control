@@ -163,7 +163,7 @@ Tasks, Findings and Reports pages, the open-task and finding counts, `/recommend
 morning brief, and the overnight batch drafts nothing for it. The Projects page still lists it, marked
 `parked`, and money totals still include what it costs. Move it to any other stage and everything is
 back. To look without unparking: "Show parked projects" on the Tasks and Findings pages,
-`include_parked=true` on `GET /api/tasks` and `/api/findings`, or name it (`/recommend BAT`, `/task
+`include_parked=true` on `GET /api/tasks`, `/api/findings` and `/api/friction`, or name it (`/recommend BAT`, `/task
 BAT`). Parking doesn't stop work: a request queued for it is still built, and its repo and services
 are still read (the Integrations and Forge pages show them). Its approvals always show, in the brief
 and on the Reports page too: the ones waiting for your answer, and what APEX did on its own (L4) with
@@ -413,6 +413,7 @@ idea - Log an idea: /idea title | description
 build - Ideas, or a build spec for one: /build, or /build ref
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
+friction - What keeps getting in the way: /friction, or /friction KEY text to log something
 costs - Costs and income, last 30 days
 forge - Queue a Forge change request: /forge KEY request, /forge status, /forge cancel KEY-n, or /forge hide KEY-n
 approvals - What is waiting for your yes or no
@@ -467,6 +468,38 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
   whose idea was deleted or moved on meanwhile. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
   pipeline in Stage 6.
+
+### /friction: Oracle's friction log
+
+What keeps getting in the way, in every project, in one list (`src/friction.py`, `GET
+/api/friction`, the Friction log on the Findings page). It holds four kinds of thing: what hurts
+users (`pain`), bugs, what annoys you (`annoyance`), and what keeps people from using something
+(`adoption`). They come from
+
+- what you log: `/friction APX deploys take too long`, or the line on the Findings page. Start the
+  text with `bug:`, `user:` or `adoption:` for another kind than annoyance. Said again in similar
+  words, it counts for the same item, and from the third time it is high; another number or letter
+  (stage 3, stage 4) makes it another item. Only words are compared, so Austin says which item it
+  counted for and gives the line that takes it out again, as an item of its own (`/friction ref
+  split`, with nothing after it for the last one). `/friction ref again` counts a report once more
+  however you word it;
+- errors that repeat on the event bus (3 times or more: a scheduled job, Forge, Scout, voice
+  memos), types of approval request you turn down or correct (twice or more; not the ones you asked
+  for yourself and then turned down), and machine alerts that keep starting (3 times or more), each
+  in the last 30 days;
+- open findings about bugs, slow pages and visitors who stop short (Sentry, Plausible, PostHog),
+  and the open known issues in each project's documents.
+
+`/friction` lists it, worst first; `/friction KEY` is one project's. `/friction ref fixed` closes
+an item. It comes back if you say it again, or, for what APEX counts by itself, once it repeats as
+often again after that. `ignored` keeps what APEX counts away for good; one of your own reports
+still comes back if you say it again. `open` takes either back. A finding or a known issue is
+closed where it lives (`/recommend`, or `docs/known-issues.md`). A parked project's items are left out unless you ask for that project.
+
+There is no table for it and no setting: a report is a note on the project with the tag
+`friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public
+for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
+recommendation engine is meant to start from this list (`friction_log()`).
 
 ## Approvals
 
