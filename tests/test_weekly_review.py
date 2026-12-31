@@ -214,6 +214,14 @@ def test_marks_are_taken_off_but_names_in_code_stay_whole():
     assert wrong == [] and kept.text == "APX dropped **options and _last_ from run_job"
 
 
+def test_a_plain_word_in_code_marks_is_still_a_claim():
+    facts = [(DONE, Fact("GGD: task done: Clean up the `is_fixed` flag", GGD)),
+             (OPEN, Fact("GGD: CI is failing on the default branch", GGD, True))]
+    material = Material(facts, [GGD])
+    assert 'says "is clean"' in material.sentence("GGD's CI is `clean` but still needs a look [1, 2]")[1][0]
+    assert material.sentence("GGD's CI still needs a look at `is_fixed` [1, 2]")[1] == []
+
+
 def test_a_line_of_nothing_but_numbers_is_left_out():
     words = MATERIAL.read("Headline: [1]\nThis week:\n- [1]\n- ** ** [2]\nNext week:\n- [3]")
     assert words.headline is None and words.points == words.plan == []
