@@ -28,10 +28,11 @@ QUEUE_MAXSIZE = 1000
 LISTEN_DSN = db_url.replace("postgresql+asyncpg://", "postgresql://")
 
 async def _read_event_json(event_id: str) -> str | None:
-    # Not anyio's own timeout: that cancels again and again, also while the pool closes the
-    # connection, which now and then left its place in the pool taken for good
-    async with asyncio.timeout(DB_TIMEOUT_SECONDS), AsyncSessionLocal() as session:
-        event = await session.get(Event, uuid.UUID(event_id))
+    async with AsyncSessionLocal() as session:
+        # Only the query: a close that is cut off now and then left its connection's place in the
+        # pool taken for good. So not anyio's timeout either, which cancels again and again
+        async with asyncio.timeout(DB_TIMEOUT_SECONDS):
+            event = await session.get(Event, uuid.UUID(event_id))
     if event is None:
         return None
     return EventResponse.model_validate(event).model_dump_json()

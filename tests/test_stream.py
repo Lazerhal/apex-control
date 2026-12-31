@@ -260,6 +260,22 @@ async def test_a_close_that_hangs_does_not_hold_the_stream(monkeypatch):
     assert await wait_until(lambda: not stream_module._loads)
 
 
+async def test_a_slow_close_does_not_lose_an_event_already_read(monkeypatch):
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def get(self, *_):
+            return None
+
+        async def __aexit__(self, *_):
+            await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(stream_module, "AsyncSessionLocal", Session)
+    monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.1)
+    assert await stream_module._load_event_json(str(uuid.uuid4())) is None
+
+
 # ── Bounded queue ─────────────────────────────────────────────────
 
 async def test_burst_within_the_limit_is_delivered(server, auth, db):
