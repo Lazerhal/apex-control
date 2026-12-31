@@ -197,6 +197,7 @@ export function ago(value: string | null, now: number = Date.now()): string {
 
 // ── Oracle's weekly review (StoredReview in src/weekly_review.py) ──
 
+// A sentence of the model's has the facts it is from; one that code wrote has none
 export type ReviewSentence = { text: string; facts: string[] };
 
 export type WeeklyReview = {
@@ -204,8 +205,8 @@ export type WeeklyReview = {
   written_at: string;
   since: string;
   until: string;
-  headline: string;
-  points: ReviewSentence[]; // the model's own; empty when there are none
+  headline: ReviewSentence;
+  points: ReviewSentence[]; // only ever the model's own
   plan: ReviewSentence[];
   numbers: { label: string; now: number; before: number | null; unit: 'count' | 'usd' }[];
   parts: { title: string; state: 'done' | 'open' | 'info'; lines: string[]; total: number }[];
@@ -232,7 +233,7 @@ export function numberText(value: number, unit: string): string {
 export function reviewSource(review: Pick<WeeklyReview, 'model' | 'note' | 'written_at'>, now?: number): string {
   const written = `Written ${ago(review.written_at, now)}`;
   return review.model
-    ? `${written} by the local model (${review.model}), which can be wrong. Under each of its sentences is what it is from.`
+    ? `${written} by the local model (${review.model}), which can be wrong: under each of its sentences is what it is from. A sentence with nothing under it is a plain fact.`
     : `${written}, in plain facts only.${review.note ? ` ${review.note}.` : ''}`;
 }
 

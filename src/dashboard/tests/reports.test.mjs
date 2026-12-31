@@ -88,7 +88,7 @@ describe('the weekly review', () => {
   });
 
   test('whose words it is in', () => {
-    assert.match(reports.reviewSource(review, now), /^Written 2 h ago by the local model \(qwen3:14b\), which can be wrong\./);
+    assert.match(reports.reviewSource(review, now), /^Written 2 h ago by the local model \(qwen3:14b\), which can be wrong: .* with nothing under it is a plain fact\.$/);
     assert.equal(reports.reviewSource({ ...review, model: null, note: 'The local model gave no answer: local timed out' }, now),
       'Written 2 h ago, in plain facts only. The local model gave no answer: local timed out.');
     assert.equal(reports.reviewSource({ ...review, model: null }, now), 'Written 2 h ago, in plain facts only.');

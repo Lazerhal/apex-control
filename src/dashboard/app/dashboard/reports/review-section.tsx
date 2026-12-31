@@ -13,14 +13,19 @@ import {
 const muted = { fontSize: '12px', color: 'var(--text-muted)' } as const;
 const title = { fontSize: '13px', fontWeight: '600', margin: '14px 0 4px' } as const;
 
-// A sentence, and under it the facts it is from
+// The facts a sentence is from, under it
+function From({ facts }: { facts: string[] }) {
+  return <>{facts.map((f, n) => <div key={n} style={{ ...muted, overflowWrap: 'anywhere' }}>{f}</div>)}</>;
+}
+
+// Sentences of one kind, each with its facts
 function Sentences({ items }: { items: ReviewSentence[] }) {
   return (
     <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px' }}>
       {items.map((s, n) => (
         <li key={n} style={{ margin: '4px 0', overflowWrap: 'anywhere' }}>
           {s.text}
-          {s.facts.map(f => <div key={f} style={muted}>{f}</div>)}
+          <From facts={s.facts} />
         </li>
       ))}
     </ul>
@@ -81,7 +86,8 @@ export default function ReviewSection({ refreshes }: { refreshes: number }) {
 
       {review && (
         <>
-          <p style={{ fontSize: '15px', margin: '10px 0 0', overflowWrap: 'anywhere' }}>{review.headline}</p>
+          <p style={{ fontSize: '15px', margin: '10px 0 0', overflowWrap: 'anywhere' }}>{review.headline.text}</p>
+          <From facts={review.headline.facts} />
           {review.points.length > 0 && <><h3 style={title}>That week</h3><Sentences items={review.points} /></>}
           {review.plan.length > 0 && <><h3 style={title}>The week after</h3><Sentences items={review.plan} /></>}
 

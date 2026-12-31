@@ -12,7 +12,7 @@ words: a headline, how the week went, and a plan for the next one. It can be wro
 each sentence before it is kept. A sentence names the facts it is from, and then
 - every name and number in it must be in those facts, and they must be about the project it names;
 - it gives no counts of its own: the numbers beside it are counted by code;
-- what it calls finished must come from something finished, and a plan from something still open.
+- it calls nothing finished when one of those facts is still open, and a plan needs an open one.
 An answer that fails is asked for once more, then the sentences that fail are left out. Without the
 model, or when nothing it says passes, the review still goes out, in plain facts.
 
@@ -65,14 +65,16 @@ MAX_EACH = 5        # of one kind of stuck thing, so that one kind doesn't hide 
 MAX_SENTENCE, MAX_POINTS, MAX_PLAN = 300, 5, 4
 # In Austin's message; the Reports page has all of them
 MESSAGE_LINES = 5
+UNREADABLE = 20     # stored reviews that may be passed over to find the ones asked for
 
 DONE, OPEN, INFO = "done", "open", "info"
 STUCK = "Stuck now"
+CI_FAILING = "CI is failing on the default branch"  # as project_health says it
 
 SYSTEM = """You are Oracle, the part of APEX that writes the weekly review for the owner of a few software \
 projects. You get a numbered list of facts: what was finished in the last seven days, and what is open now.
 Answer in exactly this form and write nothing else:
-Headline: one plain sentence of at most 20 words that says how the week went
+Headline: one plain sentence of at most 20 words on what mattered most this week [1, 4]
 This week:
 - what moved the most, in at most 30 words [1, 4]
 - what else moved, or what got stuck [7]
@@ -81,7 +83,8 @@ Next week:
 Rules:
 - Two to five lines under "This week" and one to four under "Next week", the most important first. Put \
 facts that belong together in one line, and leave out small things.
-- End each of these lines with the numbers of the facts it is from, in square brackets.
+- End the headline and each of these lines with the numbers of the facts it is from, in square brackets.
+- Never put something finished and something open in one line or in one headline.
 - Under "Next week" only what is under "Open now".
 - Say only what the facts say. Do not guess why, and never say that something works or went well.
 - Give no counts, amounts or percentages: the exact numbers stand beside your text.
@@ -95,7 +98,7 @@ exactly as it is written there too.
 
 class Sentence(BaseModel):
     text: str
-    facts: list[str] = []  # what a sentence of the model's is from; none for one of the code's
+    facts: list[str] = []
 
 
 class Number(BaseModel):
@@ -116,8 +119,9 @@ class Part(BaseModel):
 class WeeklyReview(BaseModel):
     since: AwareDatetime
     until: AwareDatetime
-    headline: str
-    points: list[Sentence]  # how the week went; empty when no model's words were good enough
+    # A sentence of the model's has the facts it is from; one that code wrote has none
+    headline: Sentence
+    points: list[Sentence]  # how the week went, only ever in the model's words
     plan: list[Sentence]    # next week
     numbers: list[Number]
     parts: list[Part]
@@ -209,14 +213,18 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
     for project in projects:
         found = {s.commit: (s.merged_at, s.label, s.headline)
                  for s in await summaries(db, project.id, report.since)}
-        if folder := folder_of_repo(project):
-            try:
+        read = not project.github_repo  # nothing is missing of a project that has no repo
+        try:
+            if folder := folder_of_repo(project):
                 for change in await changes(folder, project.primary_branch, report.since):
                     name = f"#{change.number}" if change.number else change.commit[:7]
                     found.setdefault(change.commit, (change.merged_at, name, change.title))
-            except (NoBranch, GitFailed, OSError) as e:
-                logger.warning("The merged changes of a project could not be read: %s", type(e).__name__)
-                unread.append(f"what was merged into {label(_ref(project))}")
+                read = True
+        except (NoBranch, GitFailed, OSError) as e:
+            logger.warning("The merged changes of a project could not be read: %s", type(e).__name__)
+            read = False
+        if not read:
+            unread.append(f"what was merged into {label(_ref(project))}")
         new = [(commit, *rest) for commit, rest in found.items()
                if commit not in seen and rest[0] <= report.until]
         seen |= found.keys()  # two projects may share a repo
@@ -230,7 +238,7 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
 
 async def stuck(db: AsyncSession, report: ReportResponse) -> Section | None:
     now, s = report.until, report.stuck
-    facts = [fact("CI is failing on the default branch", p) for p in s.ci_failing[:MAX_EACH]]
+    facts = [fact(CI_FAILING, p) for p in s.ci_failing]  # all: attention() counts on it
     if s.approvals_pending:
         facts.append(fact(f"{plural(s.approvals_pending, 'approval request')} "
                           f"{'waits' if s.approvals_pending == 1 else 'wait'} for your answer"))
@@ -247,11 +255,15 @@ async def stuck(db: AsyncSession, report: ReportResponse) -> Section | None:
 
 
 async def attention(db: AsyncSession, report: ReportResponse) -> Section | None:
-    """Projects whose health is "attention", but for those that Stuck now already names for it."""
+    """Projects whose health is "attention", with the reasons that Stuck now doesn't already give."""
     failing = {p.id for p in report.stuck.ci_failing}
-    facts = [fact(f"needs attention: {', '.join(health.reasons)}", health.project)
-             for health in report.projects
-             if health.health == "attention" and health.project.id not in failing]
+    facts = []
+    for health in report.projects:
+        ci = health.project.id in failing
+        reasons = [r for r in health.reasons if not (ci and r == CI_FAILING)]
+        if health.health == "attention" and reasons:
+            facts.append(fact(f"{'also to look at' if ci else 'needs attention'}: {', '.join(reasons)}",
+                              health.project))
     return Section("Projects that need attention", OPEN, facts[:MAX_LINES], len(facts),
                    f"{plural(len(facts), 'project')} to look at")
 
@@ -311,7 +323,9 @@ async def gather(sources: tuple[Source, ...] | None = None) -> Week:
     week = Week(report.since, report.until, [h.project for h in report.projects] + report.parked)
     week.numbers = [
         number("Tasks done", "tasks_done"), number("Tasks added", "tasks_added"),
-        number("Forge requests merged", "changes_merged"),
+        # The report's count, so that it is the one the headline gives
+        Number(label="Forge requests merged", now=report.shipped.forge_merged_count,
+               before=sum(p.changes_merged for p in before.projects)),
         number("Forge requests failed", "changes_failed"), number("New findings", "findings_new"),
         Number(label="Ideas logged", now=now.ideas_logged, before=before.ideas_logged),
         Number(label="Model spend", now=round(now.model_cost_usd, 2),
@@ -345,11 +359,13 @@ COUNT_WORDS = re.compile(
     r"|doubled?|tripled?|percent)\b", re.IGNORECASE)
 FINISHED = re.compile(r"\b(?:finished|completed?|shipped|merged|fixed|done|released|launched|deployed"
                       r"|resolved|closed|delivered|solved)\b", re.IGNORECASE)
+# In front of such a word in a plan: "get it merged" and "once it is done" claim nothing
+AIM = re.compile(r"\b(?:get|gets|getting|be|once|until|before|after|when|if)\b", re.IGNORECASE)
 
 
 @dataclass
 class Words:
-    headline: str | None = None
+    headline: Sentence | None = None
     points: list[Sentence] = field(default_factory=list)
     plan: list[Sentence] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
@@ -392,8 +408,8 @@ class Material:
 
     def wrong_with(self, sentence: str, cited: list[tuple[str, Fact]], limit: int,
                    planned: bool = False) -> list[str]:
-        """Why a sentence can't be kept, in words the model can use to do better. planned: "get it
-        merged" is a plan then, not a claim that it was."""
+        """Why a sentence can't be kept, in words the model can use to do better. planned: it is
+        about next week."""
         short = f'"{sentence[:60]}"'
         if len(sentence) > limit:
             return [f"too long, at most {limit} characters: {short}"]
@@ -411,12 +427,19 @@ class Material:
         for project in self.named(sentence):
             if project.id not in about and not any(project in self.named(text) for text in texts):
                 return [f"{short} names {label(project)}, but its facts are not about that project"]
-        if not planned and not any(state == DONE for state, _ in cited):
-            if claimed := [word for word in FINISHED.findall(sentence) if not known.has(word)]:
-                return [f'{short} says "{claimed[0]}", but nothing it is from is finished']
+        # Something open is behind it, so nothing in it may be called finished: which half of the
+        # sentence is about which fact can't be told. A word of the open fact's own is no claim
+        if waiting := [found.text for state, found in cited if state == OPEN]:
+            title_words = Known.of(*waiting)
+            for word in FINISHED.finditer(sentence):
+                if title_words.has(word[0]) or planned and AIM.search(sentence[:word.start()]):
+                    continue
+                return [f'{short} says "{word[0]}", but it is also from something still open: what is '
+                        "finished and what is open belong in separate lines"]
         return []
 
-    def sentence(self, line: str, planned: bool) -> tuple[Sentence | None, list[str]]:
+    def sentence(self, line: str, planned: bool = False,
+                 limit: int = MAX_SENTENCE) -> tuple[Sentence | None, list[str]]:
         """A line of the answer as it is kept, or why it can't be."""
         cites = CITED.findall(line)
         text = CITED.sub("", line)
@@ -430,7 +453,7 @@ class Material:
         cited = [self.facts[n - 1] for n in numbers]
         if planned and not any(state == OPEN for state, _ in cited):
             return None, [f'"{text[:60]}" is under "Next week" but nothing it is from is open']
-        if wrong := self.wrong_with(text, cited, MAX_SENTENCE, planned):
+        if wrong := self.wrong_with(text, cited, limit, planned):
             return None, wrong
         return Sentence(text=shown(text), facts=[found.text for _, found in cited]), []
 
@@ -439,11 +462,8 @@ class Material:
         for line in answer.splitlines():
             if found := HEADLINE.match(line):
                 if words.headline is None and not raw[False] and not raw[True]:
-                    headline = CITED.sub("", found[1]).strip()
-                    if wrong := self.wrong_with(headline, self.facts, MAX_HEADLINE):
-                        words.problems += [f"the headline: {problem}" for problem in wrong]
-                    else:
-                        words.headline = shown(headline)
+                    words.headline, wrong = self.sentence(found[1], limit=MAX_HEADLINE)
+                    words.problems += [f"the headline: {problem}" for problem in wrong]
             elif found := TITLE.fullmatch(line):
                 planned = found[1].lower() == "next"
             elif found := BULLET.match(line):
@@ -498,10 +518,12 @@ async def in_words(model, material: Material) -> Words:
 
 # ── The review ────────────────────────────────────────────────────
 
-def plain_headline(week: Week) -> str:
-    finished = [section.said for section in week.of(DONE)]
-    waiting = [section.said for section in week.of(OPEN) if section.said]
-    return f"{', '.join(finished) or 'Nothing was finished'}; {', '.join(waiting) or 'nothing is stuck'}."
+def plain_headline(week: Week) -> Sentence:
+    finished = ", ".join(section.said for section in week.of(DONE))
+    waiting = ", ".join(section.said for section in week.of(OPEN) if section.said)
+    # None found is not none there is, when something could not be read
+    unsure = ", as far as APEX could read" if week.unread and not (finished and waiting) else ""
+    return Sentence(text=f"{finished or 'Nothing was finished'}; {waiting or 'nothing is stuck'}{unsure}.")
 
 
 def plain_plan(week: Week) -> list[Sentence]:
@@ -539,7 +561,7 @@ def message(review: WeeklyReview) -> str:
     zone = ZoneInfo(get_settings().apex_timezone)
     since, until = review.since.astimezone(zone), review.until.astimezone(zone)
     lines = [f"📋 Oracle's weekly review, {since:%b} {since.day} – {until:%b} {until.day}", "",
-             review.headline]
+             review.headline.text]
 
     def listed(title: str, found: list[str], total: int | None = None) -> None:
         if found:
@@ -560,19 +582,29 @@ def message(review: WeeklyReview) -> str:
         + ("" if n.before is None else f" ({_amount(n.before, n.unit)})") for n in review.numbers)]
     if review.unread:
         lines += ["", f"Could not be read, so it is missing here: {', '.join(review.unread)}"]
-    lines += ["", f"In the words of the local model ({review.model}), which can be wrong. The facts are on "
-                  "the Reports page." if review.model else f"Only plain facts this time. {review.note}."]
+    if review.model:
+        plain = [name for name, sentences in (("the headline", [review.headline]),
+                                              ("next week's plan", review.plan))
+                 if any(not sentence.facts for sentence in sentences)]
+        lines += ["", f"In the words of the local model ({review.model}), which can be wrong"
+                  + (f", but for {' and '.join(plain)}: plain facts" if plain else "")
+                  + ". The facts are on the Reports page."]
+    else:
+        lines += ["", f"Only plain facts this time. {review.note}."]
     return "\n".join(lines)
 
 
 async def reviews(db: AsyncSession, limit: int) -> list[StoredReview]:
     """Those there are, the newest first."""
-    found = []
+    found: list[StoredReview] = []
     for event in await db.scalars(select(Event).where(Event.kind == KIND, Event.source == SOURCE)
-                                  .order_by(Event.seq.desc()).limit(limit)):
+                                  .order_by(Event.seq.desc()).limit(limit + UNREADABLE)):
+        if len(found) == limit:
+            break
         try:
             review = WeeklyReview.model_validate(event.payload)
         except ValidationError:  # POST /api/events takes any payload
+            logger.warning("The weekly review of event %s can't be read", event.id)
             continue
         found.append(StoredReview(**review.model_dump(), id=event.id, written_at=event.created_at,
                                   message=message(review)))

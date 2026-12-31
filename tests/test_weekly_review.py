@@ -35,7 +35,7 @@ FACTS = [
 ]
 MATERIAL = Material(FACTS, [APX, GGD, NOKEY])
 
-GOOD = """Headline: The checkout and the newsletter moved, while GGD's CI is failing
+GOOD = """Headline: APX got its checkout and GGD its newsletter form [1, 2]
 This week:
 - APX has its checkout button fixed [1]
 - GGD has the newsletter form in the footer since #23 [2]
@@ -65,7 +65,8 @@ class FakeModel:
 def test_a_good_answer_is_kept_whole():
     words = MATERIAL.read(GOOD)
     assert words.problems == []
-    assert words.headline == "The checkout and the newsletter moved, while GGD's CI is failing"
+    assert words.headline.text == "APX got its checkout and GGD its newsletter form"
+    assert words.headline.facts == [FACTS[0][1].text, FACTS[1][1].text]
     assert [(p.text, p.facts) for p in words.points] == [
         ("APX has its checkout button fixed", [FACTS[0][1].text]),
         ("GGD has the newsletter form in the footer since #23", [FACTS[1][1].text])]
@@ -86,52 +87,65 @@ def test_a_good_answer_is_kept_whole():
     # A true sentence about the wrong project, by its key and by its name
     ("GGD has its checkout button fixed [1]", "names GGD, but its facts are not about that project"),
     ("Gear Game has its checkout button fixed [1]", "names GGD, but its facts"),
-    # Something open is called finished
-    ("GGD's CI is fixed [3]", 'says "fixed", but nothing it is from is finished'),
+    # Something open is called finished, also with something finished beside it
+    ("GGD's CI is fixed [3]", 'says "fixed", but it is also from something still open'),
     ("The approval requests are done [5]", 'says "done"'),
+    ("GGD shipped its CI [2, 3]", 'says "shipped"'),
     ("APX has news at https://example.com [1]", "there may be no links"),
     ("APX " + "very " * 80 + "[1]", "too long"),
 ])
 def test_a_sentence_the_facts_do_not_bear_out_is_left_out(line, problem):
-    words = MATERIAL.read(f"Headline: A week\nThis week:\n- {line}\nNext week:\n- Look at GGD's CI [3]")
-    assert words.points == [] and problem in words.problems[0]
+    words = MATERIAL.read(f"Headline: {line}\nThis week:\n- {line}\nNext week:\n- Look at GGD's CI [3]")
+    assert words.points == [] and problem in words.problems[1]
+    assert words.headline is None and f"the headline: {words.problems[1]}" == words.problems[0] \
+        or problem == "too long"
     assert len(words.plan) == 1, "the others are kept"
 
 
 def test_a_plan_is_made_of_what_is_still_open():
-    words = MATERIAL.read("Headline: A week\nThis week:\n- The checkout button of APX is fixed [1]\n"
+    words = MATERIAL.read("Headline: A week [1]\nThis week:\n- The checkout button of APX is fixed [1]\n"
                           "Next week:\n- Fix the checkout button of APX [1]\n"
-                          "- Get GGD's CI fixed, now that the footer is done [2, 3]")
-    # "Fixed" in a plan is no claim
+                          "- Get GGD's CI fixed, now that the footer is done [2, 3]\n"
+                          "- GGD's CI was fixed [3]\n- GGD fixed its CI [2, 3]")
+    # "Get it fixed" claims nothing; "was fixed" does
     assert [p.text for p in words.plan] == ["Get GGD's CI fixed, now that the footer is done"]
     assert "nothing it is from is open" in words.problems[0]
+    assert ['says "fixed"' in problem for problem in words.problems[1:]] == [True, True]
+
+
+def test_an_open_facts_own_words_claim_nothing():
+    facts = [(OPEN, Fact("APX: high task to do: Say when a build is done", APX))]
+    words = Material(facts, [APX]).read(
+        "Headline: APX should say when a build is done [1]\nThis week:\n- Nothing is merged [1]")
+    assert words.headline and "merged" in words.problems[0]
 
 
 def test_the_longest_project_name_counts():
     # "APEX Control" is not the project that is called "APEX"
     assert MATERIAL.named("APEX Control and GGD moved") == [APX, GGD]
     assert MATERIAL.named("APEX moved, not APXS") == [NOKEY]
-    assert MATERIAL.read("Headline: x\nThis week:\n- APEX Control has its checkout button fixed [1]\n"
+    assert MATERIAL.read("Headline: A week [1]\nThis week:\n- APEX Control has its checkout button fixed [1]\n"
                          "Next week:\n- Look at GGD's CI [3]").problems == []
 
 
-def test_a_headline_is_held_against_every_fact():
-    def problems(headline, facts=FACTS):
-        return Material(facts, [APX, GGD, NOKEY]).read(f"Headline: {headline}").problems[0]
-    assert problems("The `cart.ts` week").startswith("the headline: not in the facts")
-    assert "names APEX" in problems("APEX had a good week")
-    assert "nothing it is from is finished" in problems("Everything is done", FACTS[2:])
+def test_a_headline_names_its_facts_too():
+    def problem(headline):
+        return MATERIAL.read(f"Headline: {headline}").problems[0]
+    assert problem("A good week").startswith("the headline: no fact numbers")
+    # Another finished thing doesn't make this one finished
+    assert 'says "shipped"' in problem("GGD shipped its CI [2, 3]")
+    assert "names APEX" in problem("APEX had a good week [1]")
     assert "no line that starts with" in MATERIAL.read("What a week").problems[0]
 
 
-@pytest.mark.parametrize("title", ["This week:", "**This week:**", "## This week", "this week"])
-def test_the_ways_a_model_writes_its_titles_and_numbers(title):
-    words = MATERIAL.read(f"**Headline:** A week [1]\n{title}\n1. APX has its checkout button fixed (1)\n"
-                          f"* GGD has the form [facts 2 and 3].\n{title.replace('his', 'ext').replace('T', 'N')}\n"
-                          "- Look at GGD's CI [3]" if title.startswith(("T", "*", "#")) else
-                          "Headline: A week\nthis week\n- APX has its checkout button fixed [1]\n"
-                          "- GGD has the form [2]\nnext week\n- Look at GGD's CI [3]")
-    assert words.headline == "A week" and len(words.points) == 2 and len(words.plan) == 1
+@pytest.mark.parametrize("this, following", [
+    ("This week:", "Next week:"), ("**This week:**", "**Next week:**"), ("## This week", "## Next week"),
+    ("this week", "next week")])
+def test_the_ways_a_model_writes_its_titles_and_numbers(this, following):
+    words = MATERIAL.read(f"**Headline:** A week [1]\n{this}\n1. APX has its checkout button fixed (1)\n"
+                          f"* GGD has the form [facts 2 and 3].\n{following}\n- Look at GGD's CI [3]")
+    assert words.problems == [] and words.headline.text == "A week"
+    assert len(words.points) == 2 and len(words.plan) == 1
 
 
 def test_cited_numbers():
@@ -142,10 +156,10 @@ def test_cited_numbers():
 
 def test_a_week_with_nothing_open_needs_no_plan():
     words = Material(FACTS[:2], [APX, GGD]).read(
-        "Headline: A week\nThis week:\n- APX has its checkout button fixed [1]\nNext week:\n- Nothing")
+        "Headline: A week [1]\nThis week:\n- APX has its checkout button fixed [1]\nNext week:\n- Nothing")
     assert len(words.points) == 1 and "no fact numbers" in words.problems[0]
     assert Material(FACTS[:2], [APX, GGD]).read(
-        "Headline: A week\nThis week:\n- APX has its checkout button fixed [1]").problems == []
+        "Headline: A week [1]\nThis week:\n- APX has its checkout button fixed [1]").problems == []
 
 
 # ── The facts ─────────────────────────────────────────────────────
@@ -215,8 +229,9 @@ async def test_the_facts_of_a_week(client, db, apx, checkout):
     assert found["Stuck now"] == [
         "APX: CI is failing on the default branch", "1 approval request waits for your answer",
         "GGD: Forge request GGD-2 failed: make it better", "GGD: blocked task: Waiting on a key"]
-    # APX needs attention for its CI, which is said already
+    # That APX's CI is failing is said already
     assert found["Projects that need attention"] == [
+        "APX: also to look at: its spec is 0% complete",
         "GGD: needs attention: 1 critical finding open, 1 critical task open, 1 task blocked, "
         "2 high findings open"]
     assert found["New serious findings"] == ["GGD: new critical finding: Out of money",
@@ -226,8 +241,8 @@ async def test_the_facts_of_a_week(client, db, apx, checkout):
     numbers = {n.label: (n.now, n.before) for n in week.numbers}
     assert numbers["Tasks done"] == (1, 1) and numbers["Forge requests merged"] == (1, 0)
     assert numbers["Model spend"] == (0, 0)
-    assert plain_headline(week) == (
-        "1 task done, 1 Forge request merged, 2 changes merged; 4 things stuck, 1 project to look at, "
+    assert plain_headline(week).text == (
+        "1 task done, 1 Forge request merged, 2 changes merged; 4 things stuck, 2 projects to look at, "
         "2 new serious findings.")
 
 
@@ -295,16 +310,49 @@ async def test_a_source_that_fails_costs_only_its_own_part(client, db, apx, chec
                               "Decisions": ["APX: decided: Keep Grok"]}
 
 
-async def test_a_checkout_that_cannot_be_read_is_named(client, db, apx, checkout):
-    await db.execute("update projects set primary_branch = 'nope'")
+@pytest.mark.parametrize("trouble", ["branch", "folder", "closed"])
+async def test_a_checkout_that_cannot_be_read_is_named(client, db, apx, checkout, tmp_path, monkeypatch, trouble):
+    other = Repo(tmp_path / "other")
+    other.commit("Still here")
+    await client.post("/api/projects", json={"name": "Other", "type": "saas", "key": "OTH",
+                                             "local_path": str(other.path)})
+    # Nothing is missing of a project without a repo
+    await client.post("/api/projects", json={"name": "A plan", "type": "saas", "key": "PLN"})
+    if trouble == "branch":
+        await db.execute("update projects set primary_branch = 'nope' where key = 'APX'")
+    elif trouble == "folder":
+        await db.execute("update projects set local_path = '/nowhere' where key = 'APX'")
+    else:
+        real = weekly_review.folder_of_repo
+
+        def folder_of_repo(project):
+            if project.key == "APX":
+                raise PermissionError
+            return real(project)
+        monkeypatch.setattr(weekly_review, "folder_of_repo", folder_of_repo)
     week = await gather()
-    assert week.unread == ["some projects' open pull requests", "what was merged into APX"] \
-        or set(week.unread) == {"some projects' open pull requests", "what was merged into APX"}
+    assert sorted(week.unread) == ["some projects' open pull requests", "what was merged into APX"]
+    assert "Still here" in sections(week)["Changes merged"][0]
+
+
+async def test_nothing_found_is_not_nothing_there(client, apx):
+    week = await gather()
+    assert week.unread and week.sections == []
+    assert plain_headline(week).text == (
+        "Nothing was finished; nothing is stuck, as far as APEX could read.")
+
+
+def test_failing_ci_is_worded_as_on_the_reports_page():
+    from src.api.routers.reports import project_health
+    fine = {"stage": "live", "completeness": 100, "doc_sync": None, "freshness_warning": False,
+            "critical_tasks": 0, "blocked_tasks": 0, "critical_findings": 0, "high_findings": 0,
+            "github": None, "last_commit_at": None, "cost_flag": "", "now": datetime.now(timezone.utc)}
+    assert project_health(ci="failure", **fine) == ("attention", [weekly_review.CI_FAILING])
 
 
 # ── The review ────────────────────────────────────────────────────
 
-WORDS = """Headline: The checkout shipped
+WORDS = """Headline: The checkout shipped [1]
 This week:
 - APX has its checkout [1]
 Next week:
@@ -324,7 +372,7 @@ async def test_the_models_words_are_kept_with_their_facts(small_week):
     (question,) = model.asked
     assert "1. APX: task done: Ship the checkout" in question
     assert "Open now:\n2. APX: high task to do: Write the runbook" in question
-    assert (review.headline, review.model, review.note) == ("The checkout shipped", "qwen3:14b", None)
+    assert (review.headline.text, review.model, review.note) ==("The checkout shipped", "qwen3:14b", None)
     assert review.points[0].facts == ["APX: task done: Ship the checkout"]
     assert review.plan[0].text == "Write the runbook in APX"
     assert review.until - review.since == timedelta(days=7)
@@ -336,7 +384,7 @@ async def test_a_bad_answer_is_asked_for_once_more(small_week):
     review = await write(model)
     assert "Your last answer had these problems" in model.asked[1]
     assert "- there is no fact 7" in model.asked[1]
-    assert review.headline == "The checkout shipped" and len(review.points) == 1
+    assert review.headline.text =="The checkout shipped" and len(review.points) == 1
 
 
 async def test_the_best_of_two_answers_is_kept(small_week):
@@ -350,6 +398,9 @@ async def test_the_best_of_two_answers_is_kept(small_week):
 async def test_the_first_answer_stands_when_the_second_fails(small_week):
     review = await write(FakeModel(WORDS.replace("[1]", ""), llm.ProviderError("local timed out")))
     assert review.model and review.points == [] and review.plan[0].text == "Write the runbook in APX"
+    # What code wrote is not passed off as the model's
+    assert review.headline.facts == []
+    assert "which can be wrong, but for the headline: plain facts." in weekly_review.message(review)
 
 
 @pytest.mark.parametrize("answers, note", [
@@ -359,7 +410,7 @@ async def test_the_first_answer_stands_when_the_second_fails(small_week):
 async def test_without_the_model_the_review_is_plain_facts(small_week, answers, note):
     review = await write(FakeModel(*answers))
     assert (review.model, review.note, review.points) == (None, note, [])
-    assert review.headline == "1 task done; nothing is stuck."
+    assert review.headline.text =="1 task done; nothing is stuck."
     assert [(p.text, p.facts) for p in review.plan] == [("APX: high task to do: Write the runbook", [])]
     text = weekly_review.message(review)
     assert "Tasks done:\n- APX: task done: Ship the checkout" in text
@@ -368,7 +419,7 @@ async def test_without_the_model_the_review_is_plain_facts(small_week, answers, 
 
 async def test_an_empty_week_asks_no_model(client):
     review = await write(FakeModel())
-    assert review.headline == "Nothing was finished; nothing is stuck."
+    assert review.headline.text =="Nothing was finished; nothing is stuck."
     assert review.plan == [] and review.note == "There was nothing to write about"
 
 
@@ -430,7 +481,9 @@ async def test_the_newest_review_comes_first_and_others_payloads_are_skipped(cli
     await weekly_review.run_job()
     await emit(weekly_review.KIND, "oracle", module="oracle", payload={"headline": "not one"})
     found = (await client.get("/api/weekly/reviews", params={"limit": 5})).json()
-    assert [r["headline"] for r in found] == ["Again", "The checkout shipped"]
+    assert [r["headline"]["text"] for r in found] == ["Again", "The checkout shipped"]
+    # Also when only the newest is asked for, as Austin does
+    assert (await client.get("/api/weekly/reviews")).json()[0]["headline"]["text"] == "Again"
     assert (await client.get("/api/weekly/reviews", params={"limit": 0})).status_code == 422
     assert (await client.get("/api/weekly/reviews", params={"limit": 53})).status_code == 422
 
@@ -493,7 +546,7 @@ async def test_by_hand(client, small_week, sent, model, capsys):
 def test_an_old_payload_can_still_be_read():
     """What the first version stores: a field added later needs a default."""
     weekly_review.WeeklyReview.model_validate(json.loads("""{
-        "since": "2026-12-28T13:15:00Z", "until": "2027-01-04T13:15:00Z", "headline": "x",
+        "since": "2026-12-28T13:15:00Z", "until": "2027-01-04T13:15:00Z", "headline": {"text": "x"},
         "points": [], "plan": [], "numbers": [{"label": "Tasks done", "now": 1, "before": null}],
         "parts": [{"title": "Tasks done", "state": "done", "lines": ["x"], "total": 1}],
         "model": null}"""))

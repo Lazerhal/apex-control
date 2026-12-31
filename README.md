@@ -151,7 +151,7 @@ to say which facts each sentence is from, and a sentence is only kept when
 
 - every name and number in it is in those facts, and they are about the project it names;
 - it gives no counts of its own;
-- what it calls finished comes from something finished, and a plan from something still open.
+- it calls nothing finished when one of its facts is still open, and a plan has something open behind it.
 
 An answer that fails is asked for once more, then the sentences that fail are left out. That stops made-up
 names, numbers and results, not every wrong reading, so the page shows under each sentence what it is
