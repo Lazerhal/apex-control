@@ -288,7 +288,8 @@ picture shows and which words are in it. What you write under it decides what is
 
 Nothing is booked from a receipt: Ledger has no place for a single purchase yet. Austin offers to
 keep it as a project's note: send the project's key, look at the note it shows, then type `yes`.
-Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken
+Pictures are read one at a time. In an album, what you write under it counts for every picture, and a
+receipt is only read: send it on its own to keep it. Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken
 as a yes.
 
 The picture is read on this PC by `qwen3-vl:8b-instruct` in Ollama (`vision` in LiteLLM,

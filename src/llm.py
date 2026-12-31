@@ -45,7 +45,7 @@ class Model:
 MODELS = {
     "local": Model("local", "qwen3:14b", "1", on_this_pc=True, deadline=185, free=True),
     # Reads pictures (src/vision.py)
-    "vision": Model("local", "qwen3-vl:8b-instruct", "1", on_this_pc=True, deadline=125, free=True,
+    "vision": Model("local", "qwen3-vl:8b-instruct", "1", on_this_pc=True, deadline=185, free=True,
                     sees=True),
     "nemotron": Model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", "1.5", on_this_pc=False,
                       deadline=125, free=True),
@@ -65,11 +65,17 @@ class GpuBusyError(ProviderError):
     asked."""
 
 
-def _clean(answer) -> str:
+def _clean(answer, shaped: bool = False) -> str:
+    """The answer without the model's thinking. shaped: it follows a schema, so only thinking before
+    it is taken out: a <think> further on is a word in the answer (read from a picture, say)."""
     if not isinstance(answer, str):
         raise ProviderError("the reply held no answer")
-    # Thinking cut off by the token limit has no closing tag: none of it is answer
-    answer = _THINKING.sub("", answer).split("<think>", 1)[0].strip()
+    if shaped:
+        thinking = _THINKING.match(answer.lstrip())
+        answer = answer.lstrip()[thinking.end() if thinking else 0:].strip()
+    else:
+        # Thinking cut off by the token limit has no closing tag: none of it is answer
+        answer = _THINKING.sub("", answer).split("<think>", 1)[0].strip()
     if not answer:
         raise ProviderError("the answer was empty")
     return answer
@@ -205,4 +211,4 @@ class RoutedModel:
             answer = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
             raise ProviderError("the reply held no answer") from None
-        return _clean(answer)
+        return _clean(answer, shaped=schema is not None)

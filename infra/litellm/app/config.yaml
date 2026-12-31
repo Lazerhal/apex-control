@@ -23,7 +23,7 @@ model_list:
       api_base: http://ollama.internal:11434
       num_ctx: 16384  # room for the largest picture src/vision.py takes (MAX_PIXELS) and the answer
       keep_alive: 5m  # rarely used: the card is given back sooner than after local
-      timeout: 120
+      timeout: 180  # the first load of the day alone can take 80 seconds (infra/ollama/README.md)
     model_info:
       input_cost_per_token: 0
       output_cost_per_token: 0

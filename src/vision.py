@@ -198,7 +198,7 @@ RECEIPT_SCHEMA = _object(
     subtotal=_TEXT, tax=_TEXT, tip=_TEXT, total=_TEXT)
 
 # A caption that says the picture is a receipt, rather than asking something about it
-_SAYS_RECEIPT = re.compile(r"(?:(?:this|here)(?:'s| is)\s+)?(?:(?:a|an|the|my)\s+)?"
+_SAYS_RECEIPT = re.compile(r"(?:(?:this|here)(?:['’]s| is)\s+)?(?:(?:a|an|the|my)\s+)?"
                            r"(?:receipt|invoice)\s*[.!:]?", re.IGNORECASE)
 
 
@@ -225,10 +225,12 @@ def _answer(text: str) -> dict:
 
 
 def money(value) -> Decimal | None:
-    """An amount as printed on a receipt: "$1,234.50", "12,50 €", "-3.00", "(3.00)"."""
+    """An amount as printed on a receipt: "$1,234.50", "12,50 €", "-3.00", "(3.00)", "Fr. 12.-"."""
     if not isinstance(value, str):
         return None
-    text = value.strip().replace("−", "-")  # a minus sign that is not a hyphen
+    text = re.sub("[\u2010-\u2015\u2212]", "-", value.strip())  # dashes and the real minus sign
+    text = re.sub(r"(?<=\d)[.,]-+(?=\D*$)", "", text)        # "12.-": no cents, not a minus
+    text = re.sub(r"[^\W\d_]+\.(?=\s*\d)", "", text)          # "Rs.50": the dot is not a decimal's
     negative = "-" in text or (text.startswith("(") and text.endswith(")"))
     text = re.sub(r"^[^\d.,]+|[^\d.,]+$", "", text)
     if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d*)?", text):
@@ -342,7 +344,8 @@ class Reader:
             try:
                 return replace(reading, receipt=await self._receipt(url))
             except VisionError as e:  # what the first look saw still helps
-                logger.info("A picture that looks like a receipt was not read as one (%s)", e)
+                why = f"It looks like a receipt, but its figures were not read. {e}"
+                return replace(reading, answer="\n\n".join(filter(None, (reading.answer, why))))
         if not reading.answer and not reading.text:
             raise VisionError("I couldn't make out anything in that picture")
         return reading
@@ -399,7 +402,8 @@ def described(reading: Reading) -> str:
     if receipt is None:
         return f"{reading.kind}: {reading.answer}" + (f"\n\n{reading.text}" if reading.text else "")
     rows = [("shop", receipt.shop), ("date", receipt.day), ("currency", receipt.currency),
-            *((item.name, item.amount) for item in receipt.items),
+            *((item.name or "item", "not read" if item.amount is None else item.amount)
+              for item in receipt.items),
             ("subtotal", receipt.subtotal), ("tax", receipt.tax), ("tip", receipt.tip),
             ("total", receipt.total), *(("check", problem) for problem in receipt.problems)]
     return "\n".join(f"{name}: {value}" for name, value in rows if value not in (None, ""))

@@ -108,6 +108,8 @@ def test_austin_waits_for_the_whole_answer():
     ("12.50", "12.50"), ("$1,234.50", "1234.50"), ("1,234", "1234"), ("12,50 €", "12.50"),
     ("1.234,50", "1234.50"), ("-3.00", "-3"), ("−3.00", "-3"), ("$-3.00", "-3"), ("(3.00)", "-3"),
     ("3.00-", "-3"), ("USD 7", "7"), (".50", "0.50"), ("0.00", "0"),
+    ("–3.00", "-3"), ("— 3.00", "-3"), ("Rs.50", "50"), ("Fr. 12.-", "12"), ("12,--", "12"),
+    ("-Rs. 1,250.00", "-1250"), ("$.75", "0.75"),
     ("", None), ("free", None), ("1.234", None), ("12.50 18.00", None), ("1,23,4", None),
     ("99999999999.00", None), ("10000001", None), ("٣.٠٠", None), (12.5, None), (None, None),
 ])
@@ -198,7 +200,7 @@ async def test_a_question_about_a_picture():
 
 
 @pytest.mark.parametrize("caption", ["receipt", "Receipt.", "this is a receipt", "Here's the invoice",
-                                     "my receipt:"])
+                                     "Here’s the receipt", "my receipt:"])
 async def test_a_picture_sent_as_a_receipt(caption):
     r = reader(RECEIPT)
     assert (await r.read(jpeg(), caption)).receipt.total == Decimal("22.19")
@@ -209,9 +211,12 @@ async def test_a_receipt_is_recognised_without_a_word():
     r = reader({**LOOK, "kind": "receipt"}, RECEIPT)
     read = await r.read(jpeg())
     assert read.kind == "receipt" and read.receipt.shop == "Example Hardware"
-    # When it can't be read as one, what the first look saw is still there
-    read = await reader({**LOOK, "kind": "receipt"}, "{cut off").read(jpeg())
-    assert read.receipt is None and read.answer == LOOK["answer"]
+    # When it can't be read as one, what the first look saw is still there, with the reason
+    read = await reader({**LOOK, "kind": "receipt"},
+                        llm.GpuBusyError("no turn on the GPU")).read(jpeg())
+    assert read.receipt is None and read.answer == (
+        LOOK["answer"] + "\n\nIt looks like a receipt, but its figures were not read. The picture "
+        "could not be read: no turn on the GPU")
 
 
 async def test_a_question_that_names_a_receipt_is_a_question():
@@ -364,10 +369,11 @@ class FakePicture:
         return SimpleNamespace(download_as_bytearray=download)
 
 
-async def show(austin, picture, caption=None, as_file=False):  # noqa: F811
-    update, replies = message()
+async def show(austin, picture, caption=None, as_file=False, message_id=None,  # noqa: F811
+               album=None):
+    update, replies = message(message_id=message_id)
     msg = update.effective_message
-    msg.caption = caption
+    msg.caption, msg.media_group_id = caption, album
     msg.photo, msg.document = ((), picture) if as_file else ((picture,), None)
     await austin.bot.picture_message(update, context())
     return replies
@@ -467,8 +473,54 @@ async def test_a_typed_yes_is_not_held_up_by_a_picture(austin, client, answers):
     await asyncio.sleep(0.05)
     await say(austin, "yes")
     assert await tasks(client) == ["one"]
+    # And what is asked about while a picture is read still waits for its yes afterwards
+    await say(austin, "add a task to APX: two")
     release.set()
     assert "One test failed" in (await showing)[0]
+    await say(austin, "yes")
+    assert sorted(await tasks(client)) == ["one", "two"]
+
+
+async def test_a_receipt_does_not_take_the_place_of_a_newer_question(  # noqa: F811
+        austin, client, answers):
+    from tests.test_austin_plain import tasks
+    answers.answers = [RECEIPT]
+    await say(austin, "add a task to APX: one")
+    replies = await show(austin, FakePicture(), "receipt", message_id=1)
+    assert replies[0].startswith("Receipt: ") and replies[1] == austin.bot.KEEP_LATER
+    await say(austin, "yes")
+    assert await tasks(client) == ["one"] and await notes(client) == []
+
+
+async def test_a_command_while_a_receipt_is_read_does_not_undo_its_question(  # noqa: F811
+        austin, answers, monkeypatch):
+    answers.answers = [RECEIPT]
+    monkeypatch.setattr(austin.bot, "last_command_id", 500)  # sent after the picture
+    await show(austin, FakePicture(), "receipt", message_id=499)
+    assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
+
+
+async def test_an_album_shares_its_words_and_keeps_no_receipt(austin, answers):  # noqa: F811
+    answers.answers = [RECEIPT, RECEIPT, LOOK]
+    first = await show(austin, FakePicture(), "receipt", album="7")
+    second = await show(austin, FakePicture(), album="7")
+    assert first == second and first[1] == austin.bot.KEEP_ONE_AT_A_TIME
+    assert austin.bot.pending is None
+    # Another album has nothing written under it
+    await show(austin, FakePicture(), album="8")
+    assert "what it shows" in answers.asked[2][0]
+
+
+async def test_pictures_are_read_one_at_a_time(austin, monkeypatch):  # noqa: F811
+    order = []
+
+    async def read(message, picture, caption):
+        order.append(f"{caption} starts")
+        await asyncio.sleep(0.01)
+        order.append(f"{caption} ends")
+    monkeypatch.setattr(austin.bot, "read_picture", read)
+    await asyncio.gather(*(show(austin, FakePicture(), name) for name in "ab"))
+    assert order == ["a starts", "a ends", "b starts", "b ends"]
 
 
 def test_many_items_are_counted_not_listed():
@@ -526,10 +578,12 @@ def test_check_says_what_is_missing(monkeypatch, capsys):
 def test_read_prints_and_saves_nothing(monkeypatch, capsys, tmp_path):
     file = tmp_path / "receipt.jpg"
     file.write_bytes(jpeg())
-    monkeypatch.setattr(vision, "make_reader", lambda: reader({**RECEIPT, "total": "32.19"}))
+    monkeypatch.setattr(vision, "make_reader", lambda: reader({**RECEIPT, "total": "32.19", "items": [
+        {"name": "Drill bit", "amount": "smudge"}]}))
     assert vision.main(["read", str(file), "--receipt"]) == 0
     out = capsys.readouterr().out
     assert "shop: Example Hardware\n" in out and "total: 32.19\ncheck: the subtotal" in out
+    assert "Drill bit: not read\n" in out and "tip" not in out.split("check:")[0]
     monkeypatch.setattr(vision, "make_reader", lambda: reader(LOOK))
     assert vision.main(["read", str(file), "--ask", "what failed?"]) == 0
     assert capsys.readouterr().out == "screenshot: A build page. One test failed.\n\ntest_login FAILED\n"

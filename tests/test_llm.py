@@ -100,6 +100,16 @@ async def test_a_picture_only_goes_to_a_model_on_this_pc_that_can_see(db):
         assert llm.requests == []
 
 
+@pytest.mark.parametrize("content, answer", [
+    ('<think>a {b}</think>\n{"text": "x"}', '{"text": "x"}'),
+    # Words read from a picture, not the model's own thinking
+    ('{"text": "<think> on a screen"}', '{"text": "<think> on a screen"}'),
+    ('{"text": "<think>a</think>b"}', '{"text": "<think>a</think>b"}')])
+async def test_thinking_is_only_cut_before_a_shaped_answer(db, content, answer):
+    llm = model(httpx.Response(200, json={"choices": [{"message": {"content": content}}]}))
+    assert await ask(llm, schema={"type": "object"}) == answer
+
+
 @pytest.mark.parametrize("answer, error", [
     (httpx.Response(429), "local is rate limited (429)"),
     (httpx.Response(401, text=f"bad key {KEY}"), "local returned 401"),

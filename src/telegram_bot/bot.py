@@ -2379,11 +2379,18 @@ async def transcribe_memo(message, memo) -> str | None:
 PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in src/vision.py)
 # The API's worst case: two questions, each with its wait for the GPU and its own time limit
 # (GPU_WAIT_SECONDS in src/vision.py, the deadline of "vision" in src/llm.py)
-PICTURE_TIMEOUT_SECONDS = 520
+PICTURE_TIMEOUT_SECONDS = 640
 CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
 RECEIPT_ITEMS_SHOWN = 15
 KEEP_RECEIPT = ("Nothing is booked. To keep it as a note, send the project's key and I'll show you the "
                 "note first. Or send no.")
+KEEP_ONE_AT_A_TIME = ("Nothing is booked. To keep one of these receipts as a note, send that one on its "
+                      "own.")
+KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about a "
+              "note now. To keep this receipt as one, send it again after that.")
+picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
+# The newest album and what was written under it: Telegram puts that on one of its pictures only
+last_album: tuple[str, str] | None = None
 
 
 def picture_reply(body: dict) -> str:
@@ -2436,8 +2443,13 @@ def receipt_note(receipt: dict) -> str:
 @owner_only
 async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A photo or a picture sent as a file: what it shows, or what a receipt says."""
-    global pending
+    global pending, last_album
     message = update.effective_message
+    caption, album = message.caption or "", getattr(message, "media_group_id", None)
+    if album and caption:
+        last_album = (album, caption)
+    elif album and last_album and last_album[0] == album:
+        caption = last_album[1]
     # Telegram sends a photo in several sizes: the largest is the easiest to read
     sizes = message.photo or ()
     picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
@@ -2449,23 +2461,35 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     typing = asyncio.create_task(show_typing(update.effective_chat))
     try:
-        body = await read_picture(message, picture)
+        async with picture_turn:
+            body = await read_picture(message, picture, caption)
     finally:
         typing.cancel()
     if body is None:
         return
     async with hermes_turn:
-        pending = None  # a picture is a new message: whatever waited for a yes is dropped
+        # A picture is a new message: whatever waited for a yes before it is dropped. A question
+        # about something sent after it, while it was being read, stays open
+        if pending is not None and (pending.asked_for or pending.asked_in) < message.message_id:
+            pending = None
         receipt = body["receipt"]
         # No previews: Telegram would open an address that is only written in the picture
         for piece in split_message(receipt_reply(receipt) if receipt else picture_reply(body)):
             await message.reply_text(piece, disable_web_page_preview=True)
-        if receipt and (receipt["shop"] or receipt["total"] is not None):
-            await ask_first(message, "/note {key} " + receipt_note(receipt), needs_key=True,
-                            question=KEEP_RECEIPT)
+        if not receipt or not (receipt["shop"] or receipt["total"] is not None):
+            return
+        if album or pending is not None:  # one question can wait at a time
+            await message.reply_text(KEEP_ONE_AT_A_TIME if album else KEEP_LATER)
+            return
+        await ask_first(message, "/note {key} " + receipt_note(receipt), needs_key=True,
+                        question=KEEP_RECEIPT)
+        if pending is not None:
+            # A command sent while the picture was being read came before the question: only one
+            # sent after the question means the owner moved on
+            pending.asked_for = None
 
 
-async def read_picture(message, picture) -> dict | None:
+async def read_picture(message, picture, caption: str) -> dict | None:
     """What the API read in the picture, or None after telling the owner what went wrong."""
     import httpx
     from urllib.parse import quote
@@ -2475,11 +2499,11 @@ async def read_picture(message, picture) -> dict | None:
         logger.error("Could not download a picture (%s)", type(e).__name__)
         await message.reply_text("Could not download the picture from Telegram. Try again.")
         return None
-    caption = quote((message.caption or "")[:CAPTION_CHARS])
     try:
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/austin/picture", content=data,
-                                    headers={**_api_headers(), "X-Picture-Caption": caption,
+                                    headers={**_api_headers(),
+                                             "X-Picture-Caption": quote(caption[:CAPTION_CHARS]),
                                              "Content-Type": "application/octet-stream"},
                                     timeout=PICTURE_TIMEOUT_SECONDS)
     except Exception as e:
