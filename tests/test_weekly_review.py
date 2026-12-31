@@ -218,7 +218,8 @@ def test_a_plain_word_in_code_marks_is_still_a_claim():
     facts = [(DONE, Fact("GGD: task done: Clean up the `is_fixed` flag", GGD)),
              (OPEN, Fact("GGD: CI is failing on the default branch", GGD, True))]
     material = Material(facts, [GGD])
-    assert 'says "is clean"' in material.sentence("GGD's CI is `clean` but still needs a look [1, 2]")[1][0]
+    for clean in ("`clean`", "`clean!`", "` clean.`"):
+        assert 'says "is' in material.sentence(f"GGD's CI is {clean} but still needs a look [1, 2]")[1][0]
     assert material.sentence("GGD's CI still needs a look at `is_fixed` [1, 2]")[1] == []
 
 

@@ -89,8 +89,9 @@ def _beside(sentence: str, word: re.Match, texts: list[str]) -> bool:
 def wrong_when_open(sentence: str, waiting: list, planned: bool) -> str | None:
     """What a sentence says wrongly of the open facts it is from, or None. It may be from finished ones
     too: which half of it is about which can't be told. planned: it is about next week."""
-    # `clean` reads as the plain word it is: only what is more than words can be a name
-    rest = NEEDED.sub(" ", re.sub(r"`([a-z\s]*)`", r"\1", sentence, flags=re.IGNORECASE))
+    # `clean!` reads as the plain word it is: a name has _, a digit or a sign inside it, as in is_fixed
+    rest = NEEDED.sub(" ", TICKED.sub(
+        lambda code: code[0] if re.search(r"[_\d]|\w[^\w\s]+\w", code[1]) else code[1], sentence))
     if planned:
         rest = AIM.sub(" ", rest)
     names = [name.span() for name in TICKED.finditer(rest)]
