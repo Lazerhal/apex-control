@@ -150,7 +150,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
           {SPANS.map(s => <option key={s.days} value={s.days}>{s.label}</option>)}
         </select>
         {/* Not before the list is there: it says which day it is for APEX */}
-        {!form && <button style={primary} disabled={!data && !loadFailed} onClick={() => { setProblem(null); setTwice(null); setSaved(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
+        {!form && <button style={primary} disabled={!data} onClick={() => { setProblem(null); setTwice(null); setSaved(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
       </div>
       {loadFailed && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>Could not load what was bought once.</div>}
       {form && (
