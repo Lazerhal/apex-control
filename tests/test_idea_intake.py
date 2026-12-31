@@ -208,6 +208,14 @@ async def test_a_slow_memo_never_replaces_what_was_sent_after_it(asking, client)
     assert replies == ["Heard: Late quotes.",
                        "You sent something newer about this (problem), so I kept that."]
     assert known(await the_idea(client))["problem"] == ("Lost quotes", "said")
+    # A slow stop is older too: the questions go on
+    memo, replies = replying_to(None, question, memo=FakeMemo())
+    await reply(asking, "Lost quotes, mostly", question)
+    asking.words = "Stop."
+    await asking.bot.voice_message(memo, context())
+    assert replies[1].startswith("You sent something newer")
+    assert (await the_idea(client))["intake"]["status"] == "asking"
+    asking.words = "Late quotes."
     # Set by hand counts as newer too, and always goes through
     second, = await asking.look()
     memo, replies = replying_to(None, second, memo=FakeMemo())

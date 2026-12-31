@@ -293,14 +293,14 @@ def reply(state: dict, number: int, text: str, message: int | None = None) -> Re
         raise IntakeRefused("that question isn't known")
     question = asked(state)[number - 1]
     label, word = BY_NAME[question["field"]].label, _word(text)
+    if message is not None and message < state["messages"].get(question["field"], 0):
+        return Replied("older", label)
     if word in STOP_WORDS:
         if state["status"] == DONE:
             return Replied("unchanged", label)
         stop(state)
         return Replied("stopped", label)
     if message is not None:
-        if message < state["messages"].get(question["field"], 0):
-            return Replied("older", label)
         state["messages"][question["field"]] = message
     was_open = question["state"] == OPEN
     if word in SKIP_WORDS:
