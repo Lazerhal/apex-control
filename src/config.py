@@ -213,6 +213,9 @@ class Settings(BaseSettings):
     # The GPU broker (src/gpu_broker.py): one queue for every job on this PC's GPU, paused by /gpu
     # holds. False: local model calls run at once, as before
     gpu_broker: bool = True
+    # Semantic search (src/semantic): every hour what is new or changed is indexed with a local
+    # model, once APEX's Postgres has pgvector. false: nothing is indexed and a search is refused
+    semantic_search: bool = True
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False
