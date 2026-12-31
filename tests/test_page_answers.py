@@ -25,7 +25,7 @@ WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
-/api/costs/claude-code /api/costs/watchdog /api/ledger /api/decisions /api/findings
+/api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/decisions /api/findings
 /api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/reports
 /api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
 /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
