@@ -51,6 +51,7 @@ class ReceiptResponse(BaseModel):
     day: Optional[date]
     currency: str  # empty when the receipt doesn't say
     items: list[ReceiptItem]
+    item_count: int  # of all items read: a long list is cut
     subtotal: Optional[float]
     tax: Optional[float]
     tip: Optional[float]
@@ -178,7 +179,7 @@ async def picture(request: Request, user: dict = Depends(get_current_user_or_bot
         kind=reading.kind, answer=reading.answer, text=reading.text,
         receipt=receipt and ReceiptResponse(
             **{name: getattr(receipt, name) for name in (
-                "shop", "day", "currency", "subtotal", "tax", "tip", "total")},
+                "shop", "day", "currency", "item_count", "subtotal", "tax", "tip", "total")},
             items=[ReceiptItem(name=item.name, amount=item.amount) for item in receipt.items],
             problems=list(receipt.problems)))
 

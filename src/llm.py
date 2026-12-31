@@ -71,8 +71,10 @@ def _clean(answer, shaped: bool = False) -> str:
     if not isinstance(answer, str):
         raise ProviderError("the reply held no answer")
     if shaped:
-        thinking = _THINKING.match(answer.lstrip())
-        answer = answer.lstrip()[thinking.end() if thinking else 0:].strip()
+        answer = answer.strip()
+        if answer.startswith("<think>"):
+            thinking = _THINKING.match(answer)
+            answer = answer[thinking.end():].strip() if thinking else ""
     else:
         # Thinking cut off by the token limit has no closing tag: none of it is answer
         answer = _THINKING.sub("", answer).split("<think>", 1)[0].strip()

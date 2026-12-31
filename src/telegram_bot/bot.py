@@ -2108,6 +2108,9 @@ class Pending:
         self.asked_for = asked_for
         self.needs_key = needs_key
         self.asked_on = asked_on  # Telegram's time for the question, when it gave one
+        # An offer (to keep a receipt), not part of a request: a message sent before it is not a
+        # try at an answer
+        self.unasked = False
 
 
 def _too_late(update: Update, waiting: Pending) -> bool:
@@ -2190,6 +2193,8 @@ async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
     if not _sent_after(update, waiting):
         # Sent before the question: never its answer, and not run either (it may be the key)
         pending = waiting
+        if waiting.unasked:  # a message of its own: handled as one, and the offer stays open
+            return False
         await update.effective_message.reply_text(EARLY_KEY_REPLY)
         return True
     if _too_late(update, waiting):
@@ -2389,7 +2394,9 @@ KEEP_ONE_AT_A_TIME = ("Nothing is booked. To keep one of these receipts as a not
 KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about a "
               "note now. To keep this receipt as one, send it again after that.")
 picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
-# The newest album and what was written under it: Telegram puts that on one of its pictures only
+# The newest album and what was written under it: Telegram puts that on one of its pictures only,
+# the first or the last, so each picture waits this long for the others to come in
+ALBUM_SECONDS = 1.5
 last_album: tuple[str, str] | None = None
 
 
@@ -2418,8 +2425,8 @@ def receipt_reply(receipt: dict) -> str:
     lines += [f"- {one_line(item['name']) or 'item'}: "
               + ("not read" if item["amount"] is None else f"{item['amount']:,.2f}")
               for item in items[:RECEIPT_ITEMS_SHOWN]]
-    if len(items) > RECEIPT_ITEMS_SHOWN:
-        lines.append(f"- and {len(items) - RECEIPT_ITEMS_SHOWN} more")
+    if receipt["item_count"] > RECEIPT_ITEMS_SHOWN:
+        lines.append(f"- and {receipt['item_count'] - RECEIPT_ITEMS_SHOWN} more")
     lines += [f"{name.capitalize()}: {receipt[name]:,.2f}" for name in ("subtotal", "tax", "tip")
               if receipt[name] is not None]
     lines.append("Total: " + ("not read" if receipt["total"] is None
@@ -2446,10 +2453,12 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global pending, last_album
     message = update.effective_message
     caption, album = message.caption or "", getattr(message, "media_group_id", None)
-    if album and caption:
-        last_album = (album, caption)
-    elif album and last_album and last_album[0] == album:
-        caption = last_album[1]
+    if album:
+        if caption:
+            last_album = (album, caption)
+        await asyncio.sleep(ALBUM_SECONDS)
+        if last_album and last_album[0] == album:
+            caption = last_album[1]
     # Telegram sends a photo in several sizes: the largest is the easiest to read
     sizes = message.photo or ()
     picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
@@ -2486,7 +2495,7 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if pending is not None:
             # A command sent while the picture was being read came before the question: only one
             # sent after the question means the owner moved on
-            pending.asked_for = None
+            pending.asked_for, pending.unasked = None, True
 
 
 async def read_picture(message, picture, caption: str) -> dict | None:

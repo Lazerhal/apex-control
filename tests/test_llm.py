@@ -110,6 +110,13 @@ async def test_thinking_is_only_cut_before_a_shaped_answer(db, content, answer):
     assert await ask(llm, schema={"type": "object"}) == answer
 
 
+async def test_a_shaped_answer_cut_off_while_thinking_is_no_answer(db):
+    content = '<think>maybe {"text": "a draft"} but'
+    llm = model(httpx.Response(200, json={"choices": [{"message": {"content": content}}]}))
+    with pytest.raises(ProviderError, match="the answer was empty"):
+        await ask(llm, schema={"type": "object"})
+
+
 @pytest.mark.parametrize("answer, error", [
     (httpx.Response(429), "local is rate limited (429)"),
     (httpx.Response(401, text=f"bad key {KEY}"), "local returned 401"),

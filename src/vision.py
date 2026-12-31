@@ -88,6 +88,7 @@ class Receipt:
     tip: Decimal | None
     total: Decimal | None
     problems: tuple[str, ...] = ()  # what the checks found, to look at on the receipt itself
+    item_count: int = 0             # of all items read; the list stops at MOST_ITEMS
 
 
 @dataclass(frozen=True)
@@ -259,25 +260,33 @@ def check_receipt(receipt: Receipt, today: date) -> tuple[str, ...]:
     """What doesn't add up in the reading: each is something to look at on the receipt itself."""
     problems = []
     total, before = receipt.total, receipt.subtotal
-    extra = (receipt.tax or 0) + (receipt.tip or 0)
+    tax, tip = receipt.tax or Decimal(0), receipt.tip or Decimal(0)
+    amounts = [item.amount for item in receipt.items]
+    items = sum(amounts) if amounts and None not in amounts else None
 
     def near(a, b) -> bool:
-        return abs(a - b) <= SUM_SLACK
+        return a is not None and b is not None and abs(a - b) <= SUM_SLACK
+
+    def pays(base) -> bool:
+        """Whether this comes to the total, with the tax on top or already in the prices."""
+        return base is not None and (near(base + tax + tip, total) or near(base + tip, total))
     if total is None:
         problems.append("I couldn't read the total")
-    elif before is not None and not near(before + extra, total) \
-            and not near(before + (receipt.tip or 0), total):  # prices with the tax in them
-        problems.append(f"the subtotal, tax and tip make {before + extra}, not the total of {total}")
-    amounts = [item.amount for item in receipt.items]
+    elif before is not None and not pays(before) and not pays(items):
+        problems.append(f"the subtotal, tax and tip make {before + tax + tip}, not the total of "
+                        f"{total}")
     if None in amounts:
         problems.append("I couldn't read the price of every item")
-    elif amounts:
-        # With no subtotal, the items come to the total, with or without the tax and tip on top
-        targets = [before] if before is not None else [
-            total, total - extra, total - (receipt.tip or 0)] if total is not None else []
-        if targets and not any(near(sum(amounts), target) for target in targets):
-            problems.append(f"the items add up to {sum(amounts)}, not {targets[0]}: one may be "
-                            "missing or misread")
+    # A discount or a delivery charge printed below the subtotal is an item too: then the items
+    # don't come to the subtotal, but they do come to the total
+    elif items is not None and not near(items, before) and not pays(items) \
+            and (before is not None or total is not None):
+        problems.append(f"the items add up to {items}, not {total if before is None else before}: "
+                        "one may be missing or misread")
+    base = items if pays(items) else before
+    if tax and pays(base) and not near(base + tax + tip, total):
+        problems.append(f"the total does not have the tax of {tax} on top: right only if the prices "
+                        "include it")
     if receipt.day is None:
         problems.append("I couldn't read the date")
     elif receipt.day > today + timedelta(days=1):
@@ -300,7 +309,8 @@ def to_receipt(found: dict, today: date) -> Receipt:
         raise VisionError("I couldn't read a shop, an item or a total on that receipt. Try a "
                           "sharper photo, straight from above")
     # Checked with every item, then cut to what is shown
-    return replace(receipt, items=items[:MOST_ITEMS], problems=check_receipt(receipt, today))
+    return replace(receipt, items=items[:MOST_ITEMS], problems=check_receipt(receipt, today),
+                   item_count=len(items))
 
 
 # ── Reading one ───────────────────────────────────────────────────
@@ -359,9 +369,9 @@ class Reader:
             return await self.model.complete(SYSTEM, question, task_type=task, sensitive=True,
                                              picture=url, schema=schema)
         except llm.ProviderError as e:
-            # What LiteLLM answers for a model it doesn't have, or APEX's key may not use
+            # What LiteLLM answers while APEX's key may not use the model, or it doesn't have it
             hint = (". LiteLLM may not have the model yet: do step 2 of Pictures and receipts in "
-                    "the README" if re.search(r"returned 40[0134]$", str(e)) else "")
+                    "the README" if re.search(r"returned 40[134]$", str(e)) else "")
             raise VisionError(f"The picture could not be read: {e}{hint}") from None
 
 

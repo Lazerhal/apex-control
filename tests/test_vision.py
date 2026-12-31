@@ -130,8 +130,10 @@ def test_a_receipt_that_adds_up():
 
 @pytest.mark.parametrize("changes", [
     {"subtotal": "", "tax": "1.69", "total": "22.19"},          # no subtotal: tax on top
-    {"subtotal": "", "tax": "1.69", "total": "20.50"},          # no subtotal: tax in the prices
-    {"subtotal": "20.50", "tax": "3.42", "total": "20.50"},     # a subtotal with the tax in it
+    {"tax": "", "total": "20.50"},
+    # A coupon printed below the subtotal, or a delivery charge, is an item of its own
+    {"items": [*RECEIPT["items"], {"name": "Coupon", "amount": "-5.00"}], "total": "17.19"},
+    {"items": [*RECEIPT["items"], {"name": "Delivery", "amount": "9.00"}], "total": "31.19"},
     {"tip": "4.00", "total": "26.19"},
     {"items": []},
     {"items": [{"name": "Vise", "amount": "25.50"}, {"name": "Coupon", "amount": "-5.00"}]},
@@ -150,6 +152,10 @@ def test_other_receipts_that_add_up(changes):
     ({"date": "12/3"}, "I couldn't read the date"),
     ({"date": "2027-02-01"}, "the date is in the future"),
     ({"date": "2016-12-03"}, "the date is more than two years ago"),
+    # The subtotal read as the total, or prices with the tax in them: only the receipt can tell
+    ({"total": "20.50"}, "the total does not have the tax of 1.69 on top: right only if"),
+    ({"total": "20.50", "subtotal": ""}, "the total does not have the tax of 1.69 on top"),
+    ({"total": "24.50", "tip": "4.00"}, "the total does not have the tax of 1.69 on top"),
 ])
 def test_what_does_not_add_up_is_said(changes, problem):
     (found,) = receipt(**changes).problems
@@ -170,7 +176,7 @@ def test_odd_answers_about_a_receipt():
 def test_every_item_counts_in_the_check_also_those_not_shown():
     many = [{"name": "Bolt", "amount": "1.00"}] * 60
     read = receipt(items=many, subtotal="60.00", tax="", total="60.00")
-    assert len(read.items) == vision.MOST_ITEMS and read.problems == ()
+    assert (len(read.items), read.item_count, read.problems) == (vision.MOST_ITEMS, 60, ())
 
 
 def test_check_receipt_on_an_empty_one():
@@ -243,6 +249,7 @@ async def test_a_silent_ollama_does_not_stop_a_picture():
 @pytest.mark.parametrize("answer, error", [
     (llm.ProviderError("vision returned 401"), "vision returned 401. LiteLLM may not have the model"),
     (llm.ProviderError("vision returned 500"), "vision returned 500$"),
+    (llm.ProviderError("vision returned 400"), "vision returned 400$"),  # e.g. damaged pixels
     (llm.GpuBusyError("the GPU is paused: Hunter is gaming"), "the GPU is paused: Hunter is gaming$"),
     ("secret words but no JSON", "cut off or unreadable"),
     ("[1]", "cut off or unreadable"),
@@ -500,10 +507,22 @@ async def test_a_command_while_a_receipt_is_read_does_not_undo_its_question(  # 
     assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
 
 
-async def test_an_album_shares_its_words_and_keeps_no_receipt(austin, answers):  # noqa: F811
+async def test_a_message_sent_before_the_offer_of_a_note_is_answered(austin, answers):  # noqa: F811
+    answers.answers = [RECEIPT]
+    await show(austin, FakePicture(), "receipt")
+    # It waited behind the picture: a message of its own, and the offer stays open
+    assert await say(austin, "what is 2+2?", message_id=1) == ["Hermes: what is 2+2?"]
+    assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
+
+
+@pytest.mark.parametrize("captions", [("receipt", None), (None, "receipt")])
+async def test_an_album_shares_its_words_and_keeps_no_receipt(  # noqa: F811
+        austin, answers, monkeypatch, captions):
+    monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.05)
+    monkeypatch.setattr(austin.bot, "last_album", None)
     answers.answers = [RECEIPT, RECEIPT, LOOK]
-    first = await show(austin, FakePicture(), "receipt", album="7")
-    second = await show(austin, FakePicture(), album="7")
+    first, second = await asyncio.gather(*(
+        show(austin, FakePicture(), caption, album="7") for caption in captions))
     assert first == second and first[1] == austin.bot.KEEP_ONE_AT_A_TIME
     assert austin.bot.pending is None
     # Another album has nothing written under it
@@ -525,10 +544,11 @@ async def test_pictures_are_read_one_at_a_time(austin, monkeypatch):  # noqa: F8
 
 def test_many_items_are_counted_not_listed():
     from src.telegram_bot import bot
-    items = [{"name": "Bolt", "amount": 1.0}] * 20
+    items = [{"name": "Bolt", "amount": 1.0}] * 40
     text = bot.receipt_reply({**{name: None for name in ("day", "subtotal", "tax", "tip", "total")},
-                              "shop": "", "currency": "", "items": items, "problems": []})
-    assert text.startswith("Receipt: shop not read\n- Bolt: 1.00") and "- and 5 more" in text
+                              "shop": "", "currency": "", "items": items, "item_count": 60,
+                              "problems": []})
+    assert text.startswith("Receipt: shop not read\n- Bolt: 1.00") and "- and 45 more" in text
 
 
 async def test_pictures_reach_the_handler(monkeypatch):
