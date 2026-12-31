@@ -2135,18 +2135,21 @@ Public code only, checked as for Forge Lite (so APX alone; on private repos Grok
 - Forge Lite's bubblewrap sandbox: the system's programs and the request's worktree, with a read-only
   `.git`, and nothing else. So none of Claude Code's settings, hooks or MCP servers, no `.env`, and
   nothing of Grok's own `~/.grok`.
-- Five tools: read_file, grep, list_dir, search_replace and write. No shell, web, subagents or MCP.
+- Four tools: read_file, grep, search_replace and write. No shell, web, subagents or MCP.
   Grok reports its tools as it starts, and the worker stops it if there is any other or it calls one.
   So it cannot run tests: the PR says so, and the PR's checks are the first test.
-- Its login is a copy of this PC's Grok login without the part that renews it, so it ends by itself
-  (usually within hours). Only a grok.com login: never an API key, which would be paid by use.
+- Its login is a copy of this PC's Grok login without the part that renews it, so it ends by itself:
+  after hours or after weeks, as xAI set it when you signed in (the check below says how long is left).
+  So don't count on that end: what keeps the login in is that Grok has no shell or web tool, may not
+  read `/proc`, and that a change or message holding any 24 characters of it is not published. Only a
+  grok.com login: never an API key, which would be paid by use.
 - The worker refuses to commit a change to any file but docs and the ones in `CODE_FILES`
   (`src/forge_worker/grok.py`): nothing about sign-in, approvals, money, migrations, secrets, power or
   Forge. It also refuses one that holds the login or anything shaped like a key, or is over 600 lines.
 - Grok never reviews its own PR (see [Automatic Grok reviews](#automatic-grok-reviews)).
 
 Reviews come first. Before each job the worker asks Grok how much of the plan's allowance is used
-(what `/usage` shows; asking uses none of it) and starts only below 100 minus
+(what `/usage` and `grok usage` show; asking uses none of it) and starts only below 100 minus
 `FORGE_GROK_RESERVE_PERCENT` (default 50). It also starts at most `FORGE_GROK_JOBS_PER_WEEK` (default
 10) in 7 days. If Grok does not say how much is used, no job starts, unless that percent is 0: then only
 the second limit holds.
@@ -2159,8 +2162,9 @@ setup without using any allowance, in the live folder, as the user the worker ru
 ```
 
 With `--try` it also has Grok make one file in a throwaway folder in the sandbox, which shows that this
-version of Grok keeps to its five tools (a little allowance). Run that once before the first job, and
-again after a new version of Grok.
+version of Grok keeps to its four tools (a little allowance). Run that once before the first job, and
+again after a new version of Grok: a new version can bring new tools, and then no job runs until they
+are in `DENIED_TOOLS`. The check also says why Grok did not say what is used.
 
 Then set `FORGE_GROK=true` in `~/.config/apex/forge-worker.env` and restart `apex-forge-worker`. To turn
 it off, set it to `false` and restart; requests for Claude and Forge Lite don't notice.
