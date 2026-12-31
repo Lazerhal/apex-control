@@ -17,7 +17,7 @@ const lib = compiled.exports;
 
 const score = (extra = {}) => ({
   idea_ref: 'abc123', state: 'scored', total: 64, recommendation: 'build now', low: 64, high: 64,
-  explanation: '64 of 100: build now.', next_step: null, factors: [], waiting: false, problem: null,
+  explanation: '64 of 100: build now.', next_step: null, factors: [], waiting: false, asked: false, questions_open: false, problem: null,
   scored_at: null, ...extra,
 });
 const factor = (extra = {}) => ({
@@ -41,6 +41,9 @@ describe('scoreNote', () => {
     assert.equal(lib.scoreNote(score({ problem: 'local timed out.' })), 'The last try gave no score: local timed out.');
     const both = lib.scoreNote(score({ problem: 'local timed out', waiting: true }));
     assert.match(both, /timed out\. It waits for the local model/);
+    const asking = { waiting: true, questions_open: true };
+    assert.match(lib.scoreNote(score(asking)), /^Austin is asking about it/);
+    assert.match(lib.scoreNote(score({ ...asking, asked: true })), /^It waits for the local model/);
   });
 });
 

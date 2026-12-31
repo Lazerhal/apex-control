@@ -92,6 +92,7 @@ MIN_WORDS = 15
 SCORED, TOO_LITTLE = "scored", "too-little"
 
 NOT_SAID = "The idea doesn't say"
+NOT_READ = "Not looked at yet"
 
 
 # ── What the model answered ───────────────────────────────────────
@@ -112,11 +113,13 @@ def words(text: str) -> set[str]:
 
 def quoted(quote: str, *texts: str) -> bool:
     """Whether these words are in one of the texts, as whole words and in this order. A quote may
-    leave something out with an ellipsis; each part then counts by itself. One word is no quote."""
+    leave something out with an ellipsis, but each part has two words at least: a single one is in
+    nearly any text."""
     parts = [part for part in map(_plain, re.split(r"\.{3,}|…", quote)) if part]
-    if sum(len(part.split()) for part in parts) < 2:
+    if not parts or any(" " not in part for part in parts):
         return False
-    return any(all(f" {part} " in f" {_plain(text)} " for part in parts) for text in texts)
+    pattern = r"\b.*?\b".join(map(re.escape, parts))
+    return any(re.search(rf"\b{pattern}\b", _plain(text)) for text in texts)
 
 
 def _line(value, limit: int) -> str:
@@ -135,13 +138,25 @@ def value_of(value) -> int | None:
     return int(value) if value in range(LOWEST, HIGHEST + 1) else None
 
 
+def _says_nothing(given) -> bool:
+    """The model said that the idea doesn't tell: not the same as an answer of another shape."""
+    return given is None or (isinstance(given, dict) and "value" in given and given["value"] is None)
+
+
+def nothing_said() -> dict[str, dict]:
+    """The suggestions for an idea too thin to ask the model about."""
+    return {factor.id: {"value": None, "reason": NOT_SAID, "quote": None} for factor in FACTORS}
+
+
 def _suggestion(factor: Factor, given, idea: str, around: str) -> dict:
     """What counts of the model's word on one factor: {value, reason, quote}. value None: not known,
     and reason says why."""
     def unknown(why: str) -> dict:
         return {"value": None, "reason": why, "quote": None}
-    if not isinstance(given, dict) or given.get("value") is None:
+    if _says_nothing(given):
         return unknown(NOT_SAID)
+    if not isinstance(given, dict) or "value" not in given:
+        return unknown("The model's answer about it couldn't be read")
     value = value_of(given["value"])
     if value is None:
         return unknown(f"The model's value wasn't a whole number from {LOWEST} to {HIGHEST}")
@@ -175,8 +190,8 @@ def read_answer(answer: str, idea: str, around: str = "") -> dict[str, dict]:
     if absent := [factor.id for factor in FACTORS if factor.id not in data]:
         raise BadAnswer(f"the answer left out {len(absent)} of the {len(FACTORS)} factors")
     found = {factor.id: _suggestion(factor, data[factor.id], idea, around) for factor in FACTORS}
-    if all(one["value"] is None for one in found.values()) and any(
-            isinstance(data[key], dict) and data[key].get("value") is not None for key in found):
+    if all(one["value"] is None for one in found.values()) and not all(
+            _says_nothing(data[key]) for key in found):
         raise BadAnswer("none of the answer's values rested on what the idea says")
     return found
 
@@ -238,7 +253,7 @@ def valued(suggested: dict, own: dict) -> list[Valued]:
             result.append(Valued(factor, guess, "model", guess_reason,
                                  _line(model.get("quote"), MAX_QUOTE) or None))
         else:
-            result.append(Valued(factor, None, None, guess_reason or NOT_SAID))
+            result.append(Valued(factor, None, None, guess_reason or NOT_READ))
     return result
 
 
@@ -310,7 +325,8 @@ def next_step(judged: Judged, ref: str, has_spec: bool) -> str:
     if judged.recommendation == BUILD:
         return (f"Its spec is ready: /build {ref} shows it." if has_spec
                 else f"/build {ref} in Telegram drafts a build spec; you approve it first.")
-    if judged.unknown:
+    # In the backlog and rejected, no value for what isn't known would change the answer
+    if judged.unknown and judged.recommendation in (None, RESEARCH):
         return f"Find out first: {judged.unknown[0].factor.ask}"
     if judged.recommendation == RESEARCH:
         return "Test it before building it, in the cheapest way there is."

@@ -33,6 +33,12 @@ def suggested(given: dict) -> dict:
             for name, value in given.items()}
 
 
+def intake(status="done", **fields) -> str:
+    """clarification_state as idea intake writes it."""
+    return json.dumps({"status": status, "fields": fields, "questions": [
+        {"field": "earning", "text": "Who would pay forty dollars?", "state": "open", "sent": True}]})
+
+
 def judge(given: dict, own: dict | None = None) -> rules.Judged:
     return rules.judge(suggested(given), own or {})
 
@@ -137,6 +143,9 @@ def test_the_next_step_follows_the_recommendation():
     assert held_back.recommendation == "backlog"
     assert "Distribution potential holds it back most" in rules.next_step(held_back, "abc123", False)
     assert rules.next_step(judge(values(2)), "abc123", False).startswith("Let it go")
+    # What isn't known can't change these any more, so there is nothing to find out
+    assert rules.next_step(judge(values(2, code_reuse=None)), "abc123", False).startswith("Let it go")
+    assert rules.next_step(judge(values(9, code_reuse=None)), "abc123", False).startswith("/build")
 
 
 def test_hunters_value_counts_and_keeps_the_suggestion_beside_it():
@@ -165,6 +174,8 @@ def test_an_answer_is_read_from_fences_and_words_around_it():
     ("track machine shop quotes ... sees which customers", True),
     ("reminder after five days", False),
     ("quote", False),  # one word is no quote
+    ("shop ... the", False),  # nor are two apart: they are in nearly any text
+    ("which customers never answer ... track machine shop", False),  # not in this order
     ("ne quote ge", False),  # parts of words
     ("", False),
 ])
@@ -207,6 +218,18 @@ def test_only_reuse_and_strategic_fit_may_rest_on_the_projects():
 def test_an_answer_that_cannot_be_used_is_refused(text):
     with pytest.raises(rules.BadAnswer):
         rules.read_answer(text, TEXT)
+
+
+def test_factors_of_another_shape_are_no_word_about_the_idea():
+    bare = {f.id: 7 for f in rules.FACTORS}
+    renamed = {f.id: {"score": 7, "reason": "r", "quote": QUOTE} for f in rules.FACTORS}
+    for data in (bare, renamed):
+        with pytest.raises(rules.BadAnswer):
+            rules.read_answer(json.dumps({"factors": data}), TEXT)
+    mixed = {**json.loads(answer(values(7)))["factors"], "complexity": 7, "maintenance": None}
+    found = rules.read_answer(json.dumps(mixed), TEXT)
+    assert found["complexity"]["reason"] == "The model's answer about it couldn't be read"
+    assert (found["maintenance"]["reason"], found["distribution"]["value"]) == (rules.NOT_SAID, 7)
 
 
 def test_a_model_that_finds_nothing_said_is_believed():
@@ -272,22 +295,34 @@ async def test_new_words_or_answers_bring_a_new_score(client, idea, db):
     assert (await score_of(client, idea))["waiting"] is True
     await run(model)
     assert (await score_of(client, idea))["total"] == 80
-    state = {"questions": [{"question": "Who pays?", "answer": "Shops with ten people"},
-                           {"question": "How do they hear of it?", "answer": None}, "junk"]}
-    await db.execute("update ideas set clarification_state = $1", json.dumps(state))
+    await db.execute("update ideas set clarification_state = $1", intake(
+        earning={"value": "Shops with ten people pay", "source": "said"},
+        reach={"value": "Ads on the radio", "source": "guess"},
+        problem={"value": "Track machine shop quotes", "source": "said"},  # in its text already
+        audience="junk"))
     await run(model)
     said = model.calls[-1][0]
-    assert "Who pays?\nShops with ten people" in said and "How do they hear" not in said
+    assert "Earning: Shops with ten people pay" in said
+    assert "Ads on the radio" not in said and "Problem:" not in said
     assert (await score_of(client, idea))["total"] == 90
 
 
-async def test_a_question_is_no_source_for_a_quote(client, idea, db):
-    state = {"questions": [{"question": "Would shops pay forty dollars?", "answer": "No"}]}
-    await db.execute("update ideas set clarification_state = $1", json.dumps(state))
-    data = json.loads(answer(values(7)))
-    data["factors"]["monetization"]["quote"] = "shops pay forty dollars"
-    await run(FakeModel(json.dumps(data)))
-    assert factor(await score_of(client, idea), "monetization")["value"] is None
+async def test_a_score_waits_for_austins_questions(client, idea, db):
+    await db.execute("update ideas set clarification_state = $1, updated_at = now()", intake("asking"))
+    model = FakeModel(answer(values(7)))
+    await run(model)
+    score = await score_of(client, idea)
+    assert model.calls == [] and score["waiting"] and score["questions_open"]
+    # Hunter wants it now
+    res = await client.post(f"/api/ideas/{idea['id']}/score")
+    assert res.json()["asked"] is True
+    await run(model)
+    assert (await score_of(client, idea))["total"] == 70
+    # Questions nobody answers don't hold it up for ever
+    await db.execute("update ideas set score_breakdown = null, score_total = null, "
+                     "updated_at = now() - interval '61 minutes'")
+    await run(model)
+    assert (await score_of(client, idea))["total"] == 70
 
 
 async def test_the_model_gets_the_projects_but_not_the_parked_ones(client, idea, apx, db):
@@ -311,6 +346,16 @@ async def test_a_failing_model_is_tried_again_then_left(client, idea, db):
         await run(model)
     assert len(model.calls) == idea_score.MAX_TRIES
     assert (await score_of(client, idea))["waiting"] is False
+    # The idea isn't blamed for it
+    score = await score_of(client, idea)
+    assert (score["state"], score["explanation"]) == ("none", None)
+    assert {f["reason"] for f in score["factors"]} == {rules.NOT_READ}
+    assert await db.fetchval("select score_explanation from ideas") is None
+    # New words get all their tries, not only the last one
+    await db.execute("update ideas set raw_description = raw_description || ' Shops pay monthly.'")
+    for _ in range(idea_score.MAX_TRIES + 2):
+        await run(model)
+    assert len(model.calls) == 2 * idea_score.MAX_TRIES
     # Hunter's word starts it again
     res = await client.post(f"/api/ideas/{idea['id']}/score")
     assert res.status_code == 200 and res.json()["waiting"] is True and res.json()["problem"] is None
@@ -369,7 +414,13 @@ async def test_decided_and_deleted_ideas_are_left_alone(client, idea, db):
     await db.execute("update ideas set status = 'killed'")
     model = FakeModel(answer(values(7)))
     await run(model)
-    assert (await client.post(f"/api/ideas/{idea['id']}/score")).status_code == 409
+    path = f"/api/ideas/{idea['id']}/score"
+    for res in (await client.post(path), await client.put(f"{path}/monetization", json={"value": 9}),
+                await client.delete(f"{path}/monetization")):
+        assert (res.status_code, res.json()["detail"]) == (
+            409, "The idea is killed: its score stays as it is")
+    assert await idea_score._main(idea["id"][:6], True, model) == 1
+    assert (await score_of(client, idea))["waiting"] is False
     await db.execute("update ideas set status = 'new', deleted_at = now()")
     await run(model)
     assert model.calls == [] and (await client.get(f"/api/ideas/{idea['id']}/score")).status_code == 404
@@ -380,7 +431,10 @@ async def test_below_l4_only_what_hunter_asks_for_is_scored(client, idea, db):
     model = FakeModel(answer(values(7)))
     await run(model)
     assert model.calls == []
-    await client.post(f"/api/ideas/{idea['id']}/score")
+    before = await score_of(client, idea)
+    assert (before["waiting"], before["asked"]) == (False, False)
+    res = await client.post(f"/api/ideas/{idea['id']}/score")
+    assert (res.json()["waiting"], res.json()["asked"]) == (True, True)
     await run(model)
     assert (await score_of(client, idea))["total"] == 70
     # He asked: that isn't something APEX did by itself
@@ -446,6 +500,8 @@ async def test_hunter_alone_can_give_an_idea_its_score(client):
     model = FakeModel(answer(values(1)))
     await run(model)  # thin: the model is still not asked, and his values stay
     assert model.calls == [] and (await score_of(client, idea))["total"] == 80
+    # Nor is it filed as something APEX did
+    assert (await client.get("/api/approvals")).json() == []
 
 
 @pytest.mark.parametrize("body", [
@@ -470,6 +526,16 @@ async def test_unknown_ideas_and_factors(client, idea):
     assert (await client.get(f"/api/ideas/{NOWHERE}/score")).status_code == 404
     assert (await client.put(f"/api/ideas/{NOWHERE}/score/monetization", json={"value": 7})).status_code == 404
     assert (await client.put(f"/api/ideas/{idea['id']}/score/charm", json={"value": 7})).status_code == 422
+
+
+async def test_a_decided_idea_has_no_next_step(client, idea, db):
+    await run(FakeModel(answer(values(7))))
+    assert (await score_of(client, idea))["next_step"].startswith("/build ")
+    await db.execute("update ideas set status = 'spec_ready'")
+    assert "Its spec is ready" in (await score_of(client, idea))["next_step"]
+    await db.execute("update ideas set status = 'promoted'")
+    score = await score_of(client, idea)
+    assert (score["total"], score["next_step"]) == (70, None)
 
 
 # ── Where it shows ────────────────────────────────────────────────

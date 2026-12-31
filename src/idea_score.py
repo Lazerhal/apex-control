@@ -10,9 +10,11 @@ score_breakdown with everything they are worked out from:
      "factors": {"<factor>": {"weight", "value", "by": "hunter"/"model"/null, "reason", "quote"}},
      "suggested": {"<factor>": {"value", "reason", "quote"}},   what the model said
      "own": {"<factor>": {"value", "reason", "at"}},            what Hunter set: it always wins
-     "asked": true while Hunter waits for a new score, "tries": n, "problem": "<why none came>"}
+     "asked": true while Hunter waits for a new score, "tries": n, "tried": "<the hash they were for>",
+     "problem": "<why the last one gave no score>"}
 
-An idea is scored when it is new and again when its text or the answers to its questions change. That
+An idea is scored when it is new and again when its text or his answers to Austin's questions change;
+while those questions are open it waits for them, an hour at most since the last answer. That
 is idea.score, L4 in the master plan: each score APEX gives by itself is filed as done, so the
 morning brief lists it. Should the type ever drop below L4, only the ideas Hunter asks for are scored.
 Nothing else of the idea is touched: not its status, its text or its spec.
@@ -28,6 +30,7 @@ import logging
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,11 +45,15 @@ from src.idea_build import SPEC_READY, ref, storable
 logger = logging.getLogger(__name__)
 
 KIND = "idea.score"
-# These are decided: their score stays as it is
+# These are decided: their score stays as it was then
 DECIDED = frozenset({"promoted", "archived", "rejected", "killed"})
 # Ideas the model is asked about in one round: each takes a minute or so on the local model
 PER_ROUND = 3
 MAX_TRIES = 6
+# Idea intake's statuses while Austin still asks about an idea (clarification_state), and how long
+# after the last change a score waits for the answers
+QUESTIONS_OPEN = ("to_read", "asking", "to_finish")
+WAIT_FOR_ANSWERS = timedelta(hours=1)
 GPU_WAIT_SECONDS = 60
 # Ten factors with a sentence and a quote each
 ANSWER_TOKENS = 2500
@@ -80,16 +87,16 @@ Answer with JSON only, all ten factors, like this:
 class Material:
     title: str
     text: str  # the idea in Hunter's words, with his answers
-    asked: str  # the same, with the questions he answered: what the model reads
+    labelled: str  # the same, with what each answer is about: what the model reads
 
     @property
     def basis(self) -> str:
         """Changes when what the score rests on does."""
-        return hashlib.sha256(f"{self.title}\n{self.asked}".encode("utf-8", "replace")).hexdigest()[:32]
+        return hashlib.sha256(f"{self.title}\n{self.labelled}".encode("utf-8", "replace")).hexdigest()[:32]
 
     @property
     def own_words(self) -> str:
-        """What a quote may come from: never a question, which a model may have worded."""
+        """What a quote may come from: never a label, which isn't his."""
         return f"{self.title}\n{self.text}"
 
     @property
@@ -97,23 +104,26 @@ class Material:
         return len(rules.words(self.own_words)) < rules.MIN_WORDS
 
 
-def answers(state) -> list[tuple[str, str]]:
-    """The clarification questions that have an answer, from an idea's clarification_state:
-    {"questions": [{"question": ..., "answer": ...}]}. Anything of another shape is left out."""
-    listed = state.get("questions") if isinstance(state, dict) else None
-    if not isinstance(listed, list):
-        return []
-    pairs = [(one.get("question"), one.get("answer")) for one in listed if isinstance(one, dict)]
-    return [(" ".join(q.split()) if isinstance(q, str) else "", a.strip()) for q, a in pairs
-            if isinstance(a, str) and a.strip()]
+def answers(idea: Idea) -> list[tuple[str, str]]:
+    """What Hunter said when Austin asked, from idea intake's clarification_state: {"fields":
+    {"<name>": {"value": ..., "source": "said"}}}. Not the model's guesses there (source "guess"), and
+    not what the idea's own text says already. Anything of another shape is left out."""
+    state = idea.clarification_state
+    fields = state.get("fields") if isinstance(state, dict) else None
+    found = []
+    for name, one in sorted(fields.items()) if isinstance(fields, dict) else ():
+        value = one.get("value") if isinstance(one, dict) and one.get("source") == "said" else None
+        if isinstance(value, str) and value.strip() and value not in (idea.raw_description or ""):
+            found.append((name.replace("_", " ").capitalize(), value.strip()))
+    return found
 
 
 def material(idea: Idea) -> Material:
     """The spec isn't in it: a model wrote that from this same text."""
-    raw, given = (idea.raw_description or "").strip(), answers(idea.clarification_state)
+    raw, given = (idea.raw_description or "").strip(), answers(idea)
     text = "\n\n".join([raw, *(a for _, a in given)])
-    asked = "\n\n".join([raw, *(f"{q}\n{a}".strip() for q, a in given)])
-    return Material(idea.title, text[:IDEA_CHARS], asked[:IDEA_CHARS])
+    labelled = "\n\n".join([raw, *(f"{label}: {a}" for label, a in given)])
+    return Material(idea.title, text[:IDEA_CHARS], labelled[:IDEA_CHARS])
 
 
 async def around(db: AsyncSession) -> str:
@@ -134,7 +144,7 @@ async def around(db: AsyncSession) -> str:
 
 
 def prompt(m: Material, others: str) -> str:
-    return (f"The idea: {m.title}\n\n{m.asked}\n\n"
+    return (f"The idea: {m.title}\n\n{m.labelled}\n\n"
             f"Hunter's projects:\n{others or '(none yet)'}")
 
 
@@ -149,8 +159,10 @@ def judged(idea: Idea) -> rules.Judged:
     return rules.judge(_part(idea.score_breakdown, "suggested"), _part(idea.score_breakdown, "own"))
 
 
-def _tries(breakdown) -> int:
-    value = breakdown.get("tries") if isinstance(breakdown, dict) else None
+def _tries(idea: Idea) -> int:
+    """How often the idea was tried as it reads now: a changed one starts again."""
+    kept = idea.score_breakdown if isinstance(idea.score_breakdown, dict) else {}
+    value = kept.get("tries") if kept.get("tried") == material(idea).basis else None
     return value if type(value) is int and value > 0 else 0
 
 
@@ -158,15 +170,33 @@ def was_asked(idea: Idea) -> bool:
     return isinstance(idea.score_breakdown, dict) and idea.score_breakdown.get("asked") is True
 
 
-def waiting(idea: Idea) -> bool:
-    """Whether the job still has to look at the idea."""
+def questions_open(idea: Idea) -> bool:
+    """Whether Austin is asking about it, and something changed in the last hour."""
+    state = idea.clarification_state
+    return (isinstance(state, dict) and state.get("status") in QUESTIONS_OPEN
+            and idea.updated_at is not None and approvals.now() - idea.updated_at < WAIT_FOR_ANSWERS)
+
+
+def waiting(idea: Idea, automatic: bool = True) -> bool:
+    """Whether the job still has to look at the idea. automatic: APEX may score by itself (idea.score
+    is L4); without it only what Hunter asked for is scored."""
     if idea.deleted_at is not None or idea.status in DECIDED:
         return False
     if was_asked(idea):
         return True
     kept = idea.score_breakdown if isinstance(idea.score_breakdown, dict) else {}
-    # Tries are counted against one text: a new one starts again
-    return kept.get("basis") != material(idea).basis
+    return automatic and kept.get("basis") != material(idea).basis
+
+
+def due(idea: Idea, automatic: bool) -> bool:
+    """Whether the job looks at it in this round."""
+    return waiting(idea, automatic) and (was_asked(idea) or not questions_open(idea))
+
+
+def looked_at(idea: Idea) -> bool:
+    """Whether there is anything to say about it: it was read, or Hunter set a value himself."""
+    kept = idea.score_breakdown if isinstance(idea.score_breakdown, dict) else {}
+    return bool(kept.get("scored_at") or _part(kept, "own"))
 
 
 def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, **changes) -> rules.Judged:
@@ -177,14 +207,14 @@ def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, 
     own = _part(old, "own") if own is None else own
     result = rules.judge(suggested, own)
     idea.score_breakdown = {
-        **{name: old.get(name) for name in ("basis", "scored_at", "asked", "tries", "problem")},
+        **{name: old.get(name) for name in ("basis", "scored_at", "asked", "tries", "tried", "problem")},
         **changes,
         "rules": rules.RULES, "state": result.state, "range": [result.low, result.high],
         "suggested": suggested, "own": own,
         "factors": {v.factor.id: {"weight": v.factor.weight, "value": v.value, "by": v.by,
                                   "reason": v.reason, "quote": v.quote} for v in result.factors}}
     idea.score_total, idea.recommendation = result.total, result.recommendation
-    idea.score_explanation = result.explanation
+    idea.score_explanation = result.explanation if looked_at(idea) else None
     return result
 
 
@@ -248,10 +278,10 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
     from src.llm import GpuBusyError, GpuHeldError, ProviderError
     async with session_factory() as db:
         idea = await db.get(Idea, idea_id)
-        if idea is None or not waiting(idea) or not (automatic or was_asked(idea)):
+        if idea is None or not due(idea, automatic):
             return "not waiting"
         m, others = material(idea), await around(db)
-    suggested, problem = {}, None
+    suggested, problem = rules.nothing_said(), None
     if not m.thin:  # else nothing for the model to go by: only what is missing is said
         try:
             answer = await model.complete(SYSTEM, prompt(m, others), task_type="idea.score",
@@ -279,19 +309,20 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
         if by_itself and (await approvals.type_level(db, KIND, share=True)).level != "L4":
             return "not automatic"
         if problem:
-            tries = _tries(idea.score_breakdown) + 1
+            tries = _tries(idea) + 1
             if tries < MAX_TRIES:
-                keep(idea, tries=tries, problem=problem[:200])
+                keep(idea, tries=tries, tried=m.basis, problem=problem[:200])
                 await db.commit()
                 return "later"
             # Given up until its text changes or Hunter asks: the values it had stay
-            keep(idea, tries=tries, problem=problem[:200], basis=m.basis, asked=False)
+            keep(idea, tries=tries, tried=m.basis, problem=problem[:200], basis=m.basis, asked=False)
             await db.commit()
             return "gave up"
         result = keep(idea, suggested=suggested, basis=m.basis, asked=False, tries=0, problem=None,
                       scored_at=approvals.now().isoformat())
         title, state = idea.title, result.state
-        if by_itself and result.total is not None:
+        by_model = not m.thin and any(v.by == "model" for v in result.factors)
+        if by_itself and by_model and result.total is not None:
             # Commits the score with it. Approved at once: the level and the pause are held
             req = await approvals.create(
                 db, kind=KIND,
@@ -318,13 +349,12 @@ async def score_ideas(session_factory=None, model=None) -> None:
             return
         await _refresh_rules(db)
         automatic = (await approvals.type_level(db, KIND)).level == "L4"
-        due = [idea for idea in await _ideas(db)
-               if waiting(idea) and (automatic or was_asked(idea))]
-        # Thin ones cost nothing, then what Hunter asked for, then the ones tried the least
-        due.sort(key=lambda idea: (not material(idea).thin, not was_asked(idea),
-                                   _tries(idea.score_breakdown)))
-        thin = [idea.id for idea in due if material(idea).thin]
-        rest = [idea.id for idea in due if not material(idea).thin][:PER_ROUND]
+        ideas = [idea for idea in await _ideas(db) if due(idea, automatic)]
+        # Thin ones cost nothing; then what Hunter asked for, then the ones tried the least
+        thin = [idea.id for idea in ideas if material(idea).thin]
+        rest = sorted((idea for idea in ideas if not material(idea).thin),
+                      key=lambda idea: (not was_asked(idea), _tries(idea)))
+        rest = [idea.id for idea in rest[:PER_ROUND]]
     for idea_id in thin + rest:
         result = await score_one(idea_id, session_factory, model or _model(), automatic)
         logger.info("Idea %s: %s", ref(idea_id), result)
@@ -362,8 +392,11 @@ async def _main(wanted: str | None, save: bool, model=None) -> int:
             print(f"{'No idea' if not found else 'More than one idea'} with the ref {wanted}")
             return 1
         idea, others = found[0], await around(db)
+        if save and idea.status in DECIDED:
+            print(f"It is {idea.status}: its score stays as it is. Leave out --save to try it.")
+            return 1
         m = material(idea)
-        suggested = {}
+        suggested = rules.nothing_said()
         if m.thin:
             print(f"It has fewer than {rules.MIN_WORDS} different words, so the model isn't asked.")
         else:

@@ -48,5 +48,7 @@ class IdeaScore(BaseModel):
     next_step: Optional[str]
     factors: list[IdeaFactor]
     waiting: bool  # the job still has to look at it
+    asked: bool  # Hunter asked for a new score, which hasn't come yet
+    questions_open: bool  # Austin is asking about the idea: a score waits for that, an hour at most
     problem: Optional[str]  # why the last try gave no score
     scored_at: Optional[str]

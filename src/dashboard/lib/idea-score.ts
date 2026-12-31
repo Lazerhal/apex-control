@@ -29,6 +29,8 @@ export type IdeaScore = {
   next_step: string | null;
   factors: IdeaFactor[];
   waiting: boolean;
+  asked: boolean;
+  questions_open: boolean;
   problem: string | null;
   scored_at: string | null;
 };
@@ -54,7 +56,9 @@ export function scoreNote(score: IdeaScore): string | null {
     const text = score.problem.replace(/\.+$/, '');
     parts.push(`The last try gave no score: ${text}.`);
   }
-  if (score.waiting) {
+  if (score.waiting && score.questions_open && !score.asked) {
+    parts.push('Austin is asking about it: it is scored once that is done, or an hour after your last answer.');
+  } else if (score.waiting) {
     parts.push('It waits for the local model, which looks every 5 minutes, not while APEX is paused or the GPU is held.');
   }
   return parts.length ? parts.join(' ') : null;

@@ -138,6 +138,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
     setProblem(null);
     try {
       const body: IdeaScore = await apiFetch(`/api/ideas/${ideaId}/score${path}`, options);
+      changes.current++; // a load that began meanwhile may not know of the change
       setScore(body);
       onScore(ideaId, body);
       return true;
@@ -163,7 +164,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
         )}
         <span style={{ flex: 1 }} />
         <button onClick={() => setOpen(!open)} aria-expanded={open} style={link}>{open ? 'Hide the factors' : 'The ten factors'}</button>
-        <button onClick={() => change('', { method: 'POST' })} disabled={busy || score.waiting} style={{ ...link, opacity: busy || score.waiting ? 0.5 : 1 }}>Score again</button>
+        <button onClick={() => change('', { method: 'POST' })} disabled={busy || score.asked} style={{ ...link, opacity: busy || score.asked ? 0.5 : 1 }}>Score again</button>
       </div>
       <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', overflowWrap: 'anywhere' }}>{scoreHeadline(score)}</div>
       {score.next_step && <div style={{ fontSize: '12px', marginTop: '4px' }}><span style={{ color: 'var(--text-muted)' }}>Next: </span>{score.next_step}</div>}
