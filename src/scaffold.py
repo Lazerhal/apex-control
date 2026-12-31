@@ -35,6 +35,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import cached_property
 from pathlib import Path
 
 from sqlalchemy import select
@@ -110,7 +111,7 @@ class Plan:
                 "folder": project.folder, "guessed_type": self.guessed_type,
                 "contents": self.contents}
 
-    @property
+    @cached_property
     def contents(self) -> str:
         """A fingerprint of every file's text, which the description only names. Always with the same
         stand-ins, since the project's ID and day are only known when it is made."""
@@ -119,14 +120,20 @@ class Plan:
             found.update(f"{path}\0{path in self.project.template.executable}\0{len(content)}\0".encode() + content)
         return found.hexdigest()
 
+    @cached_property
+    def shown(self) -> dict[str, bytes]:
+        """The files as he can read them before the project is made."""
+        return self.files()
+
     def files(self, apex_id: str | None = None, day: date | None = None) -> dict[str, bytes]:
-        """The files. Before the project has its ID and its day, with a stand-in for both."""
+        """The files, each looked through for secrets, which takes a while: in a thread. Before the
+        project has its ID and its day, with a stand-in for both."""
         return starter.starter_files(self.project, apex_id or "APEX-NEW-000000-0000",
                                      day or datetime.now(zone()).date())
 
     def describe(self) -> str:
         """What Hunter reads before he decides. The first lines are all a Telegram notice has room for."""
-        project, files = self.project, list(self.files())
+        project, files = self.project, list(self.shown)
         tasks = len(starter.steps(project.spec.text))
         about, _ = starter.TYPES.get(project.type, ("", ()))
         return "\n".join([
@@ -274,7 +281,7 @@ async def make_plan(db: AsyncSession, idea: Idea, options: Options, guessed_type
             approved_on=datetime.fromisoformat(approved_at).astimezone(zone()).date() if approved_at else None,
             idea_ref=name_ref, template=await _template(folder, commit, kind, types[kind])))
     try:
-        plan.files()
+        await asyncio.to_thread(lambda: (plan.shown, plan.contents))  # worked out once, and kept
     except starter.NotSafe as e:
         raise BuildRefused(409, f"No repo for {name_ref}: {e}") from None
     return plan
@@ -615,7 +622,7 @@ async def _scaffold(request_id: uuid.UUID, number: int, action: dict, descriptio
             or plan.contents != action.get("contents")):
         raise BuildRefused(409, CHANGED)
     apex_id, day = await _free_apex_id(plan.project.type, session_factory), datetime.now(zone()).date()
-    files = plan.files(apex_id, day)
+    files = await asyncio.to_thread(plan.files, apex_id, day)
     work = root_folder() / f"{WORK}{number}-{secrets.token_hex(4)}"
     await _make_folder(work, files, plan.project.template.executable, request_id,
                        f"Start {plan.project.name} from its approved spec")
@@ -665,6 +672,10 @@ async def _event(kind: str, project_id: uuid.UUID, payload: dict) -> None:
 
 # GitHub
 
+class NotMade(GitHubError):
+    """GitHub said no, so a repo of that name isn't one that APEX made."""
+
+
 async def _create_private(repo: str) -> None:
     """The new repo, empty. GitHubError if it isn't there, private and under this name afterwards."""
     try:
@@ -673,11 +684,14 @@ async def _create_private(repo: str) -> None:
              "-f", f"name={repo.split('/')[1]}", "-F", "private=true", "-F", "auto_init=false"],
             cwd=tempfile.gettempdir(), timeout=GIT_TIMEOUT, gh_config=_gh_config())
     except OSError as e:
-        raise GitHubError(f"gh could not be started ({e.strerror})") from None
+        raise NotMade(f"gh could not be started ({e.strerror})") from None
     if not result.ok:
         said = result.message()
         if "HTTP 403" in said or "HTTP 404" in said:
-            raise GitHubError("the gh login on this PC may not make repos")
+            raise NotMade("the gh login on this PC may not make repos")
+        if re.search(r"HTTP 4\d\d", said):
+            raise NotMade("GitHub has a repo of that name already" if "already exists" in said
+                          else f"GitHub didn't make the repo ({said[-200:]})")
         raise GitHubError(f"GitHub didn't make the repo ({said[-200:]})")
     try:
         made = json.loads(result.out)
@@ -687,8 +701,10 @@ async def _create_private(repo: str) -> None:
         raise GitHubError("GitHub's answer isn't the private repo that was asked for, so nothing was pushed")
 
 
-LOOK = ("Look on GitHub whether the repo is there. If it isn't, ask again. If it is, delete it there first, or "
-        "push to it yourself: APEX deletes nothing on GitHub.")
+LOOK = ("Look on GitHub whether the repo is there. If it isn't, ask again. If it is, look inside first. Empty, or "
+        "with just this project in it, it can be left from this try: push to it yourself, or delete it and ask "
+        "again. With anything else in it, it isn't: leave it as it is. APEX deletes nothing on GitHub.")
+UNTOUCHED = "APEX made nothing there, so a repo of that name isn't from this try: leave it as it is."
 
 
 async def _has_remote(folder: Path, repo: str) -> bool:
@@ -735,7 +751,8 @@ async def _publish(request_id: uuid.UUID, action: dict, description: str, sessio
                 return await _published(request_id, plan.project_id, plan.repo, plan.folder, session_factory)
             await _git(plan.folder, "remote", "remove", "origin")
         await _end(session_factory, request_id, "failed",
-                   f"{plan.key} isn't on GitHub ({plan.url}): {e}. {LOOK} The project on this PC is as it was.")
+                   f"{plan.key} isn't on GitHub ({plan.url}): {e}. "
+                   f"{UNTOUCHED if isinstance(e, NotMade) else LOOK} The project on this PC is as it was.")
         return "failed"
     return await _published(request_id, plan.project_id, plan.repo, plan.folder, session_factory)
 

@@ -7,6 +7,7 @@ import {
   type RepoForm,
   type RepoPreview,
   askFor,
+  chosen,
   formOf,
   repoError,
   repoFiledNote,
@@ -45,8 +46,8 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
   const [problem, setProblem] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [preview, setPreview] = useState<RepoPreview | null>(null);
-  const [form, setForm] = useState<RepoForm | null>(null);
+  // What would be made and what he chose since, together: a new spec never gets the old one's name or key
+  const [shown, setShown] = useState<{ preview: RepoPreview; form: RepoForm } | null>(null);
   const [looks, setLooks] = useState(0);
 
   useEffect(() => {
@@ -57,7 +58,7 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
         setRepo(loaded);
         setFailed(false);
         if (loaded.request) setNotice(null); // the request's own line says it from here on
-        if (loaded.state !== 'ready') setPreview(null);
+        if (loaded.state !== 'ready') setShown(null);
         if (loaded.state === 'made') onStatus(ideaId, 'promoted');
       },
       (e: unknown) => {
@@ -94,28 +95,26 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
     apiFetch(`/api/ideas/${ideaId}/repo${path}`, { method: 'POST', body: JSON.stringify(data) });
 
   const look = () => run(async () => {
-    // A type he hasn't touched stays a guess
-    const chosen = form && preview?.guessed_type && form.type === preview.type ? { ...form, type: '' } : form;
-    const shown: RepoPreview = await post('/preview', chosen ?? {});
-    setPreview(shown);
-    setForm(formOf(shown));
+    const preview: RepoPreview = await post('/preview', shown ? chosen(shown.preview, shown.form) : {});
+    setShown({ preview, form: formOf(preview) });
   });
 
   const ask = (path: string, data: object) => run(async () => {
     setNotice(repoFiledNote(await post(path, data)));
-    setPreview(null);
-    setForm(null);
+    setShown(null);
     setLooks(n => n + 1);
   });
 
   if (!repo) return failed ? <div style={{ ...muted, marginBottom: '6px' }}>Could not load the repo.</div> : null;
   if (repo.state === 'no_spec' && !repo.request) return null;
   const request = repoRequestNote(repo);
+  const { preview, form } = shown ?? { preview: null, form: null };
   const changed = !!(preview && form && !sameForm(form, formOf(preview)));
+  const change = (one: Partial<RepoForm>) => setShown(now => now && { ...now, form: { ...now.form, ...one } });
   const input = (name: 'name' | 'key' | 'folder', label: string) => form && (
     <label style={{ ...muted, flex: name === 'key' ? '0 1 90px' : '1 1 180px' }}>
       {label}
-      <input value={form[name]} onChange={e => setForm({ ...form, [name]: e.target.value })} readOnly={busy} style={field} />
+      <input value={form[name]} onChange={e => change({ [name]: e.target.value })} readOnly={busy} style={field} />
     </label>
   );
   return (
@@ -152,7 +151,7 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
             {input('folder', 'Folder')}
             <label style={{ ...muted, flex: '1 1 160px' }}>
               Type
-              <select value={form.type} onChange={e => setForm({ ...form, type: e.target.value })} disabled={busy} style={field}>
+              <select value={form.type} onChange={e => change({ type: e.target.value })} disabled={busy} style={field}>
                 {preview.types.map(t => <option key={t.type} value={t.type} title={t.about}>{t.type}</option>)}
               </select>
             </label>
@@ -166,7 +165,7 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
           ))}
           <div style={{ display: 'flex', gap: '12px', marginTop: '8px', flexWrap: 'wrap' }}>
             <button type="submit" disabled={busy} style={{ ...link, fontWeight: '600' }}>{changed ? 'Show it with these changes' : 'Ask for exactly this'}</button>
-            <button type="button" onClick={() => { setPreview(null); setForm(null); setProblem(null); }} disabled={busy} style={{ ...link, color: 'var(--text-muted)' }}>Close</button>
+            <button type="button" onClick={() => { setShown(null); setProblem(null); }} disabled={busy} style={{ ...link, color: 'var(--text-muted)' }}>Close</button>
             <span style={muted}>Nothing is made before you approve and confirm it.</span>
           </div>
         </form>

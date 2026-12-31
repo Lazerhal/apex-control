@@ -43,10 +43,15 @@ export function formOf(preview: RepoPreview): RepoForm {
   return { name: preview.name, key: preview.key, type: preview.type, folder: preview.folder };
 }
 
+// What a changed form asks to see. A type he hasn't touched stays a guess
+export function chosen(preview: RepoPreview, form: RepoForm): RepoForm {
+  return preview.guessed_type && form.type === preview.type ? { ...form, type: '' } : form;
+}
+
 // What asks for exactly what was shown: the API refuses it if the files would be others by now. A type that
 // was guessed stays a guess
 export function askFor(preview: RepoPreview): RepoForm & { seen: string } {
-  return { ...formOf(preview), ...(preview.guessed_type ? { type: '' } : {}), seen: preview.contents };
+  return { ...chosen(preview, formOf(preview)), seen: preview.contents };
 }
 
 export function sameForm(one: RepoForm, other: RepoForm): boolean {

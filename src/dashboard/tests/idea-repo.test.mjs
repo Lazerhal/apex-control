@@ -53,6 +53,14 @@ test('asking sends what was shown, and that it was seen', () => {
   assert.equal(lib.askFor({ ...shown, guessed_type: true }).type, '');
 });
 
+test('only a type he chose is sent as chosen', () => {
+  const preview = { type: 'saas', guessed_type: true };
+  const form = { name: 'A', key: 'AB', type: 'saas', folder: 'a' };
+  assert.deepEqual(lib.chosen(preview, form), { ...form, type: '' });
+  assert.equal(lib.chosen(preview, { ...form, type: 'product-tool' }).type, 'product-tool');
+  assert.equal(lib.chosen({ ...preview, guessed_type: false }, form).type, 'saas');
+});
+
 test('a failed step says why', () => {
   assert.equal(lib.repoError(409, 'The project key AB is taken'), 'The project key AB is taken');
   assert.equal(lib.repoError(422, 'A project key is two to five letters'), 'A project key is two to five letters');

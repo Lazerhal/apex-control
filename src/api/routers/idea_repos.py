@@ -61,7 +61,7 @@ async def preview_repo(idea_id: uuid.UUID, data: RepoOptions, db: AsyncSession =
     return RepoPreview(
         name=project.name, key=project.key, type=project.type, guessed_type=plan.guessed_type,
         folder=project.folder, description=plan.describe(),
-        files=[RepoFile(path=path, text=_shown(content)) for path, content in plan.files().items()],
+        files=[RepoFile(path=path, text=_shown(content)) for path, content in plan.shown.items()],
         types=[RepoType(type=name, about=scaffold_files.TYPES[name][0]) for name in types],
         contents=plan.contents)
 

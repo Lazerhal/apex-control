@@ -362,14 +362,17 @@ def starter_files(project: Project, apex_id: str, day: date) -> dict[str, bytes]
         found[path] = content
     written = write(documents(project, apex_id, day), project.type, STAGE)
     found |= {path: text.encode() for path, text in {**written, SPEC_FILE: _spec(project)}.items()}
-    _check(found, written)
+    # A README, say, is the template's own if it has one
+    _check(found, written, {path for path in found if path in STARTERS and path not in project.template.files}
+           | {path for path in found if written_by_apex(path)})
     return dict(sorted(found.items()))
 
 
-# password = "three words or more", and nothing but words, is a pass phrase, unless a word in it is one that
-# a form, a hint or an error message is made of. passwordHint and the like are never one
+# password = "three words or more", or two that don't start like a label, is a pass phrase if there is
+# nothing but words, unless one of them is a word that a form, a hint or an error message is made of.
+# passwordHint and the like are never one
 _PASSWORD_NAME = re.compile(r"[\w.-]*(?:passw(?:or)?d|pwd)(?![\w.-])")
-_PHRASE = re.compile(r"[\w'-]+(?:\s+[\w'-]+){2,}")
+_PHRASE = re.compile(r"[\w'-]+(?:\s+[\w'-]+){2,}|[a-z][\w'-]*\s+[\w'-]+")
 _PROMPT = re.compile(r"\b(?:passwords?|enter|type|choose|use|your|must|least|characters?|please|forg[eo]t|wrong|invalid"
                      r"|incorrect|required|missing|too|the|an?|is|are|not|no|to|for|of|or|and)\b", re.IGNORECASE)
 
@@ -377,12 +380,14 @@ _PROMPT = re.compile(r"\b(?:passwords?|enter|type|choose|use|your|must|least|cha
 def _assigned(match: re.Match) -> bool:
     """Whether name = "value" gives a secret away. grok_guard hides more than this: there a mistake costs
     nothing, and here it would keep a repo from being made. So not a sentence (but a pass phrase), a
-    placeholder, a value that itself says password (a field's name, an address), or a key's name without
-    a digit in it."""
+    placeholder, a value that itself says password (a field's name, an address: no digit or sign in it),
+    or a key's name without a digit in it."""
     name, value = (match[1] or match[4]).casefold(), match[3] or match[5]
     if len(value.split()) > 1:
         return bool(_PASSWORD_NAME.match(name) and _PHRASE.fullmatch(value.strip()) and not _PROMPT.search(value))
-    if re.search(r"\s", value) or PLACEHOLDER.search(value) or re.search(r"password|^postgres$", value.casefold()):
+    if PLACEHOLDER.search(value) or value.casefold() == "postgres":
+        return False
+    if "password" in value.casefold() and (re.match(r"/|https?://", value) or not re.search(r"[\d!@#$%^*+~]", value)):
         return False
     return bool(re.search(r"pass|pwd", name) or re.search(r"\d", value))
 
@@ -420,7 +425,7 @@ def pieces(text: str, size: int = 50_000, overlap: int = 9_000):
         yield text[start:start + size]
 
 
-def _check(files: dict[str, bytes], written: dict[str, str]) -> None:
+def _check(files: dict[str, bytes], written: dict[str, str], from_spec: set[str]) -> None:
     folders = {"/".join(path.split("/")[:n]) for path in files for n in range(1, path.count("/") + 1)}
     for path, content in files.items():
         parts = path.split("/")
@@ -431,6 +436,7 @@ def _check(files: dict[str, bytes], written: dict[str, str]) -> None:
             raise NotSafe(f"the template has {path} both as a file and as a folder")
         text = readable(content)
         # Scribe has no exceptions: with one of these in a document it would stop writing it
-        if looks_secret(path, text) or path in written and SECRETS.search(text):
-            where = "the spec or the idea's name" if path in STARTERS or written_by_apex(path) else path
+        if (any(looks_secret(path, part) for part in pieces(text))
+                or path in written and SECRETS.search(text)):
+            where = "the spec or the idea's name" if path in from_spec else path
             raise NotSafe(f"{where} holds something that looks like a key, token or password")

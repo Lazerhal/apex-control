@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
+import threading
 import uuid
 from datetime import date
 from pathlib import Path
@@ -268,13 +269,16 @@ def files_raw(template):
     ({"s.py": b"api_key: 'hunter2x9'"}, "s.py holds"), ({"s": b"x://postgres:h7Fd9sKq2@localhost/a"}, "s holds"),
     ({"utf16.txt": "DB_PASSWORD = 'correct-horse'".encode("utf-16")}, "utf16.txt holds"),
     ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"x://shop:shop@localhost.shop.net/a"}, "s holds"),
-    ({"s.py": b"db_password = 'correct horse battery staple'"}, "s.py holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
+    ({"s.py": b"db_password = 'correct horse battery staple'"}, "s.py holds"),
+    ({"s.py": b"password = 'purple monkey'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword2024'"}, "s.py holds"),
+    ({"s.py": b"db_password: 'password!'"}, "s.py holds"), ({"README.md": b"password = 'MyPassword2024'"}, "README.md holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
 def test_files_that_may_not_be_there(template, why):
     with pytest.raises(starter.NotSafe, match=why):
         files_raw(template)
     harmless = b"access_token = oauth2_client.fetch_token()\ntoken = settings.oauth2_token\n<li data-key=\"section-1-heading\">"
     harmless += b"\nurl: postgres://postgres:postgres@localhost:5432/app\nPOSTGRES_PASSWORD: 'postgres'\n"
     harmless += b"passwordHint = 'eight or more letters'\npassword: 'At least 8 characters'\n"
+    harmless += b"password: 'Current value'\npassword_label = 'new-password'\nPASSWORD_URL = '/new/password?a=b'\n"
     harmless += b'DB_PASSWORD: "${DB_PASSWORD:?set it in infra/.env}"\n'
     harmless += b"password = 'Enter it here'\nHEADER_TOKEN = 'X-Api-Token'\npassword_url = '/reset-password'\n"
     assert files_raw({".env.example": b"API_KEY=\n", "app.py": harmless, "logo.png": b"\x89PNG\x00\xff"})["logo.png"] == b"\x89PNG\x00\xff"
@@ -513,6 +517,15 @@ async def test_asking_for_what_was_shown(client, ready, places, db):
     assert await db.fetchval("select count(*) from approval_requests") == 0
     shown = (await client.post(path(ready, "/preview"), json={})).json()
     await ask(client, ready, seen=shown["contents"])
+
+
+async def test_the_files_are_looked_through_in_a_thread(client, ready, places, monkeypatch):
+    """A large template would hold up the whole API and every job."""
+    real, where = starter.starter_files, []
+    monkeypatch.setattr(starter, "starter_files", lambda *args: where.append(threading.get_ident()) or real(*args))
+    await client.post(path(ready, "/preview"), json={})
+    await make(client, ready)
+    assert where and threading.get_ident() not in where
 
 
 async def test_the_day_between_the_request_and_the_job_does_not_stop_it(client, ready, places, db):
@@ -766,7 +779,8 @@ async def test_a_commit_since_he_read_it_is_not_sent(client, made, db):
 
 @pytest.mark.parametrize("answer, why", [
     ((1, "gh: Resource not accessible by personal access token (HTTP 403)"), "may not make repos"),
-    ((1, "gh: name already exists on this account (HTTP 422)"), "GitHub didn't make the repo"),
+    ((1, "gh: name already exists on this account (HTTP 422)"), "has a repo of that name already"),
+    ((1, "gh: Server Error (HTTP 502)"), "GitHub didn't make the repo"),
     ((0, json.dumps({"private": False, "full_name": "Lazerhal/quote-tracker"})), "nothing was pushed"),
     ((0, json.dumps({"private": True, "full_name": "Lazerhal/quote-tracker-1"})), "nothing was pushed"),
     ((0, "<html>"), "nothing was pushed"), (None, "git push failed")])
@@ -784,7 +798,10 @@ async def test_when_github_says_no_the_project_stays_as_it_was(client, made, db,
     assert await outcome(db, key) == ("failed", False)
     # Both steps share one level, so /promote idea.scaffold brings both back
     assert [tuple(row) for row in await db.fetch("select type, level from action_levels")] == [("idea.scaffold", "L1")]
-    assert any(why in m and "APEX deletes nothing on GitHub" in m for m in told), told
+    # Never to delete a repo that isn't from this try: with a plain no, none is
+    not_made = answer is not None and "HTTP 4" in answer[1]
+    (message,) = (m for m in told if why in m)
+    assert ("leave it as it is" in message and ("delete" in message) == (not not_made)), message
     assert git(made.folder, "remote") == "" and git(made.folder, "rev-parse", "HEAD") == before
     assert await db.fetchval("select github_repo from projects") is None
     if answer is not None:
