@@ -23,9 +23,9 @@ WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
-/api/costs/claude-code /api/costs/watchdog /api/ledger /api/findings /api/findings/check
-/api/friction /api/integrations /api/kill-scores /api/reports /api/reuse /api/scout/reports /api/gpu
-/api/machine/now /api/machine/agent /api/machine/modes /api/machine/rules
+/api/costs/claude-code /api/costs/watchdog /api/ledger /api/decisions /api/findings
+/api/findings/check /api/friction /api/integrations /api/kill-scores /api/reports /api/reuse
+/api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes /api/machine/rules
 /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
@@ -52,6 +52,9 @@ async def made_up(client, db) -> str:
     await post("/api/approvals", type="newsletter.send", title="Send the made-up newsletter",
                description="To the ten people on the made-up list.", requested_by="made-up",
                project="EXB")
+    await post("/api/decisions", project_id=first["id"], decision_made="Ship on Mondays only",
+               rationale="The supplier answers on Mondays.", revisit_trigger="The supplier changes.",
+               made_by="Example Owner")
     await post("/api/friction", project="EXS", text="The made-up deploy is slow", kind="annoyance")
     await post("/api/ledger/vendors", name="Example Hosting", category="hosting", amount_usd=20,
                projects=[{"project": "EXS"}])
@@ -133,7 +136,8 @@ async def test_every_page_has_its_answers(answers):
     for file in [*DASHBOARD.glob("app/**/*.tsx"), *DASHBOARD.glob("components/**/*.tsx"),
                  *DASHBOARD.glob("lib/**/*.ts")]:
         # A call that names no method only reads
-        for path in re.findall(r"""apiFetch\(\s*['"`](/[^'"`]*)['"`]\s*(?:\)|,(?!\s*\{[^}]*\bmethod\b))""",
+        for path in re.findall(r"""(?:apiFetch|fetchPage)\((?:\s*\w+ \?)?\s*['"`](/[^'"`]*)['"`]"""
+                               r"""\s*(?:\)|:|,(?!\s*\{[^}]*\bmethod\b))""",
                                file.read_text()):
             path = re.sub(r"\?.*|\$\{\w*(?:Query\(|query\}|q\}).*", "", path)
             asked.add(re.sub(r"\$\{[^}]*\}", "{id}", path))
