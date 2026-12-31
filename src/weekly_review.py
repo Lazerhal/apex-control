@@ -40,7 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import llm
 from src.api.schemas import FINDING_CLOSED_STATUSES, ReportResponse, TaskBoardProject
 from src.config import get_settings
-from src.db.models import Event, Project, Recommendation, RepoActivity, not_parked
+from src.db.models import ChangeRequest, Event, Project, Recommendation, RepoActivity, not_parked
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.github_ingest import repo_name
@@ -209,12 +209,16 @@ async def forge_merged(db: AsyncSession, report: ReportResponse) -> Section | No
 
 
 async def behind(folder: Path, project: Project, on_github: RepoActivity | None, since: datetime) -> bool:
-    """Whether GitHub had a commit of this week, when its ingestor last looked, that the checkout
-    doesn't: nothing here fetches."""
+    """Whether GitHub had a commit of this week on its main branch, when its ingestor last looked,
+    that isn't on the checkout's (also not when another branch brought it): nothing here fetches."""
     if on_github is None or not on_github.last_commit_sha or not on_github.last_commit_at \
             or on_github.last_commit_at < since or on_github.repo != repo_name(project.github_repo):
         return False
-    return await git(folder, "cat-file", "-e", f"{on_github.last_commit_sha}^{{commit}}") is None
+    branch = project.primary_branch or "main"
+    for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}", "refs/remotes/origin/HEAD"):
+        if await git(folder, "merge-base", "--is-ancestor", on_github.last_commit_sha, ref) is not None:
+            return False
+    return True
 
 
 async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | None:
@@ -223,9 +227,13 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
     rows = (await db.execute(
         select(Project, RepoActivity).outerjoin(RepoActivity, RepoActivity.project_id == Project.id)
         .where(Project.deleted_at.is_(None), not_parked()).order_by(Project.key))).all()
-    # Said already, as Forge's
-    by_forge = {(c.project.id, pr[1]) for c in report.shipped.forge_merged
-                if (pr := re.search(r"/pull/(\d+)$", c.pr_url or ""))}
+    # Said already, as Forge's: all that the report counts, not only those it lists
+    finished = func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at)
+    by_forge = {(project_id, pr[1]) for project_id, pr_url in await db.execute(
+        select(ChangeRequest.project_id, ChangeRequest.pr_url)
+        .where(ChangeRequest.status == "merged", ChangeRequest.hidden_at.is_(None),
+               finished >= report.since, finished <= report.until))
+        if (pr := re.search(r"/pull/(\d+)$", pr_url or ""))}
     by_project, seen, unread = [], set(), []
     for project, on_github in rows:
         found = {s.commit: (s.merged_at, s.label, s.headline)
@@ -381,6 +389,8 @@ COUNT_WORDS = re.compile(
     r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh"
     r"|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|dozens?|hundreds?|thousands?|twice"
     r"|doubled?|tripled?|percent)\b", re.IGNORECASE)
+# But for those with a # in front, and inside a name
+NUMBERS = re.compile(r"(?<![\w#.,$/-])\$?\d+(?:[.,]\d+)*[\w%-]*")
 # What says that something happened: every word that ends in -ed but these, and a few others
 FINISHED = re.compile(
     r"\b(?!(?:un\w+|blocked|stalled|delayed|failed|stopped|paused|queued|waited|remained|stayed|needed"
@@ -451,7 +461,8 @@ class Material:
         known = Known.of(*texts, *(name for p in about.values() for name in (p.key, p.name) if name))
         if names := unknown_names(sentence, known):
             return [f"not in the facts it is from: {', '.join(names[:5])}"]
-        if counts := [word for word in COUNT_WORDS.findall(sentence) if not known.has(word)]:
+        if counts := [word for word in COUNT_WORDS.findall(sentence) if not known.has(word)] \
+                + loose_numbers(sentence, texts):
             return [f"give no counts, the numbers stand beside your text: {', '.join(counts[:5])}"]
         for project in self.named(sentence):
             if project.id not in about and not any(project in self.named(text) for text in texts):
@@ -510,6 +521,29 @@ class Material:
                 elif sentence.text not in [other.text for other in kept]:
                     kept.append(sentence)
         return words
+
+
+def loose_numbers(sentence: str, texts: list[str]) -> list[str]:
+    """The numbers in a sentence that don't stand as they do in the facts, beside the same word: the
+    23 of a fact's "#23" is no reason to believe in "23 changes"."""
+    facts, loose = "\n".join(texts).casefold(), []
+    for number in NUMBERS.finditer(sentence):
+        said = re.escape(number[0].casefold())
+        after = re.match(r"[^\w#]*(\w+)", sentence[number.end():])
+        before = re.search(r"(\w+)[^\w#]*$", sentence[:number.start()])
+        if not number[0].isdigit():  # 14-day, 25%, $5: as a whole
+            found = re.search(rf"(?<![\w#]){said}(?![\w%])", facts)
+        elif before and before[1].casefold() in ("pr", "request", "number"):
+            found = re.search(rf"#{said}(?!\w)", facts)
+        else:
+            found = None
+        if not found and after:
+            found = re.search(rf"(?<![\w#]){said}[^\w#]+{re.escape(after[1].casefold())}(?!\w)", facts)
+        if not found and before:
+            found = re.search(rf"(?<!\w){re.escape(before[1].casefold())}[^\w#]+{said}(?!\w)", facts)
+        if not found:
+            loose.append(number[0])
+    return loose
 
 
 def cited_numbers(cites: list[str]) -> list[int]:

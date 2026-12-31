@@ -13,7 +13,7 @@ from src.config import get_settings
 from src.events import emit
 from src.scheduler.jobs import JOBS, SKIPPED
 from src.weekly_review import (
-    DONE, INFO, OPEN, Fact, Material, Section, cited_numbers, gather, plain_headline, write,
+    DONE, INFO, OPEN, Fact, Material, Section, cited_numbers, gather, loose_numbers, plain_headline, write,
 )
 from tests.test_austin_projects import bot, send  # noqa: F401 (fixture)
 from tests.test_auto_handoff import Repo
@@ -83,6 +83,7 @@ def test_a_good_answer_is_kept_whole():
     ("APX has its checkout button fixed in `cart.ts` [1]", "not in the facts it is from: cart.ts"),
     ("APX has #24 now [1]", "not in the facts it is from: 24"),
     ("12 buttons were fixed in APX [1]", "not in the facts it is from: 12"),
+    ("GGD merged 23 changes [2]", "beside your text: 23"),  # the 23 is a pull request's
     ("Two buttons were fixed in APX [1]", "give no counts"),
     ("Forty percent of APX moved [1]", "give no counts"),
     # A true sentence about the wrong project, by its key and by its name
@@ -123,6 +124,16 @@ def test_a_plan_is_made_of_what_is_still_open():
     "Nothing in APX is held up by an unanswered request [4, 5]"])
 def test_what_is_stuck_can_be_said(line):
     assert MATERIAL.sentence(line)[1] == []
+
+
+def test_numbers_stand_as_they_do_in_the_facts():
+    texts = ["GGD: merged #23: Fix 404 errors in Stage 5", "a 14-day trial for $5, 25% off", "waits for 9 days"]
+    for fine in ("#23 fixes the 404 errors", "PR 23 is in", "pull request 23", "Stage 5 moved", "stage 5, too",
+                 "a 14-day trial", "at $5", "25% off", "for 9 days", "qwen3 and v2.1"):
+        assert loose_numbers(fine, texts) == [], fine
+    for number, wrong in (("23", "merged 23 changes"), ("5", "5 changes"), ("$23", "$23 more"),
+                          ("25", "25 tasks"), ("14", "14 tasks"), ("23%", "23% off"), ("9", "9 errors")):
+        assert loose_numbers(wrong, texts) == [number], wrong
 
 
 def test_a_code_index_is_no_fact_number():
@@ -359,12 +370,30 @@ async def test_a_checkout_that_cannot_be_read_is_named(client, db, apx, checkout
     assert "Still here" in sections(week)["Changes merged"][0]
 
 
+async def test_forges_merges_are_never_said_twice(client, db, apx, checkout):
+    for n in range(1, 23):  # the report lists 20 of them
+        await change(db, apx, n, "merged")
+        checkout.merge(n, f"Forge's {n}")
+    checkout.merge(99, "By hand")
+    found = sections(await gather())
+    assert found["Changes merged"] == ["APX: merged #99: By hand"]
+
+
 async def test_a_checkout_behind_github_is_named(client, db, apx, checkout):
     checkout.merge(7, "Fetched")
     await github_read(db, apx)  # its newest commit is one the checkout doesn't have
     week = await gather()
     assert week.unread == ["all of what was merged into APX"]
     assert sections(week) == {"Changes merged": ["APX: merged #7: Fetched"]}
+    # Also when a pull request's branch brought the commit: it isn't on main here
+    checkout.git("checkout", "-q", "-b", "fetched")
+    checkout.commit("On GitHub's main")
+    await in_step(db, checkout)
+    checkout.git("checkout", "-q", "main")
+    assert (await gather()).unread == ["all of what was merged into APX"]
+    checkout.git("merge", "-q", "--ff-only", "fetched")
+    assert (await gather()).unread == []
+    await db.execute("update repo_activity set last_commit_sha = 'abc123'")
     # One from before the week changes nothing, and neither does another repo's
     await db.execute("update repo_activity set last_commit_at = now() - interval '9 days'")
     assert (await gather()).unread == []
