@@ -1,6 +1,5 @@
 """GET /api/events/stream against a real server and the real trigger."""
 import asyncio
-import gc
 import json
 import logging
 import os
@@ -321,11 +320,7 @@ async def test_a_connection_that_went_silent_does_not_keep_its_place(database, m
             with pytest.raises(TimeoutError, match="did not close"):
                 await stream_module._load_event_json(str(uuid.uuid4()))
         assert await wait_until(lambda: not stream_module._loads)
-
-        def given_back():
-            gc.collect()
-            return engine.pool.checkedout() == 0
-        assert await wait_until(given_back)
+        assert await wait_until(lambda: engine.pool.checkedout() == 0)
     finally:
         for writer in writers:
             writer.transport.abort()

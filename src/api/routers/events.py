@@ -10,6 +10,7 @@ from src.forge_rules import DEFAULT_MODULE
 import anyio
 import asyncio
 import asyncpg
+import gc
 import logging
 import uuid
 
@@ -42,7 +43,11 @@ _loads: set[asyncio.Task] = set()
 
 def _load_done(task: asyncio.Task) -> None:
     _loads.discard(task)
-    if not task.cancelled():
+    if task.cancelled():
+        # The cut-off left its connection to garbage collection, which alone gives its place in the
+        # pool back and may be hours away. Costly, but only a database that went silent gets here
+        asyncio.get_running_loop().call_soon(gc.collect)
+    else:
         task.exception()  # seen, so asyncio doesn't log it as never retrieved
 
 async def _load_event_json(event_id: str) -> str | None:
@@ -57,7 +62,7 @@ async def _load_event_json(event_id: str) -> str | None:
         await asyncio.wait({task}, timeout=DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS)
     if not task.done():
         # Cut off after all, once: a query's connection that went silent would otherwise keep its
-        # place in the pool until a restart. Now garbage collection gives that place back
+        # place in the pool until a restart. _load_done then gets that place back
         task.cancel()
         raise TimeoutError("The database did not answer, and its connection did not close")
     return task.result()
