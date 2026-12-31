@@ -2,10 +2,15 @@
 already stores. For GET /api/change-requests/grok-trial and /forge grok in Telegram.
 
 A job counts as finished once its PR is merged or closed, or it failed. It needed rescuing if it
-failed, if its PR was closed unmerged, or if someone else's commits were needed before the merge.
-Left out of that share: a request that failed before Grok started (the lane was off, no allowance
-left), which says nothing about Grok, and a merge gh could not say who wrote. More than about 3 in 10 rescued ends the trial (the master plan); that decision is Hunter's.
+failed, if its PR was closed unmerged, or if it was merged only after someone else's commits or a
+second build. Left out of that share, as they say nothing about Grok: a request that failed before
+Grok started (the lane was off, no allowance left), a run that a restart of the worker cut off, and
+a merge gh could not say who wrote. A hidden request still counts, or hiding a failure would change
+the result. More than about 3 in 10 rescued ends the trial (the master plan); that decision is
+Hunter's.
 """
+from collections import Counter
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,13 +41,17 @@ async def summary(session: AsyncSession) -> dict:
                                       .where(ChangeRequest.model == MODEL))).all()
     others = {payload.get("change_request_id"): payload.get("others_commits")
               for payload in await _payloads(session, "forge.pr_merged")}
-    merged = [others.get(str(one.id)) for one in requests if one.status == "merged"]
-    helped = sum(1 for commits in merged if commits)
-    unknown = sum(1 for commits in merged if commits is None)
+    started = {run.get("change_request_id") for run in await _payloads(session, "forge.grok_started")}
     runs = await _payloads(session, "forge.grok_finished")
-    started = {run.get("change_request_id") for run in runs}
-    failures = [str(one.id) in started for one in requests if one.status == "failed"]
-    failed = sum(failures)
+    ended = Counter(run.get("change_request_id") for run in runs)
+    # Built more than once: Hunter queued it again after it failed, so it did not work by itself
+    merged = [1 if ended[str(one.id)] > 1 else others.get(str(one.id))
+              for one in requests if one.status == "merged"]
+    helped = sum(1 for help_needed in merged if help_needed)
+    unknown = sum(1 for help_needed in merged if help_needed is None)
+    failures = [str(one.id) for one in requests if one.status == "failed"]
+    failed = sum(1 for ref in failures if ended[ref])
+    cut_off = sum(1 for ref in failures if ref in started and not ended[ref])
     # Cancelled before it had a PR: Hunter's own change of mind, not a job that went wrong
     closed = sum(1 for one in requests if one.status in ("cancelled", "rejected") and one.pr_url)
     finished = len(merged) + failed + closed
@@ -56,7 +65,8 @@ async def summary(session: AsyncSession) -> dict:
         "waiting": sum(1 for one in requests if one.status in ("queued", "planning", "building")),
         "in_review": sum(1 for one in requests if one.status in ("review", "approved")),
         "merged": len(merged), "merged_with_help": helped,
-        "merged_unknown": unknown, "failed": failed, "not_started": len(failures) - failed,
+        "merged_unknown": unknown, "failed": failed, "cut_off": cut_off,
+        "not_started": len(failures) - failed - cut_off,
         "closed": closed, "rescued": rescued, "judged": judged,
         "over_limit": judged >= TRIAL_JOBS[0] and rescued / judged > RESCUED_LIMIT,
         "runs": tokens[0], "input_tokens": int(tokens[1]), "output_tokens": int(tokens[2]),

@@ -82,10 +82,17 @@ def may_change(name: str) -> bool:
     return name in CODE_FILES or lite.may_change(name)
 
 
+def holds(text: str, key: str, piece: int = 24) -> bool:
+    """Whether text has the login's key in it, or a longer piece of it: also cut short, spread over
+    lines or with Markdown in between, all of which publishing would put together again."""
+    plain, key = (re.sub(r"[^A-Za-z0-9]", "", part) for part in (text, key))
+    return any(key[at:at + piece] in plain for at in range(0, max(len(key) - piece, 0) + 1, 8)) if key else False
+
+
 def change_problem(diff: str, key: str) -> str | None:
     """Why this staged diff may not be published, or None: Grok's login or another credential in
     what it adds, or too large a change. Never quotes the diff."""
-    if key and key in diff:
+    if holds(diff, key):
         return "the changes hold Grok's login; nothing was committed or pushed. Sign Grok out and in again"
     added, changed, in_hunk = [], 0, False
     for line in diff.split("\n"):
@@ -232,25 +239,26 @@ async def read_allowance(grok: str, lasts: float = 0) -> Allowance | None:
     sandbox, on its own login and in an empty folder, and also renews a login that would end
     within `lasts` seconds: there only, so the reviews keep a login that works."""
     folder = own_folder()
+    lasts = max(lasts, 300)  # Grok renews its login by itself this long before the end
     renewable = not login(folder)[2]
     with tempfile.TemporaryDirectory(prefix="forge-grok-") as home:
         env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "TZ") if name in os.environ}
         env |= {**GROK_ENV, **COMPAT_OFF, "HOME": home, "GROK_HOME": str(folder),
-                "GROK_AUTH_EARLY_INVALIDATION_SECS": str(int(max(lasts, 300)))}
+                "GROK_AUTH_EARLY_INVALIDATION_SECS": str(int(lasts))}
         try:
             proc = await _spawn([grok, "agent", "--no-leader", "stdio"], home, asyncio.subprocess.PIPE,
                                 env=env)
         except OSError:
             return None
         errors = asyncio.ensure_future(proc.stderr.read())  # or a full pipe would block Grok
-        try:
-            await asyncio.wait_for(_ask(proc, 1, "initialize", {
-                "protocolVersion": 1, "clientCapabilities": {}}), ALLOWANCE_SECONDS)
-            found = read_usage(await asyncio.wait_for(_ask(proc, 2, "_x.ai/billing", {}),
-                                                      ALLOWANCE_SECONDS))
-        except (TimeoutError, OSError, ValueError):
-            found = None
-        try:
+        try:  # the worker may be stopped at any point here, and must not leave Grok running
+            try:
+                await asyncio.wait_for(_ask(proc, 1, "initialize", {
+                    "protocolVersion": 1, "clientCapabilities": {}}), ALLOWANCE_SECONDS)
+                found = read_usage(await asyncio.wait_for(_ask(proc, 2, "_x.ai/billing", {}),
+                                                          ALLOWANCE_SECONDS))
+            except (TimeoutError, OSError, ValueError):
+                found = None
             until = time.monotonic() + RENEW_SECONDS
             # Never cut it off while it may be renewing: the new login would be lost, and the old
             # one no longer works. A file that can't be read for a moment is one being written
@@ -318,6 +326,11 @@ class GrokRun(ClaudeRun):
                 return "Grok did not report that it has no MCP servers, so it was stopped"
             self.reported = True
             return ""
+        # Its last message becomes the commit, the PR's title and its text, all public
+        if event.get("type") == "result" and any(
+                holds(text, self.key) for text in (str(event.get("result")), json.dumps(event))):
+            return ("Grok's last message held its login; nothing was committed or pushed. Sign Grok out and "
+                    "in again")
         message = event.get("message")
         blocks = message.get("content") if isinstance(message, dict) else None
         for block in blocks if isinstance(blocks, list) else []:
@@ -339,12 +352,17 @@ class GrokRun(ClaudeRun):
         return super().succeeded and self.reported and not self.problem
 
     @property
+    def last_message(self) -> str:
+        """What it said at the end, without anything that looks like a key or token, or ""."""
+        text = (self.result or {}).get("result")
+        return cut_text(scrub(guard(self.hide(text.strip()))), MAX_SUMMARY) if isinstance(text, str) else ""
+
+    @property
     def summary(self) -> str:
         if self.problem:
             return self.problem
-        text = (self.result or {}).get("result")
-        if isinstance(text, str) and text.strip():
-            return cut_text(scrub(guard(self.hide(text.strip()))), MAX_SUMMARY)
+        if self.last_message:
+            return self.last_message
         self.stderr = self.hide(self.stderr)
         return super().summary
 
@@ -433,8 +451,9 @@ async def check(settings) -> bool:
     print(f"Allowance: {used or f'Grok did not say{unknown}'}")
     print(f"Limits:    builds stop at {100 - settings.grok_reserve_percent}% used, "
           f"{settings.grok_jobs_per_week} jobs in 7 days")
-    print(f"Switch:    FORGE_GROK is {'on' if settings.grok else 'off'} in this shell "
-          "(the worker reads its own from ~/.config/apex/forge-worker.env)")
+    print(f"Switch:    FORGE_GROK is {'on' if settings.grok else 'off'}")
+    print("The limits and the switch are this shell's; the worker reads its own from "
+          "~/.config/apex/forge-worker.env")
     return not (no_login or short or unknown)
 
 

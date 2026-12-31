@@ -475,13 +475,15 @@ def grok_trial_text(trial: dict) -> str:
     by_itself = trial["merged"] - trial["merged_with_help"] - trial["merged_unknown"]
     lines = [f"Grok trial: {trial['finished']} of {trial['jobs']} jobs finished",
              f"Merged as Grok wrote it: {by_itself}",
-             f"Merged after someone fixed it: {trial['merged_with_help']}",
+             f"Merged after a fix or a second try: {trial['merged_with_help']}",
              f"Failed: {trial['failed']}, closed unmerged: {trial['closed']}"]
     if trial["merged_unknown"]:
         lines.append(f"Merged, could not check who fixed what: {trial['merged_unknown']}")
     lines.append(f"Waiting: {trial['waiting']}, in review: {trial['in_review']}")
     if trial["not_started"]:
         lines.append(f"Failed before Grok started, not counted: {trial['not_started']}")
+    if trial["cut_off"]:
+        lines.append(f"Cut off by a restart of the worker, not counted: {trial['cut_off']}")
     if trial["judged"]:
         lines.append(f"Rescued: {trial['rescued']} of {trial['judged']} (the trial stops above about 3 in 10)")
     used = trial["allowance_used"]

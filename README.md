@@ -1735,7 +1735,10 @@ Requests with `model=grok` (`/forge grok APX Sort the ideas list by score`) are 
 to see whether it saves Claude usage. It is off: until `FORGE_GROK=true` is in the worker's settings
 such a request fails and says so. The queue, worktree, branch, commit, PR and your merge are the same
 as for Claude. The trial is 5 to 10 small jobs on APX; `/forge grok` counts the PRs merged, the jobs
-someone else had to rescue and the allowance used. More than about 3 in 10 rescued ends it.
+someone else had to rescue and the allowance used. More than about 3 in 10 rescued ends it. A request
+that failed before Grok started, or that a restart of the worker cut off, is not held against it.
+Hiding a request does not take it out of this count. A fix made while solving a merge conflict is not
+seen: only commits of their own are.
 
 Public code only, checked as for Forge Lite (so APX alone; on private repos Grok only reviews).
 **Don't put anything private in a `/forge grok` request.** What holds it in, the strongest first:

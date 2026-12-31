@@ -19,7 +19,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Project
+from src.db.models import ChangeRequest, ControlState, Event, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
 from src.forge_worker import grok, lite
@@ -39,6 +39,7 @@ LITE_MODEL = "nemotron"  # built by Forge Lite (see lite.py), not by Claude Code
 GROK_MODEL = "grok"  # built by the Grok lane (see grok.py)
 SUPPORTED_MODELS = frozenset({"claude", LITE_MODEL, GROK_MODEL})
 GROK_TASK_TYPE = "forge.grok"  # in model_runs
+GROK_STARTED = "forge.grok_started"  # in events
 MAX_ERROR_LENGTH = 4000
 MAX_CLAUDE_MD_LENGTH = 50_000
 # The only MCP configuration Claude gets: no servers
@@ -660,6 +661,10 @@ class Worker:
             return
         logger.info("Forge job %s: starting Grok in %s on %s (allowance: %s)", job.key, job.worktree,
                     job.branch, before or "not known")
+        if not await self.event(GROK_STARTED, job):  # what the weekly number of jobs is counted from
+            await self.finish(job, "failed", "Grok's start could not be recorded, so it was not started; "
+                                             "queue the request again")
+            return
         run, started = grok.GrokRun(key=login["key"]), time.monotonic()
         try:
             await grok.start(s, run, login, job.worktree, limit, lambda: self.wait_until_not_building(job),
@@ -677,15 +682,19 @@ class Worker:
                          turns_used=run.turns, timed_out=run.timed_out, stopped_because=run.stopped,
                          exit_code=run.exit_code, allowance_before=before and before.used,
                          allowance_after=after and after.used, allowance_ends=before and before.ends)
-        await self.conclude(job, run)
+        if (status := await self.current_status(job)) != "building":
+            # Cancelled while Grok was finishing: no PR for it. finish() leaves its status alone
+            await self.finish(job, "failed", f"the request became {status} before its change was published")
+            return
+        await self.conclude(job, run, limit)
 
     async def grok_jobs_problem(self) -> str | None:
         """Why no Grok job may start now, or None: as many as a week may have ran in the last 7 days."""
         most = self.settings.grok_jobs_per_week
         async with self.sessions() as session:
-            ran = await session.scalar(select(func.count()).select_from(ModelRun).where(
-                ModelRun.task_type == GROK_TASK_TYPE,
-                ModelRun.created_at >= datetime.now(timezone.utc) - timedelta(days=7)))
+            # Written before each start, or Grok does not start: a run's own record may be missing
+            ran = await session.scalar(select(func.count()).select_from(Event).where(
+                Event.kind == GROK_STARTED, Event.created_at >= datetime.now(timezone.utc) - timedelta(days=7)))
         return (f"{ran} Grok jobs ran in the last 7 days, the most allowed (FORGE_GROK_JOBS_PER_WEEK); "
                 "queue the request again later, or for Claude") if ran >= most else None
 
@@ -1223,11 +1232,14 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         except (ValueError, KeyError, IndexError, TypeError):
             return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
-    async def conclude(self, job: Job, run: ClaudeRun) -> None:
+    async def conclude(self, job: Job, run: ClaudeRun, limit: float | None = None) -> None:
+        """limit: how many seconds the run could take, if not the usual time (Grok's login ends)."""
         s = self.settings
         problems = []
         if run.timed_out:
-            problems.append(f"timed out after {s.timeout_minutes:g} minutes")
+            short = limit is not None and limit < s.timeout_minutes * 60
+            problems.append(f"timed out after {limit / 60:.0f} minutes, when Grok's login ended" if short
+                            else f"timed out after {s.timeout_minutes:g} minutes")
         if run.hit_turn_cap:
             problems.append(f"hit the turn cap ({s.max_turns} turns) before finishing")
         if not problems and not run.succeeded:
@@ -1240,7 +1252,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         denials = list(dict.fromkeys(redact_command(d) for d in run.denials if not self.worker_only(d)))
         refused = [d for d in denials if d.startswith("Bash(")]
         if other := [d for d in denials if not d.startswith("Bash(")]:
-            problems.append(f"needs approval in headless mode: {', '.join(other)} "
+            problems.append(f"Grok tried what it may not do: {', '.join(other)}" if job.grok else
+                            f"needs approval in headless mode: {', '.join(other)} "
                             f"(add to the allow rules in {s.rules_file} if safe)")
         fields = {"turns_used": run.turns}
         if problems:
@@ -1268,7 +1281,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
     def title(job: Job, run: ClaudeRun) -> str:
         """<KEY>: <short summary>, from the first line of Claude's whole last message (never its
         error output), or else of the request."""
-        last = (run.result or {}).get("result")
+        # Grok's goes through its own filter for keys and tokens first
+        last = run.last_message if isinstance(run, grok.GrokRun) else (run.result or {}).get("result")
         # Claude's summary may already start with the key: drop it so the title isn't "KEY: KEY: ..."
         own_key = re.compile(rf"^(?:{re.escape(job.key)}\s*:\s*)+", re.IGNORECASE)
         for source in (last if isinstance(last, str) else "", job.text):
@@ -1454,10 +1468,11 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
 
     # ── Events ────────────────────────────────────────────────────
 
-    async def event(self, kind: str, job: Job, status: str = "ok", cost_usd=None, **payload):
-        await emit(kind, SOURCE, module="forge", project_id=job.project_id, actor=ACTOR,
-                   status=status, cost_usd=cost_usd, payload=job.payload(**payload),
-                   session_factory=self.sessions)
+    async def event(self, kind: str, job: Job, status: str = "ok", cost_usd=None, **payload) -> bool:
+        """Whether the event was stored."""
+        return await emit(kind, SOURCE, module="forge", project_id=job.project_id, actor=ACTOR,
+                          status=status, cost_usd=cost_usd, payload=job.payload(**payload),
+                          session_factory=self.sessions) is not None
 
     async def status_event(self, job: Job, old: str, new: str, **extra) -> None:
         """The same event the API emits for a status change, so the feed shows both alike."""

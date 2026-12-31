@@ -258,10 +258,42 @@ async def test_without_a_reserve_only_the_weekly_limit_holds(client, apx, worker
     row = await cr_row(db, "APX-2")
     assert row["status"] == "failed" and "1 Grok jobs ran in the last 7 days" in row["error"]
     # Older ones don't count
-    await db.execute("update model_runs set created_at = now() - interval '8 days'")
+    await db.execute("update events set created_at = now() - interval '8 days'")
     await new_cr(client, text="A third", model="grok")
     await worker.run_once()
     assert "7 days" not in ((await cr_row(db, "APX-3"))["error"] or "")
+
+
+async def test_the_weekly_limit_does_not_need_the_runs_own_record(client, apx, worker, lane, settings, db):  # noqa: F811
+    settings.grok_jobs_per_week = 1
+    assert (await run_grok(client, worker, db))["status"] == "review"
+    await db.execute("delete from model_runs")  # as when it could not be stored
+    await new_cr(client, text="Another", model="grok")
+    await worker.run_once()
+    assert "1 Grok jobs ran in the last 7 days" in (await cr_row(db, "APX-2"))["error"]
+
+
+async def test_grok_does_not_start_uncounted(client, apx, worker, lane, db, monkeypatch):  # noqa: F811
+    from src.forge_worker import worker as module
+    real = module.emit
+
+    async def lossy(kind, *args, **kw):
+        return None if kind == "forge.grok_started" else await real(kind, *args, **kw)
+    monkeypatch.setattr(module, "emit", lossy)
+    await failed(client, worker, db, lane, "start could not be recorded")
+
+
+async def test_a_stopped_workers_run_is_not_groks_failure(client, apx, worker, lane, db):  # noqa: F811
+    lane.plan(sleep=60)
+    await new_cr(client, text="Sort the ideas", model="grok")
+    job = asyncio.create_task(worker.run_once())
+    while not lane.calls("grok"):
+        await asyncio.sleep(0.05)
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    trial = (await client.get(f"{URL}/grok-trial")).json()
+    assert (trial["cut_off"], trial["failed"], trial["not_started"], trial["runs"]) == (1, 0, 0, 1)
 
 
 @pytest.mark.parametrize("name,called", [("bwrap", "bwrap"), ("grok", "grok"), ("rg", "ripgrep")])
@@ -306,6 +338,31 @@ async def test_grok_is_not_stopped_while_it_writes_its_new_login(client, apx, wo
     lane.login(soon(minutes=5))
     lane.allowance(10, renewed=soon(hours=5), writes_slowly=True)
     assert (await run_grok(client, worker, db))["status"] == "review"
+
+
+async def test_a_renewal_during_the_check_after_a_job_is_not_cut_off(lane):  # noqa: F811
+    lane.login(soon(minutes=2))
+    lane.allowance(10, renewed=soon(hours=5), writes_slowly=True)
+    assert (await grok.read_allowance(str(lane.bin / "grok"))).used == 10
+    assert grok.login(grok.own_folder())[1] > 4 * 3600
+
+
+async def test_a_stopped_worker_leaves_no_grok_behind(lane, monkeypatch):  # noqa: F811
+    spawned, real = [], grok._spawn
+
+    async def noted(*args, **kw):
+        spawned.append(await real(*args, **kw))
+        return spawned[0]
+    monkeypatch.setattr(grok, "_spawn", noted)
+    monkeypatch.setattr(grok, "_ask", lambda *args: asyncio.sleep(60))
+    check = asyncio.create_task(grok.read_allowance(str(lane.bin / "grok")))
+    while not spawned:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    check.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await check
+    assert spawned[0].returncode is not None
 
 
 async def test_a_login_that_is_not_renewed_is_not_used(client, apx, worker, lane, settings, db):  # noqa: F811
@@ -389,11 +446,18 @@ async def test_a_grok_that_never_reports_is_stopped(client, apx, worker, lane, d
     ([init(), said(subtype="error_max_turns")], 1, "hit the turn cap (40 turns)"),
     ([init(), said("Partly", subtype="error_during_execution")], 1, "Grok failed (exit code 1): Partly"),
     ([init()], 0, "Grok failed (exit code 0)"),
-    ([init(), said(f"I saw {KEY}")], 1, "I saw [redacted]")])
+    ([init(), said(f"I saw {KEY}")], 1, "last message held its login")])
 async def test_failed_runs(client, apx, worker, lane, db, events, exit_code, expected):  # noqa: F811
     lane.plan(events, exit=exit_code)
     await failed(client, worker, db, lane, expected, ran=True)
     assert await db.fetchval("select status from model_runs") == "failed"
+
+
+async def test_a_refused_tool_fails_the_job(client, apx, worker, lane, db):  # noqa: F811
+    refused = {"tool_name": "read_file", "tool_input": {"path": "/proc/1/environ"}}
+    lane.plan([init(), said(permission_denials=[refused])])
+    row = await failed(client, worker, db, lane, "Grok tried what it may not do: read_file(/proc/1/environ)", ran=True)
+    assert "allow rules" not in row["error"]
 
 
 async def test_a_run_that_hangs_is_stopped(client, apx, worker, lane, settings, db):  # noqa: F811
@@ -427,6 +491,36 @@ async def test_the_login_is_never_published(client, apx, worker, lane, repo, db,
     lane.plan(write={name: f"It is {KEY}.\n"})
     await failed(client, worker, db, lane, "hold Grok's login", ran=True)
     assert git("branch", "--list", "forge/*", cwd=repo["origin"]) == ""
+
+
+@pytest.mark.parametrize("text", [
+    KEY, f"Sort the ideas\n\nThe login is `{KEY}`.", f"Uses **{KEY[:20]}**{KEY[20:]}", f"Uses {KEY[:30]}",
+    f"Uses {KEY[:18]}\n{KEY[18:]}"])
+async def test_a_login_in_its_last_message_is_never_published(client, apx, worker, lane, repo, db, text):  # noqa: F811
+    lane.plan([init(), said(text)])
+    await failed(client, worker, db, lane, "last message held its login", ran=True)
+    assert git("branch", "--list", "forge/*", cwd=repo["origin"]) == ""
+
+
+async def test_a_token_in_its_last_message_is_not_in_the_title(client, apx, worker, lane, repo, db):  # noqa: F811
+    token = "ghp_" + "a1B2" * 9
+    lane.plan([init(), said(f"Use {token} for the ideas")])
+    assert (await run_grok(client, worker, db))["status"] == "review"
+    assert token not in git("log", "-1", "--format=%B", "forge/APX-1", cwd=repo["origin"])
+    assert token not in json.dumps(created(lane))
+
+
+async def test_a_job_cancelled_as_grok_ends_gets_no_pr(client, apx, worker, lane, repo, db, monkeypatch):  # noqa: F811
+    real, asked = grok.read_allowance, []
+
+    async def cancelled_meanwhile(*args):
+        asked.append(args)
+        if len(asked) == 2:  # the check after the run
+            await db.execute("update change_requests set status = 'cancelled'")
+        return await real(*args)
+    monkeypatch.setattr(grok, "read_allowance", cancelled_meanwhile)
+    assert (await run_grok(client, worker, db))["status"] == "cancelled"
+    assert created(lane) == [] and git("branch", "--list", "forge/*", cwd=repo["origin"]) == ""
 
 
 async def test_a_nested_git_folder_is_removed(client, apx, worker, lane, settings, tmp_path, db):  # noqa: F811
@@ -554,11 +648,18 @@ async def test_the_trial_only_judges_what_grok_did(client, apx, db):  # noqa: F8
     for number in (1, 2, 3):
         await happened(db, "forge.pr_merged", number, others_commits=0)
     await happened(db, "forge.pr_merged", 4, others_commits=None)
+    for number in (5, 6):
+        await happened(db, "forge.grok_started", number)
     await happened(db, "forge.grok_finished", 5)
     trial = (await client.get(f"{URL}/grok-trial")).json()
-    # 6 and 7 failed before Grok started, and nobody knows who wrote 4
-    assert (trial["finished"], trial["failed"], trial["not_started"]) == (5, 1, 2)
+    # A restart cut off 6, 7 failed before Grok started, and nobody knows who wrote 4
+    assert (trial["finished"], trial["failed"], trial["cut_off"], trial["not_started"]) == (5, 1, 1, 1)
     assert (trial["merged_unknown"], trial["judged"], trial["rescued"], trial["over_limit"]) == (1, 4, 1, False)
+    # Built twice before it could be merged
+    for _ in range(2):
+        await happened(db, "forge.grok_finished", 1)
+    trial = (await client.get(f"{URL}/grok-trial")).json()
+    assert (trial["merged_with_help"], trial["rescued"], trial["over_limit"]) == (1, 2, False)
 
 
 async def test_the_trial_needs_a_login(anon):

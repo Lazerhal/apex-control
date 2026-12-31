@@ -216,11 +216,12 @@ def test_the_trial_text_says_when_to_stop():
     from src.telegram_bot import bot
     text = bot.grok_trial_text({
         "jobs": 7, "finished": 6, "waiting": 0, "in_review": 1, "merged": 5, "merged_with_help": 2,
-        "merged_unknown": 1, "failed": 1, "not_started": 0, "closed": 0, "rescued": 3, "judged": 5,
+        "merged_unknown": 1, "failed": 1, "cut_off": 1, "not_started": 0, "closed": 0, "rescued": 3, "judged": 5,
         "over_limit": True, "runs": 7,
         "input_tokens": 1_000_000, "output_tokens": 50_000, "allowance_used": 12.5})
     assert "Merged as Grok wrote it: 2" in text and "could not check who fixed what: 1" in text
     assert "Rescued: 3 of 5" in text and "before Grok started" not in text
+    assert "Cut off by a restart of the worker, not counted: 1" in text
     assert "about 12.5% of a period, 1,050,000 tokens in 7 runs" in text and "More than 3 in 10" in text
 
 
