@@ -2053,7 +2053,8 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
                                json={"comment": rest or None})
         return filed_text(filed, f"the spec for {one_line(idea['title'])} again, "
                           + (f"with this changed: {one_line(rest)}" if rest
-                             else "from the idea as it is now"), f"{ref} redo")
+                             else "from the idea as it is now"),
+                          f"{ref} redo" + (" <what to change>" if rest else ""))
     raise ApiProblem(BUILD_USAGE)
 
 

@@ -563,9 +563,8 @@ idea, then Read the spec):
 - **Change it yourself:** Edit, on the Ideas page.
 
 Every draft and every edit is a new version, and it always takes your approval back. The ten before
-it are kept: `/build ref v1` shows one, and the Ideas page can bring it back. A draft that was asked
-for before you edited or approved the spec is thrown away, so it never replaces your own word, and
-Austin says so.
+it are kept: `/build ref v1` shows one, and the Ideas page can bring it back. When you edit or approve
+the spec while another draft is asked for, that request ends, so a draft never replaces your own word.
 
 A spec has seven sections (`SECTIONS` in `src/idea_spec.py`). A draft that leaves one empty is tried
 again, three times in all; then it is kept, and the empty ones are named. It can't be approved until

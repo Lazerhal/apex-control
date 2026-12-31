@@ -1,5 +1,6 @@
 """An idea's build spec after the first draft (src/idea_spec.py): its sections, Hunter's own changes,
 another draft, his approval, and the earlier versions, in the API and in Telegram."""
+import asyncio
 import json
 import uuid
 
@@ -89,6 +90,7 @@ async def test_a_draft_with_an_empty_section_is_tried_again_then_kept_and_named(
 async def test_the_draft_uses_the_answers_and_the_score_but_no_guesses(client, idea, db, told):
     state = {"status": "done", "fields": {
         "audience": {"value": "Small job shops", "source": "said"},
+        "reach": {"value": "me", "source": "said"},  # also part of a word of the idea
         "problem": {"value": "machine shop quotes", "source": "said", "quoted": "idea"},
         "earning": {"value": "Ten dollars a month", "source": "guess"}}}
     await db.execute("update ideas set clarification_state = $1, score_explanation = $2",
@@ -98,6 +100,7 @@ async def test_the_draft_uses_the_answers_and_the_score_but_no_guesses(client, i
     model = FakeModel()
     await idea_build.draft_specs(sessions(), model)
     (text, task, sensitive), = model.calls
+    assert "How people find it: me" in text
     assert (task, sensitive) == ("idea.spec", True)
     assert text.count("Small job shops") == 1 and "Who it's for: Small job shops" in text
     assert "64 of 100: build now" in text and "Ten dollars" not in text
@@ -221,6 +224,7 @@ async def test_another_draft_changes_what_he_asks_and_waits_for_him(client, idea
     await ok(client, filed.json()["key"])
     await idea_build.draft_specs(sessions(), model)
     (text, *_), = model.calls
+    assert "600 words" not in idea_spec.REDRAFT and "600 words" in idea_spec.SYSTEM
     assert SPEC in text and "Only quotes, no invoices" in text and "Track machine shop quotes" in text
     view = (await client.get(path(idea))).json()
     assert (view["now"]["number"], view["now"]["text"], view["state"]) == (2, SMALLER, "ready")
@@ -249,11 +253,9 @@ async def test_a_new_comment_replaces_one_that_still_waits(client, idea, spec, d
     assert res.status_code == 409 and "waits for the local model" in res.json()["detail"]
 
 
-@pytest.mark.parametrize("step, why", [("change", "version 2 of its spec came in meanwhile"),
-                                       ("approve", "you approved version 1 meanwhile"),
-                                       ("archive", "the idea is archived now")])
+@pytest.mark.parametrize("step", ["change", "approve", "archive"])
 @pytest.mark.parametrize("when", ["before", "during"])
-async def test_a_draft_never_replaces_what_he_did_meanwhile(client, idea, spec, db, told, step, why, when):
+async def test_a_draft_never_replaces_what_he_did_meanwhile(client, idea, spec, db, told, step, when):
     filed = (await client.post(path(idea, "/redraft"), json={"comment": "smaller"})).json()
     await ok(client, filed["key"])
 
@@ -278,7 +280,60 @@ async def test_a_draft_never_replaces_what_he_did_meanwhile(client, idea, spec, 
     row = await db.fetchrow("select outcome, outcome_by from approval_requests order by number desc")
     # Not counted against the type: nothing went wrong
     assert row["outcome"] == "failed" and row["outcome_by"].endswith("(not counted)")
-    assert any(why in m for m in told)
+    # His own step needs no word from Austin
+    assert any("the idea is archived now" in m for m in told) == (step == "archive")
+    if step != "archive":
+        assert (await client.get(path(idea))).json()["request"] is None
+        # Nothing holds up the next one
+        assert (await client.post(path(idea, "/redraft"), json={"comment": "x"})).status_code == 201
+
+
+async def test_a_redraft_that_waits_for_his_ok_ends_with_his_own_change(client, idea, spec, db):
+    for n, act in enumerate((lambda: client.put(path(idea), json={"text": SMALLER, "base": 1}),
+                             lambda: client.post(path(idea, "/approve"), json={"version": 2}))):
+        await client.post(path(idea, "/redraft"), json={"comment": "x"})
+        res = await act()
+        assert (res.status_code, res.json()["request"]) == (200, None)
+        assert await db.fetchval("select count(*) from approval_requests "
+                                 "where status = 'cancelled'") == n + 1
+    # Text that is the same is no change, so a request goes on
+    await client.post(path(idea, "/redraft"), json={"comment": "x"})
+    res = await client.put(path(idea), json={"text": SMALLER, "base": 2})
+    assert res.json()["request"]["comment"] == "x"
+
+
+@pytest.mark.parametrize("base, state", [(1, "you approved version 1 meanwhile"),
+                                         (3, "version 1 of its spec came in meanwhile")])
+async def test_the_job_checks_the_version_itself_too(client, idea, spec, db, told, base, state):
+    """Should a request be left over all the same, its draft isn't kept."""
+    filed = (await client.post(path(idea, "/redraft"), json={"comment": "x"})).json()
+    await ok(client, filed["key"])
+    await db.execute("update approval_requests set proposed_action = proposed_action || "
+                     "jsonb_build_object('base', $1::int) where outcome is null", base)
+    await db.execute("update ideas set status = 'spec_approved'")
+    model = FakeModel(answer=SMALLER)
+    await idea_build.draft_specs(sessions(), model)
+    assert model.calls == [] and any(state in m for m in told)
+
+
+async def test_two_redrafts_and_an_approval_at_once_leave_one_request(client, idea, spec, db):
+    first = (await client.post(path(idea, "/redraft"), json={"comment": "one"})).json()
+    answers = await asyncio.gather(
+        client.post(path(idea, "/redraft"), json={"comment": "two"}),
+        client.post(f"/api/approvals/{first['key']}/approve"),
+        client.post(path(idea, "/redraft"), json={"comment": "three"}))
+    assert {res.status_code for res in answers} <= {200, 201, 409}
+    assert await db.fetchval("select count(*) from approval_requests where outcome is null and "
+                             "status in ('pending', 'awaiting_confirm', 'approved')") == 1
+
+
+async def test_an_ask_at_l1_takes_nothing_back(client, idea, spec, db):
+    await client.post(path(idea, "/approve"), json={"version": 1})
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.to_spec', 'L1', 0) "
+                     "on conflict (type) do update set level = 'L1'")
+    res = await client.post(path(idea, "/redraft"), json={"comment": "smaller"})
+    assert (res.status_code, res.json()["level"]) == (201, "L1")
+    assert await approved_spec(idea) == (1, SPEC)
 
 
 async def test_a_draft_that_changes_nothing_is_a_failed_try(client, idea, spec, db, monkeypatch, told):
@@ -288,7 +343,8 @@ async def test_a_draft_that_changes_nothing_is_a_failed_try(client, idea, spec, 
     for _ in range(2):
         await idea_build.draft_specs(sessions(), FakeModel())
     assert (await client.get(path(idea))).json()["now"]["number"] == 1
-    assert any("changed nothing" in m and f"/build {ref(idea['id'])} redo asks again" in m for m in told)
+    assert any("changed nothing" in m and f"/build {ref(idea['id'])} redo <what to change> asks" in m
+               for m in told)
 
 
 async def test_a_spec_too_long_to_write_again_is_refused(client, idea, spec):

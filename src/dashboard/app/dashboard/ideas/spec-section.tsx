@@ -93,6 +93,8 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
     } catch (e) {
       console.error(e);
       setProblem(specError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));
+      // Something changed since the last load: show it as it is now
+      if (e instanceof ApiError && e.status === 409) setLooks(n => n + 1);
       return false;
     } finally {
       setBusy(false);
@@ -112,6 +114,11 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
     setLooks(n => n + 1);
   });
 
+  // The version his text comes after. Normally the one he started from; when a newer one came in
+  // while he was writing, the page shows that one below his text, and he may still save on top of it
+  const savesOver = Math.max(draft?.base ?? 0, spec?.now?.number ?? 0);
+  const overtaken = draft !== null && savesOver > draft.base;
+
   const save = async () => {
     if (!draft) return;
     const wrong = specFormError(draft.text);
@@ -119,7 +126,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       setProblem(wrong);
       return;
     }
-    if (await change('', 'PUT', { text: draft.text.trim(), base: draft.base })) setDraft(null);
+    if (await change('', 'PUT', { text: draft.text.trim(), base: savesOver })) setDraft(null);
   };
 
   const redraft = async () => {
@@ -171,10 +178,16 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
                 style={{ ...field, fontFamily: 'var(--mono)' }}
               />
               <div style={{ display: 'flex', gap: '12px', marginTop: '6px', flexWrap: 'wrap' }}>
-                <button type="submit" disabled={busy} style={link}>Save as version {draft.base + 1}</button>
+                <button type="submit" disabled={busy} style={link}>Save as version {savesOver + 1}</button>
                 <button type="button" disabled={busy} onClick={() => { setDraft(null); setProblem(null); }} style={{ ...link, color: 'var(--text-muted)' }}>Cancel</button>
-                <span style={muted}>Version {draft.base} is kept. Leave the headings as they are.</span>
+                <span style={muted}>Version {savesOver} is kept. Leave the headings as they are.</span>
               </div>
+              {overtaken && (
+                <>
+                  <div role="status" style={{ fontSize: '12px', color: '#F59E0B', marginTop: '8px' }}>Version {now.number} came in while you were writing. This is it; saving puts your text after it.</div>
+                  <div style={body}>{now.text}</div>
+                </>
+              )}
             </form>
           ) : (
             <>

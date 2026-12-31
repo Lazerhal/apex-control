@@ -9,8 +9,8 @@ record like every other action type.
 
 What he does with the spec then is in src/idea_spec.py: he approves it, changes it himself, or asks
 for another draft, with a comment on what should change. That is a new idea.to_spec request at the
-type's level (L2), and the version it starts from stays among the earlier ones. A draft for a version
-that was changed or approved meanwhile isn't kept: his own word wins.
+type's level (L2), and the version it starts from stays among the earlier ones. It ends when he changes
+or approves the spec himself meanwhile: his own word wins.
 
 The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
 Stage 6 of the master plan and start from idea_spec.approved(); /build says so for an approved spec.
@@ -42,7 +42,7 @@ KIND = "idea.to_spec"
 NO_NEW_SPEC = WITH_SPEC | {"promoted", "archived", "rejected", "killed"}
 REQUESTED_BY = "austin"
 # Enough to write a spec of MAX_REDRAFT_CHARS again whole; a first one is far shorter
-SPEC_TOKENS = 3_000
+SPEC_TOKENS = 4_000
 # How long one draft may wait for its turn on the GPU in a round, and how often it is tried
 GPU_WAIT_SECONDS = 60
 MAX_TRIES = 12
@@ -60,7 +60,8 @@ def ref(idea_id: uuid.UUID | str) -> str:
 
 def ask_again(idea_id, action: dict) -> str:
     """What Hunter sends to ask for the request's draft once more."""
-    return f"/build {ref(idea_id)}" + (" redo" if "base" in action else "")
+    again = "" if "base" not in action else " redo <what to change>" if action.get("comment") else " redo"
+    return f"/build {ref(idea_id)}{again}"
 
 
 class BuildRefused(Exception):
@@ -117,7 +118,9 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *,
         raise BuildRefused(409, f"The spec for {name} is too long for the local model to write again "
                                 f"({len(now.text):,} characters, it can do {MAX_REDRAFT_CHARS:,}). "
                                 "Change it on the Ideas page")
-    idea_spec.reopen(idea)
+    # At L1 it is only a suggestion: APEX drafts nothing, so what he approved stands
+    if (await approvals.type_level(db, KIND)).level != "L1":
+        idea_spec.reopen(idea)
     what = (f"with this change:\n\n{comment}\n\nThe rest stays as it is." if comment
             else "from the start, with what is known of the idea now.")
     return await _file(
@@ -129,9 +132,43 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *,
         requested_by=requested_by, automatic=True, replace=True)
 
 
+async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
+    """Hunter changed or approved the spec himself: a draft he had asked for before that isn't wanted
+    any more. idea must be locked. Commits."""
+    # One that the job is just now ending is left to it: it holds the request and waits for the idea
+    asked = (await db.execute(
+        select(ApprovalRequest)
+        .where(ApprovalRequest.type == KIND, ApprovalRequest.level != "L1",
+               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id),
+               ApprovalRequest.proposed_action["base"].astext.is_not(None),
+               ApprovalRequest.status.in_(tuple(rules.OPEN))
+               | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
+        .with_for_update(skip_locked=True))).scalars().all()
+    cancelled = [req for req in asked if req.status in rules.OPEN]
+    for req in cancelled:
+        _cancel(req)
+    for req in asked:
+        if req not in cancelled:
+            await approvals.record_outcome(db, req, "failed", "idea-specs", counts=False)
+    await db.commit()
+    for req in cancelled:
+        await approvals.approval_event("approval.cancelled", req, REQUESTED_BY, to="cancelled")
+
+
+def _cancel(req: ApprovalRequest) -> None:
+    req.status, req.decided_by, req.responded_at = "cancelled", REQUESTED_BY, approvals.now()
+    req.confirm_code_hash = req.confirm_channel = req.confirm_expires_at = None
+
+
 async def _file(db: AsyncSession, idea: Idea, *, title: str, description: str, action: dict,
                 requested_by: str, automatic: bool, replace: bool = False) -> ApprovalRequest:
     """replace: a request that still waits for Hunter's OK gives way to this one."""
+    # Locked before anything is decided: an /approve of one at the same moment is over by now, or waits
+    waiting = (await db.execute(
+        select(ApprovalRequest)
+        .where(ApprovalRequest.type == KIND, ApprovalRequest.status.in_(tuple(rules.OPEN)),
+               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id))
+        .with_for_update())).scalars().all()
     pending = await open_request(db, idea.id)
     if pending is not None and not (replace and pending.status in rules.OPEN):
         what = ("is approved and waits for the local model (it runs every 5 minutes, not while "
@@ -140,15 +177,9 @@ async def _file(db: AsyncSession, idea: Idea, *, title: str, description: str, a
         raise BuildRefused(409, f"The spec for {ref(idea.id)} {what}")
     # A waiting L1 request (filed while the type was L1) is replaced by this one, so they don't
     # pile up; held in this transaction with the idea's lock
-    waiting = [ApprovalRequest.type == KIND, ApprovalRequest.status.in_(tuple(rules.OPEN)),
-               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id)]
-    if not replace:
-        waiting.append(ApprovalRequest.level == "L1")
-    stale = (await db.execute(select(ApprovalRequest).where(*waiting).with_for_update())
-             ).scalars().all()
+    stale = [old for old in waiting if replace or old.level == "L1"]
     for old in stale:
-        old.status, old.decided_by, old.responded_at = "cancelled", REQUESTED_BY, approvals.now()
-        old.confirm_code_hash = old.confirm_channel = old.confirm_expires_at = None
+        _cancel(old)
     req = await approvals.create(db, kind=KIND, title=title[:200], description=description[:20_000],
                                  requested_by=requested_by, proposed_action=action,
                                  automatic=automatic)
@@ -276,7 +307,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         before = idea.structured_description if comment else None
         await db.commit()  # no lock held while the model works
     try:
-        answer = await model.complete(system, user, task_type="idea.spec", sensitive=True)
+        answer = await model.complete(system, user, task_type="idea.spec", sensitive=True, whole=True)
         spec = storable(answer or "")
         problem = (None if looks_like_spec(spec) and spec != before else
                    "the model gave an empty answer" if not spec else

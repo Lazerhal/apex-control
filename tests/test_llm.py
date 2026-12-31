@@ -101,6 +101,18 @@ async def test_failed_calls_are_logged_too(db, answer, error):
     assert (row["status"], row["error"]) == ("failed", error)
 
 
+async def test_an_answer_cut_at_the_token_limit_is_an_error_only_when_it_must_be_whole(db):
+    cut = httpx.Response(200, json={"choices": [{"message": {"content": "Half an"},
+                                                 "finish_reason": "length"}]})
+    assert await ask(model(cut)) == "Half an"
+    with pytest.raises(ProviderError, match="cut off at the token limit"):
+        await ask(model(cut), whole=True)
+    done = httpx.Response(200, json={"choices": [{"message": {"content": "All"}, "finish_reason": "stop"}]})
+    assert await ask(model(done), whole=True) == "All"
+    assert [r["status"] for r in await db.fetch("select status from model_runs order by created_at")] == [
+        "ok", "failed", "ok"]
+
+
 async def test_a_call_that_is_cut_off_is_no_success(db):
     asked = asyncio.Event()
 

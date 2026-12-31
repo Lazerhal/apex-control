@@ -79,11 +79,15 @@ async def get_version(idea_id: uuid.UUID, number: int, db: AsyncSession = Depend
 
 
 async def _change(db: AsyncSession, idea_id: uuid.UUID, change) -> IdeaSpec:
+    """Hunter's own step. A draft he asked for before it isn't wanted any more."""
     idea = await _idea(db, idea_id, lock=True)
+    before = idea.clarification_state
     try:
         change(idea)
     except idea_spec.SpecRefused as e:
         raise HTTPException(status_code=409, detail=f"{idea_build.ref(idea_id)}: {e}") from None
+    if idea.clarification_state != before:
+        await idea_build.end_redrafts(db, idea)
     await db.commit()
     await db.refresh(idea)
     return await _view(db, idea)

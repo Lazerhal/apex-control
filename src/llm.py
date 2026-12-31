@@ -205,9 +205,11 @@ class RoutedModel(_Routed):
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
-                       fallback_reason: str | None = None, gpu_wait: float | None = None) -> str:
+                       fallback_reason: str | None = None, gpu_wait: float | None = None,
+                       whole: bool = False) -> str:
         """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
-        gpu_wait: for this call, how long it may wait for its turn on the GPU."""
+        gpu_wait: for this call, how long it may wait for its turn on the GPU. whole: an answer
+        that the token limit cut off is an error, where part of one is no use."""
         async def ask(run: ModelRun) -> str:
             body = await self._post("/v1/chat/completions", {
                 "temperature": 0.2, "stream": False, "max_tokens": self.max_tokens,
@@ -217,6 +219,8 @@ class RoutedModel(_Routed):
                 answer = body["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):
                 raise ProviderError("the reply held no answer") from None
+            if whole and body["choices"][0].get("finish_reason") == "length":
+                raise ProviderError("the answer was cut off at the token limit")
             return _clean(answer)
         return await self._logged(ask, task_type=task_type, sensitive=sensitive,
                                   project_id=project_id, fallback_reason=fallback_reason,
