@@ -200,6 +200,7 @@ class ModelResult:
     right: int            # samples it has right every time
     rounds: int
     seconds: float | None  # an answer, on average
+    compared: float | None = None  # its mark on the samples it is set against Claude on
 
 
 @dataclass
@@ -217,7 +218,8 @@ class TypeResult:
     models: list[ModelResult]     # the best first
     claude_mark: float | None
     claude_right: int
-    claude_answers: int           # of the samples as they are now
+    claude_answers: int | None    # of the samples as they are now; None: they can't be read
+    compared_on: int              # samples in claude_mark and in ModelResult.compared
     claude_usd: float | None      # an answer, on average
     use: Use
 
@@ -272,11 +274,11 @@ async def results(db: AsyncSession, now: datetime) -> list[TypeResult]:
         asked = await claude.questions(db)
     except claude.LimitReached as e:  # an event that can't be read: no comparison, not no page
         logger.warning("Claude's answers can't be compared: %s", e)
-        asked = []
+        asked = None
     found = []
     for job in TYPES:
         theirs, costs = Marks(), []
-        tries = {s: claude.tries_of(job, s, asked) for s in job.samples}
+        tries = {s: claude.tries_of(job, s, asked or []) for s in job.samples}
         for sample, those in tries.items():
             for a in those:
                 if a.said is not None:
@@ -292,12 +294,12 @@ async def results(db: AsyncSession, now: datetime) -> list[TypeResult]:
             marks = local.get((job.key, name), Marks())
             models.append(ModelResult(
                 model=name, verdict=verdict(job, marks, theirs, compared), mark=marks.of(job.samples),
-                right=marks.right(job), rounds=marks.rounds(job),
+                right=marks.right(job), rounds=marks.rounds(job), compared=marks.of(compared),
                 seconds=round(sum(marks.seconds) / len(marks.seconds), 1) if marks.seconds else None))
         models.sort(key=lambda m: (VERDICTS.index(m.verdict), -(m.mark or 0), m.seconds or 0))
         found.append(TypeResult(
             job=job, models=models, claude_mark=theirs.of(compared), claude_right=theirs.right(job),
-            claude_answers=len(theirs.by_sample),
+            claude_answers=None if asked is None else len(theirs.by_sample), compared_on=len(compared),
             claude_usd=sum(costs) / len(costs) if costs else None, use=use.get(job.key, Use())))
     return found
 
@@ -332,13 +334,15 @@ def in_words(result: TypeResult) -> str:
         weak = "".join(f" {m.model} isn't good enough: {m.mark:.0%}." for m in result.models
                        if m.verdict == NOT_YET)
         return f"{best.model} is still being tested: {best.rounds} of {ROUNDS} rounds done.{weak}"
+    # Said when it isn't all of them, or the figures wouldn't fit the ones beside them
+    on = "" if result.compared_on == count else f", on the {result.compared_on} samples Claude answered"
     if best.verdict == CAN_MOVE:
-        return (f"{best.model} on this PC does it as well as Claude: {best.mark:.0%} against "
-                f"{result.claude_mark:.0%}.")
+        return (f"{best.model} on this PC does it as well as Claude: {best.compared:.0%} against "
+                f"{result.claude_mark:.0%}{on}.")
     if best.verdict == UNCOMPARED:
         return f"{best.model} on this PC gets {best.mark:.0%}. Not compared with Claude yet."
     if best.verdict == BEHIND:
-        return (f"Claude does it better: {result.claude_mark:.0%}, against {best.mark:.0%} for "
-                f"{best.model} on this PC.")
+        return (f"Claude does it better: {result.claude_mark:.0%}, against {best.compared:.0%} for "
+                f"{best.model} on this PC{on}.")
     return (f"Not good enough on this PC: {best.model}, the best, gets {best.mark:.0%} and has "
             f"{best.right} of {count} right every time.")

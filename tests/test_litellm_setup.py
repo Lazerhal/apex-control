@@ -51,6 +51,7 @@ def test_unused_parts_are_off():
         assert environment[name] == "True"
     assert environment["STORE_MODEL_IN_DB"] == "False"
     general = CONFIG["general_settings"]
+    assert general["cancel_on_disconnect"] is True  # an answer nobody waits for leaves the GPU
     assert general["disable_env_credential_login"] is True
     assert general["store_model_in_db"] is general["store_prompts_in_spend_logs"] is False
     assert CONFIG["litellm_settings"]["turn_off_message_logging"] is True

@@ -61,13 +61,13 @@ async def check(settings, paid: bool) -> int:
     wrong = 0
     print(f"GPU_BACKLOG: {'on' if settings.gpu_backlog else 'false, so nothing runs'}, "
           f"hours {settings.gpu_backlog_hours} ({settings.apex_timezone})")
-    reason = await wanted() or await card_busy()
-    print(f"The GPU now: {reason or 'free'}")
+    print("The GPU now: " + (await wanted() or await card_busy() or "free"))
     sample = NOTES.samples[0]
     for name, spec in bench.LocalModel.models.items():
-        if reason:  # a game, say: a model would take its memory
+        # A game, say, also one that began just now: a model would take its memory
+        if reason := await wanted() or await card_busy():
             wrong += 1
-            print(f"{spec.model}: not asked. Run this again when the GPU is free")
+            print(f"{spec.model}: not asked ({reason}). Run this again when the GPU is free")
             continue
         try:
             await bench.local_model(name, settings).complete(

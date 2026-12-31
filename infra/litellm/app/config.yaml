@@ -86,5 +86,8 @@ general_settings:
   database_url: os.environ/DATABASE_URL
   disable_env_credential_login: true  # no signing in to the admin page with the master key
   store_model_in_db: false
+  # APEX hangs up when something else wants the GPU (the nightly GPU backlog, a cancelled job): without
+  # this, LiteLLM lets the model finish an answer nobody waits for
+  cancel_on_disconnect: true
   store_prompts_in_spend_logs: false
   maximum_spend_logs_retention_period: "90d"

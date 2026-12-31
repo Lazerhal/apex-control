@@ -23,7 +23,7 @@ export type WorkKind = {
   models: LocalModelMark[]; // the best first
   claude_mark: number | null;
   claude_right: number;
-  claude_answers: number;
+  claude_answers: number | null; // null: its answers can’t be read
   runs_here: number;
   runs_elsewhere: number;
   paid_usd: number;
@@ -73,7 +73,11 @@ export function detailText(m: LocalModelMark, samples: number): string {
 }
 
 export function claudeText(row: Pick<WorkKind, 'claude_mark' | 'claude_answers' | 'samples'>): string {
-  if (row.claude_mark !== null) return markText(row.claude_mark);
+  if (row.claude_answers === null) return 'can’t be read';
+  if (row.claude_mark !== null) {
+    const part = row.claude_answers < row.samples ? ` on ${row.claude_answers} of ${row.samples}` : '';
+    return `${markText(row.claude_mark)}${part}`;
+  }
   return row.claude_answers === 0 ? 'not asked' : `${row.claude_answers} of ${row.samples} asked`;
 }
 

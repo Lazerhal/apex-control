@@ -226,6 +226,9 @@ async def _claude(round_: Round, night: Night, settings, now: datetime, may_star
                 return
             if reason := await wanted():
                 raise Yielded(reason)
+            now = datetime.now(now.tzinfo)  # a run by hand can take hours: the limit is this night's
+            if claude.night_of(now) != night.night:
+                return
             try:
                 answer = await claude.ask(job, sample, settings, now)
             except claude.AlreadyAsked:

@@ -28,7 +28,7 @@ class WorkKind(BaseModel):
     models: list[LocalModelMark]    # the best first
     claude_mark: Optional[float]
     claude_right: int
-    claude_answers: int
+    claude_answers: Optional[int]  # samples it answered; None: its answers can't be read
     runs_here: int       # in the last days
     runs_elsewhere: int
     paid_usd: float      # paid for them elsewhere in the last days

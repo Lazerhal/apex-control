@@ -70,7 +70,7 @@ def fields(**wanted) -> Callable[[str], float]:
     def mark(answer: str) -> float:
         try:
             found = json.loads(answer[answer.index("{"):answer.rindex("}") + 1])
-        except ValueError:  # no braces, or no JSON between them
+        except (ValueError, RecursionError):  # no braces, no JSON between them, or endless brackets
             return 0.0
         if not isinstance(found, dict):
             return 0.0

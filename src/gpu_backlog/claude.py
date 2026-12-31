@@ -60,19 +60,24 @@ class ClaudeModel(RoutedModel):
     """Claude through LiteLLM. Not one of llm.MODELS, so nothing else in APEX can ask it."""
     run: ModelRun | None = None  # the last call's
     run_id: uuid.UUID | None = None  # for the next call: its question names it, so both count once
-    cut_off = False  # whether its answer ran into the token limit
+    unusable: str | None = None  # why its reply can't be marked, though it came and was paid for
     models = {"claude": Model("anthropic", "claude-sonnet-5-6", "2", on_this_pc=False, deadline=125)}
 
     async def _post(self, path: str, payload: dict, run: ModelRun) -> dict:
-        self.run, self.cut_off = run, False
+        self.run, self.unusable = run, None
         run.id = self.run_id
         # This model turns down a request with a temperature
         body = await super()._post(path, {k: v for k, v in payload.items() if k != "temperature"}, run)
         if (listed := list_price(run)) is not None:
             run.cost_usd = max(run.cost_usd or Decimal(0), listed)
+        # Marked as wrong, either would make Claude's mark too low to compare with. An empty answer in
+        # a whole reply is another thing: it refused
         choices = body.get("choices")
-        self.cut_off = isinstance(choices, list) and any(
-            isinstance(c, dict) and c.get("finish_reason") == "length" for c in choices)
+        first = choices[0] if isinstance(choices, list) and choices else None
+        if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
+            self.unusable = "its reply held no answer"
+        elif first.get("finish_reason") == "length":
+            self.unusable = "its answer was cut off by the token limit"
         return body
 
 
@@ -222,17 +227,15 @@ async def ask(job: JobType, sample: Sample, settings, now: datetime, model: Clau
     model.run_id = uuid.uuid4()
     async with session_factory() as db:
         event_id = (await _reserve(db, job, sample, settings, now, model.run_id)).id
-    model.run, problem, said = None, None, ""
+    model.run, model.unusable, problem, said = None, None, None, ""
     try:
         said = await model.complete(job.system, sample.question, task_type=TASK, sensitive=False)
     except ProviderError as e:
         problem = str(e)[:200]
     run = model.run
     replied = run is not None and run.output_tokens is not None
-    if model.cut_off:
-        # It would be marked as wrong, and Claude's mark would be too low to compare with
-        problem = "its answer was cut off by the token limit"
-    usable = replied and not model.cut_off
+    problem = model.unusable or problem
+    usable = replied and not model.unusable
     if replied:
         cost = run.cost_usd
     else:

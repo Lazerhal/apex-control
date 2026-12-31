@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -145,6 +146,14 @@ def test_how_an_answer_looks_doesnt_matter(sample, answer):
 def test_code_that_would_not_work_is_wrong(sample, answer):
     job, key = sample.split("/")
     assert bench.marked(next(s for s in BY_KEY[job].samples if s.key == key), answer) == 0
+
+
+def test_an_answer_of_endless_brackets_is_a_wrong_one(monkeypatch):
+    def too_deep(text):
+        raise RecursionError
+    monkeypatch.setattr("src.gpu_backlog.samples.json.loads", too_deep)
+    for job in ("receipts", "digests"):
+        assert bench.marked(BY_KEY[job].samples[0], '{"a":' * 700 + "1" + "}" * 700) == 0
 
 
 def test_an_answer_counts_for_the_question_it_was_given_to():
@@ -329,7 +338,7 @@ async def test_claude_ahead_of_a_good_model_is_said(db):
     assert bench.in_words(found).startswith("Claude does it better: 100%, against 80%")
 
 
-async def test_a_sample_claude_never_answers_is_left_out_of_the_comparison(db):
+async def test_a_sample_claude_never_answers_is_left_out_of_the_comparison(db, monkeypatch):
     job = BY_KEY["notes"]
     await add_tested(db, job, LOCAL)
     *others, silent = job.samples
@@ -340,6 +349,15 @@ async def test_a_sample_claude_never_answers_is_left_out_of_the_comparison(db):
     await add_asked(db, job, silent, night="2026-12-29", usd="0.04", said=None)
     found = (await results())["notes"]
     assert (found.best.verdict, found.claude_mark, found.claude_answers) == ("can_move", 1, 4)
+
+    # The one it didn't answer goes wrong here: both figures are about the other four
+    await db.execute("delete from events where kind = $1", bench.KIND)
+    monkeypatch.setitem(ANSWERS, f"notes/{silent.key}", ("task", "task"))
+    await add_tested(db, job, LOCAL)
+    found = (await results())["notes"]
+    assert (found.best.verdict, found.best.mark) == ("can_move", 0.8)
+    assert bench.in_words(found) == ("qwen3:14b on this PC does it as well as Claude: 100% against "
+                                     "100%, on the 4 samples Claude answered.")
 
 
 async def test_old_answers_and_other_events_count_for_nothing(db):
@@ -495,6 +513,29 @@ async def test_an_answer_that_was_cut_off_is_no_answer(db, router, paid):
     assert asked.said is None and asked.usd == Decimal("0.04156")
 
 
+@pytest.mark.parametrize("body", [{}, {"choices": []}, {"choices": [{}]}, {"choices": "none"}])
+async def test_a_reply_with_no_answer_in_it_is_no_wrong_answer(db, router, paid, body):
+    router.reply["claude"] = httpx.Response(200, json={**body, "usage": router.usage})
+    with pytest.raises(claude.Unanswered, match="held no answer"):
+        await claude.ask(JOB, JOB.samples[0], paid, NOW)
+    async with AsyncSessionLocal() as session:
+        (asked,) = await claude.questions(session)
+    assert asked.said is None and asked.usd == Decimal("0.0016")
+
+
+async def test_a_call_counts_for_the_night_it_is_made_in(db, router, paid, card, monkeypatch):
+    """A run by hand goes on past noon: what is left waits for a round of the new night."""
+    for model in bench.MODELS:
+        await add_tested(db, JOB, model)
+    nights = iter(["one", "one", "two"])  # the round's, a call's, the next call's
+    monkeypatch.setattr(run.claude, "night_of", lambda now: next(nights))
+    monkeypatch.setattr(claude, "ask", ask := AsyncMock(return_value=claude.Asked(
+        job="notes", sample="bug", asked="x", model="m", night="one", reserved_usd=0, usd=0)))
+    monkeypatch.setattr(run, "_tonight", run.Night("one"))
+    await run.run_round(paid, any_hour=True)
+    assert ask.await_count == 1
+
+
 async def test_without_its_key_claude_is_not_asked(router, paid, monkeypatch):
     monkeypatch.setattr(paid, "litellm_claude_key", " ")
     with pytest.raises(claude.LimitReached, match="LITELLM_CLAUDE_KEY is not set"):
@@ -613,6 +654,7 @@ async def test_nothing_is_spent_while_the_record_cant_be_read(db, client, router
     assert router.asked == []
     body = (await client.get("/api/costs/local-work")).json()  # the page still shows
     assert body["claude"]["total_usd"] is None and len(body["kinds"]) == len(TYPES)
+    assert body["kinds"][0]["claude_answers"] is None  # not "not asked"
 
 
 async def test_claude_is_only_asked_what_can_change_something(db):
@@ -1046,6 +1088,10 @@ async def test_the_command(db, settings, router, card, capsys, monkeypatch):
     shown = capsys.readouterr().out
     assert "The GPU now: something else is using the GPU (90%)" in shown
     assert "qwen3:14b: not asked" in shown and len(router.asked) == before
+    card[:] = [0.0, 0.0, 90.0]  # a game begins after the first model
+    assert await cli._main(["check"]) == 1
+    shown = capsys.readouterr().out
+    assert "The GPU now: free\nqwen3:14b: ok\ngpt-oss:20b: not asked" in shown
     card[:] = [0.0]
     router.reply["agent"] = httpx.Response(401)
     assert await cli._main(["check"]) == 1
