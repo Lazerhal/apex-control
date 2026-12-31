@@ -1,5 +1,21 @@
 // The Ideas page's data and the pure helpers it uses (tested in tests/ideas.test.mjs).
 
+// One field of an idea: Hunter's own words (said) or the local model's guess
+export type IntakeField = {
+  name: string;
+  label: string;
+  value: string | null;
+  source: 'said' | 'guess' | null;
+};
+
+// What Austin's questions made of an idea (src/idea_intake.py)
+export type IdeaIntake = {
+  status: 'to_read' | 'asking' | 'to_finish' | 'done';
+  stopped: boolean;
+  fields: IntakeField[];
+  question: { number: number; total: number; text: string } | null;
+};
+
 // One idea as GET /api/ideas returns it (IdeaResponse in src/api/schemas.py)
 export type Idea = {
   id: string;
@@ -10,6 +26,8 @@ export type Idea = {
   status: string;
   source: string;
   created_at: string;
+  // null for an idea that was never read or asked about
+  intake: IdeaIntake | null;
 };
 
 // IdeaCreate's limit on the title (src/api/schemas.py), counted in characters as Python counts them
@@ -54,9 +72,22 @@ export function ideaFormError(form: { title: string; description: string }): str
   return null;
 }
 
-// The body for POST /api/ideas; the page always marks the source as the dashboard
+// The body for POST /api/ideas; the page always marks the source as the dashboard. ask: Austin asks
+// in Telegram about what the idea leaves out
 export function ideaPayload(form: { title: string; description: string }) {
-  return { title: form.title.trim(), raw_description: form.description.trim(), source: 'dashboard' };
+  return { title: form.title.trim(), raw_description: form.description.trim(), source: 'dashboard', ask: true };
+}
+
+// Where the questions about an idea stand, in one line. Its ref in Telegram is the start of its id
+export function intakeState({ id, intake }: { id: string; intake: IdeaIntake }): string {
+  if (intake.status === 'to_read') return 'The local model reads it, then Austin asks in Telegram about what it leaves out.';
+  if (intake.question) {
+    return `Austin waits in Telegram for your answer to question ${intake.question.number} of ${intake.question.total}: ${intake.question.text}`;
+  }
+  if (intake.status === 'to_finish') return 'All questions are answered; the last gaps are being filled in.';
+  const open = intake.fields.filter(f => f.source !== 'said').length;
+  if (open === 0) return 'You have said something about every part.';
+  return `${intake.stopped ? 'You stopped the questions.' : 'The questions are over.'} Send Austin /idea ${id.replaceAll('-', '').slice(0, 6)} ask to go on.`;
 }
 
 // The message for a failed save, from the API's status code (null when the request never got an answer)

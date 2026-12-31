@@ -178,7 +178,7 @@ _KEYED_CHANGES = [
 _IDEA = re.compile(
     r"(?:(?:" + _ADD + r"|i\s+have|here(?:'s| is)|got)\s+(?:a\s+|an\s+)?(?:new\s+)?idea|new\s+idea|idea)"
     + r"(?:\s*(?:[:,\-–—]\s*|\s+for\s+|\s+about\s+|\s+that\s+|\s+called\s+|\s+))(?P<rest>.+)",
-    re.IGNORECASE)
+    re.IGNORECASE | re.DOTALL)
 _SCOUT = re.compile(
     r"(?:(?P<private>privately\s+|offline\s+)?(?:research|look\s+up|search\s+(?:the\s+web\s+)?for|"
     r"find\s+out|scout)(?P<private2>\s+privately|\s+offline)?)\s+(?:about\s+)?(?P<rest>.+)",
@@ -301,6 +301,8 @@ def understand(text: str, keys: frozenset[str], commands: frozenset[str],
     found = _changes(said, keys) or _reads(said, keys)
     if found is None:
         return None
+    if found.command.startswith("/idea "):
+        found = _in_own_words(text) or found
     if found.kind in (RUN, ASK):
         name = found.command[1:].split(maxsplit=1)[0]
         if name not in commands:
@@ -422,6 +424,29 @@ def _idea_text(rest: str) -> str:
     title = rest if len(rest) <= IDEA_TITLE_CHARS else (
         rest[:IDEA_TITLE_CHARS].rsplit(" ", 1)[0] or rest[:IDEA_TITLE_CHARS])
     return f"{title.rstrip('.')} | {rest}"
+
+
+def idea_title(text: str) -> str:
+    """A title for an idea told in one go: its first sentence, cut to what a title takes."""
+    line = _one_line(text)
+    first = re.match(r"(.{8,}?)[.!?]\s", line + " ")
+    title = (first.group(1) if first else line).replace("|", "/")
+    if len(title) > IDEA_TITLE_CHARS:
+        title = title[:IDEA_TITLE_CHARS].rsplit(" ", 1)[0] or title[:IDEA_TITLE_CHARS]
+    return title.strip(" ,.:;-–—")
+
+
+def idea_command(words: str) -> str:
+    """/idea with these words, all of them and as they are, for the description."""
+    return f"/idea {idea_title(words)} | {words}"
+
+
+def _in_own_words(text: str) -> Understood | None:
+    """The /idea for a message that tells an idea. What follows "I have an idea for" is kept word
+    for word: line breaks, project names and the full stops too, which the rules take out."""
+    m = _IDEA.fullmatch(_FILLER.sub("", text.strip(), count=1))
+    words = m.group("rest").strip(" \t\r\n,:;") if m else ""
+    return Understood(ASK, idea_command(words)) if idea_title(words) else None
 
 
 def looks_like_request(text: str, keys: frozenset[str], aliases: dict[str, str] | None = None) -> bool:

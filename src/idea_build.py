@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src import approvals
+from src import approvals, idea_intake
 from src.config import get_settings
 from src.db.models import ApprovalRequest, Idea
 from src.events import emit
@@ -245,7 +245,9 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         if await approvals.is_paused(db):
             await db.rollback()
             return "paused"
-        title, raw = idea.title, idea.raw_description[:RAW_CHARS]
+        title = idea.title
+        # With what Hunter answered when Austin asked about it
+        raw = idea.raw_description[:RAW_CHARS] + idea_intake.answers_text(idea)
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",

@@ -24,6 +24,7 @@ const idea = (n, extra = {}) => ({
   status: 'new',
   source: 'telegram',
   created_at: new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString(),
+  intake: null,
   ...extra,
 });
 
@@ -74,12 +75,33 @@ describe('ideaFormError', () => {
 });
 
 describe('ideaPayload', () => {
-  test('trims both fields and marks the source as the dashboard', () => {
+  test('trims both fields and marks the source as the dashboard, with questions to follow', () => {
     assert.deepEqual(ideas.ideaPayload({ title: ' New tool ', description: ' A calculator \n' }), {
       title: 'New tool',
       raw_description: 'A calculator',
       source: 'dashboard',
+      ask: true,
     });
+  });
+});
+
+describe('intakeState', () => {
+  const id = '3fa2-c1de';
+  const intake = (extra = {}) => ({ status: 'done', stopped: false, question: null, fields: [
+    { name: 'problem', label: 'Problem', value: 'late quotes', source: 'said' },
+    { name: 'reach', label: 'How people find it', value: 'forums', source: 'guess' },
+  ], ...extra });
+  test('says what Austin waits for', () => {
+    const question = { number: 2, total: 5, text: 'Who is it for?' };
+    assert.match(ideas.intakeState({ id, intake: intake({ status: 'asking', question }) }), /question 2 of 5: Who is it for\?$/);
+    assert.match(ideas.intakeState({ id, intake: intake({ status: 'to_read' }) }), /reads it/);
+    assert.match(ideas.intakeState({ id, intake: intake({ status: 'to_finish' }) }), /filled in/);
+  });
+  test('says how to go on while something is only guessed or empty', () => {
+    assert.equal(ideas.intakeState({ id, intake: intake() }), 'The questions are over. Send Austin /idea 3fa2c1 ask to go on.');
+    assert.match(ideas.intakeState({ id, intake: intake({ stopped: true }) }), /^You stopped the questions\./);
+    const said = intake().fields.map(f => ({ ...f, source: 'said' }));
+    assert.match(ideas.intakeState({ id, intake: intake({ fields: said }) }), /every part/);
   });
 });
 
