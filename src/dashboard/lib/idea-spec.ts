@@ -67,7 +67,7 @@ export function filedNote(filed: SpecFiled): string {
     : `${filed.key} is filed. Approve it on the Approvals page and the local model starts.`;
 }
 
-// Who wrote a version and what for, e.g. "version 2, the local model: make it smaller"
+// Who wrote a version and what for, e.g. Version 2, by the local model, after “make it smaller”
 export function versionLine(version: SpecVersion): string {
   const by = version.by === 'hunter' ? 'in your words' : 'by the local model';
   return `Version ${version.number}, ${by}${version.comment ? `, after “${version.comment}”` : ''}`;

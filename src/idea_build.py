@@ -46,7 +46,7 @@ SPEC_TOKENS = 4_000
 # How long one draft may wait for its turn on the GPU in a round, and how often it is tried
 GPU_WAIT_SECONDS = 60
 MAX_TRIES = 12
-# After as many tries a draft with a section missing is kept all the same, and Austin names it
+# After as many drafts with a section missing the last is kept all the same, and Austin names it
 COMPLETE_TRIES = 3
 # Rounds a request may get no turn on the GPU (other work holds it) before it ends: a day of rounds
 MAX_BUSY_ROUNDS = 288
@@ -343,11 +343,14 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             # Paused while the model worked: nothing is kept, and it is drafted again after /resume
             await db.rollback()
             return "paused"
-        if problem or (absent and _count(req, "tries") + 1 < COMPLETE_TRIES):
-            tries = _count(req, "tries") + 1
+        tries = _count(req, "tries") + 1
+        # Counted apart: a try that gave no draft at all (a timeout) says nothing about what's missing
+        incomplete = _count(req, "incomplete") + bool(absent)
+        if problem or (absent and incomplete < COMPLETE_TRIES and tries < MAX_TRIES):
             problem = problem or f"nothing under {idea_spec.listed(absent)}"
             if tries < MAX_TRIES:
-                req.proposed_action = {**(req.proposed_action or {}), "tries": tries}
+                req.proposed_action = {**(req.proposed_action or {}), "tries": tries,
+                                       "incomplete": incomplete}
                 await db.commit()
                 logger.info("%s: no spec yet (%s), try %s of %s", name, problem, tries, MAX_TRIES)
                 return "later"

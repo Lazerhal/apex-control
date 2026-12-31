@@ -43,8 +43,10 @@ def _fields(version: idea_spec.Version) -> dict:
 
 
 async def _view(db: AsyncSession, idea: Idea) -> IdeaSpec:
-    now, given = idea_spec.current(idea), idea_spec.approval(idea)
     closed = idea.status in idea_build.NO_NEW_SPEC - idea_spec.WITH_SPEC
+    # A text on an idea with another status is no spec yet, as every step here has it
+    now = idea_spec.current(idea) if closed or idea.status in idea_spec.WITH_SPEC else None
+    given = idea_spec.approval(idea)
     req = None if closed else await idea_build.open_request(db, idea.id)
     return IdeaSpec(
         idea_ref=idea_build.ref(idea.id), idea_status=idea.status or "new",
