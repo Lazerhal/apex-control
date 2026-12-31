@@ -306,7 +306,8 @@ async def _refresh_rules(db: AsyncSession) -> int:
              if isinstance(idea.score_breakdown, dict) and idea.status not in DECIDED
              and idea.score_breakdown.get("rules") != rules.RULES]
     for idea_id in stale:
-        if (idea := await locked(db, idea_id)) is not None:
+        # Looked at again now that it is locked: it may have been decided since
+        if (idea := await locked(db, idea_id)) is not None and idea.status not in DECIDED:
             keep(idea)
         await db.commit()
     return len(stale)
@@ -346,6 +347,8 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
             return "moved on"
         if material(idea).basis != m.basis:
             return "later"  # its text changed while the model read it
+        if questions_open(idea) and not was_asked(idea):
+            return "questions open"  # Austin began to ask meanwhile: the answers count too
         # Both held until this transaction ends, so a /pause or a drop at the same moment waits
         if (await approvals.control_state(db, share=True)).paused:
             return "paused"
@@ -393,11 +396,13 @@ async def score_ideas(session_factory=None, model=None) -> None:
         await _refresh_rules(db)
         automatic = (await approvals.type_level(db, KIND)).level == "L4"
         ideas = [idea for idea in await _ideas(db) if due(idea, automatic)]
-        # Thin ones cost nothing; then what Hunter asked for, then the ones tried the least
+        # Thin ones cost nothing; then what Hunter asked for, then the ones tried the least, and of
+        # those the oldest, so new ideas never keep an old one waiting
         thin = [idea.id for idea in ideas if material(idea).thin]
         rest = sorted((idea for idea in ideas if not material(idea).thin),
                       key=lambda idea: (not was_asked(idea),
-                                        _count(idea, "tries") + _count(idea, "misses")))
+                                        _count(idea, "tries") + _count(idea, "misses"),
+                                        idea.created_at))
         rest = [idea.id for idea in rest[:PER_ROUND]]
     for idea_id in thin + rest:
         result = await score_one(idea_id, session_factory, model or _model(), automatic)
@@ -447,7 +452,7 @@ async def _main(wanted: str | None, save: bool, model=None) -> int:
             try:
                 answer = await (model or _model()).complete(SYSTEM, prompt(m, others),
                                                             task_type="idea.score", sensitive=True)
-                suggested = rules.read_answer(storable(answer), m.own_words, others)
+                suggested = rules.read_answer(storable(answer or ""), m.own_words, others)
             except (ProviderError, rules.BadAnswer) as e:
                 print(f"No score: {e}")
                 return 1

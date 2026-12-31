@@ -475,6 +475,17 @@ async def test_an_idea_changed_while_the_model_works_is_read_again(client, idea,
     assert (await score_of(client, idea))["total"] == 60
 
 
+async def test_questions_that_open_while_the_model_works_are_waited_for(client, idea, db):
+    class AustinAsks(FakeModel):
+        async def complete(self, *args, **kwargs):
+            await db.execute("update ideas set clarification_state = $1, updated_at = now()",
+                             intake("asking"))
+            return await super().complete(*args, **kwargs)
+    await run(AustinAsks(answer(values(7))))
+    score = await score_of(client, idea)
+    assert (score["state"], score["waiting"], score["questions_open"]) == ("none", True, True)
+
+
 async def test_decided_and_deleted_ideas_are_left_alone(client, idea, db):
     await db.execute("update ideas set status = 'killed'")
     model = FakeModel(answer(values(7)))
@@ -506,13 +517,14 @@ async def test_below_l4_only_what_hunter_asks_for_is_scored(client, idea, db):
     assert (await client.get("/api/approvals")).json() == []
 
 
-async def test_a_round_takes_a_few_ideas_the_asked_one_first(client, idea, db):
+async def test_a_round_takes_a_few_ideas_the_asked_one_first_then_the_oldest(client, idea, db):
     for n in range(4):
-        await client.post("/api/ideas", json={"title": f"Idea number {n}", "raw_description": TEXT})
-    await client.post(f"/api/ideas/{idea['id']}/score")  # the oldest
+        res = await client.post("/api/ideas", json={"title": f"Idea number {n}", "raw_description": TEXT})
+    await client.post(f"/api/ideas/{res.json()['id']}/score")  # the newest
     model = FakeModel(answer(values(7)))
     await run(model)
-    assert len(model.calls) == idea_score.PER_ROUND and TITLE in model.calls[0][0]
+    assert [call[0].split("\n")[0] for call in model.calls] == [
+        "The idea: Idea number 3", f"The idea: {TITLE}", "The idea: Idea number 0"]
     await run(model)
     assert await db.fetchval("select count(*) from ideas where score_total = 70") == 5
 
@@ -524,6 +536,21 @@ async def test_new_rules_work_the_score_out_again_without_the_model(client, idea
                      "score_breakdown = jsonb_set(score_breakdown, '{rules}', '0')")
     await run(model)
     assert await db.fetchval("select score_total from ideas") == 70 and len(model.calls) == 1
+
+
+async def test_an_idea_decided_meanwhile_keeps_its_score_when_the_rules_change(client, idea, db,
+                                                                              monkeypatch):
+    await run(FakeModel(answer(values(7))))
+    await db.execute("update ideas set score_total = 1, "
+                     "score_breakdown = jsonb_set(score_breakdown, '{rules}', '0')")
+    lock = idea_score.locked
+
+    async def decided_first(session, idea_id):
+        await db.execute("update ideas set status = 'promoted'")
+        return await lock(session, idea_id)
+    monkeypatch.setattr(idea_score, "locked", decided_first)
+    await run(FakeModel(answer(values(7))))
+    assert await db.fetchval("select score_total from ideas") == 1
 
 
 # ── Hunter's own values ───────────────────────────────────────────

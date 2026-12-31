@@ -120,7 +120,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
       },
       (e: unknown) => {
         console.error(e);
-        if (newest) setFailed(true);
+        if (newest && changes.current === before) setFailed(true);
       },
     );
     return () => { newest = false; };
