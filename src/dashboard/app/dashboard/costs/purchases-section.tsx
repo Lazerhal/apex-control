@@ -22,7 +22,6 @@ import {
   purchasesPath,
   spanWith,
   totalText,
-  withBooked,
 } from '@/lib/purchases';
 
 const table: CSSProperties = {
@@ -100,8 +99,6 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
       const booked: Purchase = await apiFetch('/api/ledger/purchases', { method: 'POST', body: JSON.stringify({ ...body, again }) });
       setForm(null);
       setSaved(booked);
-      latestLoad.current++; // a list asked for before it was booked doesn't have it
-      setData(prev => prev && withBooked(prev, booked));
       setSpan(prev => spanWith(body.bought_on, today, prev));
     } catch (e) {
       setProblem(failure('book it', e));
@@ -152,7 +149,8 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
         <select aria-label="How far back" value={span} onChange={e => setSpan(Number(e.target.value))} style={input}>
           {SPANS.map(s => <option key={s.days} value={s.days}>{s.label}</option>)}
         </select>
-        {!form && <button style={primary} onClick={() => { setProblem(null); setTwice(null); setSaved(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
+        {/* Not before the list is there: it says which day it is for APEX */}
+        {!form && <button style={primary} disabled={!data && !loadFailed} onClick={() => { setProblem(null); setTwice(null); setSaved(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
       </div>
       {loadFailed && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>Could not load what was bought once.</div>}
       {form && (
