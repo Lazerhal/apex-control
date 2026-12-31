@@ -549,6 +549,30 @@ async def test_two_albums_at_once_keep_their_own_words(austin, monkeypatch):  # 
     assert "old" not in austin.bot.album_captions and "old" not in austin.bot.album_seen
 
 
+async def test_an_album_that_still_waits_is_never_dropped(austin, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.1)
+    monkeypatch.setattr(austin.bot, "ALBUMS_KEPT", 1)
+    # Each picture without words waits on the caption of its own album
+    words = await asyncio.gather(*(austin.bot.album_caption(album, caption) for album, caption in
+                                   (("1", "one"), ("2", "two"), ("3", "three"), ("1", ""), ("2", ""))))
+    assert words == ["one", "two", "three", "one", "two"]
+    await austin.bot.album_caption("4", "")
+    assert list(austin.bot.album_seen) == ["4"] and not austin.bot.album_captions
+
+
+async def test_a_download_that_hangs_does_not_hold_the_next_picture(austin, answers,  # noqa: F811
+                                                                    monkeypatch):
+    monkeypatch.setattr(austin.bot, "PICTURE_DOWNLOAD_SECONDS", 0.05)
+    answers.answers = [LOOK]
+
+    class Hanging(FakePicture):
+        async def get_file(self):
+            await asyncio.Event().wait()
+    hung, fine = await asyncio.gather(show(austin, Hanging()), show(austin, FakePicture()))
+    assert hung == ["Could not download the picture from Telegram. Try again."]
+    assert len(fine) == 1 and fine != hung
+
+
 async def test_an_album_that_comes_in_slowly_waits_for_its_words(austin, monkeypatch):  # noqa: F811
     monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.3)
     captions = []
