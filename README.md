@@ -23,6 +23,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scout/` — Scout: web research with sources
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
+- `src/gpu_backlog/` — Nightly GPU backlog: the search index, and which kinds of work this PC's models can do
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -181,7 +182,7 @@ this, and the migration runs without it.
    cd ~/repos/apex-control/infra/litellm && docker compose restart litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
    ```
 
-   It says `apex: ready` and `hermes: ready`.
+   It says `apex: ready`, `hermes: ready` and `claude: not set up`.
 3. Give APEX's Postgres pgvector. The database stays where it is; only the image changes, to the
    official one with pgvector for the same Postgres version. That image sorts text in another way than
    the `alpine` one, so **every index has to be rebuilt before APEX writes again** (step d), or rows
@@ -670,8 +671,8 @@ after the last one), with the measurements behind them.
 ### GPU broker
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
-waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), Hermes and
-semantic search.
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), Hermes,
+semantic search and the nightly GPU backlog.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
   local model) and a semantic search go ahead of the overnight batch, the local reviews and the
@@ -1051,6 +1052,65 @@ through Austin how many seconds after the switch away it stopped: it passes with
 (one 30-second look plus a read), timed from the first switch away after the switch to
 Covert. It leaves the batch's record of which switch had its run alone,
 so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
+
+### Nightly GPU backlog
+
+The least urgent work for the GPU, in the hours nobody wants it (`src/gpu_backlog`). Every 10 minutes from
+1:00 to 6:00 (`GPU_BACKLOG_HOURS=1-6`) the `gpu-backlog` job looks whether the GPU is idle, and if so
+takes the next pieces of work:
+
+1. **The search index** (Semantic search), once a night: what the hourly job left while the PC was in
+   use, and a check of whether the embedding model still gives the vectors it gave before. When it
+   doesn't (another model behind the same name), nothing would fail, but searches would get worse: all
+   vectors are then made again, over as many nights as it takes.
+2. **Sample jobs** on the models on this PC, `qwen3:14b` and `gpt-oss:20b`: five small ones of each of
+   eight kinds of work, such as Austin's plain-language requests, summaries of merged changes,
+   Scout's answers and figures out of a receipt (`samples.py`). They are made up: nothing in them
+   comes from a project. Where APEX has the job already, it is asked with that job's own rules. Code
+   marks every answer the same way, whichever model gave it. A model does each sample three times, and
+   once more every 30 days or when the sample or the job's rules change.
+3. **The same samples on Claude**, to compare with. This is the one part that costs money. **It is off**
+   until you turn it on, see below.
+
+**It gives way to everything.** It doesn't start, and stops within about 10 seconds in the middle of an
+answer, while APEX is paused, a `/gpu` hold is on (gaming, the PC in use, a power loss), the overnight
+batch runs, or any other job runs on or waits for the GPU. Between two pieces of work it also reads the
+card with `nvidia-smi`, for a game that set no hold (20% busy or more, three looks in a row). A piece
+that was cut off is done again later. Such a call is a failed `backlog.sample` row in `model_runs`
+("cut off").
+
+**What comes of it:** the Costs page, "Work this PC could do" (`GET /api/costs/local-work`), or
+`.venv/bin/python -m src.gpu_backlog`. For each kind of work it says how well each model here does it,
+how well Claude does, how often that work ran in the last 30 days, and the money: what was paid for it
+elsewhere, or what it would have cost on Claude had it not run here. A model does a kind of work well
+from 80% on, and as well as Claude when it is at most 5 points behind. It only recommends: **no job is
+moved**. Five small samples show what a model can't do better than what it can, so try a job for real
+before moving it.
+
+By hand, whatever the hour:
+
+```sh
+.venv/bin/python -m src.gpu_backlog check   # is it set up, and does each model answer
+.venv/bin/python -m src.gpu_backlog run     # its work now; it still gives way, Ctrl+C stops it
+```
+
+`GPU_BACKLOG=false` turns all of it off.
+
+**Comparing with Claude (paid, off).** It asks `claude-sonnet-5-6` each sample once and keeps the answer,
+so the whole comparison is one cost of about $0.25, not one a night. Only kinds of work that a model
+here does well are asked: for the others the answer would change nothing. The limits:
+
+- `GPU_BACKLOG_CLAUDE_NIGHT_USD` ($0.50) and `GPU_BACKLOG_CLAUDE_TOTAL_USD` ($2, for good, not a month).
+  Before each call the most it could cost (up to $0.06) is written down first, and there is no call when
+  that would pass a limit or can't be written down. A call that was cut off keeps counting as the most.
+- The key it uses opens nothing but that model, and has a lifetime budget of $2 in LiteLLM
+  (`infra/litellm/app/keys.py`), which holds whatever APEX does.
+- Every call is a `backlog.claude` row in `model_runs` with its cost, so it is in Ledger's and the
+  Costs page's model spend and in the credit watchdog's "shared" row. Don't add its API key to
+  `ANTHROPIC_COST_TARGETS`: it would be counted twice.
+
+A change to a sample or to a job's rules makes its answers old, and Claude is asked those again, within
+the same limits. To turn it on, follow "Claude, for the nightly GPU backlog" in `infra/litellm/README.md`.
 
 ### What merged changes did
 

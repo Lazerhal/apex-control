@@ -213,6 +213,19 @@ class Settings(BaseSettings):
     # Semantic search (src/semantic): every hour what is new or changed is indexed with a local
     # model, once APEX's Postgres has pgvector. false: nothing is indexed and a search is refused
     semantic_search: bool = True
+    # The nightly GPU backlog (src/gpu_backlog): while nothing else wants the GPU at night, semantic
+    # search's index is brought up to date and sample jobs show how well the models on this PC do
+    # APEX's kinds of work. false: none of it
+    gpu_backlog: bool = True
+    # Its hours in APEX_TIMEZONE, as first-last (24 hours): 1-6 is from 1:00 until 6:00
+    gpu_backlog_hours: str = "1-6"
+    # Whether it also asks a paid Claude model the sample jobs, to compare with. Off until turned on.
+    # It never spends more than this many US dollars a night, and in all
+    gpu_backlog_claude: bool = False
+    gpu_backlog_claude_night_usd: float = Field(0.50, ge=0, le=5, allow_inf_nan=False)
+    gpu_backlog_claude_total_usd: float = Field(2, ge=0, le=25, allow_inf_nan=False)
+    # The key to that model in LiteLLM (infra/litellm), which opens nothing else
+    litellm_claude_key: str = ""
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False
@@ -401,6 +414,15 @@ class Settings(BaseSettings):
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError("APEX_TIMEZONE must be an IANA time zone name, e.g. America/Chicago") from None
+        return value
+
+    @field_validator("gpu_backlog_hours")
+    @classmethod
+    def backlog_hours_are_hours(cls, value: str) -> str:
+        value = value.replace(" ", "")
+        found = re.fullmatch(r"([0-9]{1,2})-([0-9]{1,2})", value)
+        if not found or int(found[1]) > 23 or int(found[2]) > 24 or found[1] == found[2]:
+            raise ValueError("GPU_BACKLOG_HOURS must be two different hours as first-last, e.g. 1-6")
         return value
 
     @field_validator("morning_brief_time")
@@ -627,6 +649,12 @@ class Settings(BaseSettings):
             seen.add(project_id)
             keys.add(key.upper())
         return value
+
+    @property
+    def gpu_backlog_window(self) -> tuple[int, int]:
+        """GPU_BACKLOG_HOURS: the hour it starts at, and the one it ends at."""
+        start, _, end = self.gpu_backlog_hours.partition("-")
+        return int(start), int(end)
 
     @property
     def credit_budgets(self) -> dict[str, float]:

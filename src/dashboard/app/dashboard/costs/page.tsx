@@ -4,6 +4,7 @@ import { apiFetch } from '@/lib/api';
 import ClaudeTokensSection from './claude-tokens-section';
 import CreditWatchdogSection from './credit-watchdog-section';
 import LedgerSection from './ledger-section';
+import LocalWorkSection from './local-work-section';
 import {
   type Costs,
   type ItemKind,
@@ -432,6 +433,10 @@ export default function CostsPage() {
 
       <Section title="Model budgets, last 30 days" note="The credit watchdog: what each project spends on each model against its budget a month, whatever the window above, and which cheaper model could take the work.">
         <CreditWatchdogSection refresh={data.since} />
+      </Section>
+
+      <Section title="Work this PC could do" note="At night, while nothing else wants the GPU, the models on this PC do made-up sample jobs of each kind of work. This is how well they do them, next to Claude. It only recommends: no job is moved.">
+        <LocalWorkSection refresh={data.since} />
       </Section>
 
       <Section title={`Claude Code tokens, last ${shownDays} days`} note="Every Claude Code run on the build node (Forge, the worker, Remote Control, Duet and your own sessions), from its session logs and its live metrics. Token counts only, never the prompts or code.">
