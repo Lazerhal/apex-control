@@ -39,7 +39,11 @@ QUIET_RATIONALE = {
     "posthog": "Back within the usual range at the last read. Before: ",
     # src/scribe/freshness.py
     "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
+    # src/kill_score.py
+    "oracle": "Not flagged any more, or the project is parked or retired. Before: ",
 }
+# The module a source's findings come from, when it isn't sentinel
+MODULES = {"scribe": "scribe", "oracle": "oracle"}
 
 
 def ref_of(signals) -> str | None:
@@ -186,7 +190,7 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):
         for finding, draft in items:
             await emit(kind, "findings-ingest", project_id=finding.project_id,
-                       module="scribe" if draft.source == "scribe" else "sentinel",
+                       module=MODULES.get(draft.source, "sentinel"),
                        payload={"finding_id": str(finding.id), "source": draft.source,
                                 "severity": draft.severity, "type": draft.type})
     if unknown:
