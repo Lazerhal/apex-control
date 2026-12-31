@@ -579,8 +579,8 @@ page uses `/api/ideas/{id}/spec` (`src/api/routers/idea_specs.py`); only you can
 Once you have approved a spec, `/build ref repo` works out the project it would become and files an
 `idea.scaffold` request that says exactly what will be made: the name, the project key, the type, the
 folder and every file (`src/scaffold.py`). The Ideas page does the same under Repo and project, and
-shows what is in each file. Nothing is made until you `/approve` it and `/confirm` the code (L3; were you to
-promote the type to L4, these requests would still ask). About a minute later the `idea-scaffolds` job:
+shows what is in each file. Nothing is made until you `/approve` it and `/confirm` the code (L3, and
+the type never moves up). About a minute later the `idea-scaffolds` job:
 
 - makes the folder in `~/repos` (`SCAFFOLD_DIR`), a git repo with the starter files in one commit;
 - registers the project in APEX, in planning, with the spec's first steps as its tasks;
@@ -674,10 +674,10 @@ type back one level at once (L4 to L3, L2 to L1, and L3 to L1, never to L2, whic
 the confirm code) and Austin says so. A sub-type (`sentinel.restart.retry`) shares its parent's
 level and record. Only runs filed at the type's current level, since its last change, count: after
 20 clean ones in a row Austin offers to move it up one level, which only you can do:
-`/promote <type>`. Money, secrets, deploys, outreach, shutdown and reboot never move up, nor do
-types outside the master plan's table. The one exception: after a failure drops shutdown or
-reboot to L1, `/promote machine.shutdown` (or `machine.reboot`) brings it back to L3, with its
-confirm code, and never higher. The dashboard lists every type's level and clean runs
+`/promote <type>`. Money, secrets, deploys, outreach, shutdown, reboot and new repos never move up,
+nor do types outside the master plan's table. The one exception: after a failure drops shutdown,
+reboot or new repos to L1, `/promote machine.shutdown` (or `machine.reboot`, `idea.scaffold`) brings
+it back to L3, with its confirm code, and never higher. The dashboard lists every type's level and clean runs
 (`GET /api/approvals/levels`).
 
 A late or wrong code, or one sent from the other place (a Telegram code on the dashboard), ends

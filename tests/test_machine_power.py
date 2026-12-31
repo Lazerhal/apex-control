@@ -356,8 +356,7 @@ async def test_promote_never_moves_it_past_l3(client, kind):
     assert rules.back_from_l1(kind) and rules.is_fixed(kind)
 
 
-def test_only_shutdown_and_restart_come_back_from_l1():
-    # The other fixed types still never move up
+def test_the_plans_other_fixed_types_never_come_back_from_l1():
     for kind in ("money.spend", "secrets.rotate", "deploy.apex", "outreach.email"):
         assert rules.is_fixed(kind) and not rules.back_from_l1(kind)
 

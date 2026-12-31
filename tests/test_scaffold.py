@@ -990,6 +990,18 @@ async def test_it_never_runs_by_itself_whatever_its_record(client, ready, places
     assert (req["level"], req["status"]) == ("L3", "pending")
 
 
+async def test_it_is_never_offered_to_move_up(client, ready, db, told):
+    """At L4 a failure would no longer drop it: its requests stay at L3. From L1 it comes back to L3."""
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.scaffold', 'L3', 25)")
+    await make(client, ready)
+    assert await db.fetchval("select clean_runs from action_levels") == 26
+    assert not any("/promote" in m for m in told)
+    for kind in ("idea.scaffold", "idea.scaffold.github"):
+        res = await client.post(f"/api/approvals/levels/{kind}/promote")
+        assert res.status_code == 409 and "never higher" in res.json()["detail"]
+    assert await db.fetchval("select level from action_levels") == "L3"
+
+
 def test_the_job_is_scheduled():
     from src.scheduler.jobs import JOBS
     (job,) = [j for j in JOBS if j.id == "idea-scaffolds"]

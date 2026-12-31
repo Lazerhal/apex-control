@@ -1,8 +1,8 @@
 """/build <idea> repo: a new project's repo from an idea's approved spec, after Hunter's OK.
 
 Two steps, each a request of its own (idea.scaffold, L3 in the master plan's "Approval levels by
-action type" table: /approve, then /confirm with a code). Never more automatic than that, whatever
-record the type builds up.
+action type" table: /approve, then /confirm with a code). Never more automatic than that: the type
+doesn't move up, whatever record it builds up (approval_rules.FIXED).
 
 1. The repo (idea.scaffold). The request says exactly what will be made: name, project key, type,
    folder and every file. Once it is confirmed, the idea-scaffolds job makes the folder on this PC
