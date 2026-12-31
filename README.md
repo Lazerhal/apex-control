@@ -1684,7 +1684,7 @@ outside this PC. It is L1: it only suggests.
 | Fewer visitors | GA4's visitors (from 50) or Google's clicks (from 20) down 30% or more on the 7 days before; one finding for both | high from 50%, else medium |
 | Seen on Google, not clicked | 300 views or more in 7 days: on the first page with under 2% clicking, or on the second page | medium, low |
 | Visitors, but no income | 100 visitors or more in 7 days and no income in 30, as Ledger and the documents know it | medium when it costs something, else low |
-| A renewal nobody needs | A paid vendor renews within 14 days and only paused, parked or retired projects use it | medium from $10, else low |
+| A renewal nobody needs | A paid vendor renews within 14 days, only paused, parked or retired projects use it and no project plans to | medium from $10, else low |
 | An urgent task waits | Critical and 7 days old, or high and 21, not blocked, while commits go on in the project | medium, low |
 | Something keeps getting in the way | An item of the friction log that is high or critical, or came up on 3 days or more | as the log has it |
 | The reuse registry points at code that is gone | As the reuse check last saw it | low |
@@ -1723,7 +1723,8 @@ looks like the same thing (likeness 0.75 or more), as a hint. Both wait for the 
 ```
 
 `DAILY_FINDINGS=false` in `.env` turns it off. The list takes some minutes when the GPU is busy, so a
-`MORNING_BRIEF_TIME` before about 6:45 may come too early for it; the brief then says so.
+`MORNING_BRIEF_TIME` before about 6:45 may come too early for it; the brief then says so, and when the last
+list is from.
 
 ## Grok review
 
