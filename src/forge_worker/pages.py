@@ -47,6 +47,7 @@ MOST_PAGES = 4               # each takes the vision model up to a few minutes
 BUILD_SECONDS = 300
 START_SECONDS = 60
 PICTURE_SECONDS = 60
+MAX_DISK_BYTES = 4 * 1024 ** 3  # how much less may be free while the site is built and opened
 GIT_SECONDS = 60
 MAX_PICTURE_BYTES = 20 * 1024 * 1024
 MAX_RESULT_BYTES = 64 * 1024
@@ -262,6 +263,20 @@ async def choose(git: str, checkout: Path, site: Site, changed: list[str]) -> tu
     return pages_for(site, changed, used_by(checkout, site, names))
 
 
+async def while_disk_lasts(folder: Path, running):
+    """What running gives, unless the disk loses MAX_DISK_BYTES meanwhile: no file in the sandbox grows
+    past a limit (look_inside.py), but it could write any number of them."""
+    before, task = shutil.disk_usage(folder).free, asyncio.ensure_future(running)
+    try:
+        while not (await asyncio.wait({task}, timeout=1))[0]:
+            if before - shutil.disk_usage(folder).free > MAX_DISK_BYTES:
+                raise PagesError(f"the disk lost more than {MAX_DISK_BYTES // 1024 ** 3} GB meanwhile")
+        return task.result()
+    finally:
+        task.cancel()  # nothing when it is done; else the sandbox is stopped
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def take(checkout: Path, site: Site, pages: list[str], *, look_browser: str, git: str = "git",
                bwrap: str = "bwrap", npm: str = "npm") -> Taken:
     """Pictures of these pages as they are in the checkout's last commit."""
@@ -291,8 +306,8 @@ async def take(checkout: Path, site: Site, pages: list[str], *, look_browser: st
         (copy / site.folder / "node_modules").mkdir()
         job.write_text(json.dumps(job_for(site, pages, chrome)))
         limit = BUILD_SECONDS + START_SECONDS + PICTURE_SECONDS * len(pages) + 30
-        result = await run_command(sandbox(boxed, site, copy, modules, node, chrome, job, out), str(top),
-                                   limit)
+        result = await while_disk_lasts(top, run_command(
+            sandbox(boxed, site, copy, modules, node, chrome, job, out), str(top), limit))
         if not result.ok:
             logger.warning("The sandbox for the pages failed (exit %s): %s", result.code,
                            result.message()[-300:])

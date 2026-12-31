@@ -41,7 +41,8 @@ KEPT_SECONDS = 2 * 24 * 60 * 60  # pictures that could not be read or posted by 
 MOST_PER_RUN = 1  # requests: the next one has its turn in a few minutes
 WAITS_FOR = ("review", "approved")  # a PR that is still open
 PR = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d{0,8})")
-KEY = re.compile(r"[A-Z][A-Z0-9]{1,9}-\d{1,9}")
+FOLDER = re.compile(r"([A-Z][A-Z0-9]{1,9}-\d{1,9})\.(\d{1,20})")  # the request, and when: a later one is newer
+MOST_COMMENTS = 10  # pages of a hundred, looked through for one that got through
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -53,6 +54,7 @@ class LookError(Exception):
 class Waiting:
     folder: Path
     key: str
+    pr: str
     commit: str
     problem: str | None
     pages: list[dict]
@@ -63,6 +65,12 @@ class Waiting:
     def said(self) -> Path:
         """The comment once the pictures were read, kept until it is posted."""
         return self.folder / "said.json"
+
+    def newest(self) -> bool:
+        """Not when the request was built once more since: those pictures get the comment."""
+        mine = int(FOLDER.fullmatch(self.folder.name)[2])
+        return not any((found := FOLDER.fullmatch(other.name)) and int(found[2]) > mine
+                       for other in self.folder.parent.glob(f"{self.key}.*"))
 
     def later(self) -> None:
         """Behind the others: one that keeps failing must not hold them up."""
@@ -75,11 +83,11 @@ def waiting(top: Path, dry_run: bool = False) -> list[Waiting]:
     found = []
     if not top.is_dir():
         return found
-    for folder in (f for f in top.iterdir() if KEY.fullmatch(f.name) and not f.is_symlink()):
+    for folder in (f for f in top.iterdir() if FOLDER.fullmatch(f.name) and not f.is_symlink()):
         try:
             look = json.loads((folder / LOOK_FILE).read_text())
-            one = Waiting(folder, folder.name, look["commit"], look["problem"], look["pages"],
-                          look["left_out"], float(look["taken_at"]))
+            one = Waiting(folder, FOLDER.fullmatch(folder.name)[1], look["pr"], look["commit"],
+                          look["problem"], look["pages"], look["left_out"], float(look["taken_at"]))
             if not COMMIT.fullmatch(one.commit):
                 raise ValueError
             found.append(((folder / LOOK_FILE).stat().st_mtime, one.key, one))
@@ -157,11 +165,17 @@ async def is_there(repo: str, number: str, text: str, since: float) -> bool:
     """Whether an earlier try got through after all: GitHub had it, and gh or this process ended before
     that was written down."""
     after = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    found = json.loads(await gh("api", f"repos/{repo}/issues/{number}/comments?since={after}&per_page=100"))
 
     def same(one: str) -> str:
         return "\n".join(line.rstrip() for line in one.strip().splitlines())
-    return any(same(comment.get("body") or "") == same(text) for comment in found)
+    for page in range(1, MOST_COMMENTS + 1):
+        found = json.loads(await gh(
+            "api", f"repos/{repo}/issues/{number}/comments?since={after}&per_page=100&page={page}"))
+        if any(same(comment.get("body") or "") == same(text) for comment in found):
+            return True
+        if len(found) < 100:
+            break
+    return False
 
 
 async def said_of(one: Waiting, reader: vision.Reader | None) -> tuple[str, int]:
@@ -200,14 +214,21 @@ async def run(dry_run: bool = False, reader: vision.Reader | None = None, most: 
         return await _run(top, dry_run, reader, most) if free else 0
 
 
-async def the_request(key: str) -> tuple[ChangeRequest | None, re.Match | None]:
-    """(the request, its PR while that waits for a review)."""
+async def the_request(one: Waiting) -> tuple[ChangeRequest | None, re.Match | None]:
+    """(the request, its PR while that waits for a review and is the one these pictures are of)."""
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
-        request = await db.scalar(select(ChangeRequest).where(ChangeRequest.key == key))
-    if request is None or request.status not in WAITS_FOR:
+        request = await db.scalar(select(ChangeRequest).where(ChangeRequest.key == one.key))
+    if request is None or request.status not in WAITS_FOR or request.pr_url != one.pr or not one.newest():
         return request, None
-    return request, PR.fullmatch(request.pr_url or "")
+    return request, PR.fullmatch(one.pr)
+
+
+async def still_open(one: Waiting, repo: str, number: str) -> bool:
+    """Whether the comment has a place now: the model took its time, and APEX itself hears of a merge
+    only later."""
+    return (await the_request(one))[1] is not None \
+        and json.loads(await gh("api", f"repos/{repo}/pulls/{number}"))["state"] == "open"
 
 
 async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
@@ -215,10 +236,10 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
     for one in waiting(top, dry_run):
         if tried >= most:
             break
-        request, pr = await the_request(one.key)
+        request, pr = await the_request(one)
         if pr is None or time.time() - one.taken_at > KEPT_SECONDS:
             if not dry_run:
-                logger.info("The pictures of %s are deleted: its PR is not open, or they are old", one.key)
+                logger.info("Pictures of %s are deleted: its PR is not open, or they are old", one.key)
                 shutil.rmtree(one.folder, ignore_errors=True)
             continue
         tried += 1
@@ -229,8 +250,9 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
                 print(text + "\n")
             else:
                 one.said.write_text(json.dumps({"text": text, "broken": broken}))
-                if (await the_request(one.key))[1] is None:  # merged or closed while the model read
-                    continue  # the next run deletes them
+                if not await still_open(one, pr[1], pr[2]):
+                    shutil.rmtree(one.folder, ignore_errors=True)
+                    continue
                 if not (again and await is_there(pr[1], pr[2], text, one.taken_at)):
                     await post(pr[1], pr[2], text)
         except vision.NoTurn:

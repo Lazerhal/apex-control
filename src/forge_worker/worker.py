@@ -1157,8 +1157,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             await self.finish(job, "failed", pr + self.refused_note(refused), **fields)
             return
         fields["pr_url"], fields["pr_number"] = pr
-        await self.finish(job, "review", None, **fields)
-        job.pr_url = pr[0]
+        if await self.finish(job, "review", None, **fields):
+            job.pr_url = pr[0]
 
     async def picture_pages(self, job: Job) -> None:
         """Leaves pictures of the pages the PR changes for the API's forge-look job (pages.py). The
@@ -1184,8 +1184,9 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                 taken = await pages.take(job.worktree, site, wanted, look_browser=s.look_browser,
                                          git=s.git_bin, bwrap=s.bwrap_bin, npm=s.npm_bin)
                 taken.left_out = left_out
-            pages.keep(taken, s.worktree_root / pages.PICTURES_DIR / job.key,
-                       {"key": job.key, "commit": head.out.strip()})
+            # A folder of their own: the job may be at the ones of an earlier attempt
+            pages.keep(taken, s.worktree_root / pages.PICTURES_DIR / f"{job.key}.{time.time_ns()}",
+                       {"pr": job.pr_url, "commit": head.out.strip()})
         except pages.PagesError as e:
             logger.warning("Forge job %s: no pictures of its pages: %s", job.key, e)
         except Exception as e:
@@ -1330,8 +1331,9 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         pr = await self.find_pr(job)  # gh said something else: look the PR up
         return pr if pr is not None else f"gh pr create said {scrub(created.out.strip())[:200]!r}, but no open PR was found"
 
-    async def finish(self, job: Job, new: str, error: str | None, **fields) -> None:
-        """Records the outcome, unless someone else changed the request's status meanwhile."""
+    async def finish(self, job: Job, new: str, error: str | None, **fields) -> bool:
+        """Records the outcome, unless someone else changed the request's status meanwhile: then
+        False."""
         error = error[:MAX_ERROR_LENGTH] if error else None
         async with self.sessions() as session:
             cr = (await session.execute(select(ChangeRequest).where(ChangeRequest.id == job.id)
@@ -1347,7 +1349,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                     # earlier attempt, which this one could not remove.
                     self.record_owner(job, discard_changes=True)
                 await self.event("forge.job_discarded", job, "error", outcome=new, now=current)
-                return
+                return False
             for name, value in fields.items():
                 setattr(cr, name, value)
             cr.status, cr.error = new, error
@@ -1368,6 +1370,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         else:
             await self.event("forge.job_failed", job, "error", error=redact(error or ""), turns_used=turns,
                              pr_url=fields.get("pr_url"))
+        return True
 
     async def log_model_run(self, job: Job, run: ClaudeRun, started: float, *, provider: str,
                             model: str, routing_class: str) -> None:

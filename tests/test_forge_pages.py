@@ -1,6 +1,7 @@
 """Pictures of the pages a Forge PR changes: src/forge_worker/pages.py, look_inside.py (what runs in
 the sandbox) and src/forge_look.py (what is said on the PR). The browser is a small script, the
 sandbox one that only moves the paths, and the site a made-up one; the real three aren't in CI."""
+import asyncio
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -364,9 +366,42 @@ async def test_the_worker_leaves_pictures_of_the_changed_pages(client, db, worke
     assert wanted == ["/shop"] and programs["look_browser"] == "/usr/bin/google-chrome"
     (folder,) = with_site.kept.iterdir()
     look = json.loads((folder / pages.LOOK_FILE).read_text())
-    assert folder.name == look["key"] == "APX-1" and re.fullmatch("[0-9a-f]{40}", look["commit"])
+    assert re.fullmatch(r"APX-1\.\d{19}", folder.name) and look["pr"].endswith("/pull/7") and re.fullmatch("[0-9a-f]{40}", look["commit"])
     assert look["pages"] == [{"path": "/shop", "file": "0.png", "missing": []}]
     assert (folder / "0.png").read_bytes() == png() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+
+
+async def test_a_request_cancelled_while_its_pr_opened_gets_no_pictures(client, db, worker, fakes,  # noqa: F811
+                                                                       with_site, monkeypatch):
+    publish = worker.publish
+
+    async def cancelled(*args):
+        opened = await publish(*args)
+        await db.execute("update change_requests set status = 'cancelled'")
+        return opened
+    monkeypatch.setattr(worker, "publish", cancelled)
+    await build(client, worker, fakes)
+    assert (await cr_row(db))["status"] == "cancelled" and with_site.asked == []
+
+
+async def test_a_site_that_fills_the_disk_is_stopped(tmp_path, monkeypatch):
+    free, stopped = [100 * 1024 ** 3], []
+    monkeypatch.setattr(pages.shutil, "disk_usage", lambda folder: SimpleNamespace(free=free[0]))
+
+    async def running(seconds):
+        try:
+            await asyncio.sleep(seconds)
+            return "done"
+        except asyncio.CancelledError:
+            stopped.append(True)
+            raise
+    assert await pages.while_disk_lasts(tmp_path, running(0)) == "done" and not stopped
+    task = asyncio.create_task(pages.while_disk_lasts(tmp_path, running(60)))
+    await asyncio.sleep(0)
+    free[0] -= pages.MAX_DISK_BYTES + 1
+    with pytest.raises(pages.PagesError, match="the disk lost more than 4 GB"):
+        await task
+    assert stopped == [True]
 
 
 async def test_no_pictures_never_fail_a_request(client, db, worker, fakes, with_site):  # noqa: F811
@@ -385,12 +420,14 @@ async def test_when_no_pictures_are_taken(client, db, worker, fakes, with_site, 
     settings.look_browser = "chrome"
     await build(client, worker, fakes, "web/package.json")  # needs packages that aren't installed
     assert with_site.asked == []
-    look = json.loads((with_site.kept / "APX-3" / pages.LOOK_FILE).read_text())
+    (folder,) = with_site.kept.glob("APX-3.*")
+    look = json.loads((folder / pages.LOOK_FILE).read_text())
     assert "packages change" in look["problem"] and look["pages"] == []
 
 
 # ── What is said on the PR ────────────────────────────────────────
 
+THE_PR = "https://github.com/example/shop/pull/7"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -403,10 +440,13 @@ async def left(client, db, apx, tmp_path, monkeypatch):  # noqa: F811
 
     async def gh(*args):
         if args[0] == "api":
-            assert re.fullmatch(r"repos/example/shop/issues/7/comments\?since=\d{4}-\d\d-\d\dT[\d:]{8}Z&per_page=100",
-                                args[1])
-            return json.dumps([{"body": "Looks good"}, {"body": None}] + [
-                {"body": text.replace("\n", "\r\n")} for *_, text in left.posts])
+            if args[1] == "repos/example/shop/pulls/7":
+                return json.dumps({"state": left.state})
+            asked = re.fullmatch(r"repos/example/shop/issues/7/comments\?since=\d{4}-\d\d-\d\dT[\d:]{8}Z"
+                                 r"&per_page=100&page=(\d+)", args[1])
+            if asked[1] == "1":
+                return json.dumps([{"body": "Looks good"}, {"body": None}] * 50)
+            return json.dumps([{"body": text.replace("\n", "\r\n")} for *_, text in left.posts])
         assert args[:2] == ("pr", "comment")
         if left.fails is True:
             raise forge_look.ReviewError("gh pr comment failed: down")
@@ -420,10 +460,10 @@ async def left(client, db, apx, tmp_path, monkeypatch):  # noqa: F811
         res = await client.post("/api/change-requests", json={"project": "APX", "text": "x"})
         key = res.json()["key"]
         await db.execute("update change_requests set status = $1, pr_url = $2 where key = $3", status,
-                         "https://github.com/example/shop/pull/7", key)
-        pages.keep(taken, top / key, {"key": key, "commit": COMMIT})
-        return top / key
-    left.posts, left.fails, left.top = [], False, top
+                         THE_PR, key)
+        pages.keep(taken, top / f"{key}.1", {"pr": THE_PR, "commit": COMMIT})
+        return top / f"{key}.1"
+    left.posts, left.fails, left.top, left.state = [], False, top, "open"
     return left
 
 
@@ -514,17 +554,28 @@ async def test_a_comment_that_got_through_after_all_is_not_posted_twice(left):
     assert len(left.posts) == 1 and not folder.exists()
 
 
-async def test_a_pr_merged_while_the_model_read_gets_no_comment(left, db):
+@pytest.mark.parametrize("change", ["merged", "closed on GitHub", "built once more", "another PR"])
+async def test_what_changed_while_the_model_read(left, db, change):
     folder = await left(SHOP)
+    newer = left.top / "APX-1.20"
     model = reader(FINE, FINE)
     problems = model.problems
 
-    async def merged(picture):
-        await db.execute("update change_requests set status = 'merged'")
+    async def meanwhile(picture):
+        if change == "merged":
+            await db.execute("update change_requests set status = 'merged'")
+        elif change == "closed on GitHub":  # APEX hasn't heard of it yet
+            left.state = "closed"
+        elif change == "another PR":
+            await db.execute("update change_requests set pr_url = $1", THE_PR + "0")
+        elif not newer.exists():
+            pages.keep(SHOP, newer, {"pr": THE_PR, "commit": "f" * 40})
         return await problems(picture)
-    model.problems = merged
-    assert await forge_look.run(reader=model) == 0 and left.posts == []
-    assert await forge_look.run(reader=reader()) == 0 and not folder.exists()
+    model.problems = meanwhile
+    assert await forge_look.run(reader=model) == 0 and left.posts == [] and not folder.exists()
+    if change == "built once more":  # those get the comment
+        assert await forge_look.run(reader=reader(FINE, FINE)) == 1
+        assert "at fffffff" in left.posts[0][2] and not newer.exists()
 
 
 async def test_pages_past_the_limit_are_named(left):
