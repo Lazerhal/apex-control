@@ -2053,7 +2053,8 @@ BOUGHT_USAGE = (
     "/bought shared <amount> <shop> — for no project\n"
     "/bought <KEY> — what was bought for it in the last 90 days; /bought — for all of them")
 BOUGHT_DAYS, BOUGHT_SHOWN = 90, 15
-SHARED = "SHARED"  # longer than any project key
+# Never a project: a key is two to five letters (PROJECT_KEY_PATTERN in src/forge_rules.py)
+SHARED = "SHARED"
 SHOP_CHARS = 100   # as in PurchaseCreate, src/api/ledger_schemas.py
 BOUGHT_AMOUNT = re.compile(r"\$?(\d{1,3}(?:,\d{3})+|\d{1,8})(\.\d{1,2})?")
 # What can stand after the shop, each once, in any order

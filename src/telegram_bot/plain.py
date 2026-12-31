@@ -47,7 +47,7 @@ RESERVED = frozenset(
        "check", "any", "all", "under", "task", "idea", "note", "mode", "says", "saying",
        "restart", "reboot", "shut", "down", "power", "pause", "resume", "search", "look", "find",
        "out", "have", "ask", "get", "me", "you", "can", "could", "would", "will", "want",
-       "need", "like", "let", "lets", "hey", "hi", "okay", "ok", "so"})
+       "need", "like", "let", "lets", "hey", "hi", "okay", "ok", "so", "book", "shared"})
 MODES = {"normal": "normal", "quiet": "quiet", "quiet build": "quiet", "covert": "covert",
          "covert sleep": "covert", "high": "high", "high performance": "high",
          "performance": "high"}
