@@ -60,7 +60,7 @@ export function scoreNote(score: IdeaScore): string | null {
   if (score.waiting && score.questions_open && !score.asked) {
     parts.push('Austin is asking about it: it is scored once that is done, or an hour after your last answer.');
   } else if (score.waiting) {
-    parts.push('It waits for the local model, which looks every 5 minutes, not while APEX is paused or the GPU is held.');
+    parts.push('It waits for the local model: a few minutes, or longer after several tries. Not while APEX is paused or the GPU is held.');
   }
   return parts.length ? parts.join(' ') : null;
 }

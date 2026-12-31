@@ -12,7 +12,8 @@ score_breakdown with everything they are worked out from:
      "own": {"<factor>": {"value", "reason", "at"}},            what Hunter set: it always wins
      "asked": true while Hunter waits for a new score,
      "tries": n, "misses": n, "missed_at": "<time>",    answers that couldn't be used, and no answers
-     "tried": "<hash>", "problem": "<why>"}             the text those were for, and the last one's why
+     "tried": "<hash>", "problem": "<why>",             the text those were for, and the last one's why
+     "told_at": "<time>"}                               when Austin said that it stays without a score
 
 An idea is scored when it is new and again when its text or his answers to Austin's questions change;
 while those questions are open it waits for them, an hour at most since the last answer. That
@@ -53,10 +54,13 @@ DECIDED = frozenset({"promoted", "archived", "rejected", "killed"})
 PER_ROUND = 3
 # Answers about one idea that can't be used, before it is left alone
 MAX_TRIES = 6
-# When the model gives no answer at all it is most likely down: after as many misses the idea is tried
-# once an hour, and left alone after about a day
-MAX_MISSES = 30
-MISSED_WAIT = timedelta(hours=1)
+# When the model gives no answer at all it is most likely down: after MAX_TRIES misses the idea is tried
+# once an hour, and after MANY_MISSES (about a day) once a day, until it gets its score
+MANY_MISSES = 30
+MISSED_WAIT, LONG_WAIT = timedelta(hours=1), timedelta(days=1)
+# Austin says so at most this often, and names at most so many
+TELL_EVERY = timedelta(days=1)
+TOLD_SHOWN = 5
 # Idea intake's statuses while Austin still asks about an idea (clarification_state), and how long
 # after the last change a score waits for the answers
 QUESTIONS_OPEN = ("to_read", "asking", "to_finish")
@@ -111,13 +115,16 @@ class Material:
 def answers(idea: Idea) -> list[tuple[str, str]]:
     """What Hunter said when Austin asked, from idea intake's clarification_state: {"fields":
     {"<name>": {"value": ..., "source": "said"}}}. Not the model's guesses there (source "guess"), and
-    not what the idea's own text says already. Anything of another shape is left out."""
+    not words it only found in the idea or in another answer ("quoted"): those are there already.
+    That is never guessed from the text: "no" or "free" says something new wherever its letters are.
+    Anything of another shape is left out."""
     state = idea.clarification_state
     fields = state.get("fields") if isinstance(state, dict) else None
     found = []
     for name, one in sorted(fields.items()) if isinstance(fields, dict) else ():
-        value = one.get("value") if isinstance(one, dict) and one.get("source") == "said" else None
-        if isinstance(value, str) and value.strip() and value not in (idea.raw_description or ""):
+        told = isinstance(one, dict) and one.get("source") == "said" and not one.get("quoted")
+        value = one.get("value") if told else None
+        if isinstance(value, str) and value.strip():
             found.append((name.replace("_", " ").capitalize(), value.strip()))
     return found
 
@@ -191,14 +198,27 @@ def _count(idea: Idea, name: str) -> int:
     return value if type(value) is int and value > 0 else 0
 
 
-def _missed_lately(idea: Idea) -> bool:
-    """Whether the model gave no answer so often that the idea waits for its hourly try."""
-    if _count(idea, "misses") < MAX_TRIES:
-        return False
+def _since(idea: Idea, name: str) -> timedelta | None:
+    """How long ago the time kept under this name was, or None."""
+    kept = idea.score_breakdown if isinstance(idea.score_breakdown, dict) else {}
     try:
-        return approvals.now() - datetime.fromisoformat(idea.score_breakdown["missed_at"]) < MISSED_WAIT
+        return approvals.now() - datetime.fromisoformat(kept[name])
     except (KeyError, TypeError, ValueError):
-        return False
+        return None
+
+
+def _missed_lately(idea: Idea) -> bool:
+    """Whether the model gave no answer so often that the idea waits for its hourly or daily try."""
+    misses, since = _count(idea, "misses"), _since(idea, "missed_at")
+    return (misses >= MAX_TRIES and since is not None
+            and since < (LONG_WAIT if misses >= MANY_MISSES else MISSED_WAIT))
+
+
+def stuck(idea: Idea) -> bool:
+    """Whether the idea stays without a (new) score for a while: its answers can't be used, or the
+    model has been silent for about a day."""
+    return idea.status not in DECIDED and (
+        _count(idea, "tries") >= MAX_TRIES or _count(idea, "misses") >= MANY_MISSES)
 
 
 def was_asked(idea: Idea) -> bool:
@@ -236,7 +256,7 @@ def looked_at(idea: Idea) -> bool:
 
 
 # No tries behind it
-FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None}
+FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None, "told_at": None}
 
 
 def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, **changes) -> rules.Judged:
@@ -248,7 +268,7 @@ def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, 
     result = rules.judge(suggested, own)
     idea.score_breakdown = {
         **{name: old.get(name) for name in ("basis", "scored_at", "asked", "tries", "misses", "missed_at",
-                                             "tried", "problem")},
+                                             "tried", "problem", "told_at")},
         **changes,
         "rules": rules.RULES, "state": result.state, "range": [result.low, result.high],
         "suggested": suggested, "own": own,
@@ -358,13 +378,13 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
             return "not automatic"
         if problem:
             tries, misses = _count(idea, "tries") + (not missed), _count(idea, "misses") + missed
-            done = tries >= MAX_TRIES or misses >= MAX_MISSES
+            done = tries >= MAX_TRIES
             keep(idea, tries=tries, misses=misses, tried=m.basis, problem=problem[:200],
                  missed_at=approvals.now().isoformat() if missed else None,
                  # Left alone until its text changes or Hunter asks: the values it had stay
                  **({"basis": m.basis, "asked": False} if done else {}))
             await db.commit()
-            return "gave up" if done else "no answer" if missed else "later"
+            return "no answer" if missed else "gave up" if done else "later"
         result = keep(idea, suggested=suggested, basis=m.basis, asked=False, **FRESH,
                       scored_at=approvals.now().isoformat())
         title, state = idea.title, result.state
@@ -385,6 +405,34 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
                payload={"idea_id": str(idea_id), "state": state, "score": result.total,
                         "recommendation": result.recommendation})
     return state
+
+
+async def _tell_stuck(session_factory) -> None:
+    """Austin says which ideas stay without a score, once for each, and once a day at most: when the
+    model is down that is one message, not one for every idea."""
+    async with session_factory() as db:
+        ideas = await _ideas(db)
+        if any((since := _since(idea, "told_at")) is not None and since < TELL_EVERY for idea in ideas):
+            return
+        untold = [idea.id for idea in ideas if stuck(idea) and _since(idea, "told_at") is None]
+        lines = []
+        for idea_id in untold:
+            idea = await locked(db, idea_id)
+            if idea is not None and stuck(idea):
+                keep(idea, told_at=approvals.now().isoformat())
+                again = ("not tried again by itself" if _count(idea, "tries") >= MAX_TRIES
+                         else "tried again once a day")
+                lines.append(f"{ref(idea.id)} {idea.title}: {idea.score_breakdown['problem']} ({again})")
+            await db.commit()
+    if not lines:
+        return
+    more = [f"… and {len(lines) - TOLD_SHOWN} more"] if len(lines) > TOLD_SHOWN else []
+    text = "\n".join([f"No score for {len(lines)} idea{'' if len(lines) == 1 else 's'}:",
+                      *lines[:TOLD_SHOWN], *more, "Score again on the Ideas page tries at once."])
+    try:
+        await approvals.tell_owner(text)
+    except Exception:
+        logger.exception("Austin could not be told which ideas have no score")
 
 
 async def score_ideas(session_factory=None, model=None) -> None:
@@ -414,6 +462,7 @@ async def score_ideas(session_factory=None, model=None) -> None:
         logger.info("Idea %s: %s", ref(idea_id), result)
         if result in ("held", "busy", "paused", "no answer"):
             break  # the others wait for the next round too
+    await _tell_stuck(session_factory)
 
 
 # ── At the keyboard ───────────────────────────────────────────────

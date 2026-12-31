@@ -616,11 +616,13 @@ isn't sent to the model at all.
 **Your own values.** Open an idea, press The ten factors, then Change. Your value counts instead of the
 model's, also after Score again, until you press Drop mine. The model's suggestion stays beside it.
 
-Scoring is `idea.score`, L4: each score APEX gives by itself is in the morning brief. It changes
+Scoring is `idea.score`, L4: the scores APEX gives by itself are in the morning brief, several of them
+in one line, and each is on the Approvals page. It changes
 nothing else about the idea. An answer that can't be used is tried again in the next rounds, 6 times at
-most. When the model gives no answer at all (it is down, or too slow) the idea is tried again too, once
-an hour after the sixth time and for about a day. The page says why there is no score, and Score again
-starts over. A promoted, archived, rejected or killed idea keeps the score it had.
+most. When the model gives no answer at all (it is down, or too slow) the idea is tried again until it
+has its score: once an hour after the sixth time, and once a day after about a day. Austin then says
+which ideas have no score, in one message a day at most. The page says why, and Score again starts
+over. A promoted, archived, rejected or killed idea keeps the score it had.
 
     .venv/bin/python -m src.idea_score               # every idea with its score
     .venv/bin/python -m src.idea_score a1b2c3        # asks the model about one; saves nothing

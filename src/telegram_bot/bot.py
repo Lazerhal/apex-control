@@ -2890,6 +2890,9 @@ async def brief_apex_lines() -> list[str]:
 
 
 BRIEF_AUTOMATIC_SHOWN = 10
+BRIEF_AUTOMATIC_READ = 500  # the most GET /api/approvals gives
+# Many at a time, and none needs a look by itself: one line for all of them
+BRIEF_COUNTED = {"idea.score": "Scored {n} ideas: see the Ideas page"}
 
 
 async def brief_automatic_lines(now: datetime) -> list[str]:
@@ -2899,12 +2902,18 @@ async def brief_automatic_lines(now: datetime) -> list[str]:
     try:
         done = await api_json("GET", "/api/approvals", "fetch the automatic actions",
                               params={"level": "L4", "status": "approved", "since": since,
-                                      "limit": BRIEF_AUTOMATIC_SHOWN + 1})
+                                      "limit": BRIEF_AUTOMATIC_READ})
         if not done:
             return []
-        count = len(done) if len(done) <= BRIEF_AUTOMATIC_SHOWN else f"{BRIEF_AUTOMATIC_SHOWN}+"
+        count = len(done) if len(done) < BRIEF_AUTOMATIC_READ else f"{BRIEF_AUTOMATIC_READ}+"
         # Approved at once when filed: that is not yet done, so each says how it went
         lines = [f"Approved automatically since yesterday ({count}):"]
+        for kind, words in BRIEF_COUNTED.items():
+            # Only the ones that went well: any other keeps its own line
+            fine = [req for req in done if req["type"] == kind and req.get("outcome") == "ok"]
+            if len(fine) > 1:
+                lines.append(words.format(n=len(fine)))
+                done = [req for req in done if req not in fine]
         for req in done[:BRIEF_AUTOMATIC_SHOWN]:
             line = f"{req['key']} {one_line(req['title'], 120)}"
             line += {"ok": " (done)", None: " (no result reported yet)"}.get(

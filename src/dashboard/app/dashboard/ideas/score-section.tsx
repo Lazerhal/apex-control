@@ -152,7 +152,14 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
     }
   };
 
-  if (!score) return <div style={{ ...muted, marginBottom: '6px' }}>{failed ? 'Could not load the score.' : 'Loading the score...'}</div>;
+  if (!score) {
+    return (
+      <div style={{ ...muted, marginBottom: '6px' }}>
+        {failed ? 'Could not load the score. ' : 'Loading the score...'}
+        {failed && <button onClick={() => { setFailed(false); setLooks(n => n + 1); }} style={link}>Try again</button>}
+      </div>
+    );
+  }
   const note = scoreNote(score);
   return (
     <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px', marginBottom: '6px' }}>

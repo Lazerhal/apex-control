@@ -43,6 +43,11 @@ def judge(given: dict, own: dict | None = None) -> rules.Judged:
     return rules.judge(suggested(given), own or {})
 
 
+@pytest.fixture(autouse=True)
+def no_telegram(told):  # noqa: F811
+    """No test here sends a real message: what Austin would say is in told."""
+
+
 class FakeModel:
     def __init__(self, *answers, fail=None):
         self.answers, self.fail, self.calls = list(answers), fail, []
@@ -316,13 +321,25 @@ async def test_new_words_or_answers_bring_a_new_score(client, idea, db):
     await db.execute("update ideas set clarification_state = $1", intake(
         earning={"value": "Shops with ten people pay", "source": "said"},
         reach={"value": "Ads on the radio", "source": "guess"},
-        problem={"value": "Track machine shop quotes", "source": "said"},  # in its text already
+        problem={"value": "Track machine shop quotes", "source": "said", "quoted": "idea"},
         audience="junk"))
     await run(model)
     said = model.calls[-1][0]
     assert "Earning: Shops with ten people pay" in said
     assert "Ads on the radio" not in said and "Problem:" not in said
     assert (await score_of(client, idea))["total"] == 90
+
+
+async def test_a_short_answer_counts_whatever_the_ideas_text_holds(client, idea, db):
+    """"no" is in "know", and "free" in "freezer": Hunter said something new all the same."""
+    await db.execute("update ideas set raw_description = raw_description || ' Shops know their freezer.'")
+    model = FakeModel(answer(values(7)))
+    await run(model)
+    await db.execute("update ideas set clarification_state = $1", intake(
+        earning={"value": "no", "source": "said"}, constraints={"value": "free", "source": "said"}))
+    assert (await score_of(client, idea))["waiting"] is True
+    await run(model)
+    assert "Earning: no" in model.calls[1][0] and "Constraints: free" in model.calls[1][0]
 
 
 async def test_a_score_waits_for_austins_questions(client, idea, db):
@@ -418,14 +435,56 @@ async def test_an_outage_is_waited_out(client, idea, db):
     await db.execute(later)
     await run(FakeModel(answer(values(7))))
     assert await db.fetchval("select count(*) from ideas where score_total = 70") == 2
-    # One that never gets an answer is left alone in the end
-    await client.post(f"/api/ideas/{idea['id']}/score")
-    for _ in range(idea_score.MAX_MISSES + 3):
+
+
+async def test_an_idea_without_an_answer_for_a_day_is_told_and_tried_daily(client, idea, db, told):
+    from src.llm import ProviderError
+    down = FakeModel(fail=ProviderError("LiteLLM could not be reached"))
+
+    async def hours_pass(n: int) -> None:
+        await db.execute(f"""update ideas set score_breakdown = jsonb_set(score_breakdown, '{{missed_at}}',
+            to_jsonb((now() - interval '{n} hours')::text)) where score_breakdown->>'missed_at' is not null""")
+    for _ in range(idea_score.MANY_MISSES):
+        assert told == []
         await run(down)
-        await db.execute(later)
-    score = await score_of(client, idea)
-    assert (score["waiting"], score["total"], score["problem"]) == (False, 70, "LiteLLM could not be reached")
-    assert len(down.calls) == 2 * idea_score.MAX_TRIES + idea_score.MAX_MISSES
+        await hours_pass(2)
+    ref = idea["id"][:6]
+    assert told == [f"No score for 1 idea:\n{ref} Quote tracker: LiteLLM could not be reached "
+                    "(tried again once a day)\nScore again on the Ideas page tries at once."]
+    # Two hours are not enough any more; it still waits, and is told once
+    await run(down)
+    assert len(down.calls) == idea_score.MANY_MISSES
+    assert (await score_of(client, idea))["waiting"] is True
+    # Another one the same day waits for the next day's message
+    other = (await client.post("/api/ideas", json={"title": "Another", "raw_description": TEXT})).json()
+    for _ in range(idea_score.MAX_TRIES):
+        await run(FakeModel("no JSON here"))
+    assert (await score_of(client, other))["waiting"] is False and len(told) == 1
+    await db.execute("""update ideas set score_breakdown = jsonb_set(score_breakdown, '{told_at}',
+        '"2026-01-01T00:00:00+00:00"') where title = 'Quote tracker'""")
+    await run(down)
+    assert len(told) == 2 and "Another: the answer wasn't the JSON" in told[1]
+    assert "(not tried again by itself)" in told[1] and "Quote tracker" not in told[1]
+    # A day later the model is back
+    await hours_pass(25)
+    await run(FakeModel(answer(values(7))))
+    assert (await score_of(client, idea))["total"] == 70
+
+
+async def test_many_ideas_without_a_score_make_one_message(client, db, told):
+    for n in range(7):
+        await client.post("/api/ideas", json={"title": f"Idea number {n}", "raw_description": TEXT})
+    await db.execute("update ideas set score_breakdown = '{}'")
+    async with sessions()() as session:
+        for i in await idea_score._ideas(session):
+            idea_score.keep(i, misses=idea_score.MANY_MISSES, tried=idea_score.material(i).basis,
+                            missed_at="2099-01-01T00:00:00+00:00", problem="local timed out")
+        await session.commit()
+    await run(FakeModel("never asked"))
+    (text,) = told
+    assert text.startswith("No score for 7 ideas:") and "… and 2 more" in text
+    await run(FakeModel("never asked"))
+    assert len(told) == 1
 
 
 async def test_scoring_does_not_count_as_a_change_of_the_idea(client, idea, db):
@@ -665,6 +724,23 @@ async def test_a_decided_idea_has_no_next_step(client, idea, db):
 async def test_austins_list_says_the_score_and_the_recommendation(bot, idea):
     await run(FakeModel(answer(values(7))))
     assert "[new, 70/100, build now] Quote tracker" in await send(bot, "/build")
+
+
+async def test_many_scores_take_one_line_of_the_brief(bot, client, idea, db):
+    from datetime import datetime, timezone
+    from tests.test_approvals import file
+    docs = await file(client, "scribe.doc_fix", title="Fixed the docs table")
+    await run(FakeModel(answer(values(7))))
+    lines = await bot.brief_automatic_lines(datetime.now(timezone.utc))
+    assert "Scored the idea" in lines[1]  # one keeps its own line
+    for n in range(12):
+        await client.post("/api/ideas", json={"title": f"Idea number {n}", "raw_description": TEXT})
+    for _ in range(4):
+        await run(FakeModel(answer(values(7))))
+    lines = await bot.brief_automatic_lines(datetime.now(timezone.utc))
+    assert lines == ["Approved automatically since yesterday (14):",
+                     "Scored 13 ideas: see the Ideas page",
+                     f"{docs['key']} Fixed the docs table (no result reported yet)"]
 
 
 def test_the_job_is_scheduled():
