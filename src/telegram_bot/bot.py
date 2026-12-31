@@ -2671,6 +2671,8 @@ PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in
 # (GPU_WAIT_SECONDS in src/vision.py, the deadline of "vision" in src/llm.py)
 PICTURE_TIMEOUT_SECONDS = 640
 PICTURE_CONNECT_SECONDS = 5  # an API that is not running is known within this
+# The whole download: Telegram's own limit is for each piece, and the next picture waits for this one
+PICTURE_DOWNLOAD_SECONDS = 120
 CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
 RECEIPT_ITEMS_SHOWN = 15
 KEEP_RECEIPT = ("Nothing is booked. To keep it as a note, send the project's key and I'll show you the "
@@ -2737,12 +2739,17 @@ def receipt_note(receipt: dict) -> str:
 
 async def album_caption(album: str, caption: str) -> str:
     """What was written under the album, once all of its pictures are in."""
-    album_seen[album] = _monotonic()
+    now = _monotonic()
+    album_seen.pop(album, None)  # last again: the one longest without a picture is first
+    album_seen[album] = now
     if caption:
         album_captions[album] = caption
-    for kept in (album_seen, album_captions):
-        while len(kept) > ALBUMS_KEPT:  # the oldest first
-            del kept[next(iter(kept))]
+    while len(album_seen) > ALBUMS_KEPT:
+        idle = next(iter(album_seen))
+        if now - album_seen[idle] <= ALBUM_SECONDS:  # its pictures still wait for its words
+            break
+        del album_seen[idle]
+        album_captions.pop(idle, None)
     while (left := album_seen.get(album, 0) + ALBUM_SECONDS - _monotonic()) > 0:
         await asyncio.sleep(left)
     return album_captions.get(album, caption)
@@ -2800,8 +2807,9 @@ async def read_picture(message, picture, caption: str) -> dict | None:
     import httpx
     from urllib.parse import quote
     try:
-        data = bytes(await (await picture.get_file()).download_as_bytearray())
-    except Exception as e:
+        async with asyncio.timeout(PICTURE_DOWNLOAD_SECONDS):
+            data = bytes(await (await picture.get_file()).download_as_bytearray())
+    except Exception as e:  # a timeout too
         logger.error("Could not download a picture (%s)", type(e).__name__)
         await message.reply_text("Could not download the picture from Telegram. Try again.")
         return None
