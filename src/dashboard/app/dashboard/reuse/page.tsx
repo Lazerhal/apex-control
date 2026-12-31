@@ -11,6 +11,7 @@ import {
   TYPES,
   assetPath,
   bodyOf,
+  checkLines,
   countByType,
   emptyForm,
   filterAssets,
@@ -118,7 +119,7 @@ function AssetEditor({ initial, saving, error, onSave, onCancel }: {
 
 export default function ReusePage() {
   const router = useRouter();
-  const [data, setData] = useState<ReuseData>({ assets: [], suggestions: [] });
+  const [data, setData] = useState<ReuseData>({ assets: [], checks: [], suggestions: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -221,9 +222,16 @@ export default function ReusePage() {
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Entries" value={data.assets.length} />
+        <Stat label="In several projects" value={data.assets.filter(a => a.found_in.length > 1).length} color="#F59E0B" />
         <Stat label="In use elsewhere" value={data.assets.filter(a => a.used_by.length > 0).length} color="#10B981" />
         <Stat label="Suggestions" value={data.suggestions.length} color="#8B5CF6" />
       </div>
+
+      {data.checks.length > 0 && (
+        <div style={{ margin: '-8px 0 20px', fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.6 }}>
+          {checkLines(data.checks).map(line => <div key={line}>{line}</div>)}
+        </div>
+      )}
 
       {[actionError, loadError].filter(Boolean).map(message => (
         <div key={message} role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
@@ -280,7 +288,7 @@ export default function ReusePage() {
           {data.assets.length === 0 ? (
             <>
               The registry is empty.<br />
-              Add what one project has that another could use. Oracle&apos;s registry work (Stage 5) seeds it with known cross-project patterns and suggests more.
+              Add what one project has that another could use. The known patterns, such as sign-in and billing, come in with the next hourly check.
             </>
           ) : filtered ? 'Nothing in the registry matches.' : 'Nothing to show.'}
         </div>
@@ -312,6 +320,8 @@ export default function ReusePage() {
                       {a.repo_path && (a.repo_url
                         ? <a href={a.repo_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</a>
                         : <span style={{ fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</span>)}
+                      {a.path_missing && <span style={{ color: '#F59E0B' }}>not in this PC&apos;s copy of the main branch</span>}
+                      {a.found_in.length > 0 && <span>found in {a.found_in.map(f => projectLabel(f.project)).join(', ')}</span>}
                       {a.used_by.length > 0 && <span>used by {a.used_by.map(projectLabel).join(', ')}</span>}
                       {a.used_by_gone > 0 && <span>+{a.used_by_gone} deleted</span>}
                       {a.tags.map(t => <span key={t}>#{t}</span>)}
@@ -325,6 +335,19 @@ export default function ReusePage() {
                 {expanded && (
                   <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)', fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                     {a.description}
+                    {a.found_in.length > 0 && (
+                      <ul style={{ margin: '10px 0 0', padding: 0, listStyle: 'none', whiteSpace: 'normal', fontSize: '12px' }}>
+                        {a.found_in.map(f => (
+                          <li key={f.project.id} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                            <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>{projectLabel(f.project)}</span>
+                            {f.places.map(p => p.url
+                              ? <a key={p.path} href={p.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--text-secondary)', fontFamily: 'var(--mono)' }}>{p.path}</a>
+                              : <span key={p.path} style={{ fontFamily: 'var(--mono)' }}>{p.path}</span>)}
+                            {f.more > 0 && <span style={{ color: 'var(--text-muted)' }}>and {f.more} more</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                     <div style={{ marginTop: '8px', fontSize: '11px', color: 'var(--text-muted)' }}>
                       {a.last_validated ? `Last checked ${a.last_validated}` : 'Never checked'} · updated {ago(a.updated_at ?? a.created_at)}
                     </div>
