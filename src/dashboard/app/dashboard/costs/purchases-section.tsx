@@ -65,6 +65,8 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
   const [problem, setProblem] = useState<string | null>(null);
   // One like it is booked already: the body that books this one too, if that is what is meant
   const [twice, setTwice] = useState<PurchaseBody | null>(null);
+  // What was just booked, said in words: the list may not load, or not go back that far yet
+  const [saved, setSaved] = useState<Purchase | null>(null);
 
   const today = apexDay(new Date(), data);
 
@@ -93,10 +95,12 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
     setBusy(true);
     setProblem(null);
     setTwice(null);
+    setSaved(null);
     try {
       const booked: Purchase = await apiFetch('/api/ledger/purchases', { method: 'POST', body: JSON.stringify({ ...body, again }) });
       setForm(null);
-      // Shown at once, also when the load below fails
+      setSaved(booked);
+      latestLoad.current++; // a list asked for before it was booked doesn't have it
       setData(prev => prev && withBooked(prev, booked));
       setSpan(prev => spanWith(body.bought_on, today, prev));
     } catch (e) {
@@ -123,6 +127,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
     if (!window.confirm(`Take out ${usd(item.amount_usd)} at ${item.shop} on ${item.bought_on}? This only changes the list here.`)) return;
     setBusy(true);
     setProblem(null);
+    setSaved(null);
     try {
       await apiFetch(`/api/ledger/purchases/${item.id}`, { method: 'DELETE' });
     } catch (e) {
@@ -147,7 +152,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
         <select aria-label="How far back" value={span} onChange={e => setSpan(Number(e.target.value))} style={input}>
           {SPANS.map(s => <option key={s.days} value={s.days}>{s.label}</option>)}
         </select>
-        {!form && <button style={primary} onClick={() => { setProblem(null); setTwice(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
+        {!form && <button style={primary} onClick={() => { setProblem(null); setTwice(null); setSaved(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
       </div>
       {loadFailed && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>Could not load what was bought once.</div>}
       {form && (
@@ -175,6 +180,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
         </form>
       )}
       {problem && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>{problem}</div>}
+      {saved && <div role="status" style={{ marginBottom: '10px', fontSize: '13px' }}>Booked {usd(saved.amount_usd)} at {saved.shop} on {saved.bought_on}, {boughtFor(saved.project)}.</div>}
       {data && data.items.length > 0 && (
         <div style={{ overflowX: 'auto' }}>
           <table style={table}>
