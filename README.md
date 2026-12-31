@@ -30,6 +30,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
+- `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -412,11 +413,12 @@ With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sen
 brief each day at that time. It holds today's calendar events, the emails from the last 24
 hours (sender and subject only, out of the 10 newest), what needs attention (open machine
 alerts, CI failing on a project's default branch, a GitHub read that fails or is out of date,
-approval requests and Grok lessons waiting for you), what APEX did automatically (L4 approvals) in
+approval requests and Grok lessons waiting for you), Oracle's findings of the day (each with its next
+step), what APEX did automatically (L4 approvals) in
 the last day with how to undo each where it can be, Forge's change requests that are open or ended since
 yesterday, each project's open pull requests with their CI (as the GitHub ingestor last read
 them), open and critical tasks, new ideas, and each project's documents score. It only reads
-the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/approvals`,
+the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/findings/daily`, `/api/approvals`,
 `/api/grok`, `/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it
 at once.
 Empty (the default) means no brief at the set time; `/brief` still works. If the calendar, the
@@ -705,8 +707,8 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
 - `/recommend` lists the open findings of every live project (`GET /api/findings`), most severe
   first, each with a 6-character ref; `/recommend KEY` lists one project's. `/recommend ref status`
   marks one (reviewed, accepted, in-progress, done, rejected or new), as the Findings page does.
-  Findings are L1: APEX only suggests, and marking one records what you decided. Oracle's daily
-  findings engine comes in Stage 5; until then the list holds only findings added some other way.
+  `/recommend today` is Oracle's list of the day with its evidence (Daily findings, below).
+  Findings are L1: APEX only suggests, and marking one records what you decided.
 - `/weekly` (or `/weekly 14`, 1 to 31 days) counts what happened, from `GET /api/weekly`: per live
   project the tasks finished (with their titles) and added, notes, handoffs, Forge change requests
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
@@ -752,7 +754,7 @@ closed where it lives (`/recommend`, or `docs/known-issues.md`). A parked projec
 There is no table for it and no setting: a report is a note on the project with the tag
 `friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public
 for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
-recommendation engine is meant to start from this list (`friction_log()`).
+daily look (Daily findings, below) reads this list (`friction_log()`) for what keeps coming back.
 
 ## Approvals
 
@@ -1886,6 +1888,67 @@ To see what it would make without writing anything, then to run it once:
 .venv/bin/python -m src.findings_ingest --dry-run
 .venv/bin/python -m src.findings_ingest
 ```
+
+## Daily findings (Oracle)
+
+Every morning at 6:30 the `daily-findings` job looks across everything APEX has stored about each project
+and says what is worth doing next: a few ranked findings, each with the numbers it rests on, where they are
+from, when APEX read them, and one next step. Plain rules decide (`src/daily_rules.py`); nothing is called
+outside this PC. It is L1: it only suggests.
+
+| Finding | When | Severity |
+|---|---|---|
+| A hosted part is down | Railway, Render or Supabase says so for a project in development or live | critical when live, else medium |
+| Checks fail on the main branch | As the GitHub ingestor last read it | high when live, else medium |
+| GA4 counts nobody | No visits in 7 days while Google's search sent 10 clicks or more: the tag is gone, not the visitors | high |
+| Fewer visitors | GA4's visitors (from 50) or Google's clicks (from 20) down 30% or more on the 7 days before, or to nothing; one finding for both | high from 50%, else medium |
+| Seen on Google, not clicked | 300 views or more in 7 days: on the first page with under 2% clicking, or on the second page | medium, low |
+| Visitors, but no income | 100 visitors or more in 7 days and no income in 30, as Ledger and the documents know it | medium when it costs something, else low |
+| A renewal nobody needs | A paid vendor renews within 14 days, only paused, parked or retired projects use it and no project plans to | medium from $10, else low |
+| An urgent task waits | Critical and 7 days old, or high and 21, not blocked, while commits go on in the project | medium, low |
+| Something keeps getting in the way | An item of the friction log that is high or critical, or came up on 3 days or more | as the log has it |
+| The reuse registry points at code that is gone | As the reuse check last saw it | low |
+
+What Sentry, Plausible, PostHog, the credit watchdog, the document check, the kill score, the reuse
+suggestions and the look at the live pages find, they file themselves; this looks at the rest, and at what
+only shows when two sources are put side by side.
+
+**Missing or out of date.** A source that was never read, failed, or was last read too long ago is not used,
+and the list names it with the reason ("GitHub for GGD: last read Dec 28"). A finding that hangs on it
+stays as it is: it is only marked quiet when its sources were read and it isn't so any more (not while
+checks are still running, or a host is being deployed). What isn't set up is listed apart.
+
+**Not the same thing every day.** Each thing has one finding (`Source: daily ci 2026-12-31`), and each hosted
+part, task and site its own, so an answer about one hides no other. It is kept up to date
+by the same store as the other findings. At most 3 new ones are made a day and 8 may wait unanswered
+(critical ones always come); the rest gets its turn on another day. "Done" and "rejected" stand for a while
+(1 and 7 days for something broken, mostly 14 and 90 for the rest: `RULES`), then what is still so gets a new
+finding.
+
+**The day's list** ranks every open finding, whoever made it: critical 100 points, high 60, medium 30, low 10,
+10 more for a live project, and 5 for each further source that says the same (two at most). It holds 5
+at most, 2 of a project unless critical, and only what is new to it: what it named in the last 7 days is not named
+again unless it got worse, was over in between or is critical. One of its own whose source couldn't be read
+again today stays open, but isn't on the list; one of another job that hasn't looked lately is named once,
+not every day, even when it is critical. The list is on top of the Findings page (`GET /api/findings/daily`), in
+the morning brief and on `/recommend today`, and is kept as a `findings.daily` event (module `oracle`), so
+there is no table of its own.
+
+**The local models** only add words. `qwen3:14b` may say in one sentence why each finding matters; code
+leaves out a sentence with a name, a number, or a word for a cause or a mishap that isn't in the evidence, and then the rule's own words
+stand, as they do when the model doesn't answer. Semantic search may name an open task or known issue that
+looks like the same thing (likeness 0.75 or more), as a hint. Both wait for the GPU like other batch work.
+
+```sh
+.venv/bin/python -m src.daily_findings          # what it would say now; asks no model, saves nothing
+.venv/bin/python -m src.daily_findings GGD      # one project
+.venv/bin/python -m src.daily_findings --save   # what the job does, now
+.venv/bin/python -m src.daily_findings --show   # the newest list
+```
+
+`DAILY_FINDINGS=false` in `.env` turns it off. The list takes some minutes when the GPU is busy, so a
+`MORNING_BRIEF_TIME` before about 6:45 may come too early for it; the brief then says so, and when the last
+list is from.
 
 ## Oracle looks at the live pages
 

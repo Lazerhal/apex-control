@@ -282,6 +282,9 @@ class Settings(BaseSettings):
     # Work on a plan (Claude Code, Grok) costs nothing extra. When a project's use in 30 days is
     # worth this much at list price, one low finding names a cheaper model for it. 0: never
     credit_watchdog_plan_budget: float = Field(500, ge=0, le=1_000_000, allow_inf_nan=False)
+    # Oracle's daily look across everything APEX stores (src/daily_findings.py), at 6:30 every
+    # morning: a few ranked findings with their evidence. false: none
+    daily_findings: bool = True
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True

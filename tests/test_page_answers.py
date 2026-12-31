@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from src.llm import ProviderError
+
 DASHBOARD = Path(__file__).parent.parent / "src" / "dashboard"
 KEPT = DASHBOARD / "page-answers.json"
 WRITE = os.environ.get("PAGE_ANSWERS") == "write"
@@ -24,10 +26,17 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/watchdog /api/ledger /api/ledger/purchases /api/decisions /api/findings
-/api/findings/check /api/friction /api/integrations /api/kill-scores /api/reports /api/reuse
-/api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes /api/machine/rules
-/api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
+/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/reports
+/api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
+/api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
+
+
+class NoModel:
+    model = "none"
+
+    async def complete(self, *args, **kwargs):
+        raise ProviderError("no model is asked for made-up answers")
 
 
 async def made_up(client, db) -> str:
@@ -70,6 +79,8 @@ async def made_up(client, db) -> str:
             source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
             title="A made-up error on the checkout page", rationale="It happened 12 times.",
             signals=["12 events in 24 hours"], suggested_action="Look at the made-up stack trace.")])
+    from src.daily_findings import run
+    await run(NoModel(), None)  # Oracle's list of the day
     for minutes in range(0, 180, 10):
         for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
