@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from src import forge_look, llm, vision
+from src import browser, forge_look, llm, vision
 from src.forge_worker import look_inside, pages
 from tests.test_forge_worker import (  # noqa: F401
     apx, cr_row, engine, fakes, git, git_identity, repo, settings, worker, worker_events)
@@ -177,6 +177,14 @@ def test_what_the_sandbox_left_is_not_trusted(tmp_path):
     assert pages.read_result(out, ["/"]).problem == "red\nline"
 
 
+def test_a_picture_cut_off_halfway_is_none(tmp_path):
+    (tmp_path / "result.json").write_text(json.dumps({"problem": None, "pages": [{"missing": []}] * 3}))
+    (tmp_path / "0.png").write_bytes(png())  # Chrome was stopped while it wrote this one
+    (tmp_path / "1.png").write_bytes(png() + browser.PNG_END)
+    assert pages.read_result(tmp_path, ["/", "/b", "/c"]).pages == [
+        ("/", None, []), ("/b", png() + browser.PNG_END, []), ("/c", None, [])]
+
+
 # ── Inside it ─────────────────────────────────────────────────────
 
 def test_dates_move_along():
@@ -203,7 +211,7 @@ if sys.argv[-1].endswith("/shop"):
         urllib.request.urlopen(base + "/api/proxy/nothing`x")
     except Exception:
         pass
-open(shot, "w").write(repr((page, said)))
+open(shot, "wb").write((repr((page, said))).encode() + b"\\0\\0\\0\\0IEND\\xaeB`\\x82")
 '''
 # Only moves the sandbox's paths to where they are here: it holds nothing in
 FAKE_BWRAP = '''import json, os, sys
@@ -444,6 +452,12 @@ async def test_one_picture_that_cannot_be_read_is_said(left):
     await left(SHOP)
     await forge_look.run(reader=reader(llm.ProviderError("vision timed out"), FINE))
     assert "- `/`: not read (The picture could not be read: vision timed out)." in left.posts[0][2]
+
+
+async def test_a_model_that_cannot_tell_is_said_and_not_asked_for_two_days(left):
+    folder = await left(pages.Taken(pages=[("/", png(), [])]))
+    assert await forge_look.run(reader=reader({"broken": True, "problems": []})) == 1
+    assert "- `/`: the model could not tell whether it looks broken." in left.posts[0][2] and not folder.exists()
 
 
 async def test_a_comment_that_did_not_go_is_tried_again(left):

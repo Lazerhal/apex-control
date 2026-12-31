@@ -187,7 +187,7 @@ def job_for(site: Site, pages: list[str], chrome: str) -> dict:
             "picture_seconds": PICTURE_SECONDS,
             "pages": [{"path": page, "chrome": browser.command(
                 chrome, f"http://127.0.0.1:{FRONT_PORT}{page}", Path(f"/out/{number}.png"),
-                Path(f"/tmp/profile-{number}"), boxed=True)} for number, page in enumerate(pages)]}
+                Path(f"/tmp/profile-{number}"), proxy=None)} for number, page in enumerate(pages)]}
 
 
 def read_out(path: Path, most: int) -> bytes | None:
@@ -224,8 +224,10 @@ def read_result(out: Path, pages: list[str]) -> Taken:
         raise PagesError("the sandbox ended without saying what it saw") from None
     if len(missing) != len(pages):
         raise PagesError("the sandbox ended without saying what it saw")
-    return Taken(pages=[(page, read_out(out / f"{number}.png", MAX_PICTURE_BYTES), missing[number])
-                        for number, page in enumerate(pages)])
+    taken = [read_out(out / f"{number}.png", MAX_PICTURE_BYTES) for number in range(len(pages))]
+    # One cut off when Chrome was stopped is none
+    return Taken(pages=[(page, picture if picture and picture.endswith(browser.PNG_END) else None, names)
+                        for page, picture, names in zip(pages, taken, missing, strict=True)])
 
 
 def plain(text) -> str:

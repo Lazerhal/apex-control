@@ -101,6 +101,10 @@ async def read(one: Waiting, reader: vision.Reader) -> tuple[list[str], int]:
             problems = await reader.problems((one.folder / f"{number}.png").read_bytes())
         except vision.NoTurn:
             raise
+        except vision.Unclear:
+            read_any = True  # it was read: the picture is odd, the model is not away
+            lines.append(name + "the model could not tell whether it looks broken.")
+            continue
         except (vision.VisionError, OSError) as e:
             why = str(e) if isinstance(e, vision.VisionError) else type(e).__name__
             lines.append(name + f"not read ({why}).")

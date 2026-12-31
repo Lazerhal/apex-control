@@ -43,6 +43,8 @@ RUN_SECONDS = 25 * 60   # then the rest waits for the next day (the job has 45 m
 AGAIN_SECONDS = 20      # between the two looks at a page that looked broken
 ANSWER_SECONDS = 20
 HOPS = 10               # redirects followed
+# Asked when a page does not answer: whether the internet works from here. APEX uses it all day
+ELSEWHERE = "https://api.github.com/"
 # What a server says when the page itself is gone or failing. Any other answer is for the picture
 GONE = {404: "is not found (404)", 410: "is gone (410)"}
 NO_ANSWER = "does not answer"
@@ -136,13 +138,13 @@ async def no_longer(db, todo: list[Page]) -> list[tuple[str, str]]:
 
 async def answer(client: httpx.AsyncClient, url: str) -> Seen:
     """What is wrong with the server's own answer. Every address it sends to is checked before it is
-    asked: the browser would follow it there."""
+    asked, in words here and once more by the proxy that client goes through (browser.only_out)."""
     try:
         async with asyncio.timeout(ANSWER_SECONDS):
             for _ in range(HOPS):
                 if browser.public_page(url, most=4000) is None:
-                    raise browser.BrowserError("the page sends its visitors to an address that is "
-                                               "not on the internet")
+                    raise browser.BrowserError(browser.INSIDE)
+                await browser.addresses(httpx.URL(url).raw_host.decode("ascii"))
                 async with client.stream("GET", url) as response:
                     status, onward = response.status_code, response.next_request
                 if onward is None:
@@ -152,7 +154,7 @@ async def answer(client: httpx.AsyncClient, url: str) -> Seen:
                 return Seen(("sends its visitors round in a circle",), SERVER)
     except httpx.InvalidURL:
         raise browser.BrowserError("that address can't be opened") from None
-    except (httpx.HTTPError, TimeoutError) as e:
+    except (httpx.HTTPError, OSError, TimeoutError) as e:  # OSError: the name has no address
         logger.info("A page did not answer: %s", type(e).__name__)
         return Seen((NO_ANSWER,), SERVER)
     if status >= 500 or status in GONE:
@@ -197,14 +199,10 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
     out = Looked()
     silent: list[tuple[Page, Seen, Seen]] = []
     failed: dict[str, list[str]] = {}  # what went wrong: whose pages
-    reached: Page | None = None        # one whose server answered, whatever it said
     started = clock()
 
     async def once(page: Page) -> Seen:
-        nonlocal reached
         said = await answer(client, page.url)
-        if said.problems != (NO_ANSWER,):
-            reached = page
         if said.problems:
             return said
         if page not in out.served:
@@ -251,32 +249,31 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
             out.drafts.append(draft(page, first, last))
     out.errors = [f"{', '.join(dict.fromkeys(keys))}: {why}" for why, keys in failed.items()]
     if silent:
-        await _silent(out, silent, reached, client)
+        await _silent(out, silent, client)
     return out
 
 
-async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], other: Page | None,
-                  client: httpx.AsyncClient) -> None:
-    """A page that does not answer is a finding only while another one does, asked now: else it is
-    this PC's own connection, not the site. other: one that answered earlier."""
-    async def still(page: Page) -> bool:
+async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], client: httpx.AsyncClient) -> None:
+    """A page that does not answer is a finding only while the internet works from here, asked now:
+    else it is this PC's own connection, not the site."""
+    async def still(url: str) -> bool:
         try:
-            return (await answer(client, page.url)).problems == (NO_ANSWER,)
+            return (await answer(client, url)).problems == (NO_ANSWER,)
         except browser.BrowserError:
             return False  # it answered with something
-    if other is None or await still(other):
-        out.errors.append(f"{len(silent)} did not answer and no other page does either, so this PC may "
-                          "be offline")
+    if await still(ELSEWHERE):
+        out.errors.append(f"{len(silent)} did not answer and GitHub does not either, so this PC may be "
+                          "offline")
         return
     for page, first, last in silent:
-        if await still(page):
+        if await still(page.url):
             out.drafts.append(draft(page, first, last))
         else:
             out.unsure.append(f"{page.key} {page.url}: did not answer twice, then did")
 
 
-def make_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=ANSWER_SECONDS, trust_env=False,
+def make_client(proxy: str) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=ANSWER_SECONDS, trust_env=False, proxy=proxy,
                              headers={"User-Agent": "Mozilla/5.0 (compatible; APEX page check)"})
 
 
@@ -299,7 +296,7 @@ async def run_job() -> str | None:
     if not todo and not errors and not gone:
         return SKIPPED
     today = in_turn(todo, datetime.now(timezone.utc).date())
-    async with make_client() as client:
+    async with browser.only_out() as proxy, make_client(proxy) as client:
         found = await look(today, settings.look_browser, vision.make_reader(batch=True), client)
     async with AsyncSessionLocal() as db:
         await save(db, found.drafts, covered=found.covered() + gone,
@@ -324,7 +321,7 @@ async def _main(args) -> int:
         try:
             if browser.public_page(args.page) is None:
                 raise browser.BrowserError("that is not the address of a page on the internet")
-            async with make_client() as client:
+            async with browser.only_out() as proxy, make_client(proxy) as client:
                 said = await answer(client, args.page)
             if said.problems:
                 print(f"The page {said.problems[0]}")
@@ -341,7 +338,7 @@ async def _main(args) -> int:
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         todo, errors, left_out = await pages(db, settings)
-    async with make_client() as client:
+    async with browser.only_out() as proxy, make_client(proxy) as client:
         found = await look(in_turn(todo, datetime.now(timezone.utc).date()), settings.look_browser, reader,
                            client)
     for page in found.fine:
