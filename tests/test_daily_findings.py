@@ -104,6 +104,16 @@ def test_visitors_and_clicks_that_fell_are_one_finding():
     assert "Google" not in found(visits=[Visits(AT, 60, -40)])["traffic"].why
 
 
+def test_with_a_property_or_site_unread_no_total_is_told():
+    lost, fell = [Visits(AT, 60, -40)], replace(SITE, clicks=20, clicks_change=-60)
+    ga4, google = frozenset({"GA4"}), frozenset({"Search Console"})
+    assert found(visits=lost, unread=ga4) == {} and found(search=[fell], unread=google) == {}
+    assert found(visits=lost, search=[fell], unread=google)["traffic"].title.startswith("Visitors down 40%")
+    assert found(visits=lost, search=[fell], unread=ga4)["traffic"].title.startswith("Clicks from Google down 60%")
+    nothing = Money(12.5, False, "")
+    assert found(visits=[Visits(AT, 150, 0)], money=nothing, unread=ga4) == {}
+
+
 def test_what_google_sent_is_only_said_as_it_is():
     why = found(visits=[Visits(AT, 680, -32)], search=[replace(SITE, clicks=497, clicks_change=-29)])["traffic"].why
     assert "sent fewer too, though not by as much (-29%)" in why
@@ -237,7 +247,7 @@ async def put(*rows):
 
 
 async def look_now(model=None, now=None, **more):
-    return await run(model or Model(), None, now or datetime.now(timezone.utc), **more)
+    return await run(model or Model(), None, now or NOW, **more)
 
 
 async def shown():
@@ -780,7 +790,7 @@ async def test_the_brief_has_today_s_list_only(bot, ggd, db, monkeypatch):  # no
     today = datetime.now(daily_findings.zone())
     assert await bot.brief_findings_lines(today) == []
     await put(repo(ggd, ci="failure"))
-    await look_now()
+    await look_now(now=datetime.now(timezone.utc))
     lines = await bot.brief_findings_lines(today)
     assert lines[0] == "Oracle's findings today (1):" and lines[1].endswith("[high] GGD: Checks fail on main")
     assert lines[2].startswith("Do: Open the failed check") and lines[-1] == "With the evidence: /recommend today."
@@ -791,7 +801,7 @@ async def test_the_brief_has_today_s_list_only(bot, ggd, db, monkeypatch):  # no
     monkeypatch.setattr(get_settings(), "daily_findings", True)
     await db.execute("update recommendations set status = 'done'")
     await db.execute("update repo_activity set ok_at = null")
-    await look_now()
+    await look_now(now=datetime.now(timezone.utc))
     assert await bot.brief_findings_lines(today) == [
         "Oracle's findings: nothing new today (none open). 1 source could not be read."]
 

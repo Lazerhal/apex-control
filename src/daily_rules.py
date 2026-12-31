@@ -332,6 +332,8 @@ def traffic(f: Facts) -> list[Candidate]:
     v, s = _worst(f.visits, "change", "users", VISITORS_BEFORE), _fewer_clicks(f)
     if ("plausible", "visitors") in f.said or OTHER in f.unread:
         v = None  # Plausible's own finding says so, or may
+    # With one property or site unread, the visitors may have moved there
+    v, s = None if GA4 in f.unread else v, None if SEARCH in f.unread else s
     if v is None and s is None:
         return []
     title = (f"Visitors down {-v.change}%, to {v.users:,} in 7 days" if v else
@@ -391,7 +393,8 @@ def search(f: Facts) -> list[Candidate]:
 
 def earns(f: Facts) -> list[Candidate]:
     users = sum(v.users for v in f.visits)
-    if not f.for_visitors or f.money is None or f.money.earned or users < VISITORS_COULD_PAY:
+    if not f.for_visitors or GA4 in f.unread or f.money is None or f.money.earned \
+            or users < VISITORS_COULD_PAY:
         return []
     cost = f.money.cost_usd
     evidence = [*(_visits(v) for v in f.visits), Evidence(INCOME, f.money.income_source)]
