@@ -10,7 +10,7 @@ again and commit the file:
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -23,7 +23,7 @@ WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
-/api/costs/claude-code /api/costs/watchdog /api/ledger /api/decisions /api/findings
+/api/costs/claude-code /api/costs/watchdog /api/ledger /api/ledger/purchases /api/decisions /api/findings
 /api/findings/check /api/friction /api/integrations /api/kill-scores /api/reports /api/reuse
 /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes /api/machine/rules
 /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
@@ -58,6 +58,8 @@ async def made_up(client, db) -> str:
     await post("/api/friction", project="EXS", text="The made-up deploy is slow", kind="annoyance")
     await post("/api/ledger/vendors", name="Example Hosting", category="hosting", amount_usd=20,
                projects=[{"project": "EXS"}])
+    await post("/api/ledger/purchases", project="EXS", shop="Example Hardware", amount_usd=22.19, tax_usd=1.69,
+               bought_on=str((datetime.now(timezone.utc) - timedelta(days=2)).date()))
     await post("/api/reuse", name="Made-up login form", type="component",
                description="Email and password, with its errors.", used_by=["EXS"], tags=["login"])
     from src.db.session import AsyncSessionLocal
