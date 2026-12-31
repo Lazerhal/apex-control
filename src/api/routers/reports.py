@@ -62,6 +62,13 @@ def _open_finding():
     return Recommendation.status.is_(None) | Recommendation.status.not_in(FINDING_CLOSED_STATUSES)
 
 
+def next_up_query():
+    """The critical and high tasks that nothing blocks, each with its project."""
+    return (select(Task, Project).join(Project, Task.project_id == Project.id)
+            .where(Project.deleted_at.is_(None), not_parked(), _open_task(), ~_blocked_task(),
+                   Task.priority.in_(("critical", "high"))))
+
+
 def _rank(column, order):
     return case({name: n for n, name in enumerate(order)}, value=column, else_=len(order))
 
@@ -280,9 +287,7 @@ async def report_of(db: AsyncSession, period: str, since: datetime, until: datet
 
     # Next up: the most urgent open tasks that are not blocked
     next_up = [_task(t, p) for t, p in (await db.execute(
-        select(Task, Project).join(Project, Task.project_id == Project.id)
-        .where(live, _open_task(), ~_blocked_task(), Task.priority.in_(("critical", "high")))
-        .order_by(_rank(Task.priority, PRIORITY_ORDER), Task.created_at, Task.id)
+        next_up_query().order_by(_rank(Task.priority, PRIORITY_ORDER), Task.created_at, Task.id)
         .limit(NEXT_UP_LIMIT))).all()]
 
     # Money: model calls and Ledger income in the period

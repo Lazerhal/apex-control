@@ -6,6 +6,7 @@ import {
   type ReviewSentence,
   type WeeklyReview,
   numberText,
+  reviewDays,
   reviewSource,
   reviewSpan,
 } from '@/lib/reports';
@@ -59,6 +60,7 @@ export default function ReviewSection({ loadedAt }: { loadedAt: string | undefin
   useEffect(() => { load(); }, [load, loadedAt]);
 
   const review = reviews?.find(r => r.id === picked) ?? reviews?.[0];
+  const days = review ? reviewDays(review) : 7;
   return (
     <section aria-labelledby="weekly-review" style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px', marginBottom: '20px' }}>
       <div style={{ display: 'flex', gap: '12px', alignItems: 'baseline', flexWrap: 'wrap' }}>
@@ -86,9 +88,10 @@ export default function ReviewSection({ loadedAt }: { loadedAt: string | undefin
 
       {review && (
         <>
+          {days > 7 && <p style={{ ...muted, margin: '10px 0 0' }}>It covers {days} days, since the one before it was more than a week ago.</p>}
           <p style={{ fontSize: '15px', margin: '10px 0 0', overflowWrap: 'anywhere' }}>{review.headline.text}</p>
           <From facts={review.headline.facts} />
-          {review.points.length > 0 && <><h3 style={title}>That week</h3><Sentences items={review.points} /></>}
+          {review.points.length > 0 && <><h3 style={title}>{days > 7 ? `Those ${days} days` : 'That week'}</h3><Sentences items={review.points} /></>}
           {review.plan.length > 0 && <><h3 style={title}>The week after</h3><Sentences items={review.plan} /></>}
 
           <h3 style={title}>In numbers</h3>
@@ -96,7 +99,7 @@ export default function ReviewSection({ loadedAt }: { loadedAt: string | undefin
             {review.numbers.map(n => (
               <span key={n.label}>
                 {n.label} <span style={{ fontFamily: 'var(--mono)' }}>{numberText(n.now, n.unit)}</span>
-                {n.before !== null && <span style={muted}> ({numberText(n.before, n.unit)} the week before)</span>}
+                {n.before !== null && <span style={muted}> ({numberText(n.before, n.unit)} the {days > 7 ? `${days} days` : 'week'} before)</span>}
               </span>
             ))}
           </div>

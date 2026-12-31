@@ -85,6 +85,8 @@ describe('the weekly review', () => {
     assert.equal(reports.reviewSpan(review, 'America/Chicago'), 'Dec 28 – Jan 4');
     const late = { since: '2026-12-28T02:00:00Z', until: '2027-01-04T02:00:00Z' };
     assert.equal(reports.reviewSpan(late, 'America/Chicago'), 'Dec 27 – Jan 3');
+    assert.equal(reports.reviewDays(review), 7);
+    assert.equal(reports.reviewDays({ ...review, since: '2026-12-21T13:20:00Z' }), 14); // a Monday without one
   });
 
   test('whose words it is in', () => {

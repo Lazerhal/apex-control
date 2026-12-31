@@ -172,18 +172,22 @@ to say which facts each sentence is from, and a sentence is only kept when
 
 - every name and number in it is in those facts, and they are about the project it names;
 - it gives no counts of its own;
-- it calls nothing finished when one of its facts is still open, and a plan has something open behind it.
+- it says how things stand as its facts do (`src/weekly_claims.py`, by a list of words): of something
+  still open that it is open, never that it is done, passes or is back, and of something finished never
+  that it is broken. A plan has something open behind it.
 
 An answer that fails is asked for once more, then the sentences that fail are left out. That stops made-up
-names, numbers and results, not every wrong reading, so the page shows under each sentence what it is
-from. When the model gives no answer (the GPU is held for more than 15 minutes, say) or nothing it wrote
+names and numbers and the usual ways of getting a state wrong, not every wrong reading, so the page shows
+under each sentence what it is from. When the model gives no answer (the GPU is held for more than 15 minutes, say) or nothing it wrote
 passes, the review goes out in plain facts and says why. What could not be read is named in it, also a
-checkout that is behind GitHub, since nothing is fetched. A review written late, because the PC was off on
-Monday (up to a day and a half), starts where the last one ended, so no days are lost.
+checkout that is behind GitHub, since nothing is fetched. A review written late (the PC was
+off on Monday, up to a day and a half), or after a Monday without one, starts where the last one ended and
+says how many days it covers. That is 31 at most, and it names the days before those as missing.
 
 Each review is an event (`review.written`, module `oracle`); `GET /api/weekly/reviews?limit=12` gives them.
 To add facts, such as another module's, add a function to `SOURCES` in `src/weekly_review.py`: it gets a
-database session and the week's report, and returns a `Section` or nothing. One that fails costs the
+database session and the week's report, and returns a `Section` or nothing (`fact(..., states=True)` for a
+fact that says how things are, not what somebody wants done). One that fails costs the
 review only its own section.
 
 ## Parked projects and hidden Forge requests

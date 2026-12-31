@@ -1,6 +1,7 @@
 """Oracle's weekly review (src/weekly_review.py), with a real database and a real git repo. The model
 and Telegram are faked."""
 import json
+import os
 import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -111,19 +112,65 @@ def test_a_sentence_the_facts_do_not_bear_out_is_left_out(line, problem):
 def test_a_plan_is_made_of_what_is_still_open():
     words = MATERIAL.read("Headline: A week [1]\nThis week:\n- The checkout button of APX is fixed [1]\n"
                           "Next week:\n- Fix the checkout button of APX [1]\n"
-                          "- Get GGD's CI fixed, now that the footer is done [2, 3]\n"
+                          "- Get GGD's CI fixed [3]\n"
                           "- GGD's CI was fixed [3]\n- GGD fixed its CI [2, 3]")
     # "Get it fixed" claims nothing; "was fixed" does
-    assert [p.text for p in words.plan] == ["Get GGD's CI fixed, now that the footer is done"]
+    assert [p.text for p in words.plan] == ["Get GGD's CI fixed"]
     assert "nothing it is from is open" in words.problems[0]
     assert ['says "fixed"' in problem for problem in words.problems[1:]] == [True, True]
 
 
+STATES = Material([
+    *FACTS,
+    (OPEN, Fact("APX: needs attention: its spec is 40% complete, no commit for 31 days", APX, True)),    # 6
+    (OPEN, Fact("GGD: new high finding: The sitemap is gone", GGD, True)),                               # 7
+    (OPEN, Fact("APX: pull request #12 untouched for 9 days: Say when a build is done", APX)),           # 8
+    (DONE, Fact("APX: task done: Fix failing login", APX)),                                              # 9
+], [APX, GGD, NOKEY])
+
+
+@pytest.mark.parametrize("line, problem", [
+    # Something open is called solved or fine, in whatever tense
+    ("GGD's CI passes again [3]", 'says "passes"'), ("GGD's CI works [3]", 'says "works"'),
+    ("GGD's CI is healthy on the default branch [3]", 'says "healthy"'),
+    ("GGD's CI is back [3]", 'says "back"'), ("GGD's CI is unblocked [3]", 'says "unblocked"'),
+    ("GGD's CI was failing and has a green run [3]", 'says "green"'),
+    ("GGD's CI is no longer failing [3]", 'says "no"'), ("GGD's CI isn't failing [3]", 'says "isn\'t"'),
+    ("GGD's CI stopped failing [3]", 'says "stopped failing"'),
+    ("Nothing in APX waits for an answer [4, 5]", 'says "Nothing"'),
+    # Its own words, but not as it says them
+    ("APX's spec is complete [6]", 'says "complete"'), ("The build is done in APX [8]", 'says "done"'),
+    # Nothing in it says that it is open
+    ("GGD has a CI fix [3]", "doesn't say that it is"), ("APX has the runbook [4]", "doesn't say that it is"),
+    # Something finished is called broken, or better than its fact says
+    ("APX's login is failing [9]", 'says "failing"'), ("APX's checkout button is still broken [1]", 'says "still"'),
+    ("GGD's form isn't in the footer [2]", 'says "isn\'t"'), ("GGD's form works [2]", 'says "works"'),
+])
+def test_a_sentence_says_how_things_stand_as_its_facts_do(line, problem):
+    kept, (wrong,) = STATES.sentence(line)
+    assert kept is None and problem in wrong
+
+
 @pytest.mark.parametrize("line", [
     "GGD is still blocked by its CI [3]", "GGD's CI failed and needs a look [3]",
-    "Nothing in APX is held up by an unanswered request [4, 5]"])
-def test_what_is_stuck_can_be_said(line):
-    assert MATERIAL.sentence(line)[1] == []
+    "GGD's CI needs to be fixed [3]", "GGD's CI is failing on the default branch [3]",
+    "The runbook for `apex-deploy` in APX is still to do [4]", "Approval requests wait for your answer [5]",
+    "APX's spec is 40% complete [6]", "APX has no commit for 31 days [6]", "GGD's sitemap is gone [7]",
+    "Pull request #12 in APX is untouched for 9 days [8]", "APX's failing login is fixed [9]"])
+def test_what_is_so_can_be_said(line):
+    assert STATES.sentence(line)[1] == []
+
+
+@pytest.mark.parametrize("line, kept", [
+    ("Get GGD's CI green on the default branch [3]", True), ("Make GGD's CI work [3]", True),
+    ("Fix GGD's CI so that it passes [3]", True), ("Complete the runbook in APX [4]", True),
+    ("Merge APX's pull request #12 once the runbook is done [4, 8]", True),
+    ("After the deploy, GGD's CI was fixed [3]", False), ("After the deploy GGD's CI was fixed [3]", False),
+    ("GGD's CI passes [3]", False), ("GGD got its CI fixed [3]", False), ("GGD's CI has a fix [3]", False),
+    ("Now that GGD's CI is fixed, write the runbook in APX [3, 4]", False),
+])
+def test_a_plan_says_what_to_do_and_not_that_it_is_done(line, kept):
+    assert (STATES.sentence(line, planned=True)[0] is not None) == kept
 
 
 def test_numbers_stand_as_they_do_in_the_facts():
@@ -172,7 +219,7 @@ def test_a_headline_names_its_facts_too():
     ("this week", "next week")])
 def test_the_ways_a_model_writes_its_titles_and_numbers(this, following):
     words = MATERIAL.read(f"**Headline:** A week [1]\n{this}\n1. APX has its checkout button fixed (1)\n"
-                          f"* GGD has the form [facts 2 and 3].\n{following}\n- Look at GGD's CI [3]")
+                          f"* GGD still needs a look [facts 2 and 3].\n{following}\n- Look at GGD's CI [3]")
     assert words.problems == [] and words.headline.text == "A week"
     assert len(words.points) == 2 and len(words.plan) == 1
 
@@ -284,7 +331,7 @@ async def in_step(db, repo):
 
 def checkout_head(repo):
     return subprocess.run(["git", "-C", str(repo.path), "rev-parse", "HEAD"], capture_output=True,
-                          text=True, check=True).stdout.strip()
+                          text=True, check=True, env={"PATH": os.environ["PATH"]}).stdout.strip()
 
 
 async def test_a_parked_project_is_left_out_and_a_shared_repo_counts_once(client, db, apx, checkout):
@@ -413,15 +460,48 @@ async def test_a_late_review_starts_where_the_last_one_ended(client, db, apx):
     await task(db, apx, "In between", status="done", done_hours=24 * 7 + 12)
     assert round(await days_covered(8), 2) == 8
     assert "Tasks done" in sections(await gather())
-    # One written by hand in the week takes nothing away from it, and an old one doesn't count
-    assert await days_covered(3) == 7 and await days_covered(30) == 7
+    # One written by hand in the week takes nothing away from it
+    assert await days_covered(3) == 7
+    # A Monday without one: the week that is in no review is in this one, and it says so
+    assert round(await days_covered(14), 2) == 14
+    text = weekly_review.message(await write(FakeModel("No.", "No.")))
+    assert text.splitlines()[1] == "It covers 14 days, since the one before it was more than a week ago."
+    assert "In numbers (the 14 days before):" in text and "what happened from" not in text
+    # So long ago that even this one can't cover it
+    assert await days_covered(60) == 31
+    ended, since = (weekly_review._day(datetime.now(timezone.utc) - timedelta(days=d)) for d in (60, 31))
+    assert f"what happened from {ended} to {since}, too long ago for this one" in (await gather()).unread
 
 
-async def test_nothing_found_is_not_nothing_there(client, apx):
+async def test_the_week_before_is_counted_like_this_one(client, db, apx):
+    # Merged without a finishing time: the report goes by when the request last changed
+    for n, days in ((1, 1), (2, 9), (3, 9)):
+        await change(db, apx, n, "merged")
+        await db.execute("""update change_requests set finished_at = null,
+            updated_at = now() - make_interval(days => $2) where pr_url like '%/pull/' || $1::text""",
+                         str(n), days)
+    numbers = {n.label: (n.now, n.before) for n in (await gather()).numbers}
+    assert numbers["Forge requests merged"] == (1, 2)
+
+
+async def test_next_up_says_how_many_there_are(client, db, apx):
+    for n in range(12):
+        await task(db, apx, f"To do {n}", priority="high")
+    await task(db, apx, "Can't be done now", priority="high", status="blocked")
+    (section,) = [s for s in (await gather()).sections if s.title == "Next up"]
+    assert (len(section.facts), section.total) == (10, 12)
+
+
+async def test_nothing_found_is_not_nothing_there(client, db, apx):
     week = await gather()
     assert week.unread and week.sections == []
     assert plain_headline(week).text == (
         "Nothing was finished; nothing is stuck, as far as APEX could read.")
+    # Nor is what was found all there is
+    await task(db, apx, "Ship it", status="done", done_hours=5)
+    await task(db, apx, "Waiting on a key", status="blocked")
+    assert plain_headline(await gather()).text == (
+        "1 task done; 1 thing stuck, as far as APEX could read.")
 
 
 def test_failing_ci_is_worded_as_on_the_reports_page():
@@ -565,7 +645,8 @@ async def test_the_newest_review_comes_first_and_others_payloads_are_skipped(cli
     model.answers = [WORDS, WORDS.replace("The checkout shipped", "Again")]
     await weekly_review.run_job()
     await weekly_review.run_job()
-    await emit(weekly_review.KIND, "oracle", module="oracle", payload={"headline": "not one"})
+    for _ in range(25):
+        await emit(weekly_review.KIND, "oracle", module="oracle", payload={"headline": "not one"})
     found = (await client.get("/api/weekly/reviews", params={"limit": 5})).json()
     assert [r["headline"]["text"] for r in found] == ["Again", "The checkout shipped"]
     # Also when only the newest is asked for, as Austin does
@@ -613,9 +694,9 @@ def test_the_job_runs_on_monday_morning():
     assert job.run is not weekly_review.run_job, "loaded only when it runs"
 
 
-async def test_by_hand(client, small_week, sent, model, capsys):
+async def test_by_hand(client, small_week, sent, model, capsys, monkeypatch):
     from argparse import Namespace
-    model.answers = [WORDS, WORDS]
+    model.answers = [WORDS, WORDS, WORDS]
     assert await weekly_review._main(Namespace(show=True, save=False)) == 0
     assert "There is no weekly review yet." in capsys.readouterr().out
     assert await weekly_review._main(Namespace(show=False, save=False)) == 0
@@ -623,10 +704,12 @@ async def test_by_hand(client, small_week, sent, model, capsys):
     assert "The checkout shipped" in out and "Tasks done (1):\n- APX: task done: Ship the checkout" in out
     assert sent == [] and (await client.get("/api/weekly/reviews")).json() == [], "nothing is kept"
     assert await weekly_review._main(Namespace(show=False, save=True)) == 0
-    assert len(sent) == 1
-    capsys.readouterr()
+    assert len(sent) == 1 and capsys.readouterr().out == "Written, kept and sent.\n"
     assert await weekly_review._main(Namespace(show=True, save=False)) == 0
     assert "The checkout shipped" in capsys.readouterr().out
+    monkeypatch.setattr(get_settings(), "telegram_bot_token", "")
+    assert await weekly_review._main(Namespace(show=False, save=True)) == 0
+    assert len(sent) == 1 and "Written and kept, not sent" in capsys.readouterr().out
 
 
 def test_an_old_payload_can_still_be_read():

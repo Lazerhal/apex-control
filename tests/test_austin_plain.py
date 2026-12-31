@@ -224,6 +224,14 @@ def test_a_model_answer_that_is_not_one_good_command_is_dropped(command):
     assert plain.check_command(command, KEYS, COMMANDS) is None
 
 
+def test_the_model_may_ask_for_the_weekly_review():
+    def checked(command):
+        return plain.check_command(command, KEYS, COMMANDS | {"weekly"})
+    assert checked("/weekly review") == checked("/weekly Review") == Understood(RUN, "/weekly review")
+    assert checked("/weekly") == Understood(RUN, "/weekly")
+    assert checked("/weekly 14") is None and checked("/weekly review now") is None
+
+
 # ── In Austin ─────────────────────────────────────────────────────
 
 class FakeModel:

@@ -455,6 +455,8 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
     if name in TYPED_ONLY:
         return Understood(REFUSE, reply=TYPED_ONLY_REPLY.format(name=name))
     args = parts[1:]
+    if name == "weekly" and [word.lower() for word in args] == ["review"]:
+        return Understood(RUN, "/weekly review")
     if name in READ_ONLY:
         return Understood(RUN, f"/{name}") if not args else None
     if name in READ_ONLY_KEYED:

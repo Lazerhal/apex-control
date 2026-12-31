@@ -97,6 +97,7 @@ async def counted(db: AsyncSession, since: datetime, until: datetime) -> WeeklyR
     for project_id, task_id, title in done:
         done_by.setdefault(project_id, []).append(WeeklyTask(apex_task_id=task_id, title=title))
     shown = ChangeRequest.hidden_at.is_(None)  # a hidden request counts nowhere
+    ended = func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at)  # as the report counts
     counts = {
         "tasks_added": _per_project(await db.execute(count(Task, Task.created_at))),
         "notes": _per_project(await db.execute(count(Note, Note.created_at))),
@@ -104,10 +105,10 @@ async def counted(db: AsyncSession, since: datetime, until: datetime) -> WeeklyR
         "changes_opened": _per_project(await db.execute(
             count(ChangeRequest, ChangeRequest.created_at, shown))),
         "changes_merged": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.finished_at, shown,
+            count(ChangeRequest, ended, shown,
                   ChangeRequest.status == "merged"))),
         "changes_failed": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.finished_at, shown,
+            count(ChangeRequest, ended, shown,
                   ChangeRequest.status == "failed"))),
         "findings_new": _per_project(await db.execute(
             count(Recommendation, func.coalesce(Recommendation.generated_at,

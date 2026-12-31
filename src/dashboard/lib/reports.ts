@@ -225,6 +225,11 @@ export function reviewSpan(review: Pick<WeeklyReview, 'since' | 'until'>, timeZo
   return `${day(review.since)} – ${day(review.until)}`;
 }
 
+// 7, or more after a Monday without a review
+export function reviewDays(review: Pick<WeeklyReview, 'since' | 'until'>): number {
+  return Math.round((Date.parse(review.until) - Date.parse(review.since)) / 86_400_000);
+}
+
 export function numberText(value: number, unit: string): string {
   return unit === 'usd' ? `$${value.toFixed(2)}` : String(value);
 }

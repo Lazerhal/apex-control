@@ -12,7 +12,8 @@ words: a headline, how the week went, and a plan for the next one. It can be wro
 each sentence before it is kept. A sentence names the facts it is from, and then
 - every name and number in it must be in those facts, and they must be about the project it names;
 - it gives no counts of its own: the numbers beside it are counted by code;
-- it calls nothing finished when one of those facts is still open, and a plan needs an open one.
+- it says how things stand as they do (src/weekly_claims.py): nothing open is called finished or fine,
+  and nothing finished is called broken. A plan needs something open.
 An answer that fails is asked for once more, then the sentences that fail are left out. Without the
 model, or when nothing it says passes, the review still goes out, in plain facts.
 
@@ -52,6 +53,7 @@ from src.scribe.diff_summary import (
 )
 from src.scribe.handoff import GitFailed, _git as git, one_line
 from src.scribe.validate import SECRETS
+from src.weekly_claims import wrong_when_done, wrong_when_open
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +62,7 @@ TASK = "oracle.weekly_review"  # in model_runs
 MODEL = "local"
 
 WEEK = timedelta(days=7)
-MAX_WEEK = timedelta(days=10)  # what a late review covers at most
+MAX_SPAN = timedelta(days=31)  # what one review covers at most, after Mondays without one
 MAX_LINE = 160      # of one fact
 MAX_LINES = 20      # of one section
 MAX_MERGED = 30     # merged changes are most of what a busy week did
@@ -68,7 +70,6 @@ MAX_EACH = 5        # of one kind of stuck thing, so that one kind doesn't hide 
 MAX_SENTENCE, MAX_POINTS, MAX_PLAN = 300, 5, 4
 # In Austin's message; the Reports page has all of them
 MESSAGE_LINES = 5
-UNREADABLE = 20     # stored reviews that may be passed over to find the ones asked for
 
 DONE, OPEN, INFO = "done", "open", "info"
 # Always in Austin's message, whatever the model wrote
@@ -89,7 +90,9 @@ Rules:
 facts that belong together in one line, and leave out small things.
 - End the headline and each of these lines with the numbers of the facts it is from, in square brackets.
 - Never put something finished and something open in one line or in one headline.
-- Under "Next week" only what is under "Open now".
+- Of something under "Open now", say what is failing, stuck, waiting or still to do. Never that it is \
+done, works, passes or is back, and never what it is "not" or "no longer".
+- Under "Next week" only what is under "Open now". Start with what to do: "Get", "Write", "Look at".
 - Say only what the facts say. Do not guess why, and never say that something works or went well.
 - Give no counts, amounts or percentages: the exact numbers stand beside your text.
 - Say which project a line is about, with its key as it stands in the fact. Write every other name \
@@ -108,7 +111,7 @@ class Sentence(BaseModel):
 class Number(BaseModel):
     label: str
     now: float
-    before: float | None  # in the week before; None when APEX doesn't know it
+    before: float | None  # in as many days before; None when APEX doesn't know it
     unit: Literal["count", "usd"] = "count"
 
 
@@ -146,6 +149,8 @@ class StoredReview(WeeklyReview):
 class Fact:
     text: str
     project: TaskBoardProject | None = None
+    # It says how things are ("the sitemap is gone"); a task says how somebody wants them to be
+    states: bool = False
 
 
 @dataclass
@@ -183,10 +188,15 @@ def label(project: TaskBoardProject) -> str:
     return project.key or one_line(project.name, 40)
 
 
-def fact(text: str, project: TaskBoardProject | None = None) -> Fact:
+def fact(text: str, project: TaskBoardProject | None = None, states: bool = False) -> Fact:
     # Without anything shaped like a key: the review goes to Telegram
     text = one_line(guard(text), MAX_LINE)
-    return Fact(f"{label(project)}: {text}" if project else text, project)
+    return Fact(f"{label(project)}: {text}" if project else text, project, states)
+
+
+def _day(when: datetime) -> str:
+    when = when.astimezone(ZoneInfo(get_settings().apex_timezone))
+    return f"{when:%b} {when.day}"
 
 
 def _ref(project: Project) -> TaskBoardProject:
@@ -210,12 +220,15 @@ async def forge_merged(db: AsyncSession, report: ReportResponse) -> Section | No
 
 async def behind(folder: Path, project: Project, on_github: RepoActivity | None, since: datetime) -> bool:
     """Whether GitHub had a commit of this week on its main branch, when its ingestor last looked,
-    that isn't on the checkout's (also not when another branch brought it): nothing here fetches."""
+    that isn't on the checkout's (also not when another branch brought it): nothing here fetches.
+    The branches are the ones that changes() reads."""
     if on_github is None or not on_github.last_commit_sha or not on_github.last_commit_at \
             or on_github.last_commit_at < since or on_github.repo != repo_name(project.github_repo):
         return False
     branch = project.primary_branch or "main"
-    for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}", "refs/remotes/origin/HEAD"):
+    branches = [ref for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")
+                if await git(folder, "rev-parse", "--verify", "--quiet", ref)]
+    for ref in branches or ["refs/remotes/origin/HEAD"]:
         if await git(folder, "merge-base", "--is-ancestor", on_github.last_commit_sha, ref) is not None:
             return False
     return True
@@ -264,7 +277,7 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
 
 async def stuck(db: AsyncSession, report: ReportResponse) -> Section | None:
     now, s = report.until, report.stuck
-    facts = [fact(CI_FAILING, p) for p in s.ci_failing]  # all: attention() counts on it
+    facts = [fact(CI_FAILING, p, states=True) for p in s.ci_failing]  # all: attention() counts on it
     if s.approvals_pending:
         facts.append(fact(f"{plural(s.approvals_pending, 'approval request')} "
                           f"{'waits' if s.approvals_pending == 1 else 'wait'} for your answer"))
@@ -289,7 +302,7 @@ async def attention(db: AsyncSession, report: ReportResponse) -> Section | None:
         reasons = [r for r in health.reasons if not (ci and r == CI_FAILING)]
         if health.health == "attention" and reasons:
             facts.append(fact(f"{'also to look at' if ci else 'needs attention'}: {', '.join(reasons)}",
-                              health.project))
+                              health.project, states=True))
     return Section("Projects that need attention", OPEN, facts[:MAX_LINES], len(facts),
                    f"{plural(len(facts), 'project')} to look at")
 
@@ -307,13 +320,15 @@ async def new_findings(db: AsyncSession, report: ReportResponse) -> Section | No
     rows = (await db.execute(query.order_by(Recommendation.severity, came.desc(), Recommendation.id)
                              .limit(MAX_LINES))).all()  # "critical" comes before "high"
     return Section(SERIOUS, OPEN, [
-        fact(f"new {f.severity} finding: {f.title}", _ref(p)) for f, p in rows],
+        fact(f"new {f.severity} finding: {f.title}", _ref(p), states=True) for f, p in rows],
         total, plural(total, "new serious finding"))
 
 
 async def next_up(db: AsyncSession, report: ReportResponse) -> Section | None:
+    from src.api.routers.reports import next_up_query  # the report has the first ones only
+    total = await db.scalar(select(func.count()).select_from(next_up_query().subquery())) or 0
     return Section("Next up", OPEN, [fact(f"{t.priority} task to do: {t.title}", t.project)
-                                     for t in report.next_up], len(report.next_up))
+                                     for t in report.next_up], total)
 
 
 async def income(db: AsyncSession, report: ReportResponse) -> Section | None:
@@ -337,12 +352,16 @@ async def gather(sources: tuple[Source, ...] | None = None) -> Week:
     # Here, since GET /api/weekly/reviews is one of those routers and imports this module
     from src.api.routers.reports import report_of
     from src.api.routers.weekly import counted
-    until = datetime.now(timezone.utc)
+    until, unread = datetime.now(timezone.utc), []
+    since = until - WEEK
     async with AsyncSessionLocal() as db:
-        since = until - WEEK
-        # Later than a week after the last one (the PC was off on Monday): from where that one ended
-        if (last := await reviews(db, 1)) and until - MAX_WEEK <= last[0].until < since:
-            since = last[0].until
+        last = await reviews(db, 1)
+    # More than a week after the last one (a Monday was late or missed): from where that one ended
+    if last and last[0].until < since:
+        since = max(last[0].until, until - MAX_SPAN)
+        if last[0].until < since:
+            unread.append(f"what happened from {_day(last[0].until)} to {_day(since)}, too long ago for "
+                          "this one")
     async with AsyncSessionLocal() as db:
         report = await report_of(db, "week", since, until)
     async with AsyncSessionLocal() as db:
@@ -352,7 +371,8 @@ async def gather(sources: tuple[Source, ...] | None = None) -> Week:
     def number(text: str, name: str) -> Number:
         return Number(label=text, now=sum(getattr(p, name) for p in now.projects),
                       before=sum(getattr(p, name) for p in before.projects))
-    week = Week(report.since, report.until, [h.project for h in report.projects] + report.parked)
+    week = Week(report.since, report.until, [h.project for h in report.projects] + report.parked,
+                unread=unread)
     week.numbers = [
         number("Tasks done", "tasks_done"), number("Tasks added", "tasks_added"),
         # The report's count, so that it is the one the headline gives
@@ -391,15 +411,6 @@ COUNT_WORDS = re.compile(
     r"|doubled?|tripled?|percent)\b", re.IGNORECASE)
 # But for those with a # in front, and inside a name
 NUMBERS = re.compile(r"(?<![\w#.,$/-])\$?\d+(?:[.,]\d+)*[\w%-]*")
-# What says that something happened: every word that ends in -ed but these, and a few others
-FINISHED = re.compile(
-    r"\b(?!(?:un\w+|blocked|stalled|delayed|failed|stopped|paused|queued|waited|remained|stayed|needed"
-    r"|required|requested|proposed|planned|scheduled|expected|limited|related|based|detailed|shared"
-    r"|hundred|need|feed|speed|seed|embed|proceed|exceed|indeed)\b)"
-    r"(?:\w{2,}ed|done|complete|built|made|sent|written|wrote|gone|ready|passing|(?:is|are|now|went|goes)"
-    r" live)\b", re.IGNORECASE)
-# In front of such a word in a plan: "get it merged" and "once it is done" claim nothing
-AIM = re.compile(r"\b(?:get|gets|getting|be|once|until|before|after|when|if)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -467,16 +478,9 @@ class Material:
         for project in self.named(sentence):
             if project.id not in about and not any(project in self.named(text) for text in texts):
                 return [f"{short} names {label(project)}, but its facts are not about that project"]
-        # Something open is behind it, so nothing in it may be called finished: which half of the
-        # sentence is about which fact can't be told. A word of the open fact's own is no claim
-        if waiting := [found.text for state, found in cited if state == OPEN]:
-            title_words = Known.of(*waiting)
-            for word in FINISHED.finditer(sentence):
-                if title_words.has(word[0]) or planned and AIM.search(sentence[:word.start()]):
-                    continue
-                return [f'{short} says "{word[0]}", but it is also from something still open: what is '
-                        "finished and what is open belong in separate lines"]
-        return []
+        waiting = [found for state, found in cited if state == OPEN]
+        wrong = wrong_when_open(sentence, waiting, planned) if waiting else wrong_when_done(sentence, texts)
+        return [f"{short} {wrong}"] if wrong else []
 
     def sentence(self, line: str, planned: bool = False,
                  limit: int = MAX_SENTENCE) -> tuple[Sentence | None, list[str]]:
@@ -584,8 +588,7 @@ async def in_words(model, material: Material) -> Words:
 def plain_headline(week: Week) -> Sentence:
     finished = ", ".join(section.said for section in week.of(DONE))
     waiting = ", ".join(section.said for section in week.of(OPEN) if section.said)
-    # None found is not none there is, when something could not be read
-    unsure = ", as far as APEX could read" if week.unread and not (finished and waiting) else ""
+    unsure = ", as far as APEX could read" if week.unread else ""
     return Sentence(text=f"{finished or 'Nothing was finished'}; {waiting or 'nothing is stuck'}{unsure}.")
 
 
@@ -596,7 +599,7 @@ def plain_plan(week: Week) -> list[Sentence]:
 
 
 async def write(model, sources: tuple[Source, ...] | None = None) -> WeeklyReview:
-    """The review of the seven days up to now."""
+    """The review of the seven days up to now, or of more after a Monday without one."""
     week = await gather(sources)
     material, words, note = Material.of(week), Words(), None
     if not material.facts:
@@ -621,10 +624,12 @@ def _amount(value: float, unit: str) -> str:
 
 def message(review: WeeklyReview) -> str:
     """The review as Austin sends it."""
-    zone = ZoneInfo(get_settings().apex_timezone)
-    since, until = review.since.astimezone(zone), review.until.astimezone(zone)
-    lines = [f"📋 Oracle's weekly review, {since:%b} {since.day} – {until:%b} {until.day}", "",
-             review.headline.text]
+    lines = [f"📋 Oracle's weekly review, {_day(review.since)} – {_day(review.until)}"]
+    days, before = round((review.until - review.since) / timedelta(days=1)), "week"
+    if days > WEEK.days:
+        lines.append(f"It covers {days} days, since the one before it was more than a week ago.")
+        before = f"{days} days"
+    lines += ["", review.headline.text]
 
     def listed(title: str, found: list[str], total: int | None = None) -> None:
         if found:
@@ -640,7 +645,7 @@ def message(review: WeeklyReview) -> str:
     for part in review.parts:
         if part.state == INFO:
             listed(f"{part.title}:", part.lines[:MESSAGE_LINES], part.total)
-    lines += ["", "In numbers (the week before):", ", ".join(
+    lines += ["", f"In numbers (the {before} before):", ", ".join(
         f"{n.label.lower()} {_amount(n.now, n.unit)}"
         + ("" if n.before is None else f" ({_amount(n.before, n.unit)})") for n in review.numbers)]
     if review.unread:
@@ -660,18 +665,26 @@ def message(review: WeeklyReview) -> str:
 async def reviews(db: AsyncSession, limit: int) -> list[StoredReview]:
     """Those there are, the newest first."""
     found: list[StoredReview] = []
-    for event in await db.scalars(select(Event).where(Event.kind == KIND, Event.source == SOURCE)
-                                  .order_by(Event.seq.desc()).limit(limit + UNREADABLE)):
-        if len(found) == limit:
-            break
+    # As many as it takes, a few at a time: POST /api/events takes any payload, and those are passed over
+    events = await db.stream_scalars(select(Event).where(Event.kind == KIND, Event.source == SOURCE)
+                                     .order_by(Event.seq.desc()))
+    async for event in events:
         try:
             review = WeeklyReview.model_validate(event.payload)
-        except ValidationError:  # POST /api/events takes any payload
+        except ValidationError:
             logger.warning("The weekly review of event %s can't be read", event.id)
             continue
         found.append(StoredReview(**review.model_dump(), id=event.id, written_at=event.created_at,
                                   message=message(review)))
+        if len(found) == limit:
+            break
+    await events.close()
     return found
+
+
+def on_telegram() -> bool:
+    settings = get_settings()
+    return bool(settings.telegram_bot_token and settings.telegram_owner_chat_id)
 
 
 async def run_job() -> str | None:
@@ -686,7 +699,7 @@ async def run_job() -> str | None:
     failed = []
     if await emit(KIND, SOURCE, module="oracle", payload=review.model_dump(mode="json")) is None:
         failed.append("it could not be stored")
-    if settings.telegram_bot_token and settings.telegram_owner_chat_id:
+    if on_telegram():
         for piece in parts(message(review)):
             if not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, piece):
                 failed.append("it did not reach Telegram")
@@ -709,7 +722,8 @@ async def _main(args) -> int:
         if await run_job() == SKIPPED:
             print("The weekly review is off (WEEKLY_REVIEW=false).", file=sys.stderr)
             return 1
-        print("Written, kept and sent.")
+        print("Written, kept and sent." if on_telegram()
+              else "Written and kept, not sent: Telegram isn't set up.")
         return 0
     review = await write(llm.RoutedModel(MODEL, get_settings().litellm_apex_key))
     print(message(review))
