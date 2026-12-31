@@ -278,7 +278,7 @@ async def test_what_the_server_answers_needs_no_picture():
     (draft,) = found.drafts
     assert (draft.severity, draft.title) == ("high", f"{ONE} answers with an error (500)")
     # Found the second time; and a wall against programs is for the picture to judge
-    assert [p.url for p in found.fine] == [TWO, "https://three.example.com/"] == look.taken
+    assert [p.url for p in found.fine] == [TWO] and look.taken == [TWO, "https://three.example.com/"]
 
 
 async def test_only_the_same_kind_of_trouble_counts_twice():
@@ -312,8 +312,26 @@ async def test_a_silent_page_is_a_finding_only_when_the_internet_works():
 
 async def test_what_a_wall_shows_is_no_finding():
     found = await Look({ONE: 403, TWO: 429}, BLANK, BLANK, FINE).run(ONE, TWO)
-    assert found.drafts == [] and [p.url for p in found.fine] == [TWO]
-    assert ONE in found.unsure[0] and "turns programs away" in found.unsure[0]
+    assert found.drafts == found.fine == []
+    for url, said in zip((ONE, TWO), found.unsure, strict=True):
+        assert url in said and "turns programs away" in said
+    # Nor does it quiet a finding from the day before; the server did answer
+    assert found.covered() == [("GGD", f"oracle answer <{ONE}>"), ("GGD", f"oracle answer <{TWO}>")]
+
+
+async def test_many_silent_pages_are_asked_at_the_same_time():
+    urls = [f"https://{n}.example.com/" for n in range(5)]
+    look, now, most = Look(dict.fromkeys(urls)), 0, 0
+    handle = look.handle
+
+    async def slow(request):
+        nonlocal now, most
+        now, most = now + 1, max(most, now + 1)
+        await asyncio.sleep(0.02)
+        now -= 1
+        return handle(request)
+    look.handle = slow
+    assert len((await look.run(*urls)).drafts) == 5 and most == 5
 
 
 @pytest.mark.parametrize("onward", ["http://192.168.1.1/reboot", "http://localhost:8000/", "/loop",
@@ -493,7 +511,9 @@ def test_the_job_is_listed():
     (spec,) = [j for j in JOBS if j.id == "site-look"]
     # The last page may take its three looks after the clock ran out
     worst = 3 * (browser.TIMEOUT_SECONDS + site_look.ANSWER_SECONDS + vision.GPU_WAIT_SECONDS
-                 + llm.MODELS["vision"].deadline) + 2 * site_look.AGAIN_SECONDS
+                 + vision.OLLAMA_TIMEOUT + llm.MODELS["vision"].deadline) + 2 * site_look.AGAIN_SECONDS
+    # Then whether the internet works, and the silent ones once more, all at once
+    worst += 2 * site_look.ANSWER_SECONDS
     assert spec.module == "oracle" and spec.timeout_seconds > site_look.RUN_SECONDS + worst
 
 

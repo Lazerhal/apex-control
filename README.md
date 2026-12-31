@@ -1747,7 +1747,7 @@ looked at. Marked done while the page is still broken a day later, it comes back
 you act on a medium one: the model can be wrong. Marked rejected, it stays away for that page, and a
 page that is down still gets its own. When a page does not answer and GitHub does not either, it is this
 PC's connection: the job fails and nothing is found. A site that turns programs away (401, 403, 429)
-gets no finding from its picture, which may only show that wall.
+gets no finding from its picture, which may only show that wall, and an open one stays as it is.
 
 The browser is given only addresses on the internet, and all it loads goes through a small proxy that
 runs only while it does (`only_out` in `src/browser.py`). The proxy looks each name up itself and
