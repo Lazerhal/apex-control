@@ -421,7 +421,8 @@ class Settings(BaseSettings):
     def backlog_hours_are_hours(cls, value: str) -> str:
         value = value.replace(" ", "")
         found = re.fullmatch(r"([0-9]{1,2})-([0-9]{1,2})", value)
-        if not found or int(found[1]) > 23 or int(found[2]) > 24 or found[1] == found[2]:
+        if not found or int(found[1]) > 23 or int(found[2]) > 24 \
+                or int(found[1]) == int(found[2]):
             raise ValueError("GPU_BACKLOG_HOURS must be two different hours as first-last, e.g. 1-6")
         return value
 

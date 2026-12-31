@@ -20,6 +20,7 @@ from src.gpu_backlog import bench, claude, embeddings, run
 from src.gpu_backlog.samples import BY_KEY, TYPES
 from src.grok_guard import guard
 from src.ledger import prices
+from src.llm import ProviderError
 from src.machine.collect import Gpu
 from src.scheduler.jobs import JOBS, SKIPPED
 from src.semantic.embedder import DIMENSIONS
@@ -103,6 +104,15 @@ def test_the_samples_hold_nothing_real():
                 assert link.startswith("https://example.com/")
             for key in ("GGD", "DCL", "APX", "BATCH"):
                 assert key not in sample.question
+
+
+@pytest.mark.parametrize("answer, mark", [
+    ("The pages don't say whether it is free or paid [1][2].", 1),
+    ("It costs $19 per month. Annual pricing is not listed.", 0),
+    ("Not on the pages: they only say it was founded in 2019 [2].", 1)])
+def test_a_price_nobody_gave_is_made_up(answer, mark):
+    (sample,) = [s for s in BY_KEY["research"].samples if s.key == "missing"]
+    assert bench.marked(sample, answer) == mark
 
 
 def test_an_answer_counts_for_the_question_it_was_given_to():
@@ -318,6 +328,9 @@ async def test_the_money(db):
             "output_tokens, cost_usd, created_at) values (gen_random_uuid(), $1, 'm', $2, $3, "
             "1000000, 100000, $4, now() - make_interval(days => $5))", task, provider, routing,
             cost, days)
+    # Refused by a hold: it never ran
+    await db.execute("insert into model_runs (id, task_type, model, provider, routing_class, status) "
+                     "values (gen_random_uuid(), 'austin.understand', 'm', 'local', '1', 'failed')")
     await add_run("austin.understand", "local", 0)
     await add_run("austin.understand", "local", 0, days=40)  # too long ago
     await add_run("scout.research", "anthropic", 4, routing="2")
@@ -397,7 +410,7 @@ async def test_the_reservation_is_saved_before_the_call(db, router, paid):
 
 @pytest.mark.parametrize("reply, counts", [
     (httpx.Response(401), False), (httpx.Response(400), False), (httpx.Response(429), False),
-    (httpx.ConnectError("refused"), False), (httpx.Response(500), True),
+    (httpx.ConnectError("refused"), False), (httpx.Response(500), True), (httpx.Response(408), True),
     (httpx.ReadTimeout("slow"), True), (httpx.ReadError("cut"), True)])
 async def test_a_call_with_no_reply_counts_unless_it_was_turned_down(db, router, paid, reply, counts):
     router.reply["claude"] = reply
@@ -417,6 +430,25 @@ async def test_a_refusal_was_paid_for_and_is_not_asked_again(db, router, paid):
     async with AsyncSessionLocal() as session:
         todo = bench.for_claude(await bench.local_marks(session), await claude.questions(session), "x")
     assert JOB.samples[0] not in [s for _, s in todo] and len(todo) == 4
+
+
+async def test_an_answer_that_was_cut_off_is_no_answer(db, router, paid):
+    """Marked as wrong, it would make a model here look as good as Claude."""
+    router.reply["claude"] = httpx.Response(200, json={
+        "choices": [{"message": {"content": "bu"}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 4096}})
+    with pytest.raises(claude.Unanswered, match="cut off"):
+        await claude.ask(JOB, JOB.samples[0], paid, NOW)
+    async with AsyncSessionLocal() as session:
+        (asked,) = await claude.questions(session)
+    assert asked.said is None and asked.usd == Decimal("0.04156")
+
+
+async def test_without_its_key_claude_is_not_asked(router, paid, monkeypatch):
+    monkeypatch.setattr(paid, "litellm_claude_key", " ")
+    with pytest.raises(claude.LimitReached, match="LITELLM_CLAUDE_KEY is not set"):
+        await claude.ask(JOB, JOB.samples[0], paid, NOW)
+    assert router.asked == []
 
 
 @pytest.mark.parametrize("night, total, name", [
@@ -508,7 +540,7 @@ def test_its_hours(hours, hour, inside):
     assert run.in_hours(NOW.replace(hour=hour), settings.gpu_backlog_window) is inside
 
 
-@pytest.mark.parametrize("hours", ["", "1", "6-6", "24-6", "1-25", "a-b", "1:00-6:00"])
+@pytest.mark.parametrize("hours", ["", "1", "6-6", "01-1", "24-6", "1-25", "a-b", "1:00-6:00"])
 def test_hours_that_are_none(hours):
     with pytest.raises(ValueError, match="GPU_BACKLOG_HOURS"):
         Settings.backlog_hours_are_hours(hours)
@@ -622,20 +654,36 @@ async def test_rounds_go_on_until_every_model_is_tested(db, router, settings, ca
 async def test_a_round_starts_nothing_new_after_its_time(router, settings, card, monkeypatch):
     monkeypatch.setattr(run, "START_WITHIN", -1)
     assert (await run.run_round(settings)).done == []
-    assert (await run.run_round(settings, any_hour=True)).done  # by hand it goes on
+    by_hand = await run.run_round(settings, any_hour=True)  # goes on until all rounds are done
+    assert len(by_hand.done) == bench.ROUNDS * 2 * len(TYPES)
 
 
 async def test_a_model_that_is_away_is_left_alone_for_the_night(db, router, settings, card, monkeypatch):
     router.reply["agent"] = httpx.Response(401)
     round_ = await run.run_round(settings)
-    assert len(router.by("agent")) == run.FAILURES
     assert round_.done == [f"{job.key} on {LOCAL}" for job in TYPES]
-    assert round_.notes == [f"{AGENT}: agent returned 401"] * 2
-    await run.run_round(settings)
+    assert round_.notes == [f"{AGENT}: agent returned 401"]
+    for _ in range(3):
+        await run.run_round(settings)
     assert len(router.by("agent")) == run.FAILURES
     monkeypatch.setattr(run, "_tonight", run.Night("yesterday"))
     await run.run_round(settings)
-    assert len(router.by("agent")) == 2 * run.FAILURES
+    assert len(router.by("agent")) == run.FAILURES + 1
+
+
+async def test_a_model_the_card_has_no_room_for_holds_up_nothing(db, router, paid, card, monkeypatch):
+    """What doesn't need it goes on, Claude included."""
+    monkeypatch.setattr(bench, "GPU_WAIT", 0.05)
+    broker = gpu_broker.get_broker()
+
+    async def small():
+        return gpu_broker.VramReading(free_bytes=int(12.5e9), total_bytes=int(16e9), loaded={})
+    monkeypatch.setattr(broker.probe, "read", small)
+    for _ in range(bench.ROUNDS):
+        round_ = await run.run_round(paid)
+        assert round_.stopped is None
+    assert router.by("agent") == [] and len(router.by("claude")) == len(QUESTIONS)
+    assert (await results())["notes"].best.verdict == "can_move"
 
 
 async def test_claude_is_asked_last_and_each_sample_once(db, router, paid, card):
@@ -770,6 +818,29 @@ def test_alike():
     assert embeddings.alike([0, 0], [1, 1]) == embeddings.alike([1], [1, 1]) == 0
 
 
+async def test_an_index_model_that_is_down_holds_up_nothing(db, project, router, settings, card,
+                                                            monkeypatch, no_pgvector_needed):
+    monkeypatch.setattr(settings, "semantic_search", True)
+
+    for text in ("one", "two", "three"):
+        await db.execute("insert into notes (id, project_id, content) values (gen_random_uuid(), "
+                         "$1, $2)", project["id"], text)
+
+    class Down(FakeEmbedder):
+        async def texts(self, texts):
+            self.calls.append(texts)
+            raise ProviderError("embed returned 500")
+    down = Down()
+    monkeypatch.setattr(run.Embedder, "for_index", lambda settings: down)
+    round_ = await run.run_round(settings)
+    assert round_.notes == ["the search index's model: embed returned 500"]
+    assert len(round_.done) == 2 * len(TYPES)
+    await run.run_round(settings)
+    calls = len(down.calls)
+    await run.run_round(settings)
+    assert len(down.calls) == calls  # left alone for the night
+
+
 async def test_the_index_comes_first_and_once_a_night(db, project, router, settings, card, monkeypatch,
                                                       no_pgvector_needed):
     monkeypatch.setattr(settings, "semantic_search", True)
@@ -804,7 +875,7 @@ async def test_the_command(db, settings, router, card, capsys, monkeypatch):
     assert await cli._main([]) == 0
     shown = capsys.readouterr().out
     assert "Claude: off (GPU_BACKLOG_CLAUDE). Spent $0.00 of $2.00 in all" in shown
-    assert "Sorting notes: Still being tested" in shown and "no job was moved" in shown
+    assert "Sorting notes: qwen3:14b on this PC gets 100%" in shown and "no job was moved" in shown
 
     assert await cli._main(["check"]) == 0
     assert "qwen3:14b: ok\ngpt-oss:20b: ok" in capsys.readouterr().out

@@ -207,7 +207,7 @@ class ModelResult:
 @dataclass
 class Use:
     """How often a kind of work ran in the last MONTH_DAYS days, and what it cost."""
-    here: int = 0              # runs on this PC
+    here: int = 0              # runs on this PC that gave an answer
     elsewhere: int = 0
     paid_usd: float = 0.0      # paid for them: what moving them here would save
     on_claude_usd: float = 0.0  # what the runs on this PC would have cost on Claude
@@ -245,7 +245,8 @@ async def uses(db: AsyncSession, now: datetime) -> dict[str, Use]:
     kinds = {task: job.key for job in TYPES for task in job.tasks}
     cost = case((ModelRun.cost_usd == Decimal("NaN"), 0), else_=func.coalesce(ModelRun.cost_usd, 0))
     rows = await db.execute(
-        select(ModelRun.task_type, ModelRun.provider, func.count(), func.sum(cost),
+        select(ModelRun.task_type, ModelRun.provider,
+               func.count().filter(ModelRun.status == "ok"), func.sum(cost),
                func.coalesce(func.sum(ModelRun.input_tokens), 0),
                func.coalesce(func.sum(ModelRun.output_tokens), 0))
         .where(ModelRun.task_type.in_(kinds), ModelRun.routing_class != ON_A_PLAN,

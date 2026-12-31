@@ -36,8 +36,9 @@ OVERHEAD_TOKENS = 500
 MAX_KEPT = 4_000  # characters of an answer
 # Tries for a question that got no answer, on different nights
 MAX_TRIES = 2
-# LiteLLM or Anthropic turned the call down, or it never got there: nothing was charged
-NOT_CHARGED = re.compile(r"returned 4\d\d$|\(429\)$|\(ConnectError\)$|\(ConnectTimeout\)$| is not set$")
+# LiteLLM or Anthropic turned the call down, or it never got there: nothing was charged. Not 408 or 499:
+# LiteLLM gave up waiting, and Anthropic may have gone on
+NOT_CHARGED = re.compile(r"returned 4(?!08|99)\d\d$|\(429\)$|\(ConnectError\)$|\(ConnectTimeout\)$")
 
 
 class LimitReached(Exception):
@@ -45,20 +46,24 @@ class LimitReached(Exception):
 
 
 class Unanswered(Exception):
-    """Claude gave no reply. The message is safe to show."""
+    """Claude gave no reply, or none that is whole. The message is safe to show."""
 
 
 class ClaudeModel(RoutedModel):
     """Claude through LiteLLM. Not one of llm.MODELS, so nothing else in APEX can ask it."""
     run: ModelRun | None = None  # the last call's
+    cut_off = False  # whether its answer ran into the token limit
     models = {"claude": Model("anthropic", "claude-sonnet-5-6", "2", on_this_pc=False, deadline=125)}
 
     async def _post(self, path: str, payload: dict, run: ModelRun) -> dict:
-        self.run = run
+        self.run, self.cut_off = run, False
         # This model turns down a request with a temperature
         body = await super()._post(path, {k: v for k, v in payload.items() if k != "temperature"}, run)
         if (listed := list_price(run)) is not None:
             run.cost_usd = max(run.cost_usd or Decimal(0), listed)
+        choices = body.get("choices")
+        self.cut_off = isinstance(choices, list) and any(
+            isinstance(c, dict) and c.get("finish_reason") == "length" for c in choices)
         return body
 
 
@@ -95,7 +100,7 @@ class Asked(BaseModel):
     reserved_usd: Decimal = Field(ge=0, allow_inf_nan=False)
     # None: the call is going, was cut off, or its cost is unknown. It counts as reserved_usd
     usd: Decimal | None = Field(None, ge=0, allow_inf_nan=False)
-    said: str | None = None  # None: no reply
+    said: str | None = None  # None: no whole reply
     seconds: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -163,6 +168,8 @@ async def ask(job: JobType, sample: Sample, settings, now: datetime, model: Clau
     use it, and an answer that is thrown away was paid for."""
     if not settings.gpu_backlog_claude:
         raise LimitReached("GPU_BACKLOG_CLAUDE is false")
+    if not settings.litellm_claude_key.strip():
+        raise LimitReached("LITELLM_CLAUDE_KEY is not set")
     if session_factory is None:
         from src.db.session import AsyncSessionLocal as session_factory
     model = model or ClaudeModel("claude", settings.litellm_claude_key, max_tokens=MAX_ANSWER_TOKENS)
@@ -175,6 +182,10 @@ async def ask(job: JobType, sample: Sample, settings, now: datetime, model: Clau
         problem = str(e)[:200]
     run = model.run
     replied = run is not None and run.output_tokens is not None
+    if model.cut_off:
+        # It would be marked as wrong, and Claude's mark would be too low to compare with
+        problem = "its answer was cut off by the token limit"
+    usable = replied and not model.cut_off
     if replied:
         cost = run.cost_usd
     else:
@@ -182,12 +193,12 @@ async def ask(job: JobType, sample: Sample, settings, now: datetime, model: Clau
     async with session_factory() as db:
         event = await db.get(Event, event_id, with_for_update=True)
         done = Asked.model_validate(event.payload).model_copy(update={
-            "usd": cost, "said": said[:MAX_KEPT] if replied else None, "error": problem,
+            "usd": cost, "said": said[:MAX_KEPT] if usable else None, "error": problem,
             "seconds": run.duration_ms / 1000 if replied else None,
             "input_tokens": run.input_tokens if replied else None,
             "output_tokens": run.output_tokens if replied else None})
         event.payload = done.model_dump(mode="json")
         await db.commit()
-    if not replied:
+    if not usable:
         raise Unanswered(problem or "no reply")
     return done

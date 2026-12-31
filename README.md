@@ -1087,6 +1087,13 @@ from 80% on, and as well as Claude when it is at most 5 points behind. It only r
 moved**. Five small samples show what a model can't do better than what it can, so try a job for real
 before moving it.
 
+**Setting it up (once, after the deploy).** APEX's key to LiteLLM must be let into `agent`
+(`gpt-oss:20b`). Until then only `qwen3:14b` is tested. It ends with `apex: ready`:
+
+```sh
+cd ~/repos/apex-control/infra/litellm && docker compose restart litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+```
+
 By hand, whatever the hour:
 
 ```sh

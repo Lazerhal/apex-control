@@ -40,6 +40,7 @@ START_WITHIN = 8 * 60      # seconds: no new piece of work after this, the next 
 LOOKS, LOOK_SECONDS = 3, 2  # at how busy the card is: busy only when every look says so
 BUSY_PCT = 20
 FAILURES = 2               # of a model in one night, before it is left alone until the next
+INDEX_MODEL = "the search index's model"  # in Night.failures
 INDEXING = "semantic.index"  # the index's own name in the GPU's queue (semantic/embedder.py)
 
 
@@ -148,17 +149,19 @@ async def _index(round_: Round, night: Night, settings) -> None:
     except SemanticError as e:  # the hourly job is at it: the next round looks again
         round_.notes.append(f"search index: {e}")
         return
-    except (GpuHeldError, GpuBusyError) as e:
+    except GpuHeldError as e:
         raise Yielded(str(e)) from None
     except ProviderError as e:
-        _failed(round_, night, "the search index's model", str(e))
-        night.indexed = night.failures["the search index's model"] >= FAILURES
+        await _no_answer(round_, night, settings, INDEX_MODEL, str(e))
+        night.indexed = night.failures[INDEX_MODEL] >= FAILURES
         return
     if outcome.indexed or outcome.removed:
         round_.done.append(f"search index: {outcome.indexed} brought up to date"
                            + (f", {outcome.removed} removed" if outcome.removed else ""))
-    if outcome.stopped:
-        raise Yielded(outcome.stopped)
+    if outcome.stopped:  # by a hold or another job, or because the model is down
+        await _no_answer(round_, night, settings, INDEX_MODEL, outcome.stopped)
+        night.indexed = night.failures[INDEX_MODEL] >= FAILURES
+        return
     # What the model gave nothing for is the hourly job's to report
     night.indexed = True
 
@@ -178,11 +181,11 @@ async def _samples(round_: Round, night: Night, settings, now: datetime, may_sta
             try:
                 await give_way(bench.test(job, bench.local_model(name, settings)), settings,
                                frozenset({bench.TASK}))
-            except (GpuHeldError, GpuBusyError) as e:
+            except GpuHeldError as e:
                 raise Yielded(str(e)) from None
-            except bench.ModelAway as e:
-                _failed(round_, night, spec.model, str(e))
-                continue
+            except (GpuBusyError, bench.ModelAway) as e:
+                await _no_answer(round_, night, settings, spec.model, str(e))
+                break  # the next model may do better, and the next round tries this one again
             round_.done.append(f"{job.key} on {spec.model}")
 
 
@@ -212,6 +215,15 @@ async def _claude(round_: Round, night: Night, settings, now: datetime, may_star
     except claude.LimitReached as e:
         night.claude_done = str(e)
         round_.notes.append(f"Claude: {e}")
+
+
+async def _no_answer(round_: Round, night: Night, settings, who: str, why: str) -> None:
+    """A model gave nothing. When something else wants the GPU, that is why: then Yielded is raised.
+    Else it is the model's own trouble (it is down, or the card has no room for it), and what doesn't
+    need it goes on."""
+    if await wanted(settings):
+        raise Yielded(why)
+    _failed(round_, night, who, why)
 
 
 def _failed(round_: Round, night: Night, who: str, why: str) -> None:
@@ -250,7 +262,11 @@ async def run_round(settings=None, any_hour: bool = False) -> Round:
             if reason := await wanted(settings) or await card_busy():
                 raise Yielded(reason)
             await _index(round_, _tonight, settings)
-            await _samples(round_, _tonight, settings, now, may_start, sessions)
+            while True:
+                before = len(round_.done)
+                await _samples(round_, _tonight, settings, now, may_start, sessions)
+                if not any_hour or len(round_.done) == before:
+                    break  # at night the next round goes on
             await _claude(round_, _tonight, settings, now, may_start, sessions)
         except Yielded as e:
             round_.stopped = str(e)
