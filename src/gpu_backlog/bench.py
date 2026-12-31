@@ -44,9 +44,11 @@ GOOD = 0.8
 MARGIN = 0.05
 
 # What is said of a model on this PC and a kind of work, the best first
-CAN_MOVE, UNCOMPARED, BEHIND, NOT_YET, TESTING = (
-    "can_move", "uncompared", "behind", "not_yet", "testing")
-VERDICTS = (CAN_MOVE, UNCOMPARED, BEHIND, NOT_YET, TESTING)
+CAN_MOVE, UNCOMPARED, BEHIND, TESTING, NOT_YET = (
+    "can_move", "uncompared", "behind", "testing", "not_yet")
+VERDICTS = (CAN_MOVE, UNCOMPARED, BEHIND, TESTING, NOT_YET)
+# Samples Claude has to have an answer to before it is compared with. It is compared on those alone
+COMPARED = 4
 
 
 class LocalModel(llm.RoutedModel):
@@ -121,12 +123,12 @@ class Marks:
     seconds: list[float] = field(default_factory=list)
     last_at: datetime | None = None
 
-    def of(self, job: JobType) -> float | None:
-        """The mean over the samples, or None while one has no answer."""
-        if any(not self.by_sample.get(s.key) for s in job.samples):
+    def of(self, samples: tuple[Sample, ...]) -> float | None:
+        """The mean over these samples, or None while one has no answer."""
+        if not samples or any(not self.by_sample.get(s.key) for s in samples):
             return None
         return sum(sum(self.by_sample[s.key]) / len(self.by_sample[s.key])
-                   for s in job.samples) / len(job.samples)
+                   for s in samples) / len(samples)
 
     def rounds(self, job: JobType) -> int:
         return min(len(self.by_sample.get(s.key, ())) for s in job.samples)
@@ -172,6 +174,19 @@ def due(marks: Marks | None, job: JobType, now: datetime) -> bool:
     return marks.last_at <= now - RETEST_AFTER
 
 
+def tries_of(job: JobType, sample: Sample, asked: list[claude.Asked]) -> list[claude.Asked]:
+    """How often Claude was asked this sample, as it is now."""
+    return [a for a in asked if a.job == job.key and a.sample == sample.key
+            and a.asked == job.asked(sample) and a.model == claude.MODEL]
+
+
+def given_up(tries: list[claude.Asked]) -> bool:
+    """Whether it was paid for often enough without an answer. One that was turned down cost
+    nothing, so it doesn't count."""
+    return not any(a.said is not None for a in tries) \
+        and sum(a.counted > 0 for a in tries) >= claude.MAX_TRIES
+
+
 def for_claude(local: dict[tuple[str, str], Marks], asked: list[claude.Asked],
                night: str) -> list[tuple[JobType, Sample]]:
     """What to ask Claude now, what was never tried first. Only of the kinds of work a model on this
@@ -179,15 +194,11 @@ def for_claude(local: dict[tuple[str, str], Marks], asked: list[claude.Asked],
     missing = []
     for job in TYPES:
         if not any((marks := local.get((job.key, model))) is not None
-                   and marks.rounds(job) >= ROUNDS and marks.of(job) >= GOOD for model in MODELS):
+                   and marks.rounds(job) >= ROUNDS and marks.of(job.samples) >= GOOD for model in MODELS):
             continue
         for sample in job.samples:
-            tries = [a for a in asked if a.job == job.key and a.sample == sample.key
-                     and a.asked == job.asked(sample) and a.model == claude.MODEL]
-            if any(a.said is not None or a.night == night for a in tries):
-                continue
-            # One that was turned down cost nothing, so it may be tried on any night
-            if sum(a.counted > 0 for a in tries) < claude.MAX_TRIES:
+            tries = tries_of(job, sample, asked)
+            if not any(a.said is not None or a.night == night for a in tries) and not given_up(tries):
                 missing.append((len(tries), job, sample))
     return [(job, sample) for _, job, sample in sorted(missing, key=lambda m: m[0])]
 
@@ -228,15 +239,16 @@ class TypeResult:
         return self.models[0]
 
 
-def verdict(job: JobType, marks: Marks, claude_mark: float | None) -> str:
-    mark = marks.of(job)
+def verdict(job: JobType, marks: Marks, theirs: Marks, compared: tuple[Sample, ...]) -> str:
+    """compared: the samples to set against Claude's."""
+    mark, claude_mark = marks.of(job.samples), theirs.of(compared)
     if mark is None or marks.rounds(job) < ROUNDS:
         return TESTING
     if mark < GOOD:
         return NOT_YET
     if claude_mark is None:
         return UNCOMPARED
-    return CAN_MOVE if mark >= claude_mark - MARGIN else BEHIND
+    return CAN_MOVE if marks.of(compared) >= claude_mark - MARGIN else BEHIND
 
 
 async def uses(db: AsyncSession, now: datetime) -> dict[str, Use]:
@@ -277,25 +289,27 @@ async def results(db: AsyncSession, now: datetime) -> list[TypeResult]:
     found = []
     for job in TYPES:
         theirs, costs = Marks(), []
-        samples = {(s.key, job.asked(s)): s for s in job.samples}
-        for a in asked:
-            sample = samples.get((a.sample, a.asked)) if a.job == job.key else None
-            if sample is None or a.said is None or a.model != claude.MODEL:
-                continue
-            theirs.by_sample[a.sample].append(marked(sample, a.said))
-            if a.usd is not None:
-                costs.append(float(a.usd))
-        claude_mark = theirs.of(job)
+        tries = {s: tries_of(job, s, asked) for s in job.samples}
+        for sample, those in tries.items():
+            for a in those:
+                if a.said is not None:
+                    theirs.by_sample[sample.key].append(marked(sample, a.said))
+                    if a.usd is not None:
+                        costs.append(float(a.usd))
+        # Without a sample Claude never answered, or it would never be compared
+        compared = tuple(s for s in job.samples if not given_up(tries[s]))
+        if len(compared) < COMPARED:
+            compared = job.samples
         models = []
         for name in MODELS:
             marks = local.get((job.key, name), Marks())
             models.append(ModelResult(
-                model=name, verdict=verdict(job, marks, claude_mark), mark=marks.of(job),
+                model=name, verdict=verdict(job, marks, theirs, compared), mark=marks.of(job.samples),
                 right=marks.right(job), rounds=marks.rounds(job),
                 seconds=round(sum(marks.seconds) / len(marks.seconds), 1) if marks.seconds else None))
         models.sort(key=lambda m: (VERDICTS.index(m.verdict), -(m.mark or 0), m.seconds or 0))
         found.append(TypeResult(
-            job=job, models=models, claude_mark=claude_mark, claude_right=theirs.right(job),
+            job=job, models=models, claude_mark=theirs.of(compared), claude_right=theirs.right(job),
             claude_answers=len(theirs.by_sample),
             claude_usd=sum(costs) / len(costs) if costs else None, use=use.get(job.key, Use())))
     return found
@@ -328,7 +342,9 @@ def in_words(result: TypeResult) -> str:
     """What to make of a kind of work, in a sentence or two."""
     best, count = result.best, len(result.job.samples)
     if best.verdict == TESTING:
-        return f"Still being tested: {best.rounds} of {ROUNDS} rounds done."
+        weak = "".join(f" {m.model} isn't good enough: {m.mark:.0%}." for m in result.models
+                       if m.verdict == NOT_YET)
+        return f"{best.model} is still being tested: {best.rounds} of {ROUNDS} rounds done.{weak}"
     if best.verdict == CAN_MOVE:
         return (f"{best.model} on this PC does it as well as Claude: {best.mark:.0%} against "
                 f"{result.claude_mark:.0%}.")

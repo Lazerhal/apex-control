@@ -1074,10 +1074,10 @@ takes the next pieces of work:
 
 **It gives way to everything.** It doesn't start, and stops within about 10 seconds in the middle of an
 answer, while APEX is paused, a `/gpu` hold is on (gaming, the PC in use, a power loss), the overnight
-batch runs, or any other job runs on or waits for the GPU. Between two pieces of work it also reads the
-card with `nvidia-smi`, for a game that set no hold (20% busy or more, three looks in a row). A piece
-that was cut off is done again later. Such a call is a failed `backlog.sample` row in `model_runs`
-("cut off").
+batch runs, any other job runs on or waits for the GPU, or its hours are over. Between two pieces of
+work it also reads the card with `nvidia-smi`, for a game that set no hold (20% busy or more, three
+looks in a row). A piece that was cut off is done again later, and leaves a failed `backlog.sample` row
+in `model_runs` ("cut off").
 
 **What comes of it:** the Costs page, "Work this PC could do" (`GET /api/costs/local-work`), or
 `.venv/bin/python -m src.gpu_backlog`. For each kind of work it says how well each model here does it,

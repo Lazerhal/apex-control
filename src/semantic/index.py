@@ -34,6 +34,10 @@ class SemanticError(Exception):
     """The index or a search can't work. The message is safe to show and to store."""
 
 
+class AlreadyRunning(SemanticError):
+    """Another index run is going."""
+
+
 class NotSetUpError(SemanticError):
     """APEX's Postgres has no pgvector, or nothing was indexed yet."""
 
@@ -75,7 +79,7 @@ def content_hash(item: Item) -> str:
 
 
 async def update_index(embedder: Embedder, session_factory=None) -> Outcome:
-    """One run. Raises NotSetUpError without pgvector, and SemanticError while another run goes."""
+    """One run. Raises NotSetUpError without pgvector, and AlreadyRunning while another run goes."""
     if session_factory is None:
         from src.db.session import AsyncSessionLocal as session_factory
     async with session_factory() as holder:
@@ -84,7 +88,7 @@ async def update_index(embedder: Embedder, session_factory=None) -> Outcome:
         # snapshot, so vacuum goes on
         if not await holder.scalar(text(
                 "SELECT pg_try_advisory_xact_lock(hashtext('apex.semantic_index'))")):
-            raise SemanticError("another index run is going")
+            raise AlreadyRunning("another index run is going")
         async with session_factory() as db:
             await require_pgvector(db, create=True)
             items = await read_items(db)
@@ -192,7 +196,7 @@ async def run_job() -> str | None:
         return SKIPPED
     try:
         outcome = await update_index(Embedder.for_index(settings))
-    except NotSetUpError as e:
+    except (NotSetUpError, AlreadyRunning) as e:  # AlreadyRunning: the nightly GPU backlog's, say
         logger.info("Semantic index: %s", e)
         return SKIPPED
     if outcome.indexed or outcome.removed or outcome.left:

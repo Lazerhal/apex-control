@@ -40,8 +40,12 @@ START_WITHIN = 8 * 60      # seconds: no new piece of work after this, the next 
 LOOKS, LOOK_SECONDS = 3, 2  # at how busy the card is: busy only when every look says so
 BUSY_PCT = 20
 FAILURES = 2               # of a model in one night, before it is left alone until the next
+INDEX_SECONDS = 30 * 60    # for the index in one round: inside the job's own limit
 INDEX_MODEL = "the search index's model"  # in Night.failures
 INDEXING = "semantic.index"  # the index's own name in the GPU's queue (semantic/embedder.py)
+
+
+HOURS_OVER = "its hours are over"
 
 
 class Yielded(Exception):
@@ -72,6 +76,11 @@ last: tuple[datetime, Round] | None = None  # the last round that looked for wor
 def in_hours(now: datetime, hours: tuple[int, int]) -> bool:
     start, end = hours
     return start <= now.hour < end if start < end else now.hour >= start or now.hour < end
+
+
+def hours_over(settings, any_hour: bool) -> bool:
+    now = datetime.now(ZoneInfo(settings.apex_timezone))
+    return not any_hour and not in_hours(now, settings.gpu_backlog_window)
 
 
 async def wanted(settings, ours: frozenset[str] = frozenset()) -> str | None:
@@ -107,9 +116,11 @@ async def card_busy() -> str | None:
     return f"something else is using the GPU ({used:.0f}%)"
 
 
-async def _until_wanted(settings, ours: frozenset[str]) -> str:
+async def _until_wanted(settings, ours: frozenset[str], any_hour: bool) -> str:
     while True:
         await asyncio.sleep(WATCH_SECONDS)
+        if hours_over(settings, any_hour):
+            return HOURS_OVER
         try:
             reason = await wanted(settings, ours)
         except Exception as e:  # with no way to know, it stops: nobody waits for this work
@@ -118,11 +129,11 @@ async def _until_wanted(settings, ours: frozenset[str]) -> str:
             return reason
 
 
-async def give_way(work, settings, ours: frozenset[str]):
+async def give_way(work, settings, ours: frozenset[str], any_hour: bool = False):
     """The result of work (a coroutine), which is stopped where it is once something else wants the
-    GPU: then Yielded is raised."""
+    GPU, or its hours are over: then Yielded is raised."""
     task = asyncio.ensure_future(work)
-    watch = asyncio.ensure_future(_until_wanted(settings, ours))
+    watch = asyncio.ensure_future(_until_wanted(settings, ours, any_hour))
     try:
         await asyncio.wait({task, watch}, return_when=asyncio.FIRST_COMPLETED)
         if task.done():
@@ -136,12 +147,16 @@ async def give_way(work, settings, ours: frozenset[str]):
 
 # ── The pieces of work ────────────────────────────────────────────
 
-async def _index(round_: Round, night: Night, settings) -> None:
+async def _index(round_: Round, night: Night, settings, any_hour: bool) -> None:
     if night.indexed or not settings.semantic_search:
         return
     try:
-        outcome = await give_way(embeddings.refresh(Embedder.for_index(settings)), settings,
-                                 frozenset({INDEXING}))
+        async with asyncio.timeout(INDEX_SECONDS):
+            outcome = await give_way(embeddings.refresh(Embedder.for_index(settings)), settings,
+                                     frozenset({INDEXING}), any_hour)
+    except TimeoutError:  # all vectors made again, say: what is done is kept
+        round_.notes.append("search index: not done yet, the next round goes on")
+        return
     except NotSetUpError as e:
         night.indexed = True
         round_.notes.append(f"search index: {e}")
@@ -166,7 +181,8 @@ async def _index(round_: Round, night: Night, settings) -> None:
     night.indexed = True
 
 
-async def _samples(round_: Round, night: Night, settings, now: datetime, may_start, sessions) -> None:
+async def _samples(round_: Round, night: Night, settings, now: datetime, may_start, sessions,
+                   any_hour: bool) -> None:
     async with sessions() as db:
         marks = await bench.local_marks(db)
     # All of one model before the next: the card holds one, and changing it takes a while
@@ -180,7 +196,7 @@ async def _samples(round_: Round, night: Night, settings, now: datetime, may_sta
                 raise Yielded(busy)
             try:
                 await give_way(bench.test(job, bench.local_model(name, settings)), settings,
-                               frozenset({bench.TASK}))
+                               frozenset({bench.TASK}), any_hour)
             except GpuHeldError as e:
                 raise Yielded(str(e)) from None
             except (GpuBusyError, bench.ModelAway) as e:
@@ -240,10 +256,12 @@ async def run_round(settings=None, any_hour: bool = False) -> Round:
     from src.db.session import AsyncSessionLocal as sessions
     settings = settings or get_settings()
     now = datetime.now(ZoneInfo(settings.apex_timezone))
-    if not any_hour and not in_hours(now, settings.gpu_backlog_window):
+    if hours_over(settings, any_hour):
         return Round(stopped="it isn't one of its hours")
     if not settings.gpu_broker:
-        return Round(stopped="the GPU broker is off (GPU_BROKER), so it can't tell when the GPU is free")
+        last = (now, Round(stopped="the GPU broker is off (GPU_BROKER), so it can't tell when the GPU "
+                                   "is free"))
+        return last[1]
     round_ = Round()
     async with sessions() as holder:
         # One round at a time, a run by hand included: held by this connection's transaction, which
@@ -257,14 +275,15 @@ async def run_round(settings=None, any_hour: bool = False) -> Round:
         started = time.monotonic()
 
         def may_start() -> bool:
-            return any_hour or time.monotonic() - started < START_WITHIN
+            return any_hour or (time.monotonic() - started < START_WITHIN
+                                and not hours_over(settings, any_hour))
         try:
             if reason := await wanted(settings) or await card_busy():
                 raise Yielded(reason)
-            await _index(round_, _tonight, settings)
+            await _index(round_, _tonight, settings, any_hour)
             while True:
                 before = len(round_.done)
-                await _samples(round_, _tonight, settings, now, may_start, sessions)
+                await _samples(round_, _tonight, settings, now, may_start, sessions, any_hour)
                 if not any_hour or len(round_.done) == before:
                     break  # at night the next round goes on
             await _claude(round_, _tonight, settings, now, may_start, sessions)

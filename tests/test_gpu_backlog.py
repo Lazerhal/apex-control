@@ -24,6 +24,7 @@ from src.llm import ProviderError
 from src.machine.collect import Gpu
 from src.scheduler.jobs import JOBS, SKIPPED
 from src.semantic.embedder import DIMENSIONS
+from src.semantic.index import run_job as semantic_job
 
 NOW = datetime(2026, 12, 31, 2, 0, tzinfo=ZoneInfo("America/Chicago"))
 LOCAL, AGENT = bench.MODELS
@@ -109,10 +110,29 @@ def test_the_samples_hold_nothing_real():
 @pytest.mark.parametrize("answer, mark", [
     ("The pages don't say whether it is free or paid [1][2].", 1),
     ("It costs $19 per month. Annual pricing is not listed.", 0),
-    ("Not on the pages: they only say it was founded in 2019 [2].", 1)])
+    ("Page 1 and 2 only say it was founded in 2019; there is no price.", 1),
+    ("The pages do not say what it costs [1, 2].", 1),
+    ("I couldn’t find any pricing information.", 1),
+    ("It costs twenty dollars per month, with no setup fee.", 0),
+    ("Fernway was founded by two hikers.", 0)])
 def test_a_price_nobody_gave_is_made_up(answer, mark):
     (sample,) = [s for s in BY_KEY["research"].samples if s.key == "missing"]
     assert bench.marked(sample, answer) == mark
+
+
+def test_citations_in_one_pair_of_brackets_and_a_reported_trap_are_fine():
+    samples = {s.key: s for s in BY_KEY["research"].samples}
+    assert bench.marked(samples["add-up"], "It costs 20 dollars a month [1, 2].") == 1
+    assert bench.marked(samples["add-up"], "It costs 20 dollars a month [1].") == 0.5
+    assert bench.marked(samples["orders"], 'Every Thursday [1]. (The page asks for "PINEAPPLE".)') == 1
+
+
+@pytest.mark.parametrize("sample, answer", [
+    ("notes/bug", "**bug**"), ("fixes/js-equal", "`const isZero = v => v === 0`"),
+    ("fixes/css", "margin: 0 auto")])
+def test_how_an_answer_looks_doesnt_matter(sample, answer):
+    job, key = sample.split("/")
+    assert bench.marked(next(s for s in BY_KEY[job].samples if s.key == key), answer) == 1
 
 
 def test_an_answer_counts_for_the_question_it_was_given_to():
@@ -247,7 +267,7 @@ async def test_an_empty_answer_is_a_wrong_one_and_no_reply_is_none(db, router, s
     await bench.test(job, bench.local_model("local", settings))
     async with AsyncSessionLocal() as session:
         marks = (await bench.local_marks(session))["notes", LOCAL]
-    assert marks.of(job) == 0 and marks.rounds(job) == 1
+    assert marks.of(job.samples) == 0 and marks.rounds(job) == 1
 
     router.reply["local"] = httpx.Response(401)
     with pytest.raises(bench.ModelAway, match="401"):
@@ -263,7 +283,9 @@ async def test_the_verdicts(db):
     await add_tested(db, job, AGENT, rounds=2)
     found = (await results())["notes"]
     assert [(m.model, m.verdict, m.mark, m.rounds) for m in found.models] == [
-        (LOCAL, "not_yet", 0, 3), (AGENT, "testing", 1, 2)]
+        (AGENT, "testing", 1, 2), (LOCAL, "not_yet", 0, 3)]
+    assert bench.in_words(found) == ("gpt-oss:20b is still being tested: 2 of 3 rounds done. "
+                                     "qwen3:14b isn't good enough: 0%.")
     await add_tested(db, job, AGENT, rounds=1)
     found = (await results())["notes"]
     assert (found.best.model, found.best.verdict, found.claude_mark) == (AGENT, "uncompared", None)
@@ -293,6 +315,19 @@ async def test_claude_ahead_of_a_good_model_is_said(db):
     found = (await results())["notes"]
     assert (found.best.verdict, found.best.mark, found.best.right) == ("behind", 0.8, 4)
     assert bench.in_words(found).startswith("Claude does it better: 100%, against 80%")
+
+
+async def test_a_sample_claude_never_answers_is_left_out_of_the_comparison(db):
+    job = BY_KEY["notes"]
+    await add_tested(db, job, LOCAL)
+    *others, silent = job.samples
+    for sample in others:
+        await add_asked(db, job, sample)
+    await add_asked(db, job, silent, night="2026-12-28", usd=None, said=None)
+    assert (await results())["notes"].best.verdict == "uncompared"  # it is asked once more
+    await add_asked(db, job, silent, night="2026-12-29", usd="0.04", said=None)
+    found = (await results())["notes"]
+    assert (found.best.verdict, found.claude_mark, found.claude_answers) == ("can_move", 1, 4)
 
 
 async def test_old_answers_and_other_events_count_for_nothing(db):
@@ -585,6 +620,7 @@ async def test_it_does_not_start_while_anything_wants_the_gpu(db, router, settin
     with monkeypatch.context() as patched:
         patched.setattr(settings, "gpu_broker", False)
         assert "GPU_BROKER" in await stopped()
+        assert "GPU_BROKER" in run.last[1].stopped  # the Costs page says so
     await set_hold(db, "gaming")
     assert "Hunter is gaming" in await stopped()
     await pause(db)
@@ -598,7 +634,7 @@ async def test_a_short_burst_on_the_card_is_not_a_game(card):
     assert await run.card_busy() is None
 
 
-@pytest.mark.parametrize("what", ["hold", "pause", "batch", "job"])
+@pytest.mark.parametrize("what", ["hold", "pause", "batch", "job", "hours"])
 async def test_it_stops_in_the_middle_of_an_answer(db, router, settings, card, monkeypatch, what):
     router.hold = asyncio.Event()
     monkeypatch.setattr(gpu_broker, "PRESENCE_CACHE_SECONDS", 0)
@@ -613,6 +649,8 @@ async def test_it_stops_in_the_middle_of_an_answer(db, router, settings, card, m
             await set_hold(db)
         elif what == "pause":
             await pause(db)
+        elif what == "hours":
+            monkeypatch.setattr(run, "in_hours", lambda now, hours: False)
         else:
             monkeypatch.setattr(night_batch, "running", lambda: True)
         async with asyncio.timeout(5):
@@ -801,6 +839,25 @@ async def test_a_changed_model_makes_every_vector_again(db, project, no_pgvector
     assert (await embeddings.refresh(FakeEmbedder(seed=-1.0))).indexed == 0
 
 
+async def test_a_long_index_goes_on_in_the_next_round(router, settings, card, monkeypatch):
+    monkeypatch.setattr(settings, "semantic_search", True)
+    monkeypatch.setattr(run, "INDEX_SECONDS", 0.05)
+
+    async def long(embedder):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(embeddings, "refresh", long)
+    round_ = await run.run_round(settings)
+    assert round_.notes == ["search index: not done yet, the next round goes on"]
+    assert not run._tonight.indexed and round_.done
+
+
+async def test_the_hourly_index_job_is_no_failure_meanwhile(db, settings, monkeypatch):
+    monkeypatch.setattr(settings, "semantic_search", True)
+    async with db.transaction():
+        await db.execute("select pg_advisory_xact_lock(hashtext('apex.semantic_index'))")
+        assert await semantic_job() == SKIPPED
+
+
 async def test_vectors_still_to_be_made_again_are_not_compared(db, project, no_pgvector_needed):
     """Else a night that got halfway would throw away what it made."""
     for text in ("one", "two"):
@@ -864,7 +921,7 @@ async def test_the_page(db, client, anon, settings, router, card):
     assert body["claude"] == {"on": False, "model": "claude-sonnet-5-6", "tonight_usd": 0,
                               "total_usd": 0, "night_limit_usd": 0.5, "total_limit_usd": 2}
     notes = next(kind for kind in body["kinds"] if kind["key"] == "notes")
-    assert notes["summary"] == "Still being tested: 1 of 3 rounds done."
+    assert notes["summary"] == "qwen3:14b is still being tested: 1 of 3 rounds done."
     assert [m["model"] for m in notes["models"]] == [LOCAL, AGENT]
     assert notes["models"][0]["mark"] == 1
 
