@@ -452,7 +452,7 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
         **_checks(project, repos.get(project.id), now), problems=problems[project.id], down=down[project.id],
         not_read=not_read[project.id],
         **income[project.id], **_money(ledgers.get(project.id), documented[project.id]), planned_income=planned[project.id],
-        docs_score=(project.completeness_score or 0) if project.id in scored else None,
+        docs_score=project.completeness_score if project.id in scored else None,
         docs_behind=sorted(doc_memory.behind(doc_memory.of(project), project.stage)),
     ) for project, memory in wanted}
 

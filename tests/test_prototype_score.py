@@ -163,6 +163,7 @@ def test_monetization(more, value):
     ({"test_files": 0}, 7), ({"test_files": 2}, 9), ({"services": [str(n) for n in range(10)]}, 7),
     ({"services": None}, 10), ({"docs_score": None, "services": None}, None),
     ({"code_files": None, "test_files": None, "services": None}, None), ({"code_files": 0, "test_files": 0}, 7),
+    ({"test_files": None}, 10),
 ])
 def test_maintainability(more, value):
     assert line("maintainability", **more).value == value
@@ -770,6 +771,7 @@ async def test_the_rest_of_the_column_stays(db, shop):
 
 @pytest.mark.parametrize("metadata", [
     None, "null", "[]", '{"prototype": 3}', '{"prototype": {"first": 5, "code": "x", "tests": -1, "own": [], "words": 3}}',
+    '{"prototype": {"first": "2026-12-20", "code": 5, "tests": "x"}}',
     '{"prototype": {"own": {"speed": {"value": "9"}, "quality": 3, "x": {"value": 3}}, "commit": {"a": 1}}}',
 ])
 async def test_a_column_someone_changed_by_hand(client, db, shop, metadata):

@@ -1,5 +1,5 @@
 'use client';
-import { type CSSProperties, useEffect, useState } from 'react';
+import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ApiError, apiFetch } from '@/lib/api';
 import {
@@ -133,6 +133,8 @@ export default function PrototypeSection() {
   const [scores, setScores] = useState<PrototypeScores | null>(null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  // As busy, but at once: a second press before the page is drawn again must not send another change
+  const sending = useRef(false);
   const [problem, setProblem] = useState<{ project: string; text: string } | null>(null);
 
   useEffect(() => {
@@ -145,6 +147,8 @@ export default function PrototypeSection() {
   }, []);
 
   const change = (project: string): Change => async (line, options) => {
+    if (sending.current) return false;
+    sending.current = true;
     setBusy(true);
     setProblem(null);
     try {
@@ -155,6 +159,7 @@ export default function PrototypeSection() {
       setProblem({ project, text: prototypeError(e instanceof ApiError ? e.status : null) });
       return false;
     } finally {
+      sending.current = false;
       setBusy(false);
     }
   };

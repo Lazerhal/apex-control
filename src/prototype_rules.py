@@ -289,7 +289,7 @@ def _maintainability(f: Facts) -> list[Check]:
                      "bring the documents that its code left behind up to date" if f.docs_behind else
                      "fill in what its documents still miss: /missing lists it",
                      tuple(f"Behind the code: {path}" for path in f.docs_behind[:SHOWN]))
-    if f.code_files is None:
+    if f.code_files is None or f.test_files is None:
         tests = Check(f"Whether it has tests isn't known: {f.code_unseen or 'its code was not looked at yet'}",
                       None, 3, "check that its repo has a checkout on this PC, set as its local path")
     else:
