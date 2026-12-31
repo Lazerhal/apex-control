@@ -213,11 +213,12 @@ day's brief is skipped. The bot reads the setting at start: restart `apex-bot` a
 ### Replies that time out
 
 A reply to one of your messages that times out on the way to Telegram, or whose connection drops,
-is sent again after 1, 4 and 10 seconds (`src/telegram_bot/sending.py`). If Austin could not
+is sent again after 1 and 4 seconds (`src/telegram_bot/sending.py`). If Austin could not
 connect at all, Telegram never got the message, so sending it again can't show it twice. If only
 Telegram's answer was lost, the reply may be there already, and Telegram has no way to ask: it is
-sent again at most twice, so now and then you may see one twice. Austin waits up to 15 seconds for
-an answer before counting it as lost. After the last try the log says `Reply given up`. The
+sent again once, so now and then you may see one twice. Austin waits up to 10 seconds for an answer
+before counting it as lost. The next command waits meanwhile, so no try starts more than 20 seconds
+after the first. After the last try the log says `Reply given up`. The
 notices and the morning brief keep their own retries.
 
 ### Plain-language requests
@@ -1574,9 +1575,10 @@ One learning run goes at a time, the job's or a hand run's (a Postgres advisory 
 
 What it learns is only proposed. Austin tells you within a minute of a run that proposed lessons:
 how many are new, how many wait, and to read them with `/grok lessons`. Between 22:00 and 7:00
-(`APEX_TIMEZONE`) that message makes no sound. The morning brief says how many wait for as long as
-any do, also when the bot was off during the run. `/grok lessons` lists the proposed ones with
-their refs;
+(`APEX_TIMEZONE`) that message makes no sound. If Telegram can't be reached it is tried again for
+some hours, or when Telegram asks for a pause, after that pause. An `austin.lessons_told` event
+records what was told, so a restart neither loses nor repeats it. The morning brief says how many
+wait for as long as any do. `/grok lessons` lists the proposed ones with their refs;
 `/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. Several go at once, at most
 100: `/grok ok L12 L14 L20`, a range `/grok ok L20-L25` (or `L20 to L25`), or both; commas work
 too. The reply says for each one whether it was approved or rejected now, already had that

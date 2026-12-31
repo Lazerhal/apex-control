@@ -9,7 +9,7 @@ from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from telegram import Update
-from telegram.error import RetryAfter
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
@@ -136,6 +136,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"  P&L: ${fin['monthly_profit_usd']:.2f}/mo"
             )
             await update.effective_message.reply_text(text)
+    except TelegramError:
+        raise  # the reply failed, not what it says: it has been tried again already
     except Exception as e:
         logger.error(f"Status error: {e}")
         await update.effective_message.reply_text(f"Error fetching status: {e}")
@@ -164,6 +166,8 @@ async def cmd_projects(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"  Cost: ${p['monthly_cost_usd']}/mo"
                 )
             await update.effective_message.reply_text("\n".join(lines))
+    except TelegramError:
+        raise  # the reply failed, not what it says: it has been tried again already
     except Exception as e:
         await update.effective_message.reply_text(f"Error: {e}")
 
@@ -447,6 +451,8 @@ async def forge_cancel(update: Update, argument: str):
             res = await client.post(f"{API_URL}/api/change-requests/{key}/cancel",
                                     params=[("only_from", s) for s in CANCELLABLE_FROM_TELEGRAM],
                                     headers=_api_headers(), timeout=10)
+    except TelegramError:
+        raise  # the reply failed, not what it says: it has been tried again already
     except Exception as e:
         logger.error("Forge cancel error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
@@ -1306,9 +1312,13 @@ async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 LESSON_POLL_SECONDS = 60
 LESSON_EVENT_WINDOW = 20  # the job proposes lessons once a day
+LESSONS_TOLD = "austin.lessons_told"  # the event that says which runs Hunter was told about
 # From this hour to this hour (APEX_TIMEZONE) the notice makes a sound. The job runs at 5:10, and
 # a notice at that hour waits in the chat without one
 LESSON_SOUND_HOURS = (7, 22)
+# Seconds before each next try of a notice that did not get through: soon at first, then hourly,
+# so that an outage of some hours does not lose it. The morning brief says the same anyway
+LESSON_WAITS = (60, 300, 900) + (3600,) * 9
 
 
 def lessons_waiting(count: int) -> str:
@@ -1318,53 +1328,72 @@ def lessons_waiting(count: int) -> str:
 class LessonWatch:
     """What the Grok lesson notices have seen: each run that proposed lessons is told once."""
 
-    def __init__(self, started: datetime | None = None):
-        # Only runs from before the bot started are skipped, even if the API is down at first:
-        # the morning brief says how many lessons wait
-        self.started = started or datetime.now(timezone.utc)
-        self.seen: set | None = None
-        self.trying: set = set()  # the runs the tries below are about
+    def __init__(self):
+        # The runs told about, given up, or with nothing left to decide. Starts with those an
+        # earlier process recorded as told, so a restart neither loses a notice nor repeats one
+        self.told: set | None = None
+        self.trying: set = set()  # the runs the failed tries below are about
         self.attempts = 0
-        self.unconfirmed = 0  # of those, how many may have arrived all the same
+        self.not_before: datetime | None = None  # no try until then
 
 
 async def lesson_notify_once(bot, watch: LessonWatch, now: datetime | None = None) -> None:
     """Tells Hunter when the grok-learn job (or a run by hand) has proposed lessons: how many are
     new, how many wait, and how to read them. One message, however many runs it is about."""
+    now = now or datetime.now(local_zone())
+    # In UTC: in one zone Python compares wall-clock times, also across a clock change
+    moment = now.astimezone(timezone.utc)
+    if watch.not_before and moment < watch.not_before:
+        return
+    if watch.told is None:
+        records = await api_json("GET", "/api/events", "fetch the lesson notices",
+                                 params={"kind": LESSONS_TOLD, "limit": LESSON_EVENT_WINDOW})
+        watch.told = {run for e in records for run in (e.get("payload") or {}).get("runs") or ()}
     events = await api_json("GET", "/api/events", "fetch the lesson events",
                             params={"kind": "grok.lessons_proposed", "limit": LESSON_EVENT_WINDOW})
-    if watch.seen is None:
-        watch.seen = {e["id"] for e in events
-                      if datetime.fromisoformat(e["created_at"]) < watch.started}
-    new = [e for e in events if e["id"] not in watch.seen]
+    new = [e for e in events if e["id"] not in watch.told]
     if not new:
         return
-    if (ids := {e["id"] for e in new}) != watch.trying:
+    runs = {e["id"] for e in new}
+    if runs != watch.trying:
         # Another run since: its lessons get their own tries, not what is left of the last one's
-        watch.trying, watch.attempts, watch.unconfirmed = ids, 0, 0
+        watch.trying, watch.attempts = runs, 0
+    # Only the lessons of these runs that still wait: Hunter may have decided on some already
+    undecided = {lesson["id"] for lesson in await api_json(
+        "GET", "/api/grok/lessons", "read the lessons",
+        params={"status": "proposed", "limit": LESSONS_FETCHED})}
+    added = undecided & {lesson for e in new for lesson in (e.get("payload") or {}).get("lessons") or ()}
+    if not added:
+        watch.told |= runs
+        return
     waiting = (await api_json("GET", "/api/grok", "read Grok's state"))["lessons_proposed"]
-    if waiting:  # none: Hunter has decided on them all already
-        added = sum(len((e.get("payload") or {}).get("lessons") or ()) for e in new)
-        text = (f"Grok proposed {plural(added, 'new lesson')}. " if added else "")
-        text += f"{lessons_waiting(waiting)}.\nRead them with /grok lessons"
-        hour = (now or datetime.now(local_zone())).hour
-        silent = not LESSON_SOUND_HOURS[0] <= hour < LESSON_SOUND_HOURS[1]
-        try:
-            await bot.send_message(chat_id=OWNER_ID, text=text, disable_notification=silent)
-        except RetryAfter:
-            # Telegram wants a pause, however long: not a failed try, and it didn't take this one
-            logger.warning("Grok lesson notice put off by Telegram; trying again")
-            return
-        except Exception as e:
+    text = (f"Grok proposed {plural(len(added), 'new lesson')}. {lessons_waiting(waiting)}.\n"
+            "Read them with /grok lessons")
+    silent = not LESSON_SOUND_HOURS[0] <= now.hour < LESSON_SOUND_HOURS[1]
+    try:
+        await bot.send_message(chat_id=OWNER_ID, text=text, disable_notification=silent)
+    except Exception as e:
+        wait = retry_wait(e)  # None: refused, and sending it again can't help
+        if wait is not None and not isinstance(e, RetryAfter):
+            # A pause Telegram asks for is no failed try, however long it is
             watch.attempts += 1
-            watch.unconfirmed += sending.may_have_arrived(e)
-            if (watch.attempts < MAX_NOTIFY_ATTEMPTS
-                    and watch.unconfirmed <= sending.MAX_UNCONFIRMED):
-                logger.warning("Grok lesson notice not sent (%s); trying again", type(e).__name__)
-                return  # tried again next poll
-            logger.error("Grok lesson notice given up after %d tries (%s)", watch.attempts,
-                         type(e).__name__)
-    watch.seen = {e["id"] for e in events}
+            wait = LESSON_WAITS[watch.attempts - 1] if watch.attempts <= len(LESSON_WAITS) else None
+        if wait is not None:
+            watch.not_before = moment + timedelta(seconds=wait)
+            logger.warning("Grok lesson notice not sent (%s); trying again in %d s",
+                           type(e).__name__, wait)
+            return
+        # Not recorded as told: after a restart it is tried again
+        logger.error("Grok lesson notice given up (%s)", type(e).__name__)
+        watch.told |= runs
+        return
+    watch.told |= runs
+    try:
+        await api_json("POST", "/api/events", "record the lesson notice", json={
+            "kind": LESSONS_TOLD, "source": "bot", "target": plural(len(added), "lesson"),
+            "payload": {"runs": sorted(runs)}})
+    except ApiProblem:
+        logger.warning("Grok lesson notice sent but not recorded: a restart may send it again")
 
 
 async def lesson_watch(bot, interval: float = LESSON_POLL_SECONDS):

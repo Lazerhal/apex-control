@@ -5,10 +5,13 @@ to ask whether a message arrived, so what went wrong decides:
 
 - The connection was never made (or no connection was free): Telegram never got the message, so
   sending it again can't show it twice. Tried again up to len(WAITS) times.
-- The message may have gone out and only the answer was lost: sent again at most MAX_UNCONFIRMED
-  times, since each of those can show the reply twice. READ_TIMEOUT is longer than the library's
-  5 seconds, so a slow answer is waited for instead of taken for a lost one.
+- The message may have gone out and only the answer was lost: sent again once (MAX_UNCONFIRMED),
+  since that can show the reply twice. READ_TIMEOUT is longer than the library's 5 seconds, so a
+  slow answer is waited for instead of taken for a lost one.
 - Telegram answered, whatever it said: never sent again here.
+
+Most commands run one at a time, so a reply being sent again holds up the next command: no try
+starts more than HOLD_SECONDS after the first.
 
 Only replies to a message of the owner's are sent again here (replying() is on around each
 handler, see owner_only in bot.py). The notices and the morning brief have their own retries.
@@ -16,6 +19,7 @@ handler, see owner_only in bot.py). The notices and the morning brief have their
 import asyncio
 import contextlib
 import logging
+import time
 from contextvars import ContextVar
 
 import httpx
@@ -24,9 +28,10 @@ from telegram.request import HTTPXRequest
 
 logger = logging.getLogger(__name__)
 
-WAITS = (1, 4, 10)  # seconds before the 2nd, 3rd and 4th try
-MAX_UNCONFIRMED = 2  # sent again after an answer was lost: at most this often
-READ_TIMEOUT = 15
+WAITS = (1, 4)  # seconds before the 2nd and 3rd try
+MAX_UNCONFIRMED = 1  # sent again after an answer was lost: at most this often
+READ_TIMEOUT = 10
+HOLD_SECONDS = 20
 POOL_SIZE = 256  # what the library gives a bot by default
 # Raised before anything of the request has gone out
 NOT_SENT = (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)
@@ -61,6 +66,7 @@ class ReplyRequest(HTTPXRequest):
         # it is never logged
         retry = _replying.get() and url.rsplit("/", 1)[-1] == "sendMessage"
         unconfirmed = tries = 0
+        started = time.monotonic()
         while True:
             tries += 1
             try:
@@ -71,7 +77,8 @@ class ReplyRequest(HTTPXRequest):
                 sent = may_have_arrived(e)
                 unconfirmed += sent
                 what = type(e.__cause__ or e).__name__
-                if tries > len(WAITS) or unconfirmed > MAX_UNCONFIRMED:
+                if (tries > len(WAITS) or unconfirmed > MAX_UNCONFIRMED
+                        or time.monotonic() - started + WAITS[tries - 1] > HOLD_SECONDS):
                     logger.error("Reply given up after %d tries (%s)", tries, what)
                     raise
                 wait = WAITS[tries - 1]
