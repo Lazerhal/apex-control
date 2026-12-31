@@ -1,0 +1,126 @@
+"""The made-up answers the dashboard's pages are pictured with (src/forge_worker/pages.py): kept in
+src/dashboard/page-answers.json, and checked here against the API as it is now.
+
+A page of a Forge PR is opened in a sandbox with no API and no database, so these stand in for both.
+Nothing in them is real. When an answer's shape changes, or a page asks for something new, write them
+again and commit the file:
+
+    PAGE_ANSWERS=write python -m pytest tests/test_page_answers.py
+"""
+import json
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from pydantic import TypeAdapter, ValidationError
+
+DASHBOARD = Path(__file__).parent.parent / "src" / "dashboard"
+KEPT = DASHBOARD / "page-answers.json"
+WRITE = os.environ.get("PAGE_ANSWERS") == "write"
+# What the pages read. {id} is the first project's
+READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
+/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
+/api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
+/api/costs/claude-code /api/costs/watchdog /api/ledger /api/findings /api/findings/check
+/api/friction /api/integrations /api/reports /api/reuse /api/scout/reports /api/gpu
+/api/machine/now /api/machine/agent /api/machine/modes /api/machine/rules
+/api/machine/alerts /api/machine/history /api/machine/power""".split()
+NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
+
+
+async def made_up(client, db) -> str:
+    """Two made-up projects with a little of everything. Returns the first one's id."""
+    async def post(path, **body):
+        res = await client.post(path, json=body)
+        assert res.status_code in (200, 201), (path, res.text)
+        return res.json()
+    first = await post("/api/projects", name="Example Shop", key="EXS", type="saas", stage="live",
+                       short_description="Sells made-up things", goal="Ten orders a day",
+                       live_url="https://shop.example.com", monthly_cost_usd=42.5,
+                       monthly_revenue_usd=310)
+    second = await post("/api/projects", name="Example Blog", key="EXB", type="content-engine",
+                        stage="active-development", short_description="Writes about made-up things")
+    for project, title, priority in ((first, "Fix the checkout button", "high"),
+                                     (first, "Write the shipping page", "medium"),
+                                     (second, "Pick the first ten topics", "low")):
+        await post(f"/api/projects/{project['id']}/tasks", title=title, priority=priority)
+    await post(f"/api/projects/{first['id']}/notes", content="The supplier answers on Mondays.")
+    await post("/api/ideas", title="A made-up idea", raw_description="Something small that sells.")
+    await post("/api/change-requests", project="EXS", text="Make the checkout button larger")
+    await post("/api/approvals", type="newsletter.send", title="Send the made-up newsletter",
+               description="To the ten people on the made-up list.", requested_by="made-up",
+               project="EXB")
+    await post("/api/friction", project="EXS", text="The made-up deploy is slow", kind="annoyance")
+    await post("/api/ledger/vendors", name="Example Hosting", category="hosting", amount_usd=20,
+               projects=[{"project": "EXS"}])
+    await post("/api/reuse", name="Made-up login form", type="component",
+               description="Email and password, with its errors.", used_by=["EXS"], tags=["login"])
+    from src.db.session import AsyncSessionLocal
+    from src.findings_ingest.sources import Draft
+    from src.findings_ingest.store import save
+    async with AsyncSessionLocal() as session:
+        await save(session, [Draft(
+            source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
+            title="A made-up error on the checkout page", rationale="It happened 12 times.",
+            signals=["12 events in 24 hours"], suggested_action="Look at the made-up stack trace.")])
+    for minutes in range(0, 180, 10):
+        for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
+            await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
+                             "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
+    return first["id"]
+
+
+@pytest.fixture
+async def answers(client, db):
+    if not WRITE:
+        return json.loads(KEPT.read_text())
+    first, found = await made_up(client, db), {}
+    for path in READS:
+        res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
+        assert res.status_code == 200, (path, res.text)
+        found[path] = res.json()
+    found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
+    kept = {"made_up_on": datetime.now(timezone.utc).date().isoformat(), "answers": found}
+    KEPT.write_text(json.dumps(kept, indent=1, ensure_ascii=False) + "\n")
+    return kept
+
+
+def route(app, path: str):
+    path = path.replace("{id}", "00000000-0000-4000-8000-000000000000")
+    # FastAPI keeps an included router whole, with its routes inside
+    routes = [r for outer in app.routes
+              for r in getattr(getattr(outer, "original_router", None), "routes", [outer])]
+    return next((r for r in routes if "GET" in getattr(r, "methods", ()) and r.path_regex.match(path)),
+                None)
+
+
+async def test_the_answers_are_what_the_api_would_give(app, answers):
+    old = []
+    for path, answer in answers["answers"].items():
+        found = route(app, path)
+        assert found is not None, f"the API has no GET {path} any more"
+        if getattr(found, "response_model", None) is None:
+            continue
+        try:
+            TypeAdapter(found.response_model).validate_python(answer)
+        except ValidationError as e:
+            old.append(f"{path}: {e.error_count()} problems, the first at {e.errors()[0]['loc']}")
+    assert not old, "\n".join(old) + "\nWrite them again (see the top of this file)"
+
+
+async def test_every_page_has_its_answers(answers):
+    asked = set()
+    for file in [*DASHBOARD.glob("app/**/*.tsx"), *DASHBOARD.glob("components/**/*.tsx"),
+                 *DASHBOARD.glob("lib/*.ts")]:
+        # A call with nothing after the address only reads
+        for path in re.findall(r"""apiFetch\(\s*['"`](/[^'"`]*)['"`]\s*\)""", file.read_text()):
+            path = re.sub(r"\?.*|\$\{\w*(?:Query\(|query\}|q\}).*", "", path)
+            asked.add(re.sub(r"\$\{[^}]*\}", "{id}", path))
+    assert len(asked) > 25 and not asked - set(answers["answers"]), "Add them to READS above"
+
+
+def test_nothing_in_them_is_real():
+    text = KEPT.read_text()
+    assert not re.search(r"(?i)lazerhal|geargame|cutlist|praxis|sk-[a-z0-9]|@(?!example)", text)

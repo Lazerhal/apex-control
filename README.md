@@ -25,6 +25,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
 - `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
+- `src/forge_look.py` — Says on a Forge PR what looks broken on the pages it changes
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -2053,6 +2054,49 @@ chmod 600 ~/.config/apex/forge-lite-nvidia.key
 ```
 
 If something is missing, only Forge Lite requests fail, with the reason; Claude's go on.
+
+### Pictures of the pages a PR changes
+
+When a Claude request changes the dashboard, its PR gets one comment that says whether the changed pages
+look broken: an error, a blank page, words over other words. It is advice from a small model, often
+wrong, and approves or blocks nothing.
+
+1. After the PR is open, the worker (`src/forge_worker/pages.py`) builds and starts the site as it is in
+   that commit and has Chrome take a picture of each changed page, four at most. It waits with the next
+   request until that is done, a few minutes. Whatever goes wrong here is logged and never fails the request.
+2. The API's `forge-look` job (`src/forge_look.py`, every 5 minutes) has the vision model on this PC read
+   the pictures (see Pictures and receipts), posts the comment and deletes them. It waits while the GPU is
+   held. A site that did not build gets a comment with the build's last words instead.
+
+Nobody has reviewed that code yet, so the site runs in a bubblewrap sandbox with a copy of its folder, its
+`node_modules` (read-only) and the system's programs. It has no network, no home folder, no settings and no
+API: what the pages show is made up. Chrome runs in there too, so its own sandbox is off. What comes
+out is taken as untrusted, and the model's words are posted with no link and no @.
+
+`forge-pages.json` at the repo's top says which files belong to which page and how to run the site. It is
+read from the branch the PR goes into, so a PR can't change what is run. A repo without it gets no
+pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+when it fails, or a page asks for something new, write them again and commit the file:
+
+```sh
+PAGE_ANSWERS=write .venv/bin/python -m pytest tests/test_page_answers.py
+```
+
+No pictures are taken for Forge Lite (it installs no packages), and a PR that changes the packages gets a
+comment that says so instead.
+
+**Setting it up (once).** It needs the vision model, Chrome (step 1 of Oracle looks at the live pages) and
+bubblewrap (Forge Lite). Until step 2 nothing is taken.
+
+1. Try it on the live folder. This changes nothing and keeps the pictures in `/tmp/pages`:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.forge_worker.pages . --keep /tmp/pages --page /dashboard/costs
+   ```
+2. Put `FORGE_LOOK_BROWSER=/usr/bin/google-chrome` in `~/.config/apex/forge-worker.env`, then restart
+   `apex-forge-worker` while no request is building.
+
+`python -m src.forge_look --dry-run` prints what would be said about the pictures that wait.
 
 ### Claude Code version and install
 

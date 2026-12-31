@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
-from src.forge_worker import lite
+from src.forge_worker import lite, pages
 from src.forge_worker.runner import (ClaudeRun, CommandResult, child_env, redact, redact_command,
                                      run_claude, run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
@@ -109,6 +109,7 @@ class Job:
     # This attempt made the worktree (git worktree add worked), so what is uncommitted in it is
     # this build's alone
     worktree_made: bool = False
+    pr_url: str | None = None  # set once this attempt opened its PR and the request is in review
 
     @property
     def lite(self) -> bool:
@@ -234,6 +235,8 @@ class Worker:
                         # runs again, under this lock, before the next claim
                         self.recovered = False
                         raise
+                    if job.pr_url and self.settings.look_browser:
+                        await self.picture_pages(job)
                 return True
             finally:
                 await conn.execute(text("select pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
@@ -1155,6 +1158,37 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             return
         fields["pr_url"], fields["pr_number"] = pr
         await self.finish(job, "review", None, **fields)
+        job.pr_url = pr[0]
+
+    async def picture_pages(self, job: Job) -> None:
+        """Leaves pictures of the pages the PR changes for the API's forge-look job (pages.py). The
+        request is in review already: whatever goes wrong here is only logged."""
+        s, base = self.settings, f"origin/{job.base_branch}"
+        try:
+            site = await pages.site_of(s.git_bin, job.worktree, base)
+            if site is None:
+                return
+            changed = await self.run_git("diff", "--name-only", "-z", f"{base}...HEAD", cwd=str(job.worktree))
+            head = await self.run_git("rev-parse", "HEAD", cwd=str(job.worktree))
+            if not changed.ok or not head.ok:
+                raise pages.PagesError("could not see what changed")
+            names = [name for name in changed.out.split("\0") if name]
+            wanted = pages.pages_for(site, names)
+            if not wanted:
+                return
+            if any(name in (f"{site.folder}/{package}" for package in pages.PACKAGES) for name in names):
+                taken = pages.Taken(problem="Its packages change, and the pictures are taken with the "
+                                            "ones installed before the change, so none were taken.")
+            else:
+                logger.info("Forge job %s: taking pictures of %d pages", job.key, len(wanted))
+                taken = await pages.take(job.worktree, site, wanted, look_browser=s.look_browser,
+                                         git=s.git_bin, bwrap=s.bwrap_bin, npm=s.npm_bin)
+            pages.keep(taken, s.worktree_root / pages.PICTURES_DIR / job.key,
+                       {"key": job.key, "commit": head.out.strip()})
+        except pages.PagesError as e:
+            logger.warning("Forge job %s: no pictures of its pages: %s", job.key, e)
+        except Exception as e:
+            logger.warning("Forge job %s: no pictures of its pages (%s)", job.key, type(e).__name__)
 
     @staticmethod
     def worker_only(denial: str) -> bool:

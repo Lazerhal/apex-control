@@ -34,6 +34,9 @@ class WorkerSettings(BaseSettings):
     lite_model: str = "nvidia/nemotron-3-ultra-550b-a55b"  # as NVIDIA's API names it
     # Holds only the NVIDIA key, mode 600. Its own key, not Scout's
     lite_key_file: Path = Path.home() / ".config" / "apex" / "forge-lite-nvidia.key"
+    # Pictures of the pages a request changes (pages.py). Empty: none are taken. With it, the pictures
+    # wait in worktree_root/PICTURES_DIR for the API's forge-look job, which reads them
+    look_browser: str = ""
     poll_seconds: float = Field(10, gt=0)
     # How long a worktree or branch that could not be cleaned up is left before the next try
     cleanup_retry_seconds: float = Field(600, ge=0)

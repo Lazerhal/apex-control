@@ -60,12 +60,16 @@ def find(program: str) -> str | None:
     return shutil.which(str(Path(program).expanduser())) if program.strip() else None
 
 
-def command(program: str, url: str, picture: Path, profile: Path) -> list[str]:
+def command(program: str, url: str, picture: Path, profile: Path, boxed: bool = False) -> list[str]:
+    """boxed: in a sandbox with no network (src/forge_worker/pages.py), where the page is on this
+    machine and Chrome can't set up a sandbox of its own."""
+    limits = ["--no-sandbox"] if boxed else [
+        "--host-resolver-rules=" + ", ".join(f"MAP {name} ~NOTFOUND" for name in NOT_OUT)]
     return [program, "--headless=new", f"--screenshot={picture}", f"--user-data-dir={profile}",
             f"--window-size={WIDTH},{HEIGHT}", f"--virtual-time-budget={SETTLE_SECONDS * 1000}",
             "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-sync", "--disable-background-networking",
-            "--host-resolver-rules=" + ", ".join(f"MAP {name} ~NOTFOUND" for name in NOT_OUT),
+            *limits,
             "--disable-gpu",  # the card is for the models
             url]
 

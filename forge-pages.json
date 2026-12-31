@@ -1,0 +1,29 @@
+{
+  "about": "Which pages of the dashboard a Forge PR changes, and how to run it to take their pictures: src/forge_worker/pages.py. A page is pictured when a file that starts with one of its paths (from folder) changed; when a changed file is in no list, the first page is.",
+  "folder": "src/dashboard",
+  "ignore": ["tests/", "README.md", "AGENTS.md", "CLAUDE.md", "eslint.config.mjs", ".gitignore"],
+  "build": ["node", "node_modules/next/dist/bin/next", "build"],
+  "serve": ["node", "node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", "3000"],
+  "port": 3000,
+  "answers": "page-answers.json",
+  "api": "/api/proxy",
+  "silent": ["/api/events/stream"],
+  "storage": {"apex_token": "made-up"},
+  "pages": {
+    "/dashboard": ["app/dashboard/page.tsx"],
+    "/dashboard/approvals": ["app/dashboard/approvals/", "lib/approvals.ts"],
+    "/dashboard/costs": ["app/dashboard/costs/", "lib/costs.ts", "lib/ledger.ts", "lib/claude-tokens.ts", "lib/credit-watchdog.ts", "lib/purchases.ts"],
+    "/dashboard/findings": ["app/dashboard/findings/", "lib/findings.ts", "lib/friction.ts"],
+    "/dashboard/forge": ["app/dashboard/forge/", "lib/forge.ts"],
+    "/dashboard/ideas": ["app/dashboard/ideas/", "lib/ideas.ts"],
+    "/dashboard/integrations": ["app/dashboard/integrations/", "lib/integrations.ts"],
+    "/dashboard/machine": ["app/dashboard/machine/", "lib/machine.ts"],
+    "/dashboard/projects": ["app/dashboard/projects/page.tsx"],
+    "/dashboard/projects/example": ["app/dashboard/projects/[id]/", "components/project-changes.tsx", "lib/changes.ts"],
+    "/dashboard/reports": ["app/dashboard/reports/", "lib/reports.ts"],
+    "/dashboard/reuse": ["app/dashboard/reuse/", "lib/reuse.ts"],
+    "/dashboard/scout": ["app/dashboard/scout/", "lib/scout.ts"],
+    "/dashboard/tasks": ["app/dashboard/tasks/", "lib/tasks.ts"],
+    "/login": ["app/login/", "lib/login-error.ts"]
+  }
+}

@@ -1,0 +1,212 @@
+"""Runs inside the sandbox of pages.py: starts the site, answers its API calls with made-up data and
+has Chrome take a picture of each page. Only the standard library: nothing of APEX is in there.
+
+    python3 look_inside.py job.json out/
+
+The site is code nobody has reviewed yet. It runs here with no network, no home folder and none of
+APEX's settings; what comes out is out/<n>.png and out/result.json, which pages.py takes as untrusted.
+"""
+import http.client
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+DAY = re.compile(r"(\d{4}-\d\d-\d\d)([T ][\d:.]+(?:Z|[+-]\d\d:?\d\d)?)?")
+OUTPUT_KEPT = 3000  # characters of a build's or server's last words
+HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}
+
+
+class Failed(Exception):
+    """The site can't be pictured. The message goes on the PR, after pages.py made it safe."""
+
+
+def fresh(value, days: int):
+    """The made-up answer with its dates moved along, so what happened "today" still did."""
+    if isinstance(value, dict):
+        return {name: fresh(item, days) for name, item in value.items()}
+    if isinstance(value, list):
+        return [fresh(item, days) for item in value]
+    if isinstance(value, str) and (found := DAY.fullmatch(value)):
+        try:
+            return (date.fromisoformat(found[1]) + timedelta(days=days)).isoformat() + (found[2] or "")
+        except (ValueError, OverflowError):
+            return value
+    return value
+
+
+def answer_to(path: str, answers: dict):
+    """The answer kept for this path, or None. {id} in a kept path stands for any one part."""
+    if path in answers:
+        return answers[path]
+    for kept, answer in answers.items():
+        if "{" in kept and re.fullmatch(re.sub(r"\\\{\w+\\\}", "[^/]+", re.escape(kept)), path):
+            return answer
+    return None
+
+
+class Front(ThreadingHTTPServer):
+    """What Chrome opens: the site, with the API's part of it answered here."""
+    daemon_threads = True
+
+    def __init__(self, job: dict, answers: dict):
+        self.job, self.answers = job, answers
+        self.missing: set[str] = set()  # asked for and not kept, since the last page
+        super().__init__(("127.0.0.1", job["front_port"]), Handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: Front
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def say(self, status: int, body: bytes, headers: list[tuple[str, str]]):
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def handle_any(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        sent = self.rfile.read(length) if length else None
+        path, under = urlsplit(self.path).path, self.server.job["api"]
+        if path == under or path.startswith(under + "/"):
+            return self.api(path[len(under):])
+        self.site(sent)
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = handle_any
+
+    def api(self, path: str):
+        if path in self.server.job["silent"]:  # a stream: 204 tells the page not to try again
+            return self.say(204, b"", [])
+        found = answer_to(path, self.server.answers) if self.command in ("GET", "HEAD") else None
+        if found is None:
+            self.server.missing.add(f"{self.command} {path}")
+            return self.say(404, b'{"detail": "No made-up answer"}', [("Content-Type", "application/json")])
+        self.say(200, json.dumps(found).encode(), [("Content-Type", "application/json")])
+
+    def site(self, sent: bytes | None):
+        headers = {name: value for name, value in self.headers.items()
+                   if name.lower() not in HOP_BY_HOP | {"host", "accept-encoding"}}
+        site = http.client.HTTPConnection("127.0.0.1", self.server.job["port"], timeout=60)
+        try:
+            site.request(self.command, self.path, body=sent,
+                         headers={**headers, "Host": f"127.0.0.1:{self.server.job['front_port']}"})
+            res = site.getresponse()
+            body = res.read()
+        except (OSError, http.client.HTTPException):
+            return self.say(502, b"The site did not answer", [("Content-Type", "text/plain")])
+        finally:
+            site.close()
+        if (res.headers.get_content_type() or "") == "text/html":
+            # Signed in before any of the page's own code runs
+            stored = "".join(f"localStorage.setItem({json.dumps(name)},{json.dumps(value)});"
+                             for name, value in self.server.job["storage"].items())
+            body = re.sub(rb"(<head[^>]*>)", lambda m: m[1] + b"<script>" + stored.encode() + b"</script>",
+                          body, count=1)
+        self.say(res.status, body, [(name, value) for name, value in res.getheaders()
+                                    if name.lower() not in HOP_BY_HOP])
+
+
+def run(command: list[str], seconds: float) -> tuple[int | None, str]:
+    """(exit code or None when it took too long, its last words)."""
+    with tempfile.TemporaryFile() as said:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=said, stderr=said,
+                                   start_new_session=True)
+        try:
+            code = process.wait(seconds)
+        except subprocess.TimeoutExpired:
+            code = None
+        finally:
+            stop(process)
+        return code, last_words(said)
+
+
+def last_words(said) -> str:
+    size = said.seek(0, os.SEEK_END)
+    said.seek(max(0, size - OUTPUT_KEPT))
+    return said.read().decode(errors="replace")
+
+
+def stop(process: subprocess.Popen) -> None:
+    """The program and all it started."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def up(port: int) -> bool:
+    try:
+        site = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        site.request("HEAD", "/")
+        site.getresponse()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def look(job: dict, out: Path) -> list[dict]:
+    kept = json.loads(Path(job["answers"]).read_text())
+    days = (date.today() - date.fromisoformat(kept["made_up_on"])).days
+    answers = fresh(kept["answers"], days)
+    if job["build"]:
+        code, said = run(job["build"], job["build_seconds"])
+        if code != 0:
+            took = f"took longer than {job['build_seconds']} seconds to build" if code is None \
+                else f"did not build (exit code {code})"
+            raise Failed(f"The site {took}. Its last words:\n{said}")
+    pages = []
+    with tempfile.TemporaryFile() as said:
+        site = subprocess.Popen(job["serve"], stdin=subprocess.DEVNULL, stdout=said, stderr=said,
+                                start_new_session=True)
+        try:
+            until = time.monotonic() + job["start_seconds"]
+            while not up(job["port"]):
+                if site.poll() is not None or time.monotonic() > until:
+                    raise Failed(f"The site did not start. Its last words:\n{last_words(said)}")
+                time.sleep(0.5)
+            with Front(job, answers) as front:
+                threading.Thread(target=front.serve_forever, daemon=True).start()
+                for number, page in enumerate(job["pages"]):
+                    front.missing = set()
+                    run(page["chrome"], job["picture_seconds"])
+                    taken = (out / f"{number}.png").is_file()
+                    pages.append({"path": page["path"], "file": f"{number}.png" if taken else None,
+                                  "missing": sorted(front.missing)[:10]})
+                front.shutdown()
+        finally:
+            stop(site)
+    return pages
+
+
+def main(argv: list[str]) -> int:
+    job, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
+    try:
+        result = {"pages": look(job, out), "problem": None}
+    except Failed as e:
+        result = {"pages": [], "problem": str(e)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        result = {"pages": [], "problem": f"The pages could not be opened ({type(e).__name__})"}
+    (out / "result.json").write_text(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    print(datetime.now().isoformat(timespec="seconds"), "started", flush=True)
+    sys.exit(main(sys.argv[1:]))
