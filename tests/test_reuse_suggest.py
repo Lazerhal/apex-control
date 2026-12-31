@@ -147,6 +147,20 @@ async def test_the_best_version_stands_in_for_an_entry_without_one(client, db, t
     assert ggd
 
 
+async def test_a_clean_version_goes_before_the_entrys_own_with_problems(client, db, two):
+    apx, ggd = two
+    await issue(db, apx, "Login fails after an hour")
+    assert await titles() == ["GGD could use APX's Sign-in and sessions"]  # no other has one
+    await project(client, db, "DCL", has=["auth"])
+    assert await titles() == ["GGD could use DCL's Sign-in and sessions"]
+    # Also for one with problems in its own
+    await db.execute("delete from tasks")
+    memory = Memory(commit="a" * 40, day="2026-12-30", found={"auth": Found(["app/login.ts"])})
+    await db.execute("update projects set metadata = $1 where id = $2", json.dumps({"reuse": memory.stored()}), ggd)
+    await issue(db, ggd, "Login loops on Safari")
+    assert "DCL's Sign-in and sessions may be better than GGD's" in await titles()
+
+
 async def test_a_project_with_open_problems_in_its_own(client, db):
     apx = await project(client, db, "APX", has=["billing"])
     dcl = await project(client, db, "DCL", has=["billing"], stage="live")
@@ -449,6 +463,17 @@ async def test_what_is_close_in_meaning_counts_too(client, db, two, embedder, mo
     result = await suggest.suggest(save=True, now=NOW)
     assert result.facts.closeness is None and len(await shown(client)) == 1
     monkeypatch.setattr(get_settings(), "semantic_search", True)
+    # Changed since it was indexed: what the index has is of the old words, so nothing can be said
+    await db.execute("update tasks set title = 'Opening hours'")
+    await titles(save=True)
+    assert [f["rationale"] for f in await shown(client)] == [made["rationale"]]
+    await update_index(embedder)
+    await titles(save=True)
+    assert await shown(client) == []
+    await db.execute("update tasks set title = 'Members sessions'")
+    assert await titles() == []  # not by the new words either, before they are indexed
+    await update_index(embedder)
+    assert len(await titles(save=True)) == 1
     # Closed since it was indexed: what the index still has doesn't count
     await db.execute("update tasks set status = 'done'")
     await titles(save=True)

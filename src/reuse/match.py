@@ -96,9 +96,11 @@ class Solved:
 
 @dataclass
 class Closeness:
-    """What semantic search has close to each other, with the score."""
+    """What semantic search has close to each other, with the score. Not by an item that changed since it
+    was indexed: until the next index run nothing can be said of it."""
     to_asset: dict[tuple[uuid.UUID, str, uuid.UUID], float] = field(default_factory=dict)
     to_problem: dict[tuple[str, uuid.UUID, str, uuid.UUID], float] = field(default_factory=dict)
+    changed: set[uuid.UUID] = field(default_factory=set)   # those items, and the projects they are in
 
 
 @dataclass
@@ -341,22 +343,27 @@ IMPLIED = {"logging": _keeps_accounts_or_money, "analytics": _has_visitors}
 
 
 def _source(facts: Facts, asset: ReusableAsset, target: Project, matched) -> tuple[Project, str] | None:
-    """Whose version to go by, and where it is: the entry's own, or the best one the check found."""
-    source = facts.projects.get(asset.source_project_id)
+    """Whose version to go by, and where it is: the entry's own, or the best one the check found when
+    that one is gone or has open problems and another has none."""
+    def troubled(project: Project) -> bool:
+        return any(m.need.problem for m in matched.get((asset.id, project.id), ()))
+    named, source = None, facts.projects.get(asset.source_project_id)
     if source is not None and source.id == target.id:
         return None  # the good one is its own
     if source is not None and (inside(asset.repo_path) or WEB.match(asset.repo_path or "")) \
             and facts.memories[source.id].missing.get(str(asset.id)) != asset.repo_path:
-        return source, asset.repo_path
+        named = source, asset.repo_path
+        if not troubled(source):
+            return named
     if (pattern := facts.patterns.get(asset.id)) is None:
-        return None
+        return named
     others = []
     for project in facts.projects.values():
         if project.id != target.id and (found := facts.memories[project.id].found.get(pattern.slug)):
-            problems = any(m.need.problem for m in matched.get((asset.id, project.id), ()))
-            others.append((problems, project.stage != ProjectStage.live.value,
+            others.append((troubled(project), project.stage != ProjectStage.live.value,
                            -len(found.places) - found.more, name_of(project), project, found.places[0]))
-    return min(others, key=lambda o: o[:4])[4:] if others else None
+    best = min(others, key=lambda o: o[:4], default=None)
+    return best[4:] if best and not (named and best[0]) else named
 
 
 def _of_entry(facts: Facts, asset: ReusableAsset, target: Project, matched) -> Candidate | None:

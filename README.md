@@ -169,7 +169,7 @@ idea get none, but what they have can still be offered to others.
 
 **With semantic search** (below) an item also counts when it is close in meaning to an entry and to no
 other, for half as much as one with the same words. While it is off or not set up, only words count, and
-suggestions that hung on it stay as they are. How close is close enough (`CLOSE`, `CLEARLY` and
+suggestions that hung on it stay as they are; so does one whose item changed since the last index run. How close is close enough (`CLOSE`, `CLEARLY` and
 `FIX_CLOSE` in `match.py`) was not measured on real items yet: the preview prints each score.
 
     .venv/bin/python -m src.reuse.suggest          # what it would suggest, and why; saves nothing

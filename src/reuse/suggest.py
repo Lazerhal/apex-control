@@ -54,7 +54,7 @@ from src.reuse.wording import Writer
 from src.scribe.context_pack import CODE, GENERATED, Blob, PackRefused, head, tree, under
 from src.scribe.diff_summary import summaries
 from src.scribe.handoff import GitFailed, one_line
-from src.semantic.index import SemanticError, index_state
+from src.semantic.index import SemanticError, index_state, indexed_as_is
 from src.semantic.search import similar_items
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,6 @@ TITLE_CHARS = 120
 # Findings about the project itself, not Oracle's own or about its documents and costs
 FINDING_SOURCES = (None, "sentry", "plausible", "posthog")
 PROBLEM_FINDINGS = ("bug-fix", "ux-improvement", "performance", "security")
-NEEDS_COMPARED = 200                    # with everything that was finished, by meaning
 FIXES_READ = 10                         # the closest for each
 BYTES_A_LINE = 40
 # What someone has to read to take a thing over, beside code: not pictures, data or lock files
@@ -163,16 +162,21 @@ async def _closeness(db: AsyncSession, assets: list[ReusableAsset], needs: list[
             return None
         close = Closeness()
         kinds = ["task", "issue", "risk", "finding"]
-        # An item found may have changed or been closed since it was indexed: only what was read
-        # just now counts
-        open_now = [need.id for need in needs]
+        # An item may have changed or been closed since it was indexed: only what is still so counts
+        current = await indexed_as_is(db, model)
+        close.changed = {i for one in (*needs, *finished) if one.kind in kinds and one.id not in current
+                         for i in (one.id, one.project_id)} | {a.id for a in assets if a.id not in current}
+        open_now = [need.id for need in needs if need.id in current]
         for asset in assets:
+            if asset.id not in current:
+                continue
             for hit in await similar_items(db, model, "asset", asset.id, kinds=kinds, item_ids=open_now,
                                            limit=len(open_now), min_score=ALSO_READ):
                 close.to_asset[asset.id, hit.kind, hit.item_id] = hit.score
-        done = [one.id for one in finished if one.kind in kinds]
-        problems = sorted((n for n in needs if n.problem), key=lambda n: (-n.weight, str(n.id)))
-        for need in problems[:NEEDS_COMPARED]:
+        done = [one.id for one in finished if one.kind in kinds and one.id in current]
+        for need in needs:
+            if not need.problem or need.id not in current:
+                continue
             for hit in await similar_items(db, model, need.kind, need.id, kinds=kinds, item_ids=done,
                                            limit=FIXES_READ, not_project_id=need.project_id,
                                            min_score=FIX_CLOSE):
@@ -289,9 +293,17 @@ def _by_meaning(finding: Recommendation) -> bool:
     return any(isinstance(s, str) and s.endswith(BY_MEANING) for s in finding.supporting_signals or [])
 
 
-def choose(found: list[Candidate], findings: list[Recommendation], searched: bool) -> Choice:
+def _unjudged(finding: Recommendation, ref: str, closeness: Closeness | None) -> bool:
+    """Whether it hangs on semantic search, and that can't say now whether it still holds."""
+    if not _by_meaning(finding):
+        return False
+    return closeness is None or finding.project_id in closeness.changed \
+        or uuid.UUID(ref.rpartition(" ")[2]) in closeness.changed
+
+
+def choose(found: list[Candidate], findings: list[Recommendation], closeness: Closeness | None) -> Choice:
     """found: every candidate, the best first. findings: the suggestions made so far, the newest first.
-    searched: semantic search could say what is close, so what it once found and isn't here is over."""
+    closeness: what semantic search could say, for those that hang on it and aren't in found."""
     choice, by_ref = Choice(), {}
     for finding in findings:
         if (ref := ref_of(finding.supporting_signals)) and ref.startswith(FAMILY):
@@ -306,8 +318,8 @@ def choose(found: list[Candidate], findings: list[Recommendation], searched: boo
         if candidate := there.get(key):
             choice.chosen.append(candidate)
             used |= candidate.need_keys
-        elif not searched and _by_meaning(finding):
-            pass  # can't be judged now, so it stays as it is
+        elif _unjudged(finding, key[1], closeness):
+            pass  # it stays as it is
         else:
             choice.over.append(finding)
             continue
@@ -393,7 +405,7 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
                   session_factory=AsyncSessionLocal) -> Result:
     now = now or datetime.now(timezone.utc)
     facts, found, before = await look(now, session_factory)
-    choice = choose(found, before, facts.closeness is not None)
+    choice = choose(found, before, facts.closeness)
     if not save:
         return Result(facts, choice)
     # The model may take minutes, so it is asked before anything is locked
@@ -406,7 +418,7 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
     async with session_factory() as db:
         # Once more, held until they are saved: Hunter may have answered one meanwhile
         await take_turns(db)
-        choice = choose(found, await _suggestions(db, hold=True), facts.closeness is not None)
+        choice = choose(found, await _suggestions(db, hold=True), facts.closeness)
         for finding in choice.over:
             _end(finding, now)
         for finding in choice.returned:
