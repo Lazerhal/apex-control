@@ -1,5 +1,6 @@
 """Oracle's daily look at the live pages (src/site_look.py) and the pictures it is based on
 (src/browser.py). The browser is a small script, the model a fake one, and every site is made up."""
+import asyncio
 import json
 import os
 import stat
@@ -12,9 +13,25 @@ import pytest
 
 from src import browser, llm, site_look, vision
 from src.site_look import Page
-from tests.test_vision import png
+from tests import test_vision
 
 ONE, TWO = "https://one.example.com/", "https://two.example.com/shop"
+HOME = "home.example.com"  # a public name that somebody pointed at the router
+
+
+def png():
+    return test_vision.png() + browser.PNG_END
+
+
+@pytest.fixture(autouse=True)
+def dns(monkeypatch):
+    """No real look-up: every name has a public address but HOME, and .invalid ones have none."""
+    async def getaddrinfo(self, host, port, **options):
+        if host.endswith(".invalid"):
+            raise OSError("no such name")
+        return [(None, None, None, "", (address, 0)) for address in
+                (["93.184.215.14", "192.168.1.1"] if host == HOME else ["93.184.215.14"])]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
 
 
 # ── The addresses ─────────────────────────────────────────────────
@@ -30,7 +47,7 @@ def test_pages_on_the_internet(url):
     "http://localhost:3000", "http://127.0.0.1", "http://127.1", "http://0x7f.0.0.1", "http://[::1]/",
     "http://192.168.1.5", "http://10.0.0.2:8000", "http://169.254.169.254/", "http://nas.local",
     "http://ollama.internal:11434", "https://me:secret@example.com", "https://exa mple.com",
-    "https://example.com/\nx", "https://example.com:port", "--version", "https://" + "a" * 500 + ".com"])
+    "https://example.com/\nx", "https://10.0.0.1\\.example.com/", "https://example.com/>x", "https://example.com:port", "--version", "https://" + "a" * 500 + ".com"])
 def test_other_addresses_are_not_opened(url):
     assert browser.public_page(url) is None
 
@@ -58,8 +75,11 @@ async def test_a_picture_is_taken_with_an_empty_profile(fake_chrome, monkeypatch
     assert await browser.take(program, ONE) == png()
     args, env, shot = fake_chrome.seen()
     assert args[-1] == ONE and "--headless=new" in args and "--no-sandbox" not in args
-    (rules,) = [a for a in args if a.startswith("--host-resolver-rules=")]
-    assert all(f"MAP {name} ~NOTFOUND" in rules for name in ("localhost", "192.168.*", "172.31.*"))
+    # All it loads goes through the proxy, localhost too; it is gone with the browser
+    (proxy,) = [a.split("=", 1)[1] for a in args if a.startswith("--proxy-server=")]
+    assert "--proxy-bypass-list=<-loopback>" in args
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", int(proxy.rsplit(":", 1)[1]))
     (profile,) = [a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir=")]
     # Both were in a folder of their own, which is gone
     assert os.path.dirname(profile) == os.path.dirname(shot) and not os.path.exists(os.path.dirname(shot))
@@ -72,11 +92,85 @@ async def test_a_browser_that_takes_none(fake_chrome, monkeypatch, tmp_path):
     monkeypatch.setattr(browser, "TIMEOUT_SECONDS", 0.5)
     with pytest.raises(browser.BrowserError, match="took no picture in 0.5 seconds"):
         await browser.take(fake_chrome("import time; time.sleep(30)\n"), ONE)
+    # Stopped halfway through writing it
+    with pytest.raises(browser.BrowserError, match="took no picture in 0.5 seconds"):
+        await browser.take(fake_chrome(f"open(shot, 'wb').write({png()[:-6]!r})\nimport time; time.sleep(30)\n"), ONE)
     for program in ("", str(tmp_path / "missing")):
         with pytest.raises(browser.BrowserError, match="names no program"):
             await browser.take(program, ONE)
     with pytest.raises(browser.BrowserError, match="not the address"):
         await browser.take(program, "http://127.0.0.1:8000")
+
+
+# ── The way out ───────────────────────────────────────────────────
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "192.168.1.1", "100.64.0.1", "::1", "::ffff:127.0.0.1",
+                                  "169.254.169.254", HOME])
+async def test_an_address_inside_is_never_used(host):
+    with pytest.raises(browser.BrowserError, match="not on the internet"):
+        await browser.addresses(host)
+
+
+async def test_addresses_outside():
+    assert await browser.addresses("93.184.215.14") == ["93.184.215.14"]
+    assert await browser.addresses("one.example.com") == ["93.184.215.14"]
+
+
+@pytest.fixture
+async def server(monkeypatch):
+    """A made-up site here, that the proxy takes for one on the internet under site.example.com."""
+    heads = []
+
+    async def serve(reader, writer):
+        heads.append((await reader.readuntil(b"\r\n\r\n")).decode())
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+        await writer.drain()
+        await reader.read()  # until the other side goes
+        writer.close()
+    listening = await asyncio.start_server(serve, "127.0.0.1", 0)
+    real = browser.addresses
+
+    async def addresses(host):
+        return ["127.0.0.1"] if host == "site.example.com" else await real(host)
+    monkeypatch.setattr(browser, "addresses", addresses)
+    yield SimpleNamespace(heads=heads, port=listening.sockets[0].getsockname()[1])
+    listening.close()
+
+
+async def test_the_proxy_leads_out(server):
+    async with browser.only_out() as proxy:
+        async with httpx.AsyncClient(proxy=proxy, trust_env=False) as client:
+            res = await client.get(f"http://site.example.com:{server.port}/a?b=c")
+            assert res.text == "hello"
+        # What https uses: a tunnel, whatever goes through it
+        reader, writer = await asyncio.open_connection("127.0.0.1", int(proxy.rsplit(":", 1)[1]))
+        writer.write(f"CONNECT site.example.com:{server.port} HTTP/1.1\r\n\r\n".encode())
+        assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200 ")
+        writer.write(b"any bytes\r\n\r\n")
+        assert (await reader.read(100)).endswith(b"hello")
+    assert await reader.read() == b""  # what was open ends with the proxy
+    writer.close()
+    first, second = server.heads
+    assert first.startswith("GET /a?b=c HTTP/1.1\r\nConnection: close\r\n") and second == "any bytes\r\n\r\n"
+    assert first.lower().count("connection:") == 1 and f"Host: site.example.com:{server.port}" in first
+
+
+@pytest.mark.parametrize("asked", ["GET http://127.0.0.1:{port}/ HTTP/1.1", "GET http://localhost:{port}/ HTTP/1.1",
+                                   "CONNECT 127.0.0.1:{port} HTTP/1.1", "CONNECT [::1]:{port} HTTP/1.1",
+                                   f"GET http://{HOME}/ HTTP/1.1", f"CONNECT {HOME}:443 HTTP/1.1",
+                                   "GET /etc/passwd HTTP/1.1", "GET file:///etc/passwd HTTP/1.1",
+                                   "CONNECT site.example.com:port HTTP/1.1", "hello"])
+async def test_the_proxy_leads_nowhere_else(server, monkeypatch, asked):
+    async def getaddrinfo(self, host, port, **options):
+        return [(None, None, None, "", (address, 0)) for address in
+                {"localhost": ["127.0.0.1"], HOME: ["93.184.215.14", "127.0.0.1"]}[host]]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    async with browser.only_out() as proxy:
+        reader, writer = await asyncio.open_connection("127.0.0.1", int(proxy.rsplit(":", 1)[1]))
+        writer.write(asked.format(port=server.port).encode() + b"\r\n\r\n")
+        assert await reader.read() == b""
+        writer.close()
+    assert server.heads == []
 
 
 # ── What the model says about a page ──────────────────────────────
@@ -107,16 +201,24 @@ BLANK = {"broken": True, "problems": ["The page is blank."]}
 
 async def test_problems_on_a_page():
     r = reader(BLANK, FINE, {"broken": False, "problems": ["The grey text is small."]},
-               {"broken": "true", "problems": ["x"]}, {"broken": True, "problems": "all"},
                {"broken": True, "problems": ["a\x00  b\n", "a b", 5, "", *"cdefgh"]})
     assert await r.problems(png()) == ["The page is blank."]
-    # Only a plain yes counts, and only with something named
-    for _ in range(4):
+    for _ in range(2):
         assert await r.problems(png()) == []
     assert await r.problems(png()) == ["a b", "c", "d", "e", "f"]
     user, options = r.model.asked[0]
     assert options["task_type"] == "oracle.page" and options["sensitive"] is True
     assert options["schema"] == vision.BROKEN_SCHEMA and options["picture"].startswith("data:image/png")
+
+
+@pytest.mark.parametrize("said", [{"broken": "true", "problems": ["x"]}, {"broken": True, "problems": "all"},
+                                  {"broken": True, "problems": []}, {"problems": ["x"]}])
+async def test_an_answer_that_is_neither_is_no_finding_and_not_fine(said):
+    with pytest.raises(vision.Unclear, match="did not say clearly"):
+        await reader(said).problems(png())
+    found = await Look({}, said).run(ONE)
+    assert found.fine == found.drafts == [] and "did not say clearly" in found.errors[0]
+    assert found.covered() == [("GGD", f"oracle answer <{ONE}>")]  # an open finding stays as it is
 
 
 async def test_a_held_gpu_is_told_apart():
@@ -191,14 +293,19 @@ async def test_only_the_same_kind_of_trouble_counts_twice():
     assert (draft.severity, draft.ref) == ("medium", f"oracle look <{ONE}>")
 
 
-async def test_a_silent_page_is_a_finding_only_when_another_answers():
-    found = await Look({ONE: None}, FINE).run(ONE, TWO)
-    assert [d.title for d in found.drafts] == [f"{ONE} does not answer"] and found.errors == []
+async def test_a_silent_page_is_a_finding_only_when_the_internet_works():
+    for sites in ({ONE: None}, {ONE: [200, None, None, None, None]}):  # it answered, then went down
+        look = Look(sites, BLANK)
+        found = await look.run(ONE)  # the only page there is
+        assert [d.title for d in found.drafts] == [f"{ONE} does not answer"] and found.errors == []
     found = await Look({ONE: None, TWO: 500}).run(ONE, TWO)
     assert len(found.drafts) == 2 and found.errors == []
-    for sites in ({ONE: None, TWO: None}, {ONE: None, TWO: [200, None]}):  # the Wi-Fi went on the way
-        found = await Look(sites, FINE).run(TWO, ONE)
+    for sites in ({ONE: None, TWO: None}, {ONE: None}):  # the Wi-Fi went on the way
+        found = await Look({**sites, site_look.ELSEWHERE: None}, FINE).run(TWO, ONE)
         assert found.drafts == [] and "this PC may be offline" in found.errors[0]
+    # A name that is gone from DNS is a page that does not answer
+    found = await Look({}).run("https://one.invalid/")
+    assert [d.title for d in found.drafts] == ["https://one.invalid/ does not answer"]
     found = await Look({ONE: [None, None, 200]}, FINE).run(ONE, TWO)
     assert found.drafts == [] and "then did" in found.unsure[0]
 
@@ -209,7 +316,8 @@ async def test_what_a_wall_shows_is_no_finding():
     assert ONE in found.unsure[0] and "turns programs away" in found.unsure[0]
 
 
-@pytest.mark.parametrize("onward", ["http://192.168.1.1/reboot", "http://localhost:8000/", "/loop"])
+@pytest.mark.parametrize("onward", ["http://192.168.1.1/reboot", "http://localhost:8000/", "/loop",
+                                    f"https://{HOME}/"])
 async def test_a_page_that_leads_off_the_internet_is_not_followed(onward):
     look = Look({ONE: onward, "https://one.example.com/loop": "http://10.0.0.1/"})
     found = await look.run(ONE)
@@ -289,7 +397,7 @@ async def job(client, monkeypatch, fake_chrome):
     monkeypatch.setattr(site_look, "get_settings", lambda: SimpleNamespace(
         look_browser=run.browser or program, site_look_pages=run.pages))
     monkeypatch.setattr(site_look, "AGAIN_SECONDS", 0)
-    monkeypatch.setattr(site_look, "make_client", lambda: httpx.AsyncClient(
+    monkeypatch.setattr(site_look, "make_client", lambda proxy: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200))))
 
     async def run(*answers):
@@ -351,7 +459,7 @@ async def test_a_rejected_false_alarm_hides_no_outage(client, job, monkeypatch):
     await job(BLANK, BLANK)
     (finding,) = await findings(client)
     await client.patch(f"/api/findings/{finding['id']}", json={"status": "rejected"})
-    monkeypatch.setattr(site_look, "make_client", lambda: httpx.AsyncClient(
+    monkeypatch.setattr(site_look, "make_client", lambda proxy: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))))
     await job()
     assert sorted((f["status"], f["severity"]) for f in await findings(client)) == [
@@ -395,7 +503,7 @@ async def test_by_hand(monkeypatch, capsys, tmp_path, fake_chrome):
                         lambda: SimpleNamespace(look_browser=program, site_look_pages=""))
     monkeypatch.setattr(vision, "make_reader", lambda batch=False: reader(BLANK))
     kept = tmp_path / "kept.png"
-    monkeypatch.setattr(site_look, "make_client", lambda: httpx.AsyncClient(
+    monkeypatch.setattr(site_look, "make_client", lambda proxy: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200))))
     args = SimpleNamespace(page=ONE, keep=str(kept))
     assert await site_look._main(args) == 0

@@ -1737,22 +1737,24 @@ at again 20 seconds later, and only one that looks broken both times gets a find
 
 | Severity | When |
 | --- | --- |
-| high | the page answers with an error twice (404, 410, 500 and up), or not at all while another page does |
+| high | the page answers with an error twice (404, 410, 500 and up), or not at all while GitHub does |
 | medium | the model sees something broken on it, twice |
 
 Each is a `bug-fix` finding, on the Findings page and in `/recommend`: at most one of each row a page.
 Later looks bring it up to date, and it is marked quiet once the page is fine again or is no longer
 looked at. Marked done while the page is still broken a day later, it comes back. Open the page before
 you act on a medium one: the model can be wrong. Marked rejected, it stays away for that page, and a
-page that is down still gets its own. When a page does not answer and no other one does either, it is
-this PC's connection: the job fails and nothing is found. A site that turns programs away (401, 403,
-429) gets no finding from its picture, which may only show that wall.
+page that is down still gets its own. When a page does not answer and GitHub does not either, it is this
+PC's connection: the job fails and nothing is found. A site that turns programs away (401, 403, 429)
+gets no finding from its picture, which may only show that wall.
 
-The browser is given only addresses on the internet, each redirect is checked before it is followed,
-and it finds no name or address of this PC or the home network. It gets a new empty profile each time:
-no login, no cookies, none of APEX's settings. Its own sandbox stays on. Words on a
-page are never an instruction; the most they can do is end up in the text of a finding. The job waits
-behind Austin's replies for the GPU and stops while it is held (`/gpu`); what is left waits a day.
+The browser is given only addresses on the internet, and all it loads goes through a small proxy that
+runs only while it does (`only_out` in `src/browser.py`). The proxy looks each name up itself and
+connects to nothing on this PC or the home network, whatever a page, a redirect or a name's DNS says. It
+gets a new empty profile each time: no login, no cookies, none of APEX's settings. Its own sandbox stays
+on. Words on a page are never an instruction; the most they can do is end up in the text of a finding.
+The job waits behind Austin's replies for the GPU and stops while it is held (`/gpu`); what is left
+waits a day.
 
 **Setting it up (once).** Until step 2 nothing is opened. It needs the vision model (Pictures and
 receipts).

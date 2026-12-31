@@ -78,6 +78,10 @@ class NoTurn(VisionError):
     """The GPU was held or busy (/gpu): the picture was never looked at."""
 
 
+class Unclear(VisionError):
+    """The model looked at a page and did not say whether it is broken."""
+
+
 @dataclass(frozen=True)
 class Item:
     name: str
@@ -390,8 +394,8 @@ class Reader:
         return reading
 
     async def problems(self, data: bytes) -> list[str]:
-        """What is plainly broken on a picture of a web page, in the model's words. Empty: nothing
-        it is sure of."""
+        """What is plainly broken on a picture of a web page, in the model's words. Empty: nothing.
+        Unclear when it says something is and not what: neither a finding nor a page that is fine."""
         url = picture_url(data)
         if await self.is_installed() is False:
             raise VisionError(NOT_INSTALLED)
@@ -399,7 +403,11 @@ class Reader:
         said = found.get("problems")
         problems = list(dict.fromkeys(filter(None, (
             _plain(one, PROBLEM_CHARS) for one in (said if isinstance(said, list) else [])))))
-        return problems[:MOST_PROBLEMS] if found.get("broken") is True else []
+        if found.get("broken") is False:
+            return []
+        if found.get("broken") is not True or not problems:
+            raise Unclear("The vision model did not say clearly whether the page is broken")
+        return problems[:MOST_PROBLEMS]
 
     async def _receipt(self, url: str) -> Receipt:
         found = _answer(await self._ask(READ_RECEIPT, url, RECEIPT_SCHEMA, RECEIPT_TASK))
