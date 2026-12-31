@@ -100,7 +100,8 @@ class Closeness:
     was indexed: until the next index run nothing can be said of it."""
     to_asset: dict[tuple[uuid.UUID, str, uuid.UUID], float] = field(default_factory=dict)
     to_problem: dict[tuple[str, uuid.UUID, str, uuid.UUID], float] = field(default_factory=dict)
-    changed: set[uuid.UUID] = field(default_factory=set)   # those items, and the projects they are in
+    changed: set[uuid.UUID] = field(default_factory=set)   # what is open and changed, and its projects
+    finished_changed: bool = False                         # something finished did
 
 
 @dataclass
@@ -422,9 +423,10 @@ def _fixes(facts: Facts, targets: dict[uuid.UUID, Project]) -> Iterator[Candidat
             by_words = both >= SHARED_WORDS and both / len(its | words[key]) >= SHARED_PART
             score = None if by_words else close[need.key].get(key)
             if by_words or score is not None:
-                options.append((score is None, one.place is not None, both, one.at, str(one.id), one, score))
+                options.append((score is None, one.place is not None, both, score or 0, one.at, str(one.id),
+                                one, score))
         if options:
-            *_, one, score = max(options, key=lambda o: o[:5])
+            *_, one, score = max(options, key=lambda o: o[:6])
             matched = Matched(need, score)
             yield Candidate("fix", f"fix {need.kind} {need.id}", need.project_id, one.project_id,
                             1 + matched.weight, matched=(matched,), solved=one, size=one.size,

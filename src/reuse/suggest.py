@@ -164,8 +164,9 @@ async def _closeness(db: AsyncSession, assets: list[ReusableAsset], needs: list[
         kinds = ["task", "issue", "risk", "finding"]
         # An item may have changed or been closed since it was indexed: only what is still so counts
         current = await indexed_as_is(db, model)
-        close.changed = {i for one in (*needs, *finished) if one.kind in kinds and one.id not in current
-                         for i in (one.id, one.project_id)} | {a.id for a in assets if a.id not in current}
+        close.changed = {i for need in needs if need.id not in current
+                         for i in (need.id, need.project_id)} | {a.id for a in assets if a.id not in current}
+        close.finished_changed = any(one.kind in kinds and one.id not in current for one in finished)
         open_now = [need.id for need in needs if need.id in current]
         for asset in assets:
             if asset.id not in current:
@@ -298,7 +299,7 @@ def _unjudged(finding: Recommendation, ref: str, closeness: Closeness | None) ->
     if not _by_meaning(finding):
         return False
     return closeness is None or finding.project_id in closeness.changed \
-        or uuid.UUID(ref.rpartition(" ")[2]) in closeness.changed
+        or closeness.finished_changed and ref.startswith(f"{FAMILY}fix ") or uuid.UUID(ref.rpartition(" ")[2]) in closeness.changed
 
 
 def choose(found: list[Candidate], findings: list[Recommendation], closeness: Closeness | None) -> Choice:
@@ -319,7 +320,9 @@ def choose(found: list[Candidate], findings: list[Recommendation], closeness: Cl
             choice.chosen.append(candidate)
             used |= candidate.need_keys
         elif _unjudged(finding, key[1], closeness):
-            pass  # it stays as it is
+            # It stays as it is, and what it is about needs no second one. It names that in its signals
+            used |= {m.need.key for c in found if c.target_id == key[0] for m in c.matched
+                     if any(m.need.title in s for s in finding.supporting_signals)}
         else:
             choice.over.append(finding)
             continue
@@ -416,8 +419,11 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
         words[key] = words_kept(by_ref.get(key), plain) or (
             await writer.sentence(candidate, facts) if writer else None)
     async with session_factory() as db:
-        # Once more, held until they are saved: Hunter may have answered one meanwhile
+        # Once more, held until they are saved: Hunter may have answered one meanwhile, or closed what
+        # it was about
         await take_turns(db)
+        open_now = {need.key for need in await _needs(db, list(facts.projects))}
+        found = [c for c in found if not c.need_keys or c.need_keys & open_now]
         choice = choose(found, await _suggestions(db, hold=True), facts.closeness)
         for finding in choice.over:
             _end(finding, now)
@@ -479,6 +485,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--save", action="store_true",
                         help="also make the findings of every project, as the daily job does")
     args = parser.parse_args(argv)
+    if args.key and args.save:
+        parser.error("--save is for every project at once: at most a few wait for an answer in all")
     return asyncio.run(_main(args.key, args.save))
 
 

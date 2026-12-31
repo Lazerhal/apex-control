@@ -174,7 +174,7 @@ suggestions that hung on it stay as they are; so does one whose item changed sin
 
     .venv/bin/python -m src.reuse.suggest          # what it would suggest, and why; saves nothing
     .venv/bin/python -m src.reuse.suggest GGD      # only for this project
-    .venv/bin/python -m src.reuse.suggest --save   # what the job does, now
+    .venv/bin/python -m src.reuse.suggest --save   # what the job does, now: for every project
 
 ## Semantic search
 

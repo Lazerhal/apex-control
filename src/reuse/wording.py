@@ -36,11 +36,11 @@ says."""
 
 
 class Writer:
-    """Asks the model for one suggestion at a time. Once it gives no answer, or has taken SECONDS, it
-    isn't asked again."""
+    """Asks the model for one suggestion at a time. Once it gives no answer, or SECONDS after the first
+    question, it isn't asked again."""
 
     def __init__(self, model):
-        self.model, self.down, self.until = model, False, time.monotonic() + SECONDS
+        self.model, self.down, self.until = model, False, None
 
     @classmethod
     def local(cls) -> "Writer":
@@ -48,6 +48,7 @@ class Writer:
                                    gpu_stop_on_hold=True))
 
     async def sentence(self, candidate: Candidate, facts: Facts) -> str | None:
+        self.until = self.until or time.monotonic() + SECONDS
         if self.down or time.monotonic() > self.until:
             return None
         said = candidate.text(facts)

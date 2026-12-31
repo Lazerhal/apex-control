@@ -12,7 +12,7 @@ from src import llm
 from src.config import get_settings
 from src.reuse import suggest
 from src.reuse.check import Found, Memory, check_all
-from src.reuse.match import Candidate, Closeness, Size, telling
+from src.reuse.match import Candidate, Closeness, Facts, Need, Size, Solved, _fixes, telling
 from src.reuse.patterns import PATTERNS, asks_for
 from src.reuse.suggest import MAX_EACH, MAX_OPEN, WITHDRAWN
 from src.reuse.wording import ITS_WORDS, Writer
@@ -436,6 +436,15 @@ async def test_an_answer_given_while_it_ran_wins(client, db, two, monkeypatch):
     assert row["status"] == "rejected" and "editors" not in row["rationale"]
 
 
+async def test_what_was_closed_while_it_ran_gets_no_suggestion(client, db, two):
+    class Slow:
+        async def sentence(self, candidate, facts):
+            await db.execute("update tasks set status = 'done'")
+            return None
+    await suggest.suggest(save=True, writer=Slow(), now=NOW)
+    assert await shown(client) == []
+
+
 # ── Semantic search ───────────────────────────────────────────────
 
 @pytest.fixture
@@ -521,7 +530,25 @@ async def test_a_problem_solved_in_other_words(client, db, embedder):
     await db.execute("update known_issues set description = 'Printer jams' where fix_status = 'open'")
     assert await titles() == []
     await update_index(embedder)
-    assert await titles() == ["APX finished something like DCL's \"Printer jams\""]
+    assert await titles(save=True) == ["APX finished something like DCL's \"Printer jams\""]
+    # The finished one changed since it was indexed: nothing can be said, so the suggestion stays. And
+    # nothing else is suggested for the same problem
+    await db.execute("update known_issues set description = 'Printer' where fix_status = 'resolved'")
+    await entry(db, "Printer jams", apx, "src/printer.py")
+    result = await suggest.suggest(save=True, now=NOW)
+    assert result.choice.chosen == [] and result.choice.over == []
+    assert [f["title"] for f in await shown(client)] == ["APX finished something like DCL's \"Printer jams\""]
+
+
+async def test_the_closest_in_meaning_is_the_one(client, db):
+    ids = [uuid.uuid4() for _ in range(5)]
+    need = Need("issue", ids[0], ids[1], "Printer jams", "high", "KI-1", True)
+    done = [Solved("task", i, ids[2], title, "T", NOW - timedelta(days=n))
+            for n, (i, title) in enumerate(((ids[3], "Newer one"), (ids[4], "Closer one")))]
+    facts = Facts({}, [], [need], done, {}, {}, Closeness(to_problem={
+        ("issue", ids[0], "task", ids[3]): 0.76, ("issue", ids[0], "task", ids[4]): 0.9}))
+    (found,) = _fixes(facts, {ids[1]: None})
+    assert found.solved.title == "Closer one"
 
 
 # ── The model's words ─────────────────────────────────────────────
@@ -586,7 +613,8 @@ async def test_a_model_that_is_down_is_asked_once(client, db):
 
 async def test_no_wording_after_its_time(client, db, two):
     writer = Writer(model := Model())
-    writer.until = 0
+    assert writer.until is None  # reading the facts doesn't count
+    writer.until = 1e-9
     result = await suggest.suggest(save=True, writer=writer, now=NOW)
     assert result.counts["made"] == 1 and model.questions == []
 
@@ -641,6 +669,8 @@ async def test_by_hand(client, db, two, capsys, monkeypatch):
     assert "Semantic search is not set up or off" in out and "Nothing was saved." in out
     assert await suggest._main("APX", False) == 0
     assert "Nothing to suggest." in capsys.readouterr().out
+    with pytest.raises(SystemExit):  # it can't save for one project only
+        suggest.main(["GGD", "--save"])
     assert await suggest._main("ZZZ", True) == 1
     assert await shown(client) == []  # nothing was saved for a key that isn't there
     assert await suggest._main(None, True) == 0
