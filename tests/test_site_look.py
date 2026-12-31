@@ -174,6 +174,20 @@ async def test_the_proxy_leads_nowhere_else(server, monkeypatch, asked):
     assert server.heads == []
 
 
+async def test_only_ipv4_since_ipv6_at_home_looks_like_the_internet(monkeypatch):
+    async def getaddrinfo(self, host, port, **options):
+        return [(None, None, None, "", (address, 0)) for address in
+                {"both.example.com": ["2606:4700::1111", "93.184.215.14"], "six.example.com": ["2606:4700::1111"],
+                 "odd.example.com": ["93.184.215.14", "fd00::1"]}[host]]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    assert await browser.addresses("both.example.com") == ["93.184.215.14"]
+    for host in ("six.example.com", "2606:4700::1111"):
+        with pytest.raises(OSError):
+            await browser.addresses(host)
+    with pytest.raises(browser.BrowserError):
+        await browser.addresses("odd.example.com")
+
+
 # ── What the model says about a page ──────────────────────────────
 
 class FakeModel:
@@ -304,6 +318,8 @@ async def test_a_silent_page_is_a_finding_only_when_the_internet_works():
     for sites in ({ONE: None, TWO: None}, {ONE: None}):  # the Wi-Fi went on the way
         found = await Look({**sites, site_look.ELSEWHERE: None}, FINE).run(TWO, ONE)
         assert found.drafts == [] and "this PC may be offline" in found.errors[0]
+    found = await Look({ONE: None, site_look.ELSEWHERE: "http://192.168.1.1/"}).run(ONE)  # a sign-in page of the Wi-Fi's
+    assert found.drafts == [] and "this PC may be offline" in found.errors[0]
     # A name that is gone from DNS is a page that does not answer
     found = await Look({}).run("https://one.invalid/")
     assert [d.title for d in found.drafts] == ["https://one.invalid/ does not answer"]
