@@ -22,6 +22,7 @@ MAX_FURTHER_SOURCES = 2
 
 # Numbers of 7 days, against the 7 days before. Small ones move a lot by themselves
 FALL, BIG_FALL = -30, -50   # percent
+STEADY = -5                 # from here on up it didn't fall
 VISITORS_BEFORE = 50        # as Plausible's findings
 CLICKS_BEFORE = 20
 CLICKS_SAY_OTHERWISE = 10   # with GA4 at zero, this many clicks mean that its tag is gone
@@ -31,7 +32,7 @@ LOW_CLICK_RATE = 2.0        # percent, for a result on the first page
 VISITORS_COULD_PAY = 100
 RENEWS_WITHIN = 14          # days
 SMALL_AMOUNT = 10.0         # US dollars
-# How long an urgent task may wait while work goes on elsewhere in its project
+# How old an open task that is urgent may get while work goes on elsewhere in its project
 TASK_DAYS = {"critical": 7, "high": 21}
 
 # Not made to be visited or to earn: APEX itself, a trading system
@@ -123,7 +124,8 @@ class Renewal:
 
 @dataclass(frozen=True)
 class Waiting:
-    """An urgent task that is open and not blocked."""
+    """An urgent task that is open and not blocked. days: since it was made (APEX doesn't keep when it
+    became urgent)."""
     id: str
     title: str
     priority: str
@@ -284,7 +286,8 @@ def ci(f: Facts) -> list[Candidate]:
 
 def tag(f: Facts) -> list[Candidate]:
     clicks = sum(s.clicks for s in f.search)
-    if not f.for_visitors or not f.visits or any(v.users for v in f.visits) \
+    # With one property unread, the visitors may be counted there
+    if not f.for_visitors or not f.visits or GA4 in f.unread or any(v.users for v in f.visits) \
             or clicks < CLICKS_SAY_OTHERWISE:
         return []
     return [Candidate(
@@ -302,6 +305,17 @@ def _worst(items, change: str, now: str, least: int):
     fell = [i for i in items if (getattr(i, change) or 0) <= FALL
             and (before(getattr(i, now), getattr(i, change)) or 0) >= least]
     return min(fell, key=lambda i: getattr(i, change), default=None)
+
+
+def _from_google(f: Facts) -> str:
+    """How Google's part in a fall of the visitors ends the sentence, when it didn't fall enough to be the
+    finding itself."""
+    changes = [s.clicks_change for s in f.search]
+    if not changes or None in changes or SEARCH in f.unread:
+        return "."  # not known, so not said
+    if min(changes) >= STEADY:
+        return ", and Google's search didn't send fewer: they are missing from somewhere else."
+    return f", and Google's search sent fewer too, though not by as much ({min(changes):+d}%)."
 
 
 def traffic(f: Facts) -> list[Candidate]:
@@ -324,9 +338,7 @@ def traffic(f: Facts) -> list[Candidate]:
         step = ("In Search Console, compare the two weeks by query, and look at the title and the text Google "
                 "shows for the one that lost most clicks.")
     else:
-        why = "Fewer people came than the week before" + (
-            ", and Google's search didn't send fewer: they are missing from somewhere else." if f.search
-            else ".")
+        why = "Fewer people came than the week before" + _from_google(f)
         step = ("In GA4, open Traffic acquisition and compare the two weeks: the channel that fell says where "
                 "to look.")
     if v and s:
@@ -408,11 +420,11 @@ def tasks(f: Facts) -> list[Candidate]:
     if not late or f.code is None or not f.code.commits_7d:
         return []
     first = late[0]
-    more = f" {count(len(late) - 1, 'more urgent task')} waited as long." if len(late) > 1 else ""
+    more = f" {count(len(late) - 1, 'more urgent task is', 'more urgent tasks are')} open as long." if len(late) > 1 else ""
     return [Candidate(
         "tasks", TASK_KINDS.get(first.type, "ux-improvement"),
         "medium" if first.priority == "critical" else "low",
-        f"A {first.priority} task has waited {first.days} days: {first.title}",
+        f"A {first.priority} task is open for {first.days} days: {first.title}",
         f"Work goes on in this project, but not on this.{more}",
         "Do it next, or lower its priority if it isn't that urgent any more.",
         [*(Evidence(TASKS, f"{t.priority}, open for {t.days} days: {t.title}") for t in late[:3]),
@@ -504,7 +516,19 @@ def look(f: Facts) -> list[Candidate]:
     return sorted(found, key=lambda c: -c.points)  # stable: in the rules' order within the same points
 
 
+def _unsure(f: Facts) -> set[str]:
+    """The rules that found nothing but can't say that it is over: checks still running, a host that is
+    just being deployed."""
+    unsure = set()
+    if f.code and f.code.ci not in ("success", "failure", "none") and not f.code.said_elsewhere:
+        unsure.add("ci")
+    if any(h.health not in ("good", "bad") for h in f.hosts):
+        unsure.add("down")
+    return unsure
+
+
 def settled(f: Facts) -> list[str]:
     """The start of the refs whose open findings are over if no rule wants them today: not those of a
-    rule that lacked something it reads."""
-    return [f"{SOURCE} {name} " for name, rule in RULES.items() if not f.unread & set(rule.sources)]
+    rule that lacked something it reads, or that can't tell yet."""
+    return [f"{SOURCE} {name} " for name, rule in RULES.items()
+            if not f.unread & set(rule.sources) and name not in _unsure(f)]

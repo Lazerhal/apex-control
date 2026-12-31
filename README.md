@@ -1685,7 +1685,7 @@ outside this PC. It is L1: it only suggests.
 | Seen on Google, not clicked | 300 views or more in 7 days: on the first page with under 2% clicking, or on the second page | medium, low |
 | Visitors, but no income | 100 visitors or more in 7 days and no income in 30, as Ledger and the documents know it | medium when it costs something, else low |
 | A renewal nobody needs | A paid vendor renews within 14 days and only paused, parked or retired projects use it | medium from $10, else low |
-| An urgent task waits | Critical for 7 days or high for 21, not blocked, while commits go on in the project | medium, low |
+| An urgent task waits | Critical and 7 days old, or high and 21, not blocked, while commits go on in the project | medium, low |
 | Something keeps getting in the way | An item of the friction log that is high or critical, or came up on 3 days or more | as the log has it |
 | The reuse registry points at code that is gone | As the reuse check last saw it | low |
 
@@ -1694,8 +1694,8 @@ looks at the rest, and at what only shows when two sources are put side by side.
 
 **Missing or out of date.** A source that was never read, failed, or was last read too long ago is not used,
 and the list names it with the reason ("GitHub for GGD: last read Dec 28"). A finding that hangs on it
-stays as it is: it is only marked quiet when its sources were read and it isn't so any more. What isn't
-set up is listed apart.
+stays as it is: it is only marked quiet when its sources were read and it isn't so any more (not while
+checks are still running, or a host is being deployed). What isn't set up is listed apart.
 
 **Not the same thing every day.** Each thing has one finding (`Source: daily ci 2026-12-31`), kept up to date
 by the same store as the other findings. At most 3 new ones are made a day and 8 may wait unanswered
@@ -1706,7 +1706,7 @@ finding.
 **The day's list** ranks every open finding, whoever made it: critical 100 points, high 60, medium 30, low 10,
 10 more for a live project, and 5 for each further source that says the same (two at most). It holds 5
 at most, 2 of a project unless critical, and only what is new to it: what it named in the last 7 days is not named
-again unless it got worse or is critical. It is on top of the Findings page (`GET /api/findings/daily`), in
+again unless it got worse, was over in between or is critical. It is on top of the Findings page (`GET /api/findings/daily`), in
 the morning brief and on `/recommend today`, and is kept as a `findings.daily` event (module `oracle`), so
 there is no table of its own.
 
@@ -1722,7 +1722,8 @@ looks like the same thing (likeness 0.75 or more), as a hint. Both wait for the 
 .venv/bin/python -m src.daily_findings --show   # the newest list
 ```
 
-`DAILY_FINDINGS=false` in `.env` turns it off.
+`DAILY_FINDINGS=false` in `.env` turns it off. The list takes some minutes when the GPU is busy, so a
+`MORNING_BRIEF_TIME` before about 6:45 may come too early for it; the brief then says so.
 
 ## Grok review
 

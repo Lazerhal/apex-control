@@ -129,6 +129,8 @@ class DailyList(BaseModel):
     picks: list[Pick]
     still_open: int  # open findings that are not in the list
     held: int        # what the rules found beyond the most new findings a day
+    # Every finding that was open then. One that was named and is missing from a later one was over
+    open: list[uuid.UUID] = []
     read: list[ReadSource]
     skipped: list[SkippedSource]
     model: str | None = None  # None: no model's words in it
@@ -205,7 +207,9 @@ async def read_github(db: AsyncSession, loaded: Loaded) -> None:
     rows = {row.project_id: row for row in await db.scalars(
         select(RepoActivity).where(RepoActivity.project_id.in_(list(loaded.projects))))}
     repos = set()
-    for pid, project in loaded.projects.items():
+    # Of two projects with one repo, the live one says what is wrong with it, then one in development
+    for pid, project in sorted(loaded.projects.items(), key=lambda item: (
+            item[1].stage != ProjectStage.live.value, item[1].stage not in WORKED_ON)):
         gh = github_status(project, rows.get(pid), loaded.now)
         if gh.state in ("not_set", "unsupported"):
             if project.stage in WORKED_ON:
@@ -219,9 +223,10 @@ async def read_github(db: AsyncSession, loaded: Loaded) -> None:
             at=gh.ok_at, branch=gh.default_branch or "the default branch", ci=gh.ci,
             sha=commit.sha if commit else None,
             message=safe(commit.message, 120) if commit and commit.message else None,
-            commit_at=commit.at if commit else None, url=commit.url if commit else None,
+            commit_at=commit.at.astimezone(zone()) if commit and commit.at else None, url=commit.url if commit else None,
             commits_7d=gh.commits_7d or 0, open_prs=gh.open_pr_count or 0, said_elsewhere=repo in repos)
-        repos.add(repo)
+        if project.stage in WORKED_ON:  # the rule looks at no others
+            repos.add(repo)
         loaded.read(GITHUB, project.key, gh.ok_at)
 
 
@@ -270,14 +275,13 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
                 users, change = (0, None) if feed.status == "no visits" else figure(values.get("Users"))
                 facts.visits.append(Visits(feed.ok_at, users, change, values.get("Visits from")))
             elif row.source == "search_console":
-                if feed.status == "no data":
-                    loaded.skip(name, "Google has no data for it", pid)
-                    continue
-                clicks, views = figure(values.get("Clicks")), figure(values.get("Impressions"))
-                facts.search.append(Search(
-                    feed.ok_at, safe(row.name or row.target, 60), safe(feed.status, 40), *clicks, *views,
-                    rate=decimal(values.get("Click rate")), position=decimal(values.get("Average position")),
-                    top_query=safe((values.get("Top queries") or "").split(", ")[0], 60) or None))
+                if feed.status != "no data":  # read well: Google just didn't show the site to anybody
+                    facts.search.append(Search(
+                        feed.ok_at, safe(row.name or row.target, 60), safe(feed.status, 40),
+                        *figure(values.get("Clicks")), *figure(values.get("Impressions")),
+                        rate=decimal(values.get("Click rate")),
+                        position=decimal(values.get("Average position")),
+                        top_query=safe((values.get("Top queries") or "").split(", ")[0], 60) or None))
             else:
                 facts.hosts.append(Host(name, safe(feed.name or row.target, 60), safe(feed.status, 40),
                                         feed.health, feed.ok_at, feed.url))
@@ -376,7 +380,8 @@ async def read_friction(db: AsyncSession, loaded: Loaded) -> None:
         if item.project and item.project.id in loaded.facts:
             loaded.facts[item.project.id].friction.append(Trouble(
                 item.ref, item.source, item.kind, item.severity, safe(item.title, TITLE_CHARS),
-                safe(item.detail) or None, item.times, item.days, item.last_at))
+                safe(item.detail) or None, item.times, item.days,
+                item.last_at.astimezone(zone()) if item.last_at else None))
     loaded.read(FRICTION)
 
 
@@ -404,7 +409,8 @@ async def read_registry(db: AsyncSession, loaded: Loaded) -> None:
 
 
 async def read_others(db: AsyncSession, loaded: Loaded) -> None:
-    """How the jobs that make findings of their own last went, and what their open findings are about."""
+    """How the jobs that make findings of their own last went, and what their findings are about: those
+    that are open, or that Hunter answered lately."""
     rows = {row.apscheduler_id: row for row in await db.scalars(
         select(JobsRegistry).where(JobsRegistry.apscheduler_id.in_(list(OTHERS))))}
     for job, (_, name, lasts) in OTHERS.items():
@@ -423,9 +429,11 @@ async def read_others(db: AsyncSession, loaded: Loaded) -> None:
         else:
             loaded.read(name, at=row.last_run)
     for finding in await db.scalars(select(Recommendation).where(
-            Recommendation.project_id.in_(list(loaded.projects)), still_open())):
+            Recommendation.project_id.in_(list(loaded.projects)))):
         words = (ref_of(finding.supporting_signals) or "").split()
-        if len(words) > 2 and not is_quiet(finding):
+        # The same fall told by another source must not come back the day after he rejected it
+        if len(words) > 2 and (_stands(finding, "traffic", loaded.now) if not _is_open(finding)
+                               else not is_quiet(finding)):
             loaded.facts[finding.project_id].said |= {(words[0], words[2])}
 
 
@@ -639,13 +647,16 @@ def _rank(severity: str) -> int:
     return SEVERITIES.index(severity) if severity in SEVERITIES else len(SEVERITIES)
 
 
-async def pick(db: AsyncSession, loaded: Loaded, choice: Choice) -> tuple[list[Pick], int]:
-    """The day's list out of every open finding, and how many more there are."""
+async def pick(db: AsyncSession, loaded: Loaded, choice: Choice) -> tuple[list[Pick], list[uuid.UUID]]:
+    """The day's list out of every open finding, and all of those."""
     today = loaded.now.astimezone(zone()).date()
     named: dict[uuid.UUID, str] = {}  # what a list of the last days named, and how bad it was then
     for _, earlier in reversed(await lists(db, 50, loaded.now - REST)):
         if earlier.day != today:  # a second run on a day makes that day's list again
             named.update({p.finding_id: p.severity for p in earlier.picks})
+            # What was over by then is news when it is back
+            named = {finding_id: severity for finding_id, severity in named.items()
+                     if finding_id in earlier.open}
     ours = {(c.project_key, ref): c for c, ref in choice.drafts}
     made = {(c.project_key, ref) for c, ref in choice.new}
     read_at = {word: loaded.ok[name][0] for words, name, _ in OTHERS.values() if name in loaded.ok
@@ -681,7 +692,7 @@ async def pick(db: AsyncSession, loaded: Loaded, choice: Choice) -> tuple[list[P
         if len(picks) < LISTED and (critical or rested and of_project[p.project.id] < PER_PROJECT):
             picks.append(p)
             of_project[p.project.id] += 1
-    return picks, len(found) - len(picks)
+    return picks, [p.finding_id for p in found]
 
 
 # ── The model's words, and their checks ───────────────────────────
@@ -782,12 +793,12 @@ async def run(model, embedder, now: datetime | None = None, session_factory=Asyn
     loaded = await load(now, session_factory, readers)
     choice, counts = await save(loaded, candidates_of(loaded), embedder, session_factory)
     async with session_factory() as db:
-        picks, more = await pick(db, loaded, choice)
+        picks, still = await pick(db, loaded, choice)
     note = await put_into_words(model, picks)
     read, skipped = _sources(loaded)
     daily = DailyList(
-        day=loaded.now.astimezone(zone()).date(), picks=picks, still_open=more, held=len(choice.held),
-        read=read, skipped=skipped, model=None if note else model.model, note=note)
+        day=loaded.now.astimezone(zone()).date(), picks=picks, still_open=len(still) - len(picks),
+        held=len(choice.held), open=still, read=read, skipped=skipped, model=None if note else model.model, note=note)
     if await emit(KIND, "oracle", module="oracle", target=JOB, payload=daily.model_dump(mode="json"),
                   session_factory=session_factory) is None:
         raise RuntimeError("The daily findings were saved, but their list could not be stored")
@@ -879,7 +890,7 @@ async def newest(db: AsyncSession) -> ShownList | None:
                Project.stage.not_in(DECIDED)))}
     picks = [ShownPick(**p.model_dump(), status=status[p.finding_id]) for p in daily.picks
              if p.finding_id in status]
-    return ShownList(**{**daily.model_dump(), "picks": picks}, id=event.id, written_at=event.created_at,
+    return ShownList(**{**daily.model_dump(), "picks": picks, "open": []}, id=event.id, written_at=event.created_at,
                      message=message(daily, picks), brief=brief(daily, picks))
 
 

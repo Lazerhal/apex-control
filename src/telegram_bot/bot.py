@@ -3010,11 +3010,14 @@ async def brief_attention_lines(now: datetime) -> list[str]:
 
 
 async def brief_findings_lines(now: datetime) -> list[str]:
-    """What Oracle's daily look named this morning. Nothing on a day without a list: the supervisor
-    says so when its job fails."""
+    """What Oracle's daily look named this morning. Nothing when it made no list lately (it is off)."""
     async def read():
         daily = await api_json("GET", "/api/findings/daily", "fetch the daily findings")
-        return daily["brief"] if daily and daily["day"] == now.date().isoformat() else []
+        if daily and daily["day"] == now.date().isoformat():
+            return daily["brief"]
+        if daily and daily["day"] == (now.date() - timedelta(days=1)).isoformat():
+            return ["Oracle's findings: today's aren't there yet (it looks at 6:30): /recommend today"]
+        return []
     return await _brief_part("daily findings", read)
 
 
