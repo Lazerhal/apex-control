@@ -274,8 +274,8 @@ async def austin(monkeypatch, app, client):
     from src.api.routers.hermes import get_hermes
     from src.telegram_bot import bot
     real = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(**kw) if kw else real(
-        transport=httpx.ASGITransport(app=app)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(**kw) if set(kw) - {"trust_env"}
+                        else real(transport=httpx.ASGITransport(app=app)))
     monkeypatch.setattr(bot, "OWNER_ID", 1)
     monkeypatch.setattr(bot, "pending", None)
     monkeypatch.setattr(bot, "last_command_id", None)
