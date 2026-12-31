@@ -251,14 +251,24 @@ def read_usage_command(text: str) -> tuple[Allowance | None, str]:
         return None, "answered something else than JSON"
     used, ends = said.get("usedPercent"), said.get("resetsAt")
     if isinstance(used, bool) or not isinstance(used, (int, float)) or not 0 <= used < 1000:
+        # Also when the figure is null: Grok's manual says that it then doesn't know, not that it is 0
         return None, f"answered without a figure (status {_said(said.get('status'))})"
+    if part := said.get("partialFailure"):
+        return None, f"could not read all of it ({_said(part)})"
+    if (over := _time(ends)) and over <= datetime.now(timezone.utc):
+        return None, "gave the figure of a period that has ended"
     return Allowance(float(used), ends if isinstance(ends, str) else None), ""
+
+
+# Long enough for a login or an account's id. Not hidden: plain words in small letters, such as the
+# name of a tool
+LONG = re.compile(r"(?<![\w+/=-])(?![a-z]+(?:[_-][a-z]+)+(?![\w+/=-]))[\w+/=-]{20,}")
 
 
 def _said(value, limit: int = 200) -> str:
     """The end of something Grok said, short and safe to show: no login, address or account's id."""
     text = re.sub(r"\S+@\S+", "[address]", scrub(str(value)))
-    return cut_text(" ".join(re.sub(r"[\w+/=-]{20,}", "[hidden]", text).split()), limit, keep_end=True)
+    return cut_text(" ".join(LONG.sub("[hidden]", text).split()), limit, keep_end=True)
 
 
 class Refused(ValueError):
@@ -334,12 +344,26 @@ async def _outside(args: list[str], home: str, env: dict[str, str] | None = None
         proc = await _spawn(args, home, asyncio.subprocess.DEVNULL, env=_outside_environment(home) | (env or {}))
     except OSError as e:
         return "", f"did not start ({type(e).__name__})"
+    out, err = bytearray(), bytearray()
+
+    async def keep(stream: asyncio.StreamReader, kept: bytearray) -> None:
+        while piece := await stream.read(65536):
+            kept += piece
+
+    # Not communicate(): that also waits for a background service that Grok started, if it holds the
+    # same output, and drops what Grok itself printed
+    reading = [asyncio.ensure_future(keep(proc.stdout, out)), asyncio.ensure_future(keep(proc.stderr, err))]
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), ALLOWANCE_SECONDS)
-    except TimeoutError:
-        return "", f"no answer in {ALLOWANCE_SECONDS:g} seconds"
+        until = time.monotonic() + ALLOWANCE_SECONDS
+        while proc.returncode is None:
+            if time.monotonic() > until:
+                return "", f"no answer in {ALLOWANCE_SECONDS:g} seconds"
+            await asyncio.sleep(0.05)
+        await asyncio.wait(reading, timeout=1)  # what is still on its way
     finally:
         await stop(proc)
+        for reader in reading:
+            reader.cancel()
     if proc.returncode:
         return "", f"exit {proc.returncode}, {_said(err.decode(errors='replace')) or 'no reason given'}"
     return out.decode(errors="replace"), ""

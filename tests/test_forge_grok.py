@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -431,10 +432,10 @@ REFUSED = {"error": {"code": -32601, "message": "Method not found", "data": f"so
 
 async def test_a_grok_that_says_it_by_command_only(client, apx, worker, lane, db):  # noqa: F811
     # As one does that works through its background service
+    ends = soon(days=3)
     lane.allowance(REFUSED, usage=json.dumps({"status": "ok", "period": "weekly", "usedPercent": 42.5,
-                                              "resetsAt": "2027-01-04T00:00:00Z"}))
-    assert await grok.read_allowance(str(lane.bin / "grok")) == (
-        grok.Allowance(42.5, "2027-01-04T00:00:00Z"), "")
+                                              "resetsAt": ends, "partialFailure": None}))
+    assert await grok.read_allowance(str(lane.bin / "grok")) == (grok.Allowance(42.5, ends), "")
     call = lane.calls("allowance")[-1]
     assert call["argv"] == ["usage", "--json"] and call["env"]["GROK_HOME"] == str(grok.own_folder())
     assert call["env"]["GROK_SHARED_DAEMON"] == "false" and "GROK_AUTH" not in call["env"]
@@ -458,13 +459,36 @@ async def test_no_second_question_on_a_login_that_is_ending(lane):  # noqa: F811
     ({"usage": '{"status": "noBillingData"}'}, "grok usage: answered without a figure (status noBillingData)"),
     ({"usage": '{"status": "ok", "usedPercent": null}'}, "without a figure (status ok)"),
     ({"usage": '{"status": "ok", "usedPercent": true}'}, "without a figure (status ok)"),
-    ({"usage": "[]"}, "something else than JSON")])
+    ({"usage": "[]"}, "something else than JSON"),
+    ({"usage": '{"status": "ok", "usedPercent": 5, "partialFailure": "the plan\'s limit"}'},
+     "could not read all of it (the plan's limit)"),
+    ({"usage": '{"status": "ok", "usedPercent": 5, "resetsAt": "2026-06-08T00:00:00Z"}'}, "a period that has ended")])
 async def test_why_the_allowance_is_not_known(client, apx, worker, lane, db, plan, said):  # noqa: F811
     lane.allowance(REFUSED, **plan)
     found, why = await grok.read_allowance(str(lane.bin / "grok"))
     assert found is None and said in why and KEY not in why and "@" not in why
     assert why.startswith("x.ai/billing: refused, -32601 Method not found [address] [hidden]; ")
-    await failed(client, worker, db, lane, said)
+    await failed(client, worker, db, lane, "weekly number of jobs alone. What it said: " + why)
+
+
+async def test_an_answer_while_its_service_goes_on(lane, monkeypatch):  # noqa: F811
+    # The service has a session of its own and keeps Grok's output open
+    monkeypatch.setattr(grok, "ALLOWANCE_SECONDS", 20)
+    (lane.bin / "grok").write_text(
+        f"#!{sys.executable}\nimport subprocess, sys\nif sys.argv[1] == 'usage':\n"
+        "    subprocess.Popen(['sleep', '30'], start_new_session=True)\n"
+        "    print('{\"status\": \"ok\", \"usedPercent\": 0, \"partialFailure\": null}')\n")
+    started = time.monotonic()
+    assert await grok.read_allowance(str(lane.bin / "grok")) == (grok.Allowance(0), "")
+    assert time.monotonic() - started < 15
+
+
+def test_what_is_hidden_of_what_grok_said():
+    assert grok._said("no tool get_command_or_subagent_output or run-terminal-command-again") == (
+        "no tool get_command_or_subagent_output or run-terminal-command-again")
+    for secret in (KEY, "0b7c1a52-93de-4d1f-8f0e-aabbccddeeff", "x" * 24, "get_command_or_subagent_output9",
+                   "/home/someone/get_command_or_subagent", "Get_command_or_subagent_output"):
+        assert grok._said(f"for {secret}, no") == "for [hidden], no"
 
 
 async def test_an_allowance_that_takes_too_long(lane, monkeypatch):  # noqa: F811

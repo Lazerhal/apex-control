@@ -645,9 +645,11 @@ class Worker:
             # Also renews a login that would end during the run
             before, why = await grok.read_allowance(program, s.timeout_minutes * 60 + grok.LOGIN_SPARE_SECONDS)
             if before is None and s.grok_reserve_percent:
-                problem = (f"Grok did not say how much of its allowance is used ({why}), and "
-                           f"{s.grok_reserve_percent}% is kept for its reviews. Run python -m src.forge_worker.grok on the build node, or set "
-                           "FORGE_GROK_RESERVE_PERCENT=0 to go by the weekly number of jobs alone")
+                # What Grok said goes last: where this is cut short, what to do is still there
+                problem = (f"Grok did not say how much of its allowance is used, and {s.grok_reserve_percent}% is kept "
+                           "for its reviews. Run python -m src.forge_worker.grok on the build node, or set "
+                           "FORGE_GROK_RESERVE_PERCENT=0 to go by the weekly number of jobs alone. "
+                           f"What it said: {why}")
             elif before and before.used >= 100 - s.grok_reserve_percent:
                 problem = (f"Grok's allowance is {before}, and the last {s.grok_reserve_percent}% is kept for its "
                            "reviews; queue the request again after that, or for Claude")
