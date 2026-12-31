@@ -593,7 +593,7 @@ def draft_of(candidate: Candidate, ref: str) -> Draft:
     return Draft(
         source=SOURCE, project_key=candidate.project_key, ref=ref, family=candidate.family,
         type=candidate.type, severity=candidate.severity, title=safe(candidate.title, TITLE_CHARS),
-        rationale=candidate.why,
+        rationale=safe(candidate.why),
         signals=[e.source + (f" (read {when(e.at)})" if e.at else "") + f": {safe(e.text)}"
                  for e in candidate.evidence],
         suggested_action=candidate.step,

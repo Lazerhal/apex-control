@@ -862,7 +862,7 @@ async def test_the_rest_is_counted_as_it_is_now(client, ggd, db):
     assert body["still_open"] == 1 and "1 more open finding: /recommend" in body["message"]
 
 
-async def test_austin_shows_the_list(bot, apx, ggd):  # noqa: F811
+async def test_austin_shows_the_list(bot, apx, ggd, monkeypatch):  # noqa: F811
     assert "hasn't made a daily list yet" in await send(bot, "/recommend today")
     await put(repo(ggd, ci="failure"))
     await look_now()
@@ -871,6 +871,8 @@ async def test_austin_shows_the_list(bot, apx, ggd):  # noqa: F811
     assert f"1. {ref} [high] GGD: Checks fail on main" in reply
     assert f"- GitHub, read {daily_findings.when(AT)}: checks fail on main" in reply and "Do: Open the failed" in reply
     assert "marked accepted" in await send(bot, f"/recommend {ref} accepted")
+    monkeypatch.setattr(get_settings(), "daily_findings", False)
+    assert (await send(bot, "/recommend today")).startswith("The daily look is off")
 
 
 async def test_the_brief_has_today_s_list_only(bot, ggd, db, monkeypatch):  # noqa: F811

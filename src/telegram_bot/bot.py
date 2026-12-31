@@ -1874,6 +1874,8 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif len(words) == 2 and words[1].lower() == "today":
             daily = await api_json("GET", "/api/findings/daily", "fetch the daily findings")
             reply = daily["message"] if daily else NO_DAILY_LIST
+            if daily and not daily["on"]:
+                reply = f"The daily look is off (DAILY_FINDINGS=false). This was the last list.\n\n{reply}"
         elif len(words) == 2:
             key = words[1].upper()
             if not re.fullmatch(PROJECT_KEY_PATTERN, key):
