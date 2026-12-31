@@ -2670,6 +2670,7 @@ PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in
 # The API's worst case: two questions, each with its wait for the GPU and its own time limit
 # (GPU_WAIT_SECONDS in src/vision.py, the deadline of "vision" in src/llm.py)
 PICTURE_TIMEOUT_SECONDS = 640
+PICTURE_CONNECT_SECONDS = 5  # an API that is not running is known within this
 CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
 RECEIPT_ITEMS_SHOWN = 15
 KEEP_RECEIPT = ("Nothing is booked. To keep it as a note, send the project's key and I'll show you the "
@@ -2811,7 +2812,8 @@ async def read_picture(message, picture, caption: str) -> dict | None:
                                     headers={**_api_headers(),
                                              "X-Picture-Caption": quote(caption[:CAPTION_CHARS]),
                                              "Content-Type": "application/octet-stream"},
-                                    timeout=PICTURE_TIMEOUT_SECONDS)
+                                    timeout=httpx.Timeout(PICTURE_TIMEOUT_SECONDS,
+                                                          connect=PICTURE_CONNECT_SECONDS))
     except Exception as e:
         logger.error("Picture request error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")

@@ -561,7 +561,7 @@ async def test_an_album_that_comes_in_slowly_waits_for_its_words(austin, monkeyp
 
 
 async def test_an_answer_that_is_not_json_is_said(austin, monkeypatch):  # noqa: F811
-    asked = []
+    asked, limits = [], []
 
     class Client:
         def __init__(self, **options):
@@ -574,11 +574,14 @@ async def test_an_answer_that_is_not_json_is_said(austin, monkeypatch):  # noqa:
             pass
 
         async def post(self, url, **options):
+            limits.append(options["timeout"])
             return httpx.Response(200, text="<html>")
     monkeypatch.setattr(httpx, "AsyncClient", Client)
     assert await show(austin, FakePicture()) == [
         "Could not read the APEX API's answer about the picture."]
     assert asked == [{"trust_env": False}]  # never through a proxy from the environment
+    # An API that is not running is told at once, not after the time a long read may take
+    assert (limits[0].connect, limits[0].read) == (5, austin.bot.PICTURE_TIMEOUT_SECONDS)
 
 
 async def test_pictures_are_read_one_at_a_time(austin, monkeypatch):  # noqa: F811
