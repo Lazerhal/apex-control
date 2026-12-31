@@ -33,8 +33,8 @@ function Sentences({ items }: { items: ReviewSentence[] }) {
 }
 
 // Oracle's written weekly review (src/weekly_review.py), the newest one or an earlier one
-// refreshes: counts the presses on the page's Refresh, each of which reads the reviews again
-export default function ReviewSection({ refreshes }: { refreshes: number }) {
+// loadedAt: when the page's report was worked out; a new one (Refresh) reads the reviews again too
+export default function ReviewSection({ loadedAt }: { loadedAt: string | undefined }) {
   const [reviews, setReviews] = useState<WeeklyReview[] | null>(null);
   const [error, setError] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
@@ -56,7 +56,7 @@ export default function ReviewSection({ refreshes }: { refreshes: number }) {
     );
   }, []);
 
-  useEffect(() => { load(); }, [load, refreshes]);
+  useEffect(() => { load(); }, [load, loadedAt]);
 
   const review = reviews?.find(r => r.id === picked) ?? reviews?.[0];
   return (

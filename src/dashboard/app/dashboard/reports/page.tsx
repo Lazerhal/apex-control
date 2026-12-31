@@ -1,6 +1,7 @@
 'use client';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import ReviewSection from './review-section';
 import { apiFetch } from '@/lib/api';
 import {
   HEALTH_COLORS,
@@ -20,7 +21,6 @@ import {
   SPEND_ROWS,
   usd,
 } from '@/lib/reports';
-import ReviewSection from './review-section';
 
 const PRIORITY_COLORS: Record<string, string> = {
   critical: '#EF4444', high: '#F59E0B', medium: '#3B82F6', low: '#6B7280', backlog: '#4B5563',
@@ -96,7 +96,6 @@ export default function ReportsPage() {
   const [report, setReport] = useState<Report | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [refreshes, setRefreshes] = useState(0); // for the review, which loads by itself
 
   // The period whose newest load failed: no longer loading, though its report is not in
   const [failedPeriod, setFailedPeriod] = useState<string | null>(null);
@@ -141,7 +140,7 @@ export default function ReportsPage() {
           </p>
         </div>
         {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
-        <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
+        <button onClick={() => load()} style={smallButton}>Refresh</button>
       </div>
 
       {loadError && (
@@ -150,7 +149,7 @@ export default function ReportsPage() {
         </div>
       )}
 
-      {period === 'week' && <ReviewSection refreshes={refreshes} />}
+      {period === 'week' && <ReviewSection loadedAt={r?.until} />}
 
       {stale && r && (
         <p role="status" style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
