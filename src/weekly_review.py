@@ -242,11 +242,11 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
         .where(Project.deleted_at.is_(None), not_parked()).order_by(Project.key))).all()
     # Said already, as Forge's: all that the report counts, not only those it lists
     finished = func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at)
-    by_forge = {(project_id, pr[1]) for project_id, pr_url in await db.execute(
-        select(ChangeRequest.project_id, ChangeRequest.pr_url)
+    by_forge = {(project_id, str(number or address[1])) for project_id, number, pr_url in await db.execute(
+        select(ChangeRequest.project_id, ChangeRequest.pr_number, ChangeRequest.pr_url)
         .where(ChangeRequest.status == "merged", ChangeRequest.hidden_at.is_(None),
                finished >= report.since, finished <= report.until))
-        if (pr := re.search(r"/pull/(\d+)$", pr_url or ""))}
+        if (address := re.search(r"/pull/(\d+)", pr_url or "")) or number}
     by_project, seen, unread = [], set(), []
     for project, on_github in rows:
         found = {s.commit: (s.merged_at, s.label, s.headline)
@@ -358,8 +358,9 @@ async def gather(sources: tuple[Source, ...] | None = None) -> Week:
         last = await reviews(db, 1)
     # More than a week after the last one (a Monday was late or missed): from where that one ended
     if last and last[0].until < since:
-        since = max(last[0].until, until - MAX_SPAN)
-        if last[0].until < since:
+        since = last[0].until + timedelta(microseconds=1)  # that instant was in it
+        if since < until - MAX_SPAN:
+            since = until - MAX_SPAN
             unread.append(f"what happened from {_day(last[0].until)} to {_day(since)}, too long ago for "
                           "this one")
     async with AsyncSessionLocal() as db:
@@ -625,7 +626,8 @@ def _amount(value: float, unit: str) -> str:
 def message(review: WeeklyReview) -> str:
     """The review as Austin sends it."""
     lines = [f"📋 Oracle's weekly review, {_day(review.since)} – {_day(review.until)}"]
-    days, before = round((review.until - review.since) / timedelta(days=1)), "week"
+    # Rounded as Math.round does it on the page
+    days, before = int((review.until - review.since) / timedelta(days=1) + 0.5), "week"
     if days > WEEK.days:
         lines.append(f"It covers {days} days, since the one before it was more than a week ago.")
         before = f"{days} days"
@@ -700,10 +702,11 @@ async def run_job() -> str | None:
     if await emit(KIND, SOURCE, module="oracle", payload=review.model_dump(mode="json")) is None:
         failed.append("it could not be stored")
     if on_telegram():
-        for piece in parts(message(review)):
-            if not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, piece):
-                failed.append("it did not reach Telegram")
-                break
+        # Each piece is tried, also after one that failed: most of a review is better than its start
+        arrived = [await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, piece)
+                   for piece in parts(message(review))]
+        if not all(arrived):
+            failed.append("it did not reach Telegram whole" if any(arrived) else "it did not reach Telegram")
     if failed:
         raise RuntimeError(f"The weekly review was written, but {' and '.join(failed)}")
     return None

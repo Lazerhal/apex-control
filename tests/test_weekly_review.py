@@ -422,6 +422,9 @@ async def test_forges_merges_are_never_said_twice(client, db, apx, checkout):
         await change(db, apx, n, "merged")
         checkout.merge(n, f"Forge's {n}")
     checkout.merge(99, "By hand")
+    # By the number it keeps, or by any address of the pull request
+    await db.execute("update change_requests set pr_url = null, pr_number = 5 where pr_url like '%/pull/5'")
+    await db.execute("update change_requests set pr_url = pr_url || '/files' where pr_url like '%/pull/6'")
     found = sections(await gather())
     assert found["Changes merged"] == ["APX: merged #99: By hand"]
 
@@ -662,6 +665,19 @@ async def test_a_review_that_did_not_arrive_fails_the_job(client, db, small_week
     with pytest.raises(RuntimeError, match="did not reach Telegram"):
         await weekly_review.run_job()
     assert len((await client.get("/api/weekly/reviews")).json()) == 1, "the page has it"
+
+
+async def test_the_rest_is_sent_after_a_piece_that_failed(small_week, monkeypatch, model):
+    tried = []
+
+    async def first_refused(token, chat, text):
+        tried.append(text)
+        return len(tried) > 1
+    monkeypatch.setattr(supervisor, "send", first_refused)
+    monkeypatch.setattr(weekly_review, "message", lambda review: "\n".join(["x" * 3000, "y" * 3000, "z" * 3000]))
+    with pytest.raises(RuntimeError, match="did not reach Telegram whole"):
+        await weekly_review.run_job()
+    assert [text[0] for text in tried] == ["x", "y", "z"]
 
 
 async def test_a_review_that_cannot_be_stored_is_still_sent(small_week, sent, model, monkeypatch):
