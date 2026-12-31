@@ -155,11 +155,37 @@ def _plain(text: str) -> str:
     return " ".join(text.replace("`", "").split())
 
 
+def _without_code(lines: list[str]) -> tuple[list[str], list[str]]:
+    """(the lines without their code blocks, what is in the blocks). An indented block is part of the
+    entry it stands in, which goes on after it; any other leaves an empty line. One that never ends is
+    none: only its edge goes."""
+    kept, code, at = [], [], 0
+    while at < len(lines):
+        if not (edge := re.match(r"(\s*)(`{3,}(?!.*`)|~{3,})", lines[at])):
+            kept.append(lines[at])
+            at += 1
+            continue
+        end = next((n for n in range(at + 1, len(lines))
+                    if re.fullmatch(rf"\s*{edge[2][0]}{{{len(edge[2])},}}\s*", lines[n])), None)
+        if not edge[1] or end is None:
+            kept.append("")
+        if end is not None:
+            code += [*lines[at + 1:end], ""]
+        at = (at if end is None else end) + 1
+    return kept, code
+
+
 def points(body: str, prose: bool = False) -> list[str]:
     """What a section lists: the entries of its outermost list, without what is nested below them. A
-    section without a list gives its paragraphs. prose: paragraphs between the lists count too."""
-    # A sub-heading, a rule or a code block's edge is no point, and ends the one before it
-    lines = ["" if re.match(r"\s*(?:#{1,6}\s|```|-{3,}\s*$)", line) else line for line in body.splitlines()]
+    section without a list gives its paragraphs. prose: paragraphs between the lists count too. Code
+    blocks are left out, unless there is nothing else."""
+    lines, code = _without_code(body.splitlines())
+    return _points(lines, prose) or _points(code, prose)
+
+
+def _points(lines: list[str], prose: bool) -> list[str]:
+    # A sub-heading or a rule is no point, and ends the one before it
+    lines = ["" if re.match(r"\s*(?:#{1,6}\s|-{3,}\s*$)", line) else line for line in lines]
     marks = [re.match(r"(\s*)(?:[-*+]|\d{1,3}[.)])\s+(\S.*)", line) for line in lines]
     depth = min((len(mark[1].expandtabs(4)) for mark in marks if mark), default=None)
     prose = prose or depth is None
@@ -371,6 +397,11 @@ def looks_secret(path: str, text: str) -> bool:
                 or any(not _harmless(m) for shape in (SECRETS, SECRET_SHAPES) for m in shape.finditer(text)))
 
 
+def readable(content: bytes) -> str:
+    """A file's text, to look through. UTF-16 is text too, with a NUL beside each letter."""
+    return content.replace(b"\x00", b"").decode("utf-8", "replace")
+
+
 def pieces(text: str, size: int = 50_000, overlap: int = 9_000):
     """A long text in parts, each quick to look through; what one part cuts in two, the next has whole."""
     for start in range(0, max(len(text) - overlap, 1), size - overlap):
@@ -386,7 +417,7 @@ def _check(files: dict[str, bytes], written: dict[str, str]) -> None:
             raise NotSafe("the template has a file whose name isn't safe to use")
         if path in folders:
             raise NotSafe(f"the template has {path} both as a file and as a folder")
-        text = content.decode("utf-8", "replace")
+        text = readable(content)
         # Scribe has no exceptions: with one of these in a document it would stop writing it
         if looks_secret(path, text) or path in written and SECRETS.search(text):
             where = "the spec or the idea's name" if path in STARTERS or written_by_apex(path) else path

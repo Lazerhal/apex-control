@@ -2078,7 +2078,8 @@ async def repo_step(idea: dict, rest: str) -> str:
         filed = await api_json("POST", f"{path}/github", "ask for GitHub", owner=True,
                                timeout=60)  # every file in its history is looked through first
     else:
-        filed = await api_json("POST", path, "ask for the repo", owner=True, json=repo_options(rest))
+        filed = await api_json("POST", path, "ask for the repo", owner=True, json=repo_options(rest),
+                               timeout=60)  # every file of the template is read first
     if filed["level"] == "L1":
         return repo_filed(filed, "")
     req = await api_json("GET", f"/api/approvals/{filed['key']}", "fetch the request")

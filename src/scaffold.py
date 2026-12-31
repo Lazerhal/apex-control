@@ -367,9 +367,7 @@ async def _check_history(folder: Path, commit: str) -> int:
         if not at or len(content) != size:
             raise GitFailed("git cat-file failed")
         at += size + 1
-        # UTF-16 is text too, with a NUL beside each letter
-        text = content.replace(b"\x00", b"").decode("utf-8", "replace")
-        for part in starter.pieces(text):
+        for part in starter.pieces(starter.readable(content)):
             if await asyncio.to_thread(starter.looks_secret, "", part):
                 raise BuildRefused(409, f"{names[sha]} looks like it holds a key, token or password. {again}")
     if starter.looks_secret("", await _git(folder, "log", "--format=%B", commit)):
@@ -767,8 +765,8 @@ async def _settle(db: AsyncSession, request_id: uuid.UUID, action: dict, session
     project_id, repo = uuid.UUID(str(action.get("project_id"))), str(action.get("repo"))
     path = await db.scalar(select(Project.local_path).where(Project.id == project_id))
     await db.rollback()  # nothing is held while git and GitHub work
-    folder = Path(path or "").expanduser()
-    if await _has_remote(folder, repo):
+    folder = Path(path).expanduser() if path else None  # never the folder APEX itself runs in
+    if folder is not None and await _has_remote(folder, repo):
         if await _arrived(folder, repo, str(action.get("commit"))):
             return await _published(request_id, project_id, repo, folder, session_factory)
         await _git(folder, "remote", "remove", "origin")

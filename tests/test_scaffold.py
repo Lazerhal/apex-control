@@ -58,8 +58,10 @@ sys.exit(code)
 
 
 def git(folder, *args):
+    # Without GIT_DIR and the like, which a git hook that runs these tests would pass on
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     done = subprocess.run(["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                          capture_output=True, text=True, env={**os.environ, "HOME": "/nonexistent"})
+                          capture_output=True, text=True, env={**env, "HOME": "/nonexistent"})
     assert done.returncode == 0, done.stderr
     return done.stdout.strip()
 
@@ -200,6 +202,14 @@ def test_points_of_a_section():
     assert starter.points("### Data\n* [a link](https://x.y) and *this*") == ["a link and this"]
 
 
+def test_code_blocks_in_a_section():
+    steps = "1. Install it\n   ```sh\n   # the server\n   - npm i\n   ```\n   and start it\n2. Try it"
+    assert starter.points(steps) == ["Install it and start it", "Try it"]
+    assert starter.points("Look:\n~~~~\n```\n# x\n~~~~\nThen decide.") == ["Look:", "Then decide."]
+    assert starter.points("```\n1. one\n2. two\n```") == ["one", "two"]  # a model's habit: all of it in a block
+    assert starter.points("- one\n```\n- two") == ["one", "two"]  # never closed
+
+
 def test_the_projects_facts_come_from_the_spec():
     assert starter.summary(SPEC) == ("Quotes for the shop get lost in email. Nobody knows which ones are still open.")
     assert starter.goal(SPEC) == "A first version that works, with: List of quotes; Reminders after 3 days"
@@ -256,6 +266,7 @@ def files_raw(template):
     ({".env": b"A=1"}, ".env holds"), ({"c.txt": b"ghp_" + b"a1" * 18}, "c.txt holds"),
     ({"deploy/prod.key": b"x"}, "prod.key holds"), ({"s.py": b"DB_PASSWORD = 'correct-horse'"}, "s.py holds"),
     ({"s.py": b"api_key: 'hunter2x9'"}, "s.py holds"), ({"s": b"x://postgres:h7Fd9sKq2@localhost/a"}, "s holds"),
+    ({"utf16.txt": "DB_PASSWORD = 'correct-horse'".encode("utf-16")}, "utf16.txt holds"),
     ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
 def test_files_that_may_not_be_there(template, why):
     with pytest.raises(starter.NotSafe, match=why):
@@ -750,6 +761,8 @@ async def test_when_github_says_no_the_project_stays_as_it_was(client, made, db,
     before = git(made.folder, "rev-parse", "HEAD")
     key = await publish(client, made)
     assert await outcome(db, key) == ("failed", False)
+    # Both steps share one level, so /promote idea.scaffold brings both back
+    assert [tuple(row) for row in await db.fetch("select type, level from action_levels")] == [("idea.scaffold", "L1")]
     assert any(why in m and "APEX deletes nothing on GitHub" in m for m in told), told
     assert git(made.folder, "remote") == "" and git(made.folder, "rev-parse", "HEAD") == before
     assert await db.fetchval("select github_repo from projects") is None
@@ -796,6 +809,23 @@ async def test_stopped_around_the_push(client, made, db, told, monkeypatch, arri
     else:
         assert await outcome(db, key) == ("failed", True) and url is None and "may be half done" in told[-1]
         assert git(made.folder, "remote") == ""
+
+
+async def test_stopped_and_the_folder_is_not_known_any_more(client, made, db, told, tmp_path, monkeypatch):
+    """Then no other repo is touched: not the one APEX itself runs in."""
+    here = tmp_path / "here"
+    here.mkdir()
+    git(here, "init", "-q", "-b", "main")
+    git(here, "remote", "add", "origin", "https://github.com/Lazerhal/quote-tracker.git")
+    key = await ask(client, made.idea, "/github")
+    await confirm(client, key)
+    await db.execute("update approval_requests set proposed_action = proposed_action || '{\"started\": \"x\"}' "
+                     "where number = $1", int(key[2:]))
+    await db.execute("update projects set local_path = null")
+    monkeypatch.chdir(here)
+    await scaffold.run_job(sessions())
+    assert await outcome(db, key) == ("failed", True) and "may be half done" in told[-1]
+    assert git(here, "remote") == "origin"
 
 
 async def test_a_push_whose_answer_was_lost(client, made, db, monkeypatch):
