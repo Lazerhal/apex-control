@@ -31,6 +31,7 @@ from src.api.ledger_schemas import (
     LedgerRenewalItem, LedgerResponse, LedgerTotals, LedgerVendorItem, LedgerVendorUse,
     PurchaseCreate, PurchaseItem, PurchasesResponse, PurchaseTotal, VendorCreate, VendorUpdate)
 from src.api.schemas import MessageResponse, ProjectKeyRef, TaskBoardProject
+from src.config import get_settings
 from src.db.models import LedgerDependency, LedgerPurchase, LedgerVendor, Project
 from src.db.session import get_db
 from src.events import emit
@@ -332,7 +333,8 @@ async def list_purchases(days: int = Query(90, ge=1, le=36_600),
     project_id = (await _project(db, project)).id if project else None
     found = await purchases.recent(db, days, project_id, shared, most)
     return PurchasesResponse(
-        days=days, since=found.since, total_usd=found.total_usd, count=found.count,
+        days=days, since=found.since, timezone=get_settings().apex_timezone,
+        total_usd=found.total_usd, count=found.count,
         projects=[PurchaseTotal(project=_ref(p) if p else None, total_usd=total, count=count)
                   for p, total, count in found.totals],
         items=[_purchase(row, p) for row, p in found.rows])

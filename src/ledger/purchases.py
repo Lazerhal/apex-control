@@ -65,9 +65,11 @@ async def recent(db: AsyncSession, days: int, project_id: uuid.UUID | None = Non
 async def same(db: AsyncSession, bought_on: date, shop: str, amount_usd) -> LedgerPurchase | None:
     """One that looks like the same purchase: the same shop, day and amount, whatever the project,
     since a receipt sent twice may be booked for another one the second time. Shops are compared by
-    their letters and digits: Austin writes "X, Inc." from a receipt without its comma."""
+    their letters and digits: Austin writes "X, Inc." from a receipt without its comma. The
+    signs are named (ASCII's, curly quotes, long dashes): which letters past ASCII [:alnum:] holds
+    depends on the database's locale."""
     def letters(name):
-        return func.regexp_replace(func.lower(name), "[^[:alnum:]]+", "", "g")
+        return func.regexp_replace(func.lower(name), r"[\s!-/:-@[-`{-~\u2010-\u2027]+", "", "g")
     return await db.scalar(select(LedgerPurchase).where(
         LedgerPurchase.bought_on == bought_on, LedgerPurchase.amount_usd == amount_usd,
         letters(LedgerPurchase.shop) == letters(shop)).limit(1))

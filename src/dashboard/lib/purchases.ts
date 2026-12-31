@@ -19,6 +19,7 @@ export type Purchase = {
 export type Purchases = {
   days: number;
   since: string;
+  timezone: string; // APEX_TIMEZONE
   total_usd: number;
   count: number;
   projects: { project: PurchaseProject | null; total_usd: number; count: number }[];
@@ -72,10 +73,25 @@ export function emptyPurchaseForm(today: string): PurchaseForm {
   return { project: '', bought_on: today, shop: '', amount: '', tax: '', note: '' };
 }
 
-// Today where the page is opened, as the date input wants it
-export function localDay(now: Date): string {
-  const two = (n: number) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+// The day it is for APEX, which the API goes by, as YYYY-MM-DD; this browser's until the list is there
+export function apexDay(now: Date, data: Purchases | null): string {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: data?.timezone, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(now);
+  return ['year', 'month', 'day'].map(type => parts.find(part => part.type === type)?.value).join('-');
+}
+
+// The list with what was just booked in it, where it belongs, and in its totals. A day before the
+// list's first is left out: the longer list is on its way
+export function withBooked(data: Purchases, booked: Purchase): Purchases {
+  if (booked.bought_on < data.since || data.items.some(item => item.id === booked.id)) return data;
+  const at = data.items.findIndex(item => item.bought_on <= booked.bought_on);
+  const items = at < 0 ? [...data.items, booked] : [...data.items.slice(0, at), booked, ...data.items.slice(at)];
+  const cents = (value: number) => Math.round(value * 100) / 100;
+  const mine = (total: { project: PurchaseProject | null }) => total.project?.id === booked.project?.id;
+  const projects = data.projects.some(mine)
+    ? data.projects.map(p => (mine(p) ? { ...p, total_usd: cents(p.total_usd + booked.amount_usd), count: p.count + 1 } : p))
+    : [...data.projects, { project: booked.project, total_usd: booked.amount_usd, count: 1 }];
+  return { ...data, items, projects, count: data.count + 1, total_usd: cents(data.total_usd + booked.amount_usd) };
 }
 
 // "$1,234.50" or "12.5" as a plain number in text, or null when it is not one

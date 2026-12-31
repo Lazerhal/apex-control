@@ -278,6 +278,7 @@ class PurchaseTotal(BaseModel):
 class PurchasesResponse(BaseModel):
     days: int
     since: date  # the first day counted
+    timezone: str  # APEX_TIMEZONE: whose day a purchase can't be after
     total_usd: float
     count: int
     projects: list[PurchaseTotal]

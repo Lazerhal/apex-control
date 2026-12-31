@@ -14,14 +14,15 @@ import {
   type Purchases,
   SHOP_MAX,
   SPANS,
+  apexDay,
   boughtFor,
   emptyPurchaseForm,
-  localDay,
   purchaseBodyOf,
   purchaseError,
   purchasesPath,
   spanWith,
   totalText,
+  withBooked,
 } from '@/lib/purchases';
 
 const table: CSSProperties = {
@@ -65,6 +66,8 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
   // One like it is booked already: the body that books this one too, if that is what is meant
   const [twice, setTwice] = useState<PurchaseBody | null>(null);
 
+  const today = apexDay(new Date(), data);
+
   // Only the newest load's answer is used, so a slow older one never overwrites it
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
@@ -91,9 +94,11 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
     setProblem(null);
     setTwice(null);
     try {
-      await apiFetch('/api/ledger/purchases', { method: 'POST', body: JSON.stringify({ ...body, again }) });
+      const booked: Purchase = await apiFetch('/api/ledger/purchases', { method: 'POST', body: JSON.stringify({ ...body, again }) });
       setForm(null);
-      setSpan(prev => spanWith(body.bought_on, localDay(new Date()), prev));
+      // Shown at once, also when the load below fails
+      setData(prev => prev && withBooked(prev, booked));
+      setSpan(prev => spanWith(body.bought_on, today, prev));
     } catch (e) {
       setProblem(failure('book it', e));
       if (e instanceof ApiError && e.status === 409) setTwice(body);
@@ -142,7 +147,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
         <select aria-label="How far back" value={span} onChange={e => setSpan(Number(e.target.value))} style={input}>
           {SPANS.map(s => <option key={s.days} value={s.days}>{s.label}</option>)}
         </select>
-        {!form && <button style={primary} onClick={() => { setProblem(null); setTwice(null); setForm(emptyPurchaseForm(localDay(new Date()))); }}>Book a purchase</button>}
+        {!form && <button style={primary} onClick={() => { setProblem(null); setTwice(null); setForm(emptyPurchaseForm(today)); }}>Book a purchase</button>}
       </div>
       {loadFailed && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>Could not load what was bought once.</div>}
       {form && (
@@ -152,7 +157,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
             <label style={label}>Shop or thing<input value={form.shop} onChange={set('shop')} maxLength={SHOP_MAX} style={input} /></label>
             <label style={label}>Paid, tax included (USD)<input value={form.amount} onChange={set('amount')} inputMode="decimal" style={input} /></label>
             <label style={label}>Tax in it (optional)<input value={form.tax} onChange={set('tax')} inputMode="decimal" style={input} /></label>
-            <label style={label}>Bought on<input type="date" value={form.bought_on} max={localDay(new Date())} onChange={set('bought_on')} style={input} /></label>
+            <label style={label}>Bought on<input type="date" value={form.bought_on} max={today} onChange={set('bought_on')} style={input} /></label>
             <label style={label}>
               Project
               <select value={form.project} onChange={set('project')} style={input}>

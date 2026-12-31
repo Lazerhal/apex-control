@@ -40,7 +40,7 @@ describe('the form', () => {
   });
 
   test('starts on today, as the clock here says', () => {
-    assert.equal(purchases.localDay(new Date(2026, 0, 5, 23, 59)), '2026-01-05');
+    assert.equal(purchases.apexDay(new Date(2026, 0, 5, 23, 59), null), '2026-01-05');
     assert.equal(purchases.emptyPurchaseForm('2026-01-05').bought_on, '2026-01-05');
   });
 
@@ -52,7 +52,37 @@ describe('the form', () => {
   });
 });
 
+describe('what was just booked', () => {
+  const item = (id, bought_on, project, amount_usd) => ({ id, bought_on, project, amount_usd, shop: 'x', tax_usd: null, note: null, source: 'dashboard', created_at: '' });
+  const data = {
+    days: 90, since: '2026-10-03', total_usd: 30.1, count: 2,
+    projects: [{ project: GGD, total_usd: 30.1, count: 2 }],
+    items: [item('a', '2026-12-20', GGD, 10), item('b', '2026-12-01', GGD, 20.1)],
+  };
+
+  test('is in the list by its day, and in the totals', () => {
+    const next = purchases.withBooked(data, item('c', '2026-12-10', GGD, 0.2));
+    assert.deepEqual(next.items.map(i => i.id), ['a', 'c', 'b']);
+    assert.deepEqual([next.total_usd, next.count, next.projects], [30.3, 3, [{ project: GGD, total_usd: 30.3, count: 3 }]]);
+    const shared = purchases.withBooked(data, item('d', '2026-10-04', null, 5));
+    assert.deepEqual(shared.items.map(i => i.id), ['a', 'b', 'd']);
+    assert.deepEqual(shared.projects[1], { project: null, total_usd: 5, count: 1 });
+    assert.equal(data.count, 2);
+  });
+
+  test('is left alone when it is there already or older than the list', () => {
+    assert.equal(purchases.withBooked(data, data.items[0]), data);
+    assert.equal(purchases.withBooked(data, item('e', '2026-10-02', GGD, 5)), data);
+  });
+});
+
 describe('how far back', () => {
+  test('today is the day APEX has, not the browser', () => {
+    const now = new Date('2027-01-01T03:00:00Z');
+    assert.equal(purchases.apexDay(now, { timezone: 'America/Chicago' }), '2026-12-31');
+    assert.equal(purchases.apexDay(now, { timezone: 'Asia/Tokyo' }), '2027-01-01');
+  });
+
   test('what was just booked is always in the list, so it can be removed', () => {
     const today = '2026-12-31';
     assert.equal(purchases.spanWith('2026-12-31', today, 365), 365);

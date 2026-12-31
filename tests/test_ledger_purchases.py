@@ -7,6 +7,7 @@ import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import get_settings
 from src.ledger import purchases
 from tests.test_austin_plain import austin, say  # noqa: F401
 from tests.test_austin_projects import send
@@ -48,6 +49,7 @@ async def test_books_and_lists(client, ggd, db):
     # The last 30 days are today and the 29 before it
     found = await booked(client, "?days=30")
     assert (found["total_usd"], found["count"]) == (41.19, 2)
+    assert found["timezone"] == get_settings().apex_timezone  # whose day the page's form starts on
     assert [i["amount_usd"] for i in found["items"]] == [22.19, 19.0]  # the newest first
     assert [(p["project"] and p["project"]["key"], p["total_usd"]) for p in found["projects"]] == [
         ("GGD", 22.19), (None, 19.0)]
@@ -77,6 +79,11 @@ async def test_the_same_purchase_is_not_booked_twice_by_mistake(client, ggd):
     assert (await client.post(PATH, json=body(again=True))).status_code == 201
     assert (await client.post(PATH, json=body(amount_usd="22.20"))).status_code == 201
     assert (await booked(client))["count"] == 3
+    res = await client.post(PATH, json=body(shop=f"\u201c{SHOP}\u201d"))
+    assert res.status_code == 409
+    # Letters of other alphabets count too, whatever the database's locale
+    for shop in ("\u5546\u5e97", "\u516c\u53f8"):
+        assert (await client.post(PATH, json=body(shop=shop))).status_code == 201
 
 
 @pytest.mark.parametrize("changes", [
@@ -261,6 +268,13 @@ async def test_a_receipt_that_cannot_be_booked_as_read_is_offered_as_a_note(  # 
     assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
     await say(austin, "yes")
     assert (await booked(client))["count"] == 0
+
+
+async def test_a_receipt_from_tomorrow_is_not_offered_for_booking(austin, client, answers):  # noqa: F811
+    # The reading lets a day further east pass; Ledger would refuse it after the yes
+    tomorrow = (purchases.today() + timedelta(days=1)).isoformat()
+    answers.answers = [today_receipt(date=tomorrow)]
+    assert (await show(austin, FakePicture(), "receipt"))[1].startswith("Nothing is booked: ")
 
 
 async def test_a_receipt_with_only_a_dollar_sign_says_so(austin, client, answers):  # noqa: F811

@@ -2899,6 +2899,8 @@ def receipt_booking(receipt: dict) -> str | None:
     total, tax = receipt["total"], receipt["tax"]
     if (receipt["problems"] or not shop or not total or not 0 < total <= MOST_BOUGHT
             or not receipt["day"] or receipt["currency"] not in ("", "USD")
+            # Ledger takes no day to come; the reading itself allows one, for a shop further east
+            or date.fromisoformat(receipt["day"]) > datetime.now(local_zone()).date()
             or tax is not None and not 0 <= tax <= total):  # one of the two was misread
         return None
     return f"${total:,.2f} {shop}, {receipt['day']}" + ("" if tax is None else f", tax {tax:,.2f}")
