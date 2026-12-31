@@ -124,6 +124,11 @@ async def findings_ingest() -> str | None:
     return await run_job()
 
 
+async def semantic_index() -> str | None:
+    from src.semantic.index import run_job
+    return await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -326,6 +331,17 @@ JOBS = (
         # One Sentry call a project and two or three Plausible calls a site, 20 s each at most
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
+    JobSpec(
+        id="semantic-index", name="Semantic search index",
+        description="Indexes new and changed findings, notes, tasks and other items for semantic "
+                    "search, with a local model on the GPU. Stops while the GPU is held (/gpu). "
+                    "Does nothing until APEX's Postgres has pgvector; off when SEMANTIC_SEARCH is "
+                    "false.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # Only what changed. A first run is some hundred calls of about a second; one that is cut
+        # off keeps what it did
+        run=semantic_index, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
         quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",

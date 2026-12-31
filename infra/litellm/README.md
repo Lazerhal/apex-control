@@ -7,14 +7,16 @@ each call's model, tokens, time and cost. It listens on `127.0.0.1:4000` only. D
 |---|---|---|
 | `local` | `qwen3:14b` in Ollama on this PC | anything, private work included |
 | `agent` | `gpt-oss:20b` in Ollama on this PC, with 64K context | Hermes (`../hermes`), private work included |
+| `embed` | `qwen3-embedding:0.6b` in Ollama on this PC | vectors for APEX's semantic search (`src/semantic`), private work included |
 | `nemotron` | NVIDIA's hosted Nemotron (free tier, 30 calls a minute) | non-sensitive work only |
 
-The models are in `app/config.yaml`, and `MODELS` in `src/llm.py` must match the ones APEX uses. There
-are no fallbacks between them: a question for `local` or `agent` must never end up at NVIDIA. Questions
-and answers are not stored or logged.
+The models are in `app/config.yaml`, and `MODELS` and `EMBEDDING_MODELS` in `src/llm.py` must match the
+ones APEX uses. There are no fallbacks between them: a question for `local` or `agent`, or a text for
+`embed`, must never end up at NVIDIA. Questions, texts and answers are not stored or logged.
 
-APEX uses its own key, which can only chat and list `local` and `nemotron`, with a budget of $5 a month.
-Hermes has one for `agent` alone. All three are free today. The master key is for setup only.
+APEX uses its own key, which can only use `local`, `embed` and `nemotron` (chat, embeddings and the
+model list), with a budget of $5 a month. Hermes has one for `agent` alone. All four are free today.
+The master key is for setup only.
 
 ## Set up (once)
 

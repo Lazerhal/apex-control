@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, date
 from sqlalchemy import (
-    Column, String, Text, Boolean, Integer, BigInteger, Numeric, Float, LargeBinary, Unicode,
+    Column, String, Text, Boolean, Integer, BigInteger, Numeric, Float, REAL, LargeBinary, Unicode,
     DateTime, Date, ForeignKey, ARRAY, Enum as SAEnum,
     UniqueConstraint, CheckConstraint, Index, Identity, text
 )
@@ -1026,6 +1026,34 @@ class PromptArchive(Base):
         CheckConstraint(f"kind IN {sql_list(PROMPT_KINDS)}", name="ck_prompt_archive_kind"),
         CheckConstraint("rating BETWEEN 1 AND 5", name="ck_prompt_archive_rating"),
         Index("idx_prompt_archive_worked", "worked_at"),
+    )
+
+
+class SemanticChunk(Base):
+    """One piece of an item that semantic search finds (src/semantic), with its vector. Made from
+    the item's own table by the semantic-index job, so it can always be made again. The vector is
+    a plain real[], cast to pgvector's type when it is compared: this table, and every migration,
+    then works on a Postgres without pgvector too."""
+    __tablename__ = "semantic_chunks"
+
+    id = Column(BigInteger, Identity(), primary_key=True)
+    # One of KINDS in src/semantic/sources.py, and the item's id in that kind's table
+    kind = Column(String(20), nullable=False)
+    item_id = Column(UUID(as_uuid=True), nullable=False)
+    piece = Column(Integer, nullable=False)  # from 0; a short item has one
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"))
+    title = Column(String(300), nullable=False)
+    content = Column(Text, nullable=False)
+    # Of the whole item as it was indexed: another one now means it changed
+    content_hash = Column(String(64), nullable=False)
+    # Whose vector it is: vectors of different models can't be compared
+    model = Column(String(100), nullable=False)
+    embedding = Column(ARRAY(REAL), nullable=False)
+    indexed_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("kind", "item_id", "piece", name="uq_semantic_chunks_piece"),
+        Index("idx_semantic_chunks_project", "project_id"),
     )
 
 
