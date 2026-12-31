@@ -38,7 +38,7 @@ QUIET_RATIONALE = {
     "plausible": "Back within the usual range at the last read. Before: ",
     "posthog": "Back within the usual range at the last read. Before: ",
     # Oracle's daily look (src/daily_findings.py)
-    "daily": "Not so any more at Oracle's last daily look. Before: ",
+    "daily": "Oracle's last daily look didn't find this any more. Before: ",
     # The credit watchdog (src/ledger/watchdog.py)
     "ledger": "Not at a threshold at the last look (what is spent, watched or read changed). "
               "Before: ",

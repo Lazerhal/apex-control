@@ -481,7 +481,7 @@ async def test_over_is_marked_quiet_but_not_while_its_source_is_unread(ggd, db):
     assert counts["quieted"] == 1 and (daily.picks, daily.still_open) == ([], 0)
     row = (await findings(db))[0]
     assert row["severity"] == "low" and row["status"] == "new"
-    assert row["rationale"].startswith("Not so any more at Oracle's last daily look. Before: ")
+    assert row["rationale"].startswith("Oracle's last daily look didn't find this any more. Before: ")
     # And back when it is so again
     await db.execute("update repo_activity set ok_at = now(), ci_state = 'failure'")
     _, counts = await look_now()
