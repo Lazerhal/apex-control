@@ -23,8 +23,8 @@ from tests.test_vision import png
 ROOT = Path(__file__).parent.parent
 SITE = {
     "about": "x", "folder": "web", "ignore": ["tests/"], "port": 0, "answers": "answers.json",
-    "build": [], "serve": ["python3", "site.py"], "api": "/api/proxy", "silent": ["/stream"],
-    "storage": {"token": "made-up"}, "pages": {"/": ["index"], "/shop": ["shop/", "lib/shop.ts"]}}
+    "build": [], "serve": ["python3", "site.py"], "api": "/api/proxy",
+    "storage": {"token": "made-up"}, "pages": {"/": ["index"], "/shop": ["shop/"]}}
 SERVER = '''import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -71,7 +71,7 @@ def test_the_dashboards_own_file():
     ({"folder": "../x"}, "folder"), ({"folder": "/etc"}, "folder"), ({"answers": ""}, "answers"),
     ({"serve": []}, "serve"), ({"build": "npm run build"}, "build"), ({"port": 80}, "port"),
     ({"port": pages.FRONT_PORT}, "port"), ({"port": True}, "port"), ({"api": "/"}, "api"),
-    ({"pages": {}}, "pages"), ({"pages": {"shop": []}}, "pages"), ({"storage": {"a": 1}}, "storage"),
+    ({"pages": {}}, "pages"), ({"pages": {"shop": ["x"]}}, "pages"), ({"pages": {"/shop": []}}, "pages"), ({"storage": {"a": 1}}, "storage"),
     ({"more": 1}, "not in the form"),
 ])
 def test_a_wrong_file_says_what_is_wrong(changes, part):
@@ -81,19 +81,52 @@ def test_a_wrong_file_says_what_is_wrong(changes, part):
         pages.read_site("[]")
 
 
+FILES = {
+    "index.tsx": "import { a } from './lib/all'; import Cart from '@/parts/cart';",
+    "shop/page.tsx": "import x from '../lib/shop';\nconst y = import('@/lib/all.ts');",
+    "lib/shop.ts": "export * from './deep'", "lib/deep/index.ts": "", "lib/all.ts": "", "parts/cart.tsx": "",
+    "globals.css": "", "answers.json": "", "tests/a.mjs": ""}
+
+
+def choose(tmp_path, changed, files=FILES, **changes):
+    for name, text in files.items():
+        (tmp_path / "web" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "web" / name).write_text(text)
+    site = pages.read_site(site_file(**changes))
+    return pages.pages_for(site, changed, pages.used_by(tmp_path, site, set(files)))
+
+
 @pytest.mark.parametrize("changed, expected", [
     (["README.md", "src/x.py"], []), (["web/tests/a.mjs", "web/answers.json"], []),
-    (["web/shop/a.tsx"], ["/shop"]), (["web/lib/shop.ts", "web/index.tsx"], ["/", "/shop"]),
-    (["web/lib/all.ts"], ["/"]),  # something they may all use: the first page
+    (["web/shop/page.tsx"], ["/shop"]), (["web/lib/deep/index.ts"], ["/shop"]), (["web/parts/cart.tsx"], ["/"]),
+    (["web/lib/all.ts"], ["/", "/shop"]),
+    (["web/globals.css"], ["/"]), (["web/lib/gone.ts"], ["/"]),  # maybe they all use it: the first page
     (["website/shop/a.tsx"], []),
 ])
-def test_which_pages(changed, expected):
-    assert pages.pages_for(pages.read_site(site_file()), changed) == expected
+def test_which_pages(tmp_path, changed, expected):
+    assert choose(tmp_path, changed) == (expected, [])
 
 
-def test_no_more_pages_than_the_model_has_time_for():
-    site = pages.read_site(site_file(pages={f"/{n}": [f"{n}/"] for n in range(9)}))
-    assert len(pages.pages_for(site, [f"web/{n}/a" for n in range(9)])) == pages.MOST_PAGES
+def test_a_page_that_was_taken_out_is_not_opened(tmp_path):
+    left = {name: text for name, text in FILES.items() if not name.startswith("shop/")}
+    assert choose(tmp_path, ["web/shop/page.tsx"], left) == ([], [])
+
+
+def test_no_more_pages_than_the_model_has_time_for(tmp_path):
+    files = {f"{n}/page.tsx": "import '../all.css'" for n in range(9)} | {"all.css": ""}
+    many = {"pages": {f"/{n}": [f"{n}/"] for n in range(9)}}
+    assert choose(tmp_path, [f"web/{n}/page.tsx" for n in range(6)], files, **many) == (
+        ["/0", "/1", "/2", "/3"], ["/4", "/5"])
+    assert choose(tmp_path, ["web/all.css"], files, **many) == (["/0"], [])
+
+
+def test_the_site_is_never_read_through_a_link(tmp_path):
+    (tmp_path / "secret.ts").write_text("import './lib/all'")
+    (tmp_path / "web" / "shop").mkdir(parents=True)
+    (tmp_path / "web" / "shop" / "page.tsx").symlink_to(tmp_path / "secret.ts")
+    site = pages.read_site(site_file())
+    assert pages.used_by(tmp_path, site, {"shop/page.tsx", "shop/lib/all.ts"})["/shop"] == {
+        "shop/page.tsx", "shop/lib/all.ts"}  # both its own; nothing came from the link
 
 
 # ── The sandbox ───────────────────────────────────────────────────
@@ -135,6 +168,8 @@ def test_what_the_sandbox_left_is_not_trusted(tmp_path):
     (out / "result.json").write_text(json.dumps({"problem": "x" * 5000 + " ghp_abcdefgh12345678", "pages": []}))
     problem = pages.read_result(out, ["/"]).problem
     assert len(problem) < 1600 and "ghp_" not in problem
+    (out / "result.json").write_text('{"problem": "\\ud800\\u001b[31mred\\nline", "pages": []}')
+    assert pages.read_result(out, ["/"]).problem == "red\nline"
 
 
 # ── Inside it ─────────────────────────────────────────────────────
@@ -158,13 +193,12 @@ base = sys.argv[-1].split("/", 3)
 base = "/".join(base[:3])
 page = urllib.request.urlopen(sys.argv[-1]).read().decode()
 said = urllib.request.urlopen(base + "/api/proxy/orders?days=3").read().decode()
-stream = urllib.request.urlopen(base + "/api/proxy/stream").status
 if sys.argv[-1].endswith("/shop"):
     try:
         urllib.request.urlopen(base + "/api/proxy/nothing`x")
     except Exception:
         pass
-open(shot, "w").write(repr((page, said, stream)))
+open(shot, "w").write(repr((page, said)))
 '''
 # Only moves the sandbox's paths to where they are here: it holds nothing in
 FAKE_BWRAP = '''import json, os, sys
@@ -216,9 +250,10 @@ async def test_pictures_of_a_made_up_site(site):
     assert taken.problem is None
     (home, home_picture, none), (shop, shop_picture, missing) = taken.pages
     assert (home, shop, none, missing) == ("/", "/shop", [], ["GET /nothingx"])
-    # Signed in before the page's own code, its data as if made up today, and the stream turned away
-    assert b'<head lang=x><script>localStorage.setItem("token","made-up");</script><title>' in home_picture
-    assert date.today().isoformat().encode() in home_picture and b"204)" in home_picture
+    # Signed in before the page's own code, with its data as if made up today
+    assert b"<head lang=x><script>window.EventSource=class" in home_picture
+    assert b'};localStorage.setItem("token","made-up");</script><title>' in home_picture
+    assert date.today().isoformat().encode() in home_picture
     assert b"/shop</html>" in shop_picture
     assert not (site["checkout"] / "web" / ".next").exists()
 
@@ -385,6 +420,13 @@ async def test_a_hold_leaves_them_for_later(left):
     assert folder.exists() and left.posts == []
 
 
+async def test_a_model_that_is_away_uses_up_no_pictures(left):
+    folder = await left(SHOP)
+    with pytest.raises(forge_look.LookError, match="APX-1: The picture could not be read"):
+        await forge_look.run(reader=reader(*[llm.ProviderError("LiteLLM returned 503")] * 2))
+    assert folder.exists() and left.posts == []
+
+
 async def test_one_picture_that_cannot_be_read_is_said(left):
     await left(SHOP)
     await forge_look.run(reader=reader(llm.ProviderError("vision timed out"), FINE))
@@ -396,10 +438,32 @@ async def test_a_comment_that_did_not_go_is_tried_again(left):
     left.fails = True
     with pytest.raises(forge_look.LookError, match="APX-1"):
         await forge_look.run(reader=reader(FINE, FINE))
-    assert folder.exists()
-    old = time.time() - forge_look.KEPT_SECONDS - 60
-    os.utime(folder, (old, old))
-    assert await forge_look.run(reader=reader()) == 0 and not folder.exists()
+    # The next one has its turn first, and the pictures are not read again
+    second = await left(SHOP)
+    os.utime(second / pages.LOOK_FILE, (1, 1))
+    with pytest.raises(forge_look.LookError, match="APX-2"):
+        await forge_look.run(reader=reader(FINE, FINE))
+    left.fails = False
+    os.utime(folder / pages.LOOK_FILE, (1, 1))
+    assert await forge_look.run(reader=reader()) == 1 and not folder.exists()
+    look = json.loads((second / pages.LOOK_FILE).read_text())
+    look["taken_at"] = time.time() - forge_look.KEPT_SECONDS - 60
+    (second / pages.LOOK_FILE).write_text(json.dumps(look))
+    assert await forge_look.run(reader=reader()) == 0 and not second.exists() and len(left.posts) == 1
+
+
+async def test_pages_past_the_limit_are_named(left):
+    await left(pages.Taken(pages=[("/", png(), [])], left_out=["/shop", "/cart"]))
+    await forge_look.run(reader=reader(FINE))
+    assert "- Changed too, but not looked at: `/shop`, `/cart`." in left.posts[0][2]
+
+
+async def test_the_dashboards_pages_are_followed():
+    """The dashboard's own imports are found: Reuse and Scout show what the Findings page's helpers
+    make."""
+    site = pages.read_site((ROOT / pages.SITE_FILE).read_text())
+    chosen = await pages.choose("git", ROOT, site, ["src/dashboard/lib/findings.ts"])
+    assert {"/dashboard/findings", "/dashboard/reuse", "/dashboard/scout"} <= {*chosen[0], *chosen[1]}
 
 
 async def test_the_others_are_deleted_or_left_alone(left):

@@ -21,11 +21,14 @@ import asyncio
 import json
 import logging
 import os
+import posixpath
+import re
 import shutil
 import stat
 import sys
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -48,6 +51,15 @@ GIT_SECONDS = 60
 MAX_PICTURE_BYTES = 20 * 1024 * 1024
 MAX_RESULT_BYTES = 64 * 1024
 MAX_PROBLEM = 1500
+MAX_SOURCE_BYTES = 1024 * 1024
+# What a file of the site brings in: from "./x", import("@/lib/x"), @import "x.css". @/ is its folder
+IMPORTS = re.compile(r"""(?:\bfrom|\bimport|\brequire)\s*\(?\s*["']((?:@|\.{1,2})/[^"']+)["']""")
+SOURCES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".css")
+# Nothing PR code can choose runs on this PC itself: git calls no other program (a .gitattributes can
+# name a filter, and Git LFS a server) and has no GitHub login
+GIT_LIMITS = ("-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=false", "-c", "filter.lfs.smudge=",
+              "-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false")
+NO_LOGIN = Path("/dev/null/no-gh-login")
 # A change to these needs other packages than the ones installed for the base branch
 PACKAGES = ("package.json", "package-lock.json")
 
@@ -64,7 +76,6 @@ class Site:
     port: int
     answers: str
     api: str
-    silent: list[str]
     storage: dict[str, str]
     pages: dict[str, list[str]]
     ignore: list[str] = field(default_factory=list)
@@ -88,25 +99,59 @@ def read_site(text: str) -> Site:
             ("build", texts(site.build)), ("serve", texts(site.serve) and bool(site.serve)),
             ("port", type(site.port) is int and 1024 <= site.port < 65536 and site.port != FRONT_PORT),
             ("api", isinstance(site.api, str) and site.api.startswith("/") and len(site.api) > 1),
-            ("silent", texts(site.silent)), ("ignore", texts(site.ignore)),
+            ("ignore", texts(site.ignore)),
             ("storage", isinstance(site.storage, dict) and texts(list(site.storage.values()))),
             ("pages", isinstance(site.pages, dict) and bool(site.pages) and all(
-                page.startswith("/") and texts(files) for page, files in site.pages.items()))):
+                page.startswith("/") and texts(files) and files for page, files in site.pages.items()))):
         if not right:
             raise PagesError(f"{SITE_FILE}: {name} is not in the form it needs")
     return site
 
 
-def pages_for(site: Site, changed: list[str]) -> list[str]:
-    """The pages to picture for these changed files (paths from the repo's top), in the file's order."""
+def used_by(checkout: Path, site: Site, names: set[str]) -> dict[str, set[str]]:
+    """Which files each page is made of, its own and all they import: {page: names from folder}. names:
+    the site's files. Only reads them, and never through a link."""
+    top, imports = checkout / site.folder, {}
+
+    def brought_in(name: str) -> set[str]:
+        if name not in imports:
+            text = (read_out(top / name, MAX_SOURCE_BYTES) or b"").decode(errors="replace") \
+                if name.endswith(SOURCES) else ""
+            found = set()
+            for path in IMPORTS.findall(text):
+                path = path[2:] if path.startswith("@/") else posixpath.join(posixpath.dirname(name), path)
+                path = posixpath.normpath(path)
+                found |= {path + end for end in ("", *SOURCES, *(f"/index{e}" for e in SOURCES))} & names
+            imports[name] = found
+        return imports[name]
+    result = {}
+    for page, own in site.pages.items():
+        todo, seen = [name for name in names if name.startswith(tuple(own))], set()
+        while todo:
+            name = todo.pop()
+            if name not in seen:
+                seen.add(name)
+                todo += brought_in(name)
+        result[page] = seen
+    return result
+
+
+def pages_for(site: Site, changed: list[str], used: dict[str, set[str]]) -> tuple[list[str], list[str]]:
+    """The pages to picture for these changed files (paths from the repo's top), and the changed ones
+    past MOST_PAGES. used: used_by(). A page whose own files are gone was taken out: not pictured."""
     folder = site.folder.rstrip("/") + "/"
     names = [name[len(folder):] for name in changed if name.startswith(folder)]
     names = [name for name in names if name != site.answers and not name.startswith(tuple(site.ignore))]
-    found = {page for page, files in site.pages.items() if files and any(
-        name.startswith(tuple(files)) for name in names)}
-    if any(not name.startswith(tuple(f for files in site.pages.values() for f in files)) for name in names):
-        found.add(next(iter(site.pages)))  # something they may all use
-    return [page for page in site.pages if page in found][:MOST_PAGES]
+    there = [page for page in site.pages if used[page]]
+    found = set()
+    for name in names:
+        of = [page for page in there if name in used[page]]
+        if 0 < len(of) <= MOST_PAGES:
+            found.update(of)
+        elif of or not name.startswith(tuple(own for owns in site.pages.values() for own in owns)):
+            found.update(there[:1])  # something they may all use: one page shows it
+    wanted = [page for page in there if page in found]
+    return wanted[:MOST_PAGES], wanted[MOST_PAGES:]
 
 
 def sandbox(bwrap: str, site: Site, copy: Path, modules: Path, node: str, chrome: str, job: Path,
@@ -136,7 +181,7 @@ def sandbox(bwrap: str, site: Site, copy: Path, modules: Path, node: str, chrome
 
 def job_for(site: Site, pages: list[str], chrome: str) -> dict:
     return {"build": site.build, "serve": site.serve, "port": site.port, "front_port": FRONT_PORT,
-            "answers": site.answers, "api": site.api, "silent": site.silent, "storage": site.storage,
+            "answers": site.answers, "api": site.api, "storage": site.storage,
             "build_seconds": BUILD_SECONDS, "start_seconds": START_SECONDS,
             "picture_seconds": PICTURE_SECONDS,
             "pages": [{"path": page, "chrome": browser.command(
@@ -164,21 +209,28 @@ class Taken:
     problem: str | None = None
     # (page, its picture or None, what it asked for that has no made-up answer)
     pages: list[tuple[str, bytes | None, list[str]]] = field(default_factory=list)
+    left_out: list[str] = field(default_factory=list)  # changed too, and more than are pictured
 
 
 def read_result(out: Path, pages: list[str]) -> Taken:
     try:
         found = json.loads(read_out(out / "result.json", MAX_RESULT_BYTES) or b"")
         problem, listed = found["problem"], found["pages"]
+        if problem is not None:
+            return Taken(problem=cut_text(scrub(plain(problem)), MAX_PROBLEM, keep_end=True))
         missing = [[clean(name) for name in page["missing"][:10]] for page in listed]
     except (ValueError, KeyError, TypeError, AttributeError):
         raise PagesError("the sandbox ended without saying what it saw") from None
-    if problem is not None:
-        return Taken(problem=cut_text(scrub(str(problem)), MAX_PROBLEM, keep_end=True))
     if len(missing) != len(pages):
         raise PagesError("the sandbox ended without saying what it saw")
     return Taken(pages=[(page, read_out(out / f"{number}.png", MAX_PICTURE_BYTES), missing[number])
                         for number, page in enumerate(pages)])
+
+
+def plain(text) -> str:
+    """Without colors, control characters and halves of characters that can't be written down."""
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", str(text))
+    return "".join(c for c in text if c.isprintable() or c == "\n")
 
 
 def clean(text) -> str:
@@ -186,7 +238,7 @@ def clean(text) -> str:
 
 
 async def _git(git: str, checkout: Path, *args: str) -> str:
-    result = await run_command([git, *args], str(checkout), GIT_SECONDS)
+    result = await run_command([git, *GIT_LIMITS, *args], str(checkout), GIT_SECONDS, gh_config=NO_LOGIN)
     if not result.ok:
         raise PagesError(f"git {args[0]} failed (exit {result.code})")
     return result.out
@@ -196,6 +248,13 @@ async def site_of(git: str, checkout: Path, base: str) -> Site | None:
     """The repo's forge-pages.json as it is in base, or None when it has none."""
     listed = await _git(git, checkout, "ls-tree", "--name-only", base, "--", SITE_FILE)
     return read_site(await _git(git, checkout, "show", f"{base}:{SITE_FILE}")) if listed.strip() else None
+
+
+async def choose(git: str, checkout: Path, site: Site, changed: list[str]) -> tuple[list[str], list[str]]:
+    """pages_for() with the site's files as they are in the checkout's last commit."""
+    listed = await _git(git, checkout, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", site.folder + "/")
+    names = {name[len(site.folder.rstrip("/")) + 1:] for name in listed.split("\0") if name}
+    return pages_for(site, changed, used_by(checkout, site, names))
 
 
 async def take(checkout: Path, site: Site, pages: list[str], *, look_browser: str, git: str = "git",
@@ -246,7 +305,8 @@ def keep(taken: Taken, folder: Path, about: dict) -> None:
                 (Path(made) / f"{number}.png").write_bytes(picture)
             pages.append({"path": page, "file": f"{number}.png" if picture is not None else None,
                           "missing": missing})
-        (Path(made) / LOOK_FILE).write_text(json.dumps({**about, "problem": taken.problem, "pages": pages}))
+        (Path(made) / LOOK_FILE).write_text(json.dumps({**about, "taken_at": time.time(), "problem": taken.problem, "pages": pages,
+                                                       "left_out": taken.left_out}))
         if folder.exists():
             shutil.rmtree(folder)
         Path(made).rename(folder)

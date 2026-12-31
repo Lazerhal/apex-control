@@ -2062,20 +2062,23 @@ look broken: an error, a blank page, words over other words. It is advice from a
 wrong, and approves or blocks nothing.
 
 1. After the PR is open, the worker (`src/forge_worker/pages.py`) builds and starts the site as it is in
-   that commit and has Chrome take a picture of each changed page, four at most. It waits with the next
-   request until that is done, a few minutes. Whatever goes wrong here is logged and never fails the request.
+   that commit and has Chrome take a picture of each changed page, four at most; the comment names the
+   others. The next request waits until that is done, a few minutes. Whatever goes wrong here is logged
+   and never fails the request.
 2. The API's `forge-look` job (`src/forge_look.py`, every 5 minutes) has the vision model on this PC read
    the pictures (see Pictures and receipts), posts the comment and deletes them. It waits while the GPU is
-   held. A site that did not build gets a comment with the build's last words instead.
+   held, and tries again for two days while the model or GitHub is away. A site that did not build gets a
+   comment with the build's last words instead.
 
 Nobody has reviewed that code yet, so the site runs in a bubblewrap sandbox with a copy of its folder, its
 `node_modules` (read-only) and the system's programs. It has no network, no home folder, no settings and no
 API: what the pages show is made up. Chrome runs in there too, so its own sandbox is off. What comes
 out is taken as untrusted, and the model's words are posted with no link and no @.
 
-`forge-pages.json` at the repo's top says which files belong to which page and how to run the site. It is
-read from the branch the PR goes into, so a PR can't change what is run. A repo without it gets no
-pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+`forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
+import is followed. A change that no page or more than four pages use, like the stylesheet, is looked
+at on the first page. The file is read from the branch the PR goes into, so a PR can't change what is run.
+A repo without it gets no pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
 when it fails, or a page asks for something new, write them again and commit the file:
 
 ```sh

@@ -69,6 +69,7 @@ async def made_up(client, db) -> str:
         for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
+    await db.execute("update projects set owner = 'Example Owner'")
     return first["id"]
 
 
@@ -81,6 +82,9 @@ async def answers(client, db):
         res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
         assert res.status_code == 200, (path, res.text)
         found[path] = res.json()
+    # As on a PC where it runs: an error on the page would read as a broken page
+    found["/api/machine/agent"].update(reachable=True, version="1.0.0", error=None, choices={
+        "fan_config": ["normal", "quiet"], "rgb_profile": ["normal", "off"]})
     found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
     kept = {"made_up_on": datetime.now(timezone.utc).date().isoformat(), "answers": found}
     KEPT.write_text(json.dumps(kept, indent=1, ensure_ascii=False) + "\n")
@@ -121,6 +125,17 @@ async def test_every_page_has_its_answers(answers):
     assert len(asked) > 25 and not asked - set(answers["answers"]), "Add them to READS above"
 
 
+def test_they_hold_no_error():
+    def errors(value):
+        if isinstance(value, dict):
+            return [item for name, item in value.items() if name in ("error", "last_error") and item] \
+                + [e for item in value.values() for e in errors(item)]
+        return [e for item in value for e in errors(item)] if isinstance(value, list) else []
+    assert errors(json.loads(KEPT.read_text())) == []
+
+
 def test_nothing_in_them_is_real():
+    from src.db.models import Project
     text = KEPT.read_text()
+    assert Project.__table__.c.owner.default.arg not in text
     assert not re.search(r"(?i)lazerhal|geargame|cutlist|praxis|sk-[a-z0-9]|@(?!example)", text)

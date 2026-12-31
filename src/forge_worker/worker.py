@@ -1173,7 +1173,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             if not changed.ok or not head.ok:
                 raise pages.PagesError("could not see what changed")
             names = [name for name in changed.out.split("\0") if name]
-            wanted = pages.pages_for(site, names)
+            wanted, left_out = await pages.choose(s.git_bin, job.worktree, site, names)
             if not wanted:
                 return
             if any(name in (f"{site.folder}/{package}" for package in pages.PACKAGES) for name in names):
@@ -1183,6 +1183,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                 logger.info("Forge job %s: taking pictures of %d pages", job.key, len(wanted))
                 taken = await pages.take(job.worktree, site, wanted, look_browser=s.look_browser,
                                          git=s.git_bin, bwrap=s.bwrap_bin, npm=s.npm_bin)
+                taken.left_out = left_out
             pages.keep(taken, s.worktree_root / pages.PICTURES_DIR / job.key,
                        {"key": job.key, "commit": head.out.strip()})
         except pages.PagesError as e:

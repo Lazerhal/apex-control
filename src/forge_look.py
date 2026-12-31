@@ -53,32 +53,43 @@ class Waiting:
     commit: str
     problem: str | None
     pages: list[dict]
-    age: float  # seconds
+    left_out: list[str]
+    taken_at: float
+
+    @property
+    def said(self) -> Path:
+        """The comment once the pictures were read, kept until it is posted."""
+        return self.folder / "said.json"
+
+    def later(self) -> None:
+        """Behind the others: one that keeps failing must not hold them up."""
+        (self.folder / LOOK_FILE).touch()
 
 
 def waiting(top: Path) -> list[Waiting]:
-    """The requests with pictures, the oldest first. One that can't be read is deleted."""
+    """The requests with pictures, the one tried longest ago first. One that can't be read is
+    deleted."""
     found = []
     if not top.is_dir():
         return found
-    for folder in sorted((f for f in top.iterdir() if KEY.fullmatch(f.name) and not f.is_symlink()),
-                         key=lambda f: f.stat().st_mtime):
+    for folder in (f for f in top.iterdir() if KEY.fullmatch(f.name) and not f.is_symlink()):
         try:
             look = json.loads((folder / LOOK_FILE).read_text())
             one = Waiting(folder, folder.name, look["commit"], look["problem"], look["pages"],
-                          time.time() - folder.stat().st_mtime)
+                          look["left_out"], float(look["taken_at"]))
             if not COMMIT.fullmatch(one.commit):
                 raise ValueError
-            found.append(one)
+            found.append(((folder / LOOK_FILE).stat().st_mtime, one.key, one))
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("The pictures of %s could not be read and are deleted", folder.name)
             shutil.rmtree(folder, ignore_errors=True)
-    return found
+    return [one for *_, one in sorted(found, key=lambda item: item[:2])]
 
 
 async def read(one: Waiting, reader: vision.Reader) -> tuple[list[str], int]:
-    """(a line for each page, how many look broken). vision.NoTurn: the GPU is held or busy."""
-    lines, broken = [], 0
+    """(a line for each page, how many look broken). vision.NoTurn: the GPU is held or busy.
+    LookError: not one picture was read, so the model is away rather than a picture odd."""
+    lines, broken, read_any, why = [], 0, False, ""
     for number, page in enumerate(one.pages):
         name = f"- `{page['path']}`: "
         if page["file"] is None:
@@ -89,8 +100,10 @@ async def read(one: Waiting, reader: vision.Reader) -> tuple[list[str], int]:
         except vision.NoTurn:
             raise
         except (vision.VisionError, OSError) as e:
-            lines.append(name + f"not read ({e if isinstance(e, vision.VisionError) else type(e).__name__}).")
+            why = str(e) if isinstance(e, vision.VisionError) else type(e).__name__
+            lines.append(name + f"not read ({why}).")
             continue
+        read_any = True
         broken += bool(problems)
         said = " ".join(quoted(p if p.endswith((".", "!", "?")) else p + ".") for p in problems)
         line = name + (f"looks broken. {said}" if problems else "nothing looks broken.")
@@ -99,6 +112,10 @@ async def read(one: Waiting, reader: vision.Reader) -> tuple[list[str], int]:
                      if problems else " It asked for something with no made-up answer: ") \
                 + ", ".join(f"`{asked}`" for asked in page["missing"]) + "."
         lines.append(line)
+    if why and not read_any:
+        raise LookError(why)
+    if one.left_out:
+        lines.append("- Changed too, but not looked at: " + ", ".join(f"`{p}`" for p in one.left_out) + ".")
     return lines, broken
 
 
@@ -128,44 +145,57 @@ async def post(repo: str, number: str, text: str) -> None:
         await gh("pr", "comment", number, "-R", repo, "--body-file", body.name)
 
 
+async def said_of(one: Waiting, reader: vision.Reader | None) -> tuple[str, int]:
+    """(the comment, how many pages look broken), read now or at an earlier try to post it."""
+    try:
+        kept = json.loads(one.said.read_text())
+        return kept["text"], kept["broken"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    lines, broken = ([], 0) if one.problem is not None else \
+        await read(one, reader or vision.make_reader(batch=True))
+    return comment(one, lines), broken
+
+
 async def run(dry_run: bool = False, reader: vision.Reader | None = None, most: int = MOST_PER_RUN) -> int:
-    """Reads what waits and posts it. Returns how many requests were done."""
+    """Reads what waits and posts it, `most` requests at most, tried ones counted. Returns how many
+    were done."""
     from src.db.session import AsyncSessionLocal
-    todo = waiting(Path(get_settings().forge_pictures_dir).expanduser())
-    done, errors = 0, []
-    for one in todo:
-        if done >= most:
+    done, tried, errors = 0, 0, []
+    for one in waiting(Path(get_settings().forge_pictures_dir).expanduser()):
+        if tried >= most:
             break
         async with AsyncSessionLocal() as db:
             request = await db.scalar(select(ChangeRequest).where(ChangeRequest.key == one.key))
         pr = PR.fullmatch(request.pr_url or "") if request is not None else None
-        if pr is None or request.status not in WAITS_FOR or one.age > KEPT_SECONDS:
+        if pr is None or request.status not in WAITS_FOR or time.time() - one.taken_at > KEPT_SECONDS:
             if not dry_run:
                 logger.info("The pictures of %s are deleted: its PR is not open, or they are old", one.key)
                 shutil.rmtree(one.folder, ignore_errors=True)
             continue
-        lines, broken = [], 0
-        if one.problem is None:
-            reader = reader or vision.make_reader(batch=True)
-            try:
-                lines, broken = await read(one, reader)
-            except vision.NoTurn:
-                break  # they wait where they are
-        text = comment(one, lines)
-        if dry_run:
-            print(text + "\n")
-        else:
-            try:
+        tried += 1
+        try:
+            text, broken = await said_of(one, reader)
+            if dry_run:
+                print(text + "\n")
+            else:
+                one.said.write_text(json.dumps({"text": text, "broken": broken}))
                 await post(pr[1], pr[2], text)
-            except ReviewError as e:  # tried again at the next run
-                errors.append(f"{one.key}: {e}")
-                continue
-            shutil.rmtree(one.folder, ignore_errors=True)
-            await emit("forge.pages_looked", "forge-look", project_id=request.project_id, module="forge",
-                       payload={"change_request_id": str(request.id), "key": one.key,
-                                "pages": len(one.pages), "broken": broken,
-                                "taken": one.problem is None})
+        except vision.NoTurn:
+            break  # they wait where they are
+        except Exception as e:  # whatever is wrong with one must not stop the others
+            why = str(e) if isinstance(e, (LookError, ReviewError)) else type(e).__name__
+            errors.append(f"{one.key}: {why}")
+            if not dry_run:
+                one.later()
+            continue
         done += 1
+        if dry_run:
+            continue
+        shutil.rmtree(one.folder, ignore_errors=True)
+        await emit("forge.pages_looked", "forge-look", project_id=request.project_id, module="forge",
+                   payload={"change_request_id": str(request.id), "key": one.key,
+                            "pages": len(one.pages), "broken": broken, "taken": one.problem is None})
     if errors:
         raise LookError("Forge look: " + "; ".join(errors))
     return done

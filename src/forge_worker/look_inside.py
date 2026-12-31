@@ -23,6 +23,12 @@ from urllib.parse import urlsplit
 
 DAY = re.compile(r"(\d{4}-\d\d-\d\d)([T ][\d:.]+(?:Z|[+-]\d\d:?\d\d)?)?")
 OUTPUT_KEPT = 3000  # characters of a build's or server's last words
+# A stream that opens and says nothing. A real one would never end, and Chrome takes the picture once
+# the page has nothing left to load
+OPEN_STREAM = """window.EventSource=class{constructor(url){this.url=url;this.readyState=1;
+setTimeout(()=>{if(this.onopen)this.onopen(new Event("open"))},0)}
+addEventListener(kind,run){if(kind==="open")setTimeout(()=>run(new Event("open")),0)}
+removeEventListener(){}close(){this.readyState=2}};"""
 HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}
 
 
@@ -91,8 +97,6 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = handle_any
 
     def api(self, path: str):
-        if path in self.server.job["silent"]:  # a stream: 204 tells the page not to try again
-            return self.say(204, b"", [])
         found = answer_to(path, self.server.answers) if self.command in ("GET", "HEAD") else None
         if found is None:
             self.server.missing.add(f"{self.command} {path}")
@@ -113,10 +117,10 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             site.close()
         if (res.headers.get_content_type() or "") == "text/html":
-            # Signed in before any of the page's own code runs
+            # Signed in, and with streams that never end replaced, before any of the page's own code
             stored = "".join(f"localStorage.setItem({json.dumps(name)},{json.dumps(value)});"
                              for name, value in self.server.job["storage"].items())
-            body = re.sub(rb"(<head[^>]*>)", lambda m: m[1] + b"<script>" + stored.encode() + b"</script>",
+            body = re.sub(rb"(<head[^>]*>)", lambda m: m[1] + b"<script>" + (OPEN_STREAM + stored).encode() + b"</script>",
                           body, count=1)
         self.say(res.status, body, [(name, value) for name, value in res.getheaders()
                                     if name.lower() not in HOP_BY_HOP])
