@@ -108,6 +108,7 @@ class Facts:
     ci_unseen: str | None = None
     problems: list[Problem] = field(default_factory=list)
     down: list[str] = field(default_factory=list)  # hosted parts that are down
+    not_read: list[str] = field(default_factory=list)  # hosted parts that couldn't be read lately
     # In 30 days, in US dollars
     income_usd: float | None = None  # None: not known
     income_unseen: str | None = None  # why it isn't
@@ -184,19 +185,23 @@ def _quality(f: Facts) -> list[Check]:
         " and ".join(said) if said else "No critical or high problem is open in APEX",
         max(0.0, 5 - 2.5 * (len(critical) + len(f.down)) - len(high)), 5, fix,
         tuple([f"Down: {name}" for name in f.down[:SHOWN]]
-              + [f"{p.severity.capitalize()}: {p.text}" for p in (critical + high)[:SHOWN]]),
+              + [f"{p.severity.capitalize()}: {p.text}" for p in (critical + high)[:SHOWN]]
+              + [f"Not read lately, so it may be down: {name}" for name in f.not_read[:SHOWN]]),
         urgent=bool(critical or f.down))
     states = {PASSES: ("The checks on its main branch pass", 5),
               FAILS: ("The checks on its main branch fail", 0),
               NO_CHECKS: ("No checks run on its main branch", 0)}
     if f.ci not in states:
+        why = f.ci_unseen or {"pending": "they haven't all ended yet",
+                              "partial": "there are more of them than APEX reads"}.get(
+                                  f.ci, "GitHub doesn't say")
         return [problems, Check(
-            f"How its checks went isn't known: {f.ci_unseen or 'they have not all ended yet'}", None, 5,
+            f"How its checks went isn't known: {why}", None, 5,
             "look at its GitHub repo on the Integrations page: APEX doesn't know how its checks went")]
     said, got = states[f.ci]
     return [problems, Check(
         said, got, 5, "fix what makes the checks on its main branch fail" if f.ci == FAILS else
-        "have its tests run on GitHub for every pull request", urgent=f.ci == FAILS)]
+        "have its tests run on GitHub for every push to its main branch", urgent=f.ci == FAILS)]
 
 
 def _speed(f: Facts) -> list[Check]:
@@ -215,14 +220,15 @@ def _speed(f: Facts) -> list[Check]:
         return [Check(f"{plural(days, 'day')} since its first commit: too early to say", None, 10,
                       "put a first version live, however small", (first,))]
     # It can only take longer than this
-    return [Check(f"Not live yet, {plural(days, 'day')} after its first commit",
+    return [Check(f"Its stage isn't live yet, {plural(days, 'day')} after its first commit",
                   10 * _ramp(days, FAST_DAYS, SLOW_DAYS), 10,
                   "put a first version live, however small", (first,))]
 
 
 def _monetization(f: Facts) -> list[Check]:
     checks = []
-    if f.launched:  # before that nothing can have come in
+    # Before it is live no income is no news, but what did come in counts
+    if f.launched or (f.income_usd or 0) > 0:
         fix = "find out what somebody would pay for, and ask for it on the site"
         if f.income_usd is None:
             checks.append(Check(f"What it earns isn't known: {f.income_unseen or 'APEX reads no income for it'}",
@@ -478,6 +484,11 @@ Rules:
 - Use a line's name exactly as it is written there. At most 30 words a sentence.
 - Say only what the facts say. Give a number only if it is written there. No advice, no praise, no guesses."""
 
+# A number the facts don't have, written as a word
+_COUNTED = re.compile(
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|thirty|forty|fifty"
+    r"|sixty|seventy|eighty|ninety|hundreds?|thousands?|dozens?|half|third|quarter|once|twice|double\w*"
+    r"|triple\w*|several|many|few|most|all)\b", re.IGNORECASE)
 _WORD = r"[^\W_]+(?:['’][^\W_]+)*"
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 # What a sentence about what went well can't say, unless its facts say it
@@ -528,7 +539,7 @@ def _fits(sentence, about: list[Scored], others: list[Scored], banned: re.Patter
     if not set(_NUMBER.findall(text)) <= set(_NUMBER.findall(facts)):
         return ""
     known = {word.casefold() for word in re.findall(_WORD, facts)}
-    if any(word[0].casefold() not in known for word in banned.finditer(text)):
+    if any(word[0].casefold() not in known for of in (banned, _COUNTED) for word in of.finditer(text)):
         return ""
     return text if text[-1] in ".!" else f"{text}."
 

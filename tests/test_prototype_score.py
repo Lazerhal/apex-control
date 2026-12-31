@@ -14,6 +14,7 @@ from src.llm import GpuHeldError, ProviderError
 from src.prototype_rules import (
     BAD, GOOD, LINES, NEW_DAYS, Facts, Problem, basis, judge, prompt, read_words, value_of,
 )
+from src.reuse.patterns import PATTERNS
 from src.scheduler.jobs import JOBS
 from tests.conftest import INTERNAL_KEY
 
@@ -63,8 +64,8 @@ def test_a_build_that_did_well_on_everything():
 
 def test_a_build_that_did_badly_on_everything():
     card = judge(facts(patterns={}, gives=[], ci="failure", problems=[Problem("critical", "It crashes")] * 2,
-                       live_since=None, launched=False, started=ago(90), test_files=0, docs_score=0,
-                       services=[f"S{n}" for n in range(10)]))
+                       live_since=None, launched=False, income_usd=None, started=ago(90),
+                       test_files=0, docs_score=0, services=[f"S{n}" for n in range(10)]))
     assert set(values(card).values()) == {1}
     assert (card.score, card.result) == (10, "needs work")
     # What is broken comes first
@@ -110,10 +111,18 @@ def test_quality(more, value):
     assert line("quality", **more).value == value
 
 
+@pytest.mark.parametrize("ci, why", [
+    ("pending", "they haven't all ended yet"), ("partial", "there are more of them than APEX reads"),
+    ("unknown", "GitHub doesn't say"), (None, "GitHub doesn't say")])
+def test_checks_that_do_not_say(ci, why):
+    assert line("quality", ci=ci).reason.endswith(f"How its checks went isn't known: {why}")
+
+
 def test_quality_names_what_is_broken():
     one = line("quality", down=["web"], problems=[Problem("high", "Slow page"), Problem("critical", "It crashes")])
     assert one.reason.startswith("1 critical problem open and 1 high problem open and 1 hosted part down. ")
     assert one.evidence == ["Down: web", "Critical: It crashes", "High: Slow page"]
+    assert line("quality", not_read=["web"]).evidence == ["Not read lately, so it may be down: web"]
     assert "no GitHub repo is set for it" in line("quality", ci=None, ci_unseen="no GitHub repo is set for it").reason
 
 
@@ -135,7 +144,9 @@ def test_speed(more, value):
     ({"income_usd": None}, None),
     # Before it is live nothing can have come in, so only its way to be paid counts
     ({"launched": False, "income_usd": None}, 10),
-    ({"launched": False, "patterns": {}, "planned_income": ["Pro"]}, 6),
+    ({"launched": False, "income_usd": None, "patterns": {}, "planned_income": ["Pro"]}, 6),
+    ({"launched": False, "income_usd": 0.0}, 10),
+    ({"launched": False, "income_usd": 5.0, "cost_usd": 50.0}, 8),  # but what did come in counts
 ])
 def test_monetization(more, value):
     assert line("monetization", **more).value == value
@@ -241,6 +252,7 @@ def test_sentences_that_can_stand():
     "Speed and monetization are fine.",                   # one that holds it back
     "Leverage went fine.",
     "Speed was fine: live in 5 days.",                    # a number that isn't there
+    "Speed was fine: 10 days, five days early.",
     "Speed was not what you hoped.",
     "Quality is weak.",
     "Speed is fine, see https://example.com",
@@ -438,6 +450,14 @@ async def test_the_day_it_went_live(db, shop):
     assert (await kept(db, shop["id"]))["live"] == str(ago(4))
 
 
+async def test_nobody_saw_when_it_went_live(db, shop):
+    await score.save(model=Model(), now=NOW - timedelta(days=15))
+    await db.execute("update projects set stage = 'live'")
+    await score.save(model=Model(), now=NOW)  # the PC was off for two weeks
+    await score.save(model=Model(), now=NOW + timedelta(days=1))
+    assert (await kept(db, shop["id"]))["live"] is None
+
+
 async def test_live_from_the_first_look_is_not_a_date(db, shop):
     await db.execute("update projects set stage = 'live'")
     await score.save(model=Model(), now=NOW)
@@ -472,17 +492,46 @@ async def test_the_facts_come_from_what_apex_stores(client, db, shop):
     await db.execute("insert into known_issues (id, project_id, description, severity, type, fix_status) values "
                      "(gen_random_uuid(), $1, 'Slow', 'high', 'bug', 'open'), "
                      "(gen_random_uuid(), $1, 'Old', 'high', 'bug', 'resolved')", shp)
-    await db.execute("insert into service_reads (id, project_id, source, target, name, health, checked_at, facts) values "
-                     "(gen_random_uuid(), $1, 'railway', 't', 'web', 'bad', now(), '[]')", shp)
+    await db.execute("insert into service_reads (id, project_id, source, target, name, health, checked_at, ok_at, error, facts) "
+                     "values (gen_random_uuid(), $1, 'railway', 't', 'web', 'bad', $2, $2, null, '[]'), "
+                     # What a read that fails since leaves is no news
+                     "(gen_random_uuid(), $1, 'railway', 'u', 'worker', 'bad', $2, $3, 'No access', '[]'), "
+                     "(gen_random_uuid(), $1, 'ga4', 'v', 'site', 'bad', $2, $2, null, '[]')",
+                     shp, NOW, NOW - timedelta(days=20))
     await db.execute("insert into project_ext_saas (project_id, pricing_model) values ($1, $2)", shp,
-                     json.dumps([{"tier": "Pro", "price": 5}, {"x": 1}, "Team", 3]))
+                     json.dumps([{"name": "Free", "price_usd": 0}, {"name": "Try", "billing_period": "free"},
+                                 {"name": "Pro", "price_usd": 5, "billing_period": "monthly"}, {"x": 1}, "Team", 3]))
+    await db.execute("update project_ext_saas set affiliate_setup = $1",
+                     json.dumps([{"network": "Amazon Associates", "tag": "x-20", "status": "planned"}]))
     await score.save(model=Model(), now=NOW)
     got = next(b for b in (await cards()).builds if b.project.key == "SHP").facts
     assert got.patterns == {"auth": ("Sign-in and sessions", ["APX"]), "billing": ("Billing and subscriptions", [])}
     assert (got.gives, got.uses, got.ci, got.ci_unseen) == (["Quote form"], ["Bot"], "success", None)
     assert got.problems == [Problem("critical", "It crashes"), Problem("high", "Slow")]
-    assert (got.down, got.planned_income, got.docs_score) == (["web"], ["Pro", "Team"], 60)
+    assert (got.down, got.planned_income, got.docs_score) == (
+        ["web"], ["Pro", "Team", "Amazon Associates"], 60)
+    assert got.not_read == ["worker"]
     assert (got.cost_usd, got.services, got.income_usd, got.income_unseen) == (None, None, None, None)
+
+
+async def test_a_part_is_shared_once_and_only_with_another_project(client, db, shop):
+    for key, stage in (("APX", "live"), ("OLD", "parked")):
+        await client.post("/api/projects", json={"name": key, "type": "saas", "key": key, "stage": stage})
+    ids = {row["key"]: row["id"] for row in await db.fetch("select key, id from projects")}
+    shp, apx = ids["SHP"], ids["APX"]
+    await db.execute("update projects set metadata = $1 where key <> 'OLD'", json.dumps(
+        {"reuse": {"commit": "a" * 40, "found": {"auth": {"places": ["src/auth.py"], "more": 0}}}}))
+    by_slug = {pattern.slug: pattern.id for pattern in PATTERNS}
+    for entry, name, users in (
+            (by_slug["auth"], "Login", [shp, apx]),   # renamed, and found in both already
+            (by_slug["billing"], "Billing", [shp]),   # nobody else has it
+            (uuid.uuid4(), "Gone", [shp, uuid.uuid4()]), (uuid.uuid4(), "Card list", [shp, apx])):
+        await db.execute("insert into reusable_assets (id, name, type, description, used_by_projects) "
+                         "values ($1, $2, 'code', 'x', $3)", entry, name, users)
+    await score.save(model=Model(), now=NOW)
+    build = next(b for b in (await cards()).builds if b.project.key == "SHP")
+    assert build.facts.uses == ["Card list"]
+    assert build.card.line("leverage").reason.startswith("It shares 2 known parts")
 
 
 async def test_what_nothing_is_recorded_of_is_not_known(db, shop):
@@ -576,7 +625,7 @@ async def test_the_model_is_asked_once_for_a_result(db, scored):
     model = Model(answer(SPEED))
     await score.save(model=model, now=NOW)
     await score.save(model=model, now=NOW)
-    assert len(model.asked) == 1 and "Speed: Not live yet, 30 days" in model.asked[0]
+    assert len(model.asked) == 1 and "Speed: Its stage isn't live yet, 30 days" in model.asked[0]
     [build] = (await cards()).builds
     assert build.words == {GOOD: SPEED}
     assert any(SPEED in line for line in score.lines_of(build, build.words))

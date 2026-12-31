@@ -35,7 +35,7 @@ from sqlalchemy import cast, func, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.routers.integrations import github_status
+from src.api.routers.integrations import feed_from_row, github_status
 from src.config import get_settings
 from src.db.models import (
     DocSyncState, IncomeRecord, IncomeSource, KnownIssue, Project, ProjectExtContentEngine,
@@ -53,6 +53,7 @@ from src.prototype_rules import (
 )
 from src.prototype_rules import SYSTEM as WORDING
 from src.reuse import check as reuse
+from src.reuse.patterns import BY_ID as PATTERN_ENTRIES
 from src.reuse.patterns import PATTERNS
 from src.scribe import doc_memory
 from src.scribe.context_pack import (
@@ -75,6 +76,9 @@ TITLE_CHARS = 120
 GPU_WAIT_SECONDS = 60
 ANSWER_TOKENS = 300
 MAX_TRIES = 3  # answers about one result that can't be used, before it stays without words
+# A project seen before it was live, and live at most this long after, went live that day. After a longer
+# gap (the PC was off) nobody saw when
+LIVE_GAP = timedelta(days=2)
 PER_ROUND = 5  # builds the model is asked about in one run
 
 
@@ -224,8 +228,8 @@ def _remember(seen: Look, today: date):
             memory.code, memory.tests, memory.looked = seen.code, seen.tests, today
         if not launched(project):
             memory.waiting = today
-        elif memory.live is None and memory.waiting is not None:
-            # Only when APEX saw it before that: else it may have been live for months
+        elif memory.live is None and memory.waiting and today - memory.waiting <= LIVE_GAP:
+            # Only when APEX saw it just before that: else it may have been live for months
             memory.live = today
     return change
 
@@ -318,13 +322,20 @@ def _money(ledger: ProjectLedger | None) -> dict:
             "services": services if services else None}
 
 
-def _texts(value) -> list[str]:
-    """What a list in the documents says: plain texts, or rows with a name."""
+def _is_free(row: dict) -> bool:
+    """A plan nobody pays for, by the schema's pricing-tier (src/scribe/APEX_MARKDOWN_SCHEMA.md)."""
+    price = row.get("price_usd")
+    return row.get("billing_period") == "free" or (isinstance(price, (int, float)) and price == 0)
+
+
+def _ways_to_earn(value) -> list[str]:
+    """What a list in the documents says: plain texts, or rows that go by a name."""
     said = []
     for item in value if isinstance(value, list) else ():
         if isinstance(item, dict):
-            item = next((item[name] for name in ("name", "tier", "plan", "source", "program")
-                         if isinstance(item.get(name), str)), None)
+            item = None if _is_free(item) else next(
+                (item[name] for name in ("name", "source", "network", "tier", "plan")
+                 if isinstance(item.get(name), str)), None)
         if isinstance(item, str) and item.strip():
             said.append(one_line(item, 80))
     return said
@@ -337,7 +348,7 @@ async def _planned_income(db: AsyncSession, ids: list) -> dict[uuid.UUID, list[s
                    ProjectExtSaas.pricing_model, ProjectExtSaas.affiliate_setup):
         for project_id, value in await db.execute(
                 select(column.class_.project_id, column).where(column.class_.project_id.in_(ids))):
-            found[project_id] += _texts(value)
+            found[project_id] += _ways_to_earn(value)
     return found
 
 
@@ -391,23 +402,32 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
     problems, patterns = await _problems(db, ids), _patterns(everyone)
     scored = set(await db.scalars(select(DocSyncState.project_id).where(
         DocSyncState.project_id.in_(ids), DocSyncState.last_sync_check.is_not(None))))
-    down = defaultdict(list)
+    down, not_read = defaultdict(list), defaultdict(list)
     for row in await db.scalars(select(ServiceRead).where(
-            ServiceRead.project_id.in_(ids), ServiceRead.source.in_(HOSTS), ServiceRead.health == "bad")
+            ServiceRead.project_id.in_(ids), ServiceRead.source.in_(HOSTS))
             .order_by(ServiceRead.source, ServiceRead.target)):
-        down[row.project_id].append(one_line(row.name or row.source, 60))
+        # A read that failed keeps what the last good one said, however long ago that was
+        if feed_from_row(row, now).state != "ok":
+            not_read[row.project_id].append(one_line(row.name or row.source, 60))
+        elif row.health == "bad":
+            down[row.project_id].append(one_line(row.name or row.source, 60))
     gives, uses = defaultdict(list), defaultdict(list)
     for asset in await db.scalars(select(ReusableAsset).order_by(ReusableAsset.name)):
         if str(asset.id) not in gone.get(asset.source_project_id, ()):
             gives[asset.source_project_id].append(one_line(asset.name, 80))
-        for project_id in asset.used_by_projects or ():
-            if project_id != asset.source_project_id:
+        # Those that have it: only a part that another live project has too is shared
+        having = {asset.source_project_id, *(asset.used_by_projects or ())} & patterns.keys()
+        pattern = PATTERN_ENTRIES.get(asset.id)
+        for project_id in having - {asset.source_project_id} if len(having) > 1 else ():
+            _, elsewhere = (patterns[project_id] or {}).get(pattern.slug, ("", [])) if pattern else ("", [])
+            if not elsewhere:  # else it was found in the code already, whatever the entry is called now
                 uses[project_id].append(one_line(asset.name, 80))
     return {project.id: Facts(
         type=project.type, today=today, started=memory.first, launched=launched(project),
         live_since=memory.live, code_unseen=memory.refused, code_files=memory.code, test_files=memory.tests,
         patterns=patterns[project.id], uses=uses[project.id], gives=gives[project.id],
         **_checks(project, repos.get(project.id), now), problems=problems[project.id], down=down[project.id],
+        not_read=not_read[project.id],
         **income[project.id], **_money(ledgers.get(project.id)), planned_income=planned[project.id],
         docs_score=(project.completeness_score or 0) if project.id in scored else None,
         docs_behind=sorted(doc_memory.behind(doc_memory.of(project), project.stage)),
