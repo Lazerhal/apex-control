@@ -544,6 +544,10 @@ def test_what_a_change_may_hold():
     assert change_problem(diff("fine") + f"\n {token}\n-{token}", KEY) is None
     assert change_problem(diff(*["x"] * 300, removed=300), KEY) is None
     assert "601 lines" in change_problem(diff(*["x"] * 300, removed=301), KEY)
+    assert "Grok's login" in change_problem(diff(f"see {KEY[5:31]}"), KEY)  # a piece from anywhere in it
+    assert "over 300,000 characters" in change_problem(diff("x" * 300_000), KEY)
+    named = f"diff --git a/docs/{token}.md b/docs/{token}.md\nnew file mode 100644\n@@ -0,0 +1 @@\n+hi"
+    assert "key or token" in change_problem(named, KEY)
     for mode in ("new file mode 120000", "new file mode 160000", "new file mode 100755", "new mode 100755"):
         assert "add a link" in change_problem(f"diff --git a/docs/x.md b/docs/x.md\n{mode}\n", KEY)
     assert change_problem("diff --git a/docs/x.md b/docs/x.md\nnew file mode 100644\n@@ -0,0 +1 @@\n+hi", KEY) is None

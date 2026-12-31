@@ -65,6 +65,7 @@ RENEW_SECONDS = 45  # how long Grok gets to renew its login before a job
 MIN_RUN_SECONDS = 10 * 60  # a login that ends sooner than this is not started on
 LOGIN_SPARE_SECONDS = 60
 MAX_CHANGED_LINES = 600  # added and removed: a larger change is not a small job
+MAX_DIFF = 300_000  # characters, for a few very long lines
 
 # What it may change: Forge Lite's files (docs, and the API's simplest routes with their tests) and
 # a few more that hold no safety rule and that the PR's checks test. Named one by one, for the
@@ -86,18 +87,22 @@ def holds(text: str, key: str, piece: int = 24) -> bool:
     """Whether text has the login's key in it, or a longer piece of it: also cut short, spread over
     lines or with Markdown in between, all of which publishing would put together again."""
     plain, key = (re.sub(r"[^A-Za-z0-9]", "", part) for part in (text, key))
-    return any(key[at:at + piece] in plain for at in range(0, max(len(key) - piece, 0) + 1, 8)) if key else False
+    return any(key[at:at + piece] in plain for at in range(max(len(key) - piece, 0) + 1)) if key else False
 
 
 def change_problem(diff: str, key: str) -> str | None:
     """Why this staged diff may not be published, or None: Grok's login or another credential in
     what it adds, or too large a change. Never quotes the diff."""
+    if len(diff) > MAX_DIFF:
+        return (f"the change's diff is over {MAX_DIFF:,} characters; nothing was committed or pushed. Queue a "
+                "smaller request, or this one for Claude")
     if holds(diff, key):
         return "the changes hold Grok's login; nothing was committed or pushed. Sign Grok out and in again"
     added, changed, in_hunk = [], 0, False
     for line in diff.split("\n"):
         if line.startswith("diff --git "):
             in_hunk = False
+            added.append(line)  # a file's name is published too
         elif line.startswith("@@"):
             in_hunk = True
         elif not in_hunk and re.fullmatch(r"new (file )?mode (?!100644).*", line):
