@@ -7,6 +7,7 @@ alone.
 """
 import logging
 import re
+import time
 
 from src import llm
 from src.config import get_settings
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 TASK = "oracle.reuse_wording"   # in model_runs
 MODEL = "local"
 MAX_CHARS = 320
+SECONDS = 10 * 60               # no other suggestion is worded after this, or the job runs out of time
 GPU_WAIT = 60                   # seconds for its turn: the plain facts do without it
 ITS_WORDS = "(The local model's words.)"
 NUMBER_WORDS = re.compile(r"\b(?:two|three|four|five|six|seven|eight|nine|ten|dozens?|twice|half)\b", re.I)
@@ -34,10 +36,11 @@ says."""
 
 
 class Writer:
-    """Asks the model for one suggestion at a time. Once it gives no answer it isn't asked again."""
+    """Asks the model for one suggestion at a time. Once it gives no answer, or has taken SECONDS, it
+    isn't asked again."""
 
     def __init__(self, model):
-        self.model, self.down = model, False
+        self.model, self.down, self.until = model, False, time.monotonic() + SECONDS
 
     @classmethod
     def local(cls) -> "Writer":
@@ -45,7 +48,7 @@ class Writer:
                                    gpu_stop_on_hold=True))
 
     async def sentence(self, candidate: Candidate, facts: Facts) -> str | None:
-        if self.down:
+        if self.down or time.monotonic() > self.until:
             return None
         said = candidate.text(facts)
         material = [said.title, said.why, *said.evidence]

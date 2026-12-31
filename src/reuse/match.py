@@ -37,9 +37,11 @@ SOLID = 3                   # quality in the registry; what Hunter rated lower i
 # preview prints every score it went by, so they can be set by those
 CLOSE = 0.55                # a short item and an entry's description
 CLEARLY = 0.03              # ... and this much closer than to any other entry
+ALSO_READ = CLOSE - CLEARLY # so an entry that is almost as close is seen too
 FIX_CLOSE = 0.75            # two items that say the same
 SHARED_WORDS, SHARED_PART = 3, 0.5   # without it: words in both titles, and of all in either
 
+WEB = re.compile(r"https?://\S+$")
 SMALL, MEDIUM = 300, 1500   # lines
 EFFORTS = ("small", "medium", "large")
 EFFORT_WORDS = {"small": "a few hours", "medium": "about a day", "large": "a few days"}
@@ -220,7 +222,8 @@ class Candidate:
 
     def _work(self, target: str) -> str:
         if self.size is None:
-            return "Work: not known, how large it is can't be read on this PC"
+            return "Work: not known, " + ("APEX doesn't have the change itself" if self.solved
+                                          else "how large it is can't be read on this PC")
         what = f"about {_about(self.size.lines)} lines"
         if self.size.language and not self.solved:
             what += f" of {self.size.language}"
@@ -231,8 +234,11 @@ class Candidate:
 
     def _start(self, target: str, source: str) -> str:
         how = "as an example to go by" if self.other_language else "and take what fits"
-        return (f"Open {self.path} in {source} {how}. When {target} has it, name {target} under "
-                "\"used by\" of the entry on the Reuse page, and this goes away.")
+        return (f"Open {self._path_in(source)} {how}. When {target} has it, name {target} under "
+                "\"used by\" of the entry on the Reuse page, so that it isn't suggested again.")
+
+    def _path_in(self, source: str) -> str:
+        return self.path if WEB.match(self.path) else f"{self.path} in {source}"
 
     def _first(self) -> str:
         return f"\"{self.matched[0].need.title}\""
@@ -255,7 +261,7 @@ class Candidate:
         return (f"{source}'s {self.asset.name} may be better than {target}'s",
                 f"{target} has its own, with {_count(len(self.matched), 'open problem')} about it, such as "
                 f"{self._first()}. {source} has one too, and no open problem about it.",
-                f"Before fixing it in {target}, compare it with {self.path} in {source}, and take over "
+                f"Before fixing it in {target}, compare it with {self._path_in(source)}, and take over "
                 "what is done better there.", "One good version, not two to keep right")
 
     def _implied(self, facts: Facts, source: str, target: str):
@@ -285,9 +291,10 @@ def _named(asset: ReusableAsset, text: str) -> bool:
 
 
 def telling(text: str) -> frozenset[str]:
-    """The words of a title that say what it is about, without their endings."""
-    return frozenset(re.sub(r"(?<=\w{4})(?:ing|ed|es|s)$", "", word) for word in spaced(text).split()
-                     if word not in GENERIC and len(word) > 1)
+    """The words of a title that say what it is about, without their endings: "templates", "template"
+    and "templating" are the same."""
+    return frozenset(re.sub(r"(?<=\w{4})e$", "", re.sub(r"(?<=\w{4})(?:ing|ed|es|s)$", "", word))
+                     for word in spaced(text).split() if word not in GENERIC and len(word) > 1)
 
 
 def about(facts: Facts) -> dict[tuple[uuid.UUID, uuid.UUID], list[Matched]]:
@@ -299,7 +306,8 @@ def about(facts: Facts) -> dict[tuple[uuid.UUID, uuid.UUID], list[Matched]]:
             scores[tuple(key)][asset_id] = score
     for need in facts.needs:
         close = sorted(scores.get(need.key, {}).items(), key=lambda item: -item[1])
-        clearly = close and (len(close) == 1 or close[0][1] - close[1][1] >= CLEARLY)
+        clearly = close and close[0][1] >= CLOSE and (
+            len(close) == 1 or close[0][1] - close[1][1] >= CLEARLY)
         for asset in facts.assets:
             pattern = facts.patterns.get(asset.id)
             if asks_for(pattern, need.title) if pattern else _named(asset, need.title):
@@ -337,7 +345,7 @@ def _source(facts: Facts, asset: ReusableAsset, target: Project, matched) -> tup
     source = facts.projects.get(asset.source_project_id)
     if source is not None and source.id == target.id:
         return None  # the good one is its own
-    if source is not None and inside(asset.repo_path) \
+    if source is not None and (inside(asset.repo_path) or WEB.match(asset.repo_path or "")) \
             and facts.memories[source.id].missing.get(str(asset.id)) != asset.repo_path:
         return source, asset.repo_path
     if (pattern := facts.patterns.get(asset.id)) is None:

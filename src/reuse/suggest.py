@@ -47,11 +47,11 @@ from src.findings_ingest.store import save as save_findings
 from src.llm import EMBEDDING_MODELS
 from src.reuse.check import inside, memory_of, own_file
 from src.reuse.match import (
-    CLOSE, FIX_CLOSE, Candidate, Closeness, Facts, Need, Size, Solved, candidates, name_of,
+    ALSO_READ, FIX_CLOSE, Candidate, Closeness, Facts, Need, Size, Solved, candidates, name_of,
 )
 from src.reuse.patterns import BY_ID
 from src.reuse.wording import Writer
-from src.scribe.context_pack import CODE, Blob, PackRefused, head, tree, under
+from src.scribe.context_pack import CODE, GENERATED, Blob, PackRefused, head, tree, under
 from src.scribe.diff_summary import summaries
 from src.scribe.handoff import GitFailed, one_line
 from src.semantic.index import SemanticError, index_state
@@ -67,7 +67,7 @@ MAX_OPEN, MAX_EACH = 5, 2               # that wait for an answer, in all and fo
 UNDECIDED = (None, "new", "reviewed")   # Hunter hasn't said what he does with it
 CLOSED = ("rejected", "done")
 WITHDRAWN = "Withdrawn by Oracle"       # how the signal on one it closed itself starts
-NO_LONGER_SO = "What it went by was no longer so"
+OVER = "what it went by is no longer so"
 BY_MEANING = "(found by meaning)"       # how the signal of one that hangs on semantic search ends
 FINISHED_SINCE = timedelta(days=365)
 TITLE_CHARS = 120
@@ -75,7 +75,11 @@ TITLE_CHARS = 120
 FINDING_SOURCES = (None, "sentry", "plausible", "posthog")
 PROBLEM_FINDINGS = ("bug-fix", "ux-improvement", "performance", "security")
 NEEDS_COMPARED = 200                    # with everything that was finished, by meaning
+FIXES_READ = 10                         # the closest for each
 BYTES_A_LINE = 40
+# What someone has to read to take a thing over, beside code: not pictures, data or lock files
+TEXT = frozenset(("sh", "ps1", "sql", "yml", "yaml", "toml", "json", "md", "txt", "css", "scss", "html",
+                  "service", "timer", "conf", "j2", "dockerfile"))
 
 
 # ── The facts ─────────────────────────────────────────────────────
@@ -161,19 +165,18 @@ async def _closeness(db: AsyncSession, assets: list[ReusableAsset], needs: list[
         kinds = ["task", "issue", "risk", "finding"]
         # An item found may have changed or been closed since it was indexed: only what was read
         # just now counts
-        open_now = {(need.kind, need.id) for need in needs}
+        open_now = [need.id for need in needs]
         for asset in assets:
-            for hit in await similar_items(db, model, "asset", asset.id, kinds=kinds, limit=50,
-                                           min_score=CLOSE):
-                if (hit.kind, hit.item_id) in open_now:
-                    close.to_asset[asset.id, hit.kind, hit.item_id] = hit.score
-        done = {(one.kind, one.id) for one in finished}
+            for hit in await similar_items(db, model, "asset", asset.id, kinds=kinds, item_ids=open_now,
+                                           limit=len(open_now), min_score=ALSO_READ):
+                close.to_asset[asset.id, hit.kind, hit.item_id] = hit.score
+        done = [one.id for one in finished if one.kind in kinds]
         problems = sorted((n for n in needs if n.problem), key=lambda n: (-n.weight, str(n.id)))
         for need in problems[:NEEDS_COMPARED]:
-            for hit in await similar_items(db, model, need.kind, need.id, kinds=kinds, limit=20,
-                                           not_project_id=need.project_id, min_score=FIX_CLOSE):
-                if (hit.kind, hit.item_id) in done:
-                    close.to_problem[need.kind, need.id, hit.kind, hit.item_id] = hit.score
+            for hit in await similar_items(db, model, need.kind, need.id, kinds=kinds, item_ids=done,
+                                           limit=FIXES_READ, not_project_id=need.project_id,
+                                           min_score=FIX_CLOSE):
+                close.to_problem[need.kind, need.id, hit.kind, hit.item_id] = hit.score
         return close
     except SemanticError as e:
         logger.info("Reuse suggestions go by words alone: %s", e)
@@ -206,13 +209,20 @@ class Checkouts:
         """Of a file or a folder of the project."""
         if (place := inside(path)) is None:
             return None
-        files = [blob for blob in await self.files(project) if under(blob.path, (place,))]
+        files = [blob for blob in await self.files(project)
+                 if under(blob.path, (place,)) and _to_read(blob.path)]
         if not files:
             return None
         return Size(len(files), max(1, sum(blob.size for blob in files) // BYTES_A_LINE), language(files))
 
     async def language(self, project: Project) -> str | None:
         return language(await self.files(project))
+
+
+def _to_read(path: str) -> bool:
+    name = path.rpartition("/")[2].lower()
+    return ("." not in name or name.rpartition(".")[2] in CODE | TEXT) \
+        and name != "package-lock.json" and not GENERATED.search(name)
 
 
 LANGUAGES = {"Python": ("py",), "JavaScript or TypeScript": (
@@ -265,9 +275,14 @@ class Choice:
     returned: list[Recommendation] = field(default_factory=list)  # withdrawn once, and chosen again
 
 
+def _mark(at: datetime) -> str:
+    return f"{WITHDRAWN} on {at.astimezone(timezone.utc):%Y-%m-%d at %H:%M:%S} UTC: {OVER}"
+
+
 def _withdrawn(finding: Recommendation) -> bool:
-    return finding.status == "done" and any(
-        isinstance(s, str) and s.startswith(WITHDRAWN) for s in finding.supporting_signals or [])
+    """Closed by Oracle, and not marked by Hunter since: that would have changed reviewed_at."""
+    return finding.status == "done" and finding.reviewed_at is not None \
+        and _mark(finding.reviewed_at) in (finding.supporting_signals or [])
 
 
 def _by_meaning(finding: Recommendation) -> bool:
@@ -347,15 +362,14 @@ def words_kept(finding: Recommendation | None, plain: str) -> str | None:
 
 def _end(finding: Recommendation, now: datetime) -> None:
     """What it went by is gone: the project has one now, or what asked for it is closed."""
+    signals = [s for s in finding.supporting_signals or []
+               if not (isinstance(s, str) and s.startswith((WITHDRAWN, OVER.capitalize())))]
     if finding.status in UNDECIDED:
         finding.status, finding.reviewed_at = "done", now
-        mark = f"{WITHDRAWN} on {now:%Y-%m-%d}: what it went by is no longer so"
+        finding.supporting_signals = [_mark(now), *signals]
     else:  # Hunter decided to do it, so when it is done is his to say
-        mark = f"{NO_LONGER_SO} on {now:%Y-%m-%d}"
         finding.severity = "low"
-    if not any(isinstance(s, str) and s.startswith((WITHDRAWN, NO_LONGER_SO))
-               for s in finding.supporting_signals or []):
-        finding.supporting_signals = [mark, *(finding.supporting_signals or [])]
+        finding.supporting_signals = [OVER.capitalize(), *signals]
 
 
 @dataclass
@@ -416,12 +430,14 @@ def lines_of(candidate: Candidate, facts: Facts) -> list[str]:
 
 
 async def _main(key: str | None, save: bool) -> int:
+    async with AsyncSessionLocal() as db:
+        keys = set(await db.scalars(select(Project.key).where(Project.deleted_at.is_(None))))
+    if key and key.upper() not in keys:  # before anything is saved
+        print(f"There is no project {key.upper()[:20]}")
+        return 1
     result = await suggest(save, Writer.local() if save else None)
     facts, choice = result.facts, result.choice
     wanted = {p.id for p in facts.projects.values() if key is None or p.key == key.upper()}
-    if not wanted:
-        print(f"There is no project {key.upper()[:20]}" if key else "There are no projects")
-        return 1
 
     def ours(found: list[Candidate]) -> list[Candidate]:
         return [c for c in found if c.target_id in wanted]

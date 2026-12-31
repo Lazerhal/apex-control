@@ -12,7 +12,7 @@ from src import llm
 from src.config import get_settings
 from src.reuse import suggest
 from src.reuse.check import Found, Memory, check_all
-from src.reuse.match import Candidate, Size, telling
+from src.reuse.match import Candidate, Closeness, Size, telling
 from src.reuse.patterns import PATTERNS, asks_for
 from src.reuse.suggest import MAX_EACH, MAX_OPEN, WITHDRAWN
 from src.reuse.wording import ITS_WORDS, Writer
@@ -196,6 +196,19 @@ async def test_what_hunter_put_in_the_registry_himself(client, db):
     assert await titles() == ["GGD could use APX's Offsite backup script"]
 
 
+async def test_an_entry_with_a_web_address(client, db):
+    apx = await project(client, db, "APX")
+    ggd = await project(client, db, "GGD")
+    await entry(db, "Offsite backup script", apx, "https://gist.example/1", tags=["backup", "restore"])
+    await task(db, ggd, "Test the restore of a backup")
+    result = await suggest.suggest(now=NOW)
+    said = result.choice.chosen[0].text(result.facts)
+    assert said.evidence[0] == "Where it lives: APX, https://gist.example/1"
+    assert said.action.startswith("Open https://gist.example/1 and take what fits.")
+    await db.execute("update reusable_assets set source_project_id = null")
+    assert await titles() == []
+
+
 async def test_a_problem_another_project_solved(client, db):
     apx = await project(client, db, "APX")
     dcl = await project(client, db, "DCL")
@@ -245,10 +258,12 @@ async def test_only_findings_about_the_project_itself_count(client, db, two):
 async def test_how_much_work_comes_from_the_checkouts(client, db, two, tmp_path):
     apx, ggd = two
     home, other = Repo(tmp_path / "home"), Repo(tmp_path / "other")
-    home.commit({"src/auth.py": "x = 1  # sign in\n" * 400, "tests/test_auth.py": "y = 2\n" * 9000})
+    home.commit({"src/auth/jwt.py": "x = 1  # sign in\n" * 400, "tests/test_auth.py": "y = 2\n" * 9000,
+                 "src/auth/shot.png": "x" * 90_000, "src/auth/package-lock.json": "{}" * 90_000})
     other.commit({"app/index.ts": "export const a = 1;\n" * 50, "app/tool.py": "a = 1\n"})
     for key, repo in (("APX", home), ("GGD", other)):
         await db.execute("update projects set local_path = $1 where key = $2", str(repo.folder), key)
+    await db.execute("update reusable_assets set repo_path = 'src/auth'")
     result = await suggest.suggest(now=NOW)
     (candidate,) = result.choice.chosen
     # 6,800 bytes, so about 170 lines: a few hours, but in the other project's language
@@ -327,6 +342,19 @@ async def test_one_that_is_no_longer_so_is_withdrawn_and_can_come_back(client, d
     (back,) = await shown(client)
     assert back["id"] == str(row["id"]) and back["status"] == "new" and back["reviewed_at"] is None
     assert not any(s.startswith(WITHDRAWN) for s in back["supporting_signals"])
+
+
+async def test_done_by_hunter_after_he_opened_a_withdrawn_one_is_for_good(client, db, two):
+    await titles(save=True)
+    await db.execute("update tasks set status = 'done'")
+    await titles(save=True)
+    (row,) = (await client.get("/api/findings?include_closed=true")).json()
+    for status in ("new", "accepted", "done"):
+        await mark(client, row, status)
+    await db.execute("update tasks set status = 'open'")
+    result = await suggest.suggest(save=True, now=NOW)
+    assert result.choice.chosen == [] and len(result.choice.answered) == 1
+    assert await shown(client) == []
 
 
 async def test_one_hunter_took_on_stays_his(client, db, two):
@@ -436,6 +464,30 @@ async def test_close_to_two_entries_is_close_to_none(client, db, two, embedder):
     assert await titles() == []
 
 
+async def test_almost_as_close_to_another_entry_counts_against_it(client, db, two, monkeypatch):
+    """Also when that other one is just not close enough itself."""
+    apx, ggd = two
+    other = await entry(db, "Billing", apx, "src/billing.py", "billing")
+    await db.execute("update tasks set title = 'Members area'")
+    need = await db.fetchval("select id from tasks")
+    for second, count in ((0.549, 0), (0.525, 1)):
+        async def closeness(db, assets, needs, finished, second=second):
+            return Closeness(to_asset={(SLUGS["auth"].id, "task", need): 0.56, (other, "task", need): second})
+        monkeypatch.setattr(suggest, "_closeness", closeness)
+        assert len(await titles()) == count
+    assert ggd
+
+
+async def test_closed_items_do_not_crowd_out_the_open_one(client, db, two, embedder):
+    _, ggd = two
+    await db.execute("update tasks set title = 'Members sessions list'")
+    await db.execute("update reusable_assets set name = 'Members sessions', description = 'Members'")
+    for _ in range(60):
+        await task(db, ggd, "Members sessions", status="done", completed_at=NOW)
+    await update_index(embedder)
+    assert await titles() == ["GGD could use APX's Members sessions"]
+
+
 async def test_a_problem_solved_in_other_words(client, db, embedder):
     apx, dcl = await project(client, db, "APX"), await project(client, db, "DCL")
     await issue(db, dcl, "Paper jams printer")
@@ -507,6 +559,13 @@ async def test_a_model_that_is_down_is_asked_once(client, db):
     assert result.counts["made"] == 2 and len(model.questions) == 1
 
 
+async def test_no_wording_after_its_time(client, db, two):
+    writer = Writer(model := Model())
+    writer.until = 0
+    result = await suggest.suggest(save=True, writer=writer, now=NOW)
+    assert result.counts["made"] == 1 and model.questions == []
+
+
 def test_only_the_model_on_this_pc_is_asked():
     writer = Writer.local()
     assert writer.model.spec.on_this_pc and writer.model.gpu_stop_on_hold
@@ -517,7 +576,12 @@ def test_only_the_model_on_this_pc_is_asked():
 @pytest.mark.parametrize("slug, title, about", [
     ("auth", "Add a login page", True), ("auth", "SignIn button is broken", True),
     ("auth", "Author pages", False), ("auth", "Restart the Claude session", False),
+    ("auth", "Enable 2FA for admins", True), ("auth", "Logging in fails on Safari", True),
+    ("auth", "Add logging in the worker", False), ("logging", "Add logging in the worker", True),
+    ("logging", "Logging in fails on Safari", False), ("logging", "Logging in", False),
     ("billing", "Checkout fails", True), ("billing", "Check the outline", False),
+    ("billing", "Check out the new layout", False), ("billing", "CheckOut page is slow", True),
+    ("billing", "GitHub checkout step fails in CI", False),
     ("prompts", "Prompt the user for a name", False), ("prompts", "Tune the system prompt", True),
     ("logging", "Keep keys out of the log", False), ("logging", "API keys in the logs", True),
     ("logging", "Change log page", False), ("components", "Component library", False),
@@ -532,6 +596,8 @@ def test_every_pattern_can_be_asked_for():
 
 def test_telling_words():
     assert telling("Fix the failing uploads on /photos") == telling("Uploading a photo fails") == {"upload", "photo"}
+    assert telling("Invoices need templates") >= telling("Invoice template")
+    assert telling("Caching images") == telling("Image cache")
 
 
 async def test_the_job(client, db, two, monkeypatch):
@@ -550,7 +616,8 @@ async def test_by_hand(client, db, two, capsys, monkeypatch):
     assert "Semantic search is not set up or off" in out and "Nothing was saved." in out
     assert await suggest._main("APX", False) == 0
     assert "Nothing to suggest." in capsys.readouterr().out
-    assert await suggest._main("ZZZ", False) == 1
+    assert await suggest._main("ZZZ", True) == 1
+    assert await shown(client) == []  # nothing was saved for a key that isn't there
     assert await suggest._main(None, True) == 0
     assert "1 made, 0 updated, 0 over. 1 in the local model's words." in capsys.readouterr().out
     await mark(client, (await shown(client))[0], "rejected")

@@ -151,7 +151,7 @@ project has that would help another, and suggests it on the Reuse page. Plain ru
 | A pattern the project doesn't have | The hourly check found none on its main branch, and open tasks, known issues, risks or findings of its own are about it |
 | Another project's version | Its own has open problems (one high, or several), and the other's has none |
 | Logging that keeps secrets out, or analytics | It has none, and it signs people in or takes payments, or is live at its own address |
-| An entry you added yourself | What is open in the project is about it: two of its tags or its whole name in one title, so tags are worth filling in |
+| An entry you added yourself | What is open in the project is about it: two of its tags or its whole name in one title, so tags are worth filling in. The entry has to say which project it comes from, and where it is |
 | How another project solved it | An open problem reads like something another project finished in the last year |
 
 Each one says where the thing lives, what in the project it goes by, and about how much work it is: by

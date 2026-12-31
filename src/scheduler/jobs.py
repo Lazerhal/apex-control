@@ -290,7 +290,8 @@ JOBS = (
                     "puts them in words. It only suggests: no project is changed.",
         # Once a day, so that dismissing one doesn't bring the next within the hour
         trigger=lambda tz: CronTrigger(hour=6, minute=40, timezone=tz),
-        # The rules take seconds, and five answers of the local model a few minutes at most each
+        # The rules take seconds. The model is asked for 10 minutes at most (wording.py), and an answer
+        # that was begun by then takes 4 more at most
         run=reuse_suggestions, timeout_seconds=30 * 60, module="oracle", quiet=True),
     JobSpec(
         id="ledger-income", name="Income",

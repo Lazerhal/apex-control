@@ -51,7 +51,8 @@ PATTERNS = (
     Pattern(
         slug="auth", name="Sign-in and sessions", type="code", tags=("auth", "login", "security"),
         asks=r"auth|authentication|log ?ins?|sign ?ins?|sign ?ups?|o ?auth|password resets?|jwt"
-             r"|(?:session|login) cookies?|(?:two|2) factor|2fa",
+             r"|(?:session|login) cookies?|(?:two|2) factor|2 ?fa|(?:logging|logged|signing|signed) (?:in|out)"
+             r"(?! (?:the|a|an|each|every|all|our|its) )",
         description="Signing in, tokens or cookies that keep someone signed in, and the check that "
                     "guards a page or an API route. APEX's version signs JWTs, takes them from a "
                     "header or a cookie, and also lets its own bot in with a key.",
@@ -64,7 +65,8 @@ PATTERNS = (
     Pattern(
         slug="billing", name="Billing and subscriptions", type="code",
         tags=("billing", "payments", "subscriptions"),
-        asks=r"billing|check ?outs?|subscriptions?|pay ?walls?|payments?|stripe|pay ?pal|refunds?",
+        asks=r"billing|(?<! git )(?<! hub )(?<! actions )checkouts?|check out (?:page|flow|form|button|step)s?"
+             r"|subscriptions?|pay ?walls?|payments?|stripe|pay ?pal|refunds?",
         description="Taking payment: checkout, plans, the webhook that says someone paid, and the "
                     "limits of a free plan. The parts worth sharing are checking the webhook's "
                     "signature, handling the same event twice, and one place that says what a plan "
@@ -167,7 +169,8 @@ PATTERNS = (
     Pattern(
         slug="logging", name="Logging that keeps secrets out", type="code",
         tags=("logging", "security"),
-        asks=r"logging|logger|log files?|redact(?:s|ed|ing|ion)?|(?:secrets?|keys?|tokens?) in (?:the )?logs?",
+        asks=r"logging(?! (?:in|out) (?!(?:the|a|an|each|every|all|our|its) ))"
+             r"|logger|log files?|redact(?:s|ed|ing|ion)?|(?:secrets?|keys?|tokens?) in (?:the )?logs?",
         description="One place that sets up the log, and a filter that takes keys and tokens out of "
                     "every line. APEX's version does so for every logger, tracebacks included.",
         source=("APX", "src/log_safety.py"),
