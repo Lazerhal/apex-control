@@ -113,28 +113,30 @@ async def _signs(db: AsyncSession, ids: list, now: datetime) -> dict:
 
 
 def _on_github(project: Project, row: RepoActivity | None,
-               now: datetime) -> tuple[list[tuple[datetime, str]], str | None, bool]:
-    """(signs of work, why newer ones may be missing, whether its checks fail)."""
+               now: datetime) -> tuple[list, list, str | None, bool]:
+    """(signs of work, what may or may not be one, why newer ones may be missing, whether its checks
+    fail)."""
     gh = github_status(project, row, now)
     if gh.state == "not_set":
-        return [], None if project.stage in BEFORE_CODE else "no GitHub repo is set for it", False
+        return [], [], None if project.stage in BEFORE_CODE else "no GitHub repo is set for it", False
     if gh.state == "unsupported":
-        return [], "its repo isn't on GitHub", False
-    signs, unseen = [], None
+        return [], [], "its repo isn't on GitHub", False
+    signs, maybe, unseen = [], [], None
     if gh.state == "waiting":
         unseen = "its GitHub repo hasn't been read yet"
     elif gh.state != "ok":
         unseen = "its GitHub repo couldn't be read lately"
     commit = gh.last_commit
     if commit and commit.at:
-        if _bot(commit.author):
-            unseen = unseen or "the newest commit is a bot's, and what is before it isn't kept"
+        if _bot(commit.author):  # only the newest one is kept, so when a person last did isn't known
+            maybe.append((min(commit.at, now), "a bot's commit on the main branch"))
         else:
             signs.append((min(commit.at, now), "a commit on the main branch"))
+    # GitHub's time of a pull request also moves when a bot comments on it
     pulls = [pr.updated_at for pr in gh.open_prs if pr.updated_at and not _bot(pr.author)]
     if pulls:
-        signs.append((min(max(pulls), now), "a change to an open pull request"))
-    return signs, unseen, gh.state == "ok" and gh.ci == "failure"
+        maybe.append((min(max(pulls), now), "a change or a comment on an open pull request"))
+    return signs, maybe, unseen, gh.state == "ok" and gh.ci == "failure"
 
 
 async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> dict:
@@ -152,32 +154,40 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
              if s.read_through is not None and s.read_through >= now - INCOME_FRESH
              and (s.backfilled_at is not None
                   or (s.backfill_until is not None and s.backfill_until <= since))}
-    dollars = IncomeRecord.currency == "usd"
-    net = {row[0]: row[1:] for row in await db.execute(
-        select(IncomeRecord.project_id,
-               func.coalesce(func.sum(IncomeRecord.net_minor).filter(dollars), 0),
-               func.count().filter(~dollars))
-        .where(IncomeRecord.project_id.is_not(None), IncomeRecord.occurred_at >= since)
-        .group_by(IncomeRecord.project_id))}
+    dollars, lately = IncomeRecord.currency == "usd", IncomeRecord.occurred_at >= since
+    minor, foreign, earned = defaultdict(int), set(), set()
+    for project_id, source, account, net, others, recent in await db.execute(
+            select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
+                   func.coalesce(func.sum(IncomeRecord.net_minor).filter(dollars, lately), 0),
+                   func.count().filter(~dollars, lately), func.count().filter(lately))
+            .where(IncomeRecord.project_id.is_not(None))
+            .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account)):
+        earned.add(project_id)
+        minor[project_id] += int(net)
+        if others:
+            foreign.add(project_id)
+        if recent:  # one whose key was taken out since may have had more sales
+            needed[project_id].add((source, account))
     found = {}
     for project in projects:
-        written = amount(project.monthly_revenue_usd) or 0.0
-        minor, foreign = net.get(project.id, (0, 0))
-        read = needed.get(project.id)
-        if not read and project.id not in net:
-            found[project.id] = (written or None, "as written in its documents", None)
-            continue
-        monthly = float(minor) / 100 * MONTH_DAYS / INCOME_DAYS
+        read, monthly = needed.get(project.id), minor[project.id] / 100 * MONTH_DAYS / INCOME_DAYS
         unseen = None
-        if foreign:
+        if project.id in foreign:
             unseen = "some of its income isn't in US dollars"
-        elif not read:
+        elif project.id in earned and not read:
             unseen = "no key for its income is set any more"
-        elif not read <= whole:
+        elif read and not read <= whole:
             unseen = f"Ledger hasn't read all of the last {INCOME_DAYS} days"
-        # The documents may name what Ledger has no key for, such as affiliate links
-        found[project.id] = ((written, "as written in its documents", unseen) if written > monthly else
-                             (monthly, f"the average of the last {INCOME_DAYS} days", unseen))
+        # What the documents say is Ledger's own figure of 30 days once it has read any income
+        # (src/ledger/totals.py). Before that it is what somebody wrote, for what Ledger has no key
+        # for, such as affiliate links
+        written = 0.0 if project.id in earned else amount(project.monthly_revenue_usd) or 0.0
+        if written > 0:
+            found[project.id] = (written, "as written in its documents", unseen)
+        elif read or project.id in earned:
+            found[project.id] = (monthly, f"the average of the last {INCOME_DAYS} days", unseen)
+        else:
+            found[project.id] = (None, "", None)
     return found
 
 
@@ -189,8 +199,9 @@ def _costs(ledger: ProjectLedger | None) -> dict:
                 else f"{ledger.unknown} have no figure yet"}
     costs = [(line.vendor.name, line.monthly_usd) for line in ledger.dependencies
              if line.dependency.status == "in-use" and line.monthly_usd]
-    if ledger.model_paid_usd >= 0.01:
-        costs.append(("model calls", ledger.model_paid_usd))
+    costs += [(name, usd) for name, usd in (("model calls", ledger.model_paid_usd),
+                                            ("costs only its documents name", ledger.docs_usd))
+              if usd >= 0.01]
     return {"cost_usd": round(ledger.total_usd, 2),
             "top_costs": sorted(costs, key=lambda cost: (-cost[1], cost[0]))}
 
@@ -275,7 +286,7 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
     findings = await _findings(db, ids)
 
     for project in projects:
-        on_github, unseen, ci_failing = _on_github(project, repos.get(project.id), now)
+        on_github, maybe, unseen, ci_failing = _on_github(project, repos.get(project.id), now)
         created = [(min(project.created_at, now), "the project was created")] if project.created_at else []
         open_tasks, finished_tasks = tasks.get(project.id, (0, 0))
         income_usd, income_from, income_unseen = income[project.id]
@@ -283,7 +294,7 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
         facts = Facts(
             type=project.type, stage=project.stage, created_at=project.created_at,
             has_live_url=bool((project.live_url or "").strip()),
-            signs=on_github + signs.get(project.id, []) + created, work_unseen=unseen,
+            signs=on_github + signs.get(project.id, []) + created, maybe=maybe, work_unseen=unseen,
             open_tasks=open_tasks, finished_tasks=finished_tasks,
             **_costs(ledgers.get(project.id)),
             income_usd=income_usd, income_from=income_from, income_unseen=income_unseen,

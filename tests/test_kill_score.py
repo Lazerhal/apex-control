@@ -77,6 +77,20 @@ def test_old_work_is_unknown_while_newer_may_be_missing():
     assert judge(facts(idle=None), NOW).verdict == "too-little-data"
 
 
+def test_what_may_be_nobodys_work():
+    bot = "a bot's commit on the main branch"
+    # Recent: it hides when somebody last worked on it
+    work = judge(facts(idle=300, maybe=[(ago(1), bot)]), NOW).part("work")
+    assert work.state == "unknown" and f"the newest thing is {bot}" in work.reason
+    assert work.evidence[0] == "A bot's commit on the main branch: 2026-12-30 (1 day ago)"
+    # Old: nobody has worked on it since then, at least
+    work = judge(facts(idle=None, maybe=[(ago(150), bot)]), NOW).part("work")
+    assert (work.points, work.reason) == (17.5, f"Nobody has worked on it for 150 days (last: {bot})")
+    # Older than the last work, or with recent work: it says nothing
+    assert judge(facts(idle=150, maybe=[(ago(200), bot)]), NOW).part("work").points == 17.5
+    assert judge(facts(idle=40, maybe=[(ago(1), bot)]), NOW).part("work").points == 0
+
+
 @pytest.mark.parametrize("cost, income, expected", [
     (0, None, 0),       # costs nothing, whatever it earns
     (10, 10, 0),        # just pays for itself
@@ -114,6 +128,15 @@ def test_use(visitors, clicks, expected):
     assert points(judge(facts(visitors=visitors, search_clicks=clicks), NOW))["use"] == expected
 
 
+def test_use_names_what_was_counted():
+    def reason(visitors, clicks):
+        return judge(facts(visitors=visitors, search_clicks=clicks), NOW).part("use").reason
+    assert reason(0, 3) == "Few people use it: 3 clicks from Google in 7 days"
+    assert reason(4, 3) == "Few people use it: 4 visitors in 7 days"
+    assert reason(0, 0) == "Nobody visited it in 7 days"
+    assert reason(10, 60) == "People use it: 60 clicks from Google in 7 days"
+
+
 def test_upkeep_adds_up_to_its_weight():
     upkeep = judge(facts(problems=[Problem("high", "Slow"), Problem("critical", "Down")],
                          ci_failing=True, down=["api"]), NOW).part("upkeep")
@@ -121,6 +144,8 @@ def test_upkeep_adds_up_to_its_weight():
     assert upkeep.reason == ("1 critical problem open; 1 high problem open; api down; "
                              "its checks fail on the main branch")
     assert upkeep.evidence == ["Critical: Down", "High: Slow"]
+    # Whatever hosts a paused project was most likely switched off on purpose
+    assert judge(facts(stage="paused", down=["api", "db"]), NOW).part("upkeep").points == 0
     many = judge(facts(problems=[Problem("high", f"H{n}") for n in range(5)]), NOW).part("upkeep")
     assert many.evidence == ["High: H0, H1, H2 and 2 more"]
 
@@ -162,6 +187,9 @@ def test_what_is_suggested():
     # It is paused already
     paused = judge(facts(idle=130, stage="paused", has_live_url=True, **dead), NOW)
     assert (paused.score, paused.verdict) == (73, "retire")
+    # Idle for a while is not worked on, though it isn't idle for long yet
+    assert judge(facts(idle=100, stage="paused", has_live_url=True, **dead), NOW).verdict == "retire"
+    assert judge(facts(idle=100, **dead), NOW).verdict == "pause"
     # What pays for itself is never one to stop
     earns = judge(facts(idle=300, cost_usd=10, income_usd=11, visitors=0, search_clicks=0), NOW)
     assert (earns.score, earns.verdict) == (60, "simplify")
@@ -326,7 +354,7 @@ async def test_apexs_own_handoffs_are_no_work(client, db):
 
 
 @pytest.mark.parametrize("read, why", [
-    ({"author": "github-actions[bot]", "days": 1}, "the newest commit is a bot's"),
+    ({"author": "github-actions[bot]", "days": 1}, "a bot's commit on the main branch"),
     ({"error": "gh failed"}, "couldn't be read lately"),
     ({"ok_minutes": 60 * 24}, "couldn't be read lately"),
 ])
@@ -347,13 +375,20 @@ async def test_a_repo_that_isnt_set_or_read(client, db):
     assert "hasn't been read yet" in part(await one(client), "work")["reason"]
 
 
-async def test_an_open_pull_request_is_work_unless_a_bot_opened_it(client, db):
+async def test_an_open_pull_request_may_be_work_unless_a_bot_opened_it(client, db):
     project = await new_project(client, db)
     pull = {"number": 1, "title": "x", "draft": False, "updated_at": datetime.now(timezone.utc).isoformat()}
     await repo(db, project, prs=[{**pull, "author": "dependabot[bot]"}])
     assert part(await one(client), "work")["points"] == 35
+    # Its time also moves when a bot comments on it, so it doesn't say that somebody worked
     await db.execute("update repo_activity set open_prs = $1::jsonb", json.dumps([{**pull, "author": "me"}]))
-    assert part(await one(client), "work")["points"] == 0
+    assert part(await one(client), "work")["state"] == "unknown"
+
+
+async def test_a_bots_old_commit_is_the_latest_there_can_have_been(client, db):
+    project = await new_project(client, db)
+    await repo(db, project, author="dependabot[bot]")
+    assert part(await one(client), "work")["points"] == 35
 
 
 async def income(db, project, dollars, days=10, currency="usd"):
@@ -397,6 +432,34 @@ async def test_income_not_read_lately(client, db, stripe):
     await dead(client, db)
     await read_whole(db, hours=48)
     assert part(await one(client), "money")["state"] == "unknown"
+
+
+async def test_one_good_month_doesnt_make_it_pay(client, db, stripe):
+    """Ledger writes its figure of the last 30 days into the documents: that one isn't the average."""
+    project = await dead(client, db)
+    await read_whole(db)
+    await income(db, project, 45)
+    await db.execute("update projects set monthly_revenue_usd = 45")
+    money = part(await one(client), "money")
+    assert money["reason"] == "It costs $20.00 a month and earns $15.00"
+
+
+async def test_an_account_whose_key_was_taken_out(client, db, stripe, monkeypatch):
+    project = await dead(client, db)
+    await read_whole(db)
+    await income(db, project, 9)
+    await db.execute("update income_records set source = 'gumroad', account = 'gumroad'")
+    # Gumroad isn't read any more, so it may have sold more since
+    assert "Ledger hasn't read all" in part(await one(client), "money")["reason"]
+    await db.execute("update income_records set occurred_at = now() - interval '200 days'")
+    assert part(await one(client), "money")["points"] == 25
+    monkeypatch.setattr(kill_score, "income_accounts", list)
+    assert "no key for its income" in part(await one(client), "money")["reason"]
+
+
+async def test_costs_only_the_documents_name(client, db):
+    await dead(client, db)
+    assert "Mostly: costs only its documents name $20.00" in part(await one(client), "money")["evidence"]
 
 
 async def test_income_from_the_documents(client, db):

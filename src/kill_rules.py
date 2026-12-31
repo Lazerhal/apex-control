@@ -72,6 +72,10 @@ class Facts:
     has_live_url: bool = False
     # Work: (when, what) of the newest of each kind of work
     signs: list[tuple[datetime, str]] = field(default_factory=list)
+    # The same for what may or may not be somebody's work: a bot's commit (people's are older than
+    # the newest one), a pull request that somebody, or a bot's comment, changed. They only tell that
+    # there was no work after them
+    maybe: list[tuple[datetime, str]] = field(default_factory=list)
     # Why newer work may be missing from the signs, or None when they are whole
     work_unseen: str | None = None
     open_tasks: int = 0
@@ -161,26 +165,37 @@ def _days(now: datetime, when: datetime) -> int:
 # ── The parts ─────────────────────────────────────────────────────
 
 def judge_work(f: Facts, now: datetime) -> Part:
-    signs = sorted(f.signs, key=lambda sign: sign[0], reverse=True)
+    start, full = IDLE_DAYS.get(f.stage, IDLE_DAYS_ELSE)
+    newest_first = sorted(f.signs + f.maybe, key=lambda sign: sign[0], reverse=True)
     evidence = [f"{what[0].upper()}{what[1:]}: {when:%Y-%m-%d} ({plural(_days(now, when), 'day')} ago)"
-                for when, what in signs[:SHOWN]]
+                for when, what in newest_first[:SHOWN]]
     if f.open_tasks or f.finished_tasks:
         evidence.append(f"{plural(f.open_tasks, 'open task')}, {f.finished_tasks} finished in the last "
                         "90 days")
-    start, full = IDLE_DAYS.get(f.stage, IDLE_DAYS_ELSE)
-    idle = _days(now, signs[0][0]) if signs else None
-    share = 0.0 if idle is None else _ramp(idle, start, full)
-    # Recent work settles it. An old sign only does if nothing newer can be missing
-    if idle is None or (share and f.work_unseen):
-        why = f.work_unseen or "nothing APEX keeps says when anyone last worked on it"
+
+    def unknown(why: str, fix: str) -> Part:
         return Part(WORK, "unknown", f"When it was last worked on isn't known: {why}",
-                    evidence=evidence, fix="its GitHub repo read on the Integrations page, so APEX "
-                                           "sees its commits")
-    what = signs[0][1]
-    reason = (f"Last worked on {plural(idle, 'day')} ago ({what})" if idle
-              else f"Worked on in the last day ({what})")
+                    evidence=evidence, fix=fix)
+    # Recent work settles it, whatever else is missing or in doubt
+    when, what = max(f.signs, key=lambda sign: sign[0], default=(None, ""))
+    if when is None or _days(now, when) > start:
+        if f.work_unseen:
+            return unknown(f.work_unseen, "its GitHub repo read on the Integrations page, so that APEX "
+                                          "sees its commits")
+        if not newest_first:
+            return unknown("nothing APEX keeps says so", "a commit, a task or a note to go by")
+        # What is in doubt counts as the last work once it is old itself: there was none after it
+        when, what = newest_first[0]
+        if (when, what) not in f.signs and _days(now, when) <= start:
+            return unknown(f"the newest thing is {what}, which may be nobody's work",
+                           "a commit, a task or a note of somebody's own to go by")
+    idle = _days(now, when)
+    share = _ramp(idle, start, full)
     if share:
         reason = f"Nobody has worked on it for {plural(idle, 'day')} (last: {what})"
+    else:
+        reason = (f"Last worked on {plural(idle, 'day')} ago ({what})" if idle
+                  else f"Worked on in the last day ({what})")
     return Part(WORK, "judged", reason, _points(WORK, share), evidence)
 
 
@@ -216,8 +231,8 @@ def judge_money(f: Facts) -> Part:
         why = f.income_unseen or "APEX reads no income for it, and its documents name none"
         return Part(MONEY, "unknown", f"It costs {usd(f.cost_usd)} a month, and whether it earns that "
                                       f"back isn't known: {why}", evidence=evidence,
-                    fix="its income: a Stripe or Gumroad key for Ledger, or its monthly revenue in "
-                        "docs/metrics-kpis.md")
+                    fix="its income: a Stripe or Gumroad key for Ledger, or what it earns a month in "
+                        "docs/metrics-kpis.md (a 0 there doesn't count: it may be one nobody filled in)")
     income = max(f.income_usd, 0.0)
     short = f.cost_usd - f.income_usd
     # A small loss is little reason to stop, and so is one on a project that earns nearly all of it
@@ -251,8 +266,10 @@ def judge_use(f: Facts) -> Part:
                                     "its tag is gone from the site", evidence=evidence,
                     fix="a look whether the site still loads its GA4 tag")
     share = 1 - _ramp(seen, 0, VISITORS_ENOUGH)
-    return Part(USE, "judged", f"Few people use it: {plural(seen, 'visitor')} in 7 days"
-                if seen else "Nobody visited it in 7 days", _points(USE, share), evidence)
+    what = (plural(seen, "visitor") if seen == f.visitors
+            else f"{plural(seen, 'click')} from Google")
+    return Part(USE, "judged", f"Few people use it: {what} in 7 days" if seen
+                else "Nobody visited it in 7 days", _points(USE, share), evidence)
 
 
 def judge_upkeep(f: Facts) -> Part:
@@ -263,7 +280,7 @@ def judge_upkeep(f: Facts) -> Part:
             points += UPKEEP_POINTS[severity] * len(texts)
             reasons.append(plural(len(texts), f"{severity} problem") + " open")
             evidence.append(f"{severity.capitalize()}: {_named(texts)}")
-    if f.down:
+    if f.down and f.stage != "paused":  # there it was most likely switched off on purpose
         points += UPKEEP_POINTS["down"] * len(f.down)
         reasons.append(f"{_named(f.down)} down")
     if f.ci_failing:
@@ -283,8 +300,8 @@ def _suggestion(score: int, work: Part, f: Facts) -> str:
         return "keep"
     earns = bool(f.income_usd and f.income_usd > 0 and f.cost_usd is not None
                  and f.income_usd >= f.cost_usd)
-    # Someone still works on it, or it pays its way: stopping isn't what it needs
-    if earns or work.share < 0.5:
+    # Someone works on it, or it pays its way: stopping isn't what it needs
+    if earns or not work.points:
         return "simplify"
     # What is paused already can only go on or go
     if f.stage == "paused" or (score >= RETIRE_AT and work.share >= 1):
