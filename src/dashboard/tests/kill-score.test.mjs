@@ -47,7 +47,7 @@ describe('parts', () => {
 describe('headline', () => {
   test('says how many are flagged, and how many cannot be judged', () => {
     assert.equal(kill.killHeadline(scores()), 'No projects to score.');
-    assert.equal(kill.killHeadline(scores(score('new', null))), 'No project has enough data for a score yet.');
+    assert.equal(kill.killHeadline(scores(score('new', null))), 'No project can be judged yet.');
     assert.equal(kill.killHeadline(scores(score('keep', 3))), '1 project scored: none worth a decision.');
     assert.equal(kill.killHeadline(scores(score('pause', 60), score('keep', 3), score('too-little-data', null))),
       '2 projects scored: 1 worth a decision. 1 can\'t be judged yet.');

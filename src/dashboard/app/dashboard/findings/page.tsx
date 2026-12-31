@@ -26,6 +26,7 @@ import {
   statusOf,
   typeOptions,
 } from '@/lib/findings';
+import FrictionSection from './friction-section';
 
 // The API's own maximum; the page says so when the list may be cut off
 const LIMIT = 500;
@@ -342,6 +343,8 @@ export default function FindingsPage() {
           })}
         </div>
       )}
+
+      <FrictionSection projects={projects} project={projectKey} label={project} showParked={showParked} />
     </div>
   );
 }

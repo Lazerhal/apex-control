@@ -70,7 +70,7 @@ export function killHeadline(scores: KillScores): string {
   const flagged = scores.projects.filter(p => FLAGGED.includes(p.verdict)).length;
   const judged = scores.projects.filter(p => p.score !== null).length;
   if (scores.projects.length === 0) return 'No projects to score.';
-  if (judged === 0) return 'No project has enough data for a score yet.';
+  if (judged === 0) return 'No project can be judged yet.';
   const rest = scores.projects.length - judged;
   return `${judged} project${judged === 1 ? '' : 's'} scored: ${flagged || 'none'} worth a decision`
     + (rest ? `. ${rest} can't be judged yet.` : '.');
