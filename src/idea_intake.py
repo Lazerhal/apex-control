@@ -17,8 +17,10 @@ clarification_state (JSONB), so it survives a restart of the API or the bot:
                     "state": "open" | "answered" | "skipped" | "closed",
                     "by_hand": true when he set the field with /idea and was never asked}]}
 
-An idea with an empty clarification_state never had intake (it was logged before intake, or without
-asking for it): nothing is asked about it until /idea <ref> ask.
+Keys that aren't among these belong to other parts of APEX: they are kept, and never read here.
+
+An idea without a status there never had intake (it was logged before intake, or without asking for
+it): nothing is asked about it until /idea <ref> ask.
 
 The way through: the local model reads the idea (to_read), and says for each field either the exact
 words that answer it or a guess and a question to ask. Words count as said only when they really are

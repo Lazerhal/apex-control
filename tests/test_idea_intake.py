@@ -623,6 +623,29 @@ async def test_words_taken_back_while_the_model_reads_are_not_his(client, app, d
     assert json.loads(await db.fetchval("select clarification_state from ideas"))["fresh"] is True
 
 
+async def test_what_others_keep_in_the_state_stays(client, app, db):
+    """The versions of an idea's spec are there too, also for an idea from before intake."""
+    from src.api.routers.idea_intake import get_reader
+    spec = {"spec": {"version": 2, "earlier": [{"text": "one"}]}}
+    idea = await new(client, ask=False)
+    path = f"/api/ideas/{idea['id']}/intake"
+    app.dependency_overrides[get_reader] = lambda: Reader(READING)
+
+    async def kept():
+        return {"spec": json.loads(await db.fetchval("select clarification_state from ideas"))["spec"]}
+    try:
+        await db.execute("update ideas set clarification_state = $1", json.dumps(spec))
+        assert (await client.get(f"/api/ideas/{idea['id']}")).json()["intake"] is None
+        assert await due(client) == []
+        for step, body in (("field", {"field": "reach", "value": "forums"}), ("ask", None),
+                           ("read", None), ("sent", {"number": 1}), ("stop", None)):
+            res = await client.post(f"{path}/{step}", json=body)
+            assert res.status_code == 200, res.text
+            assert await kept() == spec, step
+    finally:
+        app.dependency_overrides.pop(get_reader)
+
+
 async def test_an_earlier_summary_says_nothing_about_the_next(client):
     idea = await new(client)
     path = f"/api/ideas/{idea['id']}/intake"

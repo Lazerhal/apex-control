@@ -87,11 +87,13 @@ def _not_moved_on(idea: Idea) -> None:
 
 
 async def _keep(db: AsyncSession, idea: Idea, state: dict) -> None:
-    """Saves the state and unlocks the idea. The event says that the intake ended, never what was
+    """Saves the state and unlocks the idea, which must be locked. The event says that the intake ended, never what was
     said."""
     before = intake.state_of(idea)  # None: one field set by hand, no questions
     ended = state["status"] == intake.DONE and before is not None and before["status"] != intake.DONE
-    idea.clarification_state = state
+    # What other parts of APEX keep there (a spec's versions) stays as it is
+    kept = idea.clarification_state if isinstance(idea.clarification_state, dict) else {}
+    idea.clarification_state = {**kept, **state}
     idea_id = idea.id
     await db.commit()
     if ended:
