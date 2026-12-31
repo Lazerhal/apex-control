@@ -119,6 +119,11 @@ async def findings_ingest() -> str | None:
     return await run_job()
 
 
+async def kill_scores() -> None:
+    from src.kill_score import run_job
+    await run_job()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -320,6 +325,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
+    JobSpec(
+        id="kill-scores", name="Kill scores",
+        description="Scores each project from its work, money, visitors and upkeep, and makes a "
+                    "finding for one that may be worth pausing, simplifying or retiring. It only "
+                    "suggests: no project is changed.",
+        # Early, so that it is there for the day. Only APEX's own tables are read
+        trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
+        run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
     JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "

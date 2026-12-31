@@ -231,6 +231,46 @@ high findings, stale docs, a low spec score or no commit for 30 days on a live o
 and a cost flag are worth watching). Oracle's written weekly review (Stage 5) and `/weekly` add
 their own words later; the page is the review's data until then.
 
+### Kill score
+
+Which projects should be paused, simplified or retired. Each gets a score from 0 (keep going) to 100
+(the strongest case for stopping), at the end of the Reports page and at `GET /api/kill-scores`. Press
+Why for each part's points, its reason and the evidence behind it. Plain rules (`src/kill_rules.py`) on
+what APEX already stores: no model, no calls, no settings.
+
+| Part | Points | All of them when |
+|---|---|---|
+| Work | 35 | Nobody has worked on it for 90 days in development (counted from 14), 240 live (from 60), 180 paused (from 30), 120 before that (from 30). Work is a commit on the main branch, a task, a note, a decision, a Forge request, a handoff somebody wrote, a Claude Code session or its stage set on its page; never what a bot or APEX itself did, the Forge worker's runs included |
+| Money | 25 | It costs $20 a month or more, and brings in nothing; less for a smaller loss, or when some of it comes in. Costs are Ledger's; income is Ledger's average over 90 days (a younger project's over its own days), or what the project's documents say when Ledger has never read any in US dollars |
+| Use | 25 | Nobody visited it in 7 days; none from 50 visitors on (GA4, or Search Console's clicks when they are more) |
+| Upkeep | 15 | 5 for each critical and 3 for each high finding or known issue that is open, 5 for a hosted part that is down (not for a paused project), 4 for checks that fail on the main branch |
+
+Money and use count only for a project that is live, or paused with a live address. Infrastructure and
+governed systems aren't there to earn or to be visited: a live one gets no points for either, so one that
+simply runs isn't flagged for being left alone. The score is the points a project got of those it could
+get.
+
+**When there is too little data.** A part APEX can't judge is "not known", never 0: a repo not read
+lately, a cost with no figure, income Ledger doesn't read, a site without GA4. So is work when the newest
+thing is a bot's commit, or an open pull request that somebody, or a bot's comment, touched: once those are
+old too, nobody has worked on it since. Upkeep is always judged, on the findings, issues and checks APEX
+has, and names the hosts it couldn't read. With work not known, or
+less than 60% of the weight judged, there is no score, only what is missing. A project in its first 30
+days isn't judged either.
+
+**What it suggests.** From 50 a project is flagged: to simplify, when it is still worked on or pays for
+itself; to retire, when it is paused already, or from 75 with nobody working on it; else to pause. One
+that was paused, or worked on while paused, in the last 30 days is left alone, whatever its score. The
+`kill-scores` job (6:20 every morning) makes one finding of type `kill-score` for each flagged project
+and keeps it up to date, so it also shows on the Findings page and in `/recommend`. It is L1: nothing is
+parked, paused or closed by it. Reject the finding, or mark it done, and that answer stands for 90 days;
+a project that is still flagged then gets a new one. When a project isn't flagged any more, or is parked
+or retired, its open finding is marked quiet. Parked and retired projects get no score.
+
+    .venv/bin/python -m src.kill_score          # every project, with the evidence; saves nothing
+    .venv/bin/python -m src.kill_score GGD      # one
+    .venv/bin/python -m src.kill_score --save   # what the job does, now
+
 ## Parked projects and hidden Forge requests
 
 Both take things out of view without deleting anything.
