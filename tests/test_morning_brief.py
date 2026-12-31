@@ -290,6 +290,7 @@ async def test_the_brief_starts_only_when_a_time_is_set(bot, monkeypatch):
     monkeypatch.setattr(bot, "morning_brief_loop", loop)
     monkeypatch.setattr(bot, "forge_watch", watch)
     monkeypatch.setattr(bot, "approval_watch", watch)
+    monkeypatch.setattr(bot, "lesson_watch", watch)
     for clock_time, expected in (("", []), ("07:00", ["07:00"])):
         monkeypatch.setattr(bot.settings, "morning_brief_time", clock_time)
         application = SimpleNamespace(bot_data={}, bot=object())
@@ -301,7 +302,8 @@ async def test_the_brief_starts_only_when_a_time_is_set(bot, monkeypatch):
         for task in tasks:
             with pytest.raises(asyncio.CancelledError):
                 await task
-    assert set(application.bot_data) == {"forge_watch", "approval_watch", "morning_brief"}
+    assert set(application.bot_data) == {"forge_watch", "approval_watch", "lesson_watch",
+                                         "morning_brief"}
 
 
 @pytest.mark.parametrize("value,expected", [("", ""), ("  ", ""), ("7:00", "07:00"),
@@ -357,14 +359,16 @@ async def test_what_needs_attention(bot, monkeypatch):
                                  "value": 91.5}],
         "/api/integrations": {"projects": [project("APX", ci="failure"), project("GGD", "error"),
                                            project("DCL", "stale"), project("VLF", "not_set")]},
-        "/api/approvals": [{"key": "A-1"}, {"key": "A-2"}]})
+        "/api/approvals": [{"key": "A-1"}, {"key": "A-2"}],
+        "/api/grok": {"lessons_proposed": 74}})
     assert await bot.brief_attention_lines(NOW) == [
         "Needs attention:",
         "Machine critical: gpu_hot on gpu.temp (91.5)",
         "APX: CI failing on main",
         "GGD: the last GitHub read failed",
         "DCL: GitHub not read for a while",
-        "2 approval requests are waiting for you: /approvals"]
+        "2 approval requests are waiting for you: /approvals",
+        "74 Grok lessons are waiting for your OK: /grok lessons"]
     assert ("/api/machine/alerts", {"include_ended": "false", "limit": 6}) in asked
     assert ("/api/approvals", {"status": "open", "limit": 100}) in asked
 
@@ -372,7 +376,8 @@ async def test_what_needs_attention(bot, monkeypatch):
 async def test_a_part_that_fails_is_one_line_and_the_others_still_come(bot, monkeypatch):
     canned(monkeypatch, bot, {"/api/machine/alerts": bot.ApiProblem("Could not reach the APEX API."),
                               "/api/integrations": {"projects": "not a list of projects"},
-                              "/api/approvals": [{"key": "A-1"}]})
+                              "/api/approvals": [{"key": "A-1"}],
+                              "/api/grok": {"lessons_proposed": 0}})
     assert await bot.brief_attention_lines(NOW) == [
         "Needs attention:", "Could not reach the APEX API.",
         "Could not read the GitHub status this morning.",

@@ -1,7 +1,7 @@
 """decisions: which later decision took one's place; the context may be left out
 
 Revision ID: d7a1f3c58e24
-Revises: c9f4e1b72d35
+Revises: b9e4f17c2a68
 Create Date: 2026-12-30 20:30:00.000000
 
 """
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'd7a1f3c58e24'
-down_revision: Union[str, Sequence[str], None] = 'c9f4e1b72d35'
+down_revision: Union[str, Sequence[str], None] = 'b9e4f17c2a68'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

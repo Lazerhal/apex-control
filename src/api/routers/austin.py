@@ -134,7 +134,9 @@ Commands:
 /status (portfolio summary), /projects, /project KEY, /summary KEY, /missing KEY (what its docs
 lack), /task KEY (list its tasks), /task KEY <title> (add a task), /note KEY (list notes),
 /note KEY <text> (add a note), /decide KEY (list decisions), /decide KEY <what> because <why>
-(log a decision, only when the person gives the reason), /idea <title> | <description>, /costs, /today (calendar),
+(log a decision, only when the person gives the reason), /friction (what keeps getting in the way),
+/friction KEY <text> (log something that annoys the person or their users),
+/idea <title> | <description>, /costs, /today (calendar),
 /inbox (email), /approvals, /brief (morning brief now), /forge status, /forge KEY <change to make
 in code>, /scout <question> (web research), /scout private <question> (offline),
 /scout live <question> (live web and X search through Grok), /mode (show),

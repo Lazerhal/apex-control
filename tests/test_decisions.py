@@ -452,7 +452,7 @@ async def test_the_command_line(client, apx, log, capsys):
 
 async def test_going_back_fills_in_a_missing_context(db, client, log):
     await log()
-    down = alembic("downgrade", "c9f4e1b72d35")
+    down = alembic("downgrade", "d7a1f3c58e24-1")
     try:
         assert down.returncode == 0, down.stderr
         assert await db.fetchval("select context from decisions") == ""
@@ -462,6 +462,16 @@ async def test_going_back_fills_in_a_missing_context(db, client, log):
     from src.db.session import engine
     await engine.dispose()
     assert await db.fetchval("select count(*) from decisions where replaced_by is null") == 1
+
+
+def test_a_search_says_when_a_decision_was_replaced():
+    from src.db.models import Decision
+    from src.semantic.sources import SOURCES
+    decision = Decision(title="Drive", decision_made="Use Drive", rationale="It is free", replaced_by="D-002")
+    text = SOURCES["decision"].read(decision)[2]
+    assert text == "No longer stands: D-002 took its place.\n\nUse Drive\n\nIt is free"
+    decision.replaced_by = None
+    assert SOURCES["decision"].read(decision)[2] == "Use Drive\n\nIt is free"
 
 
 def test_the_newest_decision_is_the_last_one_decided():
