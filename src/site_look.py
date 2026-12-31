@@ -175,14 +175,14 @@ def draft(page: Page, first: Seen, last: Seen) -> Draft:
             rationale="Oracle opened the page twice. " + (
                 f"Both times it {problem}." if before == problem
                 else f"The first time it {before}, the second time it {problem}."),
-            signals=[f"The page {problem}"], suggested_action=f"Open {address} and fix it.",
+            signals=[f"The page {problem}"], suggested_action=f"Open {page.url} and fix it.",
             expected_benefit="Visitors get the page")
     return Draft(
         **common, severity="medium", title=clean(f"{address} looks broken: {problem}", 200),
         rationale="Oracle took a picture of the page twice, and the vision model on this PC saw "
                   "something broken both times. It can be wrong: open the page to see for yourself.",
         signals=[f"Seen: {seen}" for seen in last.problems],
-        suggested_action=f"Open {address} and look for: {problem} If the page is right as it is, "
+        suggested_action=f"Open {page.url} and look for: {problem} If the page is right as it is, "
                          "mark this finding rejected and it stays away.",
         expected_benefit="Visitors see a page that works")
 
@@ -260,20 +260,20 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
 async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], client: httpx.AsyncClient) -> None:
     """A page that does not answer is a finding only while the internet works from here, asked now:
     else it is this PC's own connection, not the site."""
-    async def still(url: str) -> bool:
+    async def now(url: str) -> Seen:
         try:
-            return (await answer(client, url)).problems == (NO_ANSWER,)
+            return await answer(client, url)
         except browser.BrowserError:
-            return False  # it answered with something
-    if await still(ELSEWHERE):
+            return Seen()  # it answered with something
+    if (await now(ELSEWHERE)).problems == (NO_ANSWER,):
         out.errors.append(f"{len(silent)} did not answer and GitHub does not either, so this PC may be "
                           "offline")
         return
     # All at once: one after the other could outlast the job, which would then save nothing
-    states = await asyncio.gather(*(still(page.url) for page, *_ in silent))
-    for (page, first, last), is_silent in zip(silent, states, strict=True):
-        if is_silent:
-            out.drafts.append(draft(page, first, last))
+    states = await asyncio.gather(*(now(page.url) for page, *_ in silent))
+    for (page, _, last), seen in zip(silent, states, strict=True):
+        if seen.problems:  # still silent, or an error by now
+            out.drafts.append(draft(page, last, seen))
         else:
             out.unsure.append(f"{page.key} {page.url}: did not answer twice, then did")
 
@@ -345,8 +345,7 @@ async def _main(args) -> int:
     async with AsyncSessionLocal() as db:
         todo, errors, left_out = await pages(db, settings)
     async with browser.only_out() as proxy, make_client(proxy) as client:
-        found = await look(in_turn(todo, datetime.now(timezone.utc).date()), settings.look_browser, reader,
-                           client)
+        found = await look(todo, settings.look_browser, reader, client)
     for page in found.fine:
         print(f"{page.key} {page.url}: fine")
     for item in found.drafts:

@@ -169,7 +169,7 @@ def command(program: str, url: str, picture: Path, profile: Path, proxy: str) ->
             "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-sync", "--disable-background-networking",
             # Without the second one, Chrome goes to localhost past the proxy
-            f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>",
+            f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>", "--disable-quic",
             "--disable-gpu",  # the card is for the models
             url]
 

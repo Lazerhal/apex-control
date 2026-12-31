@@ -308,6 +308,10 @@ async def test_a_silent_page_is_a_finding_only_when_the_internet_works():
     assert [d.title for d in found.drafts] == ["https://one.invalid/ does not answer"]
     found = await Look({ONE: [None, None, 200]}, FINE).run(ONE, TWO)
     assert found.drafts == [] and "then did" in found.unsure[0]
+    # It answers again, with an error: that is no recovery
+    (draft,) = (await Look({ONE: [None, None, 503]}).run(ONE)).drafts
+    assert draft.title == f"{ONE} answers with an error (503)"
+    assert "The first time it does not answer, the second time" in draft.rationale
 
 
 async def test_what_a_wall_shows_is_no_finding():
