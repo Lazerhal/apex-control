@@ -186,6 +186,14 @@ async def index_state(db: AsyncSession, model: str) -> tuple[int, object]:
         SemanticChunk.piece == 0, SemanticChunk.model == model))).one()
 
 
+async def indexed_as_is(db: AsyncSession, model: str) -> set:
+    """The ids of the items whose vectors are of what they say now. For a use that acts on a match
+    without a look at both items."""
+    stored = dict((await db.execute(select(SemanticChunk.item_id, SemanticChunk.content_hash).where(
+        SemanticChunk.piece == 0, SemanticChunk.model == model))).tuples().all())
+    return {item.id for item in await read_items(db) if stored.get(item.id) == content_hash(item)}
+
+
 async def run_job() -> str | None:
     """The semantic-index job. Fails when the model gave nothing for an item, so the supervisor
     says so; a run that a hold or other GPU work kept from finishing is no failure."""

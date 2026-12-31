@@ -1,7 +1,7 @@
 // The Findings page's data and the pure helpers it uses (tested in tests/findings.test.mjs).
 // Findings are Oracle's recommendations (the recommendations table). Sentinel's findings
 // ingestor writes them from Sentry and Plausible (src/findings_ingest) once those are set up,
-// and Oracle's daily improvement engine later, so the page must still read well when empty.
+// and Oracle's daily look (src/daily_findings.py) from everything else. The page must read well empty.
 
 export type FindingProject = {
   id: string;
@@ -352,4 +352,57 @@ export function checkProblem(check: FindingsCheck | null, now: number = Date.now
   // A failed run's line already says findings may be missing
   return check.last_result === 'missed' || check.last_result === 'interrupted'
     ? `${line} New or changed findings may be missing.` : line;
+}
+
+// GET /api/findings/daily: Oracle's newest daily list (src/daily_findings.py), null until the first
+export type DailyProof = { source: string; text: string; at: string | null }; // at null: APEX's own records
+export type DailyPick = {
+  finding_id: string;
+  project: FindingProject;
+  severity: string;
+  type: string;
+  title: string;
+  why: string;
+  said: string | null; // why, in the local model's words, checked against the evidence
+  step: string | null;
+  evidence: DailyProof[];
+  new: boolean;
+  status: string; // as it is now
+};
+export type DailySource = { source: string; why: string; projects: string[]; set_up: boolean };
+export type DailyList = {
+  day: string; // 2026-12-31, in APEX's time zone
+  written_at: string;
+  picks: DailyPick[];
+  still_open: number;
+  skipped: DailySource[];
+  model: string | null;
+};
+
+// The section's title: a list of an earlier day says so, since what it names may be over
+export function dailyTitle(list: Pick<DailyList, 'day' | 'written_at'>, now: number = Date.now(), timeZone?: string): string {
+  const day = (ms: number) => new Date(ms).toLocaleDateString('en-US', { timeZone });
+  const written = time(list.written_at);
+  if (written !== -Infinity && day(written) === day(now)) return "Today's findings";
+  const [year, month, date] = list.day.split('-').map(Number);
+  const named = new Date(Date.UTC(year, month - 1, date))
+    .toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  return `Findings of ${named}`;
+}
+
+// What an evidence line rests on: "GA4, read 3 h ago"
+export function proofLabel(proof: DailyProof, now: number = Date.now()): string {
+  return proof.at ? `${proof.source}, read ${ago(proof.at, now)}` : proof.source;
+}
+
+function skippedLine(s: DailySource): string {
+  return `${s.source}${s.projects.length ? ` for ${s.projects.join(', ')}` : ''}: ${s.why}`;
+}
+
+// What the look could not read (something is wrong), and what isn't set up (nothing is)
+export function dailySkipped(list: Pick<DailyList, 'skipped'>): { unread: string[]; notSetUp: string[] } {
+  return {
+    unread: list.skipped.filter(s => s.set_up).map(skippedLine),
+    notSetUp: list.skipped.filter(s => !s.set_up).map(skippedLine),
+  };
 }

@@ -117,6 +117,9 @@ class Settings(BaseSettings):
     night_batch_covert: bool = True
     # Where its drafts go. Never Scribe's folder: a draft is only read in once someone copies it
     night_drafts_dir: str = "~/.local/state/apex/drafts"
+    # Oracle's weekly review (src/weekly_review.py): every Monday morning the local model writes up
+    # the week for Telegram and the Reports page. false: none
+    weekly_review: bool = True
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"
     # When Austin sends the morning brief, as HH:MM in APEX_TIMEZONE. Empty: no brief
@@ -227,6 +230,14 @@ class Settings(BaseSettings):
     gpu_backlog_claude_total_usd: float = Field(2, ge=0, le=25, allow_inf_nan=False)
     # The key to that model in LiteLLM (infra/litellm), which opens nothing else
     litellm_claude_key: str = ""
+    # The Chrome that takes pictures of web pages (src/browser.py), as a path. Empty: Oracle doesn't
+    # look at the live pages (src/site_look.py)
+    look_browser: str = ""
+    # Pages to look at beside each project's Live URL: KEY=https://example.com/page, comma separated
+    site_look_pages: str = ""
+    # Where the Forge worker leaves its pictures of the pages a PR changes, for src/forge_look.py:
+    # .pictures under its FORGE_WORKTREE_ROOT
+    forge_pictures_dir: str = "~/forge-worktrees/worker/.pictures"
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False
@@ -285,6 +296,9 @@ class Settings(BaseSettings):
     # Work on a plan (Claude Code, Grok) costs nothing extra. When a project's use in 30 days is
     # worth this much at list price, one low finding names a cheaper model for it. 0: never
     credit_watchdog_plan_budget: float = Field(500, ge=0, le=1_000_000, allow_inf_nan=False)
+    # Oracle's daily look across everything APEX stores (src/daily_findings.py), at 6:30 every
+    # morning: a few ranked findings with their evidence. false: none
+    daily_findings: bool = True
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True

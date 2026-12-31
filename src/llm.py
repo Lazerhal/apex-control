@@ -39,11 +39,15 @@ class Model:
     on_this_pc: bool
     deadline: int         # seconds for the whole call, a little more than LiteLLM's own limit
     free: bool = False    # LiteLLM leaves a cost of 0 out, which then looks like an unknown one
+    sees: bool = False    # takes a picture with the question
 
 
 # By the name LiteLLM knows them by. Keep in step with infra/litellm/app/config.yaml
 MODELS = {
     "local": Model("local", "qwen3:14b", "1", on_this_pc=True, deadline=185, free=True),
+    # Reads pictures (src/vision.py)
+    "vision": Model("local", "qwen3-vl:8b-instruct", "1", on_this_pc=True, deadline=185, free=True,
+                    sees=True),
     "nemotron": Model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", "1.5", on_this_pc=False,
                       deadline=125, free=True),
 }
@@ -66,11 +70,19 @@ class GpuBusyError(ProviderError):
     asked."""
 
 
-def _clean(answer) -> str:
+def _clean(answer, shaped: bool = False) -> str:
+    """The answer without the model's thinking. shaped: it follows a schema, so only thinking before
+    it is taken out: a <think> further on is a word in the answer (read from a picture, say)."""
     if not isinstance(answer, str):
         raise ProviderError("the reply held no answer")
-    # Thinking cut off by the token limit has no closing tag: none of it is answer
-    answer = _THINKING.sub("", answer).split("<think>", 1)[0].strip()
+    if shaped:
+        answer = answer.strip()
+        if answer.startswith("<think>"):
+            thinking = _THINKING.match(answer)
+            answer = answer[thinking.end():].strip() if thinking else ""
+    else:
+        # Thinking cut off by the token limit has no closing tag: none of it is answer
+        answer = _THINKING.sub("", answer).split("<think>", 1)[0].strip()
     if not answer:
         raise ProviderError("the answer was empty")
     return answer
@@ -205,20 +217,31 @@ class RoutedModel(_Routed):
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
-                       fallback_reason: str | None = None, gpu_wait: float | None = None) -> str:
+                       fallback_reason: str | None = None, gpu_wait: float | None = None,
+                       picture: str | None = None, schema: dict | None = None) -> str:
         """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
-        gpu_wait: for this call, how long it may wait for its turn on the GPU."""
+        gpu_wait: for this call, how long it may wait for its turn on the GPU. picture: one to ask
+        about, as a data: URL; always taken as private. schema: a JSON schema the answer follows."""
+        if picture is not None and self.spec.on_this_pc and not self.spec.sees:
+            raise ValueError(f"{self.name} can't read a picture")
+        question = user if picture is None else [
+            {"type": "text", "text": user}, {"type": "image_url", "image_url": {"url": picture}}]
+        shape = {} if schema is None else {"response_format": {
+            "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
+
         async def ask(run: ModelRun) -> str:
             body = await self._post("/v1/chat/completions", {
                 "temperature": 0.2, "stream": False, "max_tokens": self.max_tokens,
                 "messages": [{"role": "system", "content": system},
-                             {"role": "user", "content": user}]}, run)
+                             {"role": "user", "content": question}], **shape}, run)
             try:
                 answer = body["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):
                 raise ProviderError("the reply held no answer") from None
-            return _clean(answer)
-        return await self._logged(ask, task_type=task_type, sensitive=sensitive,
+            return _clean(answer, shaped=schema is not None)
+        # A picture is private whatever the caller says: _logged refuses a model outside this PC
+        return await self._logged(ask, task_type=task_type,
+                                  sensitive=sensitive or picture is not None,
                                   project_id=project_id, fallback_reason=fallback_reason,
                                   gpu_wait=gpu_wait)
 

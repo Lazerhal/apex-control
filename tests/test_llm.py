@@ -83,6 +83,42 @@ async def test_sensitive_work_never_leaves_this_pc(db):
             assert llm.requests == []
 
 
+async def test_a_picture_only_goes_to_a_model_on_this_pc_that_can_see(db):
+    picture, schema = "data:image/png;base64,AAAA", {"type": "object"}
+    llm = model(httpx.Response(200, json=ANSWER), "vision")
+    assert await ask(llm, picture=picture, schema=schema) == "Answer [1]."
+    body = json.loads(llm.requests[0].content)
+    assert body["messages"][1]["content"] == [
+        {"type": "text", "text": "the question"},
+        {"type": "image_url", "image_url": {"url": picture}}]
+    assert body["response_format"] == {
+        "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+    # Logged as private even when the caller forgot to say so
+    assert await db.fetchval("select data_sensitivity from model_runs") == "high"
+    for name, error in (("nemotron", "sensitive work must not go"), ("local", "can't read a picture")):
+        llm = model(httpx.Response(200, json=ANSWER), name)
+        with pytest.raises(ValueError, match=error):
+            await ask(llm, picture=picture)
+        assert llm.requests == []
+
+
+@pytest.mark.parametrize("content, answer", [
+    ('<think>a {b}</think>\n{"text": "x"}', '{"text": "x"}'),
+    # Words read from a picture, not the model's own thinking
+    ('{"text": "<think> on a screen"}', '{"text": "<think> on a screen"}'),
+    ('{"text": "<think>a</think>b"}', '{"text": "<think>a</think>b"}')])
+async def test_thinking_is_only_cut_before_a_shaped_answer(db, content, answer):
+    llm = model(httpx.Response(200, json={"choices": [{"message": {"content": content}}]}))
+    assert await ask(llm, schema={"type": "object"}) == answer
+
+
+async def test_a_shaped_answer_cut_off_while_thinking_is_no_answer(db):
+    content = '<think>maybe {"text": "a draft"} but'
+    llm = model(httpx.Response(200, json={"choices": [{"message": {"content": content}}]}))
+    with pytest.raises(ProviderError, match="the answer was empty"):
+        await ask(llm, schema={"type": "object"})
+
+
 @pytest.mark.parametrize("answer, error", [
     (httpx.Response(429), "local is rate limited (429)"),
     (httpx.Response(401, text=f"bad key {KEY}"), "local returned 401"),
