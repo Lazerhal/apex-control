@@ -215,6 +215,10 @@ def test_hunters_value_always_counts():
 
 def test_the_next_step_takes_what_costs_the_most():
     assert judge(facts(test_files=0, docs_score=0)).next_step.startswith("Fill in what its documents")
+    # Also in a line that went well, when that is all there is, but what isn't known comes before it
+    assert values(judge(facts(test_files=0)))["maintainability"] == 7
+    assert judge(facts(test_files=0)).next_step == "Add tests for the part that would hurt most if it broke."
+    assert judge(facts(test_files=0, live_since=None)).next_step.startswith("Set the value for speed yourself")
     # Not from a line he set himself
     assert judge(facts(test_files=0, docs_score=0), {"maintainability": {"value": 8}}).next_step.startswith("Nothing")
     # But what is broken is said all the same
@@ -580,6 +584,23 @@ async def test_what_nothing_is_recorded_of_is_not_known(db, shop):
     assert values(build.card) == {"leverage": None, "quality": None, "speed": 6, "monetization": None,
                                   "maintainability": None}
     assert build.card.score is None
+
+
+async def test_the_services_its_documents_name_count_too(db, shop):
+    shp = uuid.UUID(shop["id"])
+    for name, status in (("Railway Hobby", "active"), ("Sentry", None), ("sentry ", "active"), ("Old", "retired")):
+        await db.execute("insert into services (id, project_id, name, purpose, criticality, status) values "
+                         "(gen_random_uuid(), $1, $2, 'x', 'important', $3)", shp, name, status)
+    await score.save(model=Model(), now=NOW)
+    assert [name.strip().lower() for name in (await cards()).builds[0].facts.services] == ["railway hobby", "sentry"]
+    # One that is a vendor on the Costs page counts once, under the vendor's name
+    for name, status in (("Railway", "in-use"), ("Stripe", "in-use"), ("Later", "planned")):
+        vendor = await db.fetchval("insert into ledger_vendors (id, name) values (gen_random_uuid(), $1) returning id", name)
+        await db.execute("insert into ledger_dependencies (id, vendor_id, project_id, status) "
+                         "values (gen_random_uuid(), $1, $2, $3)", vendor, shp, status)
+    [build] = (await cards()).builds
+    assert [name.lower() for name in build.facts.services] == ["railway", "sentry", "stripe"]
+    assert "It needs 3 outside services" in build.card.line("maintainability").reason
 
 
 async def test_checks_read_long_ago_are_not_known(db, shop):

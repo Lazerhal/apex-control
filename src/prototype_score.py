@@ -42,11 +42,11 @@ from src.config import get_settings
 from src.db.models import (
     DocSyncState, IncomeRecord, IncomeSource, KnownIssue, Project, ProjectExtContentEngine,
     ProjectExtProductTool, ProjectExtSaas, ProjectStage, Recommendation, RepoActivity, ReusableAsset,
-    ServiceRead,
+    Service, ServiceRead,
 )
 from src.db.session import AsyncSessionLocal
 from src.ledger.load import load_register
-from src.ledger.register import MONTH_DAYS, ProjectLedger, amount
+from src.ledger.register import MONTH_DAYS, ProjectLedger, amount, covers
 from src.ledger.sync import accounts as income_accounts
 from src.ledger.totals import INCOME_FRESH
 from src.prototype_rules import (
@@ -326,13 +326,17 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
     return found
 
 
-def _money(ledger: ProjectLedger | None) -> dict:
-    if ledger is None or not ledger.recorded:
-        return {}
-    services = sorted(line.vendor.name for line in ledger.dependencies if line.dependency.status == "in-use")
-    return {"cost_usd": None if ledger.unknown else round(ledger.total_usd, 2),
-            # Costs its documents name may be services too, but nobody says which
-            "services": services if services else None}
+def _money(ledger: ProjectLedger | None, documented: list[str]) -> dict:
+    """What it costs, and the outside services it needs: Ledger's vendors, and those its documents name
+    (documented) that aren't one of the vendors."""
+    vendors = [line.vendor.name for line in ledger.dependencies
+               if line.dependency.status == "in-use"] if ledger else []
+    services = {name.strip().casefold(): one_line(name, 60) for name in documented
+                if not any(covers(vendor, name) for vendor in vendors)}
+    services |= {name.strip().casefold(): one_line(name, 60) for name in vendors}
+    known = ledger is not None and ledger.recorded and not ledger.unknown
+    return {"cost_usd": round(ledger.total_usd, 2) if known else None,
+            "services": sorted(services.values(), key=str.casefold) or None}
 
 
 def _is_free(row: dict) -> bool:
@@ -415,6 +419,12 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
     problems, patterns = await _problems(db, ids), _patterns(everyone)
     scored = set(await db.scalars(select(DocSyncState.project_id).where(
         DocSyncState.project_id.in_(ids), DocSyncState.last_sync_check.is_not(None))))
+    documented = defaultdict(list)
+    for project_id, name in await db.execute(
+            select(Service.project_id, Service.name).where(
+                Service.project_id.in_(ids), or_(Service.status.is_(None), Service.status == "active"))
+            .order_by(Service.name, Service.id)):
+        documented[project_id].append(name)
     down, not_read = defaultdict(list), defaultdict(list)
     for row in await db.scalars(select(ServiceRead).where(
             ServiceRead.project_id.in_(ids), ServiceRead.source.in_(HOSTS))
@@ -441,7 +451,7 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
         patterns=patterns[project.id], uses=uses[project.id], gives=gives[project.id],
         **_checks(project, repos.get(project.id), now), problems=problems[project.id], down=down[project.id],
         not_read=not_read[project.id],
-        **income[project.id], **_money(ledgers.get(project.id)), planned_income=planned[project.id],
+        **income[project.id], **_money(ledgers.get(project.id), documented[project.id]), planned_income=planned[project.id],
         docs_score=(project.completeness_score or 0) if project.id in scored else None,
         docs_behind=sorted(doc_memory.behind(doc_memory.of(project), project.stage)),
     ) for project, memory in wanted}

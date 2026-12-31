@@ -418,7 +418,8 @@ def _lost(one: Scored, check: Check) -> float:
 
 def _next_step(lines: list[Scored], score: int | None) -> str:
     """One thing to do. What is broken now comes first, then, without a score, what would give one, else
-    what costs the most points. Nothing from a line whose value Hunter set: he looked at it already."""
+    what costs the most points in the lines that didn't go well, else what isn't known, else the most
+    of the points still missing. Nothing from a line whose value Hunter set: he looked at it already."""
     def said(fix: str) -> str:
         return fix[0].upper() + fix[1:] + "."
     for one in lines:
@@ -431,12 +432,15 @@ def _next_step(lines: list[Scored], score: int | None) -> str:
         no_value = [check for one in open_lines if one.value is None for check in one.checks
                     if check.got is None]
         return said(max(no_value or unknown, key=lambda check: check.of).fix)
-    known = [(_lost(one, check), check) for one in open_lines for check in one.checks
-             if check.got is not None and one.value is not None and one.value < GOOD_FROM]
-    if known and (most := max(known, key=lambda pair: pair[0]))[0] > 0:
-        return said(most[1].fix)
+    lost = [(_lost(one, check), one.value < GOOD_FROM, check) for one in open_lines if one.value is not None
+            for check in one.checks if check.got is not None and check.got < check.of]
+    lost.sort(key=lambda each: -each[0])  # stable: the plan's order within the same loss
+    if low := [check for _, is_low, check in lost if is_low]:
+        return said(low[0].fix)
     if unknown:
         return said(max(unknown, key=lambda check: check.of).fix)
+    if lost:
+        return said(lost[0][2].fix)
     return "Nothing holds it back that APEX can see. Keep going."
 
 
