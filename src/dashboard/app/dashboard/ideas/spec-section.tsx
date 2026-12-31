@@ -137,7 +137,11 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       setProblem(wrong);
       return;
     }
-    if (await change('', 'PUT', { text: draft.text.trim(), base: savesOver })) setDraft(null);
+    if (await change('', 'PUT', { text: draft.text.trim(), base: savesOver })) {
+      // Closed and opened again meanwhile, he may have typed on: that isn't saved yet, so it stays
+      if (unsaved.get(ideaId) === draft) unsaved.delete(ideaId);
+      keepDraft(null);
+    }
   };
 
   const redraft = async () => {
