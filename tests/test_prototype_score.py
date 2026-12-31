@@ -749,6 +749,21 @@ async def test_the_model_is_not_asked_while_apex_is_paused(client, db, scored):
     assert model.asked == [] and (await kept(db, scored["id"]))["first"]
 
 
+async def test_a_pause_while_the_model_works_stops_the_next_one(client, db, scored):
+    await client.post("/api/projects", json={"name": "Other", "type": "saas", "key": "OTH", "stage": "live"})
+    await db.execute("update projects set (metadata, local_path) = "
+                     "(select metadata, local_path from projects where key = 'SHP')")
+
+    class Pausing(Model):
+        async def complete(self, *args, **kwargs):
+            await db.execute("insert into control_state (id, paused) values (1, true) "
+                             "on conflict (id) do update set paused = true")
+            return await super().complete(*args, **kwargs)
+    model = Pausing(answer(SPEED), answer(SPEED))
+    await score.save(model=model, now=NOW)
+    assert len(model.asked) == 1
+
+
 async def test_a_value_set_while_the_model_works_stays(db, scored):
     class Slow(Model):
         async def complete(self, *args, **kwargs):

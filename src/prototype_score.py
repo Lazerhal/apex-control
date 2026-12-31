@@ -554,10 +554,11 @@ async def save(session_factory=AsyncSessionLocal, model=None, now: datetime | No
     for project_id, seen in looks.items():
         await _change(session_factory, project_id, _remember(seen, now.astimezone(zone()).date()))
     async with session_factory() as db:
-        paused = await approvals.is_paused(db)
         builds = (await scorecards(db, now)).builds
-    wanting = [] if paused else [build for build in builds if _wants_words(build)]
-    for build in wanting[:PER_ROUND]:
+    for build in [build for build in builds if _wants_words(build)][:PER_ROUND]:
+        async with session_factory() as db:
+            if await approvals.is_paused(db):  # each time: a pause can come while the model writes
+                break
         if not await _word(session_factory, build, model or _model()):
             break
     return failed
