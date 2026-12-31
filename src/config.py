@@ -12,6 +12,8 @@ import re
 from src.forge_rules import PROJECT_KEY_PATTERN
 
 MIN_SECRET_LENGTH = 32
+# How long a context pack may be (SCRIBE_PACK_TOKENS and context_pack --tokens)
+PACK_TOKENS_LEAST, PACK_TOKENS_MOST = 10_000, 1_000_000
 
 
 WSL_NIC = "eth0"  # WSL's own virtual network card: its gateway is the Windows host
@@ -100,6 +102,12 @@ class Settings(BaseSettings):
     scout_grok_try_timeout: int = Field(90, ge=60, le=600)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
+    # Scribe's context packs (src/scribe/context_pack.py): each project's repo in one file for
+    # Claude or Grok. Where they go, and about how many tokens one may be
+    scribe_packs_dir: str = "~/.local/state/apex/packs"
+    scribe_pack_tokens: int = Field(80_000, ge=PACK_TOKENS_LEAST, le=PACK_TOKENS_MOST)
+    # The Node that runs Repomix (22 or newer): the one on PATH, or else nvm's newest
+    scribe_node_bin: str = "node"
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing
     # documents, on the local model only. Off until turned on
     night_batch_enabled: bool = False
