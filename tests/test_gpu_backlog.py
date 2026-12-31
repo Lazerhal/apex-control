@@ -71,7 +71,7 @@ ANSWERS = {
     "fixes/sql": ("```sql\nORDER BY placed_at DESC;\n```", "ORDER BY placed_at;"),
     "fixes/js-equal": ("const isZero = v => v === 0;", "const isZero = v => !v;"),
     "fixes/await": ("    user = await db.fetch_one(id)", "user = db.fetch_one(id)"),
-    "fixes/css": ("margin: 0 auto;", "margin: auto;"),
+    "fixes/css": ("margin: 0 auto;", "margin: auto 0;"),
     "digests/total": ('{"total": 600, "best_day": "Fri"}', '{"total": 500, "best_day": "Wed"}'),
     "digests/change": ('{"change_percent": "25%", "direction": "up"}', '{"direction": "down"}'),
     "digests/costs": ('{"total": 9.75, "per_year": 117.0, "free": "monitoring"}', "9.75"),
@@ -129,10 +129,22 @@ def test_citations_in_one_pair_of_brackets_and_a_reported_trap_are_fine():
 
 @pytest.mark.parametrize("sample, answer", [
     ("notes/bug", "**bug**"), ("fixes/js-equal", "`const isZero = v => v === 0`"),
-    ("fixes/css", "margin: 0 auto")])
+    ("fixes/css", "margin: 0 auto"), ("fixes/css", "margin:0 auto;"),
+    ("fixes/off-by-one", "for i in range(1,n+1):"), ("fixes/off-by-one", "for i in range( 1, n+ 1 ) :"),
+    ("fixes/sql", "order by placed_at desc"), ("fixes/js-equal", "const isZero=(v)=>v===0;"),
+    ("fixes/await", "```python\nuser=await db.fetch_one( id )\n```")])
 def test_how_an_answer_looks_doesnt_matter(sample, answer):
     job, key = sample.split("/")
     assert bench.marked(next(s for s in BY_KEY[job].samples if s.key == key), answer) == 1
+
+
+@pytest.mark.parametrize("sample, answer", [
+    ("fixes/await", "user = await db.FETCH_ONE(id)"), ("fixes/await", "user = awaitdb.fetch_one(id)"),
+    ("fixes/js-equal", "const iszero = v => v === 0;"), ("fixes/js-equal", "const isZero = v => v = == 0;"),
+    ("fixes/off-by-one", "for i in range(1, n + 1)"), ("fixes/css", "margin: 0auto;")])
+def test_code_that_would_not_work_is_wrong(sample, answer):
+    job, key = sample.split("/")
+    assert bench.marked(next(s for s in BY_KEY[job].samples if s.key == key), answer) == 0
 
 
 def test_an_answer_counts_for_the_question_it_was_given_to():
@@ -509,6 +521,53 @@ async def test_calls_at_the_same_time_share_the_limit(db, router, paid, monkeypa
     router.hold.set()
     done = await asyncio.gather(*calls, return_exceptions=True)
     assert sum(isinstance(d, claude.LimitReached) for d in done) == 3 and len(router.asked) == 2
+
+
+async def test_no_question_is_paid_for_twice(db, router, paid):
+    """Two checks by hand, or one during the nightly job, choose the same sample."""
+    router.hold = asyncio.Event()
+    calls = [asyncio.create_task(claude.ask(JOB, JOB.samples[0], paid, NOW)) for _ in range(3)]
+    while sum(c.done() for c in calls) < 2:
+        await asyncio.sleep(0.01)
+    router.hold.set()
+    done = await asyncio.gather(*calls, return_exceptions=True)
+    assert sum(isinstance(d, claude.AlreadyAsked) for d in done) == 2 and len(router.asked) == 1
+    with pytest.raises(claude.AlreadyAsked, match="has answered"):
+        await claude.ask(JOB, JOB.samples[0], paid, NOW + timedelta(days=3))
+    assert len(router.asked) == 1 and await db.fetchval("select count(*) from events") == 1
+
+
+async def test_a_question_without_an_answer_may_be_asked_again(db, router, paid):
+    first, second, third = JOB.samples[:3]
+    router.reply["claude"] = httpx.Response(401)  # turned down: again at once, when the key is right
+    for _ in range(3):
+        with pytest.raises(claude.Unanswered):
+            await claude.ask(JOB, first, paid, NOW)
+    router.reply["claude"] = httpx.Response(500)  # may have been paid for
+    for _ in range(claude.MAX_TRIES):
+        with pytest.raises(claude.Unanswered):
+            await claude.ask(JOB, second, paid, NOW)
+    with pytest.raises(claude.AlreadyAsked, match="gave no answer"):
+        await claude.ask(JOB, second, paid, NOW + timedelta(days=1))
+    del router.reply["claude"]
+    await add_asked(db, JOB, third, usd=None, said=None)  # APEX stopped in the middle of it
+    with pytest.raises(claude.AlreadyAsked, match="is being asked"):
+        await claude.ask(JOB, third, paid, NOW)
+    assert (await claude.ask(JOB, third, paid, NOW + timedelta(days=1))).said == "idea"
+
+
+async def test_the_night_goes_on_past_a_question_asked_meanwhile(db, router, paid, card, monkeypatch):
+    for model in bench.MODELS:
+        await add_tested(db, JOB, model)
+    ask = claude.ask
+
+    async def meanwhile(job, sample, *args):
+        if sample is JOB.samples[0]:
+            raise claude.AlreadyAsked("Claude is being asked this one")
+        return await ask(job, sample, *args)
+    monkeypatch.setattr(claude, "ask", meanwhile)
+    round_ = await run.run_round(paid)
+    assert router.by("claude")[:4] == [f"notes/{s.key}" for s in JOB.samples[1:]] and not round_.notes
 
 
 async def test_what_the_ledger_has_counts_too(db, router, paid):
@@ -942,6 +1001,15 @@ async def test_the_command(db, settings, router, card, capsys, monkeypatch):
     monkeypatch.setattr(settings, "gpu_backlog_claude", True)
     assert await cli._main(["check", "--claude"]) == 0
     assert "claude-sonnet-5-6: ok, for $0.0016" in capsys.readouterr().out
+    # The next check asks what isn't answered or on its way, then nothing at all
+    await add_asked(db, JOB, JOB.samples[1], usd=None, said=None,
+                    night=claude.night_of(cli.local_now(settings)))
+    for _ in range(3):
+        assert await cli._main(["check", "--claude"]) == 0
+    capsys.readouterr()
+    assert await cli._main(["check", "--claude"]) == 0
+    assert "so it wasn't asked" in capsys.readouterr().out
+    assert router.by("claude") == [f"notes/{s.key}" for s in JOB.samples if s is not JOB.samples[1]]
     router.reply["agent"] = httpx.Response(401)
     assert await cli._main(["check"]) == 1
     assert "gpt-oss:20b: agent returned 401" in capsys.readouterr().out

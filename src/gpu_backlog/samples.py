@@ -89,6 +89,18 @@ def one_of(*wanted: str) -> Callable[[str], float]:
     return lambda answer: float(plain(answer) in accepted)
 
 
+def code_line(*wanted: str, any_case: bool = False) -> Callable[[str], float]:
+    """1 when the answer is one of these lines of code. Spaces count only where they part two words,
+    and case counts, except with any_case for a language it means nothing in. A semicolon at the end
+    does not."""
+    def parts(text: str) -> list[str]:
+        text = re.sub(r"^```\w*\n|\n?```$", "", text.strip()).strip("`'\"* \n")
+        found = re.findall(r"\w+|[=<>!]+|[^\w\s]", text.casefold() if any_case else text)
+        return found[:-1] if found[-1:] == [";"] else found
+    accepted = [parts(w) for w in wanted]
+    return lambda answer: float(parts(answer) in accepted)
+
+
 # ── Austin: which command a message is ────────────────────────────
 
 _COMMANDS = ["status", "projects", "project", "summary", "missing", "task", "note", "friction",
@@ -420,20 +432,20 @@ FIXES = JobType(
     samples=(
         Sample("off-by-one", "Python. Prints 1 to n, with n.\n\nfor i in range(1, n):  # <- wrong\n"
                              "    print(i)",
-               one_of("for i in range(1, n + 1):", "for i in range(1, n+1):")),
+               code_line("for i in range(1, n + 1):", "for i in range(1, 1 + n):")),
         Sample("sql", "SQL. The newest order first.\n\nSELECT id, placed_at FROM orders\n"
                       "ORDER BY placed_at ASC;  -- <- wrong",
-               one_of("ORDER BY placed_at DESC;", "ORDER BY placed_at DESC")),
+               code_line("ORDER BY placed_at DESC;", any_case=True)),
         Sample("js-equal", "JavaScript. True only for the number 0, not for '' or '0'.\n\n"
                            "const isZero = v => v == 0;  // <- wrong",
-               one_of("const isZero = v => v === 0;", "const isZero = (v) => v === 0;")),
+               code_line("const isZero = v => v === 0;", "const isZero = (v) => v === 0;")),
         Sample("await", "Python, asyncio. user is the row, not a coroutine.\n\n"
                         "async def name_of(db, id):\n    user = db.fetch_one(id)  # <- wrong\n"
                         "    return user.name",
-               one_of("user = await db.fetch_one(id)")),
+               code_line("user = await db.fetch_one(id)")),
         Sample("css", "CSS. The box is centered in its parent, left to right.\n\n.box {\n"
                       "  width: 300px;\n  margin: auto 0;  /* <- wrong */\n}",
-               one_of("margin: 0 auto;")),
+               code_line("margin: 0 auto;", "margin: auto;", any_case=True)),
     ))
 
 

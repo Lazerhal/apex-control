@@ -7,7 +7,8 @@ GPU_BACKLOG_CLAUDE is true, and what keeps the cost down is here, not in whoever
   either limit, or can't be saved, there is no call.
 - After it, the real cost takes the reservation's place. A call that was cut off, or whose cost is
   unknown, goes on counting as the most it could have cost.
-- Each question is asked once, and its answer kept: the next nights use that one.
+- Each question is asked once, and its answer kept: the next nights use that one. Two runs at the
+  same time can't both ask it.
 
 Each call is also a row in model_runs with its cost, as every call through LiteLLM, so Ledger, the
 Costs page and the credit watchdog count it. The limits go by whichever of the two records is higher.
@@ -43,6 +44,10 @@ NOT_CHARGED = re.compile(r"returned 4(?!08|99)\d\d$|\(429\)$|\(ConnectError\)$|\
 
 class LimitReached(Exception):
     """The next call could go past a limit. The message is safe to show."""
+
+
+class AlreadyAsked(Exception):
+    """This question needs no call: another run asked it meanwhile. The message is safe to show."""
 
 
 class Unanswered(Exception):
@@ -128,6 +133,31 @@ async def questions(db: AsyncSession) -> list[Asked]:
                            "known") from None
 
 
+def tries_of(job: JobType, sample: Sample, asked: list[Asked]) -> list[Asked]:
+    """How often Claude was asked this sample, as it is now."""
+    return [a for a in asked if a.job == job.key and a.sample == sample.key
+            and a.asked == job.asked(sample) and a.model == MODEL]
+
+
+def given_up(tries: list[Asked]) -> bool:
+    """Whether it was paid for often enough without an answer. One that was turned down cost
+    nothing, so it doesn't count."""
+    return not any(a.said is not None for a in tries) \
+        and sum(a.counted > 0 for a in tries) >= MAX_TRIES
+
+
+def settled(tries: list[Asked], night: str) -> str | None:
+    """Why a sample with these tries must not be asked now, or None when it may be."""
+    if any(a.said is not None for a in tries):
+        return "Claude has answered this one"
+    if given_up(tries):
+        return f"Claude gave no answer to this one {MAX_TRIES} times"
+    # With no end written: it is going, or the program was stopped in the middle of it
+    if any(a.usd is None and a.error is None and a.night == night for a in tries):
+        return "Claude is being asked this one"
+    return None
+
+
 async def spent(db: AsyncSession, now: datetime) -> tuple[Decimal, Decimal]:
     """(tonight, in all), the higher of the questions' own record and model_runs."""
     asked = await questions(db)
@@ -142,9 +172,12 @@ async def spent(db: AsyncSession, now: datetime) -> tuple[Decimal, Decimal]:
 
 
 async def _reserve(db: AsyncSession, job: JobType, sample: Sample, settings, now: datetime) -> Event:
-    """Saves the most the call can cost, or raises LimitReached. One at a time, a run by hand
-    included: the lock holds from the look at what was spent until the reservation counts."""
+    """Saves the most the call can cost, or raises LimitReached or AlreadyAsked. One at a time, a run
+    by hand included: the lock holds from the look at what was asked and spent until the reservation
+    counts."""
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.gpu_backlog.claude'))"))
+    if reason := settled(tries_of(job, sample, await questions(db)), night_of(now)):
+        raise AlreadyAsked(reason)
     tonight, total = await spent(db, now)
     cost = most(job, sample)
     for so_far, limit, name in (
@@ -164,7 +197,8 @@ async def _reserve(db: AsyncSession, job: JobType, sample: Sample, settings, now
 async def ask(job: JobType, sample: Sample, settings, now: datetime, model: ClaudeModel | None = None,
               session_factory=None) -> Asked:
     """Asks Claude one sample and keeps the answer. Raises LimitReached before a call that could go
-    past a limit, and Unanswered when no reply came. Never cancelled for the GPU's sake: it doesn't
+    past a limit, AlreadyAsked before one that would pay for the same thing twice, and Unanswered
+    when no reply came. Never cancelled for the GPU's sake: it doesn't
     use it, and an answer that is thrown away was paid for."""
     if not settings.gpu_backlog_claude:
         raise LimitReached("GPU_BACKLOG_CLAUDE is false")

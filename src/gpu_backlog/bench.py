@@ -2,9 +2,9 @@
 of work can run.
 
 Each model on this PC gets every sample ROUNDS times, since the same question can go well once and
-badly the next time, and once more each time RETEST_AFTER has passed. Its marks are set against Claude's on the same
-samples (claude.py), when there are any. The result names the kinds of work a model on this PC does
-as well as Claude, with the marks behind that and the money it is about.
+badly the next time, and once more each time RETEST_AFTER has passed. Its marks are set against
+Claude's on the same samples (claude.py), when there are any. The result names the kinds of work a
+model on this PC does as well as Claude, with the marks behind that and the money it is about.
 
 It only recommends: nothing here changes which model does a job. Answers are kept as events, so
 there is no table of their own, and are marked when they are read.
@@ -174,19 +174,6 @@ def due(marks: Marks | None, job: JobType, now: datetime) -> bool:
     return marks.last_at <= now - RETEST_AFTER
 
 
-def tries_of(job: JobType, sample: Sample, asked: list[claude.Asked]) -> list[claude.Asked]:
-    """How often Claude was asked this sample, as it is now."""
-    return [a for a in asked if a.job == job.key and a.sample == sample.key
-            and a.asked == job.asked(sample) and a.model == claude.MODEL]
-
-
-def given_up(tries: list[claude.Asked]) -> bool:
-    """Whether it was paid for often enough without an answer. One that was turned down cost
-    nothing, so it doesn't count."""
-    return not any(a.said is not None for a in tries) \
-        and sum(a.counted > 0 for a in tries) >= claude.MAX_TRIES
-
-
 def for_claude(local: dict[tuple[str, str], Marks], asked: list[claude.Asked],
                night: str) -> list[tuple[JobType, Sample]]:
     """What to ask Claude now, what was never tried first. Only of the kinds of work a model on this
@@ -197,8 +184,8 @@ def for_claude(local: dict[tuple[str, str], Marks], asked: list[claude.Asked],
                    and marks.rounds(job) >= ROUNDS and marks.of(job.samples) >= GOOD for model in MODELS):
             continue
         for sample in job.samples:
-            tries = tries_of(job, sample, asked)
-            if not any(a.said is not None or a.night == night for a in tries) and not given_up(tries):
+            tries = claude.tries_of(job, sample, asked)
+            if claude.settled(tries, night) is None and not any(a.night == night for a in tries):
                 missing.append((len(tries), job, sample))
     return [(job, sample) for _, job, sample in sorted(missing, key=lambda m: m[0])]
 
@@ -289,7 +276,7 @@ async def results(db: AsyncSession, now: datetime) -> list[TypeResult]:
     found = []
     for job in TYPES:
         theirs, costs = Marks(), []
-        tries = {s: tries_of(job, s, asked) for s in job.samples}
+        tries = {s: claude.tries_of(job, s, asked) for s in job.samples}
         for sample, those in tries.items():
             for a in those:
                 if a.said is not None:
@@ -297,7 +284,7 @@ async def results(db: AsyncSession, now: datetime) -> list[TypeResult]:
                     if a.usd is not None:
                         costs.append(float(a.usd))
         # Without a sample Claude never answered, or it would never be compared
-        compared = tuple(s for s in job.samples if not given_up(tries[s]))
+        compared = tuple(s for s in job.samples if not claude.given_up(tries[s]))
         if len(compared) < COMPARED:
             compared = job.samples
         models = []

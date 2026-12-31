@@ -86,13 +86,18 @@ async def _check_claude(settings) -> int:
     """One sample it has no answer to yet, so the money isn't spent for the check alone."""
     try:
         async with AsyncSessionLocal() as db:
-            known = {a.asked for a in await claude.questions(db) if a.said is not None}
-        sample = next((s for s in NOTES.samples if NOTES.asked(s) not in known), None)
+            asked = await claude.questions(db)
+        now = local_now(settings)
+        tries = {s: claude.tries_of(NOTES, s, asked) for s in NOTES.samples}
+        sample = next((s for s in NOTES.samples
+                       if claude.settled(tries[s], claude.night_of(now)) is None), None)
         if sample is None:
-            print(f"{claude.MODEL}: ok (its answers are there already, so it wasn't asked)")
-            return 0
-        answer = await claude.ask(NOTES, sample, settings, local_now(settings))
-    except (claude.LimitReached, claude.Unanswered) as e:
+            answered = any(a.said is not None for those in tries.values() for a in those)
+            print(f"{claude.MODEL}: ok (its answers are there already, so it wasn't asked)" if answered
+                  else f"{claude.MODEL}: not asked, it gave no answer to any of these before")
+            return int(not answered)
+        answer = await claude.ask(NOTES, sample, settings, now)
+    except (claude.LimitReached, claude.AlreadyAsked, claude.Unanswered) as e:
         print(f"{claude.MODEL}: {e}")
         return 1
     print(f"{claude.MODEL}: ok, for {bench.dollars(float(answer.counted))}")

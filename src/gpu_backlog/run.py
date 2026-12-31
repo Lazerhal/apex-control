@@ -221,6 +221,8 @@ async def _claude(round_: Round, night: Night, settings, now: datetime, may_star
                 raise Yielded(reason)
             try:
                 answer = await claude.ask(job, sample, settings, now)
+            except claude.AlreadyAsked:
+                continue
             except claude.Unanswered as e:
                 _failed(round_, night, "claude", str(e))
                 if night.failures["claude"] >= FAILURES:
