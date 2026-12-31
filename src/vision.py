@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 NAME = "vision"  # in LiteLLM and llm.MODELS
 MODEL = llm.MODELS[NAME].model
 LOOK_TASK, RECEIPT_TASK = "austin.picture", "austin.receipt"  # their rows in model_runs
+PAGE_TASK = "oracle.page"
 ANSWER_TOKENS = 3000
 GPU_WAIT_SECONDS = 120  # for each question; a receipt sent without a word is two of them
 OLLAMA_TIMEOUT = 5
@@ -53,6 +54,7 @@ MIN_SIDE = 32
 MAX_CAPTION = 1024  # characters under the picture: as many as Telegram allows
 
 ANSWER_CHARS, TEXT_CHARS = 1500, 2500  # what is shown of each
+PROBLEM_CHARS, MOST_PROBLEMS = 200, 5  # of what is broken on a page
 NAME_CHARS = 80   # a shop or an item on a receipt
 MOST_ITEMS = 40
 CENT = Decimal("0.01")
@@ -71,6 +73,14 @@ NOT_INSTALLED = ("Reading pictures is off: the vision model is not installed yet
 class VisionError(Exception):
     """The picture was not read. The message is safe to show and to store: it never says what is
     in the picture."""
+
+
+class NoTurn(VisionError):
+    """The GPU was held or busy (/gpu): the picture was never looked at."""
+
+
+class Unclear(VisionError):
+    """The model looked at a page and did not say whether it is broken."""
 
 
 @dataclass(frozen=True)
@@ -188,6 +198,21 @@ receipt, like "12.50". Use an empty string for anything it does not show or that
 - subtotal, tax, tip, total: as printed. Add up several taxes. total is what was paid"""
 
 
+WHATS_BROKEN = """This is a picture of a web page as a visitor sees it, down to about two screens.
+Say whether something on it is plainly broken. Answer in JSON:
+
+- broken: true only when you can see it is broken, else false
+- problems: what is broken and where on the page, one short sentence each, at most 5. Empty when
+  nothing is
+
+Broken means: an error message, a page that says it was not found or can't be shown, a page that is
+blank or still loading, pictures that did not load, words printed over other words, or code or
+placeholders where words belong, such as undefined, NaN or {{name}}. These are not broken: the
+design, the wording, small or grey text, adverts, cookie notices, sign-in pages, a page that only
+checks whether its visitor is a person or says it blocked this one, and a page that goes on below the
+picture or ends before it."""
+
+
 def _object(**properties) -> dict:
     return {"type": "object", "properties": properties, "required": list(properties),
             "additionalProperties": False}
@@ -199,6 +224,7 @@ RECEIPT_SCHEMA = _object(
     shop=_TEXT, date=_TEXT, currency=_TEXT,
     items={"type": "array", "items": _object(name=_TEXT, amount=_TEXT)},
     subtotal=_TEXT, tax=_TEXT, tip=_TEXT, total=_TEXT)
+BROKEN_SCHEMA = _object(broken={"type": "boolean"}, problems={"type": "array", "items": _TEXT})
 
 # A caption that says the picture is a receipt, rather than asking something about it
 _SAYS_RECEIPT = re.compile(r"(?:(?:this|here)(?:['’]s| is)\s+)?(?:(?:a|an|the|my)\s+)?"
@@ -368,6 +394,22 @@ class Reader:
             raise VisionError("I couldn't make out anything in that picture")
         return reading
 
+    async def problems(self, data: bytes) -> list[str]:
+        """What is plainly broken on a picture of a web page, in the model's words. Empty: nothing.
+        Unclear when it says something is and not what: neither a finding nor a page that is fine."""
+        url = picture_url(data)
+        if await self.is_installed() is False:
+            raise VisionError(NOT_INSTALLED)
+        found = _answer(await self._ask(WHATS_BROKEN, url, BROKEN_SCHEMA, PAGE_TASK))
+        said = found.get("problems")
+        problems = list(dict.fromkeys(filter(None, (
+            _plain(one, PROBLEM_CHARS) for one in (said if isinstance(said, list) else [])))))
+        if found.get("broken") is False:
+            return []
+        if found.get("broken") is not True or not problems:
+            raise Unclear("The vision model did not say clearly whether the page is broken")
+        return problems[:MOST_PROBLEMS]
+
     async def _receipt(self, url: str) -> Receipt:
         found = _answer(await self._ask(READ_RECEIPT, url, RECEIPT_SCHEMA, RECEIPT_TASK))
         from src.config import get_settings
@@ -377,6 +419,8 @@ class Reader:
         try:
             return await self.model.complete(SYSTEM, question, task_type=task, sensitive=True,
                                              picture=url, schema=schema)
+        except (llm.GpuHeldError, llm.GpuBusyError) as e:
+            raise NoTurn(f"The picture could not be read: {e}") from None
         except llm.ProviderError as e:
             # What LiteLLM answers while APEX's key may not use the model, or it doesn't have it
             hint = (". LiteLLM may not have the model yet: do step 2 of Pictures and receipts in "
@@ -384,10 +428,13 @@ class Reader:
             raise VisionError(f"The picture could not be read: {e}{hint}") from None
 
 
-def make_reader() -> Reader:
+def make_reader(batch: bool = False) -> Reader:
+    """batch: for a job nobody waits on. It goes behind Austin's replies, and a hold on the GPU
+    (/gpu) stops it at once."""
     from src.config import get_settings
-    return Reader(llm.RoutedModel(NAME, get_settings().litellm_apex_key, max_tokens=ANSWER_TOKENS,
-                                  gpu_kind=gpu_broker.INTERACTIVE, gpu_wait=GPU_WAIT_SECONDS))
+    return Reader(llm.RoutedModel(
+        NAME, get_settings().litellm_apex_key, max_tokens=ANSWER_TOKENS, gpu_wait=GPU_WAIT_SECONDS,
+        gpu_kind=gpu_broker.BATCH if batch else gpu_broker.INTERACTIVE, gpu_stop_on_hold=batch))
 
 
 # ── By hand ───────────────────────────────────────────────────────

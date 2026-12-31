@@ -1,7 +1,7 @@
 """ledger_purchases: things bought once, for a project or for no project (src/ledger/purchases.py)
 
 Revision ID: c4a7e29d5b13
-Revises: a6f4c81e2d95
+Revises: d7a1f3c58e24
 Create Date: 2026-12-31 05:00:00.000000
 
 """
@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'c4a7e29d5b13'
-down_revision: Union[str, Sequence[str], None] = 'a6f4c81e2d95'
+down_revision: Union[str, Sequence[str], None] = 'd7a1f3c58e24'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

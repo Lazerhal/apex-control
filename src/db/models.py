@@ -201,12 +201,14 @@ class Decision(Base):
     apex_decision_id = Column(String(10))
     date = Column(Date, nullable=False, server_default=func.current_date())
     title = Column(String(200), nullable=False)
-    context = Column(Text, nullable=False)
+    context = Column(Text)
     options_considered = Column(ARRAY(Text))
     decision_made = Column(Text, nullable=False)
     rationale = Column(Text, nullable=False)
     made_by = Column(String(100), default="Hunter Lazenby")
     revisit_trigger = Column(Text)
+    # The apex_decision_id of the project's later decision that took its place. NULL: it stands
+    replaced_by = Column(String(10))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     project = relationship("Project", back_populates="decisions")

@@ -8,7 +8,8 @@ The next run finds the finding by it, so each issue (or site, kind and week) has
   brought up to date; its status is Hunter's and stays
 - rejected: left alone for good
 - done: left alone, except a Sentry issue that came back after Hunter marked it done (events
-  REOPEN_AFTER past that, or Sentry calls it regressed): it is new again, saying so
+  REOPEN_AFTER past that, or Sentry calls it regressed), or a page that Oracle still finds broken
+  that long after (src/site_look.py): it is new again, saying so
 
 An open finding of a Sentry project or Plausible site that was read whole this run, with no draft
 for it, has stopped: no events in the last 24 hours (or resolved in Sentry), or traffic back in
@@ -28,11 +29,13 @@ from src.findings_ingest.sources import REF_PREFIX, Draft
 
 logger = logging.getLogger(__name__)
 
-# A Sentry issue still happening this long after its finding was marked done was not fixed
+# What still happens this long after its finding was marked done was not fixed
 REOPEN_AFTER = timedelta(hours=24)
 OPEN = ("new", "reviewed", "accepted", "in-progress")
 CAME_BACK = " It came back after this finding was marked done."
 QUIET_SIGNAL = "Quiet at the last read"
+NOT_SEEN = "No longer seen at the last look, or Oracle no longer looks at the page. Before: "
+# By the first two words of the ref, else by its source
 QUIET_RATIONALE = {
     "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
     "plausible": "Back within the usual range at the last read. Before: ",
@@ -44,6 +47,9 @@ QUIET_RATIONALE = {
     "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
     # src/kill_score.py
     "oracle": "Not flagged any more, or the project is parked or retired. Before: ",
+    # src/site_look.py: what the server answers, and what a picture of the page shows
+    "oracle answer": NOT_SEEN,
+    "oracle look": NOT_SEEN,
 }
 # The module a source's findings come from, when it isn't sentinel
 MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle"}
@@ -57,7 +63,7 @@ def ref_of(signals) -> str | None:
 
 
 def comes_back(draft: Draft, finding: Recommendation) -> bool:
-    if draft.source != "sentry" or draft.seen_again_at is None:
+    if draft.source not in ("sentry", "oracle") or draft.seen_again_at is None:
         return False
     done_at = finding.reviewed_at or finding.updated_at
     if done_at is None:
@@ -85,7 +91,10 @@ def quiet(finding: Recommendation, now: datetime) -> bool:
     signals = list(finding.supporting_signals or [])
     if any(isinstance(s, str) and s.startswith(QUIET_SIGNAL) for s in signals):
         return False
-    source = (ref_of(signals) or "").split(" ", 1)[0]
+    words = (ref_of(signals) or "").split(" ")
+    source = " ".join(words[:2])
+    if source not in QUIET_RATIONALE:
+        source = words[0]
     ref = [s for s in signals if isinstance(s, str) and s.startswith(REF_PREFIX)]
     rest = [s for s in signals if s not in ref]
     finding.supporting_signals = [*rest, f"{QUIET_SIGNAL} ({now:%Y-%m-%d %H:%M} UTC)", *ref]
