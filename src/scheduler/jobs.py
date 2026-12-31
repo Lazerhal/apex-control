@@ -134,6 +134,16 @@ async def semantic_index() -> str | None:
     return await run_job()
 
 
+async def site_look() -> str | None:
+    from src.site_look import run_job
+    return await run_job()
+
+
+async def forge_look() -> str | None:
+    from src.forge_look import run_job
+    return await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -373,6 +383,22 @@ JOBS = (
         # off keeps what it did
         run=semantic_index, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
         quiet=True),
+    JobSpec(
+        id="site-look", name="Look at the live pages",
+        description="Takes a picture of each project's live page, has the vision model on this PC "
+                    "look at it, and makes a finding when it looks broken twice. Does nothing until "
+                    "LOOK_BROWSER is set; stops while the GPU is held (/gpu).",
+        # RUN_SECONDS in src/site_look.py, and the page it is at by then
+        trigger=lambda tz: CronTrigger(hour=5, minute=30, timezone=tz),
+        run=site_look, timeout_seconds=45 * 60, module="oracle"),
+    JobSpec(
+        id="forge-look", name="Look at Forge's pages",
+        description="Has the vision model on this PC read the pictures the Forge worker took of the "
+                    "pages a PR changes, and says on the PR what looks broken. Does nothing until "
+                    "FORGE_LOOK_BROWSER is set for the worker; waits while the GPU is held (/gpu).",
+        trigger=lambda tz: CronTrigger(minute="3-59/5", timezone=tz),
+        # MOST_PER_RUN requests in src/forge_look.py, of MOST_PAGES pictures each
+        run=forge_look, timeout_seconds=40 * 60, module="forge", quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "

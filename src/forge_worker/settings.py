@@ -44,6 +44,9 @@ class WorkerSettings(BaseSettings):
     # the period is used, nor once this many ran in the last 7 days
     grok_reserve_percent: int = Field(50, ge=0, le=100)
     grok_jobs_per_week: int = Field(10, ge=0)
+    # Pictures of the pages a request changes (pages.py). Empty: none are taken. With it, the pictures
+    # wait in worktree_root/PICTURES_DIR for the API's forge-look job, which reads them
+    look_browser: str = ""
     poll_seconds: float = Field(10, gt=0)
     # How long a worktree or branch that could not be cleaned up is left before the next try
     cleanup_retry_seconds: float = Field(600, ge=0)

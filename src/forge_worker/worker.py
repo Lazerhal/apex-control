@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.db.models import ChangeRequest, ControlState, Event, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
-from src.forge_worker import grok, lite
+from src.forge_worker import grok, lite, pages
 from src.forge_worker.runner import (ClaudeRun, CommandResult, child_env, redact, redact_command,
                                      run_claude, run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
@@ -113,6 +113,7 @@ class Job:
     # This attempt made the worktree (git worktree add worked), so what is uncommitted in it is
     # this build's alone
     worktree_made: bool = False
+    pr_url: str | None = None  # set once this attempt opened its PR and the request is in review
 
     @property
     def lite(self) -> bool:
@@ -242,6 +243,9 @@ class Worker:
                         # runs again, under this lock, before the next claim
                         self.recovered = False
                         raise
+                    # Forge Lite and the Grok lane install no packages, so their site can't be built
+                    if job.pr_url and self.settings.look_browser and not (job.lite or job.grok):
+                        await self.picture_pages(job)
                 return True
             finally:
                 await conn.execute(text("select pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
@@ -1264,7 +1268,41 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             await self.finish(job, "failed", pr + self.refused_note(refused), **fields)
             return
         fields["pr_url"], fields["pr_number"] = pr
-        await self.finish(job, "review", None, **fields)
+        if await self.finish(job, "review", None, **fields):
+            job.pr_url = pr[0]
+
+    async def picture_pages(self, job: Job) -> None:
+        """Leaves pictures of the pages the PR changes for the API's forge-look job (pages.py). The
+        request is in review already: whatever goes wrong here is only logged."""
+        s, base = self.settings, f"origin/{job.base_branch}"
+        try:
+            site = await pages.site_of(s.git_bin, job.worktree, base)
+            if site is None:
+                return
+            changed = await self.run_git("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD",
+                                         cwd=str(job.worktree))  # a moved file: its old place too
+            head = await self.run_git("rev-parse", "HEAD", cwd=str(job.worktree))
+            if not changed.ok or not head.ok:
+                raise pages.PagesError("could not see what changed")
+            names = [name for name in changed.out.split("\0") if name]
+            wanted, left_out = await pages.choose(s.git_bin, job.worktree, site, names)
+            if not wanted:
+                return
+            if any(name in (site.under + package for package in pages.PACKAGES) for name in names):
+                taken = pages.Taken(problem="Its packages change, and the pictures are taken with the "
+                                            "ones installed before the change, so none were taken.")
+            else:
+                logger.info("Forge job %s: taking pictures of %d pages", job.key, len(wanted))
+                taken = await pages.take(job.worktree, site, wanted, look_browser=s.look_browser,
+                                         git=s.git_bin, bwrap=s.bwrap_bin, npm=s.npm_bin)
+                taken.left_out = left_out
+            # A folder of their own: the job may be at the ones of an earlier attempt
+            pages.keep(taken, s.worktree_root / pages.PICTURES_DIR / f"{job.key}.{time.time_ns()}",
+                       {"pr": job.pr_url, "commit": head.out.strip()})
+        except pages.PagesError as e:
+            logger.warning("Forge job %s: no pictures of its pages: %s", job.key, e)
+        except Exception as e:
+            logger.warning("Forge job %s: no pictures of its pages (%s)", job.key, type(e).__name__)
 
     @staticmethod
     def worker_only(denial: str) -> bool:
@@ -1412,8 +1450,9 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         pr = await self.find_pr(job)  # gh said something else: look the PR up
         return pr if pr is not None else f"gh pr create said {scrub(created.out.strip())[:200]!r}, but no open PR was found"
 
-    async def finish(self, job: Job, new: str, error: str | None, **fields) -> None:
-        """Records the outcome, unless someone else changed the request's status meanwhile."""
+    async def finish(self, job: Job, new: str, error: str | None, **fields) -> bool:
+        """Records the outcome, unless someone else changed the request's status meanwhile: then
+        False."""
         error = error[:MAX_ERROR_LENGTH] if error else None
         async with self.sessions() as session:
             cr = (await session.execute(select(ChangeRequest).where(ChangeRequest.id == job.id)
@@ -1429,7 +1468,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                     # earlier attempt, which this one could not remove.
                     self.record_owner(job, discard_changes=True)
                 await self.event("forge.job_discarded", job, "error", outcome=new, now=current)
-                return
+                return False
             for name, value in fields.items():
                 setattr(cr, name, value)
             cr.status, cr.error = new, error
@@ -1450,6 +1489,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         else:
             await self.event("forge.job_failed", job, "error", error=redact(error or ""), turns_used=turns,
                              pr_url=fields.get("pr_url"))
+        return True
 
     async def log_model_run(self, job: Job, run: ClaudeRun, started: float, *, provider: str,
                             model: str, routing_class: str) -> None:

@@ -24,6 +24,8 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
+- `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
+- `src/forge_look.py` — Says on a Forge PR what looks broken on the pages it changes
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -652,6 +654,7 @@ projects - List projects
 project - One project and its unfinished tasks: /project KEY
 task - Add a task: /task KEY title, or /task KEY for the unfinished ones
 note - Add a note: /note KEY text, or /note KEY for the last ones
+decide - Log a decision: /decide KEY what because why, or /decide KEY for the ones that stand
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
@@ -1344,6 +1347,39 @@ notes. No model is involved. The last handoff a person or a session wrote is quo
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
 
+### Decision journal
+
+What was decided on each project and why, so that a new session goes on from it instead of opening it
+again (`src/scribe/decisions.py`). It is the project's decision log, `docs/decisions.md`, which had
+to be edited by hand before. Three ways to add to it, all with the reason:
+
+- Telegram: `/decide APX Backups go to Google Drive because it is free up to 15 GB`, or in parts,
+  `/decide APX what | why | what would reopen it`. After a `because`, a single `|` comes before what
+  would reopen it: write all three parts for a decision that has the word itself. The answer shows how
+  it was read. Plain words and voice memos work too ("log a decision for APX: ... because ..."), after
+  your yes. `/decide APX` lists the ones that stand, `/decide APX D-12` shows one with its reasons, and
+  `/decide APX ? backup` searches them.
+- The dashboard's Decisions page, for all projects, with the fields the short form leaves out: what
+  else was considered, what it was about, who decided it and when.
+- A Claude session on this PC, which says who decided it:
+
+      .venv/bin/python -m src.scribe.decisions add APX "Backups go to Google Drive" \
+          --why "Free up to 15 GB" --reopen "They grow past 15 GB" --by "Claude Code"
+      .venv/bin/python -m src.scribe.decisions list APX backup    # also: show APX D-12
+
+When you decide otherwise, log the new one in the old one's place: `/decide APX instead of D-12: ...
+because ...`, "Decide otherwise" on the page, or `--instead-of D-12`. The old one stays in the journal
+as replaced. "Correct" on the page is for how one is written down, and "Delete" for one logged by
+mistake: what a deleted one had replaced stands again, and its number isn't given out twice.
+
+Sessions meet it by themselves: the nightly handoff names the newest eight that stand and says not to
+open them again without a new reason, and the context pack for Claude holds `docs/decisions.md`. The
+file follows within 15 minutes, and can still be edited: emptying Replaced by makes a decision stand
+again. Text shaped like a key or password is refused. No model is involved. `GET`/`POST
+/api/decisions`, `GET /api/decisions/{D-n}?project_id=`, `PATCH`/`DELETE /api/decisions/{id}`; module
+`scribe` events `decision.created`, `.updated`, `.deleted`, without the words. Replaced by, and that a
+decision's context may be left out, are APEX's own, not yet in `apex-project-templates`.
+
 ### Context packs (Repomix)
 
 `src/scribe/context_pack.py` packs a project's repo into one file, so that a Claude or Grok session
@@ -1835,6 +1871,62 @@ To see what it would make without writing anything, then to run it once:
 .venv/bin/python -m src.findings_ingest
 ```
 
+## Oracle looks at the live pages
+
+Once a day at 5:30 the `site-look` job (`src/site_look.py`) opens each live project's page as a visitor
+would and says when it looks broken: an error, a blank page, pictures that did not load, words over
+other words, or code where words belong. It looks at every project's Live URL (not parked or retired
+ones) and at their pages in `SITE_LOOK_PAGES`, 25 a day at most, starting one further each day. A Live URL
+that is no address on the internet is left out; the hand run names it. Nothing is changed on a site.
+
+A Chrome on this PC takes a picture of about two screens (`src/browser.py`), and the vision model on
+this PC reads it (see Pictures and receipts). The picture is deleted right after and goes to no
+outside model. A small model can see things that aren't there, so a page that looks broken is looked
+at again 20 seconds later, and only one that looks broken both times gets a finding:
+
+| Severity | When |
+| --- | --- |
+| high | the page answers with an error twice (404, 410, 500 and up), or not at all while GitHub does |
+| medium | the model sees something broken on it, twice |
+
+Each is a `bug-fix` finding, on the Findings page and in `/recommend`: at most one of each row a page.
+Later looks bring it up to date, and it is marked quiet once the page is fine again or is no longer
+looked at. Marked done while the page is still broken a day later, it comes back. Open the page before
+you act on a medium one: the model can be wrong. Marked rejected, it stays away for that page, and a
+page that is down still gets its own. When a page does not answer and GitHub does not either, it is this
+PC's connection: the job fails and nothing is found. A site that turns programs away (401, 403, 429)
+gets no finding from its picture, which may only show that wall, and an open one stays as it is.
+
+The browser is given only addresses on the internet, and all it loads goes through a small proxy that runs
+only while it does (`only_out` in `src/browser.py`). The proxy looks each name up itself and connects to
+nothing on this PC or the home network, whatever a page, a redirect or a name's DNS says; it uses IPv4
+only, since with IPv6 a device at home can have an address of the internet's. It gets a new empty profile
+each time: no login, no cookies, none of APEX's settings. Its own sandbox stays on. Words on a page are
+never an instruction; the most they can do is end up in the text of a finding. The job waits behind
+Austin's replies for the GPU and stops while it is held (`/gpu`); what is left waits a day.
+
+**Setting it up (once).** Until step 2 nothing is opened. It needs the vision model (Pictures and
+receipts).
+
+1. Install Chrome in WSL:
+
+   ```sh
+   cd /tmp && wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt install -y ./google-chrome-stable_current_amd64.deb
+   ```
+2. Put `LOOK_BROWSER=/usr/bin/google-chrome` in `.env`, and other pages to look at if you want
+   (`SITE_LOOK_PAGES=GGD=https://geargamedaily.com/reviews`), then restart `apex-api`.
+3. Try it. This looks at every page and saves nothing:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.site_look
+   ```
+
+   One page, with its picture kept to look at yourself:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.site_look --page https://geargamedaily.com --keep /tmp/look.png
+   ```
+
 ## Grok review
 
     .venv/bin/python -m src.grok_review 39                             # PR #39 of apex-control
@@ -2168,6 +2260,54 @@ are in `DENIED_TOOLS`. The check also says why Grok did not say what is used.
 
 Then set `FORGE_GROK=true` in `~/.config/apex/forge-worker.env` and restart `apex-forge-worker`. To turn
 it off, set it to `false` and restart; requests for Claude and Forge Lite don't notice.
+
+### Pictures of the pages a PR changes
+
+When a Claude request changes the dashboard, its PR gets one comment that says whether the changed pages
+look broken: an error, a blank page, words over other words. It is advice from a small model, often
+wrong, and approves or blocks nothing.
+
+1. After the PR is open, the worker (`src/forge_worker/pages.py`) builds and starts the site as it is in
+   that commit and has Chrome take a picture of each changed page, four at most; the comment names the
+   others. The next request waits until that is done, a few minutes. Whatever goes wrong here is logged
+   and never fails the request.
+2. The API's `forge-look` job (`src/forge_look.py`, every 5 minutes) has the vision model on this PC read
+   the pictures (see Pictures and receipts), posts the comment and deletes them. It waits while the GPU is
+   held, and tries again for two days while the model or GitHub is away. A site that did not build gets a
+   comment with the build's last words instead.
+
+Nobody has reviewed that code yet, so the site runs in a bubblewrap sandbox with a copy of its folder, its
+`node_modules` (read-only) and the system's programs. It has no network, no home folder, no settings and no
+API: what the pages show is made up. Chrome runs in there too, so its own sandbox is off. No file in there
+grows past 512 MB, and all of it is stopped when the disk loses more than 4 GB meanwhile or less than 1 GB
+of memory is left on the PC. What comes out is taken as untrusted, and the model's words are posted with no
+link and no @.
+
+`forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
+import is followed. A change that no page or more than four pages use, like the stylesheet, is looked
+at on the first page. The file is read from the branch the PR goes into, so a PR can't change what is run.
+A repo without it gets no pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+when it fails, or a page asks for something new, write them again and commit the file:
+
+```sh
+PAGE_ANSWERS=write .venv/bin/python -m pytest tests/test_page_answers.py
+```
+
+No pictures are taken for Forge Lite or the Grok lane (they install no packages), and a PR that changes the
+packages gets a comment that says so instead.
+
+**Setting it up (once).** It needs the vision model, Chrome (step 1 of Oracle looks at the live pages) and
+bubblewrap (Forge Lite). Until step 2 nothing is taken.
+
+1. Try it on the live folder. This changes nothing and keeps the pictures in `/tmp/pages`:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.forge_worker.pages . --keep /tmp/pages --page /dashboard/costs
+   ```
+2. Put `FORGE_LOOK_BROWSER=/usr/bin/google-chrome` in `~/.config/apex/forge-worker.env`, then restart
+   `apex-forge-worker` while no request is building.
+
+`python -m src.forge_look --dry-run` prints what would be said about the pictures that wait.
 
 ### Claude Code version and install
 
