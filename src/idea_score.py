@@ -142,10 +142,11 @@ async def around(db: AsyncSession) -> str:
     keys = {p.id: p.key or p.name for p in projects}
     lines = [f"{p.name} ({p.key or p.type}, {p.stage}): {' '.join((p.short_description or '').split())[:200]}"
              for p in projects]
-    assets = (await db.execute(select(ReusableAsset).order_by(ReusableAsset.name).limit(MAX_ASSETS))
-              ).scalars().all()
+    assets = (await db.execute(select(ReusableAsset).order_by(ReusableAsset.name))).scalars().all()
+    more, assets = len(assets) - MAX_ASSETS, assets[:MAX_ASSETS]
     if assets:
-        lines.append("Parts they can share:")
+        lines.append("Parts they can share" + (f" (and {more} more that aren't listed)" if more > 0 else "")
+                     + ":")
         lines += [f"{a.name}" + (f" (in {keys[a.source_project_id]})" if a.source_project_id in keys else "")
                   + f": {' '.join(a.description.split())[:120]}" for a in assets]
     return "\n".join(lines)[:AROUND_CHARS]
@@ -405,7 +406,11 @@ async def score_ideas(session_factory=None, model=None) -> None:
                                         idea.created_at))
         rest = [idea.id for idea in rest[:PER_ROUND]]
     for idea_id in thin + rest:
-        result = await score_one(idea_id, session_factory, model or _model(), automatic)
+        try:
+            result = await score_one(idea_id, session_factory, model or _model(), automatic)
+        except Exception:  # one idea must not keep the others from their score
+            logger.exception("Idea %s could not be scored", ref(idea_id))
+            continue
         logger.info("Idea %s: %s", ref(idea_id), result)
         if result in ("held", "busy", "paused", "no answer"):
             break  # the others wait for the next round too

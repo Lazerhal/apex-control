@@ -177,7 +177,8 @@ def test_a_quote_in_many_parts_is_looked_for_quickly():
     started = time.monotonic()
     assert not rules.quoted("the shop ... " * 20 + "missing words", text)
     assert rules.quoted("the shop ... " * 20 + "sells the parts", text)
-    assert not rules.quoted("the shop ... " * 200, text)
+    assert not rules.quoted("the shop ... " * 70 + "missing words", text)
+    assert not rules.quoted("the shop ... " * 200, text)  # too long to be a few words
     assert time.monotonic() - started < 1
 
 
@@ -378,6 +379,27 @@ async def test_an_idea_without_a_usable_answer_is_tried_again_then_left(client, 
     assert res.status_code == 200 and res.json()["waiting"] is True and res.json()["problem"] is None
     await run(FakeModel(answer(values(7))))
     assert (await score_of(client, idea))["total"] == 70
+
+
+async def test_one_broken_idea_does_not_keep_the_others_waiting(client, idea, db, monkeypatch):
+    await client.post("/api/ideas", json={"title": "Another", "raw_description": TEXT})
+    real = idea_score.score_one
+
+    async def breaks(idea_id, *args):
+        if str(idea_id) == idea["id"]:
+            raise RuntimeError("broken")
+        return await real(idea_id, *args)
+    monkeypatch.setattr(idea_score, "score_one", breaks)
+    await run(FakeModel(answer(values(7))))
+    assert await db.fetchval("select title from ideas where score_total = 70") == "Another"
+
+
+async def test_a_long_list_of_parts_says_that_it_is_cut(client, idea, db):
+    await db.executemany("insert into reusable_assets (id, name, type, description) values ($1, $2, 'x', 'd')",
+                         [(uuid.uuid4(), f"Part {n:02}") for n in range(43)])
+    model = FakeModel(answer(values(7)))
+    await run(model)
+    assert "Parts they can share (and 3 more that aren't listed):\nPart 00: d" in model.calls[0][0]
 
 
 async def test_an_outage_is_waited_out(client, idea, db):
