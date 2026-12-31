@@ -352,7 +352,9 @@ async def test_the_api_reads_a_receipt(client, answers):
     body = res.json()["receipt"]
     assert (body["shop"], body["day"], body["total"], body["tip"]) == (
         "Example Hardware", "2026-12-03", 32.19, None)
-    assert body["items"][1] == {"name": "Tape", "amount": 8.5} and len(body["problems"]) == 1
+    assert body["items"][1] == {"name": "Tape", "amount": 8.5}
+    # The other problem, once the made-up receipt is two years old
+    assert len([p for p in body["problems"] if "two years" not in p]) == 1
 
 
 async def test_the_api_refuses(client, anon, answers, db):
@@ -571,6 +573,22 @@ async def test_a_download_that_hangs_does_not_hold_the_next_picture(austin, answ
     hung, fine = await asyncio.gather(show(austin, Hanging()), show(austin, FakePicture()))
     assert hung == ["Could not download the picture from Telegram. Try again."]
     assert len(fine) == 1 and fine != hung
+
+
+async def test_words_that_come_while_a_picture_waits_for_its_turn_count(austin, monkeypatch):  # noqa: F811
+    read = []
+
+    async def reading(message, picture, caption):
+        read.append(caption)
+    monkeypatch.setattr(austin.bot, "read_picture", reading)
+    monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.01)
+    async with austin.bot.picture_turn:  # another picture is being read
+        first = asyncio.create_task(show(austin, FakePicture(), album="5"))
+        await asyncio.sleep(0.1)
+        last = asyncio.create_task(show(austin, FakePicture(), "receipt", album="5"))
+        await asyncio.sleep(0.1)
+    await asyncio.gather(first, last)
+    assert read == ["receipt", "receipt"]
 
 
 async def test_an_album_that_comes_in_slowly_waits_for_its_words(austin, monkeypatch):  # noqa: F811

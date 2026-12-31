@@ -2822,7 +2822,7 @@ PICTURE_TIMEOUT_SECONDS = 640
 PICTURE_CONNECT_SECONDS = 5  # an API that is not running is known within this
 # The whole download: Telegram's own limit is for each piece, and the next picture waits for this one
 PICTURE_DOWNLOAD_SECONDS = 120
-CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
+CAPTION_CHARS = 1024  # as MAX_CAPTION in src/vision.py
 RECEIPT_ITEMS_SHOWN = 15
 BOOK_RECEIPT = ("Nothing is booked yet. To book it in Ledger, in US dollars, send the project's key and "
                 "I'll show you the line first. Or send no.\n\nFor no project, send this:\n"
@@ -2946,6 +2946,8 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     typing = asyncio.create_task(show_typing(update.effective_chat))
     try:
         async with picture_turn:
+            if album:  # its words may have come in while this one waited for its turn
+                caption = album_captions.get(album, caption)
             body = await read_picture(message, picture, caption)
     finally:
         typing.cancel()

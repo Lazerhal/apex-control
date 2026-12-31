@@ -50,7 +50,7 @@ MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download
 # the 16,384 it has (num_ctx in infra/litellm/app/config.yaml), with room left for the answer
 MAX_PIXELS = 9_000_000
 MIN_SIDE = 32
-MAX_CAPTION = 500  # characters of what was written under the picture
+MAX_CAPTION = 1024  # characters under the picture: as many as Telegram allows
 
 ANSWER_CHARS, TEXT_CHARS = 1500, 2500  # what is shown of each
 NAME_CHARS = 80   # a shop or an item on a receipt
