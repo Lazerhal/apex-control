@@ -36,6 +36,7 @@ prompt = sys.argv[sys.argv.index("/opt/prompt.md") - 1]
 with open(here / "grok_calls.jsonl", "a") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "prompt": pathlib.Path(prompt).read_text(),
                         "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+print(plan.get("notes", ""), file=sys.stderr, flush=True)
 for event in plan["events"]:
     print(json.dumps(event), flush=True)
 time.sleep(plan.get("sleep", 0))
@@ -436,9 +437,18 @@ async def test_a_grok_that_says_it_by_command_only(client, apx, worker, lane, db
         grok.Allowance(42.5, "2027-01-04T00:00:00Z"), "")
     call = lane.calls("allowance")[-1]
     assert call["argv"] == ["usage", "--json"] and call["env"]["GROK_HOME"] == str(grok.own_folder())
-    # It may be stopped, so it must not renew the login early
-    assert "GROK_AUTH_EARLY_INVALIDATION_SECS" not in call["env"]
+    assert call["env"]["GROK_SHARED_DAEMON"] == "false" and "GROK_AUTH" not in call["env"]
+    # It may be cut off, so it must not renew the login early
+    assert call["env"]["GROK_AUTH_EARLY_INVALIDATION_SECS"] == "0"
     assert (await run_grok(client, worker, db))["status"] == "review"
+
+
+async def test_no_second_question_on_a_login_that_is_ending(lane):  # noqa: F811
+    lane.login(soon(seconds=30))
+    lane.allowance(REFUSED)
+    found, why = await grok.read_allowance(str(lane.bin / "grok"))
+    assert found is None and "not asked, the login has ended or is about to" in why
+    assert [call["argv"][0] for call in lane.calls("allowance")] == ["agent"]
 
 
 @pytest.mark.parametrize("plan,said", [
@@ -753,6 +763,7 @@ async def test_trying_it_out(lane, settings, capsys):  # noqa: F811
     lane.plan(write={"hello.md": "hello\n"})
     assert await grok.try_out(settings) is True
     assert "only its four tools" in capsys.readouterr().out
-    lane.plan([init(["bash"]), said()], write={"hello.md": "hello\n"})
+    lane.plan([init(["bash"]), said()], write={"hello.md": "hello\n"}, notes=f"glob matched nothing {KEY}")
     assert await grok.try_out(settings) is False
-    assert "tools it may not have" in capsys.readouterr().out
+    shown = capsys.readouterr().out
+    assert "tools it may not have" in shown and "Its notes: glob matched nothing" in shown and KEY not in shown

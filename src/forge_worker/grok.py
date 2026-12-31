@@ -255,10 +255,10 @@ def read_usage_command(text: str) -> tuple[Allowance | None, str]:
     return Allowance(float(used), ends if isinstance(ends, str) else None), ""
 
 
-def _said(value) -> str:
-    """Something Grok said, short and safe to show: no login, address or account's id."""
+def _said(value, limit: int = 200) -> str:
+    """The end of something Grok said, short and safe to show: no login, address or account's id."""
     text = re.sub(r"\S+@\S+", "[address]", scrub(str(value)))
-    return cut_text(" ".join(re.sub(r"[\w+/=-]{20,}", "[hidden]", text).split()), 200)
+    return cut_text(" ".join(re.sub(r"[\w+/=-]{20,}", "[hidden]", text).split()), limit, keep_end=True)
 
 
 class Refused(ValueError):
@@ -274,10 +274,9 @@ async def read_allowance(grok: str, lasts: float = 0) -> tuple[Allowance | None,
     folder = own_folder()
     lasts = max(lasts, 300)  # Grok renews its login by itself this long before the end
     renewable = not login(folder)[2]
-    with tempfile.TemporaryDirectory(prefix="forge-grok-") as home:
-        env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "TZ") if name in os.environ}
-        env |= {**GROK_ENV, **COMPAT_OFF, "HOME": home, "GROK_HOME": str(folder),
-                "GROK_AUTH_EARLY_INVALIDATION_SECS": str(int(lasts))}
+    # Grok's background service may still write there for a moment
+    with tempfile.TemporaryDirectory(prefix="forge-grok-", ignore_cleanup_errors=True) as home:
+        env = _outside_environment(home) | {"GROK_AUTH_EARLY_INVALIDATION_SECS": str(int(lasts))}
         try:
             proc = await _spawn([grok, "agent", "--no-leader", "stdio"], home, asyncio.subprocess.PIPE,
                                 env=env)
@@ -311,26 +310,39 @@ async def read_allowance(grok: str, lasts: float = 0) -> tuple[Allowance | None,
             errors.cancel()
         if found:
             return found, ""
-        # Without the early renewal: this one may be stopped at any point
-        del env["GROK_AUTH_EARLY_INVALIDATION_SECS"]
-        found, also = await _usage_command(grok, home, env)
-    return found, "" if found else f"{asked}: {why}; grok usage: {also}"
+        why = f"{asked}: {why}"
+        _, left, problem = login(folder)
+        # This one may be cut off, so it must have no reason to renew the login
+        if problem or left < 2 * ALLOWANCE_SECONDS:
+            return None, f"{why}; grok usage: not asked, the login has ended or is about to"
+        said, also = await _outside([grok, "usage", "--json"], home, {"GROK_AUTH_EARLY_INVALIDATION_SECS": "0"})
+        found, also = (None, also) if also else read_usage_command(said)
+    return found, "" if found else f"{why}; grok usage: {also}"
 
 
-async def _usage_command(grok: str, home: str, env: dict[str, str]) -> tuple[Allowance | None, str]:
+def _outside_environment(home: str) -> dict[str, str]:
+    """For Grok outside the sandbox: on its own login, in an empty home folder, and with a background
+    service of its own if it uses one, so that stopping it never stops a review's."""
+    env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "TZ") if name in os.environ}
+    return env | {**GROK_ENV, **COMPAT_OFF, "GROK_SHARED_DAEMON": "false", "HOME": home,
+                  "GROK_HOME": str(own_folder())}
+
+
+async def _outside(args: list[str], home: str, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """What a short Grok command outside the sandbox printed, and why it failed (or "")."""
     try:
-        proc = await _spawn([grok, "usage", "--json"], home, asyncio.subprocess.DEVNULL, env=env)
+        proc = await _spawn(args, home, asyncio.subprocess.DEVNULL, env=_outside_environment(home) | (env or {}))
     except OSError as e:
-        return None, f"did not start ({type(e).__name__})"
+        return "", f"did not start ({type(e).__name__})"
     try:
         out, err = await asyncio.wait_for(proc.communicate(), ALLOWANCE_SECONDS)
     except TimeoutError:
-        return None, f"no answer in {ALLOWANCE_SECONDS:g} seconds"
+        return "", f"no answer in {ALLOWANCE_SECONDS:g} seconds"
     finally:
         await stop(proc)
     if proc.returncode:
-        return None, f"exit {proc.returncode}, {_said(err.decode(errors='replace')) or 'no reason given'}"
-    return read_usage_command(out.decode(errors="replace"))
+        return "", f"exit {proc.returncode}, {_said(err.decode(errors='replace')) or 'no reason given'}"
+    return out.decode(errors="replace"), ""
 
 
 async def _ask(proc: asyncio.subprocess.Process, number: int, method: str, params: dict):
@@ -498,7 +510,7 @@ async def try_out(settings) -> bool:
         works = run.succeeded and made.is_file() and "hello" in made.read_text()
     print(f"Try:       {'Grok made its file, with only its four tools' if works else problem or run.summary or run.failure}")
     if not works and (notes := run.hide(run.stderr).strip()):  # such as a tool it could not take away
-        print(f"Grok's own notes: {_said(notes)}")
+        print(f"Its notes: {_said(notes, 800)}")
     return works
 
 
@@ -510,12 +522,13 @@ async def check(settings, trying: bool = False) -> bool:
     if problem:
         return False
     program = find_grok(settings.grok_bin)
-    version = await run_command([program, "--version"], tempfile.gettempdir(), settings.command_timeout_seconds)
-    print(f"Version:   {_said(version.out) or 'Grok did not say'}")
+    with tempfile.TemporaryDirectory(prefix="forge-grok-", ignore_cleanup_errors=True) as home:
+        version, failed = await _outside([program, "--version"], home)
+    print(f"Version:   {failed or _said(version) or 'Grok did not say'}")
     used, why = await read_allowance(program, settings.timeout_minutes * 60 + LOGIN_SPARE_SECONDS)
     _, left, no_login = login(own_folder())
     short = "" if no_login or left >= MIN_RUN_SECONDS + LOGIN_SPARE_SECONDS else " (too short; run grok login)"
-    lasts = f"{left / 86400:.0f} more days" if left > 2 * 86400 else f"{left / 60:.0f} more minutes{short}"
+    lasts = f"{left // 86400:.0f} more days" if left > 2 * 86400 else f"{left / 60:.0f} more minutes{short}"
     print(f"Login:     {no_login or f'good for {lasts}'}")
     unknown = "" if used or not settings.grok_reserve_percent else ", so no job starts unless FORGE_GROK_RESERVE_PERCENT=0"
     print(f"Allowance: {used or f'Grok did not say{unknown} ({why})'}")
