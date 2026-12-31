@@ -223,7 +223,8 @@ async def behind(folder: Path, project: Project, on_github: RepoActivity | None,
     that isn't on the checkout's (also not when another branch brought it): nothing here fetches.
     The branches are the ones that changes() reads."""
     if on_github is None or not on_github.last_commit_sha or not on_github.last_commit_at \
-            or on_github.last_commit_at < since or on_github.repo != repo_name(project.github_repo):
+            or on_github.last_commit_at < since \
+            or (on_github.repo or "").lower() != (repo_name(project.github_repo) or "").lower():
         return False
     branch = project.primary_branch or "main"
     branches = [ref for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")
@@ -251,8 +252,11 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
     for project, on_github in rows:
         found = {s.commit: (s.merged_at, s.label, s.headline)
                  for s in await summaries(db, project.id, report.since)}
-        read = not project.github_repo  # nothing is missing of a project that has no repo
+        read = False
         try:
+            # Nothing is missing of a project that has no repo, unless its folder can't be found
+            read = not project.github_repo and (
+                not project.local_path or Path(project.local_path).expanduser().is_dir())
             if folder := folder_of_repo(project):
                 for change in await changes(folder, project.primary_branch, report.since):
                     name = f"#{change.number}" if change.number else change.commit[:7]
@@ -375,8 +379,10 @@ async def gather(sources: tuple[Source, ...] | None = None) -> Week:
     week = Week(report.since, report.until, [h.project for h in report.projects] + report.parked,
                 unread=unread)
     week.numbers = [
-        number("Tasks done", "tasks_done"), number("Tasks added", "tasks_added"),
-        # The report's count, so that it is the one the headline gives
+        # These two as the report counts them, so that they are the ones the headline gives
+        Number(label="Tasks done", now=report.shipped.tasks_done_count,
+               before=sum(p.tasks_done for p in before.projects)),
+        number("Tasks added", "tasks_added"),
         Number(label="Forge requests merged", now=report.shipped.forge_merged_count,
                before=sum(p.changes_merged for p in before.projects)),
         number("Forge requests failed", "changes_failed"), number("New findings", "findings_new"),
@@ -410,8 +416,9 @@ COUNT_WORDS = re.compile(
     r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh"
     r"|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|dozens?|hundreds?|thousands?|twice"
     r"|doubled?|tripled?|percent)\b", re.IGNORECASE)
+EMPHASIS = re.compile(r"(?P<code>`[^`\n]*`)|\*+|(?<!\w)_(?P<said>[^\W_](?:[^`\n]*?[^\W_])?)_(?!\w)")
 # But for those with a # in front, and inside a name
-NUMBERS = re.compile(r"(?<![\w#.,$/-])\$?\d+(?:[.,]\d+)*[\w%-]*")
+NUMBERS =re.compile(r"(?<![\w#.,$/-])\$?\d+(?:[.,]\d+)*[\w%-]*")
 
 
 @dataclass
@@ -490,7 +497,11 @@ class Material:
         text = CITED.sub("", line)
         if not cites:
             cites, text = CITED_AT_THE_END.findall(line), CITED_AT_THE_END.sub("", line)
-        text, numbers = text.strip(), cited_numbers(cites)
+        # Without the marks for bold and italics, or "is **clean**" would get past the checks
+        text = EMPHASIS.sub(lambda mark: mark["code"] or mark["said"] or "", text).strip()
+        numbers = cited_numbers(cites)
+        if not re.search(r"\w", text):
+            return None, ["a line has no words in it, only fact numbers"]
         if not numbers:
             return None, [f'no fact numbers in square brackets at its end: "{text[:60]}"']
         if wrong := [n for n in numbers if not 1 <= n <= len(self.facts)]:

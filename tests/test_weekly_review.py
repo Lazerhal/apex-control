@@ -137,6 +137,10 @@ STATES = Material([
     ("GGD's CI was failing and has a green run [3]", 'says "green"'),
     ("GGD's CI is no longer failing [3]", 'says "no"'), ("GGD's CI isn't failing [3]", 'says "isn\'t"'),
     ("GGD's CI stopped failing [3]", 'says "stopped failing"'),
+    # Whatever marks are around it
+    ("GGD's CI is **clean** but still needs a look [3]", 'says "is clean"'),
+    ("GGD's CI is _clean_ but still needs a look [3]", 'says "is clean"'),
+    ("GGD's CI is *now* live but still needs a look [3]", 'says "now live"'),
     ("Nothing in APX waits for an answer [4, 5]", 'says "Nothing"'),
     # Its own words, but not as it says them
     ("APX's spec is complete [6]", 'says "complete"'), ("The build is done in APX [8]", 'says "done"'),
@@ -202,6 +206,18 @@ def test_the_longest_project_name_counts():
     assert MATERIAL.named("APEX moved, not APXS") == [NOKEY]
     assert MATERIAL.read("Headline: A week [1]\nThis week:\n- APEX Control has its checkout button fixed [1]\n"
                          "Next week:\n- Look at GGD's CI [3]").problems == []
+
+
+def test_marks_are_taken_off_but_names_in_code_stay_whole():
+    facts = [(DONE, Fact("APX: task done: Drop `**options` and `_last_` from run_job", APX))]
+    kept, wrong = Material(facts, [APX]).sentence("**APX** dropped `**options` and `_last_` from _run_job_ [1]")
+    assert wrong == [] and kept.text == "APX dropped **options and _last_ from run_job"
+
+
+def test_a_line_of_nothing_but_numbers_is_left_out():
+    words = MATERIAL.read("Headline: [1]\nThis week:\n- [1]\n- ** ** [2]\nNext week:\n- [3]")
+    assert words.headline is None and words.points == words.plan == []
+    assert all("no words in it" in problem for problem in words.problems) and len(words.problems) == 4
 
 
 def test_a_headline_names_its_facts_too():
@@ -417,6 +433,14 @@ async def test_a_checkout_that_cannot_be_read_is_named(client, db, apx, checkout
     assert "Still here" in sections(week)["Changes merged"][0]
 
 
+async def test_a_local_project_is_only_missing_when_its_folder_is(client, tmp_path):
+    (tmp_path / "notes").mkdir()  # a folder without git: nothing is ever merged there
+    for key, folder in (("NOT", tmp_path / "notes"), ("GON", tmp_path / "gone")):
+        await client.post("/api/projects", json={"name": key, "type": "saas", "key": key,
+                                                 "local_path": str(folder)})
+    assert (await gather()).unread == ["what was merged into GON"]
+
+
 async def test_forges_merges_are_never_said_twice(client, db, apx, checkout):
     for n in range(1, 23):  # the report lists 20 of them
         await change(db, apx, n, "merged")
@@ -440,6 +464,9 @@ async def test_a_checkout_behind_github_is_named(client, db, apx, checkout):
     checkout.commit("On GitHub's main")
     await in_step(db, checkout)
     checkout.git("checkout", "-q", "main")
+    assert (await gather()).unread == ["all of what was merged into APX"]
+    # GitHub takes o/r and O/R for the same repo
+    await db.execute("update projects set github_repo = 'https://github.com/O/R' where key = 'APX'")
     assert (await gather()).unread == ["all of what was merged into APX"]
     checkout.git("merge", "-q", "--ff-only", "fetched")
     assert (await gather()).unread == []
