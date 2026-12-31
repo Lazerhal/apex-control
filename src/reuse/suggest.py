@@ -11,7 +11,7 @@ model):
 - each project's own open tasks, known issues, risks and findings: what it needs
 - what other projects finished: tasks, issues, findings, Forge requests and merged changes
 - semantic search (src/semantic), when it is set up: what is close in meaning, and not only in the
-  same words. Without it there are fewer suggestions, and the ones that hang on it stay as they are
+  same words. Without it there are fewer suggestions, and what it said before still counts (remember)
 
 At most MAX_OPEN suggestions wait for an answer at a time, MAX_EACH a project. Each is a finding of
 type reuse-suggestion, so the Reuse page, the Findings page and /recommend show it. Rejecting one
@@ -42,12 +42,13 @@ from src.db.models import (
 )
 from src.db.session import AsyncSessionLocal
 from src.findings_ingest.sources import Draft
-from src.findings_ingest.store import ref_of, take_turns
+from src.findings_ingest.store import QUIET_SIGNAL, ref_of, take_turns
 from src.findings_ingest.store import save as save_findings
 from src.llm import EMBEDDING_MODELS
 from src.reuse.check import inside, memory_of, own_file
 from src.reuse.match import (
-    ALSO_READ, FIX_CLOSE, Candidate, Closeness, Facts, Need, Size, Solved, candidates, name_of,
+    ALSO_READ, FIX_CLOSE, IN_MEANING, Candidate, Closeness, Facts, Need, Size, Solved, candidates,
+    entry_ref, fix_ref, name_of,
 )
 from src.reuse.patterns import BY_ID
 from src.reuse.wording import Writer
@@ -68,7 +69,6 @@ UNDECIDED = (None, "new", "reviewed")   # Hunter hasn't said what he does with i
 CLOSED = ("rejected", "done")
 WITHDRAWN = "Withdrawn by Oracle"       # how the signal on one it closed itself starts
 OVER = "what it went by is no longer so"
-BY_MEANING = "(found by meaning)"       # how the signal of one that hangs on semantic search ends
 FINISHED_SINCE = timedelta(days=365)
 TITLE_CHARS = 120
 # Findings about the project itself, not Oracle's own or about its documents and costs
@@ -92,6 +92,11 @@ def _source(finding: Recommendation) -> str | None:
     return (ref_of(finding.supporting_signals) or "").split(" ", 1)[0] or None
 
 
+def _quiet(finding: Recommendation) -> bool:
+    """It stopped by itself, and only waits for Hunter to close it (findings_ingest/store.py)."""
+    return any(isinstance(s, str) and s.startswith(QUIET_SIGNAL) for s in finding.supporting_signals or [])
+
+
 async def _needs(db: AsyncSession, ids: list) -> list[Need]:
     """What is open in each project."""
     needs = []
@@ -113,7 +118,7 @@ async def _needs(db: AsyncSession, ids: list) -> list[Need]:
     for f in await db.scalars(select(Recommendation).where(
             Recommendation.project_id.in_(ids), Recommendation.type.in_(PROBLEM_FINDINGS),
             or_(Recommendation.status.is_(None), Recommendation.status.not_in(CLOSED)))):
-        if _source(f) in FINDING_SOURCES:
+        if _source(f) in FINDING_SOURCES and not _quiet(f):
             needs.append(Need("finding", f.id, f.project_id, _title(f.title), f.severity,
                               f"an open finding, {f.severity}", True))
     return [need for need in needs if need.title]
@@ -150,23 +155,20 @@ async def _finished(db: AsyncSession, projects: Iterable[Project], now: datetime
 
 
 async def _closeness(db: AsyncSession, assets: list[ReusableAsset], needs: list[Need],
-                     finished: list[Solved]) -> Closeness | None:
-    """What semantic search has close to each registry entry and to each open problem. None when it
-    can't say: off, not set up, or nothing is indexed."""
+                     finished: list[Solved]) -> Closeness:
+    """What semantic search has close to each registry entry and to each open problem."""
     if not get_settings().semantic_search:
-        return None
+        return Closeness(searched=False)
     model = EMBEDDING_MODELS["embed"].model
     try:
         indexed, _ = await index_state(db, model)
         if not indexed:
-            return None
+            return Closeness(searched=False)
         close = Closeness()
         kinds = ["task", "issue", "risk", "finding"]
         # An item may have changed or been closed since it was indexed: only what is still so counts
         current = await indexed_as_is(db, model)
-        close.changed = {i for need in needs if need.id not in current
-                         for i in (need.id, need.project_id)} | {a.id for a in assets if a.id not in current}
-        close.finished_changed = any(one.kind in kinds and one.id not in current for one in finished)
+        close.changed = {one.id for one in (*assets, *needs, *finished) if one.id not in current}
         open_now = [need.id for need in needs if need.id in current]
         for asset in assets:
             if asset.id not in current:
@@ -185,7 +187,31 @@ async def _closeness(db: AsyncSession, assets: list[ReusableAsset], needs: list[
         return close
     except SemanticError as e:
         logger.info("Reuse suggestions go by words alone: %s", e)
-        return None
+        return Closeness(searched=False)
+
+
+def remember(facts: Facts, findings: list[Recommendation]) -> None:
+    """While semantic search can't say what is close, what it said when a suggestion was made still
+    counts, for as long as the item is there under the same title. So the suggestion goes on as long as
+    its reason, and no longer."""
+    close = facts.closeness
+    for finding in findings:
+        ref, signals = ref_of(finding.supporting_signals) or "", finding.supporting_signals or []
+        said = {signal[:found.start()]: float(found[1]) for signal in signals
+                if isinstance(signal, str) and (found := IN_MEANING.search(signal))}
+        if not said or not ref.startswith(FAMILY) or finding.status in CLOSED:
+            continue
+        for need in facts.needs:
+            score = next((score for text, score in said.items() if text.endswith(f": {need.title}")), None)
+            if need.project_id != finding.project_id or score is None:
+                continue
+            for asset in facts.assets:
+                if ref == f"{FAMILY}{entry_ref(asset.id)}" and close.silent_on(asset.id, need.id):
+                    close.to_asset[asset.id, need.kind, need.id] = score
+            if ref == f"{FAMILY}{fix_ref(need)}":
+                for one in facts.finished:
+                    if f'"{one.title}"' in finding.rationale and close.silent_on(one.id, need.id):
+                        close.to_problem[need.kind, need.id, one.kind, one.id] = score
 
 
 @dataclass
@@ -290,21 +316,8 @@ def _withdrawn(finding: Recommendation) -> bool:
         and _mark(finding.reviewed_at) in (finding.supporting_signals or [])
 
 
-def _by_meaning(finding: Recommendation) -> bool:
-    return any(isinstance(s, str) and s.endswith(BY_MEANING) for s in finding.supporting_signals or [])
-
-
-def _unjudged(finding: Recommendation, ref: str, closeness: Closeness | None) -> bool:
-    """Whether it hangs on semantic search, and that can't say now whether it still holds."""
-    if not _by_meaning(finding):
-        return False
-    return closeness is None or finding.project_id in closeness.changed \
-        or closeness.finished_changed and ref.startswith(f"{FAMILY}fix ") or uuid.UUID(ref.rpartition(" ")[2]) in closeness.changed
-
-
-def choose(found: list[Candidate], findings: list[Recommendation], closeness: Closeness | None) -> Choice:
-    """found: every candidate, the best first. findings: the suggestions made so far, the newest first.
-    closeness: what semantic search could say, for those that hang on it and aren't in found."""
+def choose(found: list[Candidate], findings: list[Recommendation]) -> Choice:
+    """found: every candidate, the best first. findings: the suggestions made so far, the newest first."""
     choice, by_ref = Choice(), {}
     for finding in findings:
         if (ref := ref_of(finding.supporting_signals)) and ref.startswith(FAMILY):
@@ -319,10 +332,6 @@ def choose(found: list[Candidate], findings: list[Recommendation], closeness: Cl
         if candidate := there.get(key):
             choice.chosen.append(candidate)
             used |= candidate.need_keys
-        elif _unjudged(finding, key[1], closeness):
-            # It stays as it is, and what it is about needs no second one. It names that in its signals
-            used |= {m.need.key for c in found if c.target_id == key[0] for m in c.matched
-                     if any(m.need.title in s for s in finding.supporting_signals)}
         else:
             choice.over.append(finding)
             continue
@@ -365,7 +374,7 @@ def draft_of(candidate: Candidate, facts: Facts, words: str | None = None) -> Dr
         source=SOURCE, project_key=facts.projects[candidate.target_id].key, ref=FAMILY + candidate.ref,
         type=SUGGESTION_TYPE, severity=candidate.severity, title=said.title,
         rationale=f"{words}\n\n{said.why}" if words else said.why,
-        signals=[*said.evidence, *([f"{said.meaning} {BY_MEANING}"] if said.meaning else [])],
+        signals=said.evidence,
         suggested_action=said.action, expected_benefit=said.benefit, estimated_effort=candidate.effort)
 
 
@@ -401,6 +410,7 @@ async def look(now: datetime | None = None, session_factory=AsyncSessionLocal
         facts = await gather(db, now or datetime.now(timezone.utc))
         findings = await _suggestions(db)
         db.expunge_all()
+    remember(facts, findings)
     return facts, await measured(candidates(facts), facts), findings
 
 
@@ -408,23 +418,28 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
                   session_factory=AsyncSessionLocal) -> Result:
     now = now or datetime.now(timezone.utc)
     facts, found, before = await look(now, session_factory)
-    choice = choose(found, before, facts.closeness)
+    choice = choose(found, before)
     if not save:
         return Result(facts, choice)
     # The model may take minutes, so it is asked before anything is locked
     by_ref = {(f.project_id, ref_of(f.supporting_signals)): f for f in reversed(before)}
-    words = {}
+    words, asked = {}, {(c.target_id, c.ref): c for c in choice.chosen}
     for candidate in choice.chosen:
         key, plain = (candidate.target_id, FAMILY + candidate.ref), candidate.text(facts).why
         words[key] = words_kept(by_ref.get(key), plain) or (
             await writer.sentence(candidate, facts) if writer else None)
     async with session_factory() as db:
         # Once more, held until they are saved: Hunter may have answered one meanwhile, or closed what
-        # it was about
+        # it was about. What only came up since waits for the next run
         await take_turns(db)
-        open_now = {need.key for need in await _needs(db, list(facts.projects))}
-        found = [c for c in found if not c.need_keys or c.need_keys & open_now]
-        choice = choose(found, await _suggestions(db, hold=True), facts.closeness)
+        facts.needs = await _needs(db, list(facts.projects))
+        was_open = {f.id for f in before if f.status not in CLOSED}
+        found = [replace(c, size=was.size, target_language=was.target_language)
+                 for c in candidates(facts) if (was := asked.get((c.target_id, c.ref)))]
+        findings = [f for f in await _suggestions(db, hold=True)
+                    if f.status in CLOSED or f.id in was_open
+                    or (f.project_id, (ref_of(f.supporting_signals) or "").removeprefix(FAMILY)) in asked]
+        choice = replace(choose(found, findings), waiting=choice.waiting, answered=choice.answered)
         for finding in choice.over:
             _end(finding, now)
         for finding in choice.returned:
@@ -444,7 +459,7 @@ async def run_job() -> None:
 def lines_of(candidate: Candidate, facts: Facts) -> list[str]:
     said = candidate.text(facts)
     return [said.title, f"  Why: {said.why}", *(f"  - {line}" for line in said.evidence),
-            *([f"  - {said.meaning}"] if said.meaning else []), f"  Do: {said.action}"]
+            f"  Do: {said.action}"]
 
 
 async def _main(key: str | None, save: bool) -> int:
@@ -468,7 +483,7 @@ async def _main(key: str | None, save: bool) -> int:
                           choice.waiting)):
         if found := ours(found):
             print(f"{title}:\n" + "\n".join(f"  - {c.text(facts).title}" for c in found))
-    print("Semantic search was used." if facts.closeness is not None
+    print("Semantic search was used." if facts.closeness.searched
           else "Semantic search is not set up or off, so only the same words were matched.")
     if result.counts:
         print(f"Findings: {result.counts['made']} made, {result.counts['updated']} updated, "

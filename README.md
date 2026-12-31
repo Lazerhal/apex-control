@@ -168,9 +168,10 @@ by itself when its reason is gone, such as when the task is closed or you add th
 idea get none, but what they have can still be offered to others.
 
 **With semantic search** (below) an item also counts when it is close in meaning to an entry and to no
-other, for half as much as one with the same words. While it is off or not set up, only words count, and
-suggestions that hung on it stay as they are; so does one whose item changed since the last index run. How close is close enough (`CLOSE`, `CLEARLY` and
-`FIX_CLOSE` in `match.py`) was not measured on real items yet: the preview prints each score.
+other, for half as much as one with the same words. While it is off or not set up, only words count.
+What it said of an open suggestion then still holds, for as long as the item is open under the same
+title. How close is close enough (`CLOSE`, `CLEARLY` and `FIX_CLOSE` in `match.py`) was not measured on
+real items yet: the preview prints each score.
 
     .venv/bin/python -m src.reuse.suggest          # what it would suggest, and why; saves nothing
     .venv/bin/python -m src.reuse.suggest GGD      # only for this project

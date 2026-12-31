@@ -265,6 +265,10 @@ async def test_only_findings_about_the_project_itself_count(client, db, two):
             "supporting_signals) values (gen_random_uuid(), $1, $2, 'high', 'Login crashes', 'x', 'new', $3)",
             ggd, type_, [f"Source: {ref}"])
     assert "GGD could use APX's Sign-in and sessions" in await titles()
+    # One that has gone quiet isn't open any more, though Hunter hasn't closed it
+    await db.execute("update recommendations set supporting_signals = "
+                     "array_prepend('Quiet at the last read (2026-12-30 10:00 UTC)', supporting_signals)")
+    assert await titles() == []
 
 
 # ── Work ──────────────────────────────────────────────────────────
@@ -436,6 +440,21 @@ async def test_an_answer_given_while_it_ran_wins(client, db, two, monkeypatch):
     assert row["status"] == "rejected" and "editors" not in row["rationale"]
 
 
+async def test_what_is_saved_is_what_is_open_after_the_model_wrote(client, db, two):
+    _, ggd = two
+    await task(db, ggd, "Password reset mails", priority="medium")
+
+    class Slow:
+        async def sentence(self, candidate, facts):
+            await db.execute("update tasks set status = 'done' where title = 'Add a login page'")
+            await task(db, ggd, "Ask for 2FA")
+            return "Words. " + ITS_WORDS
+    await suggest.suggest(save=True, writer=Slow(), now=NOW)
+    (made,) = await shown(client)
+    text = made["rationale"] + " ".join(made["supporting_signals"])
+    assert "Password reset mails" in text and "Add a login page" not in text
+
+
 async def test_what_was_closed_while_it_ran_gets_no_suggestion(client, db, two):
     class Slow:
         async def sentence(self, candidate, facts):
@@ -462,24 +481,38 @@ async def test_what_is_close_in_meaning_counts_too(client, db, two, embedder, mo
     assert await titles() == []
     await update_index(embedder)
     result = await suggest.suggest(save=True, now=NOW)
-    assert result.facts.closeness is not None
+    assert result.facts.closeness.searched
     (made,) = await shown(client)
     assert made["severity"] == "low"  # never more on meaning alone
     assert any("(close in meaning, 0." in s for s in made["supporting_signals"])
-    assert any(s.endswith(suggest.BY_MEANING) for s in made["supporting_signals"])
     # Search is off for a while: this one can't be judged, so it stays
     monkeypatch.setattr(get_settings(), "semantic_search", False)
     result = await suggest.suggest(save=True, now=NOW)
-    assert result.facts.closeness is None and len(await shown(client)) == 1
+    assert not result.facts.closeness.searched
+    assert [f["supporting_signals"] for f in await shown(client)] == [made["supporting_signals"]]
+    # But only for as long as its reason: a task that is done, or a project that has it now, ends it
+    for undone, change in (
+            ("update tasks set status = 'open'", "update tasks set status = 'done'"),
+            ("update reusable_assets set used_by_projects = '{}'",
+             "update reusable_assets set used_by_projects = array(select project_id from tasks)")):
+        await db.execute(change)
+        await titles(save=True)
+        assert await shown(client) == []
+        await db.execute(undone)
+        await db.execute("update recommendations set status = 'new'")
+        await titles(save=True)
+        assert len(await shown(client)) == 1
     monkeypatch.setattr(get_settings(), "semantic_search", True)
-    # Changed since it was indexed: what the index has is of the old words, so nothing can be said
+    # Changed since it was indexed: nothing can be said of the new text, so the old answer holds while
+    # the title is the same
+    await db.execute("update tasks set description = 'Opening hours'")
+    await titles(save=True)
+    assert len(await shown(client)) == 1
     await db.execute("update tasks set title = 'Opening hours'")
     await titles(save=True)
-    assert [f["rationale"] for f in await shown(client)] == [made["rationale"]]
-    await update_index(embedder)
-    await titles(save=True)
     assert await shown(client) == []
-    await db.execute("update tasks set title = 'Members sessions'")
+    await update_index(embedder)
+    await db.execute("update tasks set title = 'Members sessions', description = null")
     assert await titles() == []  # not by the new words either, before they are indexed
     await update_index(embedder)
     assert len(await titles(save=True)) == 1
@@ -533,10 +566,10 @@ async def test_a_problem_solved_in_other_words(client, db, embedder):
     assert await titles(save=True) == ["APX finished something like DCL's \"Printer jams\""]
     # The finished one changed since it was indexed: nothing can be said, so the suggestion stays. And
     # nothing else is suggested for the same problem
-    await db.execute("update known_issues set description = 'Printer' where fix_status = 'resolved'")
+    await db.execute("update known_issues set workaround = 'Open the lid' where fix_status = 'resolved'")
     await entry(db, "Printer jams", apx, "src/printer.py")
     result = await suggest.suggest(save=True, now=NOW)
-    assert result.choice.chosen == [] and result.choice.over == []
+    assert len(result.choice.chosen) == 1 and result.choice.over == []
     assert [f["title"] for f in await shown(client)] == ["APX finished something like DCL's \"Printer jams\""]
 
 
@@ -635,6 +668,18 @@ def test_only_the_model_on_this_pc_is_asked():
     ("billing", "Checkout fails", True), ("billing", "Check the outline", False),
     ("billing", "Check out the new layout", False), ("billing", "CheckOut page is slow", True),
     ("billing", "GitHub checkout step fails in CI", False),
+    ("billing", "Refresh the local checkout", False), ("billing", "Checkout step fails", False),
+    ("billing", "Stripe checkout breaks on phones", True), ("billing", "Newsletter subscriptions bounce", False),
+    ("auth", "Add structured logging in production", False),
+    ("logging", "Add structured logging in production", True),
+    ("auth", "Users can't log in", True), ("auth", "LogIn button does nothing", True),
+    ("auth", "Errors in the log in production", False), ("auth", "Newsletter sign-up form", False),
+    ("auth", "Login fails after an hour", True), ("auth", "Sign up with Google", True),
+    ("analytics", "Find a plausible cause", False), ("analytics", "Send goals to Plausible", True),
+    ("prompts", "Add llms.txt", False), ("deploy", "Page is blank after deploy", False),
+    ("deploy", "Page is blank after the deployment", False), ("deploy", "Fix the deploy script", True),
+    ("deploy", "Deploy fails on Railway", True), ("deploy", "Transaction rollback fails", False),
+    ("auth", "Grok login expires", False),
     ("prompts", "Prompt the user for a name", False), ("prompts", "Tune the system prompt", True),
     ("logging", "Keep keys out of the log", False), ("logging", "API keys in the logs", True),
     ("logging", "Change log page", False), ("components", "Component library", False),

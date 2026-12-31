@@ -96,12 +96,16 @@ class Solved:
 
 @dataclass
 class Closeness:
-    """What semantic search has close to each other, with the score. Not by an item that changed since it
-    was indexed: until the next index run nothing can be said of it."""
+    """What semantic search has close to each other, with the score."""
+    searched: bool = True   # False: it is off, not set up, or nothing is indexed
     to_asset: dict[tuple[uuid.UUID, str, uuid.UUID], float] = field(default_factory=dict)
     to_problem: dict[tuple[str, uuid.UUID, str, uuid.UUID], float] = field(default_factory=dict)
-    changed: set[uuid.UUID] = field(default_factory=set)   # what is open and changed, and its projects
-    finished_changed: bool = False                         # something finished did
+    # Items and entries that changed since they were indexed: until the next index run it says nothing
+    # of them
+    changed: set[uuid.UUID] = field(default_factory=set)
+
+    def silent_on(self, *ids: uuid.UUID) -> bool:
+        return not self.searched or not self.changed.isdisjoint(ids)
 
 
 @dataclass
@@ -112,7 +116,14 @@ class Facts:
     finished: list[Solved]
     memories: dict[uuid.UUID, Memory]
     patterns: dict[uuid.UUID, Pattern]   # of the entries that are a known pattern
-    closeness: Closeness | None = None   # None: semantic search can't say
+    closeness: Closeness = field(default_factory=lambda: Closeness(searched=False))
+
+
+def in_meaning(score: float | None) -> str:
+    return f" (close in meaning, {score:.2f})" if score is not None else ""
+
+
+IN_MEANING = re.compile(r" \(close in meaning, (\d\.\d\d)\)$")
 
 
 @dataclass(frozen=True)
@@ -126,8 +137,7 @@ class Matched:
 
     @property
     def line(self) -> str:
-        meaning = f" (close in meaning, {self.score:.2f})" if self.score is not None else ""
-        return f"{self.need.about}: {self.need.title}{meaning}"
+        return f"{self.need.about}: {self.need.title}{in_meaning(self.score)}"
 
 
 @dataclass(frozen=True)
@@ -136,9 +146,16 @@ class Said:
     title: str
     why: str
     evidence: list[str]
-    meaning: str | None     # what semantic search had to say, when the candidate hangs on it
     action: str
     benefit: str
+
+
+def entry_ref(asset_id: uuid.UUID) -> str:
+    return f"entry {asset_id}"
+
+
+def fix_ref(need: Need) -> str:
+    return f"fix {need.kind} {need.id}"
 
 
 def name_of(project: Project) -> str:
@@ -171,7 +188,6 @@ class Candidate:
     matched: tuple[Matched, ...] = ()
     solved: Solved | None = None
     because: str | None = None    # of an implied one
-    hangs_on_meaning: bool = False
     size: Size | None = None
     target_language: str | None = None
 
@@ -210,10 +226,8 @@ class Candidate:
         if (more := len(self.matched) - SHOWN) > 0:
             evidence.append(f"{target} has {_count(more, 'more open item')} about it")
         evidence.append(self._work(target))
-        scores = [m.score for m in self.matched if m.score is not None]
         title, why, action, benefit = getattr(self, f"_{self.kind}")(facts, source, target)
-        return Said(title[:200], why, evidence, "Semantic search matched it, with a score of "
-                    f"{max(scores):.2f}" if self.hangs_on_meaning and scores else None, action, benefit)
+        return Said(title[:200], why, evidence, action, benefit)
 
     def _place(self, facts: Facts) -> str:
         if self.solved:
@@ -304,9 +318,8 @@ def about(facts: Facts) -> dict[tuple[uuid.UUID, uuid.UUID], list[Matched]]:
     """What is open about each entry in each project, the heaviest first: (entry, project) to items."""
     found: dict[tuple, list[Matched]] = defaultdict(list)
     scores: dict[tuple, dict[uuid.UUID, float]] = defaultdict(dict)
-    if facts.closeness:
-        for (asset_id, *key), score in facts.closeness.to_asset.items():
-            scores[tuple(key)][asset_id] = score
+    for (asset_id, *key), score in facts.closeness.to_asset.items():
+        scores[tuple(key)][asset_id] = score
     for need in facts.needs:
         close = sorted(scores.get(need.key, {}).items(), key=lambda item: -item[1])
         clearly = close and close[0][1] >= CLOSE and (
@@ -378,12 +391,11 @@ def _of_entry(facts: Facts, asset: ReusableAsset, target: Project, matched) -> C
     items = matched.get((asset.id, target.id), [])
     better = (asset.quality_score or SOLID) - SOLID
 
-    def made(kind: str, points: float, taken: list[Matched] = (), at: float = 0, because: str | None = None):
-        said = weigh([m for m in taken if m.score is None])
-        return Candidate(kind, f"entry {asset.id}", target.id, source.id, points + better, asset, path,
-                         tuple(taken), because=because, hangs_on_meaning=said < at)
+    def made(kind: str, points: float, taken: list[Matched] = (), because: str | None = None):
+        return Candidate(kind, entry_ref(asset.id), target.id, source.id, points + better, asset, path,
+                         tuple(taken), because=because)
     if pattern is None:
-        return made("listed", weigh(items), items, LACKS_AT) if weigh(items) >= LACKS_AT else None
+        return made("listed", weigh(items), items) if weigh(items) >= LACKS_AT else None
     if memory.commit is None:
         return None  # what it has isn't known
     if pattern.slug in memory.found:
@@ -391,9 +403,9 @@ def _of_entry(facts: Facts, asset: ReusableAsset, target: Project, matched) -> C
         if weigh(problems) < WORSE_AT or any(
                 m.need.problem for m in matched.get((asset.id, source.id), ())):
             return None
-        return made("worse", weigh(problems), problems, WORSE_AT)
+        return made("worse", weigh(problems), problems)
     if weigh(items) >= LACKS_AT:
-        return made("lacks", 1 + weigh(items), items, LACKS_AT)
+        return made("lacks", 1 + weigh(items), items)
     if (implied := IMPLIED.get(pattern.slug)) and (because := implied(target, memory)):
         return made("implied", 1, items, because=because)
     return None
@@ -408,9 +420,8 @@ def _fixes(facts: Facts, targets: dict[uuid.UUID, Project]) -> Iterator[Candidat
         for word in its:
             having[word].append(key)
     close = defaultdict(dict)
-    if facts.closeness:
-        for (kind, id_, *other), score in facts.closeness.to_problem.items():
-            close[kind, id_][tuple(other)] = score
+    for (kind, id_, *other), score in facts.closeness.to_problem.items():
+        close[kind, id_][tuple(other)] = score
     for need in facts.needs:
         if not need.problem or need.project_id not in targets or need.weight < LACKS_AT:
             continue
@@ -428,9 +439,8 @@ def _fixes(facts: Facts, targets: dict[uuid.UUID, Project]) -> Iterator[Candidat
         if options:
             *_, one, score = max(options, key=lambda o: o[:6])
             matched = Matched(need, score)
-            yield Candidate("fix", f"fix {need.kind} {need.id}", need.project_id, one.project_id,
-                            1 + matched.weight, matched=(matched,), solved=one, size=one.size,
-                            hangs_on_meaning=score is not None)
+            yield Candidate("fix", fix_ref(need), need.project_id, one.project_id,
+                            1 + matched.weight, matched=(matched,), solved=one, size=one.size)
 
 
 def candidates(facts: Facts) -> list[Candidate]:

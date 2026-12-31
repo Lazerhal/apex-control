@@ -26,6 +26,12 @@ def _any(*patterns: str) -> re.Pattern:
     return re.compile("|".join(patterns), re.IGNORECASE)
 
 
+# "Logging in fails" is about signing in, and "Add logging in production" is about a log: only with one
+# of these after it, or nothing, is it the first
+_LOG_IN = (r"(?:logging|logged|log) (?:in|out)(?= (?:$|(?:pages?|buttons?|forms?|screens?|links?|fails?|failed"
+           r"|does|doesn|is|takes|loops?|breaks?|again|twice|with|to|users?|on|after) ))")
+
+
 @dataclass(frozen=True)
 class Pattern:
     slug: str         # keep it: the registry entry hangs on it
@@ -38,8 +44,9 @@ class Pattern:
     signs: tuple[re.Pattern, ...] = ()
     files: re.Pattern | None = None         # a whole path, in small letters
     by_folder: bool = False                 # it is a folder of files: name the folder, not each file
-    # What a task or a problem that is about it says (see spaced), as a pattern. Not a word that is
-    # used for other things too: "prompt" alone may be a question to a user. For suggest.py
+    # What the title of a task or a problem that is about it says (see spaced), as a pattern. Rather too
+    # little than too much: not a word that is used for other things too, such as "prompt" for a
+    # question to a user, "checkout" for a repo's, or "logging in". For suggest.py
     asks: str | None = None
 
     @property
@@ -50,9 +57,11 @@ class Pattern:
 PATTERNS = (
     Pattern(
         slug="auth", name="Sign-in and sessions", type="code", tags=("auth", "login", "security"),
-        asks=r"auth|authentication|log ?ins?|sign ?ins?|sign ?ups?|o ?auth|password resets?|jwt"
-             r"|(?:session|login) cookies?|(?:two|2) factor|2 ?fa|(?:logging|logged|signing|signed) (?:in|out)"
-             r"(?! (?:the|a|an|each|every|all|our|its) )",
+        # Not a command line's own login, nor signing up for a newsletter
+        asks=r"auth|authentication|(?<! gh )(?<! grok )(?<! claude )(?<! docker )(?<! npm )(?<! ssh )logins?"
+             r"|sign ?ins?|(?<! newsletter )(?<! email )(?<! list )sign ?ups?|o ?auth|password resets?|jwt"
+             r"|(?:session|login) cookies?|(?:two|2) factor|2 ?fa|(?:signing|signed) (?:in|out)"
+             rf"|{_LOG_IN}",
         description="Signing in, tokens or cookies that keep someone signed in, and the check that "
                     "guards a page or an API route. APEX's version signs JWTs, takes them from a "
                     "header or a cookie, and also lets its own bot in with a key.",
@@ -65,8 +74,11 @@ PATTERNS = (
     Pattern(
         slug="billing", name="Billing and subscriptions", type="code",
         tags=("billing", "payments", "subscriptions"),
-        asks=r"billing|(?<! git )(?<! hub )(?<! actions )checkouts?|check out (?:page|flow|form|button|step)s?"
-             r"|subscriptions?|pay ?walls?|payments?|stripe|pay ?pal|refunds?",
+        asks=r"billing|(?<=^ )checkouts?(?! (?:of|the|a|step|action|job|branch|folder|director|path|code|main) )"
+             r"|check ?out (?:pages?|flows?|forms?|buttons?|sessions?|screens?|links?|totals?)"
+             r"|(?:stripe|pay ?pal|cart|guest|shop|order|payment|mobile) check ?outs?"
+             r"|(?<! newsletter )(?<! email )(?<! event )(?<! push )(?<! activity )subscriptions?"
+             r"|pay ?walls?|payments?|stripe|pay ?pal|refunds?",
         description="Taking payment: checkout, plans, the webhook that says someone paid, and the "
                     "limits of a free plan. The parts worth sharing are checking the webhook's "
                     "signature, handling the same event twice, and one place that says what a plan "
@@ -79,8 +91,8 @@ PATTERNS = (
     Pattern(
         slug="analytics", name="Analytics and error tracking", type="code",
         tags=("analytics", "monitoring", "metrics"),
-        asks=r"analytics|ga4|plausible|post ?hog|sentry|search console|(?:error|event|visitor) tracking"
-             r"|error monitoring",
+        asks=r"analytics|ga4|plausible (?:script|goals?|events?|stats|site)|(?:in|to|from|with) plausible"
+             r"|post ?hog|sentry|search console|(?:error|event|visitor) tracking|error monitoring",
         description="Sending or reading visits, events and errors: Google Analytics, Plausible, "
                     "PostHog, Sentry. APEX's version reads Sentry, Plausible and PostHog and turns "
                     "what stands out into findings; src/service_ingest reads Google Analytics and "
@@ -118,7 +130,7 @@ PATTERNS = (
                _any(r"\byaml\.safe_load\b", r"\brequired_?sections?\b"))),
     Pattern(
         slug="prompts", name="Prompts for AI models", type="prompt", tags=("ai", "prompts", "llm"),
-        asks=r"(?:system|ai|llm|model) prompts?|prompt (?:injections?|templates?)|llms?",
+        asks=r"(?:system|ai|llm|model) prompts?|prompt (?:injections?|templates?)|llm (?:calls?|answers?)",
         description="Prompts with a fixed frame around text that isn't trusted, the answer asked for "
                     "in a form that code can check, and what happens when it isn't. APEX's review "
                     "prompts fence the text with a random marker; src/llm.py sends each job to a "
@@ -136,7 +148,7 @@ PATTERNS = (
     Pattern(
         slug="deploy", name="Deploy and service setup", type="config",
         tags=("deploy", "docker", "hosting"),
-        asks=r"deploys?|deployed|deploying|deployments?|docker|dockerfiles?|docker compose|systemd|rollbacks?",
+        asks=r"(?<! after )(?<! after the )(?:deploys?|deployments?)|docker|dockerfiles?|systemd",
         description="How a project is put live and kept running: Docker and Compose files, the "
                     "host's settings, systemd units and deploy scripts. APEX's version keeps each "
                     "service in its own folder with pinned images, closed networks and a README.",
@@ -169,8 +181,8 @@ PATTERNS = (
     Pattern(
         slug="logging", name="Logging that keeps secrets out", type="code",
         tags=("logging", "security"),
-        asks=r"logging(?! (?:in|out) (?!(?:the|a|an|each|every|all|our|its) ))"
-             r"|logger|log files?|redact(?:s|ed|ing|ion)?|(?:secrets?|keys?|tokens?) in (?:the )?logs?",
+        asks=rf"(?!{_LOG_IN})logging|logger|log files?|redact(?:s|ed|ing|ion)?"
+             r"|(?:secrets?|keys?|tokens?) in (?:the )?logs?",
         description="One place that sets up the log, and a filter that takes keys and tokens out of "
                     "every line. APEX's version does so for every logger, tracebacks included.",
         source=("APX", "src/log_safety.py"),
