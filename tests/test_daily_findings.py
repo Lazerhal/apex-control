@@ -538,14 +538,20 @@ async def test_the_list_ranks_what_others_found_too(ggd, db):
     assert "Sentry, Plausible and PostHog" in [s.source for s in daily.read]
 
 
-async def test_a_kill_score_and_a_reuse_suggestion_are_told_apart(ggd, db):
+async def test_the_findings_of_oracles_other_jobs_are_told_apart(ggd, client, db):
+    res = await client.post("/api/projects", json={"name": "DIY Cutlist", "type": "saas", "key": "DCL", "stage": "live"})
+    other = uuid.UUID(res.json()["id"])
     await put(JobsRegistry(apscheduler_id="kill-scores", name="Kill scores", last_run=AT, last_result="ok"),
               *(Recommendation(project_id=ggd, type=kind, severity="medium", title=kind, status="new", rationale="x",
                                supporting_signals=["what it goes by", f"Source: oracle {ref}"])
-                for kind, ref in (("kill-score", "kill-score 2026-12-31"), ("reuse-suggestion", "reuse login"))))
+                for kind, ref in (("kill-score", "kill-score 2026-12-31"), ("reuse-suggestion", "reuse login"))),
+              *(Recommendation(project_id=other, type="bug-fix", severity="high", title=what, status="new", rationale="x",
+                               supporting_signals=["what it goes by", f"Source: oracle {what} <https://example.com/>"])
+                for what in ("answer", "look")))
     daily, _ = await look_now()
     assert {p.title: (p.evidence[0].source, p.evidence[0].at) for p in daily.picks} == {
-        "kill-score": ("Kill score", AT), "reuse-suggestion": ("Reuse suggestions", None)}
+        "kill-score": ("Kill score", AT), "reuse-suggestion": ("Reuse suggestions", None),
+        "answer": ("Live pages", None), "look": ("Live pages", None)}
 
 
 async def test_the_other_checks_say_how_they_went(ggd, db):

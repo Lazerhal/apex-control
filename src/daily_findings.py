@@ -86,16 +86,19 @@ OTHERS = {
     "doc-freshness": (("scribe",), "Document freshness", timedelta(hours=3)),
     "kill-scores": (("oracle",), "Kill score", timedelta(hours=26)),
     "reuse-suggestions": (("reuse",), "Reuse suggestions", timedelta(hours=26)),
+    "site-look": (("look",), "Live pages", timedelta(hours=26)),
 }
 NAMES = {"sentry": "Sentry", "plausible": "Plausible", "posthog": "PostHog", "ledger": "Credit watchdog",
          "scribe": "Document freshness", "oracle": "Kill score",
-         "reuse": "Reuse suggestions"}
+         "reuse": "Reuse suggestions", "look": "Live pages"}
+# The second word of a ref that starts with "oracle", when it isn't the kill score's
+ORACLES = {"reuse": "reuse", "look": "look", "answer": "look"}
 
 
 def maker(ref: str) -> str:
-    """Whose finding it is, a key of NAMES or SOURCE. Two jobs' refs start with "oracle"."""
-    words = ref.split() or [""]
-    return "reuse" if words[:2] == ["oracle", "reuse"] else words[0]
+    """Whose finding it is, a key of NAMES or SOURCE. Three jobs' refs start with "oracle"."""
+    words = [*ref.split(), "", ""]
+    return ORACLES.get(words[1], words[0]) if words[0] == "oracle" else words[0]
 
 
 # ── What is kept ──────────────────────────────────────────────────

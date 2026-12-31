@@ -216,6 +216,14 @@ class Settings(BaseSettings):
     # Semantic search (src/semantic): every hour what is new or changed is indexed with a local
     # model, once APEX's Postgres has pgvector. false: nothing is indexed and a search is refused
     semantic_search: bool = True
+    # The Chrome that takes pictures of web pages (src/browser.py), as a path. Empty: Oracle doesn't
+    # look at the live pages (src/site_look.py)
+    look_browser: str = ""
+    # Pages to look at beside each project's Live URL: KEY=https://example.com/page, comma separated
+    site_look_pages: str = ""
+    # Where the Forge worker leaves its pictures of the pages a PR changes, for src/forge_look.py:
+    # .pictures under its FORGE_WORKTREE_ROOT
+    forge_pictures_dir: str = "~/forge-worktrees/worker/.pictures"
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False
