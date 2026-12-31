@@ -118,7 +118,7 @@ def inside(repo_path: str | None) -> str | None:
     return "/".join(parts)
 
 
-def _ours(path: str) -> bool:
+def own_file(path: str) -> bool:
     """Not a test or a story, and not something the repo only contains."""
     *folders, name = path.lower().split("/")
     return not (OTHER_FOLDERS | TEST_FOLDERS) & set(folders) and not TEST_FILE.match(name)
@@ -143,7 +143,7 @@ async def look_for(folder: Path, blobs: list[Blob]) -> dict[str, Found]:
         if rule_for(blob.path)[1] == OUTLINE and blob.size <= MAX_FILE_BYTES:  # its own code
             code.append(blob)
         for pattern in PATTERNS:
-            if pattern.files and _ours(blob.path) and pattern.files.search(blob.path.lower()):
+            if pattern.files and own_file(blob.path) and pattern.files.search(blob.path.lower()):
                 scores[pattern.slug][blob.path] = ENOUGH
     for start in range(0, len(code), READ_AT_ONCE):
         texts = await contents(folder, code[start:start + READ_AT_ONCE])

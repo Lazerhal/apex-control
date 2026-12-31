@@ -10,6 +10,7 @@ from src.forge_rules import DEFAULT_MODULE
 import anyio
 import asyncio
 import asyncpg
+import gc
 import logging
 import uuid
 
@@ -21,7 +22,7 @@ router = APIRouter(prefix="/api/events", tags=["events"])
 NOTIFY_CHANNEL = "apex_events"
 HEARTBEAT_SECONDS = 15
 DB_TIMEOUT_SECONDS = 5
-# How long a stream then waits for the connection to close
+# How long the connection then has to close
 DB_CLOSE_SECONDS = 5
 # Most notifications one stream may have waiting before it is ended
 QUEUE_MAXSIZE = 1000
@@ -29,8 +30,8 @@ LISTEN_DSN = db_url.replace("postgresql+asyncpg://", "postgresql://")
 
 async def _read_event_json(event_id: str) -> str | None:
     async with AsyncSessionLocal() as session:
-        # Only the query: a close that is cut off now and then left its connection's place in the
-        # pool taken for good. So not anyio's timeout either, which cancels again and again
+        # Only the query: a close that is cut off now and then leaves its connection's place in the
+        # pool taken. So not anyio's timeout either, which cancels again and again
         async with asyncio.timeout(DB_TIMEOUT_SECONDS):
             event = await session.get(Event, uuid.UUID(event_id))
     if event is None:
@@ -42,21 +43,31 @@ _loads: set[asyncio.Task] = set()
 
 def _load_done(task: asyncio.Task) -> None:
     _loads.discard(task)
-    if not task.cancelled():
+    if task.cancelled():
+        # The cut-off left its connection to garbage collection, which alone gives its place in the
+        # pool back and may be hours away. A second later, as the stream's own error must be gone too.
+        # Costly, but only a database that went silent gets here
+        asyncio.get_running_loop().call_later(1, gc.collect)
+    else:
         task.exception()  # seen, so asyncio doesn't log it as never retrieved
 
 async def _load_event_json(event_id: str) -> str | None:
     """JSON for one event, or None if it no longer exists. Raises if it cannot be loaded."""
-    # Its own task, so nothing cuts it off: a connection to a database that stopped answering can
-    # take minutes to close, and the stream must not wait for that
+    # Its own task: a connection to a database that stopped answering may never close, and the
+    # stream must not wait for that
     task = asyncio.create_task(_read_event_json(event_id))
     _loads.add(task)
     task.add_done_callback(_load_done)
+    limit = DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS
+    # Cut off after all, once, whether or not a stream still waits: a query's connection that went
+    # silent would otherwise keep its place in the pool until a restart. _load_done gets it back
+    cut_off = asyncio.get_running_loop().call_later(limit, task.cancel)
+    task.add_done_callback(lambda _: cut_off.cancel())
     # Shielded so a client disconnect leaves no load behind that ends in time
     with anyio.CancelScope(shield=True):
-        await asyncio.wait({task}, timeout=DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS)
-    if not task.done():
-        raise TimeoutError("The database did not answer, and its connection is still closing")
+        await asyncio.wait({task}, timeout=limit)
+    if not task.done() or task.cancelled():
+        raise TimeoutError("The database did not answer, and its connection did not close")
     return task.result()
 
 class _Backlog:

@@ -22,11 +22,15 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
 - `src/scout/` — Scout: web research with sources
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
+- `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
+- `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
+- `src/forge_look.py` — Says on a Forge PR what looks broken on the pages it changes
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
+- `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -116,10 +120,9 @@ xAI's side.
 templates, workflows, configs and docs one project has and others can use. The Reuse page shows and
 edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
-project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
-findings of type `reuse-suggestion`; nothing writes those yet (the cross-project suggestion engine
-will). Below them is Scribe's [prompt archive](#prompt-archive): the texts of prompts that worked, not
-entries of the registry.
+project's repo links to that file on GitHub. Above the registry the page shows Oracle's
+cross-project suggestions (below). Under it is Scribe's [prompt archive](#prompt-archive): the texts
+of prompts that worked, not entries of the registry.
 
 The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
 
@@ -142,13 +145,50 @@ this one. To see it without waiting for the job:
     .venv/bin/python -m src.reuse GGD      # one
     .venv/bin/python -m src.reuse --save   # what the job does, now
 
+### Cross-project suggestions
+
+Every morning at 6:40 the `reuse-suggestions` job (`src/reuse/suggest.py`) looks for something one
+project has that would help another, and suggests it on the Reuse page. Plain rules decide
+(`src/reuse/match.py`), on what APEX already stores:
+
+| It suggests | When |
+|---|---|
+| A pattern the project doesn't have | The hourly check found none on its main branch, and open tasks, known issues, risks or findings of its own are about it |
+| Another project's version | Its own has open problems (one high, or several), and the other's has none |
+| Logging that keeps secrets out, or analytics | It has none, and it signs people in or takes payments, or is live at its own address |
+| An entry you added yourself | What is open in the project is about it: two of its tags or its whole name in one title, so tags are worth filling in. The entry has to say which project it comes from, and where it is |
+| How another project solved it | An open problem reads like something another project finished in the last year |
+
+Each one says where the thing lives, what in the project it goes by, and about how much work it is: by
+the size of the files in the checkout on this PC, one step more when the other project is in another
+language. That is a rough guess. The local model (qwen3:14b on this PC) may put the reason in a sentence
+above the plain facts. It is kept only when every name and number in it is in the facts, and no other
+model is ever asked.
+
+**Few, and yours to decide.** At most five wait for an answer at a time, two a project. **Dismiss** is
+for good: that thing isn't suggested to that project again (Undo is there until you leave the page;
+later, reopen it on the Findings page). So is marking it done. One you haven't decided on is taken back
+by itself when its reason is gone, such as when the task is closed or you add the project to the entry's
+"used by". Nothing is ever changed in a project. Projects that are paused, parked, retired or only an
+idea get none, but what they have can still be offered to others.
+
+**With semantic search** (below) an item also counts when it is close in meaning to an entry and to no
+other, for half as much as one with the same words. While it is off or not set up, only words count.
+What it said of an open suggestion then still holds, for as long as the item is open under the same
+title. How close is close enough (`CLOSE`, `CLEARLY` and `FIX_CLOSE` in `match.py`) was not measured on
+real items yet: the preview prints each score.
+
+    .venv/bin/python -m src.reuse.suggest          # what it would suggest, and why; saves nothing
+    .venv/bin/python -m src.reuse.suggest GGD      # only for this project
+    .venv/bin/python -m src.reuse.suggest --save   # what the job does, now: for every project
+
 ## Semantic search
 
 `src/semantic/` finds what APEX holds about every project by meaning: "checkout breaks on phones"
 finds a finding called "Cart button does nothing on iOS". It covers projects, registry entries,
 findings, ideas, tasks, notes, decisions, known issues, risks and Scout reports, without what went with a
 deleted project (nor private Scout reports, handoffs or Scribe's files; `sources.py` says why). It is the ground
-for Oracle's registry work, cross-project suggestions and finding de-duplication, which come later.
+for Oracle's cross-project suggestions (above), and for finding de-duplication, which comes later.
 
 - **The model** is `qwen3-embedding:0.6b` in Ollama, `embed` in LiteLLM. It turns a text into 1,024
   numbers, on this PC's GPU only, through the GPU broker: a search goes ahead of batch work, and the
@@ -229,8 +269,85 @@ events per module; new ideas, findings, Scout reports and approvals; machine ale
 project gets a health of good, watch or attention with its reasons (CI failing, critical
 findings, docs in conflict and a failed GitHub read need attention; critical or blocked tasks,
 high findings, stale docs, a low spec score or no commit for 30 days on a live or active project,
-and a cost flag are worth watching). Oracle's written weekly review (Stage 5) and `/weekly` add
-their own words later; the page is the review's data until then.
+and a cost flag are worth watching). "Last week" starts with Oracle's written review.
+
+### Oracle's weekly review
+
+Every Monday at 7:15 the `weekly-review` job (`src/weekly_review.py`) writes up the last seven days: a
+headline, how the week went, and a plan for the next one. Austin sends it, the Reports page shows it
+under "Last week" with the eleven before it, and `/weekly review` sends the newest one again. It reads
+what is stored and each project's main branch, and changes nothing. `WEEKLY_REVIEW=false` in `.env`
+turns it off (then restart `apex-api`). By hand, from the live folder:
+
+    .venv/bin/python -m src.weekly_review          # writes one now and prints it, keeps nothing
+    .venv/bin/python -m src.weekly_review --save   # what the job does, now: kept, and sent to Telegram
+    .venv/bin/python -m src.weekly_review --show   # the newest one there is
+
+Code works out the facts: tasks done, Forge requests and changes merged (in the overnight batch's
+words where it summed one up, else under its own title), what is stuck, projects that need attention,
+serious new findings, what is next up and income, and the counts beside the week before's. The `local`
+model (qwen3:14b on this PC, so nothing leaves it and it costs nothing) then puts them into words. It has
+to say which facts each sentence is from, and a sentence is only kept when
+
+- every name and number in it is in those facts, and they are about the project it names;
+- it gives no counts of its own;
+- it says how things stand as its facts do (`src/weekly_claims.py`, by a list of words): of something
+  still open that it is open, never that it is done, passes or is back, and of something finished never
+  that it is broken. A plan has something open behind it.
+
+An answer that fails is asked for once more, then the sentences that fail are left out. That stops made-up
+names and numbers and the usual ways of getting a state wrong, not every wrong reading, so the page shows
+under each sentence what it is from. When the model gives no answer (the GPU is held for more than 15 minutes, say) or nothing it wrote
+passes, the review goes out in plain facts and says why. What could not be read is named in it, also a
+checkout that is behind GitHub, since nothing is fetched. A review written late (the PC was
+off on Monday, up to a day and a half), or after a Monday without one, starts where the last one ended and
+says how many days it covers. That is 31 at most, and it names the days before those as missing.
+
+Each review is an event (`review.written`, module `oracle`); `GET /api/weekly/reviews?limit=12` gives them.
+To add facts, such as another module's, add a function to `SOURCES` in `src/weekly_review.py`: it gets a
+database session and the week's report, and returns a `Section` or nothing (`fact(..., states=True)` for a
+fact that says how things are, not what somebody wants done). One that fails costs the
+review only its own section.
+
+### Kill score
+
+Which projects should be paused, simplified or retired. Each gets a score from 0 (keep going) to 100
+(the strongest case for stopping), at the end of the Reports page and at `GET /api/kill-scores`. Press
+Why for each part's points, its reason and the evidence behind it. Plain rules (`src/kill_rules.py`) on
+what APEX already stores: no model, no calls, no settings.
+
+| Part | Points | All of them when |
+|---|---|---|
+| Work | 35 | Nobody has worked on it for 90 days in development (counted from 14), 240 live (from 60), 180 paused (from 30), 120 before that (from 30). Work is a commit on the main branch, a task, a note, a decision, a Forge request, a handoff somebody wrote, a Claude Code session or its stage set on its page; never what a bot or APEX itself did, the Forge worker's runs included |
+| Money | 25 | It costs $20 a month or more, and brings in nothing; less for a smaller loss, or when some of it comes in. Costs are Ledger's; income is Ledger's average over 90 days (a younger project's over its own days), or what the project's documents say when Ledger has never read any in US dollars |
+| Use | 25 | Nobody visited it in 7 days; none from 50 visitors on (GA4, or Search Console's clicks when they are more) |
+| Upkeep | 15 | 5 for each critical and 3 for each high finding or known issue that is open, 5 for a hosted part that is down (not for a paused project), 4 for checks that fail on the main branch |
+
+Money and use count only for a project that is live, or paused with a live address. Infrastructure and
+governed systems aren't there to earn or to be visited: a live one gets no points for either, so one that
+simply runs isn't flagged for being left alone. The score is the points a project got of those it could
+get.
+
+**When there is too little data.** A part APEX can't judge is "not known", never 0: a repo not read
+lately, a cost with no figure, income Ledger doesn't read, a site without GA4. So is work when the newest
+thing is a bot's commit, or an open pull request that somebody, or a bot's comment, touched: once those are
+old too, nobody has worked on it since. Upkeep is always judged, on the findings, issues and checks APEX
+has, and names the hosts it couldn't read. With work not known, or
+less than 60% of the weight judged, there is no score, only what is missing. A project in its first 30
+days isn't judged either.
+
+**What it suggests.** From 50 a project is flagged: to simplify, when it is still worked on or pays for
+itself; to retire, when it is paused already, or from 75 with nobody working on it; else to pause. One
+that was paused, or worked on while paused, in the last 30 days is left alone, whatever its score. The
+`kill-scores` job (6:20 every morning) makes one finding of type `kill-score` for each flagged project
+and keeps it up to date, so it also shows on the Findings page and in `/recommend`. It is L1: nothing is
+parked, paused or closed by it. Reject the finding, or mark it done, and that answer stands for 90 days;
+a project that is still flagged then gets a new one. When a project isn't flagged any more, or is parked
+or retired, its open finding is marked quiet. Parked and retired projects get no score.
+
+    .venv/bin/python -m src.kill_score          # every project, with the evidence; saves nothing
+    .venv/bin/python -m src.kill_score GGD      # one
+    .venv/bin/python -m src.kill_score --save   # what the job does, now
 
 ## Parked projects and hidden Forge requests
 
@@ -297,11 +414,12 @@ With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sen
 brief each day at that time. It holds today's calendar events, the emails from the last 24
 hours (sender and subject only, out of the 10 newest), what needs attention (open machine
 alerts, CI failing on a project's default branch, a GitHub read that fails or is out of date,
-approval requests and Grok lessons waiting for you), what APEX did automatically (L4 approvals) in
+approval requests and Grok lessons waiting for you), Oracle's findings of the day (each with its next
+step), what APEX did automatically (L4 approvals) in
 the last day with how to undo each where it can be, Forge's change requests that are open or ended since
 yesterday, each project's open pull requests with their CI (as the GitHub ingestor last read
 them), open and critical tasks, new ideas, and each project's documents score. It only reads
-the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/approvals`,
+the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/findings/daily`, `/api/approvals`,
 `/api/grok`, `/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it
 at once.
 Empty (the default) means no brief at the set time; `/brief` still works. If the calendar, the
@@ -384,6 +502,59 @@ then restart `apex-api`. The first memo downloads the model (`VOICE_MODEL`, defa
 the GPU, faster-whisper also needs NVIDIA's cuBLAS and cuDNN 9 for CUDA 12 (see faster-whisper's
 README); without them memos still work, on the processor. Settings: `VOICE_DEVICE` (`auto`,
 `cuda` or `cpu`), `VOICE_LANGUAGE` (`en`; empty to work it out from each memo).
+
+### Pictures and receipts
+
+Send Austin a photo or a screenshot (a photo, or a JPEG or PNG as a file) and it says what the
+picture shows and which words are in it. What you write under it decides what is read:
+
+- **Nothing:** what it shows. On a screen, also any error or broken-looking part. A picture that
+  turns out to be a receipt is read as one.
+- **A question** ("which test failed?"): the answer, from the picture.
+- **"receipt"** (or "invoice"): the shop, the date, each item, tax, tip and total. Sums check the
+  reading: when the items don't come to the subtotal or total, the total isn't the subtotal, tax and
+  tip, or the date is odd, Austin says what to look at on the receipt itself.
+
+Nothing is booked from a receipt: Ledger has no place for a single purchase yet. Austin offers to
+keep it as a project's note: send the project's key, look at the note it shows, then type `yes`.
+Pictures are read one at a time. In an album, what you write under it counts for every picture, and a
+receipt is only read: send it on its own to keep it. Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken
+as a yes.
+
+The picture is read on this PC by `qwen3-vl:8b-instruct` in Ollama (`vision` in LiteLLM,
+`src/vision.py`, `POST /api/austin/picture`), and the call is refused for a model that is not on this
+PC. The picture is not written to disk, and what was read is not stored or logged: `model_runs` gets
+an `austin.picture` or `austin.receipt` row without it. It waits for the GPU like Austin's other
+replies (see GPU broker), so `/gpu gaming` pauses it. The model's answer can be wrong, as with any
+model: it is told to say when something can't be read, not to guess.
+
+A picture can have 9 million pixels (a 4K screenshot). A larger one is refused with that reason: send
+it as a photo, which Telegram makes smaller, or cut out the part that matters.
+
+**Setting it up (once).** Until step 1 every picture gets a reply that says what to run.
+
+1. Get the model (6.2 GB): `ollama pull qwen3-vl:8b-instruct`
+2. After the deploy, let LiteLLM and APEX's key know it:
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && docker compose restart litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+   ```
+
+   It says `apex: ready` and `hermes: ready`.
+3. Check: both lines end in `ok`.
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.vision check
+   ```
+
+By hand, `.venv/bin/python -m src.vision read <file>` prints what a picture shows, with `--ask "..."`
+for a question and `--receipt` for a receipt. It saves nothing.
+
+Why this model: it is made for documents and screens, has the Apache 2.0 licence, and its
+`-instruct` build answers without a thinking step first. The card holds one model at a time, so it
+takes turns with the others rather than sitting beside them; what it takes on the card is an estimate
+in `src/gpu_broker.py` until it is measured (`infra/ollama/README.md`). To try another one, change it
+in `src/llm.py`, `src/gpu_broker.py` and `infra/litellm/app/config.yaml`.
 
 ## Logs and secrets
 
@@ -486,6 +657,7 @@ projects - List projects
 project - One project and its unfinished tasks: /project KEY
 task - Add a task: /task KEY title, or /task KEY for the unfinished ones
 note - Add a note: /note KEY text, or /note KEY for the last ones
+decide - Log a decision: /decide KEY what because why, or /decide KEY for the ones that stand
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea title | description
@@ -532,12 +704,13 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
 - `/recommend` lists the open findings of every live project (`GET /api/findings`), most severe
   first, each with a 6-character ref; `/recommend KEY` lists one project's. `/recommend ref status`
   marks one (reviewed, accepted, in-progress, done, rejected or new), as the Findings page does.
-  Findings are L1: APEX only suggests, and marking one records what you decided. Oracle's daily
-  findings engine comes in Stage 5; until then the list holds only findings added some other way.
+  `/recommend today` is Oracle's list of the day with its evidence (Daily findings, below).
+  Findings are L1: APEX only suggests, and marking one records what you decided.
 - `/weekly` (or `/weekly 14`, 1 to 31 days) counts what happened, from `GET /api/weekly`: per live
   project the tasks finished (with their titles) and added, notes, handoffs, Forge change requests
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
-  model calls with their cost. Nothing is written and no model is asked.
+  model calls with their cost. Nothing is written and no model is asked. `/weekly review` sends the last
+  review Oracle wrote (Oracle's weekly review, above).
 - `/build` lists the ideas with their refs. `/build ref` files an `idea.to_spec` request (L2,
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
@@ -578,7 +751,7 @@ closed where it lives (`/recommend`, or `docs/known-issues.md`). A parked projec
 There is no table for it and no setting: a report is a note on the project with the tag
 `friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public
 for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
-recommendation engine is meant to start from this list (`friction_log()`).
+daily look (Daily findings, below) reads this list (`friction_log()`) for what keeps coming back.
 
 ## Approvals
 
@@ -671,16 +844,16 @@ after the last one), with the measurements behind them.
 ### GPU broker
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
-waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), Hermes and
-semantic search.
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), the
+`vision` model (pictures sent to Austin), Hermes and semantic search.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
-  local model) and a semantic search go ahead of the overnight batch, the local reviews and the
-  semantic index. Batch work never takes the last of Ollama's two slots, so a question from Hunter
-  never waits behind it.
+  local model, pictures) and a semantic search go ahead of the overnight batch, the local reviews
+  and the semantic index. Batch work never takes the last of Ollama's two slots, so a question from
+  Hunter never waits behind it.
 - **One model at a time.** Jobs for the loaded model share its two slots. A job for another model
-  (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-embedding:0.6b for semantic search) waits
-  until the GPU is clear.
+  (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-vl:8b-instruct for `vision`,
+  qwen3-embedding:0.6b for semantic search) waits until the GPU is clear.
 - **Memory first.** Before a model is loaded, the broker reads the card's free memory with
   `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
   and waits until the model fits. Without `nvidia-smi` that check is left out.
@@ -712,8 +885,8 @@ conversation until `/new`. That needs `HERMES_API_KEY` in APEX's `.env`, the sam
 (except for the first word, see above). The supervisor reports when Hermes is down.
 
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
-runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
-from the Forge worker, `grok.review` and `grok.review_check` from the Grok review, `grok.learn`
+runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build`, `forge.lite`
+and `forge.grok` from the Forge worker, `grok.review` and `grok.review_check` from the Grok review, `grok.learn`
 from Grok's lessons. Rows with the
 routing class `plan` ran on a subscription: `cost_usd` is then what the run would have cost at list
 price, not money spent, so leave them out when you add up spending. A Claude Code or Grok run that
@@ -1176,6 +1349,39 @@ in `local_path`, without fetching), finished tasks, change requests, decisions, 
 notes. No model is involved. The last handoff a person or a session wrote is quoted for 30 days. There
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
+
+### Decision journal
+
+What was decided on each project and why, so that a new session goes on from it instead of opening it
+again (`src/scribe/decisions.py`). It is the project's decision log, `docs/decisions.md`, which had
+to be edited by hand before. Three ways to add to it, all with the reason:
+
+- Telegram: `/decide APX Backups go to Google Drive because it is free up to 15 GB`, or in parts,
+  `/decide APX what | why | what would reopen it`. After a `because`, a single `|` comes before what
+  would reopen it: write all three parts for a decision that has the word itself. The answer shows how
+  it was read. Plain words and voice memos work too ("log a decision for APX: ... because ..."), after
+  your yes. `/decide APX` lists the ones that stand, `/decide APX D-12` shows one with its reasons, and
+  `/decide APX ? backup` searches them.
+- The dashboard's Decisions page, for all projects, with the fields the short form leaves out: what
+  else was considered, what it was about, who decided it and when.
+- A Claude session on this PC, which says who decided it:
+
+      .venv/bin/python -m src.scribe.decisions add APX "Backups go to Google Drive" \
+          --why "Free up to 15 GB" --reopen "They grow past 15 GB" --by "Claude Code"
+      .venv/bin/python -m src.scribe.decisions list APX backup    # also: show APX D-12
+
+When you decide otherwise, log the new one in the old one's place: `/decide APX instead of D-12: ...
+because ...`, "Decide otherwise" on the page, or `--instead-of D-12`. The old one stays in the journal
+as replaced. "Correct" on the page is for how one is written down, and "Delete" for one logged by
+mistake: what a deleted one had replaced stands again, and its number isn't given out twice.
+
+Sessions meet it by themselves: the nightly handoff names the newest eight that stand and says not to
+open them again without a new reason, and the context pack for Claude holds `docs/decisions.md`. The
+file follows within 15 minutes, and can still be edited: emptying Replaced by makes a decision stand
+again. Text shaped like a key or password is refused. No model is involved. `GET`/`POST
+/api/decisions`, `GET /api/decisions/{D-n}?project_id=`, `PATCH`/`DELETE /api/decisions/{id}`; module
+`scribe` events `decision.created`, `.updated`, `.deleted`, without the words. Replaced by, and that a
+decision's context may be left out, are APEX's own, not yet in `apex-project-templates`.
 
 ### Context packs (Repomix)
 
@@ -1697,6 +1903,123 @@ To see what it would make without writing anything, then to run it once:
 .venv/bin/python -m src.findings_ingest
 ```
 
+## Daily findings (Oracle)
+
+Every morning at 6:30 the `daily-findings` job looks across everything APEX has stored about each project
+and says what is worth doing next: a few ranked findings, each with the numbers it rests on, where they are
+from, when APEX read them, and one next step. Plain rules decide (`src/daily_rules.py`); nothing is called
+outside this PC. It is L1: it only suggests.
+
+| Finding | When | Severity |
+|---|---|---|
+| A hosted part is down | Railway, Render or Supabase says so for a project in development or live | critical when live, else medium |
+| Checks fail on the main branch | As the GitHub ingestor last read it | high when live, else medium |
+| GA4 counts nobody | No visits in 7 days while Google's search sent 10 clicks or more: the tag is gone, not the visitors | high |
+| Fewer visitors | GA4's visitors (from 50) or Google's clicks (from 20) down 30% or more on the 7 days before, or to nothing; one finding for both | high from 50%, else medium |
+| Seen on Google, not clicked | 300 views or more in 7 days: on the first page with under 2% clicking, or on the second page | medium, low |
+| Visitors, but no income | 100 visitors or more in 7 days and no income in 30, as Ledger and the documents know it | medium when it costs something, else low |
+| A renewal nobody needs | A paid vendor renews within 14 days, only paused, parked or retired projects use it and no project plans to | medium from $10, else low |
+| An urgent task waits | Critical and 7 days old, or high and 21, not blocked, while commits go on in the project | medium, low |
+| Something keeps getting in the way | An item of the friction log that is high or critical, or came up on 3 days or more | as the log has it |
+| The reuse registry points at code that is gone | As the reuse check last saw it | low |
+
+What Sentry, Plausible, PostHog, the credit watchdog, the document check, the kill score, the reuse
+suggestions and the look at the live pages find, they file themselves; this looks at the rest, and at what
+only shows when two sources are put side by side.
+
+**Missing or out of date.** A source that was never read, failed, or was last read too long ago is not used,
+and the list names it with the reason ("GitHub for GGD: last read Dec 28"). A finding that hangs on it
+stays as it is: it is only marked quiet when its sources were read and it isn't so any more (not while
+checks are still running, or a host is being deployed). What isn't set up is listed apart.
+
+**Not the same thing every day.** Each thing has one finding (`Source: daily ci 2026-12-31`), and each hosted
+part, task and site its own, so an answer about one hides no other. It is kept up to date
+by the same store as the other findings. At most 3 new ones are made a day and 8 may wait unanswered
+(critical ones always come); the rest gets its turn on another day. "Done" and "rejected" stand for a while
+(1 and 7 days for something broken, mostly 14 and 90 for the rest: `RULES`), then what is still so gets a new
+finding.
+
+**The day's list** ranks every open finding, whoever made it: critical 100 points, high 60, medium 30, low 10,
+10 more for a live project, and 5 for each further source that says the same (two at most). It holds 5
+at most, 2 of a project unless critical, and only what is new to it: what it named in the last 7 days is not named
+again unless it got worse, was over in between or is critical. One of its own whose source couldn't be read
+again today stays open, but isn't on the list; one of another job that hasn't looked lately is named once,
+not every day, even when it is critical. The list is on top of the Findings page (`GET /api/findings/daily`), in
+the morning brief and on `/recommend today`, and is kept as a `findings.daily` event (module `oracle`), so
+there is no table of its own.
+
+**The local models** only add words. `qwen3:14b` may say in one sentence why each finding matters; code
+leaves out a sentence with a name, a number, or a word for a cause or a mishap that isn't in the evidence, and then the rule's own words
+stand, as they do when the model doesn't answer. Semantic search may name an open task or known issue that
+looks like the same thing (likeness 0.75 or more), as a hint. Both wait for the GPU like other batch work.
+
+```sh
+.venv/bin/python -m src.daily_findings          # what it would say now; asks no model, saves nothing
+.venv/bin/python -m src.daily_findings GGD      # one project
+.venv/bin/python -m src.daily_findings --save   # what the job does, now
+.venv/bin/python -m src.daily_findings --show   # the newest list
+```
+
+`DAILY_FINDINGS=false` in `.env` turns it off. The list takes some minutes when the GPU is busy, so a
+`MORNING_BRIEF_TIME` before about 6:45 may come too early for it; the brief then says so, and when the last
+list is from.
+
+## Oracle looks at the live pages
+
+Once a day at 5:30 the `site-look` job (`src/site_look.py`) opens each live project's page as a visitor
+would and says when it looks broken: an error, a blank page, pictures that did not load, words over
+other words, or code where words belong. It looks at every project's Live URL (not parked or retired
+ones) and at their pages in `SITE_LOOK_PAGES`, 25 a day at most, starting one further each day. A Live URL
+that is no address on the internet is left out; the hand run names it. Nothing is changed on a site.
+
+A Chrome on this PC takes a picture of about two screens (`src/browser.py`), and the vision model on
+this PC reads it (see Pictures and receipts). The picture is deleted right after and goes to no
+outside model. A small model can see things that aren't there, so a page that looks broken is looked
+at again 20 seconds later, and only one that looks broken both times gets a finding:
+
+| Severity | When |
+| --- | --- |
+| high | the page answers with an error twice (404, 410, 500 and up), or not at all while GitHub does |
+| medium | the model sees something broken on it, twice |
+
+Each is a `bug-fix` finding, on the Findings page and in `/recommend`: at most one of each row a page.
+Later looks bring it up to date, and it is marked quiet once the page is fine again or is no longer
+looked at. Marked done while the page is still broken a day later, it comes back. Open the page before
+you act on a medium one: the model can be wrong. Marked rejected, it stays away for that page, and a
+page that is down still gets its own. When a page does not answer and GitHub does not either, it is this
+PC's connection: the job fails and nothing is found. A site that turns programs away (401, 403, 429)
+gets no finding from its picture, which may only show that wall, and an open one stays as it is.
+
+The browser is given only addresses on the internet, and all it loads goes through a small proxy that runs
+only while it does (`only_out` in `src/browser.py`). The proxy looks each name up itself and connects to
+nothing on this PC or the home network, whatever a page, a redirect or a name's DNS says; it uses IPv4
+only, since with IPv6 a device at home can have an address of the internet's. It gets a new empty profile
+each time: no login, no cookies, none of APEX's settings. Its own sandbox stays on. Words on a page are
+never an instruction; the most they can do is end up in the text of a finding. The job waits behind
+Austin's replies for the GPU and stops while it is held (`/gpu`); what is left waits a day.
+
+**Setting it up (once).** Until step 2 nothing is opened. It needs the vision model (Pictures and
+receipts).
+
+1. Install Chrome in WSL:
+
+   ```sh
+   cd /tmp && wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt install -y ./google-chrome-stable_current_amd64.deb
+   ```
+2. Put `LOOK_BROWSER=/usr/bin/google-chrome` in `.env`, and other pages to look at if you want
+   (`SITE_LOOK_PAGES=GGD=https://geargamedaily.com/reviews`), then restart `apex-api`.
+3. Try it. This looks at every page and saves nothing:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.site_look
+   ```
+
+   One page, with its picture kept to look at yourself:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.site_look --page https://geargamedaily.com --keep /tmp/look.png
+   ```
+
 ## Grok review
 
     .venv/bin/python -m src.grok_review 39                             # PR #39 of apex-control
@@ -1843,6 +2166,10 @@ together, then asks a third time with what is left:
 Three times "ready": put `GROK_REVIEWS_AT_ONCE=2` in `.env` and restart the API. Anything about signing
 in: leave it at 1, run `grok login`, then restart the API so that it tries again what failed meanwhile.
 
+Grok never reviews a PR it wrote itself ([the Grok lane](#the-grok-lane-a-trial)): not in this job
+and not by hand. It tells by the last line of the commits, `Assisted-by: Grok (Grok Build)`. If
+someone else added commits, it reviews the PR and the comment says how many are its own.
+
 ## Local review
 
     .venv/bin/python -m src.local_review 39            # review PR #39 and post one comment
@@ -1864,7 +2191,7 @@ Takes queued change requests oldest first, one at a time. For `model=claude` it 
 worktree and `forge/<KEY>-<n>` branch from fresh `origin/<primary branch>`, runs `claude -p` in
 it under the rules in `~/repos/.claude/settings.json`, and moves the request to `review` when a
 PR is open or `failed` with the reason. `nemotron` goes to [Forge Lite](#forge-lite) instead of
-Claude. `local` is not supported yet.
+Claude, and `grok` to [the Grok lane](#the-grok-lane-a-trial). `local` is not supported yet.
 
 Before fetching, the worker checks the project's `primary_branch` against origin's default
 branch (`git ls-remote --symref origin HEAD`) and fails the request, naming both, if they differ.
@@ -1917,7 +2244,8 @@ branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and 
 later polls (every 10 minutes, `FORGE_CLEANUP_RETRY_SECONDS`) until the ownership record is gone.
 
 From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), `/forge lite <KEY>
-<request>` (the same, for Forge Lite), `/forge
+<request>` (the same, for Forge Lite), `/forge grok <KEY> <request>` (the same, for Grok; `/forge
+grok` alone shows how its trial is going), `/forge
 status` (the last 5) and `/forge cancel <KEY-n>` (cancels a queued or building request through
 the API and replies with its new status; a running build is stopped by the worker; one that
 reached review is left alone), and `/forge hide <KEY-n>` or `/forge unhide <KEY-n>` for a finished
@@ -1974,6 +2302,101 @@ chmod 600 ~/.config/apex/forge-lite-nvidia.key
 ```
 
 If something is missing, only Forge Lite requests fail, with the reason; Claude's go on.
+
+### The Grok lane (a trial)
+
+Requests with `model=grok` (`/forge grok APX Sort the ideas list by score`) are built by Grok Build,
+to see whether it saves Claude usage. It is off: until `FORGE_GROK=true` is in the worker's settings
+such a request fails and says so. The queue, worktree, branch, commit, PR and your merge are the same
+as for Claude. The trial is 5 to 10 small jobs on APX; `/forge grok` counts the PRs merged, the jobs
+someone else had to rescue and the allowance used. More than about 3 in 10 rescued ends it. A request
+that failed before Grok started, or that a restart of the worker cut off, is not held against it.
+Hiding a request does not take it out of this count. A fix made while solving a merge conflict is not
+seen: only commits of their own are.
+
+Public code only, checked as for Forge Lite (so APX alone; on private repos Grok only reviews).
+**Don't put anything private in a `/forge grok` request.** What holds it in, the strongest first:
+
+- Forge Lite's bubblewrap sandbox: the system's programs and the request's worktree, with a read-only
+  `.git`, and nothing else. So none of Claude Code's settings, hooks or MCP servers, no `.env`, and
+  nothing of Grok's own `~/.grok`.
+- Five tools: read_file, grep, list_dir, search_replace and write. No shell, web, subagents or MCP.
+  Grok reports its tools as it starts, and the worker stops it if there is any other or it calls one.
+  So it cannot run tests: the PR says so, and the PR's checks are the first test.
+- Its login is a copy of this PC's Grok login without the part that renews it, so it ends by itself
+  (usually within hours). Only a grok.com login: never an API key, which would be paid by use.
+- The worker refuses to commit a change to any file but docs and the ones in `CODE_FILES`
+  (`src/forge_worker/grok.py`): nothing about sign-in, approvals, money, migrations, secrets, power or
+  Forge. It also refuses one that holds the login or anything shaped like a key, or is over 600 lines.
+- Grok never reviews its own PR (see [Automatic Grok reviews](#automatic-grok-reviews)).
+
+Reviews come first. Before each job the worker asks Grok how much of the plan's allowance is used
+(what `/usage` shows; asking uses none of it) and starts only below 100 minus
+`FORGE_GROK_RESERVE_PERCENT` (default 50). It also starts at most `FORGE_GROK_JOBS_PER_WEEK` (default
+10) in 7 days. If Grok does not say how much is used, no job starts, unless that percent is 0: then only
+the second limit holds.
+
+Needs Grok Build signed in and bubblewrap (see [Grok review](#grok-review)), and ripgrep. To check the
+setup without using any allowance, in the live folder, as the user the worker runs as:
+
+```sh
+.venv/bin/python -m src.forge_worker.grok
+```
+
+With `--try` it also has Grok make one file in a throwaway folder in the sandbox, which shows that this
+version of Grok keeps to its five tools (a little allowance). Run that once before the first job, and
+again after a new version of Grok.
+
+Then set `FORGE_GROK=true` in `~/.config/apex/forge-worker.env` and restart `apex-forge-worker`. To turn
+it off, set it to `false` and restart; requests for Claude and Forge Lite don't notice.
+
+### Pictures of the pages a PR changes
+
+When a Claude request changes the dashboard, its PR gets one comment that says whether the changed pages
+look broken: an error, a blank page, words over other words. It is advice from a small model, often
+wrong, and approves or blocks nothing.
+
+1. After the PR is open, the worker (`src/forge_worker/pages.py`) builds and starts the site as it is in
+   that commit and has Chrome take a picture of each changed page, four at most; the comment names the
+   others. The next request waits until that is done, a few minutes. Whatever goes wrong here is logged
+   and never fails the request.
+2. The API's `forge-look` job (`src/forge_look.py`, every 5 minutes) has the vision model on this PC read
+   the pictures (see Pictures and receipts), posts the comment and deletes them. It waits while the GPU is
+   held, and tries again for two days while the model or GitHub is away. A site that did not build gets a
+   comment with the build's last words instead.
+
+Nobody has reviewed that code yet, so the site runs in a bubblewrap sandbox with a copy of its folder, its
+`node_modules` (read-only) and the system's programs. It has no network, no home folder, no settings and no
+API: what the pages show is made up. Chrome runs in there too, so its own sandbox is off. No file in there
+grows past 512 MB, and all of it is stopped when the disk loses more than 4 GB meanwhile or less than 1 GB
+of memory is left on the PC. What comes out is taken as untrusted, and the model's words are posted with no
+link and no @.
+
+`forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
+import is followed. A change that no page or more than four pages use, like the stylesheet, is looked
+at on the first page. The file is read from the branch the PR goes into, so a PR can't change what is run.
+A repo without it gets no pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+when it fails, or a page asks for something new, write them again and commit the file:
+
+```sh
+PAGE_ANSWERS=write .venv/bin/python -m pytest tests/test_page_answers.py
+```
+
+No pictures are taken for Forge Lite or the Grok lane (they install no packages), and a PR that changes the
+packages gets a comment that says so instead.
+
+**Setting it up (once).** It needs the vision model, Chrome (step 1 of Oracle looks at the live pages) and
+bubblewrap (Forge Lite). Until step 2 nothing is taken.
+
+1. Try it on the live folder. This changes nothing and keeps the pictures in `/tmp/pages`:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.forge_worker.pages . --keep /tmp/pages --page /dashboard/costs
+   ```
+2. Put `FORGE_LOOK_BROWSER=/usr/bin/google-chrome` in `~/.config/apex/forge-worker.env`, then restart
+   `apex-forge-worker` while no request is building.
+
+`python -m src.forge_look --dry-run` prints what would be said about the pictures that wait.
 
 ### Claude Code version and install
 

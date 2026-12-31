@@ -50,7 +50,9 @@ def summarize(nodes: list[dict], name: str | None, url: str) -> ServiceRead:
                            note="Railway lists no deployments for this service.")
     latest = nodes[0]
     status = text(latest.get("status"), 20) or "UNKNOWN"
-    live = next((n for n in nodes if n.get("status") in LIVE), None)
+    # One that crashed had taken the place of those before it: they serve nobody any more
+    crashed = next((i for i, n in enumerate(nodes) if n.get("status") == "CRASHED"), len(nodes))
+    live = next((n for n in nodes[:crashed] if n.get("status") in LIVE), None)
     facts = []
     if live is not None:
         facts.append(_deploy_fact("Live", live))
