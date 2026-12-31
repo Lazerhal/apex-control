@@ -113,10 +113,12 @@ def change(now: float, before: float | None) -> str:
     return f" ({'+' if pct >= 0 else ''}{pct}% on the 7 days before)"
 
 
-def week_before(label: str, before: float | None) -> list[Fact]:
-    """What a 7-day figure that is now nothing was on the 7 days before: -100% doesn't tell a small
-    figure from a big one."""
-    return [Fact(label=f"{label} the 7 days before", value=f"{int(before):,}")] if before else []
+def week_before(label: str, now: float, before: float | None) -> list[Fact]:
+    """What a 7-day figure that fell to nothing, or so near it that change() says -100%, was on the 7
+    days before: -100% doesn't tell a small figure from a big one."""
+    if not before or round((now - before) / before * 100) > -100:
+        return []
+    return [Fact(label=f"{label} the 7 days before", value=f"{int(before):,}")]
 
 
 def iso(value) -> str | None:

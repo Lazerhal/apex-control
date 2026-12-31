@@ -94,7 +94,7 @@ class Visits:
     users: int
     change: int | None = None
     channels: str | None = None
-    was: int | None = None  # the 7 days before, where change can't tell it: at nothing
+    was: int | None = None  # the 7 days before, where change can't tell it: at -100%
 
 
 @dataclass(frozen=True)
@@ -111,6 +111,11 @@ class Search:
     position: float
     top_query: str | None = None
     was: int | None = None  # its clicks the 7 days before, as in Visits
+    id: str = ""            # tells it apart from another site: two long names can start alike
+
+    @property
+    def subject(self) -> str:
+        return slug(self.id or self.site)
 
 
 @dataclass(frozen=True)
@@ -396,7 +401,7 @@ def search(f: Facts) -> list[Candidate]:
                 f"{s.rate:g}% click. The title or the text under it doesn't say what they look for.",
                 f"Rewrite the title and the description of the page that Google shows{query}, and look at the "
                 "click rate again in two weeks.",
-                [_search(s)], "More visitors from the same place in Google", subject=slug(s.site)))
+                [_search(s)], "More visitors from the same place in Google", subject=s.subject))
         elif FIRST_PAGE < s.position <= SECOND_PAGE:
             found.append(Candidate(
                 "search", "traffic-opportunity", "low",
@@ -404,7 +409,7 @@ def search(f: Facts) -> list[Candidate]:
                 "Google shows the site often, but mostly on its second page, where few people look.",
                 f"Add to the page that Google shows{query}: answer that search more fully, and link to it from "
                 "the site's other pages.",
-                [_search(s)], "A place on the first page brings most of the clicks", subject=slug(s.site)))
+                [_search(s)], "A place on the first page brings most of the clicks", subject=s.subject))
     return found
 
 
@@ -549,7 +554,7 @@ def _unsure(f: Facts) -> set[str]:
     if f.code and f.code.ci not in ("success", "failure", "none") and not f.code.said_elsewhere:
         unsure.add("ci")
     # One property or site that never had anybody says nothing beside another that has
-    if any(v.was and not v.users for v in f.visits) or any((s.clicks_change or 0) <= -100 for s in f.search) \
+    if any((v.change or 0) <= -100 for v in f.visits) or any((s.clicks_change or 0) <= -100 for s in f.search) \
             or (f.visits and not any(v.users for v in f.visits)) \
             or (f.nobody_on_google and not f.visits and not any(s.clicks for s in f.search)):
         unsure.add("traffic")

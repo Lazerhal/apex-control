@@ -669,6 +669,8 @@ def test_ga4_with_no_visits_needs_a_look_and_asks_nothing_more(monkeypatch):
     monkeypatch.setattr(google, "_service", lambda *a, **k: FakeGA4([no_rows(), totals(1240, 1500, 3000, 0.5)]))
     found = ga4.read_sync(PROPERTY, creds=every_scope())
     assert [(f.label, f.value) for f in found.facts] == [("Users the 7 days before", "1,240")]
+    near = ga4.summarize(PROPERTY, dict(zip(ga4.TOTALS, (1, 1, 1, 0.5))), dict(zip(ga4.TOTALS, (1000, 1, 1, 0.5))), [], [])
+    assert ("Users the 7 days before", "1,000") in [(f.label, f.value) for f in near.facts]
 
 
 def test_ga4_without_a_week_before_shows_no_change(monkeypatch):

@@ -3,7 +3,6 @@ import { type CSSProperties, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
 import {
   type DailyList,
-  type Finding,
   SEVERITY_COLORS,
   STATUS_COLORS,
   dailySkipped,
@@ -17,8 +16,9 @@ const muted: CSSProperties = { fontSize: '12px', color: 'var(--text-muted)' };
 
 // Oracle's daily look across everything APEX stores: what is worth doing today, why, on what evidence
 // and how old that is. Findings are marked in the list below it.
-// findings: the page's list. A new one (Refresh, a mark) means that a status here may have changed
-export default function DailySection({ findings }: { findings: Finding[] }) {
+// loads: how often the page has loaded its list, also when that failed. After each one (Refresh, a mark)
+// a status here may have changed, or this list can be read again
+export default function DailySection({ loads }: { loads: number }) {
   const [list, setList] = useState<DailyList | null>(null);
   const [failed, setFailed] = useState(false);
   // Only the newest load's answer is used, so a slow older one never overwrites it
@@ -36,7 +36,7 @@ export default function DailySection({ findings }: { findings: Finding[] }) {
         if (id === latestLoad.current) setFailed(true);
       },
     );
-  }, [findings]);
+  }, [loads]);
 
   if (!list && !failed) return null; // loading, or before the first list
   const skipped = list ? dailySkipped(list) : { unread: [], notSetUp: [] };

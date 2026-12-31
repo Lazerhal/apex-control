@@ -1707,13 +1707,14 @@ finding.
 **The day's list** ranks every open finding, whoever made it: critical 100 points, high 60, medium 30, low 10,
 10 more for a live project, and 5 for each further source that says the same (two at most). It holds 5
 at most, 2 of a project unless critical, and only what is new to it: what it named in the last 7 days is not named
-again unless it got worse, was over in between or is critical. A finding whose source couldn't be read
-again today stays open, but isn't on the list. The list is on top of the Findings page (`GET /api/findings/daily`), in
+again unless it got worse, was over in between or is critical. One of its own whose source couldn't be read
+again today stays open, but isn't on the list; one of another job that hasn't looked lately is named once,
+not every day, even when it is critical. The list is on top of the Findings page (`GET /api/findings/daily`), in
 the morning brief and on `/recommend today`, and is kept as a `findings.daily` event (module `oracle`), so
 there is no table of its own.
 
 **The local models** only add words. `qwen3:14b` may say in one sentence why each finding matters; code
-leaves out a sentence with a name, a number or a cause that isn't in the evidence, and then the rule's own words
+leaves out a sentence with a name, a number, or a word for a cause or a mishap that isn't in the evidence, and then the rule's own words
 stand, as they do when the model doesn't answer. Semantic search may name an open task or known issue that
 looks like the same thing (likeness 0.75 or more), as a hint. Both wait for the GPU like other batch work.
 

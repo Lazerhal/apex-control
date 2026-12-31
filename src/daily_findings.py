@@ -251,6 +251,11 @@ def week_before(values: dict, label: str) -> int | None:
     return figure(value)[0] if value else None
 
 
+def _id(row: ServiceRead) -> str:
+    """What tells a hosted part or a site apart in a ref, whatever it is called."""
+    return sha1(f"{row.source} {row.target}".encode()).hexdigest()[:12]
+
+
 def decimal(value: str | None) -> float:
     found = _DECIMAL.match(value or "")
     if not found:
@@ -290,7 +295,8 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
                     facts.nobody_on_google = True
                     if was := week_before(values, "Clicks"):
                         facts.search.append(Search(feed.ok_at, safe(row.name or row.target, 60), "in 7 days", 0, -100,
-                                                   0, -100, rate=0, position=0, was=was))
+                                                   0, -100, rate=0, position=0, was=was,
+                                                   id=_id(row)))
                 else:
                     facts.search.append(Search(
                         feed.ok_at, safe(row.name or row.target, 60), safe(feed.status, 40),
@@ -298,7 +304,7 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
                         rate=decimal(values.get("Click rate")),
                         position=decimal(values.get("Average position")),
                         top_query=safe((values.get("Top queries") or "").split(", ")[0], 60) or None,
-                        was=week_before(values, "Clicks")))
+                        was=week_before(values, "Clicks"), id=_id(row)))
             else:
                 status = feed.status
                 if feed.health == "bad" and status == supabase.HEALTHY:
@@ -309,7 +315,7 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
                                         feed.health, feed.ok_at, feed.url,
                                         # "warn" is also a failed deploy with an older one running
                                         deploying=feed.health == "warn" and feed.status not in failed_deploys,
-                                        id=sha1(f"{row.source} {row.target}".encode()).hexdigest()[:12]))
+                                        id=_id(row)))
         except ValueError:  # what is stored isn't as the ingestor writes it
             loaded.skip(name, "what was read is not in the shape expected", pid)
             continue
@@ -755,10 +761,15 @@ Rules:
 
 NUMBERED = re.compile(r"[\s*-]*(\d{1,2})[.):]\s*(.+?)\s*$")
 # A count or a change in words can't be held against the evidence
-COUNTED = re.compile(r"\b(?:two|three|four|five|six|seven|eight|nine|ten|dozens?|hundreds?|thousands?|twice"
+COUNTED = re.compile(r"\b(?:zero|none|nobody|no one|half|a third|a quarter|two|three|four|five|six|seven|eight|nine|ten|dozens?|hundreds?|thousands?|twice"
                      r"|halved?|doubled?|tripled?|percent)\b", re.IGNORECASE)
 # The words a guessed cause comes with, and a word with a capital: both only as the evidence has them
-CAUSE = re.compile(r"\b(?:because|due to|caused?(?: by)?|thanks to|as a result|broke)\b", re.IGNORECASE)
+CAUSE = re.compile(r"\b(?:because|due to|owing to|caused?|causing|thanks to|as a result|result(?:s|ed|ing)? (?:of|from|in)"
+                   r"|stem(?:s|med|ming)? from|com(?:es|ing) from|came from|lead(?:s|ing)? to|led to|driven by|triggered"
+                   r"|explain(?:s|ed)?|blame[ds]?|reason|since|broke)\b", re.IGNORECASE)
+# What goes wrong in such a guess, when it has no such word: "after an outage"
+MISHAP = re.compile(r"\b(?:outages?|crash(?:es|ed)?|attack(?:s|ed)?|hack(?:s|ed)?|breach(?:es|ed)?|penalt(?:y|ies)"
+                    r"|downtime|regressions?)\b", re.IGNORECASE)
 NAME = re.compile(r"\b[A-Z][A-Za-z]{2,}")
 # Where a sentence begins any word has a capital. These are no names; another one must be in the evidence
 OPENING = re.compile(r"(?:^|[.!?:]\s+)[\"'“‘(]*(?:The|This|That|These|Those|There|Its|They|Their|You|Your|People|"
@@ -786,6 +797,8 @@ def read_answer(answer: str, picks: list[Pick]) -> tuple[dict[int, str], list[st
             problems.append(f"give no counts of your own: {', '.join(words)}")
         if words := [word for word in CAUSE.findall(found[2]) if not known.has(word)]:
             problems.append(f"say no cause that the evidence doesn't give: {', '.join(words)}")
+        if words := [word for word in MISHAP.findall(found[2]) if not known.has(word)]:
+            problems.append(f"say nothing went wrong that the evidence doesn't name: {', '.join(words)}")
         if words := [word for word in NAME.findall(OPENING.sub(" ", found[2])) if not known.has(word)]:
             problems.append(f"not in the finding: {', '.join(words)}")
         if problems:
@@ -928,16 +941,20 @@ def brief(daily: DailyList, picks: list[ShownPick]) -> list[str]:
 
 
 async def newest(db: AsyncSession) -> ShownList | None:
-    """The newest list, each finding with its status now. One that is gone, or whose project is parked or
-    deleted since, is left out."""
+    """The newest list, each finding with its status now, and how many of the others are still open. One
+    that is gone, or whose project is parked or deleted since, is left out."""
     if not (stored := await lists(db, 1)):
         return None
     event, daily = stored[0]
-    status = {finding_id: state or "new" for finding_id, state in await db.execute(
-        select(Recommendation.id, Recommendation.status)
-        .join(Project, Recommendation.project_id == Project.id)
-        .where(Recommendation.id.in_([p.finding_id for p in daily.picks]), Project.deleted_at.is_(None),
+    named = {p.finding_id for p in daily.picks}
+    now = {finding.id: finding for finding in await db.scalars(
+        select(Recommendation).join(Project, Recommendation.project_id == Project.id)
+        .where(Recommendation.id.in_({*named, *daily.open}), Project.deleted_at.is_(None),
                Project.stage.not_in(DECIDED)))}
+    status = {finding_id: finding.status or "new" for finding_id, finding in now.items()}
+    # As pick() counted them
+    daily.still_open = sum(status[i] not in (*FINDING_CLOSED_STATUSES, "in-progress") and not is_quiet(now[i])
+                           for i in {*daily.open} - named if i in now)
     picks = [ShownPick(**p.model_dump(), status=status[p.finding_id]) for p in daily.picks
              if p.finding_id in status]
     return ShownList(**{**daily.model_dump(), "picks": picks, "open": []}, id=event.id, written_at=event.created_at,

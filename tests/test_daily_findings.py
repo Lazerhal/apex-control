@@ -132,6 +132,9 @@ def test_a_fall_to_nothing_is_a_fall():
     assert one.title == "Visitors down 100%, to 0 in 7 days" and one.severity == "high"
     assert one.why.startswith("GA4 counted nobody, after 120 visitors the week before.") and "GA4 tag" in one.step
     assert found(visits=[replace(nobody, was=49)]) == {}
+    # So near nothing that it is -100% as well, and no recovery where the week before isn't known
+    assert "to 1 in" in found(visits=[Visits(AT, 1, -100, was=1000)])["traffic"].title
+    assert "daily traffic " not in settled(facts(visits=[Visits(AT, 1, -100)]))
     # Google still sends people: it is the tag, and that is said once
     assert set(found(visits=[nobody], search=[SITE])) == {"tag"}
     gone = replace(SITE, clicks=0, clicks_change=-100, views=0, views_change=-100, was=40)
@@ -159,6 +162,9 @@ def test_seen_in_google_but_not_clicked():
     assert near.severity == "low" and "Almost on Google's first page" in near.title
     assert found(search=[replace(SITE, position=35.0, rate=0.1)]) == {}
     two = look(facts(search=[replace(SITE, rate=0.6), replace(SITE, site="b.example", rate=0.6)]))
+    long = "https://example.com/products/documentation/"
+    alike = look(facts(search=[replace(SITE, site=long + n, rate=0.6, id=n) for n in ("android/", "ios/")]))
+    assert len({c.family for c in alike}) == 2
     assert len({c.family for c in two}) == 2  # an answer about one site is no answer about the other
     # A fall from 10 clicks to 6 is no finding of its own, so it hides nothing
     assert "search" in found(search=[replace(SITE, clicks=6, clicks_change=-40, rate=0.6)])
@@ -785,7 +791,8 @@ async def test_the_model_may_say_why_when_what_it_says_holds(ggd):
 @pytest.mark.parametrize("answer", [
     "1. 47 people were hurt by this.", "1. Look at https://evil.example now", "1. Kubernetes broke the checks.",
     "1. Two commits are open.", "1. The checks of Kubernetes fail.",
-    "1. Acme checks fail.", "1. The checks fail. Acme is down.", "It is all fine.", "1. " + "checks fail " * 30, "2. The checks fail."])
+    "1. The project now has zero visitors.", "1. The failed checks stem from an old change.",
+    "1. The checks fail after an outage.", "1. Acme checks fail.", "1. The checks fail. Acme is down.", "It is all fine.", "1. " + "checks fail " * 30, "2. The checks fail."])
 async def test_a_sentence_that_does_not_hold_is_left_out(ggd, answer):
     await put(repo(ggd, ci="failure"))
     model = Model(answer, answer)
@@ -842,6 +849,17 @@ async def test_the_api_gives_the_list_with_each_status_now(client, anon, ggd, db
     await client.patch(f"/api/findings/{body['picks'][0]['finding_id']}", json={"status": "done"})
     body = (await client.get("/api/findings/daily")).json()
     assert body["picks"][0]["status"] == "done" and "You have dealt with all of them." in body["message"]
+
+
+async def test_the_rest_is_counted_as_it_is_now(client, ggd, db):
+    await put(repo(ggd, ci="failure"), *(Recommendation(
+        project_id=ggd, type="bug-fix", severity="low", title=f"Old {n}", rationale="x", status="new") for n in (1, 2, 3)))
+    daily, _ = await look_now()
+    assert (len(daily.picks), daily.still_open) == (2, 2)
+    others = [r["id"] for r in await findings(db) if r["id"] not in {p.finding_id for p in daily.picks}]
+    await client.patch(f"/api/findings/{others[0]}", json={"status": "done"})
+    body = (await client.get("/api/findings/daily")).json()
+    assert body["still_open"] == 1 and "1 more open finding: /recommend" in body["message"]
 
 
 async def test_austin_shows_the_list(bot, apx, ggd):  # noqa: F811

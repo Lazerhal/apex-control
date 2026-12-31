@@ -120,6 +120,8 @@ export default function FindingsPage() {
   }, []);
 
   const latestLoad = useRef(0);
+  // The loads that ended, well or not: the daily list is read again after each
+  const [loads, setLoads] = useState(0);
   const load = useCallback((): Promise<void> => {
     loadCheck();
     const id = ++latestLoad.current;
@@ -130,12 +132,14 @@ export default function FindingsPage() {
         setFindings(data);
         setLoadError(null);
         setLoading(false);
+        setLoads(n => n + 1);
       },
       (e: unknown) => {
         if (id !== latestLoad.current) return;
         console.error(e);
         setLoadError('Could not load findings.');
         setLoading(false);
+        setLoads(n => n + 1);
       },
     );
   }, [showClosed, showParked, projectKey, severity, loadCheck]);
@@ -196,7 +200,7 @@ export default function FindingsPage() {
         <button onClick={() => load()} style={smallButton}>Refresh</button>
       </div>
 
-      <DailySection findings={findings} />
+      <DailySection loads={loads} />
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Open" value={counts.open} />
