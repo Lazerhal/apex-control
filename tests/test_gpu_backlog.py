@@ -654,7 +654,7 @@ async def test_nothing_is_spent_while_the_record_cant_be_read(db, client, router
     assert router.asked == []
     body = (await client.get("/api/costs/local-work")).json()  # the page still shows
     assert body["claude"]["total_usd"] is None and len(body["kinds"]) == len(TYPES)
-    assert body["kinds"][0]["claude_answers"] is None  # not "not asked"
+    assert body["kinds"][0]["claude_answers"] is None  # not 0
 
 
 async def test_claude_is_only_asked_what_can_change_something(db):

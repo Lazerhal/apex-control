@@ -78,7 +78,7 @@ export function claudeText(row: Pick<WorkKind, 'claude_mark' | 'claude_answers' 
     const part = row.claude_answers < row.samples ? ` on ${row.claude_answers} of ${row.samples}` : '';
     return `${markText(row.claude_mark)}${part}`;
   }
-  return row.claude_answers === 0 ? 'not asked' : `${row.claude_answers} of ${row.samples} asked`;
+  return row.claude_answers === 0 ? 'no answers' : `${row.claude_answers} of ${row.samples} answered`;
 }
 
 // When it works, and what its last round came to

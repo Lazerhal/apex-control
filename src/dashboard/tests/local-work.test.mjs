@@ -36,8 +36,8 @@ test('a mark, and what is behind it', () => {
 
 test('Claude has a mark only once it answered every sample', () => {
   assert.equal(lib.claudeText({ claude_mark: 1, claude_answers: 5, samples: 5 }), '100%');
-  assert.equal(lib.claudeText({ claude_mark: null, claude_answers: 2, samples: 5 }), '2 of 5 asked');
-  assert.equal(lib.claudeText({ claude_mark: null, claude_answers: 0, samples: 5 }), 'not asked');
+  assert.equal(lib.claudeText({ claude_mark: null, claude_answers: 2, samples: 5 }), '2 of 5 answered');
+  assert.equal(lib.claudeText({ claude_mark: null, claude_answers: 0, samples: 5 }), 'no answers');
   // Without one it never answered, and when the answers can't be read
   assert.equal(lib.claudeText({ claude_mark: 1, claude_answers: 4, samples: 5 }), '100% on 4 of 5');
   assert.equal(lib.claudeText({ claude_mark: null, claude_answers: null, samples: 5 }), 'can’t be read');
