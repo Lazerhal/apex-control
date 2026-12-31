@@ -69,9 +69,9 @@ class Waiting:
         (self.folder / LOOK_FILE).touch()
 
 
-def waiting(top: Path) -> list[Waiting]:
+def waiting(top: Path, dry_run: bool = False) -> list[Waiting]:
     """The requests with pictures, the one tried longest ago first. One that can't be read is
-    deleted."""
+    deleted, but in a dry run."""
     found = []
     if not top.is_dir():
         return found
@@ -84,8 +84,9 @@ def waiting(top: Path) -> list[Waiting]:
                 raise ValueError
             found.append(((folder / LOOK_FILE).stat().st_mtime, one.key, one))
         except (OSError, ValueError, KeyError, TypeError):
-            logger.warning("The pictures of %s could not be read and are deleted", folder.name)
-            shutil.rmtree(folder, ignore_errors=True)
+            if not dry_run:
+                logger.warning("The pictures of %s could not be read and are deleted", folder.name)
+                shutil.rmtree(folder, ignore_errors=True)
     return [one for *_, one in sorted(found, key=lambda item: item[:2])]
 
 
@@ -211,7 +212,7 @@ async def the_request(key: str) -> tuple[ChangeRequest | None, re.Match | None]:
 
 async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
     done, tried, errors = 0, 0, []
-    for one in waiting(top):
+    for one in waiting(top, dry_run):
         if tried >= most:
             break
         request, pr = await the_request(one.key)

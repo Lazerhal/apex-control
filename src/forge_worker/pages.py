@@ -167,9 +167,11 @@ def sandbox(bwrap: str, site: Site, copy: Path, modules: Path, node: str, chrome
     paths = ["/usr/bin", "/bin"]
     for program in (node, chrome):
         # Its own folder, where it isn't one of the system's: node under nvm, Chrome in /opt
-        home = Path(program).parent
-        if not home.is_relative_to("/usr"):
-            args += ["--ro-bind", str(home), str(home)]
+        beside = Path(program).parent
+        if Path.home().is_relative_to(beside):  # that would show it the home folder, or all of the PC
+            raise PagesError(f"{program} is not in a folder of its own")
+        if not beside.is_relative_to("/usr"):
+            args += ["--ro-bind", str(beside), str(beside)]
     paths.insert(0, str(Path(node).parent))
     return [*args, "--bind", str(copy), "/work", "--ro-bind", str(modules), f"{work}/node_modules",
             "--ro-bind", str(INSIDE), "/look_inside.py", "--ro-bind", str(job), "/job.json",

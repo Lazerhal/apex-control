@@ -154,6 +154,10 @@ def test_the_sandbox_has_no_network_and_only_the_site():
     args = pages.sandbox("b", site, Path("/t/site"), Path("/m"), "/usr/bin/node", "/usr/bin/chromium",
                          Path("/j"), Path("/o"))
     assert "/usr/bin" not in args
+    # One right in the home folder would take all of that along
+    for program in (Path.home() / "google-chrome", Path.home().parent / "chrome"):
+        with pytest.raises(pages.PagesError, match="not in a folder of its own"):
+            pages.sandbox("b", site, Path("/t/site"), Path("/m"), "/usr/bin/node", str(program), Path("/j"), Path("/o"))
 
 
 def test_what_the_sandbox_left_is_not_trusted(tmp_path):
@@ -541,6 +545,7 @@ async def test_the_others_are_deleted_or_left_alone(left):
     merged = await left(SHOP, status="merged")
     broken = await left(SHOP)
     (broken / pages.LOOK_FILE).write_text("{}")
+    assert await forge_look.run(dry_run=True, reader=reader()) == 0 and broken.exists()
     other = left.top / "notes"
     other.mkdir()
     assert await forge_look.run(reader=reader()) == 0
