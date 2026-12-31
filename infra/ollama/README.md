@@ -45,5 +45,9 @@ that `ollama ps` still says `100% GPU`.
 - Loading took 4 to 13 seconds, and 82 seconds for the first load of the day, probably from a cold
   disk. `OLLAMA_KEEP_ALIVE` spares most questions that wait; Ollama's own default is 5 minutes.
 
+`qwen3-vl:8b-instruct` (`vision`, for pictures) is not measured yet. `MODEL_BYTES` in
+`src/gpu_broker.py` counts on 10.5 GB. To measure it, send Austin a large screenshot, run `ollama ps`
+right after, and put its size there.
+
 A bigger `num_ctx` in `../litellm/app/config.yaml` costs memory twice, once per slot: measure again
 before raising it.

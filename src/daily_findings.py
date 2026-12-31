@@ -85,9 +85,17 @@ OTHERS = {
     "credit-watchdog": (("ledger",), "Credit watchdog", timedelta(hours=3)),
     "doc-freshness": (("scribe",), "Document freshness", timedelta(hours=3)),
     "kill-scores": (("oracle",), "Kill score", timedelta(hours=26)),
+    "reuse-suggestions": (("reuse",), "Reuse suggestions", timedelta(hours=26)),
 }
 NAMES = {"sentry": "Sentry", "plausible": "Plausible", "posthog": "PostHog", "ledger": "Credit watchdog",
-         "scribe": "Document freshness", "oracle": "Kill score"}
+         "scribe": "Document freshness", "oracle": "Kill score",
+         "reuse": "Reuse suggestions"}
+
+
+def maker(ref: str) -> str:
+    """Whose finding it is, a key of NAMES or SOURCE. Two jobs' refs start with "oracle"."""
+    words = ref.split() or [""]
+    return "reuse" if words[:2] == ["oracle", "reuse"] else words[0]
 
 
 # ── What is kept ──────────────────────────────────────────────────
@@ -710,7 +718,7 @@ async def pick(db: AsyncSession, loaded: Loaded, choice: Choice) -> tuple[list[P
         if is_quiet(finding):
             continue
         ref = ref_of(finding.supporting_signals) or ""
-        key, word = (project.key, ref), ref.split(" ", 1)[0]
+        key, word = (project.key, ref), maker(ref)
         if candidate := ours.get(key):
             evidence = [Proof(source=e.source, text=safe(e.text), at=e.at) for e in candidate.evidence]
             worth = candidate.points

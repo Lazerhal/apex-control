@@ -2,7 +2,8 @@
 // The reuse registry (reusable_assets) holds code, components, prompts and the like that one
 // project has and others can use. Hunter keeps it from this page; the hourly reuse-check job
 // (src/reuse) seeds it with the known patterns, finds which projects have one, and checks what the
-// entries point to. Suggestions are Oracle's open reuse-suggestion findings.
+// entries point to. Suggestions are Oracle's open reuse-suggestion findings, made every day by
+// src/reuse/suggest.py.
 import type { Finding } from './findings';
 
 export type ReuseProject = {
@@ -55,6 +56,24 @@ export const QUALITY_LABELS: Record<number, string> = {
   4: 'used in a few projects',
   5: 'proven everywhere',
 };
+
+// How much work a suggestion is at a guess: the same words as EFFORT_WORDS in src/reuse/match.py
+// (checked in the tests)
+export const EFFORT_WORDS: Record<string, string> = {
+  small: 'a few hours',
+  medium: 'about a day',
+  large: 'a few days',
+};
+
+// Why a suggestion fits: the local model's words when there are any, then the plain facts
+export function reasonsOf(suggestion: Pick<Finding, 'rationale'>): string[] {
+  return suggestion.rationale.split(/\n{2,}/).map(part => part.trim()).filter(Boolean);
+}
+
+// What a suggestion goes by, without the line that only the next run finds it by
+export function evidenceOf(suggestion: Pick<Finding, 'supporting_signals'>): string[] {
+  return Array.from(new Set(suggestion.supporting_signals ?? [])).filter(line => !line.startsWith('Source: '));
+}
 
 export function projectLabel(project: ReuseProject): string {
   return project.key || project.apex_id;

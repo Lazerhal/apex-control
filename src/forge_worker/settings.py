@@ -34,6 +34,16 @@ class WorkerSettings(BaseSettings):
     lite_model: str = "nvidia/nemotron-3-ultra-550b-a55b"  # as NVIDIA's API names it
     # Holds only the NVIDIA key, mode 600. Its own key, not Scout's
     lite_key_file: Path = Path.home() / ".config" / "apex" / "forge-lite-nvidia.key"
+    # The Grok lane (requests for the model grok): Grok Build in the same sandbox. A trial: its one
+    # switch, off unless FORGE_GROK=true
+    grok: bool = False
+    grok_bin: str = "grok"
+    grok_model: str = ""  # empty: Grok's default
+    grok_effort: str = "medium"  # Grok's --reasoning-effort
+    # Kept for Grok's reviews: no job starts once 100 minus this percent of the plan's allowance for
+    # the period is used, nor once this many ran in the last 7 days
+    grok_reserve_percent: int = Field(50, ge=0, le=100)
+    grok_jobs_per_week: int = Field(10, ge=0)
     poll_seconds: float = Field(10, gt=0)
     # How long a worktree or branch that could not be cleaned up is left before the next try
     cleanup_retry_seconds: float = Field(600, ge=0)
