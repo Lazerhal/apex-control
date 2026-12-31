@@ -290,7 +290,10 @@ def judge_upkeep(f: Facts) -> Part:
     if f.not_read:
         evidence.append(f"Not read lately, so this may be out of date: {', '.join(f.not_read)}")
     if not reasons:
-        return Part(UPKEEP, "judged", "Nothing urgent is broken or waiting that APEX knows of",
+        # Still judged: the findings, issues and checks are known, and calling all of it unknown
+        # would raise the score over a host that didn't answer
+        unread = f", but it can't see {_named(f.not_read)} lately" if f.not_read else ""
+        return Part(UPKEEP, "judged", f"Nothing urgent is broken or waiting that APEX knows of{unread}",
                     evidence=evidence)
     said = "; ".join(reasons)
     return Part(UPKEEP, "judged", said[0].upper() + said[1:],

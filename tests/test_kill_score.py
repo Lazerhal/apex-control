@@ -526,6 +526,23 @@ async def test_upkeep(client, db):
     assert upkeep["evidence"][-1] == "Not read lately, so this may be out of date: Railway"
 
 
+async def test_a_host_that_was_never_read_is_named(client, db, monkeypatch):
+    project = await new_project(client, db)
+    await service(db, project, "railway", status="SUCCESS", health="ok", target="a")
+    listed = [SimpleNamespace(project_key="ONE", source="railway", target="a"),
+              SimpleNamespace(project_key="TWO", source="supabase", target="c"),
+              SimpleNamespace(project_key="ONE", source="ga4", target="1")]
+    monkeypatch.setattr(kill_score, "service_targets", lambda: listed)
+    upkeep = part(await one(client), "upkeep")
+    assert (upkeep["reason"], upkeep["evidence"]) == (
+        "Nothing urgent is broken or waiting that APEX knows of", [])
+    listed.append(SimpleNamespace(project_key="ONE", source="render", target="b"))
+    upkeep = part(await one(client), "upkeep")
+    assert (upkeep["state"], upkeep["points"]) == ("judged", 0)
+    assert upkeep["reason"].endswith("that APEX knows of, but it can't see Render lately")
+    assert upkeep["evidence"] == ["Not read lately, so this may be out of date: Render"]
+
+
 async def test_a_done_task_without_a_time(client, db):
     project = await dead(client, db)
     await db.execute("insert into tasks (id, project_id, title, priority, type, status, created_at) values "

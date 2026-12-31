@@ -303,6 +303,10 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
         open_tasks, finished_tasks = tasks.get(project.id, (0, 0))
         income_usd, income_from, income_unseen = income[project.id]
         rows = services[project.id]
+        read_well = {(row.source, row.target) for row in rows if feed_from_row(row, now).state == "ok"}
+        # One that was never read has no row yet, only its place in the settings
+        hosted = {(source, target) for source, target in
+                  listed[project.key] | {(row.source, row.target) for row in rows} if source in HOSTS}
         facts = Facts(
             type=project.type, stage=project.stage, created_at=project.created_at,
             has_live_url=bool((project.live_url or "").strip()),
@@ -315,8 +319,7 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
             problems=problems.get(project.id, []), ci_failing=ci_failing,
             # As last read, like the checks
             down=[one_line(row.name or row.source, 60) for row in rows if row.health == "bad"],
-            not_read=sorted({SOURCES.get(row.source, row.source) for row in rows
-                             if row.source in HOSTS and feed_from_row(row, now).state != "ok"}))
+            not_read=sorted({SOURCES.get(source, source) for source, _ in hosted - read_well}))
         scores.projects.append(Scored(project, judge(facts, now), findings.get(project.id)))
     scores.projects.sort(key=lambda s: (s.judged.verdict not in FLAGGED, s.judged.score is None,
                                         -(s.judged.score or 0)))  # stable: by key within a score

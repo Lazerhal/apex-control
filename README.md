@@ -174,7 +174,8 @@ points it got of those it could get.
 **When there is too little data.** A part APEX can't judge is "not known", never 0: a repo not read
 lately, a cost with no figure, income Ledger doesn't read, a site without GA4. So is work when the newest
 thing is a bot's commit, or an open pull request that somebody, or a bot's comment, touched: once those are
-old too, nobody has worked on it since. With work not known, or
+old too, nobody has worked on it since. Upkeep is always judged, on the findings, issues and checks APEX
+has, and names the hosts it couldn't read. With work not known, or
 less than 60% of the weight judged, there is no score, only what is missing. A project in its first 30
 days isn't judged either.
 
