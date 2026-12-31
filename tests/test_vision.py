@@ -110,6 +110,8 @@ def test_austin_waits_for_the_whole_answer():
     ("3.00-", "-3"), ("USD 7", "7"), (".50", "0.50"), ("0.00", "0"),
     ("–3.00", "-3"), ("— 3.00", "-3"), ("Rs.50", "50"), ("Fr. 12.-", "12"), ("12,--", "12"),
     ("-Rs. 1,250.00", "-1250"), ("$.75", "0.75"),
+    ("(3.00) USD", "-3"), ("$ (3.00)", "-3"), ("($1,234.50)", "-1234.5"), ("(Rs.50)", "-50"),
+    ("(.50) €", "-0.50"), ("3.00 (USD)", "3"), ("(USD) 3.00", "3"), ("(3.00", "3"),
     ("", None), ("free", None), ("1.234", None), ("12.50 18.00", None), ("1,23,4", None),
     ("99999999999.00", None), ("10000001", None), ("٣.٠٠", None), (None, None),
     (12.5, "12.50"), (-3, "-3"), (0, "0"), (True, None), (float("nan"), None), (1e20, None),
@@ -662,4 +664,7 @@ def test_read_prints_and_saves_nothing(monkeypatch, capsys, tmp_path):
     assert capsys.readouterr().out == "screenshot: A build page. One test failed.\n\ntest_login FAILED\n"
     file.write_bytes(b"no picture")
     assert vision.main(["read", str(file)]) == 1 and vision.main(["read", str(file) + "x"]) == 1
+    # A huge file is refused after no more of it was read than it takes to know
+    monkeypatch.setattr(vision, "MAX_BYTES", 10)
+    assert vision.main(["read", str(file)]) == 1
     assert "JPEG and PNG" in capsys.readouterr().err

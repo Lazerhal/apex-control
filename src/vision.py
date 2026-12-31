@@ -27,9 +27,10 @@ import re
 import struct
 import sys
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -235,7 +236,8 @@ def money(value) -> Decimal | None:
     text = re.sub("[\u2010-\u2015\u2212]", "-", value.strip())  # dashes and the real minus sign
     text = re.sub(r"(?<=\d)[.,]-+(?=\D*$)", "", text)        # "12.-": no cents, not a minus
     text = re.sub(r"[^\W\d_]+\.(?=\s*\d)", "", text)          # "Rs.50": the dot is not a decimal's
-    negative = "-" in text or (text.startswith("(") and text.endswith(")"))
+    # Brackets around the number, wherever the currency stands: "(3.00) USD", "$ (3.00)", "($3.00)"
+    negative = "-" in text or re.search(r"\([^()\d]*\d[\d.,]*[^()\d]*\)", text) is not None
     text = re.sub(r"^[^\d.,]+|[^\d.,]+$", "", text)
     if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d*)?", text):
         text = text.replace(",", "")
@@ -368,7 +370,8 @@ class Reader:
 
     async def _receipt(self, url: str) -> Receipt:
         found = _answer(await self._ask(READ_RECEIPT, url, RECEIPT_SCHEMA, RECEIPT_TASK))
-        return to_receipt(found, datetime.now(timezone.utc).date())
+        from src.config import get_settings
+        return to_receipt(found, datetime.now(ZoneInfo(get_settings().apex_timezone)).date())
 
     async def _ask(self, question: str, url: str, schema: dict, task: str) -> str:
         try:
@@ -429,7 +432,8 @@ async def _main(args) -> int:
     if args.action == "check":
         return await _check()
     try:
-        data = Path(args.file).expanduser().read_bytes()
+        with Path(args.file).expanduser().open("rb") as file:
+            data = file.read(MAX_BYTES + 1)  # one more than read() takes, so it says so
     except OSError as e:
         print(f"Could not open the file ({type(e).__name__})", file=sys.stderr)
         return 1
