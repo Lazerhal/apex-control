@@ -200,8 +200,10 @@ async def _start(pr: dict, settings, allowed: dict[str, Repo], now) -> bool:
         _reviewed.add(seen)
         return True
     # One that runs may be logged already (while its points are checked): then it counts twice for
-    # a moment, which can only make a review wait
-    done = await reviews_today() + gr.unlogged_today() + len(_running)
+    # a moment, which can only make a review wait. They are counted first: one that is logged and
+    # ends during the query would be in neither count
+    running = len(_running)
+    done = await reviews_today() + gr.unlogged_today() + running
     if done >= settings.grok_reviews_per_day:
         logger.info("Grok reviews: %s today, the most for a day; the rest wait", done)
         return False

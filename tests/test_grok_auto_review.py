@@ -243,6 +243,36 @@ async def test_the_daily_cap_counts_the_reviews_under_way(fakes, held, monkeypat
     assert (APX, 41, SHA) not in auto._tries  # no try used up
 
 
+@pytest.mark.parametrize("cap, started", [(1, [39]), (2, [39, 41])])
+async def test_a_review_that_ends_during_the_count_still_counts(fakes, held, monkeypatch, fresh, cap,
+                                                                started):
+    use(monkeypatch, fresh, grok_reviews_at_once=2, grok_reviews_per_day=cap)
+    fakes.github(open=[listed(number=39)])
+    clock = Clock()
+    await begin(clock)
+    clock.now += SETTLE
+    await begin(clock)
+
+    async def count():
+        # The database answers with none, and then #39 is logged and ends
+        held.gates[39].set()
+        while (APX, 39) in auto._running:
+            await asyncio.sleep(0)
+        return 0
+    monkeypatch.setattr(auto, "reviews_today", count)
+    fakes.github(open=[listed(number=39), listed(number=41)])
+    auto._first_seen[(APX, 41, SHA)] = clock.now - SETTLE
+    auto._reviewed.add((APX, 39, SHA))
+    monkeypatch.setattr(auto, "_review_then_look", only_review)
+    await begin(clock)
+    assert held.numbers == started
+
+
+async def only_review(pr, allowed, now):
+    """_review_then_look() without the look after it."""
+    await auto._review_one(pr, allowed, now)
+
+
 async def test_a_pr_that_a_hand_run_is_reviewing_is_left_to_it(fakes):
     fakes.github(open=[listed(number=39), listed(number=41)])
     clock = Clock()
