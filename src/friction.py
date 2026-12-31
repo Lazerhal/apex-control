@@ -154,7 +154,9 @@ def _stem(word: str) -> str:
 def words_of(said: str) -> frozenset[str]:
     # Without what an apostrophe leaves behind: "don't" is "don", "it's" is "it"
     whole = re.sub(r"['’](?:s|t|d|m|ll|re|ve)\b", "", said.lower())
-    return frozenset(_stem(w) for w in re.findall(r"[^\W_]+", whole) if w not in _SMALL_WORDS)
+    words = {_stem(w) for w in re.findall(r"[^\W_]+", whole) if w not in _SMALL_WORDS}
+    # A capital A inside a sentence is a name (the A axis), not the small word
+    return frozenset(words | ({"a"} if re.search(r"[^\s.!?:]\s+A\b", said) else set()))
 
 
 def _names(words: frozenset[str]) -> frozenset[str]:
@@ -302,32 +304,42 @@ async def _event_items(db, marks, projects: dict, since) -> list[Item]:
     return items
 
 
+def _his_own() -> tuple[str, ...]:
+    """What requested_by holds on a request Hunter made: with his own key or the dashboard, at the
+    PC's keyboard, or through Austin."""
+    return "hunter", get_settings().apex_dashboard_username, "keyboard", "apex-telegram-bot"
+
+
 async def _approval_items(db, marks, projects: dict, since) -> list[Item]:
     corrected = ApprovalRequest.outcome == "corrected"
     when = case((corrected, ApprovalRequest.outcome_at), else_=ApprovalRequest.responded_at)
-    found = await _repeats(
-        db, "approval", (ApprovalRequest.type, ApprovalRequest.project_id), when,
-        (or_(ApprovalRequest.status == "rejected", corrected),
-         ApprovalRequest.type.not_like("test.%")),
-        marks, since, number=ApprovalRequest.number)
+    # Not one that Hunter asked for himself and then turned down: he changed his mind
+    where = (or_(corrected, and_(ApprovalRequest.status == "rejected",
+                                 ApprovalRequest.requested_by.not_in(_his_own()))),
+             ApprovalRequest.type.not_like("test.%"))
+    of = (ApprovalRequest.type, ApprovalRequest.project_id)
+    found = await _repeats(db, "approval", of, when, where, marks, since)
     newest = {}
     if found:
+        # By when he answered or corrected it, not by its number: he may correct an old one late
         rows = await db.execute(
-            select(ApprovalRequest.number, ApprovalRequest.title, ApprovalRequest.response_note)
-            .where(ApprovalRequest.number.in_([span.newest for _, span, _, _ in found])))
-        newest = {number: (title, note) for number, title, note in rows}
+            select(*of, ApprovalRequest.number, ApprovalRequest.title,
+                   ApprovalRequest.response_note)
+            .where(when >= since, *where).distinct(*of)
+            .order_by(*of, when.desc(), ApprovalRequest.number.desc()))
+        newest = {(kind, str(project_id or "")): rest for kind, project_id, *rest in rows}
     items = []
     for key, span, status, back in found:
         kind, project_id = key
         if project_id and project_id not in projects:
             continue
-        title, note = newest.get(span.newest) or ("", None)
+        number, title, note = newest[key]
         items.append(Item(
             "approval", key, "annoyance",
             title=f"APEX keeps asking for {kind}, and you turn it down or correct it",
             project=projects.get(project_id) or projects.get(APEX_KEY),
-            detail=one_line(f"A-{span.newest}: {title}" + (f" (you said: {note})" if note else ""),
-                            DETAIL_CHARS) if title else None,
+            detail=one_line(f"A-{number}: {title}" + (f" (you said: {note})" if note else ""),
+                            DETAIL_CHARS),
             status=status, came_back=back, **_counted(span)))
     return items
 
@@ -441,7 +453,8 @@ async def friction_log(db: AsyncSession, days: int = DEFAULT_DAYS, project: str 
     """The items, worst first: by severity, then by how many days and times they came up.
 
     days: how far back repeats are counted; reports, findings and issues count while they are
-    open, whatever their age. project: a key. Open items only, unless include_closed.
+    open, whatever their age. project: a key, or the APEX id of one without a key. Open items only,
+    unless include_closed.
     include_findings: false for the Findings page, which lists those itself."""
     since = (now or datetime.now(timezone.utc)) - timedelta(days=days)
     projects, marks = await _projects(db), await _marks(db)
@@ -454,7 +467,7 @@ async def friction_log(db: AsyncSession, days: int = DEFAULT_DAYS, project: str 
 
     def wanted(item: Item) -> bool:
         if project:
-            if not (item.project and item.project.key == project):
+            if not (item.project and project in (item.project.key, item.project.apex_id)):
                 return False
         elif not include_parked and item.project and item.project.stage == PARKED:
             return False

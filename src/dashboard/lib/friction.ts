@@ -48,17 +48,13 @@ export function frictionProject(item: Pick<FrictionItem, 'project'>): string {
 }
 
 // Without the findings: those are listed on the same page already, right above
-export function frictionPath(params: { includeClosed?: boolean; includeParked?: boolean; project?: string | null }): string {
+// label: the page's project filter, all or a project's key, or its APEX id when it has no key
+export function frictionPath(params: { includeClosed?: boolean; includeParked?: boolean; label: string }): string {
   const q = new URLSearchParams({ include_findings: 'false' });
   if (params.includeClosed) q.set('include_closed', 'true');
   if (params.includeParked) q.set('include_parked', 'true');
-  if (params.project) q.set('project', params.project);
+  if (params.label !== 'all') q.set('project', params.label);
   return `/api/friction?${q.toString()}`;
-}
-
-// The page's project filter. The API filters by key; a project without one is known by its label
-export function filterFriction(items: FrictionItem[], label: string): FrictionItem[] {
-  return label === 'all' ? items : items.filter(item => frictionProject(item) === label);
 }
 
 // How often it came up, or what it is when APEX does not count it
@@ -108,6 +104,11 @@ export function loggedMessage(answer: { counted: boolean; item: Pick<FrictionIte
 // Null for a new item, which has nothing to undo
 export function splitPath(answer: { counted: boolean; note_id: string; item: Pick<FrictionItem, 'ref'> }): string | null {
   return answer.counted ? `/api/friction/${answer.item.ref}/split?note=${answer.note_id}` : null;
+}
+
+// The undo is offered again when it failed, unless the API says that there is nothing to undo any more
+export function splitAgain(undo: string, status: number | null): string | null {
+  return status === 404 || status === 409 ? null : undo;
 }
 
 // The message for a call that failed, from the API's status code (null: no answer) and its own words

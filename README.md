@@ -451,15 +451,17 @@ users (`pain`), bugs, what annoys you (`annoyance`), and what keeps people from 
   split`, with nothing after it for the last one). `/friction ref again` counts a report once more
   however you word it;
 - errors that repeat on the event bus (3 times or more: a scheduled job, Forge, Scout, voice
-  memos), types of approval request you turn down or correct (twice or more), and machine alerts
-  that keep starting (3 times or more), each in the last 30 days;
+  memos), types of approval request you turn down or correct (twice or more; not the ones you asked
+  for yourself and then turned down), and machine alerts that keep starting (3 times or more), each
+  in the last 30 days;
 - open findings about bugs, slow pages and visitors who stop short (Sentry, Plausible, PostHog),
   and the open known issues in each project's documents.
 
 `/friction` lists it, worst first; `/friction KEY` is one project's. `/friction ref fixed` closes
 an item. It comes back if you say it again, or, for what APEX counts by itself, once it repeats as
-often again after that. `ignored` keeps it away; `open` takes either back. A finding or a known issue is closed where it lives (`/recommend`, or
-`docs/known-issues.md`). A parked project's items are left out unless you ask for that project.
+often again after that. `ignored` keeps what APEX counts away for good; one of your own reports
+still comes back if you say it again. `open` takes either back. A finding or a known issue is
+closed where it lives (`/recommend`, or `docs/known-issues.md`). A parked project's items are left out unless you ask for that project.
 
 There is no table for it and no setting: a report is a note on the project with the tag
 `friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public

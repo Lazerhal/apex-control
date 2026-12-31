@@ -8,7 +8,6 @@ import {
   type FrictionLog,
   KINDS,
   closeHint,
-  filterFriction,
   frictionActions,
   frictionCount,
   frictionError,
@@ -18,6 +17,7 @@ import {
   frictionProject,
   kindLabel,
   loggedMessage,
+  splitAgain,
   splitPath,
 } from '@/lib/friction';
 
@@ -44,7 +44,7 @@ function failure(what: string, e: unknown): string {
 // showParked: the page's "Show parked projects"
 export default function FrictionSection({ projects, project, label, showParked }: { projects: ProjectChoice[] | null; project: string | null; label: string; showParked: boolean }) {
   const [showClosed, setShowClosed] = useState(false);
-  const path = frictionPath({ includeClosed: showClosed, includeParked: showParked, project });
+  const path = frictionPath({ includeClosed: showClosed, includeParked: showParked, label });
   // The last list, and what was asked for: one for other filters is never shown under these. It
   // stays when a later load fails
   const [loaded, setLoaded] = useState<{ path: string; log: FrictionLog | null; failed: boolean } | null>(null);
@@ -82,14 +82,14 @@ export default function FrictionSection({ projects, project, label, showParked }
   const latestLoadFn = useRef(load);
   useEffect(() => { latestLoadFn.current = load; }, [load]);
 
-  // One change at a time, then the list again, whether it worked or not
-  const change = async (what: string, call: () => Promise<{ ok: boolean; text: string; split?: string | null } | null>) => {
+  // One change at a time, then the list again, whether it worked or not. undo: the split it calls
+  const change = async (what: string, call: () => Promise<{ ok: boolean; text: string; split?: string | null } | null>, undo?: string) => {
     setBusy(true);
     setSaid(null);
     try {
       setSaid(await call());
     } catch (e) {
-      setSaid({ ok: false, text: failure(what, e) });
+      setSaid({ ok: false, text: failure(what, e), split: undo && splitAgain(undo, e instanceof ApiError ? e.status : null) });
     }
     await latestLoadFn.current();
     setBusy(false);
@@ -103,7 +103,7 @@ export default function FrictionSection({ projects, project, label, showParked }
   const split = (undo: string) => change('split it off', async () => {
     const made: FrictionItem = await apiFetch(undo, { method: 'POST' });
     return { ok: true, text: `An item of its own now: ${made.title}` };
-  });
+  }, undo);
 
   const keys = (projects ?? []).filter(p => p.key).map(p => p.key as string);
   // The project the page is filtered by, unless another was picked here
@@ -118,12 +118,13 @@ export default function FrictionSection({ projects, project, label, showParked }
     }
     change('log it', async () => {
       const answer = await apiFetch('/api/friction', { method: 'POST', body: JSON.stringify(frictionPayload(form)) });
-      setText('');
+      // Not what was typed while this one was on its way
+      setText(now => (now === text ? '' : now));
       return { ok: true, text: loggedMessage(answer), split: splitPath(answer) };
     });
   };
 
-  const items = filterFriction(log?.items ?? [], label);
+  const items = log?.items ?? [];
   const shown = showAll ? items : items.slice(0, FIRST_SHOWN);
 
   return (

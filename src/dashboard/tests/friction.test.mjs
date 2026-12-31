@@ -43,12 +43,15 @@ describe('the lists', () => {
 
 describe('frictionPath', () => {
   test('always leaves the findings to the list above, and the rest as asked', () => {
-    assert.equal(friction.frictionPath({}), '/api/friction?include_findings=false');
-    assert.equal(friction.frictionPath({ includeClosed: false, project: null }), '/api/friction?include_findings=false');
-    assert.equal(friction.frictionPath({ includeClosed: true, project: 'APX' }),
+    assert.equal(friction.frictionPath({ label: 'all' }), '/api/friction?include_findings=false');
+    assert.equal(friction.frictionPath({ includeClosed: true, label: 'APX' }),
       '/api/friction?include_findings=false&include_closed=true&project=APX');
-    assert.equal(friction.frictionPath({ includeParked: true }),
+    assert.equal(friction.frictionPath({ includeParked: true, label: 'all' }),
       '/api/friction?include_findings=false&include_parked=true');
+  });
+  test('names a project without a key by its APEX id', () => {
+    assert.equal(friction.frictionPath({ label: 'APEX-SAAS-202612-1A2B' }),
+      '/api/friction?include_findings=false&project=APEX-SAAS-202612-1A2B');
   });
 });
 
@@ -76,14 +79,6 @@ describe('an item', () => {
   });
 });
 
-test('filterFriction also filters by a project without a key', () => {
-  const loose = item({ project: { ...item().project, key: null, apex_id: 'PROD-002' } });
-  const items = [item(), loose, item({ project: null })];
-  assert.equal(friction.filterFriction(items, 'all').length, 3);
-  assert.deepEqual(friction.filterFriction(items, 'APX'), [items[0]]);
-  assert.deepEqual(friction.filterFriction(items, 'PROD-002'), [loose]);
-});
-
 describe('the form', () => {
   const form = { project: 'APX', text: ' Slow deploys \n', kind: 'bug' };
   test('needs a project and a text of a fair length', () => {
@@ -109,6 +104,11 @@ describe('the form', () => {
     assert.equal(friction.splitPath(answer),
       '/api/friction/3fa2c1000000/split?note=9ab01234-0000-4000-8000-000000000000');
     assert.equal(friction.splitPath({ ...answer, counted: false }), null);
+  });
+  test('offers the undo again when it failed, unless there is nothing left to undo', () => {
+    const undo = '/api/friction/3fa2c1000000/split?note=9ab012';
+    for (const status of [null, 429, 500]) assert.equal(friction.splitAgain(undo, status), undo);
+    for (const status of [404, 409]) assert.equal(friction.splitAgain(undo, status), null);
   });
 });
 

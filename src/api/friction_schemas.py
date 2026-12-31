@@ -1,11 +1,14 @@
 """What GET, POST and PATCH /api/friction take and answer (src/friction.py)."""
 import uuid
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator,
+)
 
 from src.api.schemas import ProjectKeyRef, RequestModel, TaskBoardProject
+from src.forge_rules import PROJECT_KEY_PATTERN
 from src.friction import KINDS, REF_CHARS, STATUSES
 
 FrictionKind = Literal[KINDS]
@@ -14,6 +17,10 @@ REF_PATTERN = rf"^[0-9a-f]{{6,{REF_CHARS}}}$"
 # A note's id, or its start: which report to split off
 NOTE_PATTERN = r"^[0-9a-f]{6}[0-9a-f-]{0,30}$"
 MAX_SAID = 1000
+# A project by its key, or by its APEX id (APEX-SAAS-202612-1A2B) when it has none
+ProjectName = Annotated[
+    str, BeforeValidator(lambda v: v.upper() if isinstance(v, str) else v),
+    Field(max_length=30, pattern=rf"{PROJECT_KEY_PATTERN}|^[A-Z0-9]+(-[A-Z0-9]+)+$")]
 
 
 class FrictionReport(RequestModel):

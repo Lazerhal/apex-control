@@ -245,6 +245,9 @@ async def test_what_looks_like_a_secret_is_not_shown(client, apx):
     ("stage 3 tab is broken", "stage tab is broken", True),
     ("the X axis drifts after the warmup", "the Y axis drifts after the warmup", False),
     ("Fable v5 answers too slow", "Fable v6 answers too slow", False),
+    ("the A axis drifts after the warmup", "the B axis drifts after the warmup", False),
+    ("the A axis drifts", "The A axis drifts.", True),
+    ("A deploy takes too long", "deploy takes too long", True),
     ("the page doesn't load", "the page doesn’t load", True),
     ("the shop's page won't load", "the shop page won't load", True),
 ])
@@ -294,14 +297,17 @@ async def test_what_is_told_elsewhere_or_went_well_is_left_out(client, apx, db):
 
 
 async def test_a_type_of_request_he_keeps_turning_down(client, apx, db):
-    async def request(status, outcome=None, type="scribe.scope_change", note=None):
+    async def request(status, outcome=None, type="scribe.scope_change", note=None, by="scribe"):
         await db.execute(
             """insert into approval_requests (id, type, title, description, proposed_action,
                    requested_by, status, responded_at, response_note, outcome, outcome_at)
-               values ($1, $2, 'Reword the goal', 'd', '{}', 'scribe', $3, now(), $4, $5,
+               values ($1, $2, 'Reword the goal', 'd', '{}', $6, $3, now(), $4, $5,
                        case when $5::varchar is null then null else now() end)""",
-            uuid.uuid4(), type, status, note, outcome)
+            uuid.uuid4(), type, status, note, outcome, by)
     await request("rejected")
+    # What he asked for himself and then turned down is not APEX asking
+    for by in ("hunter", "keyboard", "apex-telegram-bot"):
+        await request("rejected", by=by)
     await request("approved", "ok")
     await request("approved")
     assert await log(client) == []
@@ -313,6 +319,12 @@ async def test_a_type_of_request_he_keeps_turning_down(client, apx, db):
     assert item["title"] == ("APEX keeps asking for scribe.scope_change, and you turn it down or "
                              "correct it")
     assert "Reword the goal (you said: keep my words)" in item["detail"]
+    # The last one is the last he answered: a newer request may have been answered before it
+    await db.execute("""update approval_requests set response_note = 'an old one, corrected late',
+                            outcome = 'corrected', outcome_at = now() + interval '1 minute'
+                        where number = (select min(number) from approval_requests)""")
+    (item,) = await log(client)
+    assert "an old one, corrected late" in item["detail"]
 
 
 async def test_an_alert_that_keeps_starting(client, apx, db):
@@ -490,6 +502,19 @@ async def test_a_parked_project_s_friction_waits(client, apx, ggd, db):
     assert len(await log(client, project="ggd")) == 1
 
 
+async def test_a_project_without_a_key_is_found_past_the_limit(client, apx):
+    res = await client.post("/api/projects", json={"name": "No key yet", "type": "saas"})
+    loose = res.json()
+    await say(client, "Deploys take too long")
+    await say(client, "Deploys take too long")
+    await client.post(f"/api/projects/{loose['id']}/notes",
+                      json={"content": "slow", "tags": ["friction"]})
+    for name in (loose["apex_id"], loose["apex_id"].lower()):
+        (item,) = await log(client, project=name, limit=1)
+        assert item["title"] == "slow"
+    assert await log(client, project="APEX-SAAS-202601-ZZZZ") == []
+
+
 async def test_the_limit_and_the_window(client, apx):
     for text in ("slow deploys", "blank page", "wrong colour"):
         await say(client, text)
@@ -553,6 +578,8 @@ async def test_austin_logs_lists_and_marks(bot, apx, client, db):
     assert (await send(bot, "/friction APX")).startswith("Friction in APEX Control (1)")
     assert await send(bot, f"/friction {ref.upper()} fixed") == (
         f"{ref} marked fixed: Deploys take too long. It comes back if you say it again")
+    assert (await send(bot, f"/friction {ref} ignored")).endswith("It comes back if you say it again")
+    await send(bot, f"/friction {ref} fixed")
     assert (await send(bot, "/friction APX")).startswith("Friction in APEX Control: nothing.")
     assert await send(bot, f"/friction {ref} again waited ten minutes") == (
         f"Counted for {ref}, 1 time now: Deploys take too long")
@@ -595,6 +622,7 @@ async def test_austin_says_what_is_wrong(bot, apx, client, db):
     assert f"/recommend {issue.hex[:6]} done" in await send(
         bot, f"/friction {found['ref'][:6]} fixed")
     assert (await send(bot, f"/friction {ref} fixed")).endswith("It comes back if it keeps happening")
+    assert (await send(bot, f"/friction {ref} ignored")).endswith("It stays away")
 
 
 def test_plain_words_for_friction():
@@ -605,7 +633,11 @@ def test_plain_words_for_friction():
                  "Friction with APX, deploys take too long."):
         assert understand(said, keys, commands) == Understood(
             ASK, "/friction APX deploys take too long")
-    assert understand("friction on the lathe is bad", keys, commands) is None
+    for said in ("friction on the lathe is bad", "Friction on PTFE liners is the lowest"):
+        assert understand(said, keys, commands) is None
+    # Asked to log it, a word in capitals was meant as a key
+    assert "no project with the key GGX" in understand(
+        "log friction for GGX: too slow", keys, commands).reply
     assert check_command("/friction apx", keys, commands) == Understood(RUN, "/friction APX")
     assert check_command("/friction apx slow", keys, commands) == Understood(
         ASK, "/friction APX slow")

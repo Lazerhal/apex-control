@@ -1981,9 +1981,12 @@ async def change_friction(ref: str, what: str, text: str) -> str:
         return f"An item of its own now: {one_line(item['title'])} ({item['ref'][:6]})"
     item = await api_json("PATCH", f"/api/friction/{ref}", "mark it", json={"status": what})
     # What APEX counts by itself needs a few repeats before it is an item again
-    after = {"fixed": (". It comes back if you say it again" if item["source"] == "report"
-                       else ". It comes back if it keeps happening"),
-             "ignored": ". It stays away", "open": ""}[what]
+    if what == "open":
+        after = ""
+    elif item["source"] == "report":
+        after = ". It comes back if you say it again"
+    else:
+        after = ". It stays away" if what == "ignored" else ". It comes back if it keeps happening"
     return f"{item['ref'][:6]} marked {what}: {one_line(item['title'])}{after}"
 
 

@@ -8,9 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import friction
 from src.api.friction_schemas import (
     NOTE_PATTERN, REF_PATTERN, FrictionItem, FrictionKind, FrictionLog, FrictionMark,
-    FrictionReport, FrictionReported, FrictionSaid,
+    FrictionReport, FrictionReported, FrictionSaid, ProjectName,
 )
-from src.api.schemas import ProjectKeyRef, TaskBoardProject
+from src.api.schemas import TaskBoardProject
 from src.auth import get_current_user_or_bot
 from src.db.session import get_db
 from src.events import emit
@@ -31,7 +31,7 @@ def _item(item: friction.Item) -> FrictionItem:
 @router.get("", response_model=FrictionLog)
 async def list_friction(
     days: int = Query(friction.DEFAULT_DAYS, ge=1, le=friction.MAX_DAYS),
-    project: ProjectKeyRef | None = None,
+    project: ProjectName | None = None,
     kind: FrictionKind | None = None,
     include_closed: bool = False,
     include_parked: bool = False,
@@ -41,8 +41,8 @@ async def list_friction(
 ):
     """What keeps getting in the way, worst first. Open items only, unless `include_closed`.
 
-    `days` is how far back repeated errors, refusals and alerts are counted. A parked project's
-    items are left out, unless `include_parked` is set or `project` names it. The Findings page
+    `days` is how far back repeated errors, refusals and alerts are counted. `project` is a key
+    such as APX, or the APEX id of a project without one. A parked project's items are left out, unless `include_parked` is set or `project` names it. The Findings page
     lists the findings itself, so it asks for the rest (`include_findings=false`)."""
     items = await friction.friction_log(db, days, project, kind, include_closed, include_parked,
                                         include_findings)
@@ -83,7 +83,8 @@ async def split_friction(ref: Annotated[str, Path(pattern=REF_PATTERN)],
 async def mark_friction(ref: Annotated[str, Path(pattern=REF_PATTERN)], data: FrictionMark,
                         user: dict = Depends(get_current_user_or_bot),
                         db: AsyncSession = Depends(get_db)):
-    """Marks an item. Fixed: it comes back only if it happens again. Ignored: it stays away."""
+    """Marks an item. Fixed: it comes back only if it happens again. Ignored: it stays away,
+    except a report that Hunter makes again."""
     try:
         marked = await friction.mark(db, ref, data.status, user["sub"])
         # Read again: what it is now, not what it was

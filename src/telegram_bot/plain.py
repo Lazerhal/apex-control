@@ -330,8 +330,10 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             if not rest:
                 continue
             if key is None:
-                # A word in capitals was meant as a key; any other word may not be one at all
-                if m.group("key").isupper() and len(m.group("key")) <= 6:
+                # A word in capitals was meant as a key; any other word may not be one at all. Nor
+                # may it in "friction on PTFE liners is high", which asks for nothing
+                if m.group("key").isupper() and len(m.group("key")) <= 6 and (
+                        command != "friction" or re.match(_ADD + r"\b", said, re.IGNORECASE)):
                     return _which_project(command, m.group("key"), keys, rest)
                 continue
             return Understood(ASK, f"/{command} {key} {rest}")
