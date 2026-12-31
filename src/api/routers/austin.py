@@ -133,8 +133,9 @@ the list. Keep the person's own words for a task's title, a note or an idea.
 Commands:
 /status (portfolio summary), /projects, /project KEY, /summary KEY, /missing KEY (what its docs
 lack), /task KEY (list its tasks), /task KEY <title> (add a task), /note KEY (list notes),
-/note KEY <text> (add a note), /decide KEY (list decisions), /decide KEY <what> because <why>
-(log a decision, only when the person gives the reason), /friction (what keeps getting in the way),
+/note KEY <text> (add a note), /decide KEY (list decisions), /decide KEY D-12 (one with
+its reasons), /decide KEY ? <words> (search them), /decide KEY <what> because <why> (log a
+decision, only when the person gives the reason), /friction (what keeps getting in the way),
 /friction KEY <text> (log something that annoys the person or their users),
 /idea <title> | <description>, /costs, /today (calendar),
 /inbox (email), /approvals, /brief (morning brief now), /forge status, /forge KEY <change to make

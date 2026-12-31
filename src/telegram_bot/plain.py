@@ -236,6 +236,7 @@ _GPU_CLEAR = re.compile(r"(?:i(?:'m|\s+am)\s+)?(?:done|finished)\s+(?:gaming|pla
 _NEW = re.compile(r"(?:start\s+(?:a\s+)?new\s+conversation|new\s+conversation|start\s+over|"
                   r"forget\s+(?:this|our)\s+conversation)", re.IGNORECASE)
 _HAS_WHY = re.compile(r"\S[\s,;]+because\s+\S|\S\s*\|\s*\S", re.IGNORECASE)  # as /decide reads it
+_DECISION_READ = re.compile(r"D-?\d{1,7}|\?.*", re.IGNORECASE)  # /decide KEY D-12, /decide KEY ? words
 _DECISION = re.compile(r"(?P<name>approve|reject|confirm|promote)\b", re.IGNORECASE)
 _NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
 
@@ -488,8 +489,11 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return Understood(RUN, "/forge status")
     if name not in CHANGES:
         return None
-    if name == "decide" and not (len(args) == 2 and _HAS_WHY.search(args[1])):
-        return None
+    if name == "decide" and len(args) == 2:
+        if _DECISION_READ.fullmatch(args[1]):
+            return Understood(RUN, f"/decide {key} {args[1]}") if (key := _key_in(args[0], keys)) else None
+        if not _HAS_WHY.search(args[1]):
+            return None
     if name in ("task", "note", "forge", "decide", "friction"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
                 "status", "cancel", "lite", "hide", "unhide"):

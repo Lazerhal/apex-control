@@ -410,6 +410,8 @@ def test_plain_words_without_a_reason_or_a_project_are_asked_back():
 @pytest.mark.parametrize("command, expected", [
     ("/decide APX", Understood(RUN, "/decide APX")), ("/decide", Understood(RUN, "/decide")),
     ("/decide APX a because b", Understood(ASK, "/decide APX a because b")),
+    ("/decide apx d-12", Understood(RUN, "/decide APX d-12")), ("/decide XYZ D-12", None),
+    ("/decide APX ? backup drive", Understood(RUN, "/decide APX ? backup drive")),
     ("/decide APX a", None), ("/decide XYZ a because b", None)])
 def test_the_models_answer_is_checked(command, expected):
     assert plain.check_command(command, frozenset({"APX"}), frozenset({"decide"})) == expected

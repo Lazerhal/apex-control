@@ -165,6 +165,8 @@ describe('the form', () => {
     assert.equal(lib.saveError(409, 'D-001 was already replaced by D-002.'), 'D-001 was already replaced by D-002.');
     assert.equal(lib.saveError(422, null), 'Could not save the decision.');
     assert.equal(lib.saveError(500, 'trace'), 'Could not save the decision.');
+    // Without an answer it may be stored: not to be sent again unseen
+    for (const status of [null, 502, 504]) assert.match(lib.saveError(status, null), /may be saved/);
     assert.equal(lib.decisionPath('a b'), '/api/decisions/a%20b');
     assert.equal(lib.decisionPath(), '/api/decisions');
   });

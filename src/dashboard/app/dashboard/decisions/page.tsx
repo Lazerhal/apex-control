@@ -182,8 +182,9 @@ export default function DecisionsPage() {
       await load();
     } catch (e) {
       console.error(e);
-      // The form stays open with what was typed
+      // The form stays open with what was typed. It may be stored though: the list under it shows whether it is
       setFormError(saveError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));
+      await load();
     }
     setSaving(false);
   };

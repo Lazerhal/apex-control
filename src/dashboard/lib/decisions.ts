@@ -177,5 +177,7 @@ export function decisionPath(id?: string): string {
 
 export function saveError(status: number | null, detail: string | null): string {
   if (detail && (status === 404 || status === 409 || status === 422)) return detail;
+  // No answer from the API itself (a dropped connection, a proxy's 502 or 504): it may have done it
+  if (status === null || status > 500) return 'No answer came, so it may be saved: look in the list before you save it again.';
   return 'Could not save the decision.';
 }
