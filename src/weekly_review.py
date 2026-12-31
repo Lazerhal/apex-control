@@ -332,7 +332,8 @@ async def next_up(db: AsyncSession, report: ReportResponse) -> Section | None:
     from src.api.routers.reports import next_up_query  # the report has the first ones only
     total = await db.scalar(select(func.count()).select_from(next_up_query().subquery())) or 0
     return Section("Next up", OPEN, [fact(f"{t.priority} task to do: {t.title}", t.project)
-                                     for t in report.next_up], total)
+                                     for t in report.next_up],
+                   max(total, len(report.next_up)))  # one may have been finished since the report
 
 
 async def income(db: AsyncSession, report: ReportResponse) -> Section | None:

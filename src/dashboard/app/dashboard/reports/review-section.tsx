@@ -82,7 +82,7 @@ export default function ReviewSection({ loadedAt }: { loadedAt: string | undefin
         </div>
       )}
       {!error && reviews === null && <p style={{ ...muted, margin: '10px 0 0' }}>Loading...</p>}
-      {reviews?.length === 0 && (
+      {!error && reviews?.length === 0 && (
         <p style={{ ...muted, margin: '10px 0 0' }}>None yet. Oracle writes one every Monday at 7:15 and sends it to Telegram too.</p>
       )}
 
