@@ -302,8 +302,10 @@ async def test_typing_is_shown_until_the_answer_and_its_failure_does_not_matter(
         raise RuntimeError("Telegram is slow")
     update.effective_chat.send_action = send_action
     task = asyncio.create_task(bot.chat_message(update, None))
-    await asyncio.sleep(0.2)
-    assert len(shown) > 2 and replies == []
+    async with asyncio.timeout(10):  # not a fixed wait: a busy test runner can be slow
+        while len(shown) < 3:
+            await asyncio.sleep(0.01)
+    assert replies == []
     fake.gate.set()
     await task
     count = len(shown)
