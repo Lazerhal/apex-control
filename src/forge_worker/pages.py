@@ -186,7 +186,8 @@ def sandbox(bwrap: str, site: Site, copy: Path, modules: Path, node: str, chrome
             "--setenv", "PATH", ":".join(paths), "--setenv", "HOME", "/tmp/home",
             "--setenv", "LANG", "C.UTF-8", "--setenv", "CI", "1",
             "--setenv", "NEXT_TELEMETRY_DISABLED", "1",
-            "/usr/bin/python3", "/look_inside.py", "/job.json", "/out"]
+            # Its real file: the name can lead through /etc/alternatives, which is not in there
+            os.path.realpath("/usr/bin/python3"), "/look_inside.py", "/job.json", "/out"]
 
 
 def job_for(site: Site, pages: list[str], chrome: str) -> dict:
