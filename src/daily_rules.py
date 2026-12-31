@@ -338,9 +338,9 @@ def _from_google(f: Facts) -> str:
 def traffic(f: Facts) -> list[Candidate]:
     if not f.for_visitors:
         return []
-    v, s = _worst(f.visits, "change", "users", VISITORS_BEFORE), _fewer_clicks(f)
     if ("plausible", "visitors") in f.said or OTHER in f.unread:
-        v = None  # Plausible's own finding says so, or may
+        return []  # Plausible's own finding tells this fall, or may: GA4 and Google would tell it again
+    v, s = _worst(f.visits, "change", "users", VISITORS_BEFORE), _fewer_clicks(f)
     # With one property or site unread, the visitors may have moved there
     v, s = None if GA4 in f.unread else v, None if SEARCH in f.unread else s
     if v and not v.users and tag(f):

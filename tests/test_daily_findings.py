@@ -144,7 +144,10 @@ def test_small_numbers_and_what_plausible_says_already_are_no_fall():
     assert found(visits=[Visits(AT, 20, -40)]) == {}  # 33 the week before
     assert found(visits=[Visits(AT, 60, -29)]) == {}
     assert found(search=[replace(SITE, clicks=10, clicks_change=-40)]) == {}
-    assert found(visits=[Visits(AT, 60, -40)], said=frozenset({("plausible", "visitors")})) == {}
+    told = frozenset({("plausible", "visitors")})
+    assert found(visits=[Visits(AT, 60, -40)], said=told) == {}
+    fell = replace(SITE, clicks=20, clicks_change=-60)  # part of the same fall, not another one
+    assert found(search=[fell], said=told) == {} and "traffic" in found(search=[fell])
     assert found(visits=[Visits(AT, 60, -40)], type="infrastructure") == {}
 
 
