@@ -221,6 +221,9 @@ class Settings(BaseSettings):
     look_browser: str = ""
     # Pages to look at beside each project's Live URL: KEY=https://example.com/page, comma separated
     site_look_pages: str = ""
+    # Where the Forge worker leaves its pictures of the pages a PR changes, for src/forge_look.py:
+    # .pictures under its FORGE_WORKTREE_ROOT
+    forge_pictures_dir: str = "~/forge-worktrees/worker/.pictures"
     # Sentinel restarts a stuck APEX service itself (src/sentinel.py). Off until the polkit rule
     # is in place and `python -m src.sentinel drill` has passed
     sentinel_restart: bool = False

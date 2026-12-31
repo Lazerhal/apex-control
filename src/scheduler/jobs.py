@@ -139,6 +139,11 @@ async def site_look() -> str | None:
     return await run_job()
 
 
+async def forge_look() -> str | None:
+    from src.forge_look import run_job
+    return await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -386,6 +391,14 @@ JOBS = (
         # RUN_SECONDS in src/site_look.py, and the page it is at by then
         trigger=lambda tz: CronTrigger(hour=5, minute=30, timezone=tz),
         run=site_look, timeout_seconds=45 * 60, module="oracle"),
+    JobSpec(
+        id="forge-look", name="Look at Forge's pages",
+        description="Has the vision model on this PC read the pictures the Forge worker took of the "
+                    "pages a PR changes, and says on the PR what looks broken. Does nothing until "
+                    "FORGE_LOOK_BROWSER is set for the worker; waits while the GPU is held (/gpu).",
+        trigger=lambda tz: CronTrigger(minute="3-59/5", timezone=tz),
+        # MOST_PER_RUN requests in src/forge_look.py, of MOST_PAGES pictures each
+        run=forge_look, timeout_seconds=40 * 60, module="forge", quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "
