@@ -148,6 +148,8 @@ def test_other_receipts_that_add_up(changes):
     ({"total": "32.19"}, "the subtotal, tax and tip make 22.19, not the total of 32.19"),
     ({"items": RECEIPT["items"][:1]}, "the items add up to 12.00, not 20.50"),
     ({"items": RECEIPT["items"][:1], "subtotal": ""}, "the items add up to 12.00, not 22.19"),
+    # The items and the total agree, the subtotal is misread
+    ({"subtotal": "30.50"}, "the items come to the total, but not to the subtotal of 30.50"),
     ({"items": [{"name": "Tape", "amount": "?"}]}, "I couldn't read the price of every item"),
     ({"date": "12/3"}, "I couldn't read the date"),
     ({"date": "2027-02-01"}, "the date is in the future"),
@@ -519,7 +521,6 @@ async def test_a_message_sent_before_the_offer_of_a_note_is_answered(austin, ans
 async def test_an_album_shares_its_words_and_keeps_no_receipt(  # noqa: F811
         austin, answers, monkeypatch, captions):
     monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.05)
-    monkeypatch.setattr(austin.bot, "last_album", None)
     answers.answers = [RECEIPT, RECEIPT, LOOK]
     first, second = await asyncio.gather(*(
         show(austin, FakePicture(), caption, album="7") for caption in captions))
@@ -528,6 +529,21 @@ async def test_an_album_shares_its_words_and_keeps_no_receipt(  # noqa: F811
     # Another album has nothing written under it
     await show(austin, FakePicture(), album="8")
     assert "what it shows" in answers.asked[2][0]
+
+
+async def test_two_albums_at_once_keep_their_own_words(austin, monkeypatch):  # noqa: F811
+    read = []
+
+    async def reading(message, picture, caption):
+        read.append((message.media_group_id, caption))
+    monkeypatch.setattr(austin.bot, "read_picture", reading)
+    monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.05)
+    monkeypatch.setattr(austin.bot, "ALBUMS_KEPT", 2)
+    monkeypatch.setattr(austin.bot, "album_captions", {"old": "words"})
+    await asyncio.gather(*(show(austin, FakePicture(), caption, album=album) for album, caption in
+                           (("1", "receipt"), ("1", None), ("2", "what is it?"), ("2", None))))
+    assert sorted(read) == [("1", "receipt")] * 2 + [("2", "what is it?")] * 2
+    assert "old" not in austin.bot.album_captions
 
 
 async def test_pictures_are_read_one_at_a_time(austin, monkeypatch):  # noqa: F811

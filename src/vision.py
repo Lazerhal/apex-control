@@ -277,12 +277,15 @@ def check_receipt(receipt: Receipt, today: date) -> tuple[str, ...]:
                         f"{total}")
     if None in amounts:
         problems.append("I couldn't read the price of every item")
-    # A discount or a delivery charge printed below the subtotal is an item too: then the items
-    # don't come to the subtotal, but they do come to the total
     elif items is not None and not near(items, before) and not pays(items) \
             and (before is not None or total is not None):
         problems.append(f"the items add up to {items}, not {total if before is None else before}: "
                         "one may be missing or misread")
+    # The items come to the total and the subtotal doesn't. That is right when a discount or a
+    # delivery charge is printed below the subtotal: the items before those come to it
+    elif items is not None and before is not None and not near(items, before) and not pays(before) \
+            and not any(near(sum(amounts[:n]), before) for n in range(1, len(amounts))):
+        problems.append(f"the items come to the total, but not to the subtotal of {before}")
     base = items if pays(items) else before
     if tax and pays(base) and not near(base + tax + tip, total):
         problems.append(f"the total does not have the tax of {tax} on top: right only if the prices "

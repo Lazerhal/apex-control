@@ -2431,10 +2431,11 @@ KEEP_ONE_AT_A_TIME = ("Nothing is booked. To keep one of these receipts as a not
 KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about a "
               "note now. To keep this receipt as one, send it again after that.")
 picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
-# The newest album and what was written under it: Telegram puts that on one of its pictures only,
+# What was written under each of the newest albums. Telegram puts that on one of its pictures only,
 # the first or the last, so each picture waits this long for the others to come in
 ALBUM_SECONDS = 1.5
-last_album: tuple[str, str] | None = None
+ALBUMS_KEPT = 20
+album_captions: dict[str, str] = {}
 
 
 def picture_reply(body: dict) -> str:
@@ -2487,15 +2488,16 @@ def receipt_note(receipt: dict) -> str:
 @owner_only
 async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A photo or a picture sent as a file: what it shows, or what a receipt says."""
-    global pending, last_album
+    global pending
     message = update.effective_message
     caption, album = message.caption or "", getattr(message, "media_group_id", None)
     if album:
         if caption:
-            last_album = (album, caption)
+            album_captions[album] = caption
+            while len(album_captions) > ALBUMS_KEPT:  # the oldest first
+                del album_captions[next(iter(album_captions))]
         await asyncio.sleep(ALBUM_SECONDS)
-        if last_album and last_album[0] == album:
-            caption = last_album[1]
+        caption = album_captions.get(album, caption)
     # Telegram sends a photo in several sizes: the largest is the easiest to read
     sizes = message.photo or ()
     picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
