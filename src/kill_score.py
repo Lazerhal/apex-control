@@ -30,7 +30,7 @@ from src.db.models import (
 )
 from src.db.session import AsyncSessionLocal
 from src.findings_ingest.sources import REF_PREFIX, Draft
-from src.findings_ingest.store import ref_of
+from src.findings_ingest.store import ref_of, take_turns
 from src.findings_ingest.store import save as save_findings
 from src.kill_rules import (
     BEFORE_CODE, FLAGGED, INCOME_DAYS, RETIRE_AT, WEIGHTS, Facts, Judged, Problem, judge, leading_count,
@@ -41,6 +41,7 @@ from src.ledger.sync import accounts as income_accounts
 from src.ledger.totals import INCOME_FRESH
 from src.scribe.handoff import one_line
 from src.scribe.store import AUTO_TOOL
+from src.service_ingest.run import targets as service_targets
 
 # Decided already: no score, and an open finding says nothing any more
 DECIDED = (ProjectStage.parked.value, ProjectStage.retired.value)
@@ -206,9 +207,14 @@ def _costs(ledger: ProjectLedger | None) -> dict:
             "top_costs": sorted(costs, key=lambda cost: (-cost[1], cost[0]))}
 
 
-def _count(rows: list[ServiceRead], source: str, label: str, none_as: str, now: datetime) -> int | None:
+def _count(rows: list[ServiceRead], listed: set[tuple[str, str]], source: str, label: str, none_as: str,
+           now: datetime) -> int | None:
     """What a source counted in its 7 days, over all of the project's sites. None: one of them
-    wasn't read lately, or there is none."""
+    wasn't read lately, or there is none. listed: the (source, target) of every site the settings
+    name for it: one that was never read has no row yet, and may be the busy one."""
+    if any(target not in {row.target for row in rows if row.source == source}
+           for named, target in listed if named == source):
+        return None
     total = None
     for row in rows:
         if row.source != source:
@@ -240,10 +246,10 @@ async def _problems(db: AsyncSession, ids: list) -> dict:
     return problems
 
 
-async def _findings(db: AsyncSession, ids: list) -> dict:
+async def _findings(db: AsyncSession, ids: list, hold: bool = False) -> dict:
     """Each project's newest kill-score finding that this module made. An open one counts before a
-    closed one: it is the one that is kept up to date."""
-    rows = await db.scalars(
+    closed one: it is the one that is kept up to date. hold: locked until the commit."""
+    query = (
         select(Recommendation)
         .where(Recommendation.project_id.in_(ids), Recommendation.type == TYPE,
                func.array_to_string(Recommendation.supporting_signals, "\n", type_=Text)
@@ -251,7 +257,7 @@ async def _findings(db: AsyncSession, ids: list) -> dict:
         .order_by(Recommendation.status.in_(CLOSED).is_(True), Recommendation.created_at.desc(),
                   Recommendation.id))
     found = {}
-    for finding in rows:
+    for finding in await db.scalars(query.with_for_update() if hold else query):
         found.setdefault(finding.project_id, finding)
     return found
 
@@ -282,6 +288,9 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
     for row in await db.scalars(select(ServiceRead).where(ServiceRead.project_id.in_(ids))
                                 .order_by(ServiceRead.source, ServiceRead.target)):
         services[row.project_id].append(row)
+    listed = defaultdict(set)
+    for target in service_targets():
+        listed[target.project_key].add((target.source, target.target))
     problems = await _problems(db, ids)
     findings = await _findings(db, ids)
 
@@ -298,8 +307,8 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
             open_tasks=open_tasks, finished_tasks=finished_tasks,
             **_costs(ledgers.get(project.id)),
             income_usd=income_usd, income_from=income_from, income_unseen=income_unseen,
-            visitors=_count(rows, "ga4", "Users", "no visits", now),
-            search_clicks=_count(rows, "search_console", "Clicks", "no data", now),
+            visitors=_count(rows, listed[project.key], "ga4", "Users", "no visits", now),
+            search_clicks=_count(rows, listed[project.key], "search_console", "Clicks", "no data", now),
             problems=problems.get(project.id, []), ci_failing=ci_failing,
             down=[one_line(row.name or row.source, 60) for row in rows
                   if (feed := feed_from_row(row, now)).state == "ok" and feed.health == "bad"])
@@ -343,12 +352,16 @@ async def save(session_factory=AsyncSessionLocal, now: datetime | None = None) -
     """Scores every project and writes the findings. Returns the scores and store.save's counts."""
     async with session_factory() as db:
         scores = await score_all(db, now)
-        drafts = [draft for s in scores.projects if (draft := draft_of(s, scores.at))]
-        # With too little data nothing is known to be better: an open finding stays as it is
-        settled = [p.key for p in scores.decided if p.key] + [
-            s.project.key for s in scores.projects
-            if s.project.key and s.judged.verdict in ("keep", "new")]
+    # With too little data nothing is known to be better: an open finding stays as it is
+    settled = [p.key for p in scores.decided if p.key] + [
+        s.project.key for s in scores.projects if s.project.key and s.judged.verdict in ("keep", "new")]
     async with session_factory() as db:
+        # The findings once more, held until they are saved: Hunter may have answered one since
+        await take_turns(db)
+        findings = await _findings(db, [s.project.id for s in scores.projects], hold=True)
+        for scored in scores.projects:
+            scored.finding = findings.get(scored.project.id)
+        drafts = [draft for s in scores.projects if (draft := draft_of(s, scores.at))]
         counts = await save_findings(db, drafts, scores.at, covered=[(key, FAMILY) for key in settled],
                                      made_by=TYPE)
     return scores, counts

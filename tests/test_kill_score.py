@@ -488,6 +488,18 @@ async def test_visitors_of_every_site(client, db):
     assert part(await one(client), "use")["state"] == "unknown"
 
 
+async def test_a_site_that_was_never_read_may_be_the_busy_one(client, db, monkeypatch):
+    project = await new_project(client, db)
+    await service(db, project, "ga4", "Users", "3", target="1")
+    listed = [SimpleNamespace(project_key="ONE", source="ga4", target="1"),
+              SimpleNamespace(project_key="TWO", source="ga4", target="3"),
+              SimpleNamespace(project_key="ONE", source="search_console", target="s")]
+    monkeypatch.setattr(kill_score, "service_targets", lambda: listed)
+    assert part(await one(client), "use")["points"] == 23.5
+    listed.append(SimpleNamespace(project_key="ONE", source="ga4", target="2"))
+    assert part(await one(client), "use")["state"] == "unknown"
+
+
 async def test_upkeep(client, db):
     project = await new_project(client, db)
     pid = uuid.UUID(project["id"])
@@ -597,6 +609,23 @@ async def test_an_answer_stands_for_90_days(client, db, status):
     assert [r["status"] for r in await findings(db)] == [status, "new"]
     await kill_score.run_job()
     assert len(await findings(db)) == 2
+
+
+async def test_an_answer_given_while_the_scores_are_worked_out_stands(client, db, monkeypatch):
+    await dead(client, db)
+    await kill_score.run_job()
+    # Answered so long ago that this run would make a new one
+    await db.execute("""update recommendations set status = 'rejected', reviewed_at = now() - interval
+        '91 days', supporting_signals = array['Source: oracle kill-score 2026-01-01']""")
+    score_all = kill_score.score_all
+
+    async def slow(*arguments):
+        scores = await score_all(*arguments)
+        await db.execute("update recommendations set reviewed_at = now()")
+        return scores
+    monkeypatch.setattr(kill_score, "score_all", slow)
+    await kill_score.run_job()
+    assert [r["status"] for r in await findings(db)] == ["rejected"]
 
 
 async def test_by_hand(client, db, capsys):

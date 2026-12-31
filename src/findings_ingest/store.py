@@ -94,6 +94,12 @@ def quiet(finding: Recommendation, now: datetime) -> bool:
     return True
 
 
+async def take_turns(db: AsyncSession) -> None:
+    """One save at a time, the hourly job and a hand run alike, until commit: two at once would
+    both find no finding for a new ref and make it twice. Before any finding is locked, always."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
+
+
 async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
                covered: list[tuple[str, str]] = (), keys_read: list[str] = (),
                made_by: str = "findings-ingest") -> dict:
@@ -104,9 +110,7 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     (keys with no live project, which get nothing). made_by: the source the events of new
     findings name (the credit watchdog saves its own here too)."""
     now = now or datetime.now(timezone.utc)
-    # One save at a time, the hourly job and a hand run alike, until commit: two at once would
-    # both find no finding for a new ref and make it twice
-    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
+    await take_turns(db)
     counts = {"made": 0, "updated": 0, "reopened": 0, "unchanged": 0, "quieted": 0, "left": 0}
     unknown: set[str] = set()
     keys = ({d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}
