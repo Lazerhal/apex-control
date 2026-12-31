@@ -4,8 +4,9 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 
 from src import idea_build, idea_intake as intake
 from src.llm import GpuHeldError, ProviderError
@@ -158,6 +159,11 @@ async def test_an_idea_is_kept_word_for_word_read_and_asked_about(asking, client
         "reach": ("shop forums", "said"),
         "personal_fit": ("shops like ours", "said")}
     assert idea["raw_description"] == IDEA and idea["status"] == "new"
+    # Idea scoring (src/idea_score.py) reads the questions with their answers
+    state = json.loads(await db.fetchval("select clarification_state from ideas"))
+    assert [(q["question"], q["answer"]) for q in state["questions"]][:2] == [
+        ("What goes wrong with quotes today?", "They sit in the inbox\nfor days."),
+        ("How would shops pay for it?", None)]
     assert summary == (
         f"That's all I need about A quote tracker ({ref}). It is saved.\n\n"
         "In your words:\n- Problem: They sit in the inbox for days.\n"
@@ -275,13 +281,20 @@ async def test_idea_ref_shows_asks_stops_and_sets(asking, client):
     assert (await command(asking, f"/idea {ref} money A fee")).endswith("It was: A fee\nper shop")
     assert await command(asking, f"/idea {ref} money", ) == texts.USAGE
     assert await command(asking, f"/idea {ref} ask me") == texts.USAGE
+    # A slip of the pen never becomes an idea of its own
+    for slip in (f"/idea {ref} price $20 a month", f"/idea {ref[:4]} mony $20"):
+        assert "Nothing was changed." in await command(asking, slip)
+    assert len((await client.get("/api/ideas")).json()) == 1
+    assert "Kept for" in await command(asking, f"/idea {ref[:4]} reach: forums")
+    await client.post(f"/api/ideas/{(await the_idea(client))['id']}/intake/field",
+                      json={"field": "reach", "value": "shop forums"})
     assert "Edited messages" in await command(asking, f"/idea {ref} money none", edited=True)
     assert await command(asking, f"/idea {ref} ask") == "I go on with the questions about A quote tracker."
     question, = await asking.look()
     assert "What goes wrong with quotes today?" in question
     shown = await command(asking, f"/idea {ref}")
     assert shown.startswith(f"A quote tracker ({ref}, new)\n\n{IDEA}\n\nWaiting for your answer to "
-                            "question 1 of 3: What goes wrong with quotes today?")
+                            "question 1 of 2: What goes wrong with quotes today?")
     assert "- How it could earn: A fee\n" in shown
     assert "under way already" in await command(asking, f"/idea {ref} ask")
 
@@ -356,8 +369,10 @@ async def test_an_answer_after_a_restart_is_kept(asking, client, monkeypatch):
 
 async def test_what_telegram_did_not_take_is_sent_later(asking):
     await command(asking, f"/idea {IDEA}")
-    asking.telegram.error = TimedOut()
-    assert await asking.look() == []
+    asking.telegram.error = NetworkError("no connection")
+    asking.telegram.error.__cause__ = httpx.ConnectError("no connection")
+    for _ in range(3):  # however often: it can't have arrived
+        assert await asking.look() == []
     asking.telegram.error = None
     assert len(await asking.look()) == 1
     # Refused for what it says: not tried for ever
@@ -366,6 +381,19 @@ async def test_what_telegram_did_not_take_is_sent_later(asking):
     await asking.look()
     asking.telegram.error = None
     assert await asking.look() == []
+
+
+async def test_a_question_that_may_have_arrived_is_sent_once_more_at_most(asking):
+    await command(asking, f"/idea {IDEA}")
+    tries = []
+
+    async def lost(chat_id, text, **options):
+        tries.append(text)
+        raise TimedOut()  # it may be in the chat, only the answer never came
+    asking.telegram.send_message = lost
+    await asking.look()
+    await asking.look()
+    assert len(tries) == 2 and tries[0] == tries[1]
 
 
 async def test_a_question_the_api_could_not_record_is_not_sent_twice(asking, monkeypatch):
@@ -426,6 +454,10 @@ async def test_a_read_the_api_fails_at_is_tried_later(asking, app, monkeypatch):
     app.dependency_overrides[get_reader] = broken
     await command(asking, f"/idea {IDEA}")
     assert await asking.look() == [] and len(tries) == 1  # not again at once
+    # and it holds up no other idea
+    app.dependency_overrides[get_reader] = lambda: asking.reader
+    await command(asking, "/idea another good idea")
+    assert (await asking.look())[0].startswith("another good idea:")
     app.dependency_overrides[get_reader] = lambda: asking.reader
     now[0] += asking.bot.INTAKE_READ_AGAIN_SECONDS
     assert len(await asking.look()) == 1
@@ -467,7 +499,7 @@ async def test_ideas_logged_before_intake_are_left_alone(client, db):
 async def test_nothing_is_asked_about_an_idea_that_moved_on(client, db, change):
     idea = await new(client)
     state = {**intake.begin(), "status": "asking", "questions": [
-        {"field": "problem", "text": "What?", "sent": False, "state": "open"}]}
+        {"field": "problem", "question": "What?", "sent": False, "state": "open"}]}
     await db.execute(f"update ideas set clarification_state = $1, {change}", json.dumps(state))
     assert await due(client) == []
     body = {"ref": idea["id"][:6], "number": 1, "text": "x"}
@@ -488,7 +520,7 @@ async def test_replies_are_checked(client, db):
     assert (await client.post(f"{path}/sent", json={"number": 3})).status_code == 409
     # Two ideas with one ref: refused, never given to the wrong one
     state = json.dumps({**intake.begin(), "status": "asking", "questions": [
-        {"field": "problem", "text": "What?", "sent": True, "state": "open"}]})
+        {"field": "problem", "question": "What?", "sent": True, "state": "open"}]})
     for tail in ("1", "2"):
         await db.execute("insert into ideas (id, title, raw_description, clarification_state) "
                          "values ($1, 't', 'd', $2)", f"abcdef00-0000-4000-8000-00000000000{tail}",
@@ -538,9 +570,8 @@ async def test_the_answers_reach_the_build_spec(client, db, told):  # noqa: F811
     model = FakeModel()
     await idea_build.draft_specs(sessions(), model)
     (prompt, _, sensitive), = model.calls
-    # What the idea says itself is not said twice
     assert prompt == ("Idea: T\n\nTrack quotes for shops\n\nWhat the owner also said:\n"
-                      "Limits: Gmail only")
+                      "Who it's for: shops\nLimits: Gmail only")
     assert sensitive and (await client.get(path)).json()["status"] == "spec_ready"
 
 
@@ -562,6 +593,30 @@ def test_only_words_that_are_in_the_text_count_as_said():
                                "first_version": "Quote tracker"}
 
 
+def test_the_first_sentence_of_the_idea_may_answer_a_field():
+    """It is the title too, but no less his answer. All of the idea is no answer."""
+    raw = "Shops waste coolant because mixes are guessed. An app that works out the mix for us."
+    title = "Shops waste coolant because mixes are guessed"
+    reading = intake.parse_reading(answer(problem=(title + ".", "", ""), reach=(raw, "", "")),
+                                   [title, raw])
+    assert reading.quotes == {"problem": title} and set(reading.guesses) == {"reach"}
+
+
+def spec_text(raw, **fields):
+    state = intake.begin()
+    for name, value in fields.items():
+        state, _ = intake.set_field(state, name, value)
+    return intake.answers_text(SimpleNamespace(raw_description=raw, clarification_state=state))
+
+
+def test_short_and_long_answers_all_reach_the_spec():
+    # Words that are also in the idea, or inside one of its words
+    assert spec_text("An app for us, because", audience="us", earning="app") == (
+        "\n\nWhat the owner also said:\nWho it's for: us\nHow it could earn: app")
+    text = spec_text("x", problem="a" * 4000, reach="forums")
+    assert "How people find it: forums" in text and len(text) < intake.SPEC_ANSWER_CHARS
+
+
 def test_words_used_for_two_fields_are_not_taken_as_said():
     reading = parsed(audience=("machine shops", "", ""), personal_fit=("machine shops", "", ""))
     assert reading.quotes == {} and set(reading.guesses) == {"audience", "personal_fit"}
@@ -578,12 +633,12 @@ def test_a_quote_may_run_over_a_line_break():
 def test_a_strange_question_gives_way_to_the_fixed_one(question, kept):
     state = intake.begin()
     intake.apply_reading(state, parsed(problem=("", "", question)))
-    assert (state["questions"][0]["text"] == question) is kept
-    assert kept or state["questions"][0]["text"] == intake.FIELDS[0].question
+    assert (state["questions"][0]["question"] == question) is kept
+    assert kept or state["questions"][0]["question"] == intake.FIELDS[0].question
 
 
 def test_what_the_database_cannot_hold_is_left_out():
-    reading = intake.parse_reading('{"problem": {"guess": "a\\u0000b \\ud800c", "quote": 5}}', ["x"])
+    reading = intake.parse_reading('{"problem": {"guess": "a\\u0000b \\ud800c", "quote": 5}}', ["x", "y"])
     assert reading.guesses == {"problem": "ab c"}
 
 
@@ -592,7 +647,8 @@ def test_every_field_said_leaves_nothing_to_ask():
     for field in intake.FIELDS:
         state, _ = intake.set_field(state, field.name, "x")
     intake.apply_reading(state, None)
-    assert state["status"] == "done" and state["questions"] == []
+    assert state["status"] == "done"
+    assert all(q["state"] == "answered" and q["answer"] == "x" for q in state["questions"])
     with pytest.raises(intake.IntakeRefused, match="every field"):
         intake.ask_again(state)
 
@@ -610,3 +666,12 @@ def test_only_the_last_line_makes_it_a_question():
     assert marked(f"{line}\nT: What?") is None and marked(line) is None
     assert marked(None) is None and marked(f"T\n{line}", is_bot=False) is None
     assert texts.question_replied_to(SimpleNamespace()) is None
+
+
+async def test_an_idea_that_moved_on_waits_for_nothing(asking, client, db):
+    assert set(texts.MOVED_ON) == intake.MOVED_ON
+    await command(asking, f"/idea {IDEA}")
+    await asking.look()
+    await db.execute("update ideas set status = 'archived'")
+    shown = await command(asking, f"/idea {(await the_idea(client))['id'][:6]}")
+    assert "archived" in shown and "Waiting" not in shown and "goes on with" not in shown

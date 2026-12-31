@@ -108,7 +108,7 @@ async def due(db: AsyncSession = Depends(get_db)):
             what = "read"
         elif state["status"] == intake.DONE:
             what = "summary"
-        elif number and not state["questions"][number - 1]["sent"]:
+        elif number and not intake.asked(state)[number - 1]["sent"]:
             what = "question"
         else:
             continue
@@ -167,12 +167,12 @@ async def sent(idea_id: uuid.UUID, data: Sent, db: AsyncSession = Depends(get_db
     """Austin sent the question, or the summary: it is not sent again."""
     idea = await _locked(db, idea_id)
     state = intake.state_of(idea)
-    if state is None or (data.number or 0) > len(state["questions"]):
+    if state is None or (data.number or 0) > len(intake.asked(state)):
         _refuse(idea, "that question isn't known")
     if data.number is None:
         state["told"] = True
     else:
-        state["questions"][data.number - 1]["sent"] = True
+        intake.asked(state)[data.number - 1]["sent"] = True
     await _keep(db, idea, state)
     return intake.view(state)
 

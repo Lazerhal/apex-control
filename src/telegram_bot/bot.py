@@ -365,21 +365,17 @@ async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = text[0].strip() if text else ""
     try:
         reply = await known_idea(update, text)
-        if reply is None:
-            reply = NOT_ADDED_AGAIN if is_edit(update) else await new_idea(text)
+        if reply is None and (parts := plain.idea_parts(text)) is None:
+            reply = intake.USAGE
+        elif reply is None:
+            reply = NOT_ADDED_AGAIN if is_edit(update) else await new_idea(*parts)
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 
-async def new_idea(text: str) -> str:
-    title, bar, description = (part.strip() for part in text.partition("|"))
-    if not bar or not description or not title or len(title) > plain.IDEA_TITLE_CHARS:
-        # Told in one go: all of it is the description
-        title, description = plain.idea_title(text), text
-    if len(text.split()) < 2 or not title:
-        return intake.USAGE
+async def new_idea(title: str, description: str) -> str:
     idea = await api_json("POST", "/api/ideas", "log the idea", json={
         "title": title, "raw_description": description, "source": "telegram", "ask": True})
     intake_wake.set()
@@ -389,12 +385,11 @@ async def new_idea(text: str) -> str:
 
 async def known_idea(update: Update, text: str) -> str | None:
     """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
-    "facade" reads as a ref too: it is one only if an idea has it and the rest fits."""
+    "facade" reads as a ref too: it is one only if an idea has it."""
     words = text.split(maxsplit=2)
-    action = words[1].lower() if len(words) > 1 else None
-    if (not words or not intake.REF.fullmatch(words[0].lower())
-            or action not in (None, intake.ASK, intake.STOP, *intake.WORDS)):
+    if not words or not intake.REF.fullmatch(words[0].lower()):
         return None
+    action = words[1].lower().rstrip(":,") if len(words) > 1 else None
     try:
         idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[0], "idea")
     except NoSuchRef:
@@ -404,6 +399,9 @@ async def known_idea(update: Update, text: str) -> str | None:
     ref, path = short_ref(idea["id"]), f"/api/ideas/{idea['id']}/intake"
     if action is None:
         return intake.idea_text(idea, ref)
+    if action not in (intake.ASK, intake.STOP, *intake.WORDS):
+        return (f"{words[0]} is the idea {one_line(idea['title'])}, and I don't know "
+                f"\"{one_line(action, 40)}\". Nothing was changed.\n\n{intake.USAGE}")
     if (action in intake.WORDS) != (len(words) == 3):
         return intake.USAGE
     if is_edit(update):
@@ -490,9 +488,11 @@ class IntakeWatch:
 
     def __init__(self):
         self.reading: asyncio.Task | None = None  # one idea is read at a time
-        self.read_after = 0.0                     # no read until then (_monotonic)
+        self.read_after: dict[str, float] = {}    # by idea: no read until then (_monotonic)
         # Sent, but the API did not record it yet: never sent again by this process
         self.unrecorded: set[tuple[str, int | None]] = set()
+        # A send whose answer was lost, so that it may have arrived: sent once more at most
+        self.unconfirmed: set[tuple[str, int | None]] = set()
         # What Telegram won't take, whatever it is about them: /idea <ref> still shows it
         self.refused: set[tuple[str, int | None]] = set()
 
@@ -504,7 +504,8 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
         await intake_sent(watch, idea_id, number)
     for item in await api_json("GET", "/api/ideas/intake/due", "look at the ideas"):
         if item["what"] == "read":
-            if (watch.reading is None or watch.reading.done()) and _monotonic() >= watch.read_after:
+            if ((watch.reading is None or watch.reading.done())
+                    and _monotonic() >= watch.read_after.get(item["idea_id"], 0)):
                 # Apart, so that a read of some minutes holds up no other idea's questions
                 watch.reading = asyncio.create_task(intake_read(watch, item["idea_id"]))
             continue
@@ -522,7 +523,12 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
             continue
         except TelegramError as e:  # not reachable: tried again on the next look
             logger.warning("Idea %s: %s not sent (%s)", item["ref"], item["what"], type(e).__name__)
-            return
+            if not sending.may_have_arrived(e):
+                return
+            if key not in watch.unconfirmed:
+                watch.unconfirmed.add(key)
+                return
+        watch.unconfirmed.discard(key)
         watch.unrecorded.add(key)
         if number is not None:
             asked_about_idea = (_monotonic(), item["title"])
@@ -546,13 +552,15 @@ async def intake_read(watch: IntakeWatch, idea_id: str) -> None:
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/ideas/{idea_id}/intake/read",
                                     headers=_api_headers(), timeout=INTAKE_READ_TIMEOUT)
-        failed = res.status_code >= 500 and str(res.status_code)
+        # 404 or 409: deleted, or stopped meanwhile, so there is nothing to try again
+        failed = res.status_code >= 400 and res.status_code not in (404, 409) and res.status_code
     except Exception as e:
         failed = type(e).__name__
     if failed:
         logger.warning("Idea intake: no reading (%s); trying again later", failed)
-        watch.read_after = _monotonic() + INTAKE_READ_AGAIN_SECONDS
+        watch.read_after[idea_id] = _monotonic() + INTAKE_READ_AGAIN_SECONDS
     else:
+        watch.read_after.pop(idea_id, None)
         intake_wake.set()
 
 
@@ -2776,7 +2784,8 @@ async def handle_plain(update: Update, text: str) -> str | None:
             found = await ask_model(plain.with_keys(text, aliases), keys)
             if found is not None and found.command.startswith("/idea "):
                 # The idea in the owner's words, never in the model's
-                found = plain.Understood(plain.ASK, plain.idea_command(text.strip()))
+                command = plain.idea_command(text.strip())
+                found = command and plain.Understood(plain.ASK, command)
     if found is None:
         await intake_hint(message, text)
         await ask_hermes(update, text)

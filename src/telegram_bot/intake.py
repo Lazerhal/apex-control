@@ -10,7 +10,9 @@ import re
 
 ANSWER_SHOWN = 400  # of one field, in a summary
 _QUESTION = re.compile(r"\AQuestion (\d{1,3}) of \d{1,3} · idea ([0-9a-f]{6})\b")
-REF = re.compile(r"[0-9a-f]{6,12}")
+REF = re.compile(r"[0-9a-f]{4,12}")
+# As idea_intake.MOVED_ON
+MOVED_ON = ("promoted", "archived", "rejected", "killed")
 ASK, STOP = "ask", "stop"
 # What /idea <ref> calls each field, in the order of idea_intake.FIELDS
 WORDS = {"problem": "problem", "audience": "audience", "version": "first_version",
@@ -56,8 +58,8 @@ def question_replied_to(message) -> tuple[str, int] | None:
     return (found.group(2), int(found.group(1))) if found else None
 
 
-def fields_text(intake: dict, ref: str) -> str:
-    """What is known, Hunter's words apart from the model's guesses."""
+def fields_text(intake: dict, ref: str, asks: bool = True) -> str:
+    """What is known, Hunter's words apart from the model's guesses. asks: say how to go on."""
     said = [f for f in intake["fields"] if f["source"] == "said"]
     guessed = [f for f in intake["fields"] if f["source"] == "guess"]
     empty = [f for f in intake["fields"] if not f["source"]]
@@ -70,7 +72,7 @@ def fields_text(intake: dict, ref: str) -> str:
             f"- {f['label']}: {_cut(f['value'])}" for f in guessed))
     if empty:
         parts.append("Still open: " + ", ".join(f["label"].lower() for f in empty))
-    if left := guessed + empty:
+    if asks and (left := guessed + empty):
         parts.append(f"/idea {ref} ask goes on with the questions, and /idea {ref} "
                      f"{left[0]['word']} <text> sets one yourself (words: "
                      + ", ".join(f["word"] for f in left) + ").")
@@ -90,6 +92,8 @@ def idea_text(idea: dict, ref: str) -> str:
     text = f"{_line(idea['title'])} ({ref}, {idea['status']})\n\n{idea['raw_description'].strip()}\n\n"
     if intake is None:
         return text + f"I never asked about this one: /idea {ref} ask starts the questions."
+    if idea["status"] in MOVED_ON:
+        return text + fields_text(intake, ref, asks=False)
     if intake["status"] == "to_read":
         return text + "The local model reads it now; then I ask about what it leaves out."
     if question := intake["question"]:

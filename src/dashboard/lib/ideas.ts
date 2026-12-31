@@ -78,8 +78,12 @@ export function ideaPayload(form: { title: string; description: string }) {
   return { title: form.title.trim(), raw_description: form.description.trim(), source: 'dashboard', ask: true };
 }
 
+// Nothing more is asked about an idea that moved on (MOVED_ON in src/idea_intake.py)
+const MOVED_ON = ['promoted', 'archived', 'rejected', 'killed'];
+
 // Where the questions about an idea stand, in one line. Its ref in Telegram is the start of its id
-export function intakeState({ id, intake }: { id: string; intake: IdeaIntake }): string {
+export function intakeState({ id, status, intake }: { id: string; status: string; intake: IdeaIntake }): string {
+  if (MOVED_ON.includes(status)) return `The idea is ${status}: nothing more is asked about it.`;
   if (intake.status === 'to_read') return 'The local model reads it, then Austin asks in Telegram about what it leaves out.';
   if (intake.question) {
     return `Austin waits in Telegram for your answer to question ${intake.question.number} of ${intake.question.total}: ${intake.question.text}`;

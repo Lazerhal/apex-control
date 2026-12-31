@@ -6,10 +6,13 @@ clarification_state (JSONB), so it survives a restart of the API or the bot:
     {"status": "to_read" | "asking" | "to_finish" | "done",
      "stopped": bool,   Hunter ended the questions
      "told": bool,      Austin sent the summary
+     "read": bool,      the model has read the idea
      "fresh": bool,     something was said that the model has not read
-     "fields": {name: {"value": text, "source": "said" | "guess"}},
-     "questions": [{"field": name, "text": text, "sent": bool,
-                    "state": "open" | "answered" | "skipped" | "closed"}]}
+     "fields": {name: {"value": text, "source": "said" | "guess",
+                       "quoted": true when the words are in one of his texts already}},
+     "questions": [{"field": name, "question": text, "answer": text or null, "sent": bool,
+                    "state": "open" | "answered" | "skipped" | "closed",
+                    "by_hand": true when he set the field with /idea and was never asked}]}
 
 An idea with an empty clarification_state never had intake (it was logged before intake, or without
 asking for it): nothing is asked about it until /idea <ref> ask.
@@ -95,8 +98,8 @@ class IntakeRefused(Exception):
 
 def begin() -> dict:
     """The state of an idea whose intake starts now."""
-    return {"status": TO_READ, "stopped": False, "told": False, "fresh": False,
-            "fields": {}, "questions": []}
+    return {"status": TO_READ, "stopped": False, "told": False, "read": False,
+            "fresh": False, "fields": {}, "questions": []}
 
 
 def state_of(idea: Idea) -> dict | None:
@@ -111,11 +114,16 @@ def said(state: dict, name: str) -> bool:
     return state["fields"].get(name, {}).get("source") == SAID
 
 
+def asked(state: dict) -> list[dict]:
+    """The questions Austin asks, in order: question 1 is the first."""
+    return [q for q in state["questions"] if not q.get("by_hand")]
+
+
 def open_question(state: dict) -> int | None:
     """The number (from 1) of the question that is asked now, if one is."""
     if state["status"] != ASKING:
         return None
-    return next((n for n, q in enumerate(state["questions"], 1) if q["state"] == OPEN), None)
+    return next((n for n, q in enumerate(asked(state), 1) if q["state"] == OPEN), None)
 
 
 def view(state) -> dict | None:
@@ -128,8 +136,8 @@ def view(state) -> dict | None:
             "fields": [{"name": f.name, "word": f.word, "label": f.label,
                         **(state["fields"].get(f.name) or {"value": None, "source": None})}
                        for f in FIELDS],
-            "question": n and {"number": n, "total": len(state["questions"]),
-                               "text": state["questions"][n - 1]["text"]},
+            "question": n and {"number": n, "total": len(asked(state)),
+                               "text": asked(state)[n - 1]["question"]},
         }
     return None
 
@@ -140,11 +148,14 @@ def answers_text(idea: Idea) -> str:
     state = state_of(idea)
     if state is None:
         return ""
-    lines = [f"{f.label}: {state['fields'][f.name]['value']}" for f in FIELDS
-             if said(state, f.name) and state["fields"][f.name]["value"] not in idea.raw_description]
-    if not lines:
+    given = [(f.label, state["fields"][f.name]["value"]) for f in FIELDS
+             if said(state, f.name) and not state["fields"][f.name].get("quoted")]
+    if not given:
         return ""
-    return ("\n\nWhat the owner also said:\n" + "\n".join(lines))[:SPEC_ANSWER_CHARS]
+    if sum(len(value) for _, value in given) > SPEC_ANSWER_CHARS:
+        # A long one never pushes the others out
+        given = [(label, _cut(value, SPEC_ANSWER_CHARS // len(given))) for label, value in given]
+    return "\n\nWhat the owner also said:\n" + "\n".join(f"{label}: {value}" for label, value in given)
 
 
 # ── Changing the state ────────────────────────────────────────────
@@ -166,10 +177,10 @@ def _advance(state: dict) -> None:
 def _ask_about(state: dict, texts: dict[str, str]) -> bool:
     """Adds a question for each field Hunter has said nothing about, MAX_QUESTIONS at most."""
     missing = [f for f in FIELDS if not said(state, f.name)][:MAX_QUESTIONS]
-    earlier = {q["field"]: q["text"] for q in state["questions"]}
-    state["questions"] += [{"field": f.name, "state": OPEN, "sent": False,
-                            "text": texts.get(f.name) or earlier.get(f.name) or f.question}
-                           for f in missing]
+    earlier = {q["field"]: q["question"] for q in state["questions"]}
+    state["questions"] += [
+        {"field": f.name, "question": texts.get(f.name) or earlier.get(f.name) or f.question,
+         "answer": None, "sent": False, "state": OPEN} for f in missing]
     return bool(missing)
 
 
@@ -178,9 +189,13 @@ def _say(state: dict, name: str, value: str) -> str | None:
     before = state["fields"].get(name) if said(state, name) else None
     state["fields"][name] = {"value": value, "source": SAID}
     state["fresh"] = True
-    for question in state["questions"]:
-        if question["field"] == name:
-            question["state"] = ANSWERED
+    about = [q for q in state["questions"] if q["field"] == name]
+    if not about:  # listed too, so that the questions hold everything he said
+        about = [{"field": name, "question": BY_NAME[name].question, "sent": True, "by_hand": True}]
+        state["questions"] += about
+    for question in about:
+        question["state"], question["answer"] = ANSWERED, None
+    about[-1]["answer"] = value
     _advance(state)
     return before["value"] if before and before["value"] != value else None
 
@@ -191,10 +206,11 @@ def apply_reading(state: dict, reading: "Reading | None") -> None:
     for f in FIELDS:
         if reading and not said(state, f.name):
             if quote := reading.quotes.get(f.name):
-                state["fields"][f.name] = {"value": quote, "source": SAID}
+                state["fields"][f.name] = {"value": quote, "source": SAID, "quoted": True}
             elif guess := reading.guesses.get(f.name):
                 state["fields"][f.name] = {"value": guess, "source": GUESS}
     first = state["status"] == TO_READ
+    state["read"] = state["read"] or reading is not None
     # Without a model nothing was guessed yet: it is tried once more at the end
     state["fresh"] = first and reading is None
     if first and _ask_about(state, reading.questions if reading else {}):
@@ -223,11 +239,11 @@ def ask_again(state: dict | None) -> dict:
     if all(said(state, f.name) for f in FIELDS):
         raise IntakeRefused("you have said something about every field already")
     state["stopped"] = False
-    if state["questions"]:
+    if state["read"]:
         _ask_about(state, {})
         state["status"] = ASKING
     else:
-        state["status"] = TO_READ  # only fields set by hand so far: the model reads it first
+        state["status"] = TO_READ  # the model was down, or fields were only set by hand
     return state
 
 
@@ -253,9 +269,9 @@ class Replied:
 def reply(state: dict, number: int, text: str) -> Replied:
     """Hunter's reply to question `number`: an answer, skip or stop. An answer to a question that
     was answered before replaces that answer; one to a skipped or closed question is kept too."""
-    if not 1 <= number <= len(state["questions"]):
+    if not 1 <= number <= len(asked(state)):
         raise IntakeRefused("that question isn't known")
-    question = state["questions"][number - 1]
+    question = asked(state)[number - 1]
     label, word = BY_NAME[question["field"]].label, _word(text)
     if word in STOP_WORDS:
         if state["status"] == DONE:
@@ -328,8 +344,8 @@ def _question(text: str) -> str:
 
 
 def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
-    """The model's answer, checked against Hunter's own texts (own_words). None when it is not the
-    JSON asked for."""
+    """The model's answer, checked against Hunter's own texts (own_words(): the title, the idea and
+    his answers). None when it is not the JSON asked for."""
     start, end = answer.find("{"), answer.rfind("}")
     try:
         body = json.loads(answer[start:end + 1], strict=False) if start >= 0 else None
@@ -338,7 +354,12 @@ def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
     if not isinstance(body, dict) or not any(isinstance(body.get(f.name), dict) for f in FIELDS):
         return None
     quotes, guesses, questions = {}, {}, {}
-    whole = {_word(text) for text in own_words}
+    # All of the idea is the idea, not what it says about one field. So is its title, unless that
+    # is just one of the idea's sentences
+    title, idea = _word(own_words[0]), _word(own_words[1])
+    whole = {idea}
+    if title not in map(_word, re.split(r"[.!?\n]", own_words[1])):
+        whole.add(title)
     for f in FIELDS:
         part = body.get(f.name)
         if not isinstance(part, dict):
@@ -349,7 +370,7 @@ def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
             if words and _word(words) not in whole:
                 quotes[f.name] = words
             else:
-                # Not his words, or all of them: that is the idea, not what it says about this
+                # Not his words, or all of them
                 guess = guess or quote
         if _word(guess) not in _NOTHING:
             guesses[f.name] = _cut(guess, MAX_GUESS_CHARS)

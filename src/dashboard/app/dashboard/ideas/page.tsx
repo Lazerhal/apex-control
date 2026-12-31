@@ -58,7 +58,7 @@ const smallButton = {
   flexShrink: 0,
 } as const;
 
-function Intake({ id, intake }: { id: string; intake: IdeaIntake }) {
+function Intake({ id, status, intake }: { id: string; status: string; intake: IdeaIntake }) {
   return (
     <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px', marginBottom: '10px' }}>
       {intake.fields.filter(f => f.value).map(f => (
@@ -70,7 +70,7 @@ function Intake({ id, intake }: { id: string; intake: IdeaIntake }) {
           <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: f.source === 'guess' ? 'var(--text-secondary)' : 'var(--text-primary)', fontStyle: f.source === 'guess' ? 'italic' : 'normal' }}>{f.value}</div>
         </div>
       ))}
-      <div style={{ fontSize: '11px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>{intakeState({ id, intake })}</div>
+      <div style={{ fontSize: '11px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>{intakeState({ id, status, intake })}</div>
     </div>
   );
 }
@@ -264,7 +264,7 @@ export default function IdeasPage() {
                 {isOpen && (
                   <div style={{ marginTop: '10px' }}>
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
-                    {idea.intake && <Intake id={idea.id} intake={idea.intake} />}
+                    {idea.intake && <Intake id={idea.id} status={idea.status} intake={idea.intake} />}
                     {idea.recommendation && (
                       <div style={{ fontSize: '12px', marginBottom: '6px' }}>
                         <span style={{ color: 'var(--text-muted)' }}>Recommendation: </span>{idea.recommendation}

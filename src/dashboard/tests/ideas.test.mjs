@@ -93,15 +93,19 @@ describe('intakeState', () => {
   ], ...extra });
   test('says what Austin waits for', () => {
     const question = { number: 2, total: 5, text: 'Who is it for?' };
-    assert.match(ideas.intakeState({ id, intake: intake({ status: 'asking', question }) }), /question 2 of 5: Who is it for\?$/);
-    assert.match(ideas.intakeState({ id, intake: intake({ status: 'to_read' }) }), /reads it/);
-    assert.match(ideas.intakeState({ id, intake: intake({ status: 'to_finish' }) }), /filled in/);
+    assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ status: 'asking', question }) }), /question 2 of 5: Who is it for\?$/);
+    assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ status: 'to_read' }) }), /reads it/);
+    assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ status: 'to_finish' }) }), /filled in/);
   });
   test('says how to go on while something is only guessed or empty', () => {
-    assert.equal(ideas.intakeState({ id, intake: intake() }), 'The questions are over. Send Austin /idea 3fa2c1 ask to go on.');
-    assert.match(ideas.intakeState({ id, intake: intake({ stopped: true }) }), /^You stopped the questions\./);
+    assert.equal(ideas.intakeState({ id, status: 'new', intake: intake() }), 'The questions are over. Send Austin /idea 3fa2c1 ask to go on.');
+    assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ stopped: true }) }), /^You stopped the questions\./);
     const said = intake().fields.map(f => ({ ...f, source: 'said' }));
-    assert.match(ideas.intakeState({ id, intake: intake({ fields: said }) }), /every part/);
+    assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ fields: said }) }), /every part/);
+  });
+  test('an idea that moved on waits for nothing', () => {
+    const question = { number: 2, total: 5, text: 'Who is it for?' };
+    assert.equal(ideas.intakeState({ id, status: 'archived', intake: intake({ status: 'asking', question }) }), 'The idea is archived: nothing more is asked about it.');
   });
 });
 

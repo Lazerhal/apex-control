@@ -68,6 +68,7 @@ def test_requests_that_only_read_run_at_once(text, command):
      "drafts quotes."),
     ("I have an idea for a coolant calculator",
      "/idea a coolant calculator | a coolant calculator"),
+    ("new idea: Coolant calc | works out mixes", "/idea Coolant calc | works out mixes"),
     ("have Forge add dark mode on APX", "/forge APX add dark mode"),
     ("forge APX: add a footer", "/forge APX add a footer"),
     ("research the best CNC coolant", "/scout the best CNC coolant"),

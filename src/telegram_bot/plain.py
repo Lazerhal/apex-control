@@ -436,9 +436,19 @@ def idea_title(text: str) -> str:
     return title.strip(" ,.:;-–—")
 
 
-def idea_command(words: str) -> str:
-    """/idea with these words, all of them and as they are, for the description."""
-    return f"/idea {idea_title(words)} | {words}"
+def idea_parts(text: str) -> tuple[str, str] | None:
+    """(title, description) of an idea: "title | description", or one told in one go, which then is
+    all of the description. None when it says too little to be one."""
+    title, bar, description = (part.strip() for part in text.partition("|"))
+    if not (bar and title and description and len(title) <= IDEA_TITLE_CHARS):
+        title, description = idea_title(text), text.strip()
+    return (title, description) if title and len(text.replace("|", " ").split()) > 1 else None
+
+
+def idea_command(words: str) -> str | None:
+    """/idea with these words as they are, or None when they say too little."""
+    parts = idea_parts(words)
+    return parts and "/idea {} | {}".format(*parts)
 
 
 def _in_own_words(text: str) -> Understood | None:
@@ -446,7 +456,8 @@ def _in_own_words(text: str) -> Understood | None:
     for word: line breaks, project names and the full stops too, which the rules take out."""
     m = _IDEA.fullmatch(_FILLER.sub("", text.strip(), count=1))
     words = m.group("rest").strip(" \t\r\n,:;") if m else ""
-    return Understood(ASK, idea_command(words)) if idea_title(words) else None
+    command = idea_command(words)
+    return Understood(ASK, command) if command else None
 
 
 def looks_like_request(text: str, keys: frozenset[str], aliases: dict[str, str] | None = None) -> bool:

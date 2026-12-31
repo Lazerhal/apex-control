@@ -221,7 +221,7 @@ async def test_the_watch_starts_and_stops_with_the_bot(monkeypatch):
     async def idle(*args):
         await asyncio.sleep(3600)
     monkeypatch.setattr(bot, "lesson_watch", watch)
-    for name in ("forge_watch", "approval_watch"):
+    for name in ("forge_watch", "approval_watch", "intake_watch"):
         monkeypatch.setattr(bot, name, idle)
     application = SimpleNamespace(bot_data={}, bot=object())
     await bot.start_background(application)
