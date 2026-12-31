@@ -439,8 +439,8 @@ export default function CostsPage() {
         <ClaudeTokensSection days={shownDays} refresh={data.since} />
       </Section>
 
-      <Section title={`Bought once, last ${shownDays} days`} note="A tool, a part, a domain paid for years: booked here, with /bought, or from a receipt sent to Austin. In none of the monthly figures, and booking one pays nothing.">
-        <PurchasesSection days={shownDays} projects={data.projects.flatMap(r => r.project.key ?? []).sort()} refresh={data.since} />
+      <Section title="Bought once" note="A tool, a part, a domain paid for years: booked here, with /bought, or from a receipt sent to Austin. In none of the monthly figures, and booking one pays nothing.">
+        <PurchasesSection projects={data.projects.flatMap(r => r.project.key ?? []).sort()} refresh={data.since} />
       </Section>
 
       <Section title="Shared costs" note="Costs that belong to no one project.">

@@ -42,6 +42,24 @@ export type PurchaseBody = {
 export const SHOP_MAX = 100;
 export const NOTE_MAX = 500;
 
+// How far back the section looks. The last one is longer than any day the API takes
+export const SPANS = [
+  { days: 90, label: 'the last 90 days' },
+  { days: 365, label: 'the last year' },
+  { days: 36_500, label: 'everything' },
+];
+
+function spanLabel(days: number): string {
+  return SPANS.find(s => s.days === days)?.label ?? `the last ${days} days`;
+}
+
+// The span to show once something bought on that day was booked: the one shown, or the first longer
+// one that the day is in. The days are YYYY-MM-DD; a span is today and the days before it
+export function spanWith(day: string, today: string, shown: number): number {
+  const back = Math.round((Date.parse(today) - Date.parse(day)) / 86_400_000);
+  return SPANS.find(s => s.days >= shown && back < s.days)?.days ?? shown;
+}
+
 export function purchasesPath(days: number): string {
   return `/api/ledger/purchases?days=${days}`;
 }
@@ -84,11 +102,11 @@ export function boughtFor(project: PurchaseProject | null): string {
   return project ? project.key || project.apex_id : 'shared';
 }
 
-// "$41.19 in 2 purchases: APX $22.19, shared $19.00"
+// "$41.19 in 2 purchases (the last year): APX $22.19, shared $19.00"
 export function totalText(data: Purchases, usd: (value: number) => string): string {
-  if (!data.count) return `Nothing booked in the last ${data.days} days.`;
+  if (!data.count) return `Nothing booked (${spanLabel(data.days)}).`;
   const each = data.projects.map(p => `${boughtFor(p.project)} ${usd(p.total_usd)}`).join(', ');
-  return `${usd(data.total_usd)} in ${data.count === 1 ? '1 purchase' : `${data.count} purchases`}: ${each}`;
+  return `${usd(data.total_usd)} in ${data.count === 1 ? '1 purchase' : `${data.count} purchases`} (${spanLabel(data.days)}): ${each}`;
 }
 
 // The message for a call that failed, from the API's status code (null: no answer) and its own words

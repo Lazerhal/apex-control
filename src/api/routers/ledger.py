@@ -321,7 +321,7 @@ def _purchase(row: LedgerPurchase, project: Project | None) -> PurchaseItem:
 
 
 @router.get("/purchases", response_model=PurchasesResponse)
-async def list_purchases(days: int = Query(90, ge=1, le=3660),
+async def list_purchases(days: int = Query(90, ge=1, le=36_600),
                          project: ProjectKeyRef | None = None, shared: bool = False,
                          db: AsyncSession = Depends(get_db)):
     """What was bought once in the last `days` days, the newest first: for one project, only what

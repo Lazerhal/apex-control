@@ -41,11 +41,26 @@ describe('the form', () => {
   });
 });
 
+describe('how far back', () => {
+  test('what was just booked is always in the list, so it can be removed', () => {
+    const today = '2026-12-31';
+    assert.equal(purchases.spanWith('2026-12-31', today, 365), 365);
+    assert.equal(purchases.spanWith('2026-01-01', today, 365), 365);
+    assert.equal(purchases.spanWith('2025-12-31', today, 365), 36_500);
+    assert.equal(purchases.spanWith('2026-06-01', today, 90), 365);
+    assert.equal(purchases.spanWith('2026-06-01', today, 36_500), 36_500);
+    assert.equal(purchases.spanWith('2000-01-01', today, 90), 36_500);
+    const router = readFileSync(fileURLToPath(new URL('../../api/routers/ledger.py', import.meta.url)), 'utf8');
+    const most = Number(/list_purchases\(days: int = Query\(90, ge=1, le=([\d_]+)\)/.exec(router)[1].replace('_', ''));
+    assert.ok(purchases.SPANS.every(s => s.days <= most));
+  });
+});
+
 describe('texts', () => {
   test('the total, by project', () => {
-    const data = { days: 30, since: '2026-12-02', total_usd: 41.19, count: 2, items: [], projects: [{ project: GGD, total_usd: 22.19, count: 1 }, { project: null, total_usd: 19, count: 1 }] };
-    assert.equal(purchases.totalText(data, usd), '$41.19 in 2 purchases: GGD $22.19, shared $19.00');
-    assert.equal(purchases.totalText({ ...data, count: 0, projects: [] }, usd), 'Nothing booked in the last 30 days.');
+    const data = { days: 365, since: '2026-01-01', total_usd: 41.19, count: 2, items: [], projects: [{ project: GGD, total_usd: 22.19, count: 1 }, { project: null, total_usd: 19, count: 1 }] };
+    assert.equal(purchases.totalText(data, usd), '$41.19 in 2 purchases (the last year): GGD $22.19, shared $19.00');
+    assert.equal(purchases.totalText({ ...data, days: 90, count: 0, projects: [] }, usd), 'Nothing booked (the last 90 days).');
   });
 
   test('errors', () => {

@@ -2062,6 +2062,13 @@ BOUGHT_ENDS = {
     "tax_usd": re.compile(r"\s*,\s*tax\s+(\S+)$", re.IGNORECASE),
     "bought_on": re.compile(r"\s*,\s*(\d{4}-\d{1,2}-\d{1,2})$"),
 }
+# A day written any other way at the end: asked for again, rather than kept in the shop's name
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+BOUGHT_OTHER_DAY = re.compile(
+    r",\s*(?:on\s+)?(\d{1,4}[/.]\d{1,2}(?:[/.]\d{1,4})?|\d{1,2}-\d{1,2}(?:-\d{1,4})?|today|yesterday"
+    rf"|{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s*\d{{4}})?|\d{{1,2}}\s+{_MONTH}(?:\s+\d{{4}})?)$",
+    re.IGNORECASE)
+MOST_BOUGHT, OLDEST_BOUGHT = 99_999_999.99, date(2000, 1, 1)  # as in PurchaseCreate
 
 
 def bought_amount(word: str) -> str | None:
@@ -2074,13 +2081,16 @@ def bought_parts(text: str) -> dict:
     """The fields in "22.19 Example Hardware, 2026-12-03, tax 1.69"."""
     first, _, shop = " ".join(text.split()).partition(" ")
     amount = bought_amount(first)
-    if amount is None or float(amount) == 0:
+    if amount is None or not 0 < float(amount) <= MOST_BOUGHT:
         raise ApiProblem(f"I can't read {one_line(first, 30)} as an amount, so I booked nothing.\n"
                          + BOUGHT_USAGE)
     ends: dict[str, str] = {}
     while found := next(((name, m) for name, end in BOUGHT_ENDS.items()
                          if name not in ends and (m := end.search(shop))), None):
         ends[found[0]], shop = found[1][1], shop[:found[1].start()]
+    if other := BOUGHT_OTHER_DAY.search(shop):
+        raise ApiProblem(f"Write the day like 2026-12-03, not {one_line(other[1], 30)}. I booked "
+                         "nothing.")
     fields = {"amount_usd": amount, "shop": shop.strip(" ,"), "again": "again" in ends}
     if not fields["shop"]:
         raise ApiProblem("Say what or where after the amount. I booked nothing.\n" + BOUGHT_USAGE)
@@ -2099,6 +2109,8 @@ def bought_parts(text: str) -> dict:
                else datetime.now(local_zone()).date())
     except ValueError:
         raise ApiProblem(f"There is no day {ends['bought_on']}, so I booked nothing.") from None
+    if day < OLDEST_BOUGHT:
+        raise ApiProblem(f"{ends['bought_on']} is too long ago, so I booked nothing.")
     return {**fields, "bought_on": day.isoformat()}
 
 
@@ -2813,6 +2825,8 @@ RECEIPT_ITEMS_SHOWN = 15
 BOOK_RECEIPT = ("Nothing is booked yet. To book it in Ledger, in US dollars, send the project's key and "
                 "I'll show you the line first. Or send no.\n\nFor no project, send this:\n"
                 "/bought shared {line}")
+# Most receipts show only a $, which other countries use too
+WHICH_DOLLARS = "It doesn't say in which currency: book it only if it is in US dollars.\n\n"
 # A receipt that can't be booked as it was read
 KEEP_RECEIPT = ("Nothing is booked: Ledger takes only a receipt in US dollars with its shop, date and "
                 "total read and nothing to check. You can book it yourself with /bought. To keep it as "
@@ -2882,13 +2896,12 @@ def receipt_booking(receipt: dict) -> str | None:
     without the braces that ask_first's {key} uses, and without commas: a shop read as "X, again" or
     "X, tax 9" must not fill in a field."""
     shop = one_line(re.sub(r"[{}]", "", receipt["shop"]).replace(",", " "), SHOP_CHARS)
-    if (receipt["problems"] or not shop or not receipt["total"] or receipt["total"] <= 0
-            or not receipt["day"] or receipt["currency"] not in ("", "USD")):
+    total, tax = receipt["total"], receipt["tax"]
+    if (receipt["problems"] or not shop or not total or not 0 < total <= MOST_BOUGHT
+            or not receipt["day"] or receipt["currency"] not in ("", "USD")
+            or tax is not None and not 0 <= tax <= total):  # one of the two was misread
         return None
-    line = f"${receipt['total']:,.2f} {shop}, {receipt['day']}"
-    if receipt["tax"] and 0 < receipt["tax"] <= receipt["total"]:
-        line += f", tax {receipt['tax']:,.2f}"
-    return line
+    return f"${total:,.2f} {shop}, {receipt['day']}" + ("" if tax is None else f", tax {tax:,.2f}")
 
 
 async def album_caption(album: str, caption: str) -> str:
@@ -2943,10 +2956,13 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if album or pending is not None:  # one question can wait at a time
             await message.reply_text(KEEP_ONE_AT_A_TIME if album else KEEP_LATER)
             return
-        booking = receipt_booking(receipt)
-        await ask_first(message, "/bought {key} " + booking if booking
-                        else "/note {key} " + receipt_note(receipt), needs_key=True,
-                        question=BOOK_RECEIPT.format(line=booking) if booking else KEEP_RECEIPT)
+        if booking := receipt_booking(receipt):
+            command = "/bought {key} " + booking
+            question = (("" if receipt["currency"] else WHICH_DOLLARS)
+                        + BOOK_RECEIPT.format(line=booking))
+        else:
+            command, question = "/note {key} " + receipt_note(receipt), KEEP_RECEIPT
+        await ask_first(message, command, needs_key=True, question=question)
         if pending is not None:
             # A command sent while the picture was being read came before the question: only one
             # sent after the question means the owner moved on

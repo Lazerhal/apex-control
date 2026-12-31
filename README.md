@@ -399,7 +399,8 @@ picture shows and which words are in it. What you write under it decides what is
 
 Nothing is booked by itself. When a receipt in US dollars was read with its shop, date and total, and
 nothing to check, Austin offers to book it in Ledger (Things bought once): send the project's key,
-look at the `/bought` line it shows, then type `yes`. Any other receipt he offers to keep as a
+look at the `/bought` line it shows, then type `yes`. One that shows only a `$` is offered too, with a
+line that says to book it only if that means US dollars. Any other receipt he offers to keep as a
 project's note, in the same two steps. Pictures are read one at a time. In an album, what you write
 under it counts for every picture, and a receipt is only read: send it on its own to book or keep it.
 Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken as

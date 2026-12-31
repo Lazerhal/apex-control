@@ -69,7 +69,7 @@ async def test_a_purchase_is_in_no_monthly_figure(client, ggd):
 async def test_the_same_purchase_is_not_booked_twice_by_mistake(client, ggd):
     assert (await client.post(PATH, json=body())).status_code == 201
     # The same receipt again, the shop written another way and for no project
-    res = await client.post(PATH, json=body(shop=SHOP.upper(), project=None))
+    res = await client.post(PATH, json=body(shop="EXAMPLE, hardware.", project=None))
     assert res.status_code == 409
     assert res.json()["detail"] == (f"$22.19 at {SHOP} on {purchases.today()} is booked already, "
                                     "for GGD")
@@ -143,7 +143,10 @@ def test_bought_parts(text, expected):
     ("Example Hardware 22.19", "can't read Example as an amount"), ("0 thing", "can't read 0"),
     ("1,22 thing", "can't read 1,22"), ("22.19", "Say what or where"), ("22.19 , 2026-12-03", "Say what"),
     ("5 thing, tax lots", "can't read lots as the tax"), ("5 thing, tax 6", "more than the amount"),
-    ("5 thing, 2026-02-30", "There is no day 2026-02-30"), ("5 " + "x" * 101, "to 100 characters")])
+    ("5 thing, 2026-02-30", "There is no day 2026-02-30"), ("5 " + "x" * 101, "to 100 characters"),
+    ("100,000,000 thing", "can't read 100,000,000"), ("5 thing, 0206-12-03", "too long ago"),
+    ("5 thing, 12/3/2026", "not 12/3/2026"), ("5 thing, Dec 3, 2026", "not Dec 3, 2026"),
+    ("5 thing, yesterday, tax 1", "not yesterday"), ("5 thing, 3 dec", "not 3 dec")])
 def test_bought_parts_problems(text, part):
     from src.telegram_bot import bot
     with pytest.raises(bot.ApiProblem, match=re.escape(part)):
@@ -225,7 +228,9 @@ async def test_the_same_receipt_again_is_not_booked_again(austin, client, answer
 
 @pytest.mark.parametrize("changes", [
     {"total": "32.19"},                     # figures to check
-    {"shop": ""}, {"date": ""}, {"total": ""}, {"currency": "EUR"}])
+    {"shop": ""}, {"date": ""}, {"total": ""}, {"currency": "EUR"},
+    # More tax than total: one of them was misread, though there is no sum to show it
+    {"tax": "30.00", "items": [], "subtotal": ""}])
 async def test_a_receipt_that_cannot_be_booked_as_read_is_offered_as_a_note(  # noqa: F811
         austin, client, answers, changes):
     answers.answers = [today_receipt(**changes)]
@@ -234,6 +239,15 @@ async def test_a_receipt_that_cannot_be_booked_as_read_is_offered_as_a_note(  # 
     assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
     await say(austin, "yes")
     assert (await booked(client))["count"] == 0
+
+
+async def test_a_receipt_with_only_a_dollar_sign_says_so(austin, client, answers):  # noqa: F811
+    answers.answers = [today_receipt(currency="", tax="0.00", subtotal="22.19", items=[])]
+    question = (await show(austin, FakePicture(), "receipt"))[1]
+    assert question.startswith("It doesn't say in which currency: book it only if it is in US dollars.")
+    assert (await say(austin, "GGD"))[0].splitlines()[1].endswith(", tax 0.00")
+    await say(austin, "yes")
+    assert (await booked(client))["items"][0]["tax_usd"] == 0
 
 
 async def test_words_on_a_receipt_book_nothing(austin, client, answers):  # noqa: F811
@@ -255,6 +269,7 @@ def test_every_command_list_has_it():
     readme = open("README.md", encoding="utf-8").read()
     assert "\nbought - " in readme and "bought" in bot.COMMANDS and "/bought KEY" in SYSTEM
     keys = frozenset({"GGD"})
-    for command, kind in (("/bought", "run"), ("/bought ggd", "run"), (f"/bought ggd 5 {SHOP}", "ask")):
+    for command, kind in (("/bought", "run"), ("/bought ggd", "run"), (f"/bought ggd 5 {SHOP}", "ask"),
+                          ("/bought shared", "run"), ("/bought Shared 19 a part", "ask")):
         assert plain.check_command(command, keys, frozenset(bot.COMMANDS)).kind == kind
     assert plain.check_command(f"/bought NOPE 5 {SHOP}", keys, frozenset(bot.COMMANDS)) is None

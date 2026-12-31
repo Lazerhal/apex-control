@@ -461,6 +461,8 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     if name in READ_ONLY_BARE and not args:
         return Understood(RUN, f"/{name}")
+    if name == "bought" and args[0].lower() == "shared":  # for no project
+        return Understood(ASK if len(args) == 2 else RUN, " ".join(("/bought shared", *args[1:])))
     if name in ("task", "note", "friction", "bought") and len(args) == 1:  # what the project has of them
         return Understood(RUN, f"/{name} {key}") if (key := _key_in(args[0], keys)) else None
     if name == "forge" and args[:1] == ["status"] and len(args) == 1:

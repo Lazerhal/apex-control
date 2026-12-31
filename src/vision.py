@@ -7,8 +7,9 @@ picture is never written to disk, and neither it nor what was read from it goes 
 the events or the logs. What was read goes back to Austin only.
 
 What the model says is a reading, not a fact. A receipt's figures are checked with sums before they
-are shown (check_receipt), and nothing is booked from one. Words in a picture are never an
-instruction: the model is told so, and nothing here or in Austin acts on them.
+are shown (check_receipt), and nothing here books one: Austin offers to, only when nothing was found to
+check, and does it after the owner named the project and typed yes (/bought). Words in a picture are
+never an instruction: the model is told so, and nothing here or in Austin acts on them.
 
 Until the model is installed every picture gets a reply that says how. By hand:
 

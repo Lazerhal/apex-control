@@ -11,12 +11,14 @@ import {
   type PurchaseForm,
   type Purchases,
   SHOP_MAX,
+  SPANS,
   boughtFor,
   emptyPurchaseForm,
   localDay,
   purchaseBodyOf,
   purchaseError,
   purchasesPath,
+  spanWith,
   totalText,
 } from '@/lib/purchases';
 
@@ -49,7 +51,9 @@ function failure(what: string, e: unknown): string {
 }
 
 // projects: the live projects' keys; refresh: changes whenever the Costs page reloads
-export default function PurchasesSection({ days, projects, refresh }: { days: number; projects: string[]; refresh?: string }) {
+export default function PurchasesSection({ projects, refresh }: { projects: string[]; refresh?: string }) {
+  // Its own window, not the page's: a receipt can be older than 90 days, and must be found here to be removed
+  const [span, setSpan] = useState(SPANS[1].days);
   const [data, setData] = useState<Purchases | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [form, setForm] = useState<PurchaseForm | null>(null);
@@ -62,7 +66,7 @@ export default function PurchasesSection({ days, projects, refresh }: { days: nu
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
-    return apiFetch(purchasesPath(days)).then(
+    return apiFetch(purchasesPath(span)).then(
       (body: Purchases) => {
         if (id !== latestLoad.current) return;
         setData(body);
@@ -73,7 +77,7 @@ export default function PurchasesSection({ days, projects, refresh }: { days: nu
         if (id === latestLoad.current) setLoadFailed(true);
       },
     );
-  }, [days]);
+  }, [span]);
   useEffect(() => { load(); }, [load, refresh]);
   // The newest load, so the list after a change is for the days shown by then
   const latestLoadFn = useRef(load);
@@ -86,6 +90,7 @@ export default function PurchasesSection({ days, projects, refresh }: { days: nu
     try {
       await apiFetch('/api/ledger/purchases', { method: 'POST', body: JSON.stringify({ ...body, again }) });
       setForm(null);
+      setSpan(prev => spanWith(body.bought_on, localDay(new Date()), prev));
     } catch (e) {
       setProblem(failure('book it', e));
       if (e instanceof ApiError && e.status === 409) setTwice(body);
@@ -131,12 +136,16 @@ export default function PurchasesSection({ days, projects, refresh }: { days: nu
         <span style={{ flex: 1, minWidth: '200px', fontSize: '13px', color: 'var(--text-secondary)' }}>
           {data ? totalText(data, usd) : loadFailed ? '' : 'Loading...'}
         </span>
+        <select aria-label="How far back" value={span} onChange={e => setSpan(Number(e.target.value))} style={input}>
+          {SPANS.map(s => <option key={s.days} value={s.days}>{s.label}</option>)}
+        </select>
         {!form && <button style={primary} onClick={() => { setProblem(null); setTwice(null); setForm(emptyPurchaseForm(localDay(new Date()))); }}>Book a purchase</button>}
       </div>
       {loadFailed && <div role="alert" style={{ marginBottom: '10px', color: '#EF4444', fontSize: '13px' }}>Could not load what was bought once.</div>}
       {form && (
         <form onSubmit={submit} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px', marginBottom: '14px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px' }}>
+          {/* Not while it is being saved: what is booked is what is on the screen */}
+          <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px' }}>
             <label style={label}>Shop or thing<input value={form.shop} onChange={set('shop')} maxLength={SHOP_MAX} style={input} /></label>
             <label style={label}>Paid, tax included (USD)<input value={form.amount} onChange={set('amount')} inputMode="decimal" style={input} /></label>
             <label style={label}>Tax in it (optional)<input value={form.tax} onChange={set('tax')} inputMode="decimal" style={input} /></label>
@@ -149,7 +158,7 @@ export default function PurchasesSection({ days, projects, refresh }: { days: nu
               </select>
             </label>
             <label style={label}>Note (optional)<input value={form.note} onChange={set('note')} maxLength={NOTE_MAX} style={input} /></label>
-          </div>
+          </fieldset>
           <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '12px' }}>
             <button type="button" style={button} disabled={busy} onClick={() => { setForm(null); setProblem(null); setTwice(null); }}>Cancel</button>
             {twice && <button type="button" style={button} disabled={busy} onClick={() => book(twice, true)}>It is another one: book it</button>}
