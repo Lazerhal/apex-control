@@ -156,7 +156,8 @@ def _leverage(f: Facts) -> list[Check]:
     fix = "see on the Reuse page what your other projects already have for its next part"
     if f.patterns is None:
         checks = [Check("The reuse check hasn't looked at its code yet", None, 6,
-                        "check that its repo has a checkout on this PC, set as its local path")]
+                        "see that the hourly reuse check can read its code: its local path has to be its "
+                        "checkout on this PC")]
     else:
         shared = {name: keys for name, keys in f.patterns.values() if keys}
         names = [*shared, *(name for name in f.uses if name not in shared)]
