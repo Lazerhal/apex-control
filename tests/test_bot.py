@@ -59,8 +59,8 @@ async def test_every_api_command_authenticates(monkeypatch, app, command, args):
                              effective_chat=SimpleNamespace(id=1, type="private"),
                              effective_message=SimpleNamespace(reply_text=reply))
     await getattr(bot, command)(update, SimpleNamespace(args=args))
-    # /costs asks three times: the costs, the model budgets, then Claude Code's tokens
-    assert len(statuses) == (3 if command == "cmd_costs" else 1), (statuses, replies)
+    # /costs asks four times: the costs, the model budgets, Claude Code's tokens, what was bought
+    assert len(statuses) == (4 if command == "cmd_costs" else 1), (statuses, replies)
     assert all(s in (200, 201) for s in statuses), (statuses, replies)
 
 

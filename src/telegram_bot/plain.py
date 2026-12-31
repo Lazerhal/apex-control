@@ -25,10 +25,10 @@ RUN, ASK, REFUSE, UNCLEAR = "run", "ask", "refuse", "unclear"
 READ_ONLY = frozenset({"status", "projects", "today", "inbox", "costs", "approvals", "help",
                        "brief", "weekly", "recommend"})
 # Read only without an argument; with one, they change something
-READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task", "friction"})
+READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task", "friction", "bought"})
 READ_ONLY_KEYED = frozenset({"project", "summary", "missing"})  # /<name> KEY
 CHANGES = frozenset({"task", "note", "idea", "forge", "scout", "mode", "pause", "resume", "gpu",
-                     "shutdown", "reboot", "new", "build", "friction"})
+                     "shutdown", "reboot", "new", "build", "friction", "bought"})
 # Decisions on an approval request: only ever typed
 TYPED_ONLY = frozenset({"approve", "reject", "confirm", "promote"})
 # Words the rules read as part of a request, never as a project's name
@@ -461,13 +461,13 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     if name in READ_ONLY_BARE and not args:
         return Understood(RUN, f"/{name}")
-    if name in ("task", "note", "friction") and len(args) == 1:  # what the project has of them
+    if name in ("task", "note", "friction", "bought") and len(args) == 1:  # what the project has of them
         return Understood(RUN, f"/{name} {key}") if (key := _key_in(args[0], keys)) else None
     if name == "forge" and args[:1] == ["status"] and len(args) == 1:
         return Understood(RUN, "/forge status")
     if name not in CHANGES:
         return None
-    if name in ("task", "note", "forge", "friction"):
+    if name in ("task", "note", "forge", "friction", "bought"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
                 "status", "cancel", "lite", "hide", "unhide"):
             return None

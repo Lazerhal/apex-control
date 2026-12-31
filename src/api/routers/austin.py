@@ -200,7 +200,8 @@ Commands:
 /status (portfolio summary), /projects, /project KEY, /summary KEY, /missing KEY (what its docs
 lack), /task KEY (list its tasks), /task KEY <title> (add a task), /note KEY (list notes),
 /note KEY <text> (add a note), /friction (what keeps getting in the way), /friction KEY <text> (log
-something that annoys the person or their users), /idea <title> | <description>, /costs, /today (calendar),
+something that annoys the person or their users), /idea <title> | <description>, /costs,
+/bought KEY <amount in dollars> <shop or thing> (book something bought once), /today (calendar),
 /inbox (email), /approvals, /brief (morning brief now), /forge status, /forge KEY <change to make
 in code>, /scout <question> (web research), /scout private <question> (offline),
 /scout live <question> (live web and X search through Grok), /mode (show),

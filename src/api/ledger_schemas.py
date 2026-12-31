@@ -3,14 +3,15 @@ project's costs, dependencies and status. Kept apart from schemas.py, which ever
 """
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.api.schemas import MAX_AMOUNT, ProjectKeyRef, RequestModel, TaskBoardProject
 from src.ledger.register import MONEY_STATUSES
-from src.ledger.rules import (BILLING, CRITICALITY, DEPENDENCY_STATUSES, VENDOR_CATEGORIES,
-                              VENDOR_STATUSES)
+from src.ledger.rules import (BILLING, CRITICALITY, DEPENDENCY_STATUSES, PURCHASE_SOURCES,
+                              VENDOR_CATEGORIES, VENDOR_STATUSES)
 
 MAX_VENDOR_PROJECTS = 50
 
@@ -216,3 +217,68 @@ class LedgerResponse(BaseModel):
     vendors: list[LedgerVendorItem]
     renewals: list[LedgerRenewalItem]
     gaps: list[LedgerGapItem]
+
+
+# ── Things bought once (src/ledger/purchases.py) ──────────────────
+
+OLDEST_PURCHASE = date(2000, 1, 1)  # an earlier day is a typo
+
+
+class PurchaseCreate(RequestModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project: Optional[ProjectKeyRef] = None  # None: shared
+    bought_on: date = Field(ge=OLDEST_PURCHASE)
+    shop: str = Field(min_length=1, max_length=100)
+    amount_usd: Decimal = Field(gt=0, le=Decimal(str(MAX_AMOUNT)), decimal_places=2)
+    tax_usd: Optional[Decimal] = Field(default=None, ge=0, decimal_places=2)
+    note: Optional[str] = Field(default=None, max_length=500)
+    source: Literal[PURCHASE_SOURCES] = "dashboard"
+    # Book it although one with the same shop, day and amount is there
+    again: bool = False
+
+    @field_validator("shop")
+    @classmethod
+    def shop_on_one_line(cls, value):
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("cannot be blank")
+        return value
+
+    @field_validator("note")
+    @classmethod
+    def note_trimmed(cls, value):
+        return _trimmed(value)
+
+    @model_validator(mode="after")
+    def tax_is_part_of_it(self):
+        if self.tax_usd is not None and self.tax_usd > self.amount_usd:
+            raise ValueError("the tax is more than the amount")
+        return self
+
+
+class PurchaseItem(BaseModel):
+    id: uuid.UUID
+    project: Optional[TaskBoardProject]
+    bought_on: date
+    shop: str
+    amount_usd: float
+    tax_usd: Optional[float]
+    note: Optional[str]
+    source: str
+    created_at: datetime
+
+
+class PurchaseTotal(BaseModel):
+    project: Optional[TaskBoardProject]
+    total_usd: float
+    count: int
+
+
+class PurchasesResponse(BaseModel):
+    days: int
+    since: date  # the first day counted
+    total_usd: float
+    count: int
+    projects: list[PurchaseTotal]
+    items: list[PurchaseItem]  # the newest first, LISTED of them at most

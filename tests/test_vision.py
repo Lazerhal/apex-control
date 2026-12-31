@@ -414,14 +414,13 @@ async def test_the_largest_size_of_a_photo_is_read(austin, answers):  # noqa: F8
 
 async def test_a_receipt_is_kept_as_a_note_only_after_the_project_and_a_yes(  # noqa: F811
         austin, client, answers):
-    answers.answers = [{**RECEIPT, "shop": "Example {key} Hardware"}]
+    answers.answers = [{**RECEIPT, "shop": "Example {key} Hardware", "currency": "EUR"}]
     replies = await show(austin, FakePicture(), "receipt")
     assert replies == [
         "Receipt: Example {key} Hardware, Dec 3, 2026\n- Drill bit: 12.00\n- Tape: 8.50\n"
-        "Subtotal: 20.50\nTax: 1.69\nTotal: 22.19 USD",
-        "Nothing is booked. To keep it as a note, send the project's key and I'll show you the note "
-        "first. Or send no."]
-    note = ("Receipt: Example key Hardware, 2026-12-03, total 22.19 USD, tax 1.69 USD "
+        "Subtotal: 20.50\nTax: 1.69\nTotal: 22.19 EUR",
+        austin.bot.KEEP_RECEIPT]
+    note = ("Receipt: Example key Hardware, 2026-12-03, total 22.19 EUR, tax 1.69 EUR "
             "(read from a photo)")
     assert await say(austin, "ggd") == [
         f"I read that as:\n/note GGD {note}\n\nSend yes to do it, or no."]
@@ -507,15 +506,15 @@ async def test_a_command_while_a_receipt_is_read_does_not_undo_its_question(  # 
     answers.answers = [RECEIPT]
     monkeypatch.setattr(austin.bot, "last_command_id", 500)  # sent after the picture
     await show(austin, FakePicture(), "receipt", message_id=499)
-    assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
+    assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/bought GGD $22.19 ")
 
 
-async def test_a_message_sent_before_the_offer_of_a_note_is_answered(austin, answers):  # noqa: F811
+async def test_a_message_sent_before_the_offer_to_book_is_answered(austin, answers):  # noqa: F811
     answers.answers = [RECEIPT]
     await show(austin, FakePicture(), "receipt")
     # It waited behind the picture: a message of its own, and the offer stays open
     assert await say(austin, "what is 2+2?", message_id=1) == ["Hermes: what is 2+2?"]
-    assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/note GGD Receipt: ")
+    assert (await say(austin, "GGD"))[0].startswith("I read that as:\n/bought GGD $22.19 ")
 
 
 @pytest.mark.parametrize("captions", [("receipt", None), (None, "receipt")])

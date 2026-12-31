@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as purchases from '../lib/purchases.ts';
+
+const GGD = { id: 'p1', apex_id: 'CONT-001', key: 'GGD', name: 'GearGame Daily' };
+const usd = value => `$${value.toFixed(2)}`;
+const form = (extra = {}) => ({ project: 'GGD', bought_on: '2026-12-03', shop: ' Example Hardware ', amount: '$1,022.19', tax: '1.69', note: '  ', ...extra });
+
+describe('the form', () => {
+  test('becomes what the API takes, amounts as text', () => {
+    assert.deepEqual(purchases.purchaseBodyOf(form()), {
+      body: { project: 'GGD', bought_on: '2026-12-03', shop: 'Example Hardware', amount_usd: '1022.19', tax_usd: '1.69', note: null, source: 'dashboard' },
+    });
+    const { body } = purchases.purchaseBodyOf(form({ project: '', tax: '', note: ' a drill ' }));
+    assert.deepEqual([body.project, body.tax_usd, body.note], [null, null, 'a drill']);
+  });
+
+  test('says what is wrong', () => {
+    for (const [extra, part] of [
+      [{ amount: '' }, 'what was paid'], [{ amount: '0.00' }, 'what was paid'], [{ amount: '-5' }, 'what was paid'],
+      [{ amount: '1,22' }, 'what was paid'], [{ amount: '12.345' }, 'what was paid'], [{ shop: '  ' }, 'where it was bought'],
+      [{ bought_on: '' }, 'the day'], [{ tax: 'some' }, 'the tax'], [{ tax: '2000' }, 'more than what was paid'],
+    ]) {
+      const { error } = purchases.purchaseBodyOf(form(extra));
+      assert.ok(error?.includes(part), `${JSON.stringify(extra)}: ${error}`);
+    }
+  });
+
+  test('starts on today, as the clock here says', () => {
+    assert.equal(purchases.localDay(new Date(2026, 0, 5, 23, 59)), '2026-01-05');
+    assert.equal(purchases.emptyPurchaseForm('2026-01-05').bought_on, '2026-01-05');
+  });
+
+  test('has the API\'s limits', () => {
+    const schemas = readFileSync(fileURLToPath(new URL('../../api/ledger_schemas.py', import.meta.url)), 'utf8');
+    const create = schemas.slice(schemas.indexOf('class PurchaseCreate'), schemas.indexOf('class PurchaseItem'));
+    assert.equal(Number(/shop: .*max_length=(\d+)/.exec(create)[1]), purchases.SHOP_MAX);
+    assert.equal(Number(/note: .*max_length=(\d+)/.exec(create)[1]), purchases.NOTE_MAX);
+  });
+});
+
+describe('texts', () => {
+  test('the total, by project', () => {
+    const data = { days: 30, since: '2026-12-02', total_usd: 41.19, count: 2, items: [], projects: [{ project: GGD, total_usd: 22.19, count: 1 }, { project: null, total_usd: 19, count: 1 }] };
+    assert.equal(purchases.totalText(data, usd), '$41.19 in 2 purchases: GGD $22.19, shared $19.00');
+    assert.equal(purchases.totalText({ ...data, count: 0, projects: [] }, usd), 'Nothing booked in the last 30 days.');
+  });
+
+  test('errors', () => {
+    assert.equal(purchases.purchaseError('book it', 409, 'It is booked already'), 'It is booked already.');
+    assert.match(purchases.purchaseError('book it', null, null), /Check the list before you try again/);
+    assert.match(purchases.purchaseError('book it', 422, null), /refused/);
+  });
+});
