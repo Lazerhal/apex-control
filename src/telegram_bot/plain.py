@@ -25,10 +25,10 @@ RUN, ASK, REFUSE, UNCLEAR = "run", "ask", "refuse", "unclear"
 READ_ONLY = frozenset({"status", "projects", "today", "inbox", "costs", "approvals", "help",
                        "brief", "weekly", "recommend"})
 # Read only without an argument; with one, they change something
-READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task"})
+READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task", "friction"})
 READ_ONLY_KEYED = frozenset({"project", "summary", "missing"})  # /<name> KEY
 CHANGES = frozenset({"task", "note", "idea", "forge", "scout", "mode", "pause", "resume", "gpu",
-                     "shutdown", "reboot", "new", "build"})
+                     "shutdown", "reboot", "new", "build", "friction"})
 # Decisions on an approval request: only ever typed
 TYPED_ONLY = frozenset({"approve", "reject", "confirm", "promote"})
 # Words the rules read as part of a request, never as a project's name
@@ -126,6 +126,8 @@ _READS = [
      r"(?:\s+go)?", "weekly"),
     (r"(?:any\s+|show\s+(?:me\s+)?|list\s+)?(?:the\s+)?recommendations|what\s+do\s+you\s+recommend",
      "recommend"),
+    (r"(?:show\s+(?:me\s+)?)?(?:the\s+|my\s+)?friction(?:\s+log)?"
+     r"|what\s+keeps\s+(?:getting\s+in\s+(?:the|my)\s+way|going\s+wrong)", "friction"),
     (r"(?:what(?:'s| is)\s+(?:running\s+)?on\s+the\s+gpu|(?:the\s+)?gpu(?:\s+status)?)", "gpu"),
     (r"(?:what|which)\s+mode\s+(?:is\s+(?:the\s+)?(?:pc|machine|computer)\s+in|are\s+we\s+in|is\s+it\s+in)"
      r"|(?:the\s+)?(?:machine\s+)?modes?", "mode"),
@@ -163,6 +165,9 @@ _KEYED_CHANGES = [
     (r"(?:" + _ADD + r"\s+(?:a\s+)?note)" + _SEP + r"(?P<rest>.+?)\s+(?:to|for|in|on|under)\s+"
      + _KEY + r"(?:'s)?(?:\s+notes)?", "note"),
     (_KEY + r"\s+note" + _SEP + r"(?P<rest>.+)", "note"),
+    # /friction KEY <text>
+    (r"(?:" + _ADD + r"\s+(?:a\s+|some\s+)?)?friction\s+(?:to|for|in|on|with)\s+" + _KEY + _SEP
+     + r"(?P<rest>.+)", "friction"),
     # /forge KEY <request>
     (r"(?:have|ask|tell|get)\s+forge\s+(?:to\s+)?(?P<rest>.+?)\s+(?:in|on|for)\s+" + _KEY
      + r"(?:'s)?(?:\s+repo)?", "forge"),
@@ -325,8 +330,10 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
             if not rest:
                 continue
             if key is None:
-                # A word in capitals was meant as a key; any other word may not be one at all
-                if m.group("key").isupper() and len(m.group("key")) <= 6:
+                # A word in capitals was meant as a key; any other word may not be one at all. Nor
+                # may it in "friction on PTFE liners is high", which asks for nothing
+                if m.group("key").isupper() and len(m.group("key")) <= 6 and (
+                        command != "friction" or re.match(_ADD + r"\b", said, re.IGNORECASE)):
                     return _which_project(command, m.group("key"), keys, rest)
                 continue
             return Understood(ASK, f"/{command} {key} {rest}")
@@ -384,7 +391,8 @@ def _changes(said: str, keys: frozenset[str]) -> Understood | None:
 def _which_project(command: str, said_key: str | None, keys: frozenset[str],
                    rest: str = "") -> Understood:
     known = ", ".join(sorted(keys)) or "none yet"
-    what = {"task": "task", "note": "note", "forge": "Forge request"}[command]
+    what = {"task": "task", "note": "note", "forge": "Forge request",
+            "friction": "friction"}[command]
     start = (f"There is no project with the key {said_key.upper()[:10]}. " if said_key
              else "")
     if not rest or not keys:
@@ -453,13 +461,13 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     if name in READ_ONLY_BARE and not args:
         return Understood(RUN, f"/{name}")
-    if name in ("task", "note") and len(args) == 1:  # the project's tasks or notes
+    if name in ("task", "note", "friction") and len(args) == 1:  # what the project has of them
         return Understood(RUN, f"/{name} {key}") if (key := _key_in(args[0], keys)) else None
     if name == "forge" and args[:1] == ["status"] and len(args) == 1:
         return Understood(RUN, "/forge status")
     if name not in CHANGES:
         return None
-    if name in ("task", "note", "forge"):
+    if name in ("task", "note", "forge", "friction"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
                 "status", "cancel", "lite", "grok", "hide", "unhide"):
             return None

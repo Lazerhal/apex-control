@@ -20,6 +20,11 @@ HEARTBEAT = "heartbeat"
 SKIPPED = "skipped"
 
 
+class StillFailing(Exception):
+    """Raised by a job that fails for nothing but what an earlier run of it already failed for: the
+    run is recorded as failed, for the supervisor, but sends no second job.failed event."""
+
+
 @dataclass(frozen=True)
 class JobSpec:
     id: str  # keep it: the stored times hang on it
@@ -114,6 +119,11 @@ async def findings_ingest() -> str | None:
     return await run_job()
 
 
+async def semantic_index() -> str | None:
+    from src.semantic.index import run_job
+    return await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -126,6 +136,11 @@ async def ledger_income() -> None:
     raise_if_failed(await sync_all())
 
 
+async def reuse_check() -> None:
+    from src.reuse.check import run_job
+    await run_job()
+
+
 async def claude_tokens() -> None:
     from src.ledger.claude_tokens import run_job
     await run_job()
@@ -134,6 +149,11 @@ async def claude_tokens() -> None:
 async def ledger_totals() -> None:
     from src.ledger.totals import run_job
     await run_job()
+
+
+async def credit_watchdog() -> str | None:
+    from src.ledger.watchdog import run_job
+    return await run_job()
 
 
 JOBS = (
@@ -148,10 +168,11 @@ JOBS = (
         id="grok-review", name="Grok reviews",
         description="Grok reviews the latest commit of each open PR that has none yet, at most "
                     "GROK_REVIEWS_PER_DAY a day. Off when GROK_AUTO_REVIEW is false.",
-        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
-        # The last review starts within 8 minutes and takes about an hour at most (every step at
-        # its limit): at least START_WITHIN_SECONDS + REVIEW_MOST_SECONDS of grok_auto_review
-        run=grok_reviews, timeout_seconds=75 * 60, quiet=True),
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        # Only looks and starts: the reviews run in the background, each with its own limit
+        # (REVIEW_LIMIT_SECONDS of grok_auto_review). Seconds, but it may have to wait for the look
+        # after a review first: each takes at most LOOK_LIMIT_SECONDS
+        run=grok_reviews, timeout_seconds=25 * 60, quiet=True),
     JobSpec(
         id="grok-learn", name="Grok lessons",
         description="Grok reads merged fix PRs and CodeRabbit's points it missed, and proposes "
@@ -250,6 +271,14 @@ JOBS = (
         run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
     JobSpec(
+        id="reuse-check", name="Reuse registry",
+        description="Puts the known cross-project patterns in the reuse registry, finds where each "
+                    "project has one, and checks that what the entries point to is still there. "
+                    "Reads each project's main branch on this PC, with git only.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A few seconds for a project whose code changed, almost nothing for the others
+        run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
+    JobSpec(
         id="ledger-income", name="Income",
         description="Reads income from Stripe and Gumroad (read only) for the Costs page and "
                     "/costs. Does nothing until LEDGER_STRIPE_KEYS or LEDGER_GUMROAD_TOKEN is set.",
@@ -274,6 +303,14 @@ JOBS = (
         # A few queries and one docs write a project
         run=ledger_totals, timeout_seconds=300, module="ledger", quiet=True),
     JobSpec(
+        id="credit-watchdog", name="Credit watchdog",
+        description="Sets each project's paid model spend of the last 30 days against its budget: "
+                    "a finding at 50, 80 and 100% with the cheaper models to try, and a Telegram "
+                    "message from 80%. Changes no model or key. Off when CREDIT_WATCHDOG is false.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A few queries, and at most one Telegram message a project (10 s each at most)
+        run=credit_watchdog, timeout_seconds=300, module="ledger", quiet=True),
+    JobSpec(
         id="findings-ingest", name="Findings from Sentry and Plausible",
         description="Turns Sentry errors of the last 24 hours and Plausible's week-on-week "
                     "traffic into findings (read only). Does nothing until SENTRY_TOKEN with "
@@ -282,6 +319,17 @@ JOBS = (
         # One Sentry call a project and two or three Plausible calls a site, 20 s each at most
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
+        quiet=True),
+    JobSpec(
+        id="semantic-index", name="Semantic search index",
+        description="Indexes new and changed findings, notes, tasks and other items for semantic "
+                    "search, with a local model on the GPU. Stops while the GPU is held (/gpu). "
+                    "Does nothing until APEX's Postgres has pgvector; off when SEMANTIC_SEARCH is "
+                    "false.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # Only what changed. A first run is some hundred calls of about a second; one that is cut
+        # off keeps what it did
+        run=semantic_index, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
         quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",

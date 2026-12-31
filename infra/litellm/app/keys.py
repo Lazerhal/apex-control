@@ -13,9 +13,9 @@ import urllib.request
 
 URL = "http://127.0.0.1:4000"
 KEYS = [
-    {"env": "LITELLM_APEX_KEY", "key_alias": "apex", "models": ["local", "nemotron"],
-     "allowed_routes": ["/v1/chat/completions", "/v1/models"],
-     # Both models are free today. This stops a paid one added later from running away
+    {"env": "LITELLM_APEX_KEY", "key_alias": "apex", "models": ["local", "embed", "nemotron"],
+     "allowed_routes": ["/v1/chat/completions", "/v1/embeddings", "/v1/models"],
+     # All of them are free today. This stops a paid one added later from running away
      "max_budget": 5, "budget_duration": "30d"},
     # Hermes gets the model on this PC only, so nothing it is told can leave through here
     {"env": "LITELLM_HERMES_KEY", "key_alias": "hermes", "models": ["agent"],

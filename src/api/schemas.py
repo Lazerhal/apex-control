@@ -295,6 +295,23 @@ class ReuseAssetUpdate(ReuseAssetFields):
     used_by names projects by key: projects without a key, and deleted ones, already in the
     list stay in it, since no key can name them."""
 
+class ReusePlace(BaseModel):
+    path: str
+    url: Optional[str]
+
+class ReuseFound(BaseModel):
+    """Where a project has a known pattern (src/reuse), as the last check found it."""
+    project: TaskBoardProject
+    places: list[ReusePlace]
+    more: int  # other places, counted
+
+class ReuseCheck(BaseModel):
+    """How the last look at a project for the registry went."""
+    project: TaskBoardProject
+    checked: Optional[date]
+    # Why it couldn't be looked at the last time; what is shown of it is then from `checked`, if ever
+    refused: Optional[str]
+
 class ReuseAssetItem(BaseModel):
     id: uuid.UUID
     name: str
@@ -310,11 +327,16 @@ class ReuseAssetItem(BaseModel):
     tags: list[str]
     quality_score: Optional[int]
     last_validated: Optional[date]
+    # The last check didn't find repo_path on the source project's main branch
+    path_missing: bool
+    # An entry made from a known pattern: the projects that have one, by key
+    found_in: list[ReuseFound]
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
 
 class ReuseResponse(BaseModel):
     assets: list[ReuseAssetItem]
+    checks: list[ReuseCheck]
     # Oracle's open findings of type reuse-suggestion: chances to share something
     suggestions: list[FindingItem]
 

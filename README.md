@@ -22,6 +22,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
 - `src/scout/` — Scout: web research with sources
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
+- `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -112,12 +113,110 @@ xAI's side.
 ## Reuse registry and the Reuse page
 
 `reusable_assets` is the shared component and reuse registry: code, components, prompts,
-templates, workflows, configs and docs one project has and others can use. The Reuse page keeps
-it by hand for now (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
+templates, workflows, configs and docs one project has and others can use. The Reuse page shows and
+edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
 project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
-findings of type `reuse-suggestion`. Oracle's registry work (Stage 5) seeds and checks the
-registry and writes those suggestions; until then the page starts empty.
+findings of type `reuse-suggestion`; nothing writes those yet (the cross-project suggestion engine
+will).
+
+The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
+
+- **Seeds** the registry with the ten patterns most projects end up needing (`patterns.py`): sign-in,
+  billing, analytics, Telegram handlers, markdown validators, prompts, deploy files, affiliate links,
+  interface components and logging. Each comes in once. After that it is yours: an entry you change
+  stays changed, and one you delete stays deleted.
+- **Finds** which projects have each pattern, and where, by file names and common libraries. "Found
+  in" on the page means that a project has its own version; "used by" is what you filled in.
+- **Checks** that the path of every entry is still on its project's main branch. It sets "last
+  checked" to today, or the page says "not in this PC's copy of the main branch" (`git fetch` in the
+  checkout if it is on GitHub). Changing where an entry points clears its "last checked".
+
+It reads each project's main branch in its checkout on this PC (`local_path`), as last fetched: not
+the working folder, never an `.env`. A project without a checkout is named at the top of the page.
+Only paths are kept, in the database (`projects.metadata`), so nothing of a private repo comes into
+this one. To see it without waiting for the job:
+
+    .venv/bin/python -m src.reuse          # every project, saves nothing
+    .venv/bin/python -m src.reuse GGD      # one
+    .venv/bin/python -m src.reuse --save   # what the job does, now
+
+## Semantic search
+
+`src/semantic/` finds what APEX holds about every project by meaning: "checkout breaks on phones"
+finds a finding called "Cart button does nothing on iOS". It covers projects, registry entries,
+findings, ideas, tasks, notes, decisions, known issues, risks and Scout reports, without what went with a
+deleted project (nor private Scout reports, handoffs or Scribe's files; `sources.py` says why). It is the ground
+for Oracle's registry work, cross-project suggestions and finding de-duplication, which come later.
+
+- **The model** is `qwen3-embedding:0.6b` in Ollama, `embed` in LiteLLM. It turns a text into 1,024
+  numbers, on this PC's GPU only, through the GPU broker: a search goes ahead of batch work, and the
+  index is batch work. Each call is in `model_runs` (`semantic.search`, `semantic.index`), without its
+  text.
+- **The index** is the table `semantic_chunks`. The `semantic-index` job brings it up to date every
+  hour and sends the model only what is new or changed. A `/gpu` hold stops it; the next run goes on.
+  The table can always be made again, so nothing is lost with it.
+- **The search** is done by pgvector in APEX's Postgres. It compares every vector, so it always finds
+  the true closest ones; 5,000 pieces take about 50 ms.
+
+`POST /api/search` with `{"query": "...", "kinds": ["finding"], "project": "GGD", "limit": 10}` (only
+`query` is needed) gives the closest items with a score, 1 being the same meaning. The closest come
+back even when none really fits. By hand:
+
+    .venv/bin/python -m src.semantic check             # what is set up and what is missing
+    .venv/bin/python -m src.semantic index             # what the hourly job does, now
+    .venv/bin/python -m src.semantic search "checkout breaks on phones" --kind finding
+
+`SEMANTIC_SEARCH=false` in `.env` turns it off.
+
+### Setting it up (once)
+
+Until step 3 the job is skipped and a search says what is missing. Nothing else in APEX needs any of
+this, and the migration runs without it.
+
+1. Get the model (about 640 MB): `ollama pull qwen3-embedding:0.6b`
+2. After the deploy, let LiteLLM and APEX's key know it:
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && docker compose restart litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+   ```
+
+   It says `apex: ready` and `hermes: ready`.
+3. Give APEX's Postgres pgvector. The database stays where it is; only the image changes, to the
+   official one with pgvector for the same Postgres version. That image sorts text in another way than
+   the `alpine` one, so **every index has to be rebuilt before APEX writes again** (step d), or rows
+   can seem to be missing and doubles can slip in. APEX is down for a few minutes.
+
+   a. Make a backup and stop everything that writes (the supervisor too, or it may start them again):
+
+      ```sh
+      sudo systemctl start apex-backup && sudo systemctl stop apex-supervisor.timer apex-supervisor.service && sudo systemctl stop apex-bot apex-forge-worker apex-api
+      ```
+
+   b. In Coolify, open APEX's Postgres. Its image is probably `postgres:16-alpine`: change it to
+      `pgvector/pgvector:pg16`. With another number there, use that number (`postgres:17-alpine`:
+      `pgvector/pgvector:pg17`), never a higher one: the data only opens in its own version.
+   c. Save, restart the database there and wait until it is healthy.
+   d. Rebuild the indexes, then check every one of them. The container is this PC's; for another
+      one run `export APEX_DB_CONTAINER=<its name>` first. It must end with a count, not with an
+      error:
+
+      ```sh
+      DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker exec "$DB" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE" -c "CREATE EXTENSION IF NOT EXISTS amcheck" -c "SELECT count(bt_index_check(c.oid)) AS indexes_ok FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = '"'btree'"' AND c.relkind = '"'i'"' AND c.relpersistence = '"'p'"'" -c "DROP EXTENSION amcheck"'
+      ```
+
+   e. Start APEX again: `sudo systemctl start apex-api apex-bot apex-forge-worker apex-supervisor.timer`
+
+   To go back, do the same with the old image, step d included, after
+   `DROP EXTENSION IF EXISTS vector` in the database.
+4. Make the index, then check: the model and pgvector say `ok`.
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.semantic index; .venv/bin/python -m src.semantic check
+   ```
+
+A backup made from then on needs this image to restore without an error about `vector`. On another
+Postgres everything but the search is still restored.
 
 ## Reports page
 
@@ -142,7 +241,7 @@ Tasks, Findings and Reports pages, the open-task and finding counts, `/recommend
 morning brief, and the overnight batch drafts nothing for it. The Projects page still lists it, marked
 `parked`, and money totals still include what it costs. Move it to any other stage and everything is
 back. To look without unparking: "Show parked projects" on the Tasks and Findings pages,
-`include_parked=true` on `GET /api/tasks` and `/api/findings`, or name it (`/recommend BAT`, `/task
+`include_parked=true` on `GET /api/tasks`, `/api/findings` and `/api/friction`, or name it (`/recommend BAT`, `/task
 BAT`). Parking doesn't stop work: a request queued for it is still built, and its repo and services
 are still read (the Integrations and Forge pages show them). Its approvals always show, in the brief
 and on the Reports page too: the ones waiting for your answer, and what APEX did on its own (L4) with
@@ -197,17 +296,29 @@ With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sen
 brief each day at that time. It holds today's calendar events, the emails from the last 24
 hours (sender and subject only, out of the 10 newest), what needs attention (open machine
 alerts, CI failing on a project's default branch, a GitHub read that fails or is out of date,
-approval requests waiting for you), what APEX did automatically (L4 approvals) in the last day
-with how to undo each where it can be, Forge's change requests that are open or ended since
+approval requests and Grok lessons waiting for you), what APEX did automatically (L4 approvals) in
+the last day with how to undo each where it can be, Forge's change requests that are open or ended since
 yesterday, each project's open pull requests with their CI (as the GitHub ingestor last read
 them), open and critical tasks, new ideas, and each project's documents score. It only reads
 the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/approvals`,
-`/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it at once.
+`/api/grok`, `/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it
+at once.
 Empty (the default) means no brief at the set time; `/brief` still works. If the calendar, the
 email or any part from the API cannot be read, that part is one line and the rest still comes. A network error from
 Telegram is tried 3 times, 5 minutes apart (or as long as Telegram asks); a refusal such as a
 blocked bot is not tried again. If the PC was asleep and the brief is more than 3 hours late, that
 day's brief is skipped. The bot reads the setting at start: restart `apex-bot` after changing it.
+
+### Replies that time out
+
+A reply to one of your messages that times out on the way to Telegram, or whose connection drops,
+is sent again after 1 and 4 seconds (`src/telegram_bot/sending.py`). If Austin could not
+connect at all, Telegram never got the message, so sending it again can't show it twice. If only
+Telegram's answer was lost, the reply may be there already, and Telegram has no way to ask: it is
+sent again once, so now and then you may see one twice. Austin waits up to 10 seconds for an answer
+before counting it as lost. The next command waits meanwhile, so no try starts more than 20 seconds
+after the first. After the last try the log says `Reply given up`. The
+notices and the morning brief keep their own retries.
 
 ### Plain-language requests
 
@@ -380,6 +491,7 @@ idea - Log an idea: /idea title | description
 build - Ideas, or a build spec for one: /build, or /build ref
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
+friction - What keeps getting in the way: /friction, or /friction KEY text to log something
 costs - Costs and income, last 30 days
 forge - Queue a Forge change request: /forge KEY request, /forge status, /forge cancel KEY-n, or /forge hide KEY-n
 approvals - What is waiting for your yes or no
@@ -434,6 +546,38 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
   whose idea was deleted or moved on meanwhile. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
   pipeline in Stage 6.
+
+### /friction: Oracle's friction log
+
+What keeps getting in the way, in every project, in one list (`src/friction.py`, `GET
+/api/friction`, the Friction log on the Findings page). It holds four kinds of thing: what hurts
+users (`pain`), bugs, what annoys you (`annoyance`), and what keeps people from using something
+(`adoption`). They come from
+
+- what you log: `/friction APX deploys take too long`, or the line on the Findings page. Start the
+  text with `bug:`, `user:` or `adoption:` for another kind than annoyance. Said again in similar
+  words, it counts for the same item, and from the third time it is high; another number or letter
+  (stage 3, stage 4) makes it another item. Only words are compared, so Austin says which item it
+  counted for and gives the line that takes it out again, as an item of its own (`/friction ref
+  split`, with nothing after it for the last one). `/friction ref again` counts a report once more
+  however you word it;
+- errors that repeat on the event bus (3 times or more: a scheduled job, Forge, Scout, voice
+  memos), types of approval request you turn down or correct (twice or more; not the ones you asked
+  for yourself and then turned down), and machine alerts that keep starting (3 times or more), each
+  in the last 30 days;
+- open findings about bugs, slow pages and visitors who stop short (Sentry, Plausible, PostHog),
+  and the open known issues in each project's documents.
+
+`/friction` lists it, worst first; `/friction KEY` is one project's. `/friction ref fixed` closes
+an item. It comes back if you say it again, or, for what APEX counts by itself, once it repeats as
+often again after that. `ignored` keeps what APEX counts away for good; one of your own reports
+still comes back if you say it again. `open` takes either back. A finding or a known issue is
+closed where it lives (`/recommend`, or `docs/known-issues.md`). A parked project's items are left out unless you ask for that project.
+
+There is no table for it and no setting: a report is a note on the project with the tag
+`friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public
+for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
+recommendation engine is meant to start from this list (`friction_log()`).
 
 ## Approvals
 
@@ -526,13 +670,16 @@ after the last one), with the measurements behind them.
 ### GPU broker
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
-waits for its turn there: the `local` model (Scout, local reviews, the overnight batch) and Hermes.
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), Hermes and
+semantic search.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
-  local model) go ahead of the overnight batch and the local reviews. Batch work never takes the
-  last of Ollama's two slots, so a question from Hunter never waits behind it.
-- **One model at a time.** Jobs for the loaded model share its two slots. A job for the other model
-  (qwen3:14b for `local`, gpt-oss:20b for Hermes) waits until the GPU is clear.
+  local model) and a semantic search go ahead of the overnight batch, the local reviews and the
+  semantic index. Batch work never takes the last of Ollama's two slots, so a question from Hunter
+  never waits behind it.
+- **One model at a time.** Jobs for the loaded model share its two slots. A job for another model
+  (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-embedding:0.6b for semantic search) waits
+  until the GPU is clear.
 - **Memory first.** Before a model is loaded, the broker reads the card's free memory with
   `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
   and waits until the model fits. Without `nvidia-smi` that check is left out.
@@ -794,6 +941,52 @@ block of `~/.claude/settings.json` (the Forge worker reads that file too), with 
 
 Leave `OTEL_LOGS_EXPORTER`, `OTEL_LOG_USER_PROMPTS` and `OTEL_RESOURCE_ATTRIBUTES` out of it:
 APEX takes no logs or prompts, and a launch's own labels must not be overwritten.
+
+## Credit watchdog (Ledger)
+
+Every hour the `credit-watchdog` job (`src/ledger/watchdog.py`) sets what each project paid for
+models in the last 30 days against its budget a month, and names the cheaper models that could
+take the work. It only suggests: no model, key or budget is ever changed.
+
+- **Spend per model per project:** the same figure as the Costs page and Ledger: APEX's own paid
+  calls (`model_runs`, every call through LiteLLM; Langfuse charts the same ones, so it isn't
+  asked) and what the project's own API keys cost (Service ingestors: Anthropic API). Calls of no
+  live project are one row, "shared".
+- **Budgets:** `CREDIT_WATCHDOG_BUDGET` ($5 a month, as LiteLLM's own limit on APEX's key), and
+  `CREDIT_WATCHDOG_BUDGETS` for projects with another one (`DCL=20,GGD=2`). 0: not watched.
+- **At 50, 80 and 100%**, and past that each time the spend doubles (200, 400%...), the project gets
+  a finding (cost-reduction; low, medium, high) with the models that cost most and what to try
+  instead. There is one open at a time: it is kept up to date, and marked quiet once the spend is
+  under every threshold (while its cost report can't be read, it is neither lowered nor
+  marked for up to a week). Rejected, it stays away until a higher threshold is reached; marked done, for 30 days.
+- **From 80%** Austin says so in Telegram too, once per threshold in 30 days (after a lowered budget,
+  its thresholds are news again): an L4 action (`ledger.track.credit`), so the morning brief lists it, and
+  while APEX is paused it waits. A project whose finding was rejected or marked done gets no message
+  for that threshold either.
+- **Work on a plan** (Claude Code, Grok) costs nothing extra and is never added to the spend. Claude
+  Code's session logs are valued at list price beside it (its cache writes at the 5-minute price,
+  so a little low), and once 30 days of a project's use are worth `CREDIT_WATCHDOG_PLAN_BUDGET` ($500)
+  one low finding names a cheaper model that makes the plan's limits last longer. No Telegram
+  message. 0: never.
+
+The cheaper models are the newest Claude of the same kind (Opus 4.8 to Opus 5.6), then the newest of
+the next kind down (Opus to Sonnet, Sonnet to Haiku), and for APEX's own calls the local model. One
+is named when it saves at least 5% and $0.10 a month. What it saves is an estimate for all of that
+model's work: try a few real requests first. For work on a plan it comes from the tokens used. A
+cost report gives no tokens, so there it comes from the input and output prices, and prompts read
+from the cache can save more or less. From Claude 4.6 or older to a newer model it counts 30% more
+tokens for the same text, as Anthropic says to.
+
+Anthropic's prices are in `src/ledger/prices.py`, with the day they were read. Change them there when
+they change or a model comes out: a model that isn't in it shows "no known price", never a guess.
+
+The Costs page shows it under Model budgets (`GET /api/costs/watchdog`), and `/costs` lists the
+projects past half of their budget. `CREDIT_WATCHDOG=false` stops the findings and messages and keeps
+the figures. By hand, saving and sending nothing:
+
+```sh
+.venv/bin/python -m src.ledger watchdog
+```
 
 ## Scheduled jobs
 
@@ -1481,14 +1674,15 @@ To see what it would make without writing anything, then to run it once:
     .venv/bin/python -m src.grok_review 12 --repo Lazerhal/voltforge   # a PR of another repo
 
 A second opinion from Grok Build on an open PR of a repo on Grok's list (below), run by hand or by
-the `grok-review` job. It takes a few minutes (a small PR about 4, at most 40). Grok gets the diff
+the `grok-review` job. It takes a few minutes (a small PR about 4, rarely over 25). Grok gets the diff
 (without the npm, yarn, pnpm, Poetry and uv lock files) and the whole of each changed file at the
 PR's latest commit, with line numbers: files over 60 KB, and files that don't fit beside the diff in
 300,000 characters, go as diff only, and the comment names them. It labels each point sure, likely
 or hunch; the comment lists sure and likely first and hunches under "To check". Then a second Grok
 call gets each point with the code it names (the lines it cites, and where each name in backticks
 is defined or used in the repo at that commit) and keeps or drops it; dropped points stay in the
-comment, folded, with the reason. If that call fails, nothing is dropped. The code comes from a
+comment, folded, with the reason. If that call fails or takes over 5 minutes, nothing is dropped and
+the comment says the points were not checked. The code comes from a
 copy of the repo in `~/.cache/apex/grok-review/<owner>/<name>.git` (made the first time with the
 `gh` login as git's credential helper, updated each run); if it can't be read, Grok gets the diff
 only and nothing is checked.
@@ -1561,7 +1755,12 @@ reads the PRs merged in the last 21 days by the owner or the worker, each once f
 
 One learning run goes at a time, the job's or a hand run's (a Postgres advisory lock).
 
-What it learns is only proposed. `/grok lessons` lists the proposed ones with their refs;
+What it learns is only proposed. Austin tells you within a minute of a run that proposed lessons:
+how many are new, how many wait, and to read them with `/grok lessons`. Between 22:00 and 7:00
+(`APEX_TIMEZONE`) that message makes no sound. If Telegram can't be reached it is tried again for
+some hours, or when Telegram asks for a pause, after that pause. An `austin.lessons_told` event
+records what was told, so a restart neither loses nor repeats it. The morning brief says how many
+wait for as long as any do. `/grok lessons` lists the proposed ones with their refs;
 `/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. Several go at once, at most
 100: `/grok ok L12 L14 L20`, a range `/grok ok L20-L25` (or `L20 to L25`), or both; commas work
 too. The reply says for each one whether it was approved or rejected now, already had that
@@ -1575,22 +1774,44 @@ proposed twice: Grok sees the repo's lessons when it learns. At most `GROK_LESSO
 
 ### Automatic Grok reviews
 
-The `grok-review` job (`src/grok_auto_review.py`) runs every 15 minutes in the API and reviews
-every PR that needs it, repo by repo, lowest number first: an open PR of a repo on Grok's list by
+The `grok-review` job (`src/grok_auto_review.py`) looks every 5 minutes in the API and starts a
+review of every PR that needs it, the longest waiting first: an open PR of a repo on Grok's list by
 the owner or the worker, not a draft, not from a fork, whose latest commit has no "Grok review of …"
-comment from the owner or the worker yet. A repo whose PRs can't be read does not stop the others;
-the job fails at the end and names it, so the supervisor reports it. New reviews start only in the
-first 8 minutes of a run, so it stays inside the job's 75-minute limit even if every step of the
-last review takes as long as it may; the rest wait for the next run. A commit is reviewed once it
-has been the latest for 10 minutes, so a quick run of pushes gets one review. A failed review is
-tried once more on a later run, and the PRs after it still get theirs; if it fails again, the job
-fails and the supervisor reports it.
+comment from the owner or the worker yet. A commit is reviewed once it has been the latest for 3
+minutes, so a quick run of pushes gets one review. With Grok free, a review starts 3 to 8 minutes
+after the push.
+
+The reviews run in the background, one at a time (`GROK_REVIEWS_AT_ONCE`, below), so new commits are
+noticed during a long one, and the next review starts as soon as one ends. The job itself is over in
+seconds: `lslocks -u -n -o PATH | grep pr-` lists the reviews under way, by hand or not, and says
+nothing when there are none. A PR never has two reviews at the same time: a hand run during an
+automatic review of the same PR says so and stops, and the job leaves a PR alone while a hand run has
+it. A review that takes more than an hour is stopped. A failed review is tried once more 15 minutes
+later, and the other PRs get theirs meanwhile; if it fails again, the PR gets no review until its next
+commit or a restart of the API, and the job fails for 25 minutes, so that the supervisor reports it. A
+repo whose PRs can't be read does not stop the others; the job fails and names it. A review that a
+restart of the API cuts off starts over after it.
 
 It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 100; 0
 turns it off too) caps the reviews a day across every repo, counted from model_runs since midnight
-in `APEX_TIMEZONE`, hand runs included: past the cap it waits for the next day, and hand runs still
-work. A value in `.env` wins over the default. Restart the API after a change. It needs the API's
-user to have the Grok and `gh` logins above.
+in `APEX_TIMEZONE`, hand runs and running reviews included: past the cap it waits for the next day,
+and hand runs still work. A value in `.env` wins over the default. Restart the API after a change. It
+needs the API's user to have the Grok and `gh` logins above.
+
+#### Two reviews at once
+
+`GROK_REVIEWS_AT_ONCE` (default 1, at most 4) is how many automatic reviews may run at the same time.
+They share one Grok login, which Grok renews every few hours. If two of them renewed it at the same
+moment and got in each other's way, Grok would be signed out and every review would fail until
+`grok login`. So try that on this PC first, while no review runs. This makes two Groks renew the login
+together, then asks a third time with what is left:
+
+    cd "$(mktemp -d)"
+    for n in 1 2; do GROK_AUTH_EARLY_INVALIDATION_SECS=21000 grok -p "Reply with the word ready" & done; wait
+    grok -p "Reply with the word ready"
+
+Three times "ready": put `GROK_REVIEWS_AT_ONCE=2` in `.env` and restart the API. Anything about signing
+in: leave it at 1, run `grok login`, then restart the API so that it tries again what failed meanwhile.
 
 Grok never reviews a PR it wrote itself ([the Grok lane](#the-grok-lane-a-trial)): not in this job
 and not by hand. It tells by the last line of the commits, `Assisted-by: Grok (Grok Build)`. If
