@@ -126,7 +126,7 @@ def database():
         subprocess.run(
             ["docker", "run", "-d", "--rm", "--name", CONTAINER,
              "-e", "POSTGRES_PASSWORD=test", "-e", "POSTGRES_DB=apex_test",
-             "-p", f"127.0.0.1:{CONTAINER_PORT}:5432", "postgres:16-alpine"],
+             "-p", f"127.0.0.1:{CONTAINER_PORT}:5432", "pgvector/pgvector:pg16"],
             check=True, capture_output=True, text=True,
         )
     try:

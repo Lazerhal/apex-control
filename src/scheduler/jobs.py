@@ -124,6 +124,11 @@ async def kill_scores() -> None:
     await run_job()
 
 
+async def semantic_index() -> str | None:
+    from src.semantic.index import run_job
+    return await run_job()
+
+
 async def idea_specs() -> None:
     from src.idea_build import draft_specs
     await draft_specs()
@@ -328,6 +333,17 @@ JOBS = (
         # Early, so that it is there for the day. Only APEX's own tables are read
         trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
         run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
+    JobSpec(
+        id="semantic-index", name="Semantic search index",
+        description="Indexes new and changed findings, notes, tasks and other items for semantic "
+                    "search, with a local model on the GPU. Stops while the GPU is held (/gpu). "
+                    "Does nothing until APEX's Postgres has pgvector; off when SEMANTIC_SEARCH is "
+                    "false.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # Only what changed. A first run is some hundred calls of about a second; one that is cut
+        # off keeps what it did
+        run=semantic_index, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
+        quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "

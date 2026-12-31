@@ -21,7 +21,7 @@ jobs:
         shard: [1, 2, 3, 4]
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16  # Postgres 16 with pgvector, for semantic search
         env:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: apex_test
