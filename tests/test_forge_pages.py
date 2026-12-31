@@ -107,6 +107,11 @@ def test_which_pages(tmp_path, changed, expected):
     assert choose(tmp_path, changed) == (expected, [])
 
 
+def test_a_page_that_lost_one_of_its_files_is_opened(tmp_path):
+    # Deleted without the import of it: exactly what breaks the page
+    assert choose(tmp_path, ["web/shop/cart.tsx"]) == (["/shop"], [])
+
+
 def test_a_page_that_was_taken_out_is_not_opened(tmp_path):
     left = {name: text for name, text in FILES.items() if not name.startswith("shop/")}
     assert choose(tmp_path, ["web/shop/page.tsx"], left) == ([], [])
@@ -412,6 +417,14 @@ async def test_a_site_that_did_not_build_needs_no_model(left):
     assert await forge_look.run(reader=reader()) == 1
     ((_, _, text),) = left.posts
     assert "No pictures were taken." in text and text.count("```") == 2 and "@" not in text
+
+
+async def test_two_runs_never_post_the_same(left):
+    folder = await left(SHOP)
+    with forge_look.alone(left.top) as free:
+        assert free and await forge_look.run(reader=reader()) == 0
+    assert folder.exists() and left.posts == []
+    assert await forge_look.run(reader=reader(FINE, FINE)) == 1  # and the lock is gone after
 
 
 async def test_a_hold_leaves_them_for_later(left):

@@ -145,7 +145,8 @@ def pages_for(site: Site, changed: list[str], used: dict[str, set[str]]) -> tupl
     there = [page for page in site.pages if used[page]]
     found = set()
     for name in names:
-        of = [page for page in there if name in used[page]]
+        # By its place too: a file that was deleted is in no list, and its page may still need it
+        of = [page for page in there if name in used[page] or name.startswith(tuple(site.pages[page]))]
         if 0 < len(of) <= MOST_PAGES:
             found.update(of)
         elif of or not name.startswith(tuple(own for owns in site.pages.values() for own in owns)):

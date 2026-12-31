@@ -100,12 +100,23 @@ def route(app, path: str):
                 None)
 
 
-async def test_the_answers_are_what_the_api_would_give(app, answers):
-    old = []
+def shape(answer):
+    """The names in it, whatever the values."""
+    if isinstance(answer, dict):
+        return {name: shape(value) for name, value in answer.items()}
+    return [shape(answer[0])] if isinstance(answer, list) and answer else None
+
+
+async def test_the_answers_are_what_the_api_would_give(app, answers, client, db):
+    old, first = [], None
     for path, answer in answers["answers"].items():
         found = route(app, path)
         assert found is not None, f"the API has no GET {path} any more"
-        if getattr(found, "response_model", None) is None:
+        if getattr(found, "response_model", None) is None:  # nothing says what it holds: ask it
+            first = first or await made_up(client, db)
+            res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
+            if shape(res.json()) != shape(answer):
+                old.append(f"{path}: has other names in it than the API gives")
             continue
         try:
             TypeAdapter(found.response_model).validate_python(answer)

@@ -12,6 +12,8 @@ The job runs every few minutes and does nothing while no pictures wait. By hand:
 """
 import argparse
 import asyncio
+import contextlib
+import fcntl
 import json
 import logging
 import re
@@ -157,12 +159,34 @@ async def said_of(one: Waiting, reader: vision.Reader | None) -> tuple[str, int]
     return comment(one, lines), broken
 
 
+@contextlib.contextmanager
+def alone(top: Path):
+    """True while no other run, the job's or one by hand, is at these pictures: two would post the same
+    comment. The lock goes with the process, however it ends."""
+    if not top.is_dir():
+        yield False
+        return
+    with (top / ".lock").open("w") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 async def run(dry_run: bool = False, reader: vision.Reader | None = None, most: int = MOST_PER_RUN) -> int:
     """Reads what waits and posts it, `most` requests at most, tried ones counted. Returns how many
-    were done."""
+    were done: none while another run is at it."""
+    top = Path(get_settings().forge_pictures_dir).expanduser()
+    with alone(top) as free:
+        return await _run(top, dry_run, reader, most) if free else 0
+
+
+async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
     from src.db.session import AsyncSessionLocal
     done, tried, errors = 0, 0, []
-    for one in waiting(Path(get_settings().forge_pictures_dir).expanduser()):
+    for one in waiting(top):
         if tried >= most:
             break
         async with AsyncSessionLocal() as db:
@@ -215,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     except LookError as e:
         print(e, file=sys.stderr)
         return 1
-    print(f"{done} done." if done else "Nothing done: no pictures wait, or the GPU is held (/gpu).")
+    print(f"{done} done." if done else "Nothing done: no pictures wait, the GPU is held "
+          "(/gpu), or the job is at them now.")
     return 0
 
 
