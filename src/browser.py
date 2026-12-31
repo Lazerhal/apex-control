@@ -170,6 +170,9 @@ def command(program: str, url: str, picture: Path, profile: Path, proxy: str) ->
             "--disable-extensions", "--disable-sync", "--disable-background-networking",
             # Without the second one, Chrome goes to localhost past the proxy
             f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>", "--disable-quic",
+            # WebRTC sends UDP past a proxy too. Which of the two counts depends on the Chrome
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-gpu",  # the card is for the models
             url]
 

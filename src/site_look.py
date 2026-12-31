@@ -77,7 +77,7 @@ class Seen:
 class Looked:
     drafts: list[Draft] = field(default_factory=list)
     fine: list[Page] = field(default_factory=list)
-    served: list[Page] = field(default_factory=list)  # the server gave the page, whatever it shows
+    served: list[Page] = field(default_factory=list)  # the server gave the page at the last look, whatever it shows
     errors: list[str] = field(default_factory=list)
     unsure: list[str] = field(default_factory=list)   # neither fine nor a finding, in words
     left: int = 0          # not looked at: no time, or the GPU was held
@@ -172,9 +172,9 @@ def draft(page: Page, first: Seen, last: Seen) -> Draft:
         before = first.problems[0]
         return Draft(
             **common, severity="high", title=clean(f"{address} {problem}", 200),
-            rationale="Oracle opened the page twice. " + (
-                f"Both times it {problem}." if before == problem
-                else f"The first time it {before}, the second time it {problem}."),
+            rationale="Oracle opened the page more than once. " + (
+                f"Each time it {problem}." if before == problem
+                else f"First it {before}, then it {problem}."),
             signals=[f"The page {problem}"], suggested_action=f"Open {page.url} and fix it.",
             expected_benefit="Visitors get the page")
     return Draft(
@@ -202,10 +202,12 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
     started = clock()
 
     async def once(page: Page) -> Seen:
+        if page in out.served:
+            out.served.remove(page)  # only the last look counts
         said = await answer(client, page.url)
         if said.problems:
             return said
-        if page not in out.served:
+        if not said.walled:
             out.served.append(page)
         problems = await reader.problems(await take(program, page.url))
         return Seen(tuple(problems), PICTURE, said.walled)
@@ -236,8 +238,6 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
         except (browser.BrowserError, vision.VisionError) as e:
             failed.setdefault(str(e), []).append(page.key)
             continue
-        if last.where == SERVER and page in out.served:
-            out.served.remove(page)  # it was, before the looks that count
         if not last.problems and last.walled:
             # Not fine either: that wall may be all there was to see, so an open finding stays
             out.unsure.append(f"{page.key} {page.url}: the site turns programs away; nothing looks "

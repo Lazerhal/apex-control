@@ -44,7 +44,7 @@ QUIET_RATIONALE = {
     # src/scribe/freshness.py
     "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
     # src/site_look.py
-    "oracle": "The page looked fine at the last look, or Oracle no longer looks at it. Before: ",
+    "oracle": "No longer seen at the last look, or Oracle no longer looks at the page. Before: ",
 }
 # The module a source's findings come from, when it isn't sentinel
 MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle"}
