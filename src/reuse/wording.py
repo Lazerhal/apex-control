@@ -22,7 +22,14 @@ MAX_CHARS = 320
 SECONDS = 10 * 60               # no other suggestion is worded after this, or the job runs out of time
 GPU_WAIT = 60                   # seconds for its turn: the plain facts do without it
 ITS_WORDS = "(The local model's words.)"
-NUMBER_WORDS = re.compile(r"\b(?:two|three|four|five|six|seven|eight|nine|ten|dozens?|twice|half)\b", re.I)
+# Not "one", which is as often "the one in APX"
+NUMBER_WORDS = re.compile(
+    r"\b(?:zero|two|three|four|five|six|seven|eight|nine|tens?|eleven|twelve|(?:thir|four|fif|six|seven|eigh"
+    r"|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|hundreds?|thousands?|dozens?|twice|half)\b", re.I)
+# What may be a project's key, such as DCL: longer ones are names to problems_in already
+SHORT_CAPITALS = re.compile(r"\b[A-Z][A-Z0-9]{1,3}\b")
+ORDINARY = frozenset("AI API APIS APP CI CLI CSS CSV DB HTML HTTP ID IDS IP JS JSON JWT LLM MCP OK OS PC PDF PR "
+                     "PRS QA SDK SEO SMS SQL SSO TS UI URL URLS UX".split())
 
 SYSTEM = """You tell the owner of several software projects why something one project already has would \
 help another of the projects. You get the facts.
@@ -51,30 +58,36 @@ class Writer:
         self.until = self.until or time.monotonic() + SECONDS
         if self.down or time.monotonic() > self.until:
             return None
-        said = candidate.text(facts)
-        material = [said.title, said.why, *said.evidence]
-        if candidate.asset is not None:
-            material.append(f"What it is: {candidate.asset.description}")
         try:
-            answer = await self.model.complete(SYSTEM, fenced("\n".join(material), "FACTS"), task_type=TASK,
-                                               sensitive=True, project_id=candidate.target_id)
+            answer = await self.model.complete(
+                SYSTEM, fenced("\n".join(_material(candidate, facts)), "FACTS"), task_type=TASK,
+                sensitive=True, project_id=candidate.target_id)
         except llm.ProviderError as e:
             logger.info("Reuse suggestions keep their plain words: %s", e)
             self.down = True
             return None
         sentence = " ".join(answer.replace("**", "").replace("`", "").split())
-        if wrong := self.wrong_with(sentence, material, candidate, facts):
+        if wrong := wrong_with(sentence, candidate, facts):
             logger.info("The local model's words for a reuse suggestion were left out: %s", wrong)
             return None
         return f"{sentence} {ITS_WORDS}"
 
-    @staticmethod
-    def wrong_with(sentence: str, material: list[str], candidate: Candidate, facts: Facts) -> list[str]:
-        known = Known.of(*material)
-        wrong = problems_in(sentence, MAX_CHARS, known)
-        wrong += [f"not in the facts: {word}" for word in NUMBER_WORDS.findall(sentence) if not known.has(word)]
-        for project in facts.projects.values():
-            if project.id not in (candidate.source_id, candidate.target_id) and re.search(
-                    rf"(?<!\w){re.escape(name_of(project))}(?!\w)", sentence):
-                wrong.append(f"{name_of(project)} has nothing to do with it")
-        return wrong
+
+def _material(candidate: Candidate, facts: Facts) -> list[str]:
+    said = candidate.text(facts)
+    return [said.title, said.why, *said.evidence,
+            *([f"What it is: {candidate.asset.description}"] if candidate.asset is not None else [])]
+
+
+def wrong_with(words: str, candidate: Candidate, facts: Facts) -> list[str]:
+    """What the model's words have that isn't in the facts as they are now."""
+    sentence, known = words.removesuffix(f" {ITS_WORDS}"), Known.of(*_material(candidate, facts))
+    wrong = problems_in(sentence, MAX_CHARS, known)
+    wrong += [f"not in the facts: {word}" for word in (
+        *NUMBER_WORDS.findall(sentence), *(w for w in SHORT_CAPITALS.findall(sentence) if w not in ORDINARY))
+        if not known.has(word)]
+    for project in facts.projects.values():
+        if project.id not in (candidate.source_id, candidate.target_id) and re.search(
+                rf"(?<!\w){re.escape(name_of(project))}(?!\w)", sentence):
+            wrong.append(f"{name_of(project)} has nothing to do with it")
+    return wrong

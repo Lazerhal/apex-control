@@ -152,6 +152,11 @@ async def test_a_clean_version_goes_before_the_entrys_own_with_problems(client, 
     await issue(db, apx, "Login fails after an hour")
     assert await titles() == ["GGD could use APX's Sign-in and sessions"]  # no other has one
     await project(client, db, "DCL", has=["auth"])
+    assert sorted(await titles()) == [  # and the entry's own project hears of it too
+        "DCL's Sign-in and sessions may be better than APX's", "GGD could use DCL's Sign-in and sessions"]
+    # But its own entry isn't something it lacks, when the check finds none there
+    memory = Memory(commit="a" * 40, day="2026-12-30", found={})
+    await db.execute("update projects set metadata = $1 where id = $2", json.dumps({"reuse": memory.stored()}), apx)
     assert await titles() == ["GGD could use DCL's Sign-in and sessions"]
     # Also for one with problems in its own
     await db.execute("delete from tasks")
@@ -471,6 +476,57 @@ async def test_what_changed_while_it_ran_gets_no_suggestion(client, db, two, cha
     assert await shown(client) == []
 
 
+async def test_what_another_run_made_meanwhile_counts_and_stays(client, db, two, monkeypatch):
+    apx, _ = two
+    monkeypatch.setattr(suggest, "MAX_OPEN", 1)
+    dcl = await project(client, db, "DCL")
+
+    class Slow:
+        async def sentence(self, candidate, facts):
+            # The other run finds something for DCL, while GGD's is still being worded
+            await db.execute("update tasks set project_id = $1", dcl)
+            await suggest.suggest(save=True, now=NOW)
+            await task(db, facts.needs[0].project_id, "Add a login page")
+            return None
+    result = await suggest.suggest(save=True, writer=Slow(), now=NOW)
+    (made,) = await shown(client)
+    assert made["project"]["key"] == "DCL" and result.choice.over == [] and len(result.choice.waiting) == 1
+
+
+async def test_one_whose_reason_came_back_while_it_ran_stays(client, db, two):
+    await titles(save=True)
+    dcl = await project(client, db, "DCL")
+    await db.execute("update tasks set status = 'done'")
+    await task(db, dcl, "Sign in with Google")
+
+    class Slow:
+        async def sentence(self, candidate, facts):
+            await db.execute("update tasks set status = 'open'")
+            return None
+    await suggest.suggest(save=True, writer=Slow(), now=NOW)
+    assert {f["project"]["key"] for f in await shown(client)} == {"GGD", "DCL"}
+
+
+async def test_a_size_is_of_what_was_measured(client, db, two, monkeypatch):
+    apx, _ = two
+    await project(client, db, "DCL", has=["auth"])
+
+    async def measured(found, facts):
+        sizes = {"APX": Size(1, 100, "Python"), "DCL": None}
+        return [replace(c, size=sizes[facts.projects[c.source_id].key]) for c in found]
+    monkeypatch.setattr(suggest, "measured", measured)
+
+    class Slow:
+        async def sentence(self, candidate, facts):
+            if facts.projects[candidate.source_id].key == "APX":
+                await issue(db, apx, "Login fails after an hour")
+            return None
+    await suggest.suggest(save=True, writer=Slow(), now=NOW)
+    (made,) = await shown(client)
+    assert made["title"] == "GGD could use DCL's Sign-in and sessions"
+    assert made["estimated_effort"] is None and not any("100 lines" in s for s in made["supporting_signals"])
+
+
 async def test_the_models_words_go_with_the_items_they_were_about(client, db, two):
     """Also when the plain facts read the same: one item closed, and another one came."""
     _, ggd = two
@@ -481,7 +537,7 @@ async def test_the_models_words_go_with_the_items_they_were_about(client, db, tw
 
         async def sentence(self, candidate, facts):
             self.asked += 1
-            return f"Look {self.asked}. {ITS_WORDS}"
+            return f"Look{'!' * self.asked} {ITS_WORDS}"
     writer = Says()
     for change, look in ((None, 1), (None, 1), ("update tasks set status = 'done' where id = $1", 2)):
         if change:
@@ -489,7 +545,7 @@ async def test_the_models_words_go_with_the_items_they_were_about(client, db, tw
             await task(db, ggd, "Ask for 2FA", priority="medium")
         await suggest.suggest(save=True, writer=writer, now=NOW)
         (made,) = await shown(client)
-        assert made["rationale"].startswith(f"Look {look}. ")
+        assert made["rationale"].startswith(f"Look{'!' * look} ")
         assert '2 open items are about it, such as "Add a login page"' in made["rationale"]
 
 
@@ -648,10 +704,22 @@ async def test_the_model_says_why_above_the_facts(client, db, two):
     assert "Add a login screen" in (text := (await shown(client))[0]["rationale"]) and ITS_WORDS not in text
 
 
+async def test_the_models_words_go_when_what_they_name_has_moved(client, db, two):
+    writer = Writer(Model(f"See src/auth.py in APX. {GOOD}", GOOD))
+    for path, words in (("src/auth.py", "See src/auth.py"), ("src/auth.py", "See src/auth.py"),
+                        ("src/sign_in.py", GOOD)):
+        await db.execute("update reusable_assets set repo_path = $1", path)
+        await suggest.suggest(save=True, writer=writer, now=NOW)
+        (made,) = await shown(client)
+        assert made["rationale"].startswith(words)
+
+
 @pytest.mark.parametrize("answer", [
     "GGD can copy login_required() from APX.",          # a name that isn't in the facts
     "APX has it, and 14 pages of GGD need it.",
     "Three pages of GGD need it.",
+    "Eleven pages of GGD need it.",
+    "XYZ signs people in already, so GGD can too.",     # no project at all
     "See https://example.com for how APX does it.",
     "DCL could use it too, just like GGD.",             # another project
     "x" * 400,

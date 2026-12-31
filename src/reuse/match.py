@@ -359,13 +359,12 @@ IMPLIED = {"logging": _keeps_accounts_or_money, "analytics": _has_visitors}
 
 def _source(facts: Facts, asset: ReusableAsset, target: Project, matched) -> tuple[Project, str] | None:
     """Whose version to go by, and where it is: the entry's own, or the best one the check found when
-    that one is gone or has open problems and another has none."""
+    that one is gone, is the target's own, or has open problems and another has none."""
     def troubled(project: Project) -> bool:
         return any(m.need.problem for m in matched.get((asset.id, project.id), ()))
     named, source = None, facts.projects.get(asset.source_project_id)
-    if source is not None and source.id == target.id:
-        return None  # the good one is its own
-    if source is not None and (inside(asset.repo_path) or WEB.match(asset.repo_path or "")) \
+    if source is not None and source.id != target.id \
+            and (inside(asset.repo_path) or WEB.match(asset.repo_path or "")) \
             and facts.memories[source.id].missing.get(str(asset.id)) != asset.repo_path:
         named = source, asset.repo_path
         if not troubled(source):
@@ -405,6 +404,8 @@ def _of_entry(facts: Facts, asset: ReusableAsset, target: Project, matched) -> C
                 m.need.problem for m in matched.get((asset.id, source.id), ())):
             return None
         return made("worse", weigh(problems), problems)
+    if asset.source_project_id == target.id:
+        return None  # it has one, though the check doesn't know it for one
     if weigh(items) >= LACKS_AT:
         return made("lacks", 1 + weigh(items), items)
     if (implied := IMPLIED.get(pattern.slug)) and (because := implied(target, memory)):

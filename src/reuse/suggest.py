@@ -28,7 +28,7 @@ import logging
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,11 +47,11 @@ from src.findings_ingest.store import save as save_findings
 from src.llm import EMBEDDING_MODELS
 from src.reuse.check import inside, memory_of, own_file
 from src.reuse.match import (
-    ALSO_READ, FIX_CLOSE, IN_MEANING, Candidate, Closeness, Facts, Need, Said, Size, Solved,
-    candidates, entry_ref, fix_ref, name_of,
+    ALSO_READ, FIX_CLOSE, IN_MEANING, Candidate, Closeness, Facts, Need, Size, Solved, candidates,
+    entry_ref, fix_ref, name_of,
 )
 from src.reuse.patterns import BY_ID
-from src.reuse.wording import Writer
+from src.reuse.wording import Writer, wrong_with
 from src.scribe.context_pack import CODE, GENERATED, Blob, PackRefused, head, tree, under
 from src.scribe.diff_summary import summaries
 from src.scribe.handoff import GitFailed, one_line
@@ -316,8 +316,9 @@ def _withdrawn(finding: Recommendation) -> bool:
         and _mark(finding.reviewed_at) in (finding.supporting_signals or [])
 
 
-def choose(found: list[Candidate], findings: list[Recommendation]) -> Choice:
-    """found: every candidate, the best first. findings: the suggestions made so far, the newest first."""
+def choose(found: list[Candidate], findings: list[Recommendation], only: Container | None = None) -> Choice:
+    """found: every candidate, the best first. findings: the suggestions made so far, the newest first.
+    only: the project and ref of those that may be suggested now, if not all."""
     choice, by_ref = Choice(), {}
     for finding in findings:
         if (ref := ref_of(finding.supporting_signals)) and ref.startswith(FAMILY):
@@ -345,7 +346,8 @@ def choose(found: list[Candidate], findings: list[Recommendation]) -> Choice:
             choice.answered.append(candidate)
             used |= candidate.need_keys  # the same need isn't brought up again with something else
     for candidate, finding in new:
-        if candidate.need_keys and candidate.need_keys <= used:
+        if candidate.need_keys and candidate.need_keys <= used \
+                or only is not None and (candidate.target_id, candidate.ref) not in only:
             continue
         if waiting.total() >= MAX_OPEN or waiting[candidate.target_id] >= MAX_EACH:
             choice.waiting.append(candidate)
@@ -378,13 +380,31 @@ def draft_of(candidate: Candidate, facts: Facts, words: str | None = None) -> Dr
         suggested_action=said.action, expected_benefit=said.benefit, estimated_effort=candidate.effort)
 
 
-def words_kept(finding: Recommendation | None, said: Said) -> str | None:
-    """The model's words on a finding, while it says the same of the same open items: they may name one."""
+def words_kept(finding: Recommendation | None, candidate: Candidate, facts: Facts) -> str | None:
+    """The model's words on a finding, while its reason and the open items it goes by are the same and
+    every name and number in them is still in the facts."""
+    said = candidate.text(facts)
     if finding is None or not set(said.items) <= {s for s in finding.supporting_signals or []
                                                   if isinstance(s, str)}:
         return None
     text, plain = finding.rationale, f"\n\n{said.why}"
-    return text.removesuffix(plain) if text.endswith(plain) else None
+    if not text.endswith(plain) or wrong_with(words := text.removesuffix(plain), candidate, facts):
+        return None
+    return words
+
+
+async def _again(facts: Facts, asked: dict[tuple, Candidate]) -> list[Candidate]:
+    """Every candidate once more, from facts that were read again. What was measured is only of the
+    same thing in the same project."""
+    found = []
+    for candidate in candidates(facts):
+        if was := asked.get((candidate.target_id, candidate.ref)):
+            if (was.source_id, was.path, was.solved) == (candidate.source_id, candidate.path, candidate.solved):
+                candidate = replace(candidate, size=was.size, target_language=was.target_language)
+            else:
+                (candidate,) = await measured([candidate], facts)
+        found.append(candidate)
+    return found
 
 
 def _end(finding: Recommendation, now: datetime) -> None:
@@ -427,35 +447,35 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
     # The model may take minutes, so it is asked before anything is locked
     by_ref = {(f.project_id, ref_of(f.supporting_signals)): f for f in reversed(before)}
     words, asked = {}, {(c.target_id, c.ref): c for c in choice.chosen}
-    for candidate in choice.chosen:
+    for key, candidate in asked.items():
         said = candidate.text(facts)
-        text = words_kept(by_ref.get((candidate.target_id, FAMILY + candidate.ref)), said) or (
+        finding = by_ref.get((candidate.target_id, FAMILY + candidate.ref))
+        text = words_kept(finding, candidate, facts) or (
             await writer.sentence(candidate, facts) if writer else None)
-        if text:
-            words[candidate.target_id, candidate.ref] = text, said
+        words[key] = text, said.why, said.items
     async with session_factory() as db:
         # Once more, held until they are saved: Hunter may have answered one meanwhile, or closed what
         # it was about, or the project may have it now. What only came up since waits for the next run
         await take_turns(db)
-        facts = await gather(db, now)
-        remember(facts, before)
-        was_open = {f.id for f in before if f.status not in CLOSED}
-        found = [replace(c, size=was.size, target_language=was.target_language)
-                 for c in candidates(facts) if (was := asked.get((c.target_id, c.ref)))]
-        findings = [f for f in await _suggestions(db, hold=True)
-                    if f.status in CLOSED or f.id in was_open
-                    or (f.project_id, (ref_of(f.supporting_signals) or "").removeprefix(FAMILY)) in asked]
-        choice = replace(choose(found, findings), waiting=choice.waiting, answered=choice.answered)
+        facts, findings = await gather(db, now), await _suggestions(db, hold=True)
+        remember(facts, findings)
+        kept_back = choice.waiting
+        choice = choose(await _again(facts, asked), findings, only=asked)
+        choice.waiting += kept_back
         for finding in choice.over:
             _end(finding, now)
         for finding in choice.returned:
             finding.status, finding.reviewed_at, finding.generated_at = "new", None, now
+        by_ref = {(f.project_id, ref_of(f.supporting_signals)): f for f in reversed(findings)}
         drafts, worded = [], 0
         for candidate in choice.chosen:
-            text, was = words.get((candidate.target_id, candidate.ref), (None, None))
-            said = candidate.text(facts)
-            if text and (said.why, said.items) != (was.why, was.items):
-                text = None  # they are about what it was then
+            if (key := (candidate.target_id, candidate.ref)) not in asked:
+                continue  # another run made it meanwhile, or its reason came back: it stays as it is
+            (text, *about), said = words[key], candidate.text(facts)
+            finding = by_ref.get((candidate.target_id, FAMILY + candidate.ref))
+            if not text or about != [said.why, said.items] or wrong_with(text, candidate, facts):
+                # None, or about what was there then: those that another run saved may do
+                text = words_kept(finding, candidate, facts)
             drafts.append(draft_of(candidate, facts, text))
             worded += text is not None
         counts = await save_findings(db, drafts, now, made_by=JOB)
