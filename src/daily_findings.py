@@ -41,7 +41,7 @@ from src import llm
 from src.api.schemas import FINDING_CLOSED_STATUSES, TaskBoardProject
 from src.config import get_settings
 from src.daily_rules import (
-    COSTS, FRICTION, GA4, GITHUB, HOSTS, INCOME, REGISTRY, RENEWS_WITHIN, RULES, SEARCH, SEVERITIES,
+    COSTS, FRICTION, GA4, GITHUB, HOSTS, INCOME, OTHER, REGISTRY, RENEWS_WITHIN, RULES, SEARCH, SEVERITIES,
     SOURCE, TASKS, WORKED_ON, Candidate, Code, Evidence, Facts, Host, Money, Renewal, Search, Trouble,
     Visits, Waiting, count, look, points, settled,
 )
@@ -142,6 +142,7 @@ class ShownPick(Pick):
 
 
 class ShownList(DailyList):
+    on: bool  # DAILY_FINDINGS
     id: uuid.UUID
     written_at: datetime
     picks: list[ShownPick]
@@ -253,7 +254,9 @@ def decimal(value: str | None) -> float:
 async def read_services(db: AsyncSession, loaded: Loaded) -> None:
     """The hosts, GA4 and Search Console, as Sentinel's service ingestors last read them."""
     from src.api.routers.integrations import feed_from_row
+    from src.service_ingest import railway, render
     from src.service_ingest.run import targets
+    failed_deploys = railway.FAILED | render.FAILED
     ids = {project.key: pid for pid, project in loaded.projects.items()}
     names = {**HOST_SOURCES, "ga4": GA4, "search_console": SEARCH}
     waiting = {(ids[t.project_key], t.source, t.target) for t in targets()
@@ -275,7 +278,9 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
                 users, change = (0, None) if feed.status == "no visits" else figure(values.get("Users"))
                 facts.visits.append(Visits(feed.ok_at, users, change, values.get("Visits from")))
             elif row.source == "search_console":
-                if feed.status != "no data":  # read well: Google just didn't show the site to anybody
+                if feed.status == "no data":
+                    facts.nobody_on_google = True
+                else:
                     facts.search.append(Search(
                         feed.ok_at, safe(row.name or row.target, 60), safe(feed.status, 40),
                         *figure(values.get("Clicks")), *figure(values.get("Impressions")),
@@ -284,7 +289,9 @@ async def read_services(db: AsyncSession, loaded: Loaded) -> None:
                         top_query=safe((values.get("Top queries") or "").split(", ")[0], 60) or None))
             else:
                 facts.hosts.append(Host(name, safe(feed.name or row.target, 60), safe(feed.status, 40),
-                                        feed.health, feed.ok_at, feed.url))
+                                        feed.health, feed.ok_at, feed.url,
+                                        # "warn" is also a failed deploy with an older one running
+                                        deploying=feed.health == "warn" and feed.status not in failed_deploys))
         except ValueError:  # what is stored isn't as the ingestor writes it
             loaded.skip(name, "what was read is not in the shape expected", pid)
             continue
@@ -343,12 +350,16 @@ def _renewals(loaded: Loaded, register, amount) -> None:
     """The vendors that are paid again soon and that only projects nobody works on use."""
     idle = (*DECIDED, ProjectStage.paused.value)
     apex = next((pid for pid, f in loaded.facts.items() if f.key == "APX"), None)
-    uses = {row.vendor.id: [p for dependency, p in row.uses if dependency.status == "in-use"]
-            for row in register.vendors}
+    uses, planned = {}, set()
+    for row in register.vendors:
+        uses[row.vendor.id] = [p for dependency, p in row.uses if dependency.status == "in-use"]
+        if any(p.stage not in idle for dependency, p in row.uses if dependency.status != "in-use"):
+            planned.add(row.vendor.id)  # a project that is worked on is about to need it
     for due in register.renewals:
         vendor, projects = due.vendor, uses.get(due.vendor.id, [])
         price = amount(vendor.amount_usd)
-        if not (0 <= due.days <= RENEWS_WITHIN and projects and price and vendor.status == "active"
+        if not (0 <= due.days <= RENEWS_WITHIN and projects and price and vendor.id not in planned
+                and vendor.status == "active"
                 and vendor.billing in ("fixed-monthly", "fixed-annual")
                 and all(p.stage in idle for p in projects)):
             continue
@@ -439,7 +450,7 @@ async def read_others(db: AsyncSession, loaded: Loaded) -> None:
 
 READERS: tuple[tuple[str, Reader], ...] = (
     (GITHUB, read_github), (HOSTS, read_services), (COSTS, read_money), (TASKS, read_tasks),
-    (FRICTION, read_friction), (REGISTRY, read_registry), ("Other findings", read_others))
+    (FRICTION, read_friction), (REGISTRY, read_registry), (OTHER, read_others))
 # What a reader reads, when that is more than its name says: all of it is unread when it fails
 ALSO = {HOSTS: (HOSTS, GA4, SEARCH), COSTS: (COSTS, INCOME)}
 
@@ -593,7 +604,8 @@ async def name_similar(loaded: Loaded, chosen: list[tuple[Candidate, str]], embe
                         status = await db.scalar(select(func.coalesce(KnownIssue.fix_status, "open"))
                                                  .where(KnownIssue.id == hit.item_id))
                     if status is not None and status not in ("done", "cancelled", "resolved", "wont-fix"):
-                        candidate.evidence.append(Evidence(SIMILAR, (
+                        # Second, so that it shows where only the first few lines do
+                        candidate.evidence.insert(1, Evidence(SIMILAR, (
                             f"maybe the same as the open {'task' if hit.kind == 'task' else 'known issue'} "
                             f'"{safe(hit.title, 120)}" (likeness {hit.score:.2f})')))
                         break
@@ -891,7 +903,7 @@ async def newest(db: AsyncSession) -> ShownList | None:
     picks = [ShownPick(**p.model_dump(), status=status[p.finding_id]) for p in daily.picks
              if p.finding_id in status]
     return ShownList(**{**daily.model_dump(), "picks": picks, "open": []}, id=event.id, written_at=event.created_at,
-                     message=message(daily, picks), brief=brief(daily, picks))
+                     on=get_settings().daily_findings, message=message(daily, picks), brief=brief(daily, picks))
 
 
 # ── By hand ───────────────────────────────────────────────────────

@@ -42,6 +42,7 @@ WORKED_ON = ("active-development", "live")
 GITHUB, HOSTS, GA4, SEARCH, COSTS, INCOME, TASKS, FRICTION, REGISTRY = (
     "GitHub", "Hosting", "GA4", "Search Console", "Costs", "Income", "Tasks", "Friction log",
     "Reuse registry")
+OTHER = "Other findings"  # those that other modules made
 
 
 # ── What the rules go by ──────────────────────────────────────────
@@ -78,6 +79,7 @@ class Host:
     health: str
     at: datetime
     url: str | None = None
+    deploying: bool = False  # nothing runs yet, but it is on its way
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,7 @@ class Facts:
     hosts: list[Host] = field(default_factory=list)
     visits: list[Visits] = field(default_factory=list)
     search: list[Search] = field(default_factory=list)
+    nobody_on_google: bool = False  # Search Console was read, and Google showed the site to nobody
     money: Money | None = None
     renewals: list[Renewal] = field(default_factory=list)
     tasks: list[Waiting] = field(default_factory=list)  # the most urgent first, then the oldest
@@ -307,12 +310,16 @@ def _worst(items, change: str, now: str, least: int):
     return min(fell, key=lambda i: getattr(i, change), default=None)
 
 
+def _fewer_clicks(f: Facts) -> Search | None:
+    return _worst(f.search, "clicks_change", "clicks", CLICKS_BEFORE)
+
+
 def _from_google(f: Facts) -> str:
     """How Google's part in a fall of the visitors ends the sentence, when it didn't fall enough to be the
     finding itself."""
     changes = [s.clicks_change for s in f.search]
-    if not changes or None in changes or SEARCH in f.unread:
-        return "."  # not known, so not said
+    if not changes or None in changes or SEARCH in f.unread or min(changes) <= FALL:
+        return "."  # not known, or a big fall of a few clicks, so not said
     if min(changes) >= STEADY:
         return ", and Google's search didn't send fewer: they are missing from somewhere else."
     return f", and Google's search sent fewer too, though not by as much ({min(changes):+d}%)."
@@ -321,10 +328,9 @@ def _from_google(f: Facts) -> str:
 def traffic(f: Facts) -> list[Candidate]:
     if not f.for_visitors:
         return []
-    v = _worst(f.visits, "change", "users", VISITORS_BEFORE)
-    if ("plausible", "visitors") in f.said:
-        v = None  # Plausible's own finding says so
-    s = _worst(f.search, "clicks_change", "clicks", CLICKS_BEFORE)
+    v, s = _worst(f.visits, "change", "users", VISITORS_BEFORE), _fewer_clicks(f)
+    if ("plausible", "visitors") in f.said or OTHER in f.unread:
+        v = None  # Plausible's own finding says so, or may
     if v is None and s is None:
         return []
     title = (f"Visitors down {-v.change}%, to {v.users:,} in 7 days" if v else
@@ -359,7 +365,7 @@ def search(f: Facts) -> list[Candidate]:
     if not f.for_visitors:
         return []
     for s in sorted(f.search, key=lambda s: -s.views):
-        if s.views < VIEWS_ENOUGH or (s.clicks_change or 0) <= FALL:  # a fall comes first: traffic()
+        if s.views < VIEWS_ENOUGH or s is _fewer_clicks(f):  # a fall comes first: traffic()
             continue
         query = f' for "{s.top_query}"' if s.top_query else ""
         if s.position <= FIRST_PAGE and s.rate < LOW_CLICK_RATE:
@@ -420,11 +426,11 @@ def tasks(f: Facts) -> list[Candidate]:
     if not late or f.code is None or not f.code.commits_7d:
         return []
     first = late[0]
-    more = f" {count(len(late) - 1, 'more urgent task is', 'more urgent tasks are')} open as long." if len(late) > 1 else ""
+    more = f" {count(len(late) - 1, 'more urgent task has', 'more urgent tasks have')} been open too long." if len(late) > 1 else ""
     return [Candidate(
         "tasks", TASK_KINDS.get(first.type, "ux-improvement"),
         "medium" if first.priority == "critical" else "low",
-        f"A {first.priority} task is open for {first.days} days: {first.title}",
+        f"A {first.priority} task has been open for {first.days} days: {first.title}",
         f"Work goes on in this project, but not on this.{more}",
         "Do it next, or lower its priority if it isn't that urgent any more.",
         [*(Evidence(TASKS, f"{t.priority}, open for {t.days} days: {t.title}") for t in late[:3]),
@@ -493,7 +499,7 @@ RULES = {
     "down": Rule(down, (HOSTS,), stands=(1, 7)),
     "ci": Rule(ci, (GITHUB,), stands=(1, 7)),
     "tag": Rule(tag, (GA4, SEARCH), stands=(2, 30)),
-    "traffic": Rule(traffic, (GA4, SEARCH)),
+    "traffic": Rule(traffic, (GA4, SEARCH, OTHER)),
     "search": Rule(search, (SEARCH,), stands=(30, 90)),
     "earns": Rule(earns, (GA4, COSTS, INCOME), stands=(60, 180)),
     "renewal": Rule(renewal, (COSTS,), stages=None, stands=(30, 330)),
@@ -517,13 +523,16 @@ def look(f: Facts) -> list[Candidate]:
 
 
 def _unsure(f: Facts) -> set[str]:
-    """The rules that found nothing but can't say that it is over: checks still running, a host that is
-    just being deployed."""
+    """The rules that can't say that what they found before is over: checks still run, a host is just
+    being deployed, or nobody is counted at all any more, which is no recovery."""
     unsure = set()
     if f.code and f.code.ci not in ("success", "failure", "none") and not f.code.said_elsewhere:
         unsure.add("ci")
-    if any(h.health not in ("good", "bad") for h in f.hosts):
+    if any(h.deploying for h in f.hosts):
         unsure.add("down")
+    if any(not v.users for v in f.visits) or any((s.clicks_change or 0) <= -100 for s in f.search) \
+            or (f.nobody_on_google and not f.visits):
+        unsure.add("traffic")
     return unsure
 
 

@@ -107,7 +107,9 @@ def test_visitors_and_clicks_that_fell_are_one_finding():
 def test_what_google_sent_is_only_said_as_it_is():
     why = found(visits=[Visits(AT, 680, -32)], search=[replace(SITE, clicks=497, clicks_change=-29)])["traffic"].why
     assert "sent fewer too, though not by as much (-29%)" in why
-    for unknown in ({"search": [replace(SITE, clicks_change=None)]}, {"search": [SITE], "unread": frozenset({"Search Console"})}):
+    # A big fall, but of a few clicks: no "not by as much"
+    few = replace(SITE, clicks=5, clicks_change=-60)
+    for unknown in ({"search": [few]}, {"search": [replace(SITE, clicks_change=None)]}, {"search": [SITE], "unread": frozenset({"Search Console"})}):
         assert found(visits=[Visits(AT, 60, -40)], **unknown)["traffic"].why == (
             "Fewer people came than the week before.")
 
@@ -127,6 +129,9 @@ def test_seen_in_google_but_not_clicked():
     near = found(search=[replace(SITE, position=13.2, rate=0.4)])["search"]
     assert near.severity == "low" and "Almost on Google's first page" in near.title
     assert found(search=[replace(SITE, position=35.0, rate=0.1)]) == {}
+    # A fall from 10 clicks to 6 is no finding of its own, so it hides nothing
+    assert "search" in found(search=[replace(SITE, clicks=6, clicks_change=-40, rate=0.6)])
+    assert "search" not in found(search=[replace(SITE, clicks=15, clicks_change=-40, rate=1.5)])
     assert found(search=[replace(SITE, views=299, rate=0.1)]) == {}
 
 
@@ -145,9 +150,9 @@ def test_an_urgent_task_waits_only_while_other_work_goes_on():
             Waiting("2a2b3c4d", "Back up", "high", "infrastructure", 30),
             Waiting("3a2b3c4d", "Later", "high", "feature", 20)]
     one = found(tasks=late, code=CODE)["tasks"]
-    assert one.title == "A critical task is open for 9 days: Fix the login"
+    assert one.title == "A critical task has been open for 9 days: Fix the login"
     assert (one.severity, one.type, one.subject) == ("medium", "bug-fix", "1a2b3c4d")
-    assert "1 more urgent task is open as long" in one.why
+    assert "1 more urgent task has been open too long" in one.why
     assert found(tasks=late, code=replace(CODE, commits_7d=0)) == {}
     assert found(tasks=late) == {} and found(tasks=late[2:], code=CODE) == {}
 
@@ -194,9 +199,17 @@ def test_checks_that_still_run_settle_nothing(ci, over):
     assert ("daily ci " in settled(facts(code=replace(CODE, ci=ci)))) is over
 
 
-@pytest.mark.parametrize("health, over", [("good", True), ("warn", False), ("unknown", False)])
-def test_a_host_that_is_being_deployed_settles_nothing(health, over):
-    assert ("daily down " in settled(facts(hosts=[Host("Render", "web", "x", health, AT)]))) is over
+def test_a_host_that_is_being_deployed_settles_nothing():
+    host = Host("Render", "web", "build_failed", "warn", AT)  # an older deploy still serves
+    assert "daily down " in settled(facts(hosts=[host, Host("Render", "job", "no deploys", "unknown", AT)]))
+    assert "daily down " not in settled(facts(hosts=[replace(host, deploying=True)]))
+
+
+def test_a_fall_to_nothing_is_no_recovery():
+    for gone in ({"visits": [Visits(AT, 0)]}, {"search": [replace(SITE, clicks=0, clicks_change=-100)]},
+                 {"nobody_on_google": True}):
+        assert found(**gone) == {} and "daily traffic " not in settled(facts(**gone))
+    assert "daily traffic " in settled(facts(visits=[Visits(AT, 90, 2)], nobody_on_google=True))
 
 
 # ── Reading and saving ────────────────────────────────────────────
@@ -506,6 +519,9 @@ async def test_a_renewal_that_only_a_retired_project_uses(client, ggd, apx, db):
     (row,) = await findings(db)
     assert row["key"] == "APX" and row["title"].startswith("Old Host renews on ")
     assert any("used by Old Shop (retired)" in s for s in row["supporting_signals"])
+    # Not when a project that is worked on is about to use it
+    await put(LedgerDependency(vendor_id=unused.id, project_id=ggd, status="planned"))
+    assert (await look_now())[1]["quieted"] == 1
 
 
 async def test_friction_becomes_a_finding_but_not_friction_again(client, ggd, db):
@@ -576,6 +592,16 @@ async def test_a_fall_plausible_told_is_not_told_again(ggd, status, days, comes)
     assert counts["made"] == comes
 
 
+async def test_a_fall_is_not_told_while_it_is_not_known_who_told_it(ggd):
+    await put(ga4(ggd, "60 (-40% on the 7 days before)"))
+
+    async def broken(session, loaded):
+        raise RuntimeError
+    readers = [(name, broken if name == "Other findings" else reader) for name, reader in daily_findings.READERS]
+    assert (await look_now(readers=readers))[1]["made"] == 0
+    assert (await look_now())[1]["made"] == 1
+
+
 async def test_a_day_is_hunter_s_day(ggd, db):
     await put(repo(ggd, ci="failure", last_commit_at=datetime(2026, 12, 31, 2, 0, tzinfo=timezone.utc)))
     await look_now()
@@ -622,7 +648,7 @@ async def test_an_open_task_about_the_same_is_named(ggd, db, pgvector):
                  SimpleNamespace(kind="task", item_id=waiting.id, title="Repair CI", score=0.8123)]
     embedder = Embedder()
     daily, _ = await run(Model(), embedder)
-    assert daily.picks[0].evidence[-1].text == 'maybe the same as the open task "Repair CI" (likeness 0.81)'
+    assert daily.picks[0].evidence[1].text == 'maybe the same as the open task "Repair CI" (likeness 0.81)'
     assert daily.picks[0].points == points("high", True)  # a hint doesn't move it up
     assert embedder.texts_asked[0].startswith("Checks fail on main")
 
@@ -719,7 +745,7 @@ async def test_austin_shows_the_list(bot, apx, ggd):  # noqa: F811
     assert "marked accepted" in await send(bot, f"/recommend {ref} accepted")
 
 
-async def test_the_brief_has_today_s_list_only(bot, ggd, db):  # noqa: F811
+async def test_the_brief_has_today_s_list_only(bot, ggd, db, monkeypatch):  # noqa: F811
     today = datetime.now(daily_findings.zone())
     assert await bot.brief_findings_lines(today) == []
     await put(repo(ggd, ci="failure"))
@@ -728,8 +754,10 @@ async def test_the_brief_has_today_s_list_only(bot, ggd, db):  # noqa: F811
     assert lines[0] == "Oracle's findings today (1):" and lines[1].endswith("[high] GGD: Checks fail on main")
     assert lines[2].startswith("Do: Open the failed check") and lines[-1] == "With the evidence: /recommend today."
     (early,) = await bot.brief_findings_lines(today + timedelta(days=1))
-    assert "today's aren't there yet" in early
-    assert await bot.brief_findings_lines(today + timedelta(days=2)) == []
+    assert early.startswith("Oracle's findings: today's aren't there yet, the last are of ")
+    monkeypatch.setattr(get_settings(), "daily_findings", False)
+    assert await bot.brief_findings_lines(today) == []
+    monkeypatch.setattr(get_settings(), "daily_findings", True)
     await db.execute("update recommendations set status = 'done'")
     await db.execute("update repo_activity set ok_at = null")
     await look_now()
