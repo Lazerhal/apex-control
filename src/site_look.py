@@ -27,7 +27,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 import httpx
-from sqlalchemy import Text, func, or_, select
+from sqlalchemy import Text, and_, func, or_, select
 
 from src import browser, vision
 from src.config import get_settings
@@ -86,26 +86,35 @@ class Looked:
 
 
 async def pages(db, settings) -> tuple[list[Page], list[str], list[str]]:
-    """What to look at, what is wrong with SITE_LOOK_PAGES, and the Live URLs left out (a project
-    that only runs at home has one), both in words."""
-    rows = (await db.execute(select(Project.key, Project.live_url).where(
-        Project.deleted_at.is_(None), not_parked(), Project.stage != ProjectStage.retired.value,
-        Project.key.is_not(None), Project.live_url.is_not(None)).order_by(Project.key))).all()
+    """What to look at, what is wrong with SITE_LOOK_PAGES, and what is left out (the Live URL of a
+    project that only runs at home, the pages of a parked or retired one), both in words."""
+    rows = (await db.execute(select(
+        Project.key, Project.live_url,
+        and_(not_parked(), Project.stage != ProjectStage.retired.value).label("active")).where(
+        Project.deleted_at.is_(None), Project.key.is_not(None)).order_by(Project.key))).all()
     found, wrong, left_out = [], [], []
-    for key, live in rows:
-        live = live.strip()
+    active = {key.upper(): yes for key, _, yes in rows}
+    for key, live, yes in rows:
+        live = (live or "").strip()
+        if not yes:
+            continue
         if url := browser.public_page(live if "://" in live else f"https://{live}"):
             found.append(Page(key, url))
         elif live:
             left_out.append(f"{key}: its Live URL is not the address of a page on the internet")
     for key, item in pairs(settings.site_look_pages):
         url = browser.public_page(item)
-        if url and key:
-            found.append(Page(key.upper(), url))
+        if url and key.upper() in active:
+            if active[key.upper()]:
+                found.append(Page(key.upper(), url))
+            else:
+                left_out.append(f"{key.upper()}: parked or retired, so its SITE_LOOK_PAGES are not opened")
+        elif url and key:
+            wrong.append(f"SITE_LOOK_PAGES: no live project with the key {clean(key.upper(), 10)}")
         else:
             wrong.append(f"SITE_LOOK_PAGES: {clean(key, 10) or 'an entry'} has no address of a page "
                          "on the internet (KEY=https://example.com/page)")
-    return list(dict.fromkeys(found))[:MOST_PAGES], wrong, left_out
+    return list(dict.fromkeys(found)), wrong, left_out
 
 
 async def no_longer(db, todo: list[Page]) -> list[tuple[str, str]]:
@@ -177,9 +186,10 @@ def draft(page: Page, first: Seen, last: Seen) -> Draft:
 
 
 def in_turn(todo: list[Page], day: date) -> list[Page]:
-    """The pages, starting one further each day, so the last ones aren't always the ones left."""
+    """The day's pages, MOST_PAGES at most, starting one further each day: the last ones aren't
+    always the ones left."""
     start = day.toordinal() % len(todo) if todo else 0
-    return todo[start:] + todo[:start]
+    return (todo[start:] + todo[:start])[:MOST_PAGES]
 
 
 async def look(todo: list[Page], program: str, reader: vision.Reader, client: httpx.AsyncClient,
@@ -288,20 +298,17 @@ async def run_job() -> str | None:
         gone = await no_longer(db, todo)
     if not todo and not errors and not gone:
         return SKIPPED
+    today = in_turn(todo, datetime.now(timezone.utc).date())
     async with make_client() as client:
-        found = await look(in_turn(todo, datetime.now(timezone.utc).date()), settings.look_browser,
-                           vision.make_reader(batch=True), client)
+        found = await look(today, settings.look_browser, vision.make_reader(batch=True), client)
     async with AsyncSessionLocal() as db:
-        counts = await save(db, found.drafts, covered=found.covered() + gone,
-                            keys_read=[page.key for page in todo], made_by="site-look")
-    if counts["unknown_projects"]:
-        errors.append("SITE_LOOK_PAGES: no live project with the key "
-                      + ", ".join(counts["unknown_projects"]))
+        await save(db, found.drafts, covered=found.covered() + gone,
+                   keys_read=[page.key for page in todo], made_by="site-look")
     logger.info("Site look: %d fine, %d broken, %d unsure, %d left for another day; %d Live URLs left "
                 "out", len(found.fine), len(found.drafts), len(found.unsure), found.left, len(left_out))
     if errors := errors + found.errors:
         raise SiteLookError("Site look: " + "; ".join(errors))
-    return SKIPPED if todo and found.left == len(todo) else None
+    return SKIPPED if today and found.left == len(today) else None
 
 
 # ── By hand ───────────────────────────────────────────────────────
@@ -335,7 +342,8 @@ async def _main(args) -> int:
     async with AsyncSessionLocal() as db:
         todo, errors, left_out = await pages(db, settings)
     async with make_client() as client:
-        found = await look(todo, settings.look_browser, reader, client)
+        found = await look(in_turn(todo, datetime.now(timezone.utc).date()), settings.look_browser, reader,
+                           client)
     for page in found.fine:
         print(f"{page.key} {page.url}: fine")
     for item in found.drafts:
