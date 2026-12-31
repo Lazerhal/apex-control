@@ -33,6 +33,7 @@ export type RepoPreview = {
   description: string;
   files: { path: string; text: string }[];
   types: { type: string; about: string }[];
+  contents: string; // a fingerprint of the files
 };
 
 // What Hunter may choose. The API checks each
@@ -40,6 +41,12 @@ export type RepoForm = { name: string; key: string; type: string; folder: string
 
 export function formOf(preview: RepoPreview): RepoForm {
   return { name: preview.name, key: preview.key, type: preview.type, folder: preview.folder };
+}
+
+// What asks for exactly what was shown: the API refuses it if the files would be others by now. A type that
+// was guessed stays a guess
+export function askFor(preview: RepoPreview): RepoForm & { seen: string } {
+  return { ...formOf(preview), ...(preview.guessed_type ? { type: '' } : {}), seen: preview.contents };
 }
 
 export function sameForm(one: RepoForm, other: RepoForm): boolean {

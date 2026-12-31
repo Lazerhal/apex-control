@@ -6,6 +6,7 @@ import {
   type IdeaRepo,
   type RepoForm,
   type RepoPreview,
+  askFor,
   formOf,
   repoError,
   repoFiledNote,
@@ -144,7 +145,7 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
       {problem && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px', overflowWrap: 'anywhere' }}>{problem}</div>}
 
       {preview && form && (
-        <form onSubmit={e => { e.preventDefault(); if (changed) look(); else ask('', preview.guessed_type ? { ...form, type: '' } : form); }} style={{ marginTop: '8px' }}>
+        <form onSubmit={e => { e.preventDefault(); if (changed) look(); else ask('', askFor(preview)); }} style={{ marginTop: '8px' }}>
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
             {input('name', 'Name')}
             {input('key', 'Project key')}

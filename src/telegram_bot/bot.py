@@ -2082,7 +2082,10 @@ async def repo_step(idea: dict, rest: str) -> str:
                                timeout=60)  # every file of the template is read first
     if filed["level"] == "L1":
         return repo_filed(filed, "")
-    req = await api_json("GET", f"/api/approvals/{filed['key']}", "fetch the request")
+    try:
+        req = await api_json("GET", f"/api/approvals/{filed['key']}", "fetch the request")
+    except ApiProblem as e:
+        return repo_filed(filed, f"{e} But the request is there. Read what it would make on the Approvals page.")
     return repo_filed(filed, req["description"])
 
 

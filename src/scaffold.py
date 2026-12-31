@@ -341,6 +341,11 @@ async def _check_history(folder: Path, commit: str) -> int:
     every version of every file in its history, under every name it had, and the commits' messages."""
     again = ("Taking it out in a new commit isn't enough, since the earlier ones go up too: make those commits "
              "again without it")
+    # With either of these git shows another history here than the one it sends
+    if (await _git(folder, "for-each-ref", "--count=1", "refs/replace")).strip() or (
+            folder / ".git" / "info" / "grafts").exists():
+        raise BuildRefused(409, "Its history has replacements in it (git replace), so APEX can't look through "
+                                "what would go up, and putting it on GitHub is yours to do")
     # Every name: a file that was renamed is one object, listed under one name only
     for path in set((await _git(folder, "log", "--format=", "--name-only", "-z", "--no-renames", "-m", "--root",
                                 commit)).split("\0")):

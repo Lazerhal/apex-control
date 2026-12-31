@@ -26,6 +26,11 @@ class RepoOptions(RequestModel):
         return value.upper() if value else value
 
 
+class RepoAsk(RepoOptions):
+    """seen: the fingerprint of the preview he read, if he asks for exactly that."""
+    seen: Optional[str] = Field(default=None, max_length=64)
+
+
 class RepoType(BaseModel):
     type: str
     about: str
@@ -46,6 +51,7 @@ class RepoPreview(BaseModel):
     description: str  # the request's own text
     files: list[RepoFile]
     types: list[RepoType]
+    contents: str  # a fingerprint of the files, to send back as "seen"
 
 
 class RepoRequest(BaseModel):

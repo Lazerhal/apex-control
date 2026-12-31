@@ -267,12 +267,15 @@ def files_raw(template):
     ({"deploy/prod.key": b"x"}, "prod.key holds"), ({"s.py": b"DB_PASSWORD = 'correct-horse'"}, "s.py holds"),
     ({"s.py": b"api_key: 'hunter2x9'"}, "s.py holds"), ({"s": b"x://postgres:h7Fd9sKq2@localhost/a"}, "s holds"),
     ({"utf16.txt": "DB_PASSWORD = 'correct-horse'".encode("utf-16")}, "utf16.txt holds"),
-    ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
+    ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"x://shop:shop@localhost.shop.net/a"}, "s holds"),
+    ({"s.py": b"db_password = 'correct horse battery staple'"}, "s.py holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
 def test_files_that_may_not_be_there(template, why):
     with pytest.raises(starter.NotSafe, match=why):
         files_raw(template)
     harmless = b"access_token = oauth2_client.fetch_token()\ntoken = settings.oauth2_token\n<li data-key=\"section-1-heading\">"
     harmless += b"\nurl: postgres://postgres:postgres@localhost:5432/app\nPOSTGRES_PASSWORD: 'postgres'\n"
+    harmless += b"passwordHint = 'eight or more letters'\npassword: 'At least 8 characters'\n"
+    harmless += b'DB_PASSWORD: "${DB_PASSWORD:?set it in infra/.env}"\n'
     harmless += b"password = 'Enter it here'\nHEADER_TOKEN = 'X-Api-Token'\npassword_url = '/reset-password'\n"
     assert files_raw({".env.example": b"API_KEY=\n", "app.py": harmless, "logo.png": b"\x89PNG\x00\xff"})["logo.png"] == b"\x89PNG\x00\xff"
 
@@ -503,6 +506,15 @@ async def test_an_update_of_apex_that_changes_a_files_text_stops_it(client, read
     assert left(places) == []
 
 
+async def test_asking_for_what_was_shown(client, ready, places, db):
+    shown = (await client.post(path(ready, "/preview"), json={})).json()
+    add(places / "apex-project-templates", {"templates/product-tool/NEW.md": "x"})
+    assert "changed since you looked" in await refused(client, ready, 409, seen=shown["contents"])
+    assert await db.fetchval("select count(*) from approval_requests") == 0
+    shown = (await client.post(path(ready, "/preview"), json={})).json()
+    await ask(client, ready, seen=shown["contents"])
+
+
 async def test_the_day_between_the_request_and_the_job_does_not_stop_it(client, ready, places, db):
     key = await ask(client, ready)
     contents = json.loads(await db.fetchval("select proposed_action from approval_requests"))["contents"]
@@ -730,6 +742,15 @@ async def test_what_keeps_a_repo_off_github(client, made):
     git(made.folder, "commit", "-q", "--allow-empty", "-m", f"sk-ant-{'a1b2' * 10}")
     assert "A commit's message looks like" in await refused(client, made.idea, 409, "/github")
     git(made.folder, "reset", "-q", "--hard", "HEAD~1")
+    # Replaced here, by a history without the file; git would send the real one
+    add(made.folder, {"prod.env": "DB_PASS=abc"})
+    git(made.folder, "rm", "-q", "prod.env")
+    git(made.folder, "commit", "-qm", "out")
+    clean = git(made.folder, "commit-tree", "HEAD^{tree}", "-m", "clean")
+    git(made.folder, "replace", "HEAD", clean)
+    assert "history has replacements in it" in await refused(client, made.idea, 409, "/github")
+    git(made.folder, "replace", "-d", git(made.folder, "rev-parse", "HEAD"))
+    git(made.folder, "reset", "-q", "--hard", "HEAD~2")
     git(made.folder, "remote", "add", "elsewhere", "https://example.com/x.git")
     assert "has a git remote already" in await refused(client, made.idea, 409, "/github")
     assert creations(made) == []
@@ -913,6 +934,19 @@ async def test_build_repo_in_telegram(bot, client, ready, places, db):
     await scaffold.run_job(sessions())
     reply = await send(bot, f"/build {name}")
     assert "is a project: SHQ, Shop quotes\nFolder: ~/repos/shop-quotes\nGitHub: not there. " in reply
+
+
+async def test_filed_but_the_request_can_not_be_read(bot, client, ready, db, monkeypatch):
+    real = bot.api_json
+
+    async def cut_off(method, url, *args, **kwargs):
+        if url.startswith("/api/approvals/"):
+            raise bot.ApiProblem("Could not reach the APEX API.")
+        return await real(method, url, *args, **kwargs)
+    monkeypatch.setattr(bot, "api_json", cut_off)
+    reply = await send(bot, f"/build {ref(ready['id'])} repo")
+    number = await db.fetchval("select number from approval_requests")
+    assert "Read what it would make on the Approvals page" in reply and f"A-{number} filed (L3)" in reply
 
 
 async def test_build_repo_github_in_telegram(bot, client, made):

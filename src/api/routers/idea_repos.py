@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules, approvals, idea_build, idea_spec, scaffold, scaffold_files
-from src.api.idea_repo_schemas import (IdeaRepo, RepoFile, RepoOptions, RepoPreview, RepoProject,
+from src.api.idea_repo_schemas import (IdeaRepo, RepoAsk, RepoFile, RepoOptions, RepoPreview, RepoProject,
                                        RepoRequest, RepoType)
 from src.api.routers.approvals import owner
 from src.api.routers.idea_specs import _idea
@@ -45,7 +45,7 @@ async def get_repo(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 
 
 def _options(data: RepoOptions) -> scaffold.Options:
-    return scaffold.Options(**data.model_dump())
+    return scaffold.Options(**data.model_dump(exclude={"seen"}))
 
 
 @router.post("/preview", response_model=RepoPreview, dependencies=[Depends(hunter)])
@@ -62,7 +62,8 @@ async def preview_repo(idea_id: uuid.UUID, data: RepoOptions, db: AsyncSession =
         name=project.name, key=project.key, type=project.type, guessed_type=plan.guessed_type,
         folder=project.folder, description=plan.describe(),
         files=[RepoFile(path=path, text=_shown(content)) for path, content in plan.files().items()],
-        types=[RepoType(type=name, about=scaffold_files.TYPES[name][0]) for name in types])
+        types=[RepoType(type=name, about=scaffold_files.TYPES[name][0]) for name in types],
+        contents=plan.contents)
 
 
 def _shown(content: bytes) -> str:
@@ -85,9 +86,15 @@ async def _filed(db: AsyncSession, idea_id: uuid.UUID, make_plan) -> IdeaBuildFi
 
 @router.post("", response_model=IdeaBuildFiled, status_code=status.HTTP_201_CREATED,
              dependencies=[Depends(hunter)])
-async def ask_for_repo(idea_id: uuid.UUID, data: RepoOptions, db: AsyncSession = Depends(get_db)):
+async def ask_for_repo(idea_id: uuid.UUID, data: RepoAsk, db: AsyncSession = Depends(get_db)):
     """Files the request for the repo and project (idea.scaffold, L3). One that still waits gives way."""
-    return await _filed(db, idea_id, lambda idea: scaffold.make_plan(db, idea, _options(data)))
+    async def make_plan(idea: Idea) -> scaffold.Plan:
+        plan = await scaffold.make_plan(db, idea, _options(data))
+        if data.seen and data.seen != plan.contents:
+            raise idea_build.BuildRefused(409, "The spec, the templates or APEX changed since you looked. "
+                                               "Close this and look again")
+        return plan
+    return await _filed(db, idea_id, make_plan)
 
 
 @router.post("/github", response_model=IdeaBuildFiled, status_code=status.HTTP_201_CREATED,

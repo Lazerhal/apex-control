@@ -47,6 +47,12 @@ test('a changed form is told from the one that was shown', () => {
   }
 });
 
+test('asking sends what was shown, and that it was seen', () => {
+  const shown = { name: 'A', key: 'AB', type: 'saas', folder: 'a', files: [], types: [], description: '', contents: 'f1', guessed_type: false };
+  assert.deepEqual(lib.askFor(shown), { name: 'A', key: 'AB', type: 'saas', folder: 'a', seen: 'f1' });
+  assert.equal(lib.askFor({ ...shown, guessed_type: true }).type, '');
+});
+
 test('a failed step says why', () => {
   assert.equal(lib.repoError(409, 'The project key AB is taken'), 'The project key AB is taken');
   assert.equal(lib.repoError(422, 'A project key is two to five letters'), 'A project key is two to five letters');

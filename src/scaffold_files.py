@@ -366,11 +366,22 @@ def starter_files(project: Project, apex_id: str, day: date) -> dict[str, bytes]
     return dict(sorted(found.items()))
 
 
+# password = "three words or more", and nothing but words, is a pass phrase, unless a word in it is one that
+# a form, a hint or an error message is made of. passwordHint and the like are never one
+_PASSWORD_NAME = re.compile(r"[\w.-]*(?:passw(?:or)?d|pwd)(?![\w.-])")
+_PHRASE = re.compile(r"[\w'-]+(?:\s+[\w'-]+){2,}")
+_PROMPT = re.compile(r"\b(?:passwords?|enter|type|choose|use|your|must|least|characters?|please|forg[eo]t|wrong|invalid"
+                     r"|incorrect|required|missing|too|the|an?|is|are|not|no|to|for|of|or|and)\b", re.IGNORECASE)
+
+
 def _assigned(match: re.Match) -> bool:
     """Whether name = "value" gives a secret away. grok_guard hides more than this: there a mistake costs
-    nothing, and here it would keep a repo from being made. So not a sentence, a placeholder, a value
-    that itself says password (a field's name, an address), or a key's name without a digit in it."""
+    nothing, and here it would keep a repo from being made. So not a sentence (but a pass phrase), a
+    placeholder, a value that itself says password (a field's name, an address), or a key's name without
+    a digit in it."""
     name, value = (match[1] or match[4]).casefold(), match[3] or match[5]
+    if len(value.split()) > 1:
+        return bool(_PASSWORD_NAME.match(name) and _PHRASE.fullmatch(value.strip()) and not _PROMPT.search(value))
     if re.search(r"\s", value) or PLACEHOLDER.search(value) or re.search(r"password|^postgres$", value.casefold()):
         return False
     return bool(re.search(r"pass|pwd", name) or re.search(r"\d", value))
@@ -379,7 +390,8 @@ def _assigned(match: re.Match) -> bool:
 # What a value is in code that only names a secret: a call, an attribute, or words with a number
 _CODE = re.compile(r"[a-z_][a-z0-9_]{0,30}(?:\.(?:[a-z_][a-z0-9_]{0,30}|[A-Za-z_]{1,40}))+|[a-z]+(?:[-_](?:[a-z]+|\d{1,3}))+")
 _LOGIN = re.compile(r"(?:[a-z][a-z0-9+]*://)?([^\s:/@]*):([^\s:/@]*)@?")
-_LOCAL_HOST = re.compile(r"@?(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|[a-z]+(?=[:/])|example\.)")
+_LOCAL_HOST = re.compile(r"@?(?:(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|example\.(?:com|org|net))"
+                         r"(?![\w-]|\.\w)|[a-z]+(?=[:/]))")
 
 
 def _harmless(match: re.Match) -> bool:
