@@ -48,12 +48,13 @@ BUILD_SECONDS = 300
 START_SECONDS = 60
 PICTURE_SECONDS = 60
 MAX_DISK_BYTES = 4 * 1024 ** 3  # how much less may be free while the site is built and opened
+MIN_FREE_MEMORY = 1024 ** 3  # with less than this left on the PC, the sandbox is stopped
 GIT_SECONDS = 60
 MAX_PICTURE_BYTES = 20 * 1024 * 1024
 MAX_RESULT_BYTES = 64 * 1024
 MAX_PROBLEM = 1500
 MAX_SOURCE_BYTES = 1024 * 1024
-# What a file of the site brings in: from "./x", import("@/lib/x"), @import "x.css". @/ is its folder
+# What a file of the site brings in: from "./x", import("@/lib/x"), @import "./x.css". @/ is its folder
 IMPORTS = re.compile(r"""(?:\bfrom|\bimport|\brequire)\s*\(?\s*["']((?:@|\.{1,2})/[^"']+)["']""")
 SOURCES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".css")
 # Nothing PR code can choose runs on this PC itself: git calls no other program (a .gitattributes can
@@ -80,6 +81,12 @@ class Site:
     storage: dict[str, str]
     pages: dict[str, list[str]]
     ignore: list[str] = field(default_factory=list)
+
+    @property
+    def under(self) -> str:
+        """What its files' paths start with: nothing when it is in the repo's top folder."""
+        folder = posixpath.normpath(self.folder)
+        return "" if folder == "." else folder + "/"
 
 
 def read_site(text: str) -> Site:
@@ -140,8 +147,7 @@ def used_by(checkout: Path, site: Site, names: set[str]) -> dict[str, set[str]]:
 def pages_for(site: Site, changed: list[str], used: dict[str, set[str]]) -> tuple[list[str], list[str]]:
     """The pages to picture for these changed files (paths from the repo's top), and the changed ones
     past MOST_PAGES. used: used_by(). A page whose own files are gone was taken out: not pictured."""
-    folder = site.folder.rstrip("/") + "/"
-    names = [name[len(folder):] for name in changed if name.startswith(folder)]
+    names = [name[len(site.under):] for name in changed if name.startswith(site.under)]
     names = [name for name in names if name != site.answers and not name.startswith(tuple(site.ignore))]
     there = [page for page in site.pages if used[page]]
     found = set()
@@ -169,7 +175,7 @@ def sandbox(bwrap: str, site: Site, copy: Path, modules: Path, node: str, chrome
     for program in (node, chrome):
         # Its own folder, where it isn't one of the system's: node under nvm, Chrome in /opt
         beside = Path(program).parent
-        if Path.home().is_relative_to(beside):  # that would show it the home folder, or all of the PC
+        if any(home.is_relative_to(beside) for home in (Path.home(), Path.home().resolve())):  # that would show it the home folder, or all of the PC
             raise PagesError(f"{program} is not in a folder of its own")
         if not beside.is_relative_to("/usr"):
             args += ["--ro-bind", str(beside), str(beside)]
@@ -258,19 +264,30 @@ async def site_of(git: str, checkout: Path, base: str) -> Site | None:
 
 async def choose(git: str, checkout: Path, site: Site, changed: list[str]) -> tuple[list[str], list[str]]:
     """pages_for() with the site's files as they are in the checkout's last commit."""
-    listed = await _git(git, checkout, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", site.folder + "/")
-    names = {name[len(site.folder.rstrip("/")) + 1:] for name in listed.split("\0") if name}
+    listed = await _git(git, checkout, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", site.under or ".")
+    names = {name[len(site.under):] for name in listed.split("\0") if name}
     return pages_for(site, changed, used_by(checkout, site, names))
 
 
-async def while_disk_lasts(folder: Path, running):
-    """What running gives, unless the disk loses MAX_DISK_BYTES meanwhile: no file in the sandbox grows
-    past a limit (look_inside.py), but it could write any number of them."""
+def free_memory() -> int | None:
+    """What programs could still take, in bytes."""
+    try:
+        return int(re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
+    except (OSError, TypeError):
+        return None
+
+
+async def while_it_fits(folder: Path, running):
+    """What running gives, unless the PC gets short of room meanwhile. The sandbox's own limits are per
+    file and per program (look_inside.py), and it could make any number of both. No limit on the memory
+    of each: Chrome and node reserve far more than they use, and would not start."""
     before, task = shutil.disk_usage(folder).free, asyncio.ensure_future(running)
     try:
         while not (await asyncio.wait({task}, timeout=1))[0]:
             if before - shutil.disk_usage(folder).free > MAX_DISK_BYTES:
                 raise PagesError(f"the disk lost more than {MAX_DISK_BYTES // 1024 ** 3} GB meanwhile")
+            if (left := free_memory()) is not None and left < MIN_FREE_MEMORY:
+                raise PagesError("the PC ran short of memory meanwhile")
         return task.result()
     finally:
         task.cancel()  # nothing when it is done; else the sandbox is stopped
@@ -306,7 +323,7 @@ async def take(checkout: Path, site: Site, pages: list[str], *, look_browser: st
         (copy / site.folder / "node_modules").mkdir()
         job.write_text(json.dumps(job_for(site, pages, chrome)))
         limit = BUILD_SECONDS + START_SECONDS + PICTURE_SECONDS * len(pages) + 30
-        result = await while_disk_lasts(top, run_command(
+        result = await while_it_fits(top, run_command(
             sandbox(boxed, site, copy, modules, node, chrome, job, out), str(top), limit))
         if not result.ok:
             logger.warning("The sandbox for the pages failed (exit %s): %s", result.code,
@@ -325,8 +342,9 @@ def keep(taken: Taken, folder: Path, about: dict) -> None:
                 (Path(made) / f"{number}.png").write_bytes(picture)
             pages.append({"path": page, "file": f"{number}.png" if picture is not None else None,
                           "missing": missing})
-        (Path(made) / LOOK_FILE).write_text(json.dumps({**about, "taken_at": time.time(), "problem": taken.problem, "pages": pages,
-                                                       "left_out": taken.left_out}))
+        (Path(made) / LOOK_FILE).write_text(json.dumps({
+            **about, "taken_at": time.time(), "problem": taken.problem, "pages": pages,
+            "left_out": taken.left_out}))
         if folder.exists():
             shutil.rmtree(folder)
         Path(made).rename(folder)

@@ -2075,9 +2075,9 @@ wrong, and approves or blocks nothing.
 Nobody has reviewed that code yet, so the site runs in a bubblewrap sandbox with a copy of its folder, its
 `node_modules` (read-only) and the system's programs. It has no network, no home folder, no settings and no
 API: what the pages show is made up. Chrome runs in there too, so its own sandbox is off. No file in there
-grows past 512 MB, all of it is stopped when the disk loses more than 4 GB meanwhile, and when the PC runs
-out of memory it is stopped first. What comes out is taken as untrusted, and the model's words are posted
-with no link and no @.
+grows past 512 MB, and all of it is stopped when the disk loses more than 4 GB meanwhile or less than 1 GB
+of memory is left on the PC. What comes out is taken as untrusted, and the model's words are posted with no
+link and no @.
 
 `forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
 import is followed. A change that no page or more than four pages use, like the stylesheet, is looked

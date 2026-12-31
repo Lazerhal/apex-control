@@ -1168,7 +1168,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             site = await pages.site_of(s.git_bin, job.worktree, base)
             if site is None:
                 return
-            changed = await self.run_git("diff", "--name-only", "-z", f"{base}...HEAD", cwd=str(job.worktree))
+            changed = await self.run_git("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD",
+                                         cwd=str(job.worktree))  # a moved file: its old place too
             head = await self.run_git("rev-parse", "HEAD", cwd=str(job.worktree))
             if not changed.ok or not head.ok:
                 raise pages.PagesError("could not see what changed")
@@ -1176,7 +1177,7 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             wanted, left_out = await pages.choose(s.git_bin, job.worktree, site, names)
             if not wanted:
                 return
-            if any(name in (f"{site.folder}/{package}" for package in pages.PACKAGES) for name in names):
+            if any(name in (site.under + package for package in pages.PACKAGES) for name in names):
                 taken = pages.Taken(problem="Its packages change, and the pictures are taken with the "
                                             "ones installed before the change, so none were taken.")
             else:

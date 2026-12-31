@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
+import itertools
 import json
 import logging
 import re
@@ -42,7 +43,6 @@ MOST_PER_RUN = 1  # requests: the next one has its turn in a few minutes
 WAITS_FOR = ("review", "approved")  # a PR that is still open
 PR = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d{0,8})")
 FOLDER = re.compile(r"([A-Z][A-Z0-9]{1,9}-\d{1,9})\.(\d{1,20})")  # the request, and when: a later one is newer
-MOST_COMMENTS = 10  # pages of a hundred, looked through for one that got through
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -98,7 +98,24 @@ def waiting(top: Path, dry_run: bool = False) -> list[Waiting]:
     return [one for *_, one in sorted(found, key=lambda item: item[:2])]
 
 
-async def read(one: Waiting, reader: vision.Reader) -> tuple[list[str], int]:
+async def looked(one: Waiting, number: int, reader: vision.Reader, dry_run: bool) -> list[str] | None:
+    """What looks broken on this picture, or None when the model can't tell. Kept, so that a hold
+    halfway doesn't have the pages before it read again."""
+    kept = one.folder / f"{number}.json"
+    try:
+        return json.loads(kept.read_text())["problems"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        problems = await reader.problems((one.folder / f"{number}.png").read_bytes())
+    except vision.Unclear:
+        problems = None
+    if not dry_run:
+        kept.write_text(json.dumps({"problems": problems}))
+    return problems
+
+
+async def read(one: Waiting, reader: vision.Reader, dry_run: bool) -> tuple[list[str], int]:
     """(a line for each page, how many look broken). vision.NoTurn: the GPU is held or busy.
     LookError: not one picture was read, so the model is away rather than a picture odd."""
     lines, broken, read_any, why = [], 0, False, ""
@@ -108,18 +125,17 @@ async def read(one: Waiting, reader: vision.Reader) -> tuple[list[str], int]:
             lines.append(name + "no picture could be taken.")
             continue
         try:
-            problems = await reader.problems((one.folder / f"{number}.png").read_bytes())
+            problems = await looked(one, number, reader, dry_run)
         except vision.NoTurn:
             raise
-        except vision.Unclear:
-            read_any = True  # it was read: the picture is odd, the model is not away
-            lines.append(name + "the model could not tell whether it looks broken.")
-            continue
         except (vision.VisionError, OSError) as e:
             why = str(e) if isinstance(e, vision.VisionError) else type(e).__name__
             lines.append(name + f"not read ({why}).")
             continue
         read_any = True
+        if problems is None:  # the picture is odd, the model is not away
+            lines.append(name + "the model could not tell whether it looks broken.")
+            continue
         broken += bool(problems)
         said = " ".join(quoted(p if p.endswith((".", "!", "?")) else p + ".") for p in problems)
         line = name + (f"looks broken. {said}" if problems else "nothing looks broken.")
@@ -168,17 +184,16 @@ async def is_there(repo: str, number: str, text: str, since: float) -> bool:
 
     def same(one: str) -> str:
         return "\n".join(line.rstrip() for line in one.strip().splitlines())
-    for page in range(1, MOST_COMMENTS + 1):
+    for page in itertools.count(1):
         found = json.loads(await gh(
             "api", f"repos/{repo}/issues/{number}/comments?since={after}&per_page=100&page={page}"))
         if any(same(comment.get("body") or "") == same(text) for comment in found):
             return True
         if len(found) < 100:
-            break
-    return False
+            return False
 
 
-async def said_of(one: Waiting, reader: vision.Reader | None) -> tuple[str, int]:
+async def said_of(one: Waiting, reader: vision.Reader | None, dry_run: bool) -> tuple[str, int]:
     """(the comment, how many pages look broken), read now or at an earlier try to post it."""
     try:
         kept = json.loads(one.said.read_text())
@@ -186,7 +201,7 @@ async def said_of(one: Waiting, reader: vision.Reader | None) -> tuple[str, int]
     except (OSError, ValueError, KeyError, TypeError):
         pass
     lines, broken = ([], 0) if one.problem is not None else \
-        await read(one, reader or vision.make_reader(batch=True))
+        await read(one, reader or vision.make_reader(batch=True), dry_run)
     return comment(one, lines), broken
 
 
@@ -232,10 +247,12 @@ async def still_open(one: Waiting, repo: str, number: str) -> bool:
 
 
 async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
-    done, tried, errors = 0, 0, []
+    done, tried, errors, held = 0, 0, [], False
     for one in waiting(top, dry_run):
         if tried >= most:
             break
+        if held and one.problem is None and not one.said.is_file():
+            continue  # it needs the model
         request, pr = await the_request(one)
         if pr is None or time.time() - one.taken_at > KEPT_SECONDS:
             if not dry_run:
@@ -245,7 +262,7 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
         tried += 1
         try:
             again = one.said.is_file()
-            text, broken = await said_of(one, reader)
+            text, broken = await said_of(one, reader, dry_run)
             if dry_run:
                 print(text + "\n")
             else:
@@ -256,7 +273,8 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
                 if not (again and await is_there(pr[1], pr[2], text, one.taken_at)):
                     await post(pr[1], pr[2], text)
         except vision.NoTurn:
-            break  # they wait where they are
+            held, tried = True, tried - 1  # it waits where it is
+            continue
         except Exception as e:  # whatever is wrong with one must not stop the others
             why = str(e) if isinstance(e, (LookError, ReviewError)) else type(e).__name__
             errors.append(f"{one.key}: {why}")

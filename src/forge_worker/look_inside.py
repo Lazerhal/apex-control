@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -39,18 +39,26 @@ class Failed(Exception):
     """The site can't be pictured. The message goes on the PR, after pages.py made it safe."""
 
 
-def fresh(value, days: int):
-    """The made-up answer with its dates moved along, so what happened "today" still did."""
+def fresh(value, made: datetime, now: datetime):
+    """The made-up answer with its dates and times moved along: what happened a minute before it was
+    made happened a minute ago, and nothing of it is still to come."""
     if isinstance(value, dict):
-        return {name: fresh(item, days) for name, item in value.items()}
+        return {name: fresh(item, made, now) for name, item in value.items()}
     if isinstance(value, list):
-        return [fresh(item, days) for item in value]
+        return [fresh(item, made, now) for item in value]
     if isinstance(value, str) and (found := DAY.fullmatch(value)):
         try:
-            return (date.fromisoformat(found[1]) + timedelta(days=days)).isoformat() + (found[2] or "")
+            if not found[2]:
+                return (date.fromisoformat(value) + (now.date() - made.date())).isoformat()
+            moved = (moment(value) + (now - made)).isoformat(sep=value[10])
+            return moved.replace("+00:00", "Z") if value.endswith("Z") else moved
         except (ValueError, OverflowError):
             return value
     return value
+
+
+def moment(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))  # Python 3.10 knows no Z
 
 
 def answer_to(path: str, answers: dict):
@@ -175,8 +183,7 @@ def up(port: int) -> bool:
 
 def look(job: dict, out: Path) -> list[dict]:
     kept = json.loads(Path(job["answers"]).read_text())
-    days = (datetime.now(timezone.utc).date() - date.fromisoformat(kept["made_up_on"])).days
-    answers = fresh(kept["answers"], days)
+    answers = fresh(kept["answers"], moment(kept["made_up_at"]), datetime.now(timezone.utc))
     if job["build"]:
         code, said = run(job["build"], job["build_seconds"])
         if code != 0:

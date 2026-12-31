@@ -10,7 +10,7 @@ import stat
 import subprocess
 import sys
 import time
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -208,10 +208,24 @@ def test_what_it_writes_is_limited(tmp_path):
 # ── Inside it ─────────────────────────────────────────────────────
 
 def test_dates_move_along():
-    old = {"at": "2026-12-01T05:43:07.281243Z", "days": ["2026-12-31"], "n": 3, "text": "on 2026-12-31",
-           "bad": "2026-99-99"}
-    assert look_inside.fresh(old, 2) == {"at": "2026-12-03T05:43:07.281243Z", "days": ["2027-01-02"], "n": 3,
-                                         "text": "on 2026-12-31", "bad": "2026-99-99"}
+    made, now = (look_inside.moment(text) for text in ("2026-12-31T06:03:01Z", "2027-01-02T04:33:01Z"))
+    old = {"at": "2026-12-31T06:02:07.281243Z", "days": ["2026-12-31"], "n": 3, "text": "on 2026-12-31",
+           "bad": "2026-99-99", "plain": "2026-12-31 06:03:01", "zone": "2026-12-31T00:03:01-06:00"}
+    assert look_inside.fresh(old, made, now) == {
+        "at": "2027-01-02T04:32:07.281243Z", "days": ["2027-01-02"], "n": 3, "text": "on 2026-12-31",
+        "bad": "2026-99-99", "plain": "2027-01-02 04:33:01", "zone": "2027-01-01T22:33:01-06:00"}
+
+
+def test_the_dashboards_answers_are_never_of_the_future():
+    kept = json.loads((ROOT / "src/dashboard/page-answers.json").read_text())
+    made = look_inside.moment(kept["made_up_at"])
+
+    def times(value):
+        if isinstance(value, dict | list):
+            return [t for item in (value.values() if isinstance(value, dict) else value) for t in times(item)]
+        return [value] if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+Z", value) else []
+    found = [look_inside.moment(text) for text in times(kept["answers"])]
+    assert len(found) > 20 and max(found) <= made < max(found) + timedelta(minutes=1)
 
 
 def test_which_answer():
@@ -259,8 +273,8 @@ def site(tmp_path, monkeypatch):
     (checkout / pages.SITE_FILE).write_text(site_file(port=port, build=["python3", "-c", "print('built')"]))
     (checkout / "web" / "site.py").write_text(SERVER.replace("{port}", str(port)))
     (checkout / "web" / "answers.json").write_text(json.dumps(
-        {"made_up_on": (date.today() - timedelta(days=2)).isoformat(),
-         "answers": {"/orders": [{"on": (date.today() - timedelta(days=2)).isoformat()}]}}))
+        {"made_up_at": (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
+         "answers": {"/orders": [{"on": (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat()}]}}))
     (checkout / ".gitignore").write_text("node_modules\n")
     git("init", "-q", "-b", "main", cwd=checkout)
     git("add", "-A", cwd=checkout)
@@ -286,9 +300,24 @@ async def test_pictures_of_a_made_up_site(site):
     # Signed in before the page's own code, with its data as if made up today
     assert b"<head lang=x><script>window.EventSource=class" in home_picture
     assert b'};localStorage.setItem("token","made-up");</script><title>' in home_picture
-    assert date.today().isoformat().encode() in home_picture
+    assert datetime.now(timezone.utc).date().isoformat().encode() in home_picture
     assert b"/shop</html>" in shop_picture
     assert not (site["checkout"] / "web" / ".next").exists()
+
+
+async def test_a_site_in_the_repos_top_folder(site):
+    top = site["checkout"] / "web"
+    (top / pages.SITE_FILE).write_text(json.dumps(
+        {**json.loads((site["checkout"] / pages.SITE_FILE).read_text()), "folder": "."}))
+    (top / "shop" / "page.tsx").write_text("x")
+    (top / ".gitignore").write_text("node_modules\n")
+    git("init", "-q", "-b", "main", cwd=top)
+    git("add", "-A", cwd=top)
+    git("commit", "-q", "-m", "first", cwd=top)
+    found = await pages.site_of("git", top, "HEAD")
+    assert await pages.choose("git", top, found, ["shop/page.tsx"]) == (["/shop"], [])
+    taken = await take({**site, "checkout": top}, "/")
+    assert taken.problem is None and taken.pages[0][1]
 
 
 async def change(site, name: str, text: str):
@@ -395,13 +424,21 @@ async def test_a_site_that_fills_the_disk_is_stopped(tmp_path, monkeypatch):
         except asyncio.CancelledError:
             stopped.append(True)
             raise
-    assert await pages.while_disk_lasts(tmp_path, running(0)) == "done" and not stopped
-    task = asyncio.create_task(pages.while_disk_lasts(tmp_path, running(60)))
+    assert await pages.while_it_fits(tmp_path, running(0)) == "done" and not stopped
+    task = asyncio.create_task(pages.while_it_fits(tmp_path, running(60)))
     await asyncio.sleep(0)
     free[0] -= pages.MAX_DISK_BYTES + 1
     with pytest.raises(pages.PagesError, match="the disk lost more than 4 GB"):
         await task
     assert stopped == [True]
+    monkeypatch.setattr(pages, "free_memory", lambda: pages.MIN_FREE_MEMORY - 1)
+    with pytest.raises(pages.PagesError, match="short of memory"):
+        await pages.while_it_fits(tmp_path, running(60))
+    assert stopped == [True, True]
+
+
+def test_the_memory_left_is_read():
+    assert 0 < pages.free_memory() < 2 ** 50
 
 
 async def test_no_pictures_never_fail_a_request(client, db, worker, fakes, with_site):  # noqa: F811
@@ -410,6 +447,25 @@ async def test_no_pictures_never_fail_a_request(client, db, worker, fakes, with_
         await build(client, worker, fakes)
         assert (await cr_row(db, f"APX-{number}"))["status"] == "review"
     assert not with_site.kept.exists()
+
+
+async def test_a_page_whose_file_moved_away_is_pictured(client, db, worker, fakes, with_site, repo):  # noqa: F811
+    (repo["seed"] / "web" / "index.tsx").write_text("a page long enough to be seen as moved\n" * 9)
+    (repo["seed"] / "web" / "index.css").write_text("x")  # the page itself is still there
+    git("add", ".", cwd=repo["seed"])
+    git("commit", "-q", "-m", "home", cwd=repo["seed"])
+    git("push", "-q", "origin", "HEAD:main", cwd=repo["seed"])
+    publish = worker.publish
+
+    async def moved(job, *args):
+        git("mv", "web/index.tsx", "web/shop/list.tsx", cwd=job.worktree)
+        git("add", "-A", cwd=job.worktree)
+        git("commit", "-q", "-m", "move", cwd=job.worktree)
+        return await publish(job, *args)
+    worker.publish = moved
+    await build(client, worker, fakes, "docs.md")
+    ((_, wanted, _),) = with_site.asked
+    assert wanted == ["/", "/shop"]
 
 
 async def test_when_no_pictures_are_taken(client, db, worker, fakes, with_site, settings):  # noqa: F811
@@ -504,6 +560,16 @@ async def test_a_hold_leaves_them_for_later(left):
     folder = await left(SHOP)
     assert await forge_look.run(reader=reader(FINE, llm.GpuHeldError("gaming"))) == 0
     assert folder.exists() and left.posts == []
+    # The page before the hold isn't read again
+    assert await forge_look.run(reader=reader(FINE)) == 1 and len(left.posts) == 1
+
+
+async def test_a_hold_does_not_keep_back_what_needs_no_model(left):
+    waits = await left(SHOP)
+    await left(SHOP)
+    failed = await left(pages.Taken(problem="The site did not build."))
+    assert await forge_look.run(reader=reader(llm.GpuHeldError("gaming"))) == 1
+    assert "did not build" in left.posts[0][2] and waits.exists() and not failed.exists()
 
 
 async def test_a_model_that_is_away_uses_up_no_pictures(left):

@@ -168,7 +168,8 @@ def command(program: str, url: str, picture: Path, profile: Path, proxy: str | N
     (src/forge_worker/pages.py), where the page is on this machine and Chrome can't set up a sandbox
     of its own."""
     # Without <-loopback>, Chrome goes to localhost past the proxy
-    limits = [f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>"] if proxy else ["--no-sandbox"]
+    limits = [f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>"] if proxy \
+        else ["--no-sandbox", "--disable-dev-shm-usage"]  # and /dev/shm may be small or missing there
     return [program, "--headless=new", f"--screenshot={picture}", f"--user-data-dir={profile}",
             f"--window-size={WIDTH},{HEIGHT}", f"--virtual-time-budget={SETTLE_SECONDS * 1000}",
             "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check",

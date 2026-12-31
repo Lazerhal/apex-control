@@ -86,7 +86,8 @@ async def answers(client, db):
     found["/api/machine/agent"].update(reachable=True, version="1.0.0", error=None, choices={
         "fan_config": ["normal", "quiet"], "rgb_profile": ["normal", "off"]})
     found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
-    kept = {"made_up_on": datetime.now(timezone.utc).date().isoformat(), "answers": found}
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    kept = {"made_up_at": now, "answers": found}
     KEPT.write_text(json.dumps(kept, indent=1, ensure_ascii=False) + "\n")
     return kept
 
