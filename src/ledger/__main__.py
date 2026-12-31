@@ -6,6 +6,7 @@
     .venv/bin/python -m src.ledger tokens  # reads Claude Code's session logs now, as the job does
     .venv/bin/python -m src.ledger totals [--dry-run]  # Ledger's monthly figures into the docs
     .venv/bin/python -m src.ledger fixes [--apply]     # the Dec 29 dashboard check's data fixes
+    .venv/bin/python -m src.ledger watchdog  # model spend against each project's budget; saves nothing
 
 check and sync only read from Stripe and Gumroad, and neither prints a key. seed only adds to
 the register (src/ledger/seed.py) and calls nothing outside APEX. tokens reads only the token
@@ -23,7 +24,7 @@ from src.ledger.sync import accounts, new_client, note, sync_all
 
 CHECK_DAYS = 7
 USAGE = ("Usage: python -m src.ledger check | sync | seed | tokens | totals [--dry-run] | "
-         "fixes [--apply]")
+         "fixes [--apply] | watchdog")
 
 
 async def check() -> int:
@@ -134,8 +135,36 @@ async def fixes(apply: bool = False) -> int:
     return 1 if result.problems else 0
 
 
+async def watchdog() -> int:
+    """What the credit watchdog sees now. Prints only: the hourly job makes the findings and the
+    messages."""
+    from src.config import get_settings
+    from src.db.session import AsyncSessionLocal
+    from src.ledger import watchdog as credit
+    async with AsyncSessionLocal() as db:
+        watches = await credit.load(db, datetime.now(timezone.utc))
+    for watch in watches:
+        if not watch.lines and not watch.incomplete:
+            continue
+        budget = (f"{credit.percent(watch)}% of its {credit.dollars(watch.budget_usd)} budget"
+                  if watch.budget_usd > 0 else "not watched")
+        print(f"{watch.label}: {credit.dollars(watch.paid_usd)} paid, {budget}"
+              + (", not all read yet" if watch.incomplete else "")
+              + f"; {credit.dollars(watch.plan_usd)} at list price on a plan")
+        for line in watch.lines:
+            usd = "no known price" if line.usd is None else credit.dollars(line.usd)
+            print(f"  {line.model} ({credit.SOURCE_WORDS[line.source]}): {usd}")
+            for route in line.routes:
+                print(f"    {route.model}: {route.saves_pct:.0f}% less"
+                      + (f" ({route.note})" if route.note else ""))
+    if unused := credit.unused_budgets(watches, get_settings()):
+        print("CREDIT_WATCHDOG_BUDGETS names no live project: " + ", ".join(unused))
+    print("Nothing was saved or sent.")
+    return 0
+
+
 COMMANDS = {"check": check, "sync": sync, "seed": seed_register, "tokens": tokens,
-            "totals": totals, "fixes": fixes}
+            "totals": totals, "fixes": fixes, "watchdog": watchdog}
 # Commands that take one flag, and the flag
 FLAGS = {"totals": ("--dry-run", "dry_run"), "fixes": ("--apply", "apply")}
 

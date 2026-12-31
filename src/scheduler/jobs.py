@@ -141,6 +141,11 @@ async def ledger_totals() -> None:
     await run_job()
 
 
+async def credit_watchdog() -> str | None:
+    from src.ledger.watchdog import run_job
+    return await run_job()
+
+
 JOBS = (
     JobSpec(
         id=HEARTBEAT, name="Scheduler heartbeat",
@@ -278,6 +283,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few queries and one docs write a project
         run=ledger_totals, timeout_seconds=300, module="ledger", quiet=True),
+    JobSpec(
+        id="credit-watchdog", name="Credit watchdog",
+        description="Sets each project's paid model spend of the last 30 days against its budget: "
+                    "a finding at 50, 80 and 100% with the cheaper models to try, and a Telegram "
+                    "message from 80%. Changes no model or key. Off when CREDIT_WATCHDOG is false.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A few queries, and at most one Telegram message a project (10 s each at most)
+        run=credit_watchdog, timeout_seconds=300, module="ledger", quiet=True),
     JobSpec(
         id="findings-ingest", name="Findings from Sentry and Plausible",
         description="Turns Sentry errors of the last 24 hours and Plausible's week-on-week "

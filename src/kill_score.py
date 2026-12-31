@@ -349,7 +349,8 @@ async def save(session_factory=AsyncSessionLocal, now: datetime | None = None) -
             s.project.key for s in scores.projects
             if s.project.key and s.judged.verdict in ("keep", "new")]
     async with session_factory() as db:
-        counts = await save_findings(db, drafts, scores.at, covered=[(key, FAMILY) for key in settled])
+        counts = await save_findings(db, drafts, scores.at, covered=[(key, FAMILY) for key in settled],
+                                     made_by=TYPE)
     return scores, counts
 
 
