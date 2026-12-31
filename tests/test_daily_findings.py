@@ -172,10 +172,10 @@ def test_friction_that_keeps_coming_back():
 
 
 def test_a_renewal_nobody_needs_and_a_registry_entry_that_is_gone():
-    due = Renewal("Cloudways Host", 14, "monthly", date(2027, 1, 9), 9, "Old Shop (retired)")
+    due = Renewal("Cloudways Host", 14, "monthly", date(2027, 1, 9), 9, "Old Shop (retired)", "1f2e3d4c")
     got = found(stage="paused", renewals=[due], gone=["Login: server/auth.js"])
     assert got["renewal"].title == "Cloudways Host renews on Jan 9 for $14.00: still needed?"
-    assert got["renewal"].family == "daily renewal cloudways-host "
+    assert got["renewal"].family == "daily renewal 1f2e3d4c "
     assert got["registry"].title == "1 reuse registry entry points at code that is gone"
 
 
@@ -372,6 +372,23 @@ async def test_something_critical_is_named_every_day(ggd):
         assert [p.title for p in daily.picks] == ["web is down on Render"]
 
 
+async def test_what_could_not_be_looked_at_again_is_not_named_as_if_it_were_so(ggd, db):
+    await put(service(ggd, "render", "suspended", "bad", name="web"))
+    await _again(0)
+    await db.execute("update service_reads set error = 'no answer'")
+    daily, counts = await look_now()
+    assert (daily.picks, daily.still_open, counts["quieted"]) == ([], 1, 0)
+    assert "Render" in [s.source for s in daily.skipped]
+
+
+async def test_a_job_that_did_not_look_lately_has_its_finding_named_once(ggd, db):
+    await put(JobsRegistry(apscheduler_id="findings-ingest", name="F", last_run=AT, last_result="failed"),
+              Recommendation(project_id=ggd, type="bug-fix", severity="critical", title="Crash", status="new",
+                             rationale="x", supporting_signals=["400 events", "Source: sentry o/ggd/1"]))
+    assert [p.title for p in (await _again(0))[0].picks] == ["Crash"]
+    assert (await look_now(now=NOW + timedelta(days=1)))[0].picks == []
+
+
 async def test_over_is_marked_quiet_but_not_while_its_source_is_unread(ggd, db):
     await put(repo(ggd, ci="failure"))
     await look_now()
@@ -496,7 +513,12 @@ async def test_income_that_was_not_read_is_not_no_income(ggd, db, monkeypatch):
     daily, _ = await look_now()
     assert daily.picks == []
     assert ("Income", ["GGD"]) in [(s.source, s.projects) for s in daily.skipped]
-    await put(IncomeSource(source="stripe", account="GGD", read_through=NOW, backfilled_at=NOW))
+    # A failed read may have missed the first sale, however fresh the one before it is
+    await put(IncomeSource(source="stripe", account="GGD", read_through=NOW, backfilled_at=NOW,
+                           last_run_at=NOW, last_ok_at=NOW - timedelta(hours=1), last_error="Stripe said no"))
+    daily, _ = await look_now()
+    assert daily.picks == [] and ("Income", ["GGD"]) in [(s.source, s.projects) for s in daily.skipped]
+    await db.execute("update income_sources set last_ok_at = last_run_at, last_error = null")
     daily, _ = await look_now()
     assert "Stripe had no sale in 30 days" in [e.text for e in daily.picks[0].evidence]
     await db.execute("delete from recommendations")
@@ -519,6 +541,14 @@ async def test_a_renewal_that_only_a_retired_project_uses(client, ggd, apx, db):
     (row,) = await findings(db)
     assert row["key"] == "APX" and row["title"].startswith("Old Host renews on ")
     assert any("used by Old Shop (retired)" in s for s in row["supporting_signals"])
+    # Another vendor with nearly the same name is another finding
+    alike = LedgerVendor(name="Old-Host", billing="fixed-monthly", amount_usd=12, renews_on=soon)
+    alike.dependencies = [LedgerDependency(project_id=old)]
+    await put(alike)
+    await look_now()
+    assert [r["title"][:8] for r in await findings(db)] == ["Old Host", "Old-Host"]
+    await db.execute("delete from ledger_dependencies where vendor_id = $1", alike.id)
+    await db.execute("delete from recommendations where title like 'Old-Host%'")
     # Not when a project that is worked on is about to use it
     await put(LedgerDependency(vendor_id=unused.id, project_id=ggd, status="planned"))
     assert (await look_now())[1]["quieted"] == 1
@@ -675,7 +705,8 @@ async def test_the_model_may_say_why_when_what_it_says_holds(ggd):
 
 @pytest.mark.parametrize("answer", [
     "1. 47 people were hurt by this.", "1. Look at https://evil.example now", "1. Kubernetes broke the checks.",
-    "1. Two commits are open.", "1. The checks of Kubernetes fail.", "It is all fine.", "1. " + "checks fail " * 30, "2. The checks fail."])
+    "1. Two commits are open.", "1. The checks of Kubernetes fail.",
+    "1. Acme checks fail.", "1. The checks fail. Acme is down.", "It is all fine.", "1. " + "checks fail " * 30, "2. The checks fail."])
 async def test_a_sentence_that_does_not_hold_is_left_out(ggd, answer):
     await put(repo(ggd, ci="failure"))
     model = Model(answer, answer)

@@ -1706,7 +1706,8 @@ finding.
 **The day's list** ranks every open finding, whoever made it: critical 100 points, high 60, medium 30, low 10,
 10 more for a live project, and 5 for each further source that says the same (two at most). It holds 5
 at most, 2 of a project unless critical, and only what is new to it: what it named in the last 7 days is not named
-again unless it got worse, was over in between or is critical. It is on top of the Findings page (`GET /api/findings/daily`), in
+again unless it got worse, was over in between or is critical. A finding whose source couldn't be read
+again today stays open, but isn't on the list. The list is on top of the Findings page (`GET /api/findings/daily`), in
 the morning brief and on `/recommend today`, and is kept as a `findings.daily` event (module `oracle`), so
 there is no table of its own.
 

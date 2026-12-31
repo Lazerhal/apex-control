@@ -122,6 +122,7 @@ class Renewal:
     on: date
     days: int
     used_by: str  # "Old Shop (retired)"
+    id: str       # the vendor's: two names can look alike
 
 
 @dataclass(frozen=True)
@@ -413,7 +414,7 @@ def renewal(f: Facts) -> list[Candidate]:
         f"If it isn't needed, cancel it before {r.on:%b} {r.on.day}. If it is, reject this.",
         [Evidence(COSTS, f"{r.vendor}: ${r.amount_usd:,.2f}, {r.billing}, renews in {count(r.days, 'day')}"),
          Evidence(COSTS, f"used by {r.used_by}")],
-        f"${r.amount_usd:,.2f} saved", subject=slug(r.vendor)) for r in f.renewals]
+        f"${r.amount_usd:,.2f} saved", subject=slug(r.id)) for r in f.renewals]
 
 
 # What kind of finding a task of each type makes (the kinds in APEX_MARKDOWN_SCHEMA.md)
