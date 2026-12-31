@@ -176,7 +176,12 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     Shipped, money, activity and intake cover the period. Stuck and next up are how things
     stand now. Lists are capped at LIST_LIMIT; the *_count fields count them whole."""
     until = datetime.now(timezone.utc)
-    since = until - PERIODS[period]
+    return await report_of(db, period, until - PERIODS[period], until)
+
+
+async def report_of(db: AsyncSession, period: str, since: datetime, until: datetime) -> ReportResponse:
+    """The report from since up to until, which is now. The first query of its transaction. Oracle's
+    weekly review asks for a little more than a week when the one before it was written late."""
     in_period = lambda column: and_(column >= since, column <= until)  # noqa: E731
     # Every query below reads one snapshot, so each list agrees with its count
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))

@@ -1,6 +1,7 @@
 """Oracle's weekly review (src/weekly_review.py), with a real database and a real git repo. The model
 and Telegram are faked."""
 import json
+import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -91,6 +92,10 @@ def test_a_good_answer_is_kept_whole():
     ("GGD's CI is fixed [3]", 'says "fixed", but it is also from something still open'),
     ("The approval requests are done [5]", 'says "done"'),
     ("GGD shipped its CI [2, 3]", 'says "shipped"'),
+    ("APX added the runbook for `apex-deploy` [4]", 'says "added"'),
+    ("APX has the runbook for `apex-deploy` ready [4]", 'says "ready"'),
+    ("The runbook of apx built [4]", 'says "built"'),
+    ("The checkout button of ggd [1]", "names GGD"),
     ("APX has news at https://example.com [1]", "there may be no links"),
     ("APX " + "very " * 80 + "[1]", "too long"),
 ])
@@ -111,6 +116,19 @@ def test_a_plan_is_made_of_what_is_still_open():
     assert [p.text for p in words.plan] == ["Get GGD's CI fixed, now that the footer is done"]
     assert "nothing it is from is open" in words.problems[0]
     assert ['says "fixed"' in problem for problem in words.problems[1:]] == [True, True]
+
+
+@pytest.mark.parametrize("line", [
+    "GGD is still blocked by its CI [3]", "GGD's CI failed and needs a look [3]",
+    "Nothing in APX is held up by an unanswered request [4, 5]"])
+def test_what_is_stuck_can_be_said(line):
+    assert MATERIAL.sentence(line)[1] == []
+
+
+def test_a_code_index_is_no_fact_number():
+    facts = [(DONE, Fact("APX: task done: Fix parts[0] crash", APX))]
+    kept, problems = Material(facts, [APX]).sentence("APX no longer has the `parts[0]` crash [1][1]")
+    assert problems == [] and kept.text == "APX no longer has the parts[0] crash"
 
 
 def test_an_open_facts_own_words_claim_nothing():
@@ -201,8 +219,10 @@ async def test_the_facts_of_a_week(client, db, apx, checkout):
     await change(db, apx, 1, "merged")
     await change(db, ggd, 2, "failed")
     await github_read(db, apx, ci="failure")
+    checkout.merge(1, "Forge's own")  # change() gives APX-1 the address of PR 1: said once
     checkout.merge(114, "One cost figure everywhere")
     checkout.merge(115, "Costs carry through")
+    await in_step(db, checkout)
     # Summed up by the overnight batch: its words stand for the title
     commit = checkout_head(checkout)
     await emit("change.summarized", "scribe", module="scribe", project_id=uuid.UUID(apx["id"]),
@@ -246,8 +266,12 @@ async def test_the_facts_of_a_week(client, db, apx, checkout):
         "2 new serious findings.")
 
 
+async def in_step(db, repo):
+    """The GitHub ingestor saw the commit the checkout has."""
+    await db.execute("update repo_activity set last_commit_sha = $1", checkout_head(repo))
+
+
 def checkout_head(repo):
-    import subprocess
     return subprocess.run(["git", "-C", str(repo.path), "rev-parse", "HEAD"], capture_output=True,
                           text=True, check=True).stdout.strip()
 
@@ -284,8 +308,8 @@ async def test_income_and_keys(client, db, apx):
                    amount_minor, net_minor)
                values ('stripe', 'a', gen_random_uuid()::text, $3, now(), $1, $2, $2)""",
             currency, net, kind)
-    await task(db, apx, "Rotate sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345", status="done",
-               done_hours=1)
+    for key in ("sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345", "nvapi-abcdefghijklmnopqrstuvwxyz"):
+        await task(db, apx, f"Rotate {key}", status="done", done_hours=1)
     week = await gather()
     assert sections(week)["Income"] == ["900 JPY net from 1 sale", "4.53 USD net from 1 sale, 1 refund"]
     assert week.of(INFO), "shown beside the review, never given to the model"
@@ -335,6 +359,35 @@ async def test_a_checkout_that_cannot_be_read_is_named(client, db, apx, checkout
     assert "Still here" in sections(week)["Changes merged"][0]
 
 
+async def test_a_checkout_behind_github_is_named(client, db, apx, checkout):
+    checkout.merge(7, "Fetched")
+    await github_read(db, apx)  # its newest commit is one the checkout doesn't have
+    week = await gather()
+    assert week.unread == ["all of what was merged into APX"]
+    assert sections(week) == {"Changes merged": ["APX: merged #7: Fetched"]}
+    # One from before the week changes nothing, and neither does another repo's
+    await db.execute("update repo_activity set last_commit_at = now() - interval '9 days'")
+    assert (await gather()).unread == []
+    await db.execute("update repo_activity set last_commit_at = now(), repo = 'o/before'")
+    assert (await gather()).unread == ["some projects' open pull requests"]
+
+
+async def test_a_late_review_starts_where_the_last_one_ended(client, db, apx):
+    async def days_covered(last_days_ago):
+        await db.execute("delete from events")
+        ended = datetime.now(timezone.utc) - timedelta(days=last_days_ago)
+        await emit(weekly_review.KIND, "oracle", module="oracle", payload={
+            "since": (ended - timedelta(days=7)).isoformat(), "until": ended.isoformat(),
+            "headline": {"text": "x"}, "points": [], "plan": [], "numbers": [], "parts": [], "model": None})
+        week = await gather()
+        return (week.until - week.since) / timedelta(days=1)
+    await task(db, apx, "In between", status="done", done_hours=24 * 7 + 12)
+    assert round(await days_covered(8), 2) == 8
+    assert "Tasks done" in sections(await gather())
+    # One written by hand in the week takes nothing away from it, and an old one doesn't count
+    assert await days_covered(3) == 7 and await days_covered(30) == 7
+
+
 async def test_nothing_found_is_not_nothing_there(client, apx):
     week = await gather()
     assert week.unread and week.sections == []
@@ -360,8 +413,9 @@ Next week:
 
 
 @pytest.fixture
-async def small_week(client, db, apx):
+async def small_week(client, db, apx, checkout):
     await github_read(db, apx)
+    await in_step(db, checkout)
     await task(db, apx, "Ship the checkout", status="done", done_hours=5)
     await task(db, apx, "Write the runbook", priority="high")
 
@@ -424,14 +478,17 @@ async def test_an_empty_week_asks_no_model(client):
 
 
 async def test_the_message(small_week, db, apx):
+    await finding(db, apx, "The sitemap is gone")
     for n in range(7):
         await task(db, apx, f"Stuck {n}", status="blocked")
-    review = await write(FakeModel(WORDS.replace("[2]", "[7]")))
+    review = await write(FakeModel(WORDS.replace("[2]", "[8]")))
     review.unread = ["what was merged into APX"]
     text = weekly_review.message(review)
     assert text.startswith("📋 Oracle's weekly review, ")
     assert "\n\nThe checkout shipped\n\nThis week:\n- APX has its checkout\n\nStuck now:\n" in text
-    assert text.count("- APX: blocked task: Stuck") == 5 and "… and 2 more\n\nNext week:\n- Write" in text
+    assert text.count("- APX: blocked task: Stuck") == 5 and (
+        "… and 2 more\n\nNew serious findings:\n- APX: new high finding: The sitemap is gone\n\n"
+        "Next week:\n- Write") in text
     assert ("In numbers (the week before):\ntasks done 1 (0), tasks added 9 (0), forge requests merged 0 (0)"
             in text)
     assert "model spend $0.00 ($0.00)" in text

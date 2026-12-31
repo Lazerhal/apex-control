@@ -156,7 +156,9 @@ to say which facts each sentence is from, and a sentence is only kept when
 An answer that fails is asked for once more, then the sentences that fail are left out. That stops made-up
 names, numbers and results, not every wrong reading, so the page shows under each sentence what it is
 from. When the model gives no answer (the GPU is held for more than 15 minutes, say) or nothing it wrote
-passes, the review goes out in plain facts and says why. What could not be read is named in it.
+passes, the review goes out in plain facts and says why. What could not be read is named in it, also a
+checkout that is behind GitHub, since nothing is fetched. A review written late, because the PC was off on
+Monday (up to a day and a half), starts where the last one ended, so no days are lost.
 
 Each review is an event (`review.written`, module `oracle`); `GET /api/weekly/reviews?limit=12` gives them.
 To add facts, such as another module's, add a function to `SOURCES` in `src/weekly_review.py`: it gets a

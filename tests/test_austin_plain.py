@@ -144,8 +144,8 @@ def test_only_commands_the_bot_has_are_used():
     assert understood("send me the brief", COMMANDS - {"brief"}) is None
     assert understood("weekly review") is None
     assert understood("weekly summary", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
-    assert understood("show me my weekly review", COMMANDS | {"weekly"}) == Understood(
-        RUN, "/weekly review")
+    for said in ("weekly review", "show me my weekly review", "send me the weekly review"):
+        assert understood(said, COMMANDS | {"weekly"}) == Understood(RUN, "/weekly review"), said
 
 
 def test_a_project_named_like_a_rule_word_keeps_the_rules():

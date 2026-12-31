@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
+from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -39,16 +40,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import llm
 from src.api.schemas import FINDING_CLOSED_STATUSES, ReportResponse, TaskBoardProject
 from src.config import get_settings
-from src.db.models import Event, Project, Recommendation, not_parked
+from src.db.models import Event, Project, Recommendation, RepoActivity, not_parked
 from src.db.session import AsyncSessionLocal
 from src.events import emit
+from src.github_ingest import repo_name
 from src.grok_guard import guard
 from src.ledger.rules import ZERO_DECIMAL
 from src.scribe.diff_summary import (
     BULLET, HEADLINE, LINK, MAX_HEADLINE, Known, NoBranch, _shown as shown, changes, fenced,
     folder_of_repo, summaries, unknown_names,
 )
-from src.scribe.handoff import GitFailed, one_line
+from src.scribe.handoff import GitFailed, _git as git, one_line
 from src.scribe.validate import SECRETS
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,7 @@ TASK = "oracle.weekly_review"  # in model_runs
 MODEL = "local"
 
 WEEK = timedelta(days=7)
+MAX_WEEK = timedelta(days=10)  # what a late review covers at most
 MAX_LINE = 160      # of one fact
 MAX_LINES = 20      # of one section
 MAX_MERGED = 30     # merged changes are most of what a busy week did
@@ -68,11 +71,12 @@ MESSAGE_LINES = 5
 UNREADABLE = 20     # stored reviews that may be passed over to find the ones asked for
 
 DONE, OPEN, INFO = "done", "open", "info"
-STUCK = "Stuck now"
+# Always in Austin's message, whatever the model wrote
+STUCK, SERIOUS = "Stuck now", "New serious findings"
 CI_FAILING = "CI is failing on the default branch"  # as project_health says it
 
 SYSTEM = """You are Oracle, the part of APEX that writes the weekly review for the owner of a few software \
-projects. You get a numbered list of facts: what was finished in the last seven days, and what is open now.
+projects. You get a numbered list of facts: what was finished this week, and what is open now.
 Answer in exactly this form and write nothing else:
 Headline: one plain sentence of at most 20 words on what mattered most this week [1, 4]
 This week:
@@ -204,13 +208,26 @@ async def forge_merged(db: AsyncSession, report: ReportResponse) -> Section | No
         total, f"{plural(total, 'Forge request')} merged")
 
 
+async def behind(folder: Path, project: Project, on_github: RepoActivity | None, since: datetime) -> bool:
+    """Whether GitHub had a commit of this week, when its ingestor last looked, that the checkout
+    doesn't: nothing here fetches."""
+    if on_github is None or not on_github.last_commit_sha or not on_github.last_commit_at \
+            or on_github.last_commit_at < since or on_github.repo != repo_name(project.github_repo):
+        return False
+    return await git(folder, "cat-file", "-e", f"{on_github.last_commit_sha}^{{commit}}") is None
+
+
 async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | None:
     """What was merged into each project's main branch: as the overnight batch summed it up
     (src/scribe/diff_summary.py), or under its own title. Read from the checkouts as they are."""
-    projects = list(await db.scalars(
-        select(Project).where(Project.deleted_at.is_(None), not_parked()).order_by(Project.key)))
+    rows = (await db.execute(
+        select(Project, RepoActivity).outerjoin(RepoActivity, RepoActivity.project_id == Project.id)
+        .where(Project.deleted_at.is_(None), not_parked()).order_by(Project.key))).all()
+    # Said already, as Forge's
+    by_forge = {(c.project.id, pr[1]) for c in report.shipped.forge_merged
+                if (pr := re.search(r"/pull/(\d+)$", c.pr_url or ""))}
     by_project, seen, unread = [], set(), []
-    for project in projects:
+    for project, on_github in rows:
         found = {s.commit: (s.merged_at, s.label, s.headline)
                  for s in await summaries(db, project.id, report.since)}
         read = not project.github_repo  # nothing is missing of a project that has no repo
@@ -219,14 +236,15 @@ async def merged_changes(db: AsyncSession, report: ReportResponse) -> Section | 
                 for change in await changes(folder, project.primary_branch, report.since):
                     name = f"#{change.number}" if change.number else change.commit[:7]
                     found.setdefault(change.commit, (change.merged_at, name, change.title))
-                read = True
+                read = not await behind(folder, project, on_github, report.since)
         except (NoBranch, GitFailed, OSError) as e:
             logger.warning("The merged changes of a project could not be read: %s", type(e).__name__)
             read = False
         if not read:
-            unread.append(f"what was merged into {label(_ref(project))}")
+            unread.append(f"{'all of ' if found else ''}what was merged into {label(_ref(project))}")
         new = [(commit, *rest) for commit, rest in found.items()
-               if commit not in seen and rest[0] <= report.until]
+               if commit not in seen and rest[0] <= report.until
+               and (project.id, rest[1].lstrip("#")) not in by_forge]
         seen |= found.keys()  # two projects may share a repo
         by_project.append([fact(f"merged {name}: {text}", _ref(project)) for _, _, name, text in
                            sorted(new, key=lambda item: item[1], reverse=True)])
@@ -280,7 +298,7 @@ async def new_findings(db: AsyncSession, report: ReportResponse) -> Section | No
     total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
     rows = (await db.execute(query.order_by(Recommendation.severity, came.desc(), Recommendation.id)
                              .limit(MAX_LINES))).all()  # "critical" comes before "high"
-    return Section("New serious findings", OPEN, [
+    return Section(SERIOUS, OPEN, [
         fact(f"new {f.severity} finding: {f.title}", _ref(p)) for f, p in rows],
         total, plural(total, "new serious finding"))
 
@@ -309,13 +327,19 @@ SOURCES: tuple[Source, ...] = (
 
 async def gather(sources: tuple[Source, ...] | None = None) -> Week:
     # Here, since GET /api/weekly/reviews is one of those routers and imports this module
-    from src.api.routers.reports import get_report
+    from src.api.routers.reports import report_of
     from src.api.routers.weekly import counted
+    until = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
-        report = await get_report("week", db)
+        since = until - WEEK
+        # Later than a week after the last one (the PC was off on Monday): from where that one ended
+        if (last := await reviews(db, 1)) and until - MAX_WEEK <= last[0].until < since:
+            since = last[0].until
     async with AsyncSessionLocal() as db:
-        now = await counted(db, report.since, report.until)
-        before = await counted(db, report.since - WEEK, report.since - timedelta(microseconds=1))
+        report = await report_of(db, "week", since, until)
+    async with AsyncSessionLocal() as db:
+        now = await counted(db, since, until)
+        before = await counted(db, since - (until - since), since - timedelta(microseconds=1))
 
     def number(text: str, name: str) -> Number:
         return Number(label=text, now=sum(getattr(p, name) for p in now.projects),
@@ -351,14 +375,19 @@ async def gather(sources: tuple[Source, ...] | None = None) -> Week:
 TITLE = re.compile(r"[\s*#_]*(this|next) week[\s*_]*:?[\s*_]*", re.IGNORECASE)
 # [3], [3, 7], [2-4], [facts 3 and 7]
 _CITES = r"\s*(?:facts?\s+)?(\d{1,4}(?:\s*(?:,|;|&|and|-|–)\s*\d{1,4})*)\s*"
-CITED = re.compile(rf"\s*\[{_CITES}\]", re.IGNORECASE)
+CITED = re.compile(rf"(?:\s+|^|(?<=\]))\[{_CITES}\]", re.IGNORECASE)  # not the [0] of parts[0]
 CITED_AT_THE_END = re.compile(rf"\s*\({_CITES}\)(?=\W*$)", re.IGNORECASE)
 COUNT_WORDS = re.compile(
     r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh"
     r"|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|dozens?|hundreds?|thousands?|twice"
     r"|doubled?|tripled?|percent)\b", re.IGNORECASE)
-FINISHED = re.compile(r"\b(?:finished|completed?|shipped|merged|fixed|done|released|launched|deployed"
-                      r"|resolved|closed|delivered|solved)\b", re.IGNORECASE)
+# What says that something happened: every word that ends in -ed but these, and a few others
+FINISHED = re.compile(
+    r"\b(?!(?:un\w+|blocked|stalled|delayed|failed|stopped|paused|queued|waited|remained|stayed|needed"
+    r"|required|requested|proposed|planned|scheduled|expected|limited|related|based|detailed|shared"
+    r"|hundred|need|feed|speed|seed|embed|proceed|exceed|indeed)\b)"
+    r"(?:\w{2,}ed|done|complete|built|made|sent|written|wrote|gone|ready|passing|(?:is|are|now|went|goes)"
+    r" live)\b", re.IGNORECASE)
 # In front of such a word in a plan: "get it merged" and "once it is done" claim nothing
 AIM = re.compile(r"\b(?:get|gets|getting|be|once|until|before|after|when|if)\b", re.IGNORECASE)
 
@@ -388,21 +417,21 @@ class Material:
 
     def question(self) -> str:
         lines = []
-        for state, title in ((DONE, "Finished in the last seven days:"), (OPEN, "Open now:")):
+        for state, title in ((DONE, "Finished this week:"), (OPEN, "Open now:")):
             listed = [f"{n}. {found.text}" for n, (s, found) in enumerate(self.facts, 1) if s == state]
             lines += [title, *(listed or ["(nothing)"]), ""]
         return "The facts:\n" + fenced("\n".join(lines).strip(), "FACTS")
 
     def named(self, sentence: str) -> list[TaskBoardProject]:
-        """The projects a sentence names, by key or by name. The longest names first, so that
-        "APEX Control" isn't also a project called "APEX"."""
+        """The projects a sentence names, by key or by name, in capitals or not. The longest names
+        first, so that "APEX Control" isn't also a project called "APEX"."""
         names = sorted(((name, p) for p in self.projects for name in {p.key, p.name} if name),
                        key=lambda item: len(item[0]), reverse=True)
         found = []
         for name, project in names:
             pattern = rf"(?<!\w){re.escape(name)}(?!\w)"
-            if re.search(pattern, sentence):
-                sentence = re.sub(pattern, " ", sentence)
+            if re.search(pattern, sentence, re.IGNORECASE):
+                sentence = re.sub(pattern, " ", sentence, flags=re.IGNORECASE)
                 found.append(project)
         return found
 
@@ -571,7 +600,7 @@ def message(review: WeeklyReview) -> str:
     listed("This week:", [point.text for point in review.points])
     for part in review.parts:
         # What was finished is in the model's words, when there are any
-        if (part.state == DONE and not review.points) or part.title == STUCK:
+        if (part.state == DONE and not review.points) or part.title in (STUCK, SERIOUS):
             listed(f"{part.title}:", part.lines[:MESSAGE_LINES], part.total)
     listed("Next week:", [step.text for step in review.plan])
     for part in review.parts:
