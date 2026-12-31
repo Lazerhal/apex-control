@@ -8,7 +8,8 @@ The next run finds the finding by it, so each issue (or site, kind and week) has
   brought up to date; its status is Hunter's and stays
 - rejected: left alone for good
 - done: left alone, except a Sentry issue that came back after Hunter marked it done (events
-  REOPEN_AFTER past that, or Sentry calls it regressed): it is new again, saying so
+  REOPEN_AFTER past that, or Sentry calls it regressed), or a page that Oracle still finds broken
+  that long after (src/site_look.py): it is new again, saying so
 
 An open finding of a Sentry project or Plausible site that was read whole this run, with no draft
 for it, has stopped: no events in the last 24 hours (or resolved in Sentry), or traffic back in
@@ -28,7 +29,7 @@ from src.findings_ingest.sources import REF_PREFIX, Draft
 
 logger = logging.getLogger(__name__)
 
-# A Sentry issue still happening this long after its finding was marked done was not fixed
+# What still happens this long after its finding was marked done was not fixed
 REOPEN_AFTER = timedelta(hours=24)
 OPEN = ("new", "reviewed", "accepted", "in-progress")
 CAME_BACK = " It came back after this finding was marked done."
@@ -43,7 +44,7 @@ QUIET_RATIONALE = {
     # src/scribe/freshness.py
     "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
     # src/site_look.py
-    "oracle": "The page looked fine at the last look. Before: ",
+    "oracle": "The page looked fine at the last look, or Oracle no longer looks at it. Before: ",
 }
 # The module a source's findings come from, when it isn't sentinel
 MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle"}
@@ -57,7 +58,7 @@ def ref_of(signals) -> str | None:
 
 
 def comes_back(draft: Draft, finding: Recommendation) -> bool:
-    if draft.source != "sentry" or draft.seen_again_at is None:
+    if draft.source not in ("sentry", "oracle") or draft.seen_again_at is None:
         return False
     done_at = finding.reviewed_at or finding.updated_at
     if done_at is None:

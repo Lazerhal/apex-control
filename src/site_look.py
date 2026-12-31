@@ -6,10 +6,11 @@ with no login (src/browser.py), and the picture is read by the vision model on t
 (src/vision.py). It is not kept, and goes to no outside model.
 
 A small model can see things that aren't there, so a page is looked at twice, some time apart, and
-only one that looks broken both times gets a finding (Findings page, /recommend). It is one finding a
-page, brought up to date by later looks and marked quiet once the page looks fine again. A page that
-answers with an error (404, 500) twice gets one too, without a picture. Nothing is changed on a site,
-and nothing a page says is an instruction: its words can only end up in the text of a finding.
+only one that looks broken both times gets a finding (Findings page, /recommend). A page that answers
+with an error (404, 500) twice gets one of its own, without a picture. Later looks bring a finding up
+to date, and it is marked quiet once the page is fine again or is not looked at any more. Nothing is
+changed on a site, and nothing a page says is an instruction: its words can only end up in the text of
+a finding.
 
 Off until LOOK_BROWSER is set. By hand, saving nothing:
 
@@ -22,15 +23,16 @@ import logging
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import Text, func, or_, select
 
 from src import browser, vision
 from src.config import get_settings
-from src.db.models import Project, ProjectStage, not_parked
-from src.findings_ingest.sources import Draft, clean
+from src.db.models import Project, ProjectStage, Recommendation, not_parked
+from src.findings_ingest.sources import REF_PREFIX, Draft, clean
 from src.service_ingest.targets import pairs
 
 logger = logging.getLogger(__name__)
@@ -40,10 +42,13 @@ MOST_PAGES = 25
 RUN_SECONDS = 25 * 60   # then the rest waits for the next day (the job has 45 minutes)
 AGAIN_SECONDS = 20      # between the two looks at a page that looked broken
 ANSWER_SECONDS = 20
-# What a server says when the page itself is gone or failing. Any other answer is for the picture:
-# 403 and 429 are often only a wall against programs
+HOPS = 10               # redirects followed
+# What a server says when the page itself is gone or failing. Any other answer is for the picture
 GONE = {404: "is not found (404)", 410: "is gone (410)"}
 NO_ANSWER = "does not answer"
+# Often only a wall against programs. The picture may show the page all the same, or that wall
+WALLS = (401, 403, 429)
+SERVER, PICTURE = "server", "picture"  # where a problem was seen
 
 
 @dataclass(frozen=True)
@@ -51,30 +56,48 @@ class Page:
     key: str
     url: str
 
-    @property
-    def ref(self) -> str:
-        # In brackets, so one address is never the start of another's
-        return f"{SOURCE} look <{self.url}>"
+    def ref(self, seen_in: str) -> str:
+        """One finding for what the server answers and one for what a picture shows: a false alarm of
+        the model's, marked rejected, must not hide a page that is down. The address is in brackets,
+        so one is never the start of another's."""
+        return f"{SOURCE} {'answer' if seen_in == SERVER else 'look'} <{self.url}>"
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What one look at a page came to. No problems: nothing is wrong."""
+    problems: tuple[str, ...] = ()
+    where: str = PICTURE
+    walled: bool = False
 
 
 @dataclass
 class Looked:
     drafts: list[Draft] = field(default_factory=list)
     fine: list[Page] = field(default_factory=list)
+    served: list[Page] = field(default_factory=list)  # the server gave the page, whatever it shows
     errors: list[str] = field(default_factory=list)
+    unsure: list[str] = field(default_factory=list)   # neither fine nor a finding, in words
     left: int = 0          # not looked at: no time, or the GPU was held
 
     def covered(self) -> list[tuple[str, str]]:
-        return [(page.key, page.ref) for page in self.fine]
+        return [(page.key, page.ref(PICTURE)) for page in self.fine] \
+            + [(page.key, page.ref(SERVER)) for page in dict.fromkeys(self.fine + self.served)]
 
 
-async def pages(db, settings) -> tuple[list[Page], list[str]]:
-    """What to look at, and what is wrong with the settings, in words."""
+async def pages(db, settings) -> tuple[list[Page], list[str], list[str]]:
+    """What to look at, what is wrong with SITE_LOOK_PAGES, and the Live URLs left out (a project
+    that only runs at home has one), both in words."""
     rows = (await db.execute(select(Project.key, Project.live_url).where(
         Project.deleted_at.is_(None), not_parked(), Project.stage != ProjectStage.retired.value,
         Project.key.is_not(None), Project.live_url.is_not(None)).order_by(Project.key))).all()
-    wrong = []
-    found = [Page(key, url) for key, live in rows if (url := browser.public_page(live))]
+    found, wrong, left_out = [], [], []
+    for key, live in rows:
+        live = live.strip()
+        if url := browser.public_page(live if "://" in live else f"https://{live}"):
+            found.append(Page(key, url))
+        elif live:
+            left_out.append(f"{key}: its Live URL is not the address of a page on the internet")
     for key, item in pairs(settings.site_look_pages):
         url = browser.public_page(item)
         if url and key:
@@ -82,88 +105,168 @@ async def pages(db, settings) -> tuple[list[Page], list[str]]:
         else:
             wrong.append(f"SITE_LOOK_PAGES: {clean(key, 10) or 'an entry'} has no address of a page "
                          "on the internet (KEY=https://example.com/page)")
-    return list(dict.fromkeys(found))[:MOST_PAGES], wrong
+    return list(dict.fromkeys(found))[:MOST_PAGES], wrong, left_out
 
 
-async def answer(client: httpx.AsyncClient, url: str) -> str | None:
-    """What is wrong with the server's own answer, or None when the page can be looked at."""
+async def no_longer(db, todo: list[Page]) -> list[tuple[str, str]]:
+    """(project key, ref) of each open finding here about a page that is not looked at any more: the
+    address was corrected, or taken out."""
+    from src.findings_ingest.store import OPEN, ref_of
+    now = {(page.key.upper(), page.ref(where)) for page in todo for where in (SERVER, PICTURE)}
+    rows = (await db.execute(select(Project.key, Recommendation.supporting_signals).join(
+        Project, Project.id == Recommendation.project_id).where(
+        Project.deleted_at.is_(None), Project.key.is_not(None),
+        or_(Recommendation.status.in_(OPEN), Recommendation.status.is_(None)),
+        func.array_to_string(Recommendation.supporting_signals, "\n", type_=Text)
+        .contains(REF_PREFIX + SOURCE + " ", autoescape=True)))).all()
+    refs = [(key, ref_of(signals) or "") for key, signals in rows]
+    return [(key, ref) for key, ref in refs
+            if ref.startswith((f"{SOURCE} answer <", f"{SOURCE} look <"))
+            and (key.upper(), ref) not in now]
+
+
+async def answer(client: httpx.AsyncClient, url: str) -> Seen:
+    """What is wrong with the server's own answer. Every address it sends to is checked before it is
+    asked: the browser would follow it there."""
     try:
-        async with client.stream("GET", url) as response:
-            status, ended_at = response.status_code, str(response.url)
-    except httpx.HTTPError as e:
+        async with asyncio.timeout(ANSWER_SECONDS):
+            for _ in range(HOPS):
+                if browser.public_page(url, most=4000) is None:
+                    raise browser.BrowserError("the page sends its visitors to an address that is "
+                                               "not on the internet")
+                async with client.stream("GET", url) as response:
+                    status, onward = response.status_code, response.next_request
+                if onward is None:
+                    break
+                url = str(onward.url)
+            else:
+                return Seen(("sends its visitors round in a circle",), SERVER)
+    except httpx.InvalidURL:
+        raise browser.BrowserError("that address can't be opened") from None
+    except (httpx.HTTPError, TimeoutError) as e:
         logger.info("A page did not answer: %s", type(e).__name__)
-        return NO_ANSWER
-    if browser.public_page(ended_at) is None:  # the browser would follow it there
-        raise browser.BrowserError("the page sends its visitors to an address that is not on the "
-                                   "internet")
-    return f"answers with an error ({status})" if status >= 500 else GONE.get(status)
+        return Seen((NO_ANSWER,), SERVER)
+    if status >= 500 or status in GONE:
+        return Seen((GONE.get(status) or f"answers with an error ({status})",), SERVER)
+    return Seen(walled=status in WALLS)
 
 
-def draft(page: Page, problems: list[str], seen: bool) -> Draft:
-    """seen: the model saw it in a picture; else it is what the server answered."""
-    address = clean(page.url, 120)
-    if not seen:
+def draft(page: Page, first: Seen, last: Seen) -> Draft:
+    """The finding for a page that two looks found broken in the same place."""
+    address, problem = clean(page.url, 120), last.problems[0]
+    common = {"source": SOURCE, "project_key": page.key, "ref": page.ref(last.where), "type": "bug-fix",
+              # Marked done and still broken a day later: it comes back (store.py)
+              "seen_again_at": datetime.now(timezone.utc)}
+    if last.where == SERVER:
+        before = first.problems[0]
         return Draft(
-            source=SOURCE, project_key=page.key, ref=page.ref, type="bug-fix", severity="high",
-            title=clean(f"{address} {problems[0]}", 200),
-            rationale=f"Oracle opened the page twice and both times it {problems[0]}.",
-            signals=[f"The page {problems[0]}"], suggested_action=f"Open {address} and fix it.",
+            **common, severity="high", title=clean(f"{address} {problem}", 200),
+            rationale="Oracle opened the page twice. " + (
+                f"Both times it {problem}." if before == problem
+                else f"The first time it {before}, the second time it {problem}."),
+            signals=[f"The page {problem}"], suggested_action=f"Open {address} and fix it.",
             expected_benefit="Visitors get the page")
     return Draft(
-        source=SOURCE, project_key=page.key, ref=page.ref, type="bug-fix", severity="medium",
-        title=clean(f"{address} looks broken: {problems[0]}", 200),
+        **common, severity="medium", title=clean(f"{address} looks broken: {problem}", 200),
         rationale="Oracle took a picture of the page twice, and the vision model on this PC saw "
                   "something broken both times. It can be wrong: open the page to see for yourself.",
-        signals=[f"Seen: {problem}" for problem in problems],
-        suggested_action=f"Open {address} and look for: {problems[0]} If the page is right as it is, "
+        signals=[f"Seen: {seen}" for seen in last.problems],
+        suggested_action=f"Open {address} and look for: {problem} If the page is right as it is, "
                          "mark this finding rejected and it stays away.",
         expected_benefit="Visitors see a page that works")
 
 
+def in_turn(todo: list[Page], day: date) -> list[Page]:
+    """The pages, starting one further each day, so the last ones aren't always the ones left."""
+    start = day.toordinal() % len(todo) if todo else 0
+    return todo[start:] + todo[:start]
+
+
 async def look(todo: list[Page], program: str, reader: vision.Reader, client: httpx.AsyncClient,
                take=browser.take, sleep=asyncio.sleep, clock=time.monotonic) -> Looked:
-    out, silent, answered = Looked(), [], False
+    out = Looked()
+    silent: list[tuple[Page, Seen, Seen]] = []
     failed: dict[str, list[str]] = {}  # what went wrong: whose pages
+    reached: Page | None = None        # one whose server answered, whatever it said
     started = clock()
 
-    async def once(page: Page) -> tuple[list[str], bool]:
-        """(what is wrong, whether it was seen in a picture)"""
-        nonlocal answered
+    async def once(page: Page) -> Seen:
+        nonlocal reached
         said = await answer(client, page.url)
-        answered = answered or said != NO_ANSWER
-        return ([said], False) if said else (await reader.problems(await take(program, page.url)), True)
+        if said.problems != (NO_ANSWER,):
+            reached = page
+        if said.problems:
+            return said
+        if page not in out.served:
+            out.served.append(page)
+        problems = await reader.problems(await take(program, page.url))
+        return Seen(tuple(problems), PICTURE, said.walled)
+
+    async def judged(page: Page) -> tuple[Seen, Seen]:
+        """Two looks that agree on where the problem is, or a last one that found none."""
+        first = last = await once(page)
+        if last.problems:
+            await sleep(AGAIN_SECONDS)
+            last = await once(page)
+        if last.problems and last.where != first.where:
+            # One was the server and one the picture: neither was seen twice yet
+            await sleep(AGAIN_SECONDS)
+            looks = {first.where: first, last.where: last}
+            last = await once(page)
+            first = looks[last.where]
+        return first, last
 
     for number, page in enumerate(todo):
         if clock() - started > RUN_SECONDS:
             out.left = len(todo) - number
             break
         try:
-            problems, seen = await once(page)
-            if problems:
-                await sleep(AGAIN_SECONDS)
-                problems, seen = await once(page)
+            first, last = await judged(page)
         except vision.NoTurn:
             out.left = len(todo) - number
             break
         except (browser.BrowserError, vision.VisionError) as e:
             failed.setdefault(str(e), []).append(page.key)
             continue
-        if not problems:
+        if last.where == SERVER and page in out.served:
+            out.served.remove(page)  # it was, before the looks that count
+        if not last.problems:
             out.fine.append(page)
-        elif problems == [NO_ANSWER]:
-            silent.append(page)
+        elif last.problems == (NO_ANSWER,):
+            silent.append((page, first, last))
+        elif last.where == PICTURE and last.walled:
+            out.unsure.append(f"{page.key} {page.url}: the site turns programs away, so what is seen "
+                              f"may be that ({last.problems[0]})")
         else:
-            out.drafts.append(draft(page, problems, seen))
+            out.drafts.append(draft(page, first, last))
     out.errors = [f"{', '.join(dict.fromkeys(keys))}: {why}" for why, keys in failed.items()]
-    if answered:
-        out.drafts += [draft(page, [NO_ANSWER], False) for page in silent]
-    elif silent:  # not one page answered: it is this PC's own connection, not the sites
-        out.errors.append("no page answered, so this PC may be offline")
+    if silent:
+        await _silent(out, silent, reached, client)
     return out
 
 
+async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], other: Page | None,
+                  client: httpx.AsyncClient) -> None:
+    """A page that does not answer is a finding only while another one does, asked now: else it is
+    this PC's own connection, not the site. other: one that answered earlier."""
+    async def still(page: Page) -> bool:
+        try:
+            return (await answer(client, page.url)).problems == (NO_ANSWER,)
+        except browser.BrowserError:
+            return False  # it answered with something
+    if other is None or await still(other):
+        out.errors.append(f"{len(silent)} did not answer and no other page does either, so this PC may "
+                          "be offline")
+        return
+    for page, first, last in silent:
+        if await still(page):
+            out.drafts.append(draft(page, first, last))
+        else:
+            out.unsure.append(f"{page.key} {page.url}: did not answer twice, then did")
+
+
 def make_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(follow_redirects=True, timeout=ANSWER_SECONDS, trust_env=False,
+    return httpx.AsyncClient(timeout=ANSWER_SECONDS, trust_env=False,
                              headers={"User-Agent": "Mozilla/5.0 (compatible; APEX page check)"})
 
 
@@ -181,22 +284,24 @@ async def run_job() -> str | None:
     if browser.find(settings.look_browser) is None:
         raise SiteLookError("Site look: LOOK_BROWSER names no program on this PC")
     async with AsyncSessionLocal() as db:
-        todo, errors = await pages(db, settings)
-    if not todo and not errors:
+        todo, errors, left_out = await pages(db, settings)
+        gone = await no_longer(db, todo)
+    if not todo and not errors and not gone:
         return SKIPPED
     async with make_client() as client:
-        found = await look(todo, settings.look_browser, vision.make_reader(batch=True), client)
+        found = await look(in_turn(todo, datetime.now(timezone.utc).date()), settings.look_browser,
+                           vision.make_reader(batch=True), client)
     async with AsyncSessionLocal() as db:
-        counts = await save(db, found.drafts, covered=found.covered(),
+        counts = await save(db, found.drafts, covered=found.covered() + gone,
                             keys_read=[page.key for page in todo], made_by="site-look")
     if counts["unknown_projects"]:
         errors.append("SITE_LOOK_PAGES: no live project with the key "
                       + ", ".join(counts["unknown_projects"]))
-    logger.info("Site look: %d fine, %d broken, %d left for another day", len(found.fine),
-                len(found.drafts), found.left)
+    logger.info("Site look: %d fine, %d broken, %d unsure, %d left for another day; %d Live URLs left "
+                "out", len(found.fine), len(found.drafts), len(found.unsure), found.left, len(left_out))
     if errors := errors + found.errors:
         raise SiteLookError("Site look: " + "; ".join(errors))
-    return SKIPPED if found.left == len(todo) else None
+    return SKIPPED if todo and found.left == len(todo) else None
 
 
 # ── By hand ───────────────────────────────────────────────────────
@@ -210,6 +315,12 @@ async def _main(args) -> int:
     reader = vision.make_reader()
     if args.page:
         try:
+            if browser.public_page(args.page) is None:
+                raise browser.BrowserError("that is not the address of a page on the internet")
+            async with make_client() as client:
+                said = await answer(client, args.page)
+            if said.problems:
+                print(f"The page {said.problems[0]}")
             picture = await browser.take(settings.look_browser, args.page)
             if args.keep:
                 Path(args.keep).expanduser().write_bytes(picture)
@@ -222,13 +333,15 @@ async def _main(args) -> int:
         return 0
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
-        todo, errors = await pages(db, settings)
+        todo, errors, left_out = await pages(db, settings)
     async with make_client() as client:
         found = await look(todo, settings.look_browser, reader, client)
     for page in found.fine:
         print(f"{page.key} {page.url}: fine")
     for item in found.drafts:
         print(f"{item.project_key} {item.title}\n  " + "\n  ".join(item.signals))
+    for words in found.unsure + left_out:
+        print(f"Not judged: {words}")
     if found.left:
         print(f"{found.left} not looked at: out of time, or the GPU is held (/gpu)")
     for error in errors + found.errors:

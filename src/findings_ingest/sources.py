@@ -25,7 +25,8 @@ REF_PREFIX = "Source: "
 class Draft:
     """One finding a reader wants there to be. store.py makes it, or updates the one it made
     before for the same ref."""
-    source: str          # sentry, plausible or posthog, or scribe (src/scribe/freshness.py)
+    # sentry, plausible or posthog, or scribe (src/scribe/freshness.py) or oracle (src/site_look.py)
+    source: str
     project_key: str     # the APEX project key it belongs to (GGD)
     ref: str             # stable for the same issue or the same site, kind and week
     type: str
@@ -38,7 +39,7 @@ class Draft:
     # Plausible: an open finding whose ref starts with this is the same finding from an
     # earlier week (or of another severity), and is updated rather than made again
     family: str | None = None
-    # Sentry: a finding Hunter marked done comes back as new if this is after he did
+    # Sentry and Oracle: a finding Hunter marked done comes back as new if this is after he did
     seen_again_at: datetime | None = None
     regressed: bool = False
 

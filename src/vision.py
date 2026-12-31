@@ -203,8 +203,9 @@ Say whether something on it is plainly broken. Answer in JSON:
 Broken means: an error message, a page that says it was not found or can't be shown, a page that is
 blank or still loading, pictures that did not load, words printed over other words, or code or
 placeholders where words belong, such as undefined, NaN or {{name}}. These are not broken: the
-design, the wording, small or grey text, adverts, cookie notices, sign-in pages, and a page that goes
-on below the picture or ends before it."""
+design, the wording, small or grey text, adverts, cookie notices, sign-in pages, a page that only
+checks whether its visitor is a person or says it blocked this one, and a page that goes on below the
+picture or ends before it."""
 
 
 def _object(**properties) -> dict:

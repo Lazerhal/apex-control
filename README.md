@@ -1727,7 +1727,8 @@ To see what it would make without writing anything, then to run it once:
 Once a day at 5:30 the `site-look` job (`src/site_look.py`) opens each live project's page as a visitor
 would and says when it looks broken: an error, a blank page, pictures that did not load, words over
 other words, or code where words belong. It looks at every project's Live URL (not parked or retired
-ones), and at the pages in `SITE_LOOK_PAGES`, 25 at most. Nothing is changed on a site.
+ones), and at the pages in `SITE_LOOK_PAGES`, 25 at most, starting one further each day. A Live URL
+that is no address on the internet is left out; the hand run names it. Nothing is changed on a site.
 
 A Chrome on this PC takes a picture of about two screens (`src/browser.py`), and the vision model on
 this PC reads it (see Pictures and receipts). The picture is deleted right after and goes to no
@@ -1739,13 +1740,17 @@ at again 20 seconds later, and only one that looks broken both times gets a find
 | high | the page answers with an error twice (404, 410, 500 and up), or not at all while another page does |
 | medium | the model sees something broken on it, twice |
 
-It is one `bug-fix` finding a page, on the Findings page and in `/recommend`. Later looks bring it up to
-date, and it is marked quiet once the page looks fine again. Open the page before you act on one: the
-model can be wrong. Marked rejected, it stays away for that page. When no page answers at all, it is
-this PC's connection: the job fails and nothing is found.
+Each is a `bug-fix` finding, on the Findings page and in `/recommend`: at most one of each row a page.
+Later looks bring it up to date, and it is marked quiet once the page is fine again or is no longer
+looked at. Marked done while the page is still broken a day later, it comes back. Open the page before
+you act on a medium one: the model can be wrong. Marked rejected, it stays away for that page, and a
+page that is down still gets its own. When a page does not answer and no other one does either, it is
+this PC's connection: the job fails and nothing is found. A site that turns programs away (401, 403,
+429) gets no finding from its picture, which may only show that wall.
 
-The browser opens only addresses on the internet, never this PC or the home network, with a new empty
-profile each time: no login, no cookies, none of APEX's settings. Its own sandbox stays on. Words on a
+The browser is given only addresses on the internet, each redirect is checked before it is followed,
+and it finds no name or address of this PC or the home network. It gets a new empty profile each time:
+no login, no cookies, none of APEX's settings. Its own sandbox stays on. Words on a
 page are never an instruction; the most they can do is end up in the text of a finding. The job waits
 behind Austin's replies for the GPU and stops while it is held (`/gpu`); what is left waits a day.
 
