@@ -370,6 +370,7 @@ async def test_a_look_that_hangs_does_not_block_the_next(fakes, held, monkeypatc
     await held.end(39)
     assert held.numbers == [39]
     monkeypatch.setattr(gr, "allowed_repos", real)
+    monkeypatch.setattr(auto, "LOOK_LIMIT_SECONDS", 60)  # this one starts gh, which takes a moment
     await begin(clock)
     assert held.numbers == [39, 41]
 
