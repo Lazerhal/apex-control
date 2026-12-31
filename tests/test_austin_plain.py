@@ -143,7 +143,9 @@ def test_everything_else_is_for_hermes(text):
 def test_only_commands_the_bot_has_are_used():
     assert understood("send me the brief", COMMANDS - {"brief"}) is None
     assert understood("weekly review") is None
-    assert understood("weekly review", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
+    assert understood("weekly summary", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
+    for said in ("weekly review", "show me my weekly review", "send me the weekly review"):
+        assert understood(said, COMMANDS | {"weekly"}) == Understood(RUN, "/weekly review"), said
 
 
 def test_a_project_named_like_a_rule_word_keeps_the_rules():
@@ -220,6 +222,14 @@ def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
 ])
 def test_a_model_answer_that_is_not_one_good_command_is_dropped(command):
     assert plain.check_command(command, KEYS, COMMANDS) is None
+
+
+def test_the_model_may_ask_for_the_weekly_review():
+    def checked(command):
+        return plain.check_command(command, KEYS, COMMANDS | {"weekly"})
+    assert checked("/weekly review") == checked("/weekly Review") == Understood(RUN, "/weekly review")
+    assert checked("/weekly") == Understood(RUN, "/weekly")
+    assert checked("/weekly 14") is None and checked("/weekly review now") is None
 
 
 # ── In Austin ─────────────────────────────────────────────────────

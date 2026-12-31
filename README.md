@@ -229,8 +229,45 @@ events per module; new ideas, findings, Scout reports and approvals; machine ale
 project gets a health of good, watch or attention with its reasons (CI failing, critical
 findings, docs in conflict and a failed GitHub read need attention; critical or blocked tasks,
 high findings, stale docs, a low spec score or no commit for 30 days on a live or active project,
-and a cost flag are worth watching). Oracle's written weekly review (Stage 5) and `/weekly` add
-their own words later; the page is the review's data until then.
+and a cost flag are worth watching). "Last week" starts with Oracle's written review.
+
+### Oracle's weekly review
+
+Every Monday at 7:15 the `weekly-review` job (`src/weekly_review.py`) writes up the last seven days: a
+headline, how the week went, and a plan for the next one. Austin sends it, the Reports page shows it
+under "Last week" with the eleven before it, and `/weekly review` sends the newest one again. It reads
+what is stored and each project's main branch, and changes nothing. `WEEKLY_REVIEW=false` in `.env`
+turns it off (then restart `apex-api`). By hand, from the live folder:
+
+    .venv/bin/python -m src.weekly_review          # writes one now and prints it, keeps nothing
+    .venv/bin/python -m src.weekly_review --save   # what the job does, now: kept, and sent to Telegram
+    .venv/bin/python -m src.weekly_review --show   # the newest one there is
+
+Code works out the facts: tasks done, Forge requests and changes merged (in the overnight batch's
+words where it summed one up, else under its own title), what is stuck, projects that need attention,
+serious new findings, what is next up and income, and the counts beside the week before's. The `local`
+model (qwen3:14b on this PC, so nothing leaves it and it costs nothing) then puts them into words. It has
+to say which facts each sentence is from, and a sentence is only kept when
+
+- every name and number in it is in those facts, and they are about the project it names;
+- it gives no counts of its own;
+- it says how things stand as its facts do (`src/weekly_claims.py`, by a list of words): of something
+  still open that it is open, never that it is done, passes or is back, and of something finished never
+  that it is broken. A plan has something open behind it.
+
+An answer that fails is asked for once more, then the sentences that fail are left out. That stops made-up
+names and numbers and the usual ways of getting a state wrong, not every wrong reading, so the page shows
+under each sentence what it is from. When the model gives no answer (the GPU is held for more than 15 minutes, say) or nothing it wrote
+passes, the review goes out in plain facts and says why. What could not be read is named in it, also a
+checkout that is behind GitHub, since nothing is fetched. A review written late (the PC was
+off on Monday, up to a day and a half), or after a Monday without one, starts where the last one ended and
+says how many days it covers. That is 31 at most, and it names the days before those as missing.
+
+Each review is an event (`review.written`, module `oracle`); `GET /api/weekly/reviews?limit=12` gives them.
+To add facts, such as another module's, add a function to `SOURCES` in `src/weekly_review.py`: it gets a
+database session and the week's report, and returns a `Section` or nothing (`fact(..., states=True)` for a
+fact that says how things are, not what somebody wants done). One that fails costs the
+review only its own section.
 
 ### Kill score
 
@@ -630,7 +667,8 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
 - `/weekly` (or `/weekly 14`, 1 to 31 days) counts what happened, from `GET /api/weekly`: per live
   project the tasks finished (with their titles) and added, notes, handoffs, Forge change requests
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
-  model calls with their cost. Nothing is written and no model is asked.
+  model calls with their cost. Nothing is written and no model is asked. `/weekly review` sends the last
+  review Oracle wrote (Oracle's weekly review, above).
 - `/build` lists the ideas with their refs. `/build ref` files an `idea.to_spec` request (L2,
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a

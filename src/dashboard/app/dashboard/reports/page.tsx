@@ -1,6 +1,7 @@
 'use client';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import ReviewSection from './review-section';
 import { apiFetch } from '@/lib/api';
 import {
   HEALTH_COLORS,
@@ -151,6 +152,8 @@ export default function ReportsPage() {
         </div>
       )}
 
+      {period === 'week' && <ReviewSection loadedAt={r?.until} />}
+
       {stale && r && (
         <p role="status" style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
           {failedPeriod === period ? '' : `Loading the last ${period}... `}The report below is still the last {r.period}.
@@ -160,8 +163,7 @@ export default function ReportsPage() {
         <div style={{ opacity: stale ? 0.5 : 1 }}>
           <p style={{ fontSize: '15px', margin: '0 0 6px' }}>{headline(r)}</p>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 20px' }}>
-            Worked out just now from what APEX stores.{r.period === 'week'
-              && " Oracle's written weekly review (Stage 5) will add its own summary and next week's plan here."}
+            Worked out just now from what APEX stores.
           </p>
 
           <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
