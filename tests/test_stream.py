@@ -283,8 +283,9 @@ async def test_a_close_that_hangs_does_not_hold_the_stream(monkeypatch):
 
 
 @pytest.mark.filterwarnings("ignore:The garbage collector is trying to clean up")
+@pytest.mark.parametrize("stopped", [False, True], ids=["waited for", "waiter cancelled"])
 async def test_a_connection_that_went_silent_does_not_keep_its_place(database, monkeypatch,
-                                                                     caplog):
+                                                                     caplog, stopped):
     """Its close never ends: asyncpg waits without a limit for an answer to its cancel request."""
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     # A log record that pytest keeps would hold on to the connection
@@ -316,9 +317,15 @@ async def test_a_connection_that_went_silent_does_not_keep_its_place(database, m
         assert await stream_module._load_event_json(str(uuid.uuid4())) is None
         monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.3)
         silent.set()
+        load = asyncio.create_task(stream_module._load_event_json(str(uuid.uuid4())))
+        if stopped:
+            await asyncio.sleep(0.1)
+            assert stream_module._loads
+            load.cancel()
         async with asyncio.timeout(5):
-            with pytest.raises(TimeoutError, match="did not close"):
-                await stream_module._load_event_json(str(uuid.uuid4()))
+            with pytest.raises(asyncio.CancelledError if stopped else TimeoutError):
+                await load
+        del load  # its error would hold on to the connection too
         assert await wait_until(lambda: not stream_module._loads)
         assert await wait_until(lambda: engine.pool.checkedout() == 0)
     finally:

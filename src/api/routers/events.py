@@ -45,8 +45,9 @@ def _load_done(task: asyncio.Task) -> None:
     _loads.discard(task)
     if task.cancelled():
         # The cut-off left its connection to garbage collection, which alone gives its place in the
-        # pool back and may be hours away. Costly, but only a database that went silent gets here
-        asyncio.get_running_loop().call_soon(gc.collect)
+        # pool back and may be hours away. A second later, as the stream's own error must be gone too.
+        # Costly, but only a database that went silent gets here
+        asyncio.get_running_loop().call_later(1, gc.collect)
     else:
         task.exception()  # seen, so asyncio doesn't log it as never retrieved
 
@@ -57,13 +58,15 @@ async def _load_event_json(event_id: str) -> str | None:
     task = asyncio.create_task(_read_event_json(event_id))
     _loads.add(task)
     task.add_done_callback(_load_done)
+    limit = DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS
+    # Cut off after all, once, whether or not a stream still waits: a query's connection that went
+    # silent would otherwise keep its place in the pool until a restart. _load_done gets it back
+    cut_off = asyncio.get_running_loop().call_later(limit, task.cancel)
+    task.add_done_callback(lambda _: cut_off.cancel())
     # Shielded so a client disconnect leaves no load behind that ends in time
     with anyio.CancelScope(shield=True):
-        await asyncio.wait({task}, timeout=DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS)
-    if not task.done():
-        # Cut off after all, once: a query's connection that went silent would otherwise keep its
-        # place in the pool until a restart. _load_done then gets that place back
-        task.cancel()
+        await asyncio.wait({task}, timeout=limit)
+    if not task.done() or task.cancelled():
         raise TimeoutError("The database did not answer, and its connection did not close")
     return task.result()
 
