@@ -42,9 +42,11 @@ QUIET_RATIONALE = {
               "Before: ",
     # src/scribe/freshness.py
     "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
+    # src/site_look.py
+    "oracle": "The page looked fine at the last look. Before: ",
 }
 # The module a source's findings come from, when it isn't sentinel
-MODULES = {"ledger": "ledger", "scribe": "scribe"}
+MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle"}
 
 
 def ref_of(signals) -> str | None:

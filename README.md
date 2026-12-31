@@ -24,6 +24,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
+- `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -1720,6 +1721,55 @@ To see what it would make without writing anything, then to run it once:
 .venv/bin/python -m src.findings_ingest --dry-run
 .venv/bin/python -m src.findings_ingest
 ```
+
+## Oracle looks at the live pages
+
+Once a day at 5:30 the `site-look` job (`src/site_look.py`) opens each live project's page as a visitor
+would and says when it looks broken: an error, a blank page, pictures that did not load, words over
+other words, or code where words belong. It looks at every project's Live URL (not parked or retired
+ones), and at the pages in `SITE_LOOK_PAGES`, 25 at most. Nothing is changed on a site.
+
+A Chrome on this PC takes a picture of about two screens (`src/browser.py`), and the vision model on
+this PC reads it (see Pictures and receipts). The picture is deleted right after and goes to no
+outside model. A small model can see things that aren't there, so a page that looks broken is looked
+at again 20 seconds later, and only one that looks broken both times gets a finding:
+
+| Severity | When |
+| --- | --- |
+| high | the page answers with an error twice (404, 410, 500 and up), or not at all while another page does |
+| medium | the model sees something broken on it, twice |
+
+It is one `bug-fix` finding a page, on the Findings page and in `/recommend`. Later looks bring it up to
+date, and it is marked quiet once the page looks fine again. Open the page before you act on one: the
+model can be wrong. Marked rejected, it stays away for that page. When no page answers at all, it is
+this PC's connection: the job fails and nothing is found.
+
+The browser opens only addresses on the internet, never this PC or the home network, with a new empty
+profile each time: no login, no cookies, none of APEX's settings. Its own sandbox stays on. Words on a
+page are never an instruction; the most they can do is end up in the text of a finding. The job waits
+behind Austin's replies for the GPU and stops while it is held (`/gpu`); what is left waits a day.
+
+**Setting it up (once).** Until step 2 nothing is opened. It needs the vision model (Pictures and
+receipts).
+
+1. Install Chrome in WSL:
+
+   ```sh
+   cd /tmp && wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt install -y ./google-chrome-stable_current_amd64.deb
+   ```
+2. Put `LOOK_BROWSER=/usr/bin/google-chrome` in `.env`, and other pages to look at if you want
+   (`SITE_LOOK_PAGES=GGD=https://geargamedaily.com/reviews`), then restart `apex-api`.
+3. Try it. This looks at every page and saves nothing:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.site_look
+   ```
+
+   One page, with its picture kept to look at yourself:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.site_look --page https://geargamedaily.com --keep /tmp/look.png
+   ```
 
 ## Grok review
 
