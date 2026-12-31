@@ -84,6 +84,11 @@ async def covert_batch() -> None:
     await start_in_covert()
 
 
+async def weekly_review() -> str | None:
+    from src.weekly_review import run_job
+    return await run_job()
+
+
 async def machine_readings() -> None:
     from src.machine.jobs import take_readings
     await take_readings()
@@ -119,6 +124,11 @@ async def findings_ingest() -> str | None:
     return await run_job()
 
 
+async def kill_scores() -> None:
+    from src.kill_score import run_job
+    await run_job()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -148,6 +158,11 @@ async def ledger_income() -> None:
 
 async def reuse_check() -> None:
     from src.reuse.check import run_job
+    await run_job()
+
+
+async def reuse_suggestions() -> None:
+    from src.reuse.suggest import run_job
     await run_job()
 
 
@@ -234,6 +249,15 @@ JOBS = (
         # Only looks and starts: the batch itself runs as the night-batch job, in the background
         run=covert_batch, timeout_seconds=30, grace_seconds=60, quiet=True),
     JobSpec(
+        id="weekly-review", name="Weekly review",
+        description="Oracle writes up the last seven days and a plan for the next, on the local "
+                    "model, for Telegram and the Reports page. Off when WEEKLY_REVIEW is false.",
+        # Monday, once the night's own GPU work is over and before the day's begins
+        trigger=lambda tz: CronTrigger(day_of_week="mon", hour=7, minute=15, timezone=tz),
+        # Two questions to the model, each at most 15 minutes behind other work on the GPU. A
+        # PC that was off on Monday still gets its review, up to a day and a half late
+        run=weekly_review, timeout_seconds=3600, grace_seconds=36 * 3600, module="oracle"),
+    JobSpec(
         id="machine-readings", name="Machine readings",
         description="Reads the GPU, CPU, memory and disks, saves them, and starts and ends "
                     "alerts. Off when MACHINE_MONITOR is false; no alerts when MACHINE_ALERTS is.",
@@ -289,6 +313,16 @@ JOBS = (
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
     JobSpec(
+        id="reuse-suggestions", name="Reuse suggestions",
+        description="Suggests what one project has that would help another, as findings on the Reuse "
+                    "page: at most five that wait for an answer. By plain rules; the local model only "
+                    "puts them in words. It only suggests: no project is changed.",
+        # Once a day, so that dismissing one doesn't bring the next within the hour
+        trigger=lambda tz: CronTrigger(hour=6, minute=40, timezone=tz),
+        # The rules take seconds. The model is asked for 10 minutes at most (wording.py), and an answer
+        # that was begun by then takes 4 more at most
+        run=reuse_suggestions, timeout_seconds=30 * 60, module="oracle", quiet=True),
+    JobSpec(
         id="ledger-income", name="Income",
         description="Reads income from Stripe and Gumroad (read only) for the Costs page and "
                     "/costs. Does nothing until LEDGER_STRIPE_KEYS or LEDGER_GUMROAD_TOKEN is set.",
@@ -330,6 +364,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
+    JobSpec(
+        id="kill-scores", name="Kill scores",
+        description="Scores each project from its work, money, visitors and upkeep, and makes a "
+                    "finding for one that may be worth pausing, simplifying or retiring. It only "
+                    "suggests: no project is changed.",
+        # Early, so that it is there for the day. Only APEX's own tables are read
+        trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
+        run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
     JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "

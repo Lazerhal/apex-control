@@ -117,6 +117,9 @@ class Settings(BaseSettings):
     night_batch_covert: bool = True
     # Where its drafts go. Never Scribe's folder: a draft is only read in once someone copies it
     night_drafts_dir: str = "~/.local/state/apex/drafts"
+    # Oracle's weekly review (src/weekly_review.py): every Monday morning the local model writes up
+    # the week for Telegram and the Reports page. false: none
+    weekly_review: bool = True
     # The time zone Austin shows times in (/today, /inbox): an IANA name
     apex_timezone: str = "America/Chicago"
     # When Austin sends the morning brief, as HH:MM in APEX_TIMEZONE. Empty: no brief

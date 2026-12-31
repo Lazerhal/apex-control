@@ -18,6 +18,7 @@ import pytest
 
 from src import browser, forge_look, llm, vision
 from src.forge_worker import look_inside, pages
+from src.forge_worker.worker import GROK_MODEL, LITE_MODEL
 from tests.test_forge_worker import (  # noqa: F401
     apx, cr_row, engine, fakes, git, git_identity, repo, settings, worker, worker_events)
 from tests.test_site_look import BLANK, FINE, reader
@@ -421,6 +422,20 @@ async def test_a_request_cancelled_while_its_pr_opened_gets_no_pictures(client, 
     monkeypatch.setattr(worker, "publish", cancelled)
     await build(client, worker, fakes)
     assert (await cr_row(db))["status"] == "cancelled" and with_site.asked == []
+
+
+@pytest.mark.parametrize("model", [LITE_MODEL, GROK_MODEL])
+async def test_builders_that_install_no_packages_get_no_pictures(client, db, worker, fakes, with_site,  # noqa: F811
+                                                                 monkeypatch, model):
+    opened = worker.build
+
+    async def by_another(job):
+        await opened(job)
+        assert job.pr_url
+        job.model = model
+    monkeypatch.setattr(worker, "build", by_another)
+    await build(client, worker, fakes)
+    assert with_site.asked == []
 
 
 async def test_a_site_that_fills_the_disk_is_stopped(tmp_path, monkeypatch):

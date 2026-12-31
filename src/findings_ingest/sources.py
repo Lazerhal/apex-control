@@ -42,6 +42,7 @@ class Draft:
     # Sentry and Oracle: a finding Hunter marked done comes back as new if this is after he did
     seen_again_at: datetime | None = None
     regressed: bool = False
+    estimated_effort: str | None = None  # small, medium or large; None: not known
 
     def all_signals(self) -> list[str]:
         return [*self.signals, REF_PREFIX + self.ref]

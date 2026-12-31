@@ -24,9 +24,9 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/watchdog /api/ledger /api/findings /api/findings/check
-/api/friction /api/integrations /api/reports /api/reuse /api/scout/reports /api/gpu
+/api/friction /api/integrations /api/kill-scores /api/reports /api/reuse /api/scout/reports /api/gpu
 /api/machine/now /api/machine/agent /api/machine/modes /api/machine/rules
-/api/machine/alerts /api/machine/history /api/machine/power""".split()
+/api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
 
@@ -86,7 +86,7 @@ async def answers(client, db):
     found["/api/machine/agent"].update(reachable=True, version="1.0.0", error=None, choices={
         "fan_config": ["normal", "quiet"], "rgb_profile": ["normal", "off"]})
     found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     kept = {"made_up_at": now, "answers": found}
     KEPT.write_text(json.dumps(kept, indent=1, ensure_ascii=False) + "\n")
     return kept
@@ -114,6 +114,8 @@ async def test_the_answers_are_what_the_api_would_give(app, answers, client, db)
         found = route(app, path)
         assert found is not None, f"the API has no GET {path} any more"
         if getattr(found, "response_model", None) is None:  # nothing says what it holds: ask it
+            if WRITE:
+                continue  # just asked
             first = first or await made_up(client, db)
             res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
             if shape(res.json()) != shape(answer):

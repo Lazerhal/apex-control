@@ -9,7 +9,7 @@ from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, changes, ideas, dashboard, events
 from src.api.routers import (approvals, change_requests, costs, docs, findings, gpu, hermes,
                              integrations, machine, scout, task_board)
-from src.api.routers import reports, reuse, search
+from src.api.routers import kill_score, reports, reuse, search
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, ledger
 from src.api.routers import austin, friction, grok, weekly
@@ -99,6 +99,7 @@ app.include_router(scout.router, dependencies=[Depends(get_current_user_or_bot)]
 app.include_router(reuse.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(search.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(reports.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(kill_score.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(hermes.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(austin.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(approvals.router, dependencies=[Depends(get_current_user_or_bot)])
