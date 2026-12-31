@@ -64,8 +64,9 @@ def test_no_secrets_in_the_files():
 def test_private_questions_cannot_leave():
     """A question for the local model must not end up at another one."""
     models = [model["model_name"] for model in CONFIG["model_list"]]
-    assert models == ["local", "agent", "nemotron"]  # two entries with one name would share its calls
-    for model in CONFIG["model_list"][:2]:
+    # Two entries with one name would share its calls
+    assert models == ["local", "vision", "agent", "nemotron"]
+    for model in CONFIG["model_list"][:3]:
         assert model["litellm_params"]["api_base"] == "http://ollama.internal:11434"
     assert "fallbacks" not in json.dumps(CONFIG)
     assert CONFIG["router_settings"]["num_retries"] == 0
@@ -142,7 +143,8 @@ def test_key_is_made_once_with_limits(litellm, capsys):
     assert litellm.keys.main() == 0
     path, authorization, body = litellm.calls[-1]
     assert (path, authorization) == ("/key/generate", "Bearer sk-master")
-    assert body == {"key": "sk-apex", "key_alias": "apex", "models": ["local", "nemotron"],
+    assert body == {"key": "sk-apex", "key_alias": "apex",
+                    "models": ["local", "vision", "nemotron"],
                     "allowed_routes": ["/v1/chat/completions", "/v1/models"],
                     "max_budget": 5, "budget_duration": "30d"}
 

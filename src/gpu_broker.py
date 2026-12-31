@@ -4,7 +4,7 @@ Every call to a model on this PC goes through here first: the "local" model in L
 local reviews, the overnight batch's drafts) and Hermes. A job says which Ollama model it needs and
 whether someone waits on it:
 
-- interactive: Austin's replies (Hermes, /scout private) and, later, voice memos. They go first.
+- interactive: Austin's replies (Hermes, /scout private), voice memos and pictures. They go first.
 - batch: the overnight batch and the local reviews. They take turns behind interactive jobs, and
   never take the last slot, so a question from Hunter does not wait behind them.
 
@@ -61,6 +61,9 @@ SLOTS = 2
 MODEL_BYTES = {
     "qwen3:14b": int(11.6e9),    # "local": num_ctx 16384, q8_0 cache, 2 slots
     "gpt-oss:20b": int(14.3e9),  # "agent" (Hermes): num_ctx 65536, q8_0 cache, 2 slots
+    # "vision" (src/vision.py): num_ctx 16384, q8_0 cache, 2 slots. Not measured yet: its 6.2 GB
+    # file, about 2.6 GB of cache and room to work on a picture
+    "qwen3-vl:8b-instruct": int(10.5e9),
 }
 HEADROOM_BYTES = 256 * 2**20  # left over for Windows' own changes while a model loads
 # How long a job waits for the GPU before it is given up, unless its caller says otherwise

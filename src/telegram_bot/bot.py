@@ -54,6 +54,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Plain words work too (\"what's on my calendar\", \"add a task to APX: ...\"), and so do "
         "voice memos, turned into words on your PC. I run what only reads; anything that changes "
         "something I show you first, and do it when you type yes.\n\n"
+        "Send me a screenshot or a photo and I say what it shows, read on your PC. Write a question "
+        "under it, or \"receipt\" to have its figures read and checked.\n\n"
         "Commands:\n"
         "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
@@ -2219,7 +2221,7 @@ async def ask_first(message, command: str, needs_key: bool = False, question: st
     asked = None
     # Shown whole, in as many pieces as Telegram needs; an answer counts after the last one
     for piece in split_message(question or PENDING_REPLY.format(command=command)):
-        asked = await message.reply_text(piece)
+        asked = await message.reply_text(piece, disable_web_page_preview=True)
     asked_in = getattr(asked, "message_id", None)
     if not isinstance(asked_in, int):
         asked_in = getattr(message, "message_id", None)
@@ -2365,6 +2367,129 @@ async def transcribe_memo(message, memo) -> str | None:
                                  f"{_detail(res)}")
         return None
     return str(res.json().get("text") or "").strip()
+
+
+# ── Pictures and receipts ─────────────────────────────────────────
+# A photo, or a JPEG or PNG sent as a file, is read by the vision model on this PC (POST
+# /api/austin/picture) and Austin says what it shows. What was written under it is a question about
+# it, or "receipt". Nothing read from a picture is ever run, sent to Hermes or taken as a yes. A
+# receipt can be kept as a project's note, through the same two typed answers as any /note: which
+# project, then yes.
+
+PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in src/vision.py)
+# The API's worst case: two questions, each with its wait for the GPU and its own time limit
+# (GPU_WAIT_SECONDS in src/vision.py, the deadline of "vision" in src/llm.py)
+PICTURE_TIMEOUT_SECONDS = 520
+CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
+RECEIPT_ITEMS_SHOWN = 15
+KEEP_RECEIPT = ("Nothing is booked. To keep it as a note, send the project's key and I'll show you the "
+                "note first. Or send no.")
+
+
+def picture_reply(body: dict) -> str:
+    """What the picture shows, as the API read it, for a picture that was not read as a receipt."""
+    lines = [body["answer"] or "I can't say what this shows."]
+    if body["text"]:
+        lines.append("The words in it:\n" + body["text"])
+    return "\n\n".join(lines)
+
+
+def receipt_money(receipt: dict, value: float) -> str:
+    """12.50 USD, or 12.50 when the receipt doesn't say in what."""
+    return f"{value:,.2f} {receipt['currency']}".rstrip()
+
+
+def receipt_day(receipt: dict) -> str | None:
+    day = receipt["day"] and date.fromisoformat(receipt["day"])
+    return f"{day.strftime('%b')} {day.day}, {day.year}" if day else None
+
+
+def receipt_reply(receipt: dict) -> str:
+    lines = ["Receipt: " + ", ".join(filter(None, (receipt["shop"] or "shop not read",
+                                                   receipt_day(receipt))))]
+    items = receipt["items"]
+    lines += [f"- {one_line(item['name']) or 'item'}: "
+              + ("not read" if item["amount"] is None else f"{item['amount']:,.2f}")
+              for item in items[:RECEIPT_ITEMS_SHOWN]]
+    if len(items) > RECEIPT_ITEMS_SHOWN:
+        lines.append(f"- and {len(items) - RECEIPT_ITEMS_SHOWN} more")
+    lines += [f"{name.capitalize()}: {receipt[name]:,.2f}" for name in ("subtotal", "tax", "tip")
+              if receipt[name] is not None]
+    lines.append("Total: " + ("not read" if receipt["total"] is None
+                              else receipt_money(receipt, receipt["total"])))
+    if receipt["problems"]:
+        lines.append("\nCheck the receipt itself: " + "; ".join(receipt["problems"]) + ".")
+    return "\n".join(lines)
+
+
+def receipt_note(receipt: dict) -> str:
+    """The receipt as one line for a note, without the braces that ask_first's {key} uses."""
+    parts = [receipt["shop"] or "shop not read", receipt["day"] or "date not read"]
+    if receipt["total"] is not None:
+        parts.append(f"total {receipt_money(receipt, receipt['total'])}")
+    if receipt["tax"] is not None:
+        parts.append(f"tax {receipt_money(receipt, receipt['tax'])}")
+    read = "read from a photo" + (", with figures to check" if receipt["problems"] else "")
+    return re.sub(r"[{}]", "", f"Receipt: {', '.join(parts)} ({read})")
+
+
+@owner_only
+async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A photo or a picture sent as a file: what it shows, or what a receipt says."""
+    global pending
+    message = update.effective_message
+    # Telegram sends a photo in several sizes: the largest is the easiest to read
+    sizes = message.photo or ()
+    picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
+    if picture is None:
+        return
+    if (picture.file_size or 0) > PICTURE_MAX_BYTES:
+        await message.reply_text("That picture is over 20 MB, more than I can fetch from Telegram. "
+                                 "Send it as a photo instead of a file.")
+        return
+    typing = asyncio.create_task(show_typing(update.effective_chat))
+    try:
+        body = await read_picture(message, picture)
+    finally:
+        typing.cancel()
+    if body is None:
+        return
+    async with hermes_turn:
+        pending = None  # a picture is a new message: whatever waited for a yes is dropped
+        receipt = body["receipt"]
+        # No previews: Telegram would open an address that is only written in the picture
+        for piece in split_message(receipt_reply(receipt) if receipt else picture_reply(body)):
+            await message.reply_text(piece, disable_web_page_preview=True)
+        if receipt and (receipt["shop"] or receipt["total"] is not None):
+            await ask_first(message, "/note {key} " + receipt_note(receipt), needs_key=True,
+                            question=KEEP_RECEIPT)
+
+
+async def read_picture(message, picture) -> dict | None:
+    """What the API read in the picture, or None after telling the owner what went wrong."""
+    import httpx
+    from urllib.parse import quote
+    try:
+        data = bytes(await (await picture.get_file()).download_as_bytearray())
+    except Exception as e:
+        logger.error("Could not download a picture (%s)", type(e).__name__)
+        await message.reply_text("Could not download the picture from Telegram. Try again.")
+        return None
+    caption = quote((message.caption or "")[:CAPTION_CHARS])
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/austin/picture", content=data,
+                                    headers={**_api_headers(), "X-Picture-Caption": caption,
+                                             "Content-Type": "application/octet-stream"},
+                                    timeout=PICTURE_TIMEOUT_SECONDS)
+    except Exception as e:
+        logger.error("Picture request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return None
+    if res.status_code >= 400:
+        await message.reply_text(_detail(res) or f"Could not read the picture ({res.status_code}).")
+        return None
+    return res.json()
 
 
 @owner_only
@@ -3056,6 +3181,8 @@ def build_app() -> Application:
                                    block=False))
     app.add_handler(MessageHandler(filters.VOICE & filters.UpdateType.MESSAGE,
                                    voice_message, block=False))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE)
+                                   & filters.UpdateType.MESSAGE, picture_message, block=False))
     return app
 
 

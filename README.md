@@ -22,6 +22,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
 - `src/scout/` — Scout: web research with sources
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
+- `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -272,6 +273,58 @@ then restart `apex-api`. The first memo downloads the model (`VOICE_MODEL`, defa
 the GPU, faster-whisper also needs NVIDIA's cuBLAS and cuDNN 9 for CUDA 12 (see faster-whisper's
 README); without them memos still work, on the processor. Settings: `VOICE_DEVICE` (`auto`,
 `cuda` or `cpu`), `VOICE_LANGUAGE` (`en`; empty to work it out from each memo).
+
+### Pictures and receipts
+
+Send Austin a photo or a screenshot (a photo, or a JPEG or PNG as a file) and it says what the
+picture shows and which words are in it. What you write under it decides what is read:
+
+- **Nothing:** what it shows. On a screen, also any error or broken-looking part. A picture that
+  turns out to be a receipt is read as one.
+- **A question** ("which test failed?"): the answer, from the picture.
+- **"receipt"** (or "invoice"): the shop, the date, each item, tax, tip and total. Sums check the
+  reading: when the items don't come to the subtotal or total, the total isn't the subtotal, tax and
+  tip, or the date is odd, Austin says what to look at on the receipt itself.
+
+Nothing is booked from a receipt: Ledger has no place for a single purchase yet. Austin offers to
+keep it as a project's note: send the project's key, look at the note it shows, then type `yes`.
+Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken
+as a yes.
+
+The picture is read on this PC by `qwen3-vl:8b-instruct` in Ollama (`vision` in LiteLLM,
+`src/vision.py`, `POST /api/austin/picture`), and the call is refused for a model that is not on this
+PC. The picture is not written to disk, and what was read is not stored or logged: `model_runs` gets
+an `austin.picture` or `austin.receipt` row without it. It waits for the GPU like Austin's other
+replies (see GPU broker), so `/gpu gaming` pauses it. The model's answer can be wrong, as with any
+model: it is told to say when something can't be read, not to guess.
+
+A picture can have 9 million pixels (a 4K screenshot). A larger one is refused with that reason: send
+it as a photo, which Telegram makes smaller, or cut out the part that matters.
+
+**Setting it up (once).** Until step 1 every picture gets a reply that says what to run.
+
+1. Get the model (6.2 GB): `ollama pull qwen3-vl:8b-instruct`
+2. After the deploy, let LiteLLM and APEX's key know it:
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && docker compose restart litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+   ```
+
+   It says `apex: ready` and `hermes: ready`.
+3. Check: both lines end in `ok`.
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.vision check
+   ```
+
+By hand, `.venv/bin/python -m src.vision read <file>` prints what a picture shows, with `--ask "..."`
+for a question and `--receipt` for a receipt. It saves nothing.
+
+Why this model: it is made for documents and screens, has the Apache 2.0 licence, and its
+`-instruct` build answers without a thinking step first. The card holds one model at a time, so it
+takes turns with the others rather than sitting beside them; what it takes on the card is an estimate
+in `src/gpu_broker.py` until it is measured (`infra/ollama/README.md`). To try another one, change it
+in `src/llm.py`, `src/gpu_broker.py` and `infra/litellm/app/config.yaml`.
 
 ## Logs and secrets
 
@@ -526,13 +579,15 @@ after the last one), with the measurements behind them.
 ### GPU broker
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
-waits for its turn there: the `local` model (Scout, local reviews, the overnight batch) and Hermes.
+waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), the
+`vision` model (pictures sent to Austin) and Hermes.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
   local model) go ahead of the overnight batch and the local reviews. Batch work never takes the
   last of Ollama's two slots, so a question from Hunter never waits behind it.
-- **One model at a time.** Jobs for the loaded model share its two slots. A job for the other model
-  (qwen3:14b for `local`, gpt-oss:20b for Hermes) waits until the GPU is clear.
+- **One model at a time.** Jobs for the loaded model share its two slots. A job for another model
+  (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-vl:8b-instruct for `vision`) waits until the
+  GPU is clear.
 - **Memory first.** Before a model is loaded, the broker reads the card's free memory with
   `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
   and waits until the model fits. Without `nvidia-smi` that check is left out.

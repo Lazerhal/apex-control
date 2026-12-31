@@ -38,11 +38,15 @@ class Model:
     on_this_pc: bool
     deadline: int         # seconds for the whole call, a little more than LiteLLM's own limit
     free: bool = False    # LiteLLM leaves a cost of 0 out, which then looks like an unknown one
+    sees: bool = False    # takes a picture with the question
 
 
 # By the name LiteLLM knows them by. Keep in step with infra/litellm/app/config.yaml
 MODELS = {
     "local": Model("local", "qwen3:14b", "1", on_this_pc=True, deadline=185, free=True),
+    # Reads pictures (src/vision.py)
+    "vision": Model("local", "qwen3-vl:8b-instruct", "1", on_this_pc=True, deadline=125, free=True,
+                    sees=True),
     "nemotron": Model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", "1.5", on_this_pc=False,
                       deadline=125, free=True),
 }
@@ -118,14 +122,18 @@ class RoutedModel:
 
     async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
                        project_id: uuid.UUID | None = None,
-                       fallback_reason: str | None = None, gpu_wait: float | None = None) -> str:
+                       fallback_reason: str | None = None, gpu_wait: float | None = None,
+                       picture: str | None = None, schema: dict | None = None) -> str:
         """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
-        gpu_wait: for this call, how long it may wait for its turn on the GPU."""
-        if sensitive and not self.spec.on_this_pc:
+        gpu_wait: for this call, how long it may wait for its turn on the GPU. picture: one to ask
+        about, as a data: URL; always taken as private. schema: a JSON schema the answer follows."""
+        if (sensitive or picture is not None) and not self.spec.on_this_pc:
             raise ValueError(f"sensitive work must not go to {self.name}")
+        if picture is not None and not self.spec.sees:
+            raise ValueError(f"{self.name} can't read a picture")
         run = ModelRun(project_id=project_id, task_type=task_type, model=self.model,
                        provider=self.spec.provider, routing_class=self.spec.routing_class,
-                       data_sensitivity="high" if sensitive else "low",
+                       data_sensitivity="high" if sensitive or picture is not None else "low",
                        fallback_occurred=fallback_reason is not None,
                        fallback_reason=fallback_reason and fallback_reason[:200],
                        status="failed", error="cut off")  # until it turns out otherwise
@@ -134,7 +142,7 @@ class RoutedModel:
             try:
                 async with self._gpu_turn(task_type, gpu_wait):
                     started = time.monotonic()  # the time on the model, not in the queue
-                    answer = await self._ask(system, user, run)
+                    answer = await self._ask(system, user, run, picture, schema)
             except gpu_broker.GpuHeldNow as e:
                 raise GpuHeldError(str(e)) from None
             except gpu_broker.GpuUnavailable as e:
@@ -150,9 +158,14 @@ class RoutedModel:
                 logger.warning("LiteLLM gave no token count for %s", self.name)
             await log_run(run, self.session_factory)
 
-    async def _ask(self, system: str, user: str, run: ModelRun) -> str:
+    async def _ask(self, system: str, user: str, run: ModelRun, picture: str | None = None,
+                   schema: dict | None = None) -> str:
         if not self.api_key:
             raise ProviderError("LITELLM_APEX_KEY is not set")
+        question = user if picture is None else [
+            {"type": "text", "text": user}, {"type": "image_url", "image_url": {"url": picture}}]
+        shape = {} if schema is None else {"response_format": {
+            "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
         try:
             # httpx's timeouts are per read: this bounds the whole call
             async with asyncio.timeout(self.spec.deadline), httpx.AsyncClient(
@@ -167,7 +180,7 @@ class RoutedModel:
                           "metadata": {"trace_name": run.task_type,
                                        "generation_name": run.task_type},
                           "messages": [{"role": "system", "content": system},
-                                       {"role": "user", "content": user}]})
+                                       {"role": "user", "content": question}], **shape})
         except (httpx.TimeoutException, TimeoutError):
             raise ProviderError(f"{self.name} timed out") from None
         except httpx.HTTPError as e:
