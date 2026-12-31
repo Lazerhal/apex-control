@@ -141,11 +141,14 @@ class Settings(BaseSettings):
     voice_gpu_free_gb: float = Field(2.0, ge=0, le=64)
     # The memo's language as a code (en). Empty: worked out from each memo
     voice_language: str = "en"
-    # Grok reviews of new PR commits of every repo on Grok's list, every 15 minutes
+    # Grok reviews of new PR commits of every repo on Grok's list, looked for every 5 minutes
     # (src/grok_auto_review.py, src/grok_repos.py). At most this many a day, hand runs included;
     # 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
     grok_reviews_per_day: int = Field(100, ge=0)
+    # How many of them may run at the same time. They share one Grok login: try two on this PC
+    # before setting 2 (README: Two reviews at once)
+    grok_reviews_at_once: int = Field(1, ge=1, le=4)
     # Grok's lessons (src/grok_lessons.py): once a day the grok-learn job reads merged fix PRs and
     # CodeRabbit's points on merged PRs, and proposes checks for Hunter to approve. At most this
     # many calls to Grok a day for it, apart from the reviews. false or 0: none
@@ -257,6 +260,17 @@ class Settings(BaseSettings):
     # (OTEL_EXPORTER_OTLP_HEADERS), a key of its own. It opens only the metrics route. Empty:
     # the route is off and nothing is taken in
     apex_claude_otel_key: str = ""
+    # The credit watchdog (src/ledger/watchdog.py): every hour, each project's paid model spend of
+    # the last 30 days against its budget, with a finding at 50, 80 and 100% of it and a Telegram
+    # message from 80%. false: no findings or messages (the Costs page still shows the figures)
+    credit_watchdog: bool = True
+    # Each project's budget a month in US dollars, and other budgets as KEY=amount pairs, comma
+    # separated (e.g. "DCL=20,GGD=2"). 0: not watched
+    credit_watchdog_budget: float = Field(5, ge=0, le=100_000, allow_inf_nan=False)
+    credit_watchdog_budgets: str = ""
+    # Work on a plan (Claude Code, Grok) costs nothing extra. When a project's use in 30 days is
+    # worth this much at list price, one low finding names a cheaper model for it. 0: never
+    credit_watchdog_plan_budget: float = Field(500, ge=0, le=1_000_000, allow_inf_nan=False)
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True
@@ -454,6 +468,24 @@ class Settings(BaseSettings):
             seen.add(product)
         return value
 
+    @field_validator("credit_watchdog_budgets")
+    @classmethod
+    def credit_budgets_are_named(cls, value: str) -> str:
+        value = value.strip()
+        seen = set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            project, sep, amount = (part.strip() for part in pair.partition("="))
+            if not sep or not re.fullmatch(PROJECT_KEY_PATTERN, project) \
+                    or not re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,2})?", amount) \
+                    or float(amount) > 100_000:  # as CREDIT_WATCHDOG_BUDGET
+                raise ValueError("CREDIT_WATCHDOG_BUDGETS must be KEY=amount pairs, comma "
+                                 "separated, with each KEY a project key and each amount US "
+                                 "dollars a month, e.g. DCL=20,GGD=2.50")
+            if project in seen:
+                raise ValueError(f"CREDIT_WATCHDOG_BUDGETS has {project} twice")
+            seen.add(project)
+        return value
+
     @field_validator("anthropic_admin_key")
     @classmethod
     def anthropic_key_is_an_admin_key(cls, value: str) -> str:
@@ -595,6 +627,13 @@ class Settings(BaseSettings):
             seen.add(project_id)
             keys.add(key.upper())
         return value
+
+    @property
+    def credit_budgets(self) -> dict[str, float]:
+        """The projects with a model budget of their own: {key: US dollars a month}."""
+        pairs = (pair.partition("=") for pair in self.credit_watchdog_budgets.split(",")
+                 if pair.strip())
+        return {key.strip(): float(amount) for key, _, amount in pairs}
 
     @property
     def sentry_project_list(self) -> list[tuple[str, str, str]]:
