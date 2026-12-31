@@ -767,3 +767,7 @@ async def test_trying_it_out(lane, settings, capsys):  # noqa: F811
     assert await grok.try_out(settings) is False
     shown = capsys.readouterr().out
     assert "tools it may not have" in shown and "Its notes: glob matched nothing" in shown and KEY not in shown
+    started = len(lane.calls("grok"))
+    lane.login(soon(minutes=-5))
+    assert await grok.try_out(settings) is False
+    assert "not tried, as Grok's login has ended" in capsys.readouterr().out and len(lane.calls("grok")) == started

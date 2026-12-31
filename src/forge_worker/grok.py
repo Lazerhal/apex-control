@@ -500,6 +500,8 @@ async def try_out(settings) -> bool:
     """One small job for the real Grok, in the sandbox but in a throwaway folder: whether this version
     of Grok starts with the right tools and can edit. Uses a little of the allowance."""
     found, left, problem = login(own_folder())
+    if not problem and left < LOGIN_SPARE_SECONDS:
+        problem = "not tried, as Grok's login has ended or is about to; run grok login"
     run = GrokRun(key=found.get("key", ""))
     with tempfile.TemporaryDirectory(prefix="forge-grok-try-") as folder:
         Path(folder, ".git").mkdir()
