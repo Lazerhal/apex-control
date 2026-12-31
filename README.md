@@ -112,12 +112,33 @@ xAI's side.
 ## Reuse registry and the Reuse page
 
 `reusable_assets` is the shared component and reuse registry: code, components, prompts,
-templates, workflows, configs and docs one project has and others can use. The Reuse page keeps
-it by hand for now (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
+templates, workflows, configs and docs one project has and others can use. The Reuse page shows and
+edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
 project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
-findings of type `reuse-suggestion`. Oracle's registry work (Stage 5) seeds and checks the
-registry and writes those suggestions; until then the page starts empty.
+findings of type `reuse-suggestion`; nothing writes those yet (the cross-project suggestion engine
+will).
+
+The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
+
+- **Seeds** the registry with the ten patterns most projects end up needing (`patterns.py`): sign-in,
+  billing, analytics, Telegram handlers, markdown validators, prompts, deploy files, affiliate links,
+  interface components and logging. Each comes in once. After that it is yours: an entry you change
+  stays changed, and one you delete stays deleted.
+- **Finds** which projects have each pattern, and where, by file names and common libraries. "Found
+  in" on the page means that a project has its own version; "used by" is what you filled in.
+- **Checks** that the path of every entry is still on its project's main branch. It sets "last
+  checked" to today, or the page says "not in this PC's copy of the main branch" (`git fetch` in the
+  checkout if it is on GitHub). Changing where an entry points clears its "last checked".
+
+It reads each project's main branch in its checkout on this PC (`local_path`), as last fetched: not
+the working folder, never an `.env`. A project without a checkout is named at the top of the page.
+Only paths are kept, in the database (`projects.metadata`), so nothing of a private repo comes into
+this one. To see it without waiting for the job:
+
+    .venv/bin/python -m src.reuse          # every project, saves nothing
+    .venv/bin/python -m src.reuse GGD      # one
+    .venv/bin/python -m src.reuse --save   # what the job does, now
 
 ## Reports page
 
@@ -796,6 +817,52 @@ block of `~/.claude/settings.json` (the Forge worker reads that file too), with 
 Leave `OTEL_LOGS_EXPORTER`, `OTEL_LOG_USER_PROMPTS` and `OTEL_RESOURCE_ATTRIBUTES` out of it:
 APEX takes no logs or prompts, and a launch's own labels must not be overwritten.
 
+## Credit watchdog (Ledger)
+
+Every hour the `credit-watchdog` job (`src/ledger/watchdog.py`) sets what each project paid for
+models in the last 30 days against its budget a month, and names the cheaper models that could
+take the work. It only suggests: no model, key or budget is ever changed.
+
+- **Spend per model per project:** the same figure as the Costs page and Ledger: APEX's own paid
+  calls (`model_runs`, every call through LiteLLM; Langfuse charts the same ones, so it isn't
+  asked) and what the project's own API keys cost (Service ingestors: Anthropic API). Calls of no
+  live project are one row, "shared".
+- **Budgets:** `CREDIT_WATCHDOG_BUDGET` ($5 a month, as LiteLLM's own limit on APEX's key), and
+  `CREDIT_WATCHDOG_BUDGETS` for projects with another one (`DCL=20,GGD=2`). 0: not watched.
+- **At 50, 80 and 100%**, and past that each time the spend doubles (200, 400%...), the project gets
+  a finding (cost-reduction; low, medium, high) with the models that cost most and what to try
+  instead. There is one open at a time: it is kept up to date, and marked quiet once the spend is
+  under every threshold (while its cost report can't be read, it is neither lowered nor
+  marked for up to a week). Rejected, it stays away until a higher threshold is reached; marked done, for 30 days.
+- **From 80%** Austin says so in Telegram too, once per threshold in 30 days (after a lowered budget,
+  its thresholds are news again): an L4 action (`ledger.track.credit`), so the morning brief lists it, and
+  while APEX is paused it waits. A project whose finding was rejected or marked done gets no message
+  for that threshold either.
+- **Work on a plan** (Claude Code, Grok) costs nothing extra and is never added to the spend. Claude
+  Code's session logs are valued at list price beside it (its cache writes at the 5-minute price,
+  so a little low), and once 30 days of a project's use are worth `CREDIT_WATCHDOG_PLAN_BUDGET` ($500)
+  one low finding names a cheaper model that makes the plan's limits last longer. No Telegram
+  message. 0: never.
+
+The cheaper models are the newest Claude of the same kind (Opus 4.8 to Opus 5.6), then the newest of
+the next kind down (Opus to Sonnet, Sonnet to Haiku), and for APEX's own calls the local model. One
+is named when it saves at least 5% and $0.10 a month. What it saves is an estimate for all of that
+model's work: try a few real requests first. For work on a plan it comes from the tokens used. A
+cost report gives no tokens, so there it comes from the input and output prices, and prompts read
+from the cache can save more or less. From Claude 4.6 or older to a newer model it counts 30% more
+tokens for the same text, as Anthropic says to.
+
+Anthropic's prices are in `src/ledger/prices.py`, with the day they were read. Change them there when
+they change or a model comes out: a model that isn't in it shows "no known price", never a guess.
+
+The Costs page shows it under Model budgets (`GET /api/costs/watchdog`), and `/costs` lists the
+projects past half of their budget. `CREDIT_WATCHDOG=false` stops the findings and messages and keeps
+the figures. By hand, saving and sending nothing:
+
+```sh
+.venv/bin/python -m src.ledger watchdog
+```
+
 ## Scheduled jobs
 
 `src/scheduler/` runs APEX's scheduled jobs inside the API process, with APScheduler. The list is
@@ -916,6 +983,41 @@ nothing in it is read in, when something in it is doubtful: it was changed in AP
 wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/docs` shows the score,
 what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
 is only written, never read.
+
+### Documents behind the code
+
+The `doc-freshness` job (`src/scribe/freshness.py`) looks every hour, for each project in development
+or live, whether its code changed and its documents didn't. By hand:
+
+    .venv/bin/python -m src.scribe.freshness          # every active project, saves nothing
+    .venv/bin/python -m src.scribe.freshness GGD      # one
+    .venv/bin/python -m src.scribe.freshness --save   # what the job does, now
+
+Each document is held against the main branch:
+
+| Document | Behind when |
+| --- | --- |
+| Environment variables | the code or a committed `.env.example` came to read a name that isn't listed, or one that is listed is nowhere in the code any more |
+| Tech stack (with how to run and deploy) | a dependency came that it doesn't name, or one it names went; another Node or Python is asked for than the one it gives; a package script it says to run is gone; Docker or hosting files changed more than 2 days after it |
+| Integrations | a known service (`KNOWN_SERVICES`) came into the code that it doesn't name, or one it names left |
+| What works | 10 or more changes on the main branch since it changed, the newest 14 days or more after |
+
+Only what came or went since a check last found the document in line with the code counts (at first,
+since APEX began to watch it), so a name that was always left out is not reported, and what is still
+wrong stays reported however often the document is edited. The code is looked at as it was a day ago: a session has that day to write its documents. It is read with git
+from the checkout in `local_path`, without fetching, and never from the working folder; from a
+`.env.example` only the names before the `=` are taken. No model is involved. A project without a
+checkout has only GitHub's newest commit to go by (the GitHub ingestor's): 14 days after the
+documents' last change counts as behind. While a package file makes no sense, or the checkout is gone,
+what the last check found stands until the document is changed.
+
+It shows in three places: "its docs are out of date" on the Reports page, a warning in
+`GET /api/projects/{id}/docs` and `/missing`, and one `doc-fix` finding for the project. Change the
+documents and the first two clear at the next sync; the finding is marked quiet at the next check, or
+says what is left. If the documents it names are right as they are, mark the finding done or
+rejected: the code it was made from counts as known from then on. APEX begins to watch a document from when it last read it in or
+imported it, or else from the first sync. All of this is kept in the project's metadata (`doc_freshness`),
+and the documents themselves are never changed by it. The event `docs.stale` names the files.
 
 ### Documents kept in a project's repo
 
@@ -1478,14 +1580,15 @@ To see what it would make without writing anything, then to run it once:
     .venv/bin/python -m src.grok_review 12 --repo Lazerhal/voltforge   # a PR of another repo
 
 A second opinion from Grok Build on an open PR of a repo on Grok's list (below), run by hand or by
-the `grok-review` job. It takes a few minutes (a small PR about 4, at most 40). Grok gets the diff
+the `grok-review` job. It takes a few minutes (a small PR about 4, rarely over 25). Grok gets the diff
 (without the npm, yarn, pnpm, Poetry and uv lock files) and the whole of each changed file at the
 PR's latest commit, with line numbers: files over 60 KB, and files that don't fit beside the diff in
 300,000 characters, go as diff only, and the comment names them. It labels each point sure, likely
 or hunch; the comment lists sure and likely first and hunches under "To check". Then a second Grok
 call gets each point with the code it names (the lines it cites, and where each name in backticks
 is defined or used in the repo at that commit) and keeps or drops it; dropped points stay in the
-comment, folded, with the reason. If that call fails, nothing is dropped. The code comes from a
+comment, folded, with the reason. If that call fails or takes over 5 minutes, nothing is dropped and
+the comment says the points were not checked. The code comes from a
 copy of the repo in `~/.cache/apex/grok-review/<owner>/<name>.git` (made the first time with the
 `gh` login as git's credential helper, updated each run); if it can't be read, Grok gets the diff
 only and nothing is checked.
@@ -1572,22 +1675,44 @@ proposed twice: Grok sees the repo's lessons when it learns. At most `GROK_LESSO
 
 ### Automatic Grok reviews
 
-The `grok-review` job (`src/grok_auto_review.py`) runs every 15 minutes in the API and reviews
-every PR that needs it, repo by repo, lowest number first: an open PR of a repo on Grok's list by
+The `grok-review` job (`src/grok_auto_review.py`) looks every 5 minutes in the API and starts a
+review of every PR that needs it, the longest waiting first: an open PR of a repo on Grok's list by
 the owner or the worker, not a draft, not from a fork, whose latest commit has no "Grok review of …"
-comment from the owner or the worker yet. A repo whose PRs can't be read does not stop the others;
-the job fails at the end and names it, so the supervisor reports it. New reviews start only in the
-first 8 minutes of a run, so it stays inside the job's 75-minute limit even if every step of the
-last review takes as long as it may; the rest wait for the next run. A commit is reviewed once it
-has been the latest for 10 minutes, so a quick run of pushes gets one review. A failed review is
-tried once more on a later run, and the PRs after it still get theirs; if it fails again, the job
-fails and the supervisor reports it.
+comment from the owner or the worker yet. A commit is reviewed once it has been the latest for 3
+minutes, so a quick run of pushes gets one review. With Grok free, a review starts 3 to 8 minutes
+after the push.
+
+The reviews run in the background, one at a time (`GROK_REVIEWS_AT_ONCE`, below), so new commits are
+noticed during a long one, and the next review starts as soon as one ends. The job itself is over in
+seconds: `lslocks -u -n -o PATH | grep pr-` lists the reviews under way, by hand or not, and says
+nothing when there are none. A PR never has two reviews at the same time: a hand run during an
+automatic review of the same PR says so and stops, and the job leaves a PR alone while a hand run has
+it. A review that takes more than an hour is stopped. A failed review is tried once more 15 minutes
+later, and the other PRs get theirs meanwhile; if it fails again, the PR gets no review until its next
+commit or a restart of the API, and the job fails for 25 minutes, so that the supervisor reports it. A
+repo whose PRs can't be read does not stop the others; the job fails and names it. A review that a
+restart of the API cuts off starts over after it.
 
 It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 100; 0
 turns it off too) caps the reviews a day across every repo, counted from model_runs since midnight
-in `APEX_TIMEZONE`, hand runs included: past the cap it waits for the next day, and hand runs still
-work. A value in `.env` wins over the default. Restart the API after a change. It needs the API's
-user to have the Grok and `gh` logins above.
+in `APEX_TIMEZONE`, hand runs and running reviews included: past the cap it waits for the next day,
+and hand runs still work. A value in `.env` wins over the default. Restart the API after a change. It
+needs the API's user to have the Grok and `gh` logins above.
+
+#### Two reviews at once
+
+`GROK_REVIEWS_AT_ONCE` (default 1, at most 4) is how many automatic reviews may run at the same time.
+They share one Grok login, which Grok renews every few hours. If two of them renewed it at the same
+moment and got in each other's way, Grok would be signed out and every review would fail until
+`grok login`. So try that on this PC first, while no review runs. This makes two Groks renew the login
+together, then asks a third time with what is left:
+
+    cd "$(mktemp -d)"
+    for n in 1 2; do GROK_AUTH_EARLY_INVALIDATION_SECS=21000 grok -p "Reply with the word ready" & done; wait
+    grok -p "Reply with the word ready"
+
+Three times "ready": put `GROK_REVIEWS_AT_ONCE=2` in `.env` and restart the API. Anything about signing
+in: leave it at 1, run `grok login`, then restart the API so that it tries again what failed meanwhile.
 
 ## Local review
 

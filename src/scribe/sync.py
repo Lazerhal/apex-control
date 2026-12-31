@@ -23,6 +23,7 @@ from src.config import get_settings
 from src.db.models import DocSyncState, Project
 from src.db.session import AsyncSessionLocal
 from src.events import emit
+from src.scribe import doc_memory
 from src.scribe.markdown import ROOT_FILE, parse, write
 from src.scribe.schema import FILES, SCHEMA_VERSION, Field, is_missing, load
 from src.scribe.store import (
@@ -351,6 +352,7 @@ class Synced:
     read_in: list[str]   # the files whose changes are now in the database
     written: list[str]   # the files that were written
     left: dict[str, list[str]]  # the files with changes that were not read in, and why
+    memory: dict   # when the documents about the code last changed (doc_memory.py)
 
 
 class FileChanged(Exception):
@@ -395,10 +397,13 @@ async def _sync_project(project_id: uuid.UUID, too_large: set[str]) -> Synced | 
         # and finds the same changes
         apex_id = project.apex_id
         changed = (state.sync_status, state.conflict_details) != before
+        values = {"completeness_score": result.report.score}
+        if result.memory != doc_memory.of(project):
+            values["metadata_"] = {**(project.metadata_ or {}), doc_memory.KEY: result.memory}
         await session.execute(
             update(Project).where(Project.id == project_id)
             # Not a change to the project, so its updated_at stays
-            .values(completeness_score=result.report.score, updated_at=Project.updated_at)
+            .values(**values, updated_at=Project.updated_at)
             .execution_options(synchronize_session=False))
         await session.commit()
     if result.read_in:
@@ -499,10 +504,11 @@ async def _sync(session, project: Project, state: DocSyncState, too_large: set[s
     more = len(details) - MAX_DETAILS
     state.conflict_details = "\n".join(
         details[:MAX_DETAILS] + ([f"and {more} more"] if more > 0 else [])) or None
-    state.freshness_warning = any(p.severity == "warning" and p.section == "handoff"
-                                  for p in report.problems)
+    memory = await doc_memory.remember(session, project, store.data, now)
+    state.freshness_warning = bool(doc_memory.behind(memory, project.stage)) or any(
+        p.severity == "warning" and p.section == "handoff" for p in report.problems)
     state.schema_version = SCHEMA_VERSION
-    return Synced(report, status, details, read_in, written, left)
+    return Synced(report, status, details, read_in, written, left, memory)
 
 
 def _changes_in(path: str, text: str, last: str | None, current: str | None, apex_id: str,

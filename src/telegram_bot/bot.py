@@ -247,6 +247,35 @@ def costs_text(body: dict) -> str:
     return "\n".join(lines)
 
 
+BUDGET_SHOWN_FROM = 50  # percent
+
+
+def budgets_text(body: dict) -> str:
+    """/costs' credit watchdog part: each project past half of its model budget (or whose spend
+    isn't all read, so it could be), and the first cheaper model to try for it."""
+    lines = [f"\nModel budgets, last {body['days']} days"]
+    for row in body["projects"]:
+        if row["percent"] is None or (row["percent"] < BUDGET_SHOWN_FROM
+                                      and not row["incomplete"]):
+            continue
+        label = (row["project"]["key"] or row["project"]["apex_id"]) if row["project"] else "shared"
+        lines.append(f"  {label}: {dollars(row['paid_usd'])} of {dollars(row['budget_usd'])} "
+                     f"({row['percent']}%)" + (" so far (not all read yet)" if row["incomplete"]
+                                               else ""))
+        for model in row["models"]:
+            if model["source"] != "plan" and model["routes"]:
+                route = model["routes"][0]
+                lines.append(f"    try {route['model']} for {model['model']}: about "
+                             f"{dollars(route['saves_usd'])} less a month"
+                             + (f" ({route['note']})" if route["note"] else ""))
+                break
+    if len(lines) == 1:
+        unwatched = any(row["percent"] is None for row in body["projects"])
+        lines.append(f"  every project {'with a budget ' if unwatched else ''}is under "
+                     f"{BUDGET_SHOWN_FROM}% of {'it' if unwatched else 'its budget'}")
+    return "\n".join(lines)
+
+
 def token_count(n) -> str:
     """12.3M, 450k, 980."""
     n = int(n or 0)
@@ -297,7 +326,15 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.exception("Could not read the costs")
         reply = "Could not read the APEX API's answer."
     else:
-        # Its own call: the costs still go out if this part can't be read
+        # Calls of their own: the costs still go out if one of these parts can't be read
+        try:
+            reply += "\n" + budgets_text(await api_json(
+                "GET", "/api/costs/watchdog", "read the model budgets"))
+        except ApiProblem as e:
+            reply += f"\n\nModel budgets: {e}"
+        except (KeyError, TypeError, ValueError):
+            logger.exception("Could not read the model budgets")
+            reply += "\n\nModel budgets: could not read the APEX API's answer."
         try:
             reply += "\n" + tokens_text(await api_json(
                 "GET", f"/api/costs/claude-code?days={COSTS_DAYS}", "read Claude Code tokens"))
