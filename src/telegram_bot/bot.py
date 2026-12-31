@@ -1819,7 +1819,7 @@ BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
-REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=\s*", re.IGNORECASE)
+REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=", re.IGNORECASE)
 
 
 def short_ref(item_id: str) -> str:

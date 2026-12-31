@@ -23,7 +23,7 @@ from itertools import combinations
 from src import idea_spec
 from src.forge_rules import PROJECT_KEY_PATTERN
 from src.forge_worker.runner import cut_text
-from src.grok_guard import SECRET_SHAPES, secret_path, unsafe
+from src.grok_guard import ASSIGNED, PLACEHOLDER, SECRET_SHAPES, secret_path, unsafe
 from src.scribe.markdown import ROOT_FILE, write
 from src.scribe.schema import FILES
 from src.scribe.validate import SECRETS
@@ -73,6 +73,7 @@ class Template:
     type: str
     version: str              # the templates repo's commit, short
     files: dict[str, bytes] = field(default_factory=dict)
+    executable: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -338,8 +339,19 @@ def starter_files(project: Project, apex_id: str, day: date) -> dict[str, bytes]
     return dict(sorted(found.items()))
 
 
+def _assigned(match: re.Match) -> bool:
+    """Whether name = "value" gives a secret away. grok_guard hides more than this: there a mistake costs
+    nothing, and here it would keep a repo from being made. So not a sentence, a placeholder, a value
+    that itself says password (a field's name, an address), or a key's name without a digit in it."""
+    name, value = (match[1] or match[4]).casefold(), match[3] or match[5]
+    if re.search(r"\s", value) or PLACEHOLDER.search(value) or "password" in value.casefold():
+        return False
+    return bool(re.search(r"pass|pwd", name) or re.search(r"\d", value))
+
+
 def looks_secret(path: str, text: str) -> bool:
-    return bool(secret_path(path) or unsafe(text) or SECRETS.search(text) or SECRET_SHAPES.search(text))
+    return bool(secret_path(path) or unsafe(text) or SECRETS.search(text) or SECRET_SHAPES.search(text)
+                or any(map(_assigned, ASSIGNED.finditer(text))))
 
 
 def _check(files: dict[str, bytes]) -> None:

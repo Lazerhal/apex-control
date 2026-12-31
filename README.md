@@ -594,14 +594,16 @@ What you read is what is made: the job works it out again and compares it with t
 When the spec, the templates or anything else changed since, it makes nothing and says so. It never
 writes over a folder, a repo or a project key that is there. A try that fails takes away what it made and
 drops `idea.scaffold` to L1 like any failure (`/promote idea.scaffold` brings it back to L3); one that APEX
-was stopped in is cleared up and done again. While APEX is paused it waits.
+was stopped in is cleared up and done again. While APEX is paused it waits. When you delete the project, the
+idea goes back to its approved spec and can become one again; the folder stays, so choose another.
 
 **GitHub** is a step of its own, for when you want it: `/build ref repo github` (or Put it on GitHub on the
 Ideas page) files a request (`idea.scaffold.github`, L3 too) for a new repo of the same name under
 `GITHUB_USERNAME`, always private, with the main branch as it is at that moment. It uses the `gh` login of
 the user the API runs as, which has to be allowed to make repos. If a repo of that name is there, or the
-folder has a remote already, APEX leaves it alone. It deletes nothing on GitHub: when a push fails, Austin
-says what to look for. The repo's address goes into APEX, not into the files of the repo.
+folder has a remote already, APEX leaves it alone. Every version of every file that would go up is looked
+through for keys and passwords first. It deletes nothing on GitHub: when a push fails, Austin says what to
+look for. The repo's address goes into APEX, not into the files of the repo.
 
 **The files** (`src/scaffold_files.py`): `docs/` and `APEX.md` as Scribe writes them, filled in from the
 spec, with *Missing* where it says nothing; the spec itself in `docs/spec.md`; a `README.md`, `CLAUDE.md` and

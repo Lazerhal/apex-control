@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,7 +51,7 @@ from src.forge_worker.runner import run_command
 from src.github_ingest import GitHubError, NotFound, gh_api
 from src.idea_build import BuildRefused, ref
 from src.scribe import context_pack
-from src.scribe.context_pack import MAX_FILE_BYTES, PackRefused, contents, head, tree
+from src.scribe.context_pack import MAX_FILE_BYTES, PackRefused, head, tree
 from src.scribe.handoff import GitFailed
 from src.scribe.schema import PATTERNS
 from src.scribe.store import zone
@@ -70,7 +70,9 @@ WORK = ".apex-scaffold-"       # the start of a folder that isn't finished
 MARK = "apex-scaffold"         # in .git: the request the folder was made for
 GIT_TIMEOUT = 60
 PUSH_TIMEOUT = 180
+SETTLE_TRIES = 10              # rounds in which to find out what became of a push
 MAX_TEMPLATE_FILES = 300
+MAX_CHECKED_FILES, MAX_CHECKED_BYTES = 3_000, 50_000_000  # before a push
 # The commit is APEX's: no name or address of Hunter's is guessed. No hooks, signing or settings of
 # his git either
 GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false",
@@ -161,7 +163,7 @@ async def _templates() -> tuple[Path, str, dict[str, list]]:
         for blob in await tree(folder, commit.sha):
             top, _, rest = blob.path.partition("/")
             kind, _, path = rest.partition("/")
-            if top == "templates" and path and blob.regular:
+            if top == "templates" and path:
                 found.setdefault(kind, []).append((path, blob))
     except (PackRefused, GitFailed) as e:
         raise BuildRefused(409, f"The templates in {shown} can't be read ({e})") from None
@@ -181,11 +183,13 @@ async def _template(folder: Path, commit: str, kind: str, files: list) -> starte
         raise BuildRefused(409, f"The template {kind} has too many files, or one that is too large")
     read = {}
     for path, blob in wanted:
+        if not blob.regular:
+            raise BuildRefused(409, f"The template {kind} has a link, {path}, and APEX copies files only")
         content = await context_pack._git(folder, "cat-file", "blob", blob.sha)
         if content is None:
             raise BuildRefused(409, f"The template {kind} can't be read")
         read[path] = content
-    return starter.Template(kind, commit[:7], read)
+    return starter.Template(kind, commit[:7], read, frozenset(path for path, blob in wanted if blob.executable))
 
 
 def _name(given: str | None, idea: Idea) -> str:
@@ -321,6 +325,39 @@ async def _git(folder: Path, *arguments: str, timeout: float = GIT_TIMEOUT, logi
     return result.out
 
 
+async def _check_history(folder: Path, commit: str) -> int:
+    """How many files the commit has. BuildRefused if anything that goes up with it looks like a secret:
+    every version of every file in its history, and the commits' messages."""
+    names: dict[str, str] = {}
+    for line in (await _git(folder, "rev-list", "--objects", commit)).splitlines():
+        sha, _, path = line.partition(" ")
+        if path:
+            names[sha] = path
+    shown = await context_pack._git(folder, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                                    stdin="".join(f"{sha}\n" for sha in names).encode()) if names else b""
+    if shown is None:
+        raise GitFailed("git cat-file failed")
+    sizes = {sha: int(size) for sha, kind, size in (line.split() for line in shown.decode().splitlines())
+             if kind == "blob"}
+    if len(sizes) > MAX_CHECKED_FILES or sum(sizes.values()) > MAX_CHECKED_BYTES:
+        raise BuildRefused(409, "It is too large for APEX to look through for keys and passwords first, so "
+                                "putting it on GitHub is yours to do")
+    again = ("Taking it out in a new commit isn't enough, since the earlier ones go up too: make those commits "
+             "again without it")
+    for sha in sizes:
+        content = await context_pack._git(folder, "cat-file", "blob", sha)
+        if content is None:
+            raise GitFailed("git cat-file failed")
+        text = await asyncio.to_thread(content.decode, "utf-8", "replace")
+        if b"\x00" in content:  # UTF-16 is text too, with a NUL beside each letter
+            text = text.replace("\x00", "")
+        if await asyncio.to_thread(starter.looks_secret, names[sha], text):
+            raise BuildRefused(409, f"{names[sha]} looks like it holds a key, token or password. {again}")
+    if starter.looks_secret("", await _git(folder, "log", "--format=%B", commit)):
+        raise BuildRefused(409, f"A commit's message looks like it holds a key, token or password. {again}")
+    return len(await tree(folder, commit))
+
+
 async def make_github_plan(db: AsyncSession, idea: Idea) -> GitHubPlan:
     """What would go to GitHub. BuildRefused if it can't, with why. Only reads."""
     name_ref = ref(idea.id)
@@ -340,14 +377,9 @@ async def make_github_plan(db: AsyncSession, idea: Idea) -> GitHubPlan:
             raise BuildRefused(409, f"{project.local_path} has a git remote already, so APEX leaves it to you")
         commit = (await _git(folder, "rev-parse", "--verify", f"refs/heads/{starter.BRANCH}^{{commit}}")).strip()
         commits = int(await _git(folder, "rev-list", "--count", commit))
-        blobs = await tree(folder, commit)
-        texts = await contents(folder, [b for b in blobs if b.regular and b.size <= MAX_FILE_BYTES])
+        files = await _check_history(folder, commit)
     except GitFailed as e:
         raise BuildRefused(409, f"{project.local_path} can't be read: {e}") from None
-    for blob in blobs:
-        if starter.looks_secret(blob.path, texts.get(blob.path, "")):
-            raise BuildRefused(409, f"{blob.path} looks like it holds a key, token or password. Take it out "
-                                    "of the repo first")
     owner = get_settings().github_username
     repo = f"{owner}/{folder.name}"
     try:
@@ -363,7 +395,7 @@ async def make_github_plan(db: AsyncSession, idea: Idea) -> GitHubPlan:
     except GitHubError as e:
         raise BuildRefused(409, f"GitHub can't be asked: {e}") from None
     return GitHubPlan(idea.id, name_ref, project.id, project.key, project.name, project.local_path, repo,
-                      commit, commits, len(blobs))
+                      commit, commits, files)
 
 
 # ── The requests ──────────────────────────────────────────────────
@@ -435,7 +467,8 @@ CHANGED = ("something changed since you read the request: the spec, the template
 
 # The folder
 
-async def _make_folder(work: Path, files: dict[str, bytes], request_id: uuid.UUID, message: str) -> None:
+async def _make_folder(work: Path, files: dict[str, bytes], executable: frozenset[str],
+                       request_id: uuid.UUID, message: str) -> None:
     """The repo, finished, in a folder that nothing knows of yet."""
     def write() -> None:
         work.mkdir()  # never one that is there
@@ -444,6 +477,8 @@ async def _make_folder(work: Path, files: dict[str, bytes], request_id: uuid.UUI
             file.parent.mkdir(parents=True, exist_ok=True)
             with open(file, "xb") as out:
                 out.write(content)
+            if path in executable:
+                file.chmod(file.stat().st_mode | 0o111)
     await to_the_end(write)
     await _git(work, "init", "--quiet", "--template=", f"--initial-branch={starter.BRANCH}")
     await to_the_end((work / ".git" / MARK).write_text, str(request_id))
@@ -516,6 +551,14 @@ def _rows(db: AsyncSession, plan: Plan, apex_id: str, day: date) -> Project:
     return project
 
 
+async def release_idea(db: AsyncSession, project_id: uuid.UUID) -> None:
+    """The project is being deleted: the idea it came from can become one again. Its folder and its repo on
+    GitHub stay. The caller commits."""
+    for idea in await db.scalars(select(Idea).where(Idea.promoted_to_project_id == project_id,
+                                                    Idea.status == "promoted").with_for_update()):
+        idea.status, idea.promoted_to_project_id = idea_spec.SPEC_APPROVED, None
+
+
 async def _scaffold(request_id: uuid.UUID, number: int, action: dict, description: str,
                     session_factory) -> str:
     values = [action.get(name) for name in ("name", "key", "type", "folder")]
@@ -533,7 +576,8 @@ async def _scaffold(request_id: uuid.UUID, number: int, action: dict, descriptio
     assert re.fullmatch(PATTERNS["apex_id"], apex_id)
     files = plan.files(apex_id, day)
     work = root_folder() / f"{WORK}{number}-{secrets.token_hex(4)}"
-    await _make_folder(work, files, request_id, f"Start {plan.project.name} from its approved spec")
+    await _make_folder(work, files, plan.project.template.executable, request_id,
+                       f"Start {plan.project.name} from its approved spec")
     async with session_factory() as db:
         req = await _locked(db, request_id)
         # Held until this transaction ends, so a /pause at the same moment waits for it
@@ -608,14 +652,9 @@ LOOK = ("Look on GitHub whether the repo is there. If it isn't, ask again. If it
 
 async def _publish(request_id: uuid.UUID, action: dict, description: str, session_factory) -> str:
     async with session_factory() as db:
-        idea = await _idea(db, action)
         if action.get("started"):
-            # What got through is for Hunter to see
-            await _end(session_factory, request_id, "failed", (
-                f"APEX stopped while it was putting {action.get('repo')} on GitHub, so it may be half done. "
-                f"{LOOK}"), counts=False)
-            return "cut off"
-        plan = await make_github_plan(db, idea)
+            return await _settle(db, request_id, action, session_factory)
+        plan = await make_github_plan(db, await _idea(db, action))
     if plan.describe() != description:
         raise BuildRefused(409, CHANGED)
     async with session_factory() as db:
@@ -644,23 +683,56 @@ async def _publish(request_id: uuid.UUID, action: dict, description: str, sessio
         await _end(session_factory, request_id, "failed",
                    f"{plan.key} isn't on GitHub ({plan.url}): {why}. {LOOK} The project on this PC is as it was.")
         return "failed"
+    return await _published(request_id, plan.project_id, plan.repo, plan.folder, session_factory)
+
+
+async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, folder: Path,
+                     session_factory) -> str:
+    """The branch is there: APEX's side of it."""
+    url = f"https://github.com/{repo}"
     async with session_factory() as db:
         req = await _locked(db, request_id)
-        project = await db.scalar(select(Project).where(Project.id == plan.project_id).with_for_update())
+        project = await db.scalar(select(Project).where(Project.id == project_id).with_for_update())
         if project is not None:
-            project.github_repo, project.repo_visibility = plan.url, "private"
+            project.github_repo, project.repo_visibility = url, "private"
         if req is None:
             await db.commit()
         else:
             await approvals.record_outcome(db, req, "ok", ACTOR)
     try:
         # So that git status and git pull know where main goes
-        await _git(plan.folder, "branch", "--quiet", f"--set-upstream-to=origin/{starter.BRANCH}", starter.BRANCH)
+        await _git(folder, "branch", "--quiet", f"--set-upstream-to=origin/{starter.BRANCH}", starter.BRANCH)
     except GitFailed:
-        logger.warning("%s: main doesn't follow origin yet", plan.key)
-    await idea_build._tell(f"{plan.key} is on GitHub, private: {plan.url}")
-    await _event("project.published", plan.project_id, {"repo": plan.repo, "private": True})
+        logger.warning("%s: main doesn't follow origin yet", repo)
+    await idea_build._tell(f"{repo} is on GitHub, private: {url}")
+    await _event("project.published", project_id, {"repo": repo, "private": True})
     return "published"
+
+
+async def _settle(db: AsyncSession, request_id: uuid.UUID, action: dict, session_factory) -> str:
+    """APEX stopped after it had begun. If the very commit arrived in a private repo, the rest is done now.
+    If not, nothing is tried again: the remote APEX set goes, and Hunter is told to look."""
+    project_id, repo = uuid.UUID(str(action.get("project_id"))), str(action.get("repo"))
+    path = await db.scalar(select(Project.local_path).where(Project.id == project_id))
+    await db.rollback()  # nothing is held while git and GitHub work
+    folder = Path(path or "").expanduser()
+    url = f"https://github.com/{repo}.git"
+    try:
+        if (await _git(folder, "config", "--get", "remote.origin.url")).strip() == url:
+            there = (await _git(folder, "ls-remote", "origin", f"refs/heads/{starter.BRANCH}", login=True)).split()
+            if there[:1] == [action.get("commit")] and (await gh_api(f"repos/{repo}")).get("private") is True:
+                return await _published(request_id, project_id, repo, folder, session_factory)
+            await _git(folder, "remote", "remove", "origin")
+    except (GitFailed, GitHubError, OSError) as e:
+        logger.warning("What became of %s can't be told: %s", repo, e)
+        try:
+            if (await _git(folder, "config", "--get", "remote.origin.url")).strip() == url:
+                await _git(folder, "remote", "remove", "origin")
+        except (GitFailed, OSError):
+            pass  # there is none
+    await _end(session_factory, request_id, "failed", (
+        f"APEX stopped while it was putting {repo} on GitHub, so it may be half done. {LOOK}"), counts=False)
+    return "cut off"
 
 
 async def carry_out(request_id: uuid.UUID, session_factory) -> str:
@@ -687,8 +759,17 @@ async def carry_out(request_id: uuid.UUID, session_factory) -> str:
         why, counts, result = f"nothing was made: {e.detail}.", False, "refused"
     except Exception as e:  # not a CancelledError (APEX stops): the next round clears up and starts again
         logger.exception("%s could not be carried out", rules.key(number))
+        async with session_factory() as db:
+            req = await _locked(db, request_id)
+            kept = req.proposed_action if req is not None and isinstance(req.proposed_action, dict) else {}
+            if kept.get("started") and (tries := kept.get("tries", 0) + 1) < SETTLE_TRIES:
+                # It had begun on GitHub: the next round finds out how far it got
+                req.proposed_action = {**kept, "tries": tries}
+                await db.commit()
+                return "later"
         why, counts, result = f"it failed ({type(e).__name__}). APEX's log says more.", True, "failed"
-        why += f" {LOOK}" if kind == GITHUB_KIND else " Nothing was left behind."
+        why += (" Nothing was left behind." if kind == KIND else f" {LOOK}" if kept.get("started")
+                else " Nothing was sent to GitHub.")
     if kind == KIND and isinstance(folder, str) and re.fullmatch(starter.FOLDER_PATTERN, folder):
         try:
             await _clear(session_factory, request_id, number, folder)

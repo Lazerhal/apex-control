@@ -93,7 +93,9 @@ def places(tmp_path, monkeypatch):
         "docs/project-overview.md": "Free tier enforced client-side"}.items()}
     add(templates, {"README.md": "templates", **add_plain,
                     "templates/saas/docs/launch.md": "# [Project Name] in [repo], [stage]\nAPEX-SAAS-YYYYMM-NNN, [price]",
-                    "templates/saas/app/list.py": "x = [repo]\n"})
+                    "templates/saas/app/list.py": "x = [repo]\n", "templates/saas/run.sh": "#!/bin/sh\n"})
+    (templates / "templates/saas/run.sh").chmod(0o755)
+    git(templates, "commit", "-qam", "run")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(get_settings(), "scaffold_dir", "~/repos")
     monkeypatch.setattr(get_settings(), "scaffold_templates_dir", "~/repos/apex-project-templates")
@@ -250,11 +252,13 @@ def files_raw(template):
     ({"../out.md": b"x"}, "isn't safe"), ({"a/.git/config": b"x"}, "isn't safe"), ({"/etc/x": b"x"}, "isn't safe"),
     ({".GIT/hooks/x": b"x"}, "isn't safe"), ({"a\nb": b"x"}, "isn't safe"), ({"docs": b"x"}, "both as a file"),
     ({".env": b"A=1"}, ".env holds"), ({"c.txt": b"ghp_" + b"a1" * 18}, "c.txt holds"),
-    ({"deploy/prod.key": b"x"}, "prod.key holds")])
+    ({"deploy/prod.key": b"x"}, "prod.key holds"), ({"s.py": b"DB_PASSWORD = 'correct-horse'"}, "s.py holds"),
+    ({"s.py": b"api_key: 'hunter2x9'"}, "s.py holds")])
 def test_files_that_may_not_be_there(template, why):
     with pytest.raises(starter.NotSafe, match=why):
         files_raw(template)
-    assert files_raw({".env.example": b"API_KEY=\n", "logo.png": b"\x89PNG\x00\xff"})["logo.png"] == b"\x89PNG\x00\xff"
+    harmless = b"password = 'Enter it here'\nHEADER_TOKEN = 'X-Api-Token'\npassword_url = '/reset-password'\n"
+    assert files_raw({".env.example": b"API_KEY=\n", "app.py": harmless, "logo.png": b"\x89PNG\x00\xff"})["logo.png"] == b"\x89PNG\x00\xff"
 
 
 # ── Asking ────────────────────────────────────────────────────────
@@ -359,6 +363,7 @@ async def test_the_repo_and_the_project(client, ready, places, db, told):
     launch = (folder / "docs/launch.md").read_text()
     assert launch == f"# Quote tracker in quote-tracker, planning\n{row['apex_id']}, [price]"
     assert (folder / "app/list.py").read_text() == "x = [repo]\n"
+    assert git(folder, "ls-files", "-s", "run.sh", "README.md").count("100755") == 1
     assert await db.fetch("select apex_task_id, title from tasks order by 1") == [
         ("T-001", "Write down the fields of a quote"), ("T-002", "Build the list page, with one table"),
         ("T-003", "Try it for a week")]
@@ -390,6 +395,24 @@ async def test_scribe_writes_the_same_documents(client, ready, places, db):
     plan, _ = await repo_docs.diff("QUT", documents)
     assert not problems and not plan.problems and plan.empty and not plan.kept and not plan.identity
     assert set(documents) | {"APEX.md"} == set(synced.written)
+
+
+async def test_a_deleted_projects_idea_can_become_one_again(client, ready, places, db):
+    await make(client, ready)
+    await client.delete(f"/api/projects/{await db.fetchval('select id from projects')}")
+    assert (await client.get(path(ready))).json()["state"] == "ready"
+    assert "already something at ~/repos/quote-tracker" in await refused(client, ready, 409)
+    await make(client, ready, name="Better", folder="better")
+    assert left(places) == ["better", "quote-tracker"]
+    assert await db.fetchval("select name from projects where deleted_at is null") == "Better"
+
+
+async def test_a_template_with_a_link(client, ready, places):
+    templates = places / "apex-project-templates"
+    (templates / "templates/saas/link").symlink_to("/etc/passwd")
+    add(templates, {})
+    assert "has a link, link" in await refused(client, ready, 409, type="saas")
+    await ask(client, ready)  # the other types are as they were
 
 
 async def test_while_apex_is_paused_nothing_is_made(client, ready, places, db, monkeypatch):
@@ -527,7 +550,7 @@ async def test_cut_off_between_the_folder_and_the_database(client, ready, places
     await confirm(client, key)
     request_id = await db.fetchval("select id from approval_requests")
     work, target = places / ".apex-scaffold-0-x", places / "quote-tracker"
-    await scaffold._make_folder(work, {"README.md": b"x"}, request_id, "m")
+    await scaffold._make_folder(work, {"README.md": b"x"}, frozenset(), request_id, "m")
     scaffold._place(work, target)
     if changed:
         (target / "mine.txt").write_text("mine")
@@ -642,6 +665,20 @@ async def test_what_keeps_a_repo_off_github(client, made):
     made.answers()
     add(made.folder, {"config.py": f"KEY = 'sk-ant-{'a1b2' * 10}'"})
     assert "config.py looks like it holds a key" in await refused(client, made.idea, 409, "/github")
+    # Nor when a later commit took it out, or in a file that isn't plain text or is large
+    git(made.folder, "rm", "-q", "config.py")
+    git(made.folder, "commit", "-qm", "out")
+    assert "make those commits again without it" in await refused(client, made.idea, 409, "/github")
+    git(made.folder, "reset", "-q", "--hard", "HEAD~2")
+    (made.folder / "settings.txt").write_text(f"sk-ant-{'a1b2' * 10}", encoding="utf-16")
+    add(made.folder, {})
+    assert "settings.txt looks like" in await refused(client, made.idea, 409, "/github")
+    git(made.folder, "reset", "-q", "--hard", "HEAD~1")
+    add(made.folder, {"data.json": "x" * 600_000 + f" sk-ant-{'a1b2' * 10}"})
+    assert "data.json looks like" in await refused(client, made.idea, 409, "/github")
+    git(made.folder, "reset", "-q", "--hard", "HEAD~1")
+    git(made.folder, "commit", "-q", "--allow-empty", "-m", f"sk-ant-{'a1b2' * 10}")
+    assert "A commit's message looks like" in await refused(client, made.idea, 409, "/github")
     git(made.folder, "reset", "-q", "--hard", "HEAD~1")
     git(made.folder, "remote", "add", "elsewhere", "https://example.com/x.git")
     assert "has a git remote already" in await refused(client, made.idea, 409, "/github")
@@ -690,6 +727,62 @@ async def test_a_push_that_was_cut_off_is_not_repeated(client, made, db, told, m
     assert creations(made) == [] and await outcome(db, key) == ("failed", True)
 
 
+@pytest.mark.parametrize("arrived", [True, False])
+async def test_stopped_around_the_push(client, made, db, told, monkeypatch, arrived):
+    """The commit arrived and APEX didn't get to write it down, or it didn't arrive."""
+    key = await ask(client, made.idea, "/github")
+    await confirm(client, key)
+    real = scaffold._git
+
+    async def stop(folder, *args, **kwargs):
+        if args[0] == "push":
+            if arrived:
+                await real(folder, *args, **kwargs)
+            raise asyncio.CancelledError
+        return await real(folder, *args, **kwargs)
+    with monkeypatch.context() as stopping, pytest.raises(asyncio.CancelledError):
+        stopping.setattr(scaffold, "_git", stop)
+        await scaffold.run_job(sessions())
+    await db.execute("update ideas set deleted_at = now()")  # that changes nothing here
+    made.answers(**{"repos/Lazerhal/quote-tracker": (0, json.dumps({"private": True}))})
+    await scaffold.run_job(sessions())
+    assert len(creations(made)) == 1
+    url = await db.fetchval("select github_repo from projects")
+    if arrived:
+        assert await outcome(db, key) == ("ok", False) and url == "https://github.com/Lazerhal/quote-tracker"
+    else:
+        assert await outcome(db, key) == ("failed", True) and url is None and "may be half done" in told[-1]
+        assert git(made.folder, "remote") == ""
+
+
+async def test_the_database_fails_after_the_push(client, made, db, monkeypatch):
+    async def fail(*args, **kwargs):
+        raise OSError
+    with monkeypatch.context() as failing:
+        failing.setattr(approvals, "record_outcome", fail)
+        key = await publish(client, made)
+    assert await outcome(db, key) == (None, False)
+    made.answers(**{"repos/Lazerhal/quote-tracker": (0, json.dumps({"private": True}))})
+    await scaffold.run_job(sessions())
+    assert await outcome(db, key) == ("ok", False)
+
+
+async def test_what_became_of_it_is_not_looked_for_for_ever(client, made, db, told, monkeypatch):
+    key = await ask(client, made.idea, "/github")
+    await confirm(client, key)
+    await db.execute("""update approval_requests set proposed_action = proposed_action || '{"started": "x"}'
+                        where number = $1""", int(key[2:]))
+
+    async def broken(*args):
+        raise RuntimeError
+    monkeypatch.setattr(scaffold, "_settle", broken)
+    for _ in range(scaffold.SETTLE_TRIES):
+        assert await outcome(db, key) == (None, False)
+        await scaffold.run_job(sessions())
+    assert await outcome(db, key) == ("failed", False)
+    assert any("it failed (RuntimeError)" in m and "Look on GitHub" in m for m in told)
+
+
 # ── Telegram ──────────────────────────────────────────────────────
 
 async def test_build_repo_in_telegram(bot, client, ready, places, db):
@@ -700,6 +793,9 @@ async def test_build_repo_in_telegram(bot, client, ready, places, db):
     number = await db.fetchval("select max(number) from approval_requests")
     assert reply.endswith(f"A-{number} filed (L3). Approve it with /approve A-{number}, then /confirm A-{number} "
                           "<code> within 60 seconds. It is done a minute later, and I tell you.")
+    assert "Name: Foo\nProject key: FOO" in await send(bot, f"/build {name} repo key= name=Foo")
+    await send(bot, f"/build {name} repo name=Shop quotes key=shq folder=shop-quotes")
+    number += 2
     for wrong in ("saas", "key=AB key=CD", "please key=AB"):
         assert (await send(bot, f"/build {name} repo {wrong}")).startswith("Usage:"), wrong
     assert "two to five letters" in await send(bot, f"/build {name} repo key=x")
