@@ -12,6 +12,7 @@
     "/dashboard": ["app/dashboard/page.tsx"],
     "/dashboard/approvals": ["app/dashboard/approvals/"],
     "/dashboard/costs": ["app/dashboard/costs/"],
+    "/dashboard/decisions": ["app/dashboard/decisions/"],
     "/dashboard/findings": ["app/dashboard/findings/"],
     "/dashboard/forge": ["app/dashboard/forge/"],
     "/dashboard/ideas": ["app/dashboard/ideas/"],
