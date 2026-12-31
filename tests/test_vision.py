@@ -111,7 +111,8 @@ def test_austin_waits_for_the_whole_answer():
     ("–3.00", "-3"), ("— 3.00", "-3"), ("Rs.50", "50"), ("Fr. 12.-", "12"), ("12,--", "12"),
     ("-Rs. 1,250.00", "-1250"), ("$.75", "0.75"),
     ("", None), ("free", None), ("1.234", None), ("12.50 18.00", None), ("1,23,4", None),
-    ("99999999999.00", None), ("10000001", None), ("٣.٠٠", None), (12.5, None), (None, None),
+    ("99999999999.00", None), ("10000001", None), ("٣.٠٠", None), (None, None),
+    (12.5, "12.50"), (-3, "-3"), (0, "0"), (True, None), (float("nan"), None), (1e20, None),
 ])
 def test_money(text, amount):
     assert money(text) == (amount and Decimal(amount))
@@ -540,10 +541,44 @@ async def test_two_albums_at_once_keep_their_own_words(austin, monkeypatch):  # 
     monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.05)
     monkeypatch.setattr(austin.bot, "ALBUMS_KEPT", 2)
     monkeypatch.setattr(austin.bot, "album_captions", {"old": "words"})
+    monkeypatch.setattr(austin.bot, "album_seen", {"old": 1.0})
     await asyncio.gather(*(show(austin, FakePicture(), caption, album=album) for album, caption in
                            (("1", "receipt"), ("1", None), ("2", "what is it?"), ("2", None))))
     assert sorted(read) == [("1", "receipt")] * 2 + [("2", "what is it?")] * 2
-    assert "old" not in austin.bot.album_captions
+    assert "old" not in austin.bot.album_captions and "old" not in austin.bot.album_seen
+
+
+async def test_an_album_that_comes_in_slowly_waits_for_its_words(austin, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(austin.bot, "ALBUM_SECONDS", 0.3)
+    captions = []
+
+    async def one(caption, after):
+        await asyncio.sleep(after)
+        captions.append(await austin.bot.album_caption("9", caption))
+    # The words come 0.4 seconds after the first picture, longer than one wait
+    await asyncio.gather(one("", 0), one("", 0.2), one("receipt", 0.4))
+    assert captions == ["receipt"] * 3
+
+
+async def test_an_answer_that_is_not_json_is_said(austin, monkeypatch):  # noqa: F811
+    asked = []
+
+    class Client:
+        def __init__(self, **options):
+            asked.append(options)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def post(self, url, **options):
+            return httpx.Response(200, text="<html>")
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    assert await show(austin, FakePicture()) == [
+        "Could not read the APEX API's answer about the picture."]
+    assert asked == [{"trust_env": False}]  # never through a proxy from the environment
 
 
 async def test_pictures_are_read_one_at_a_time(austin, monkeypatch):  # noqa: F811

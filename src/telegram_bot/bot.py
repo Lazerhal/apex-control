@@ -2539,10 +2539,11 @@ KEEP_LATER = ("Nothing is booked. My question before this one is still open, so 
               "note now. To keep this receipt as one, send it again after that.")
 picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
 # What was written under each of the newest albums. Telegram puts that on one of its pictures only,
-# the first or the last, so each picture waits this long for the others to come in
+# the first or the last, so each waits until no other picture of its album has come for this long
 ALBUM_SECONDS = 1.5
 ALBUMS_KEPT = 20
 album_captions: dict[str, str] = {}
+album_seen: dict[str, float] = {}  # when the last picture of an album came in
 
 
 def picture_reply(body: dict) -> str:
@@ -2592,6 +2593,19 @@ def receipt_note(receipt: dict) -> str:
     return re.sub(r"[{}]", "", f"Receipt: {', '.join(parts)} ({read})")
 
 
+async def album_caption(album: str, caption: str) -> str:
+    """What was written under the album, once all of its pictures are in."""
+    album_seen[album] = _monotonic()
+    if caption:
+        album_captions[album] = caption
+    for kept in (album_seen, album_captions):
+        while len(kept) > ALBUMS_KEPT:  # the oldest first
+            del kept[next(iter(kept))]
+    while (left := album_seen.get(album, 0) + ALBUM_SECONDS - _monotonic()) > 0:
+        await asyncio.sleep(left)
+    return album_captions.get(album, caption)
+
+
 @owner_only
 async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A photo or a picture sent as a file: what it shows, or what a receipt says."""
@@ -2599,12 +2613,7 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     caption, album = message.caption or "", getattr(message, "media_group_id", None)
     if album:
-        if caption:
-            album_captions[album] = caption
-            while len(album_captions) > ALBUMS_KEPT:  # the oldest first
-                del album_captions[next(iter(album_captions))]
-        await asyncio.sleep(ALBUM_SECONDS)
-        caption = album_captions.get(album, caption)
+        caption = await album_caption(album, caption)
     # Telegram sends a photo in several sizes: the largest is the easiest to read
     sizes = message.photo or ()
     picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
@@ -2655,7 +2664,8 @@ async def read_picture(message, picture, caption: str) -> dict | None:
         await message.reply_text("Could not download the picture from Telegram. Try again.")
         return None
     try:
-        async with httpx.AsyncClient() as client:
+        # trust_env: a picture must not go through a proxy that the environment names
+        async with httpx.AsyncClient(trust_env=False) as client:
             res = await client.post(f"{API_URL}/api/austin/picture", content=data,
                                     headers={**_api_headers(),
                                              "X-Picture-Caption": quote(caption[:CAPTION_CHARS]),
@@ -2668,7 +2678,11 @@ async def read_picture(message, picture, caption: str) -> dict | None:
     if res.status_code >= 400:
         await message.reply_text(_detail(res) or f"Could not read the picture ({res.status_code}).")
         return None
-    return res.json()
+    try:
+        return res.json()
+    except ValueError:
+        await message.reply_text("Could not read the APEX API's answer about the picture.")
+        return None
 
 
 @owner_only

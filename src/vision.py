@@ -227,6 +227,8 @@ def _answer(text: str) -> dict:
 
 def money(value) -> Decimal | None:
     """An amount as printed on a receipt: "$1,234.50", "12,50 €", "-3.00", "(3.00)", "Fr. 12.-"."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)  # the schema asks for text, but a model may still answer with a number
     if not isinstance(value, str):
         return None
     text = re.sub("[\u2010-\u2015\u2212]", "-", value.strip())  # dashes and the real minus sign
