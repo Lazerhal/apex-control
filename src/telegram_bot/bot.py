@@ -56,6 +56,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Plain words work too (\"what's on my calendar\", \"add a task to APX: ...\"), and so do "
         "voice memos, turned into words on your PC. I run what only reads; anything that changes "
         "something I show you first, and do it when you type yes.\n\n"
+        "Send me a screenshot or a photo and I say what it shows, read on your PC. Write a question "
+        "under it, or \"receipt\" to have its figures read and checked.\n\n"
         "Commands:\n"
         "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
@@ -69,11 +71,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/idea <title> | <description> — log an idea\n"
         "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
         "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
+        "/weekly review — the last weekly review Oracle wrote\n"
         "/weekly [days] — what happened in the last 7 days\n"
         "/friction [KEY] — what keeps getting in the way; /friction <KEY> <text> logs something\n"
         "/costs — costs and income, last 30 days\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
+        "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only); /forge grok shows how it goes\n"
         "/forge status — the last 5 change requests\n"
         "/forge cancel <KEY-n> — cancel a queued or building request\n"
         "/forge hide <KEY-n> — take a finished request out of the lists (/forge unhide brings it back)\n"
@@ -387,11 +391,15 @@ FORGE_USAGE = (
     "/forge <KEY> <request> — queue a change request, e.g. /forge APX Add a health check\n"
     "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude: docs, tests and "
     "small fixes on public repos\n"
+    "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only)\n"
+    "/forge grok — how the Grok trial is going\n"
     "/forge status — the last 5 change requests\n"
     "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12\n"
     "/forge hide <KEY-n> — take a finished request out of the lists and counts; nothing is "
     "deleted, and /forge unhide <KEY-n> brings it back"
 )
+# /forge lite and /forge grok: the model that builds, and its name in the reply
+FORGE_LANES = {"lite": ("nemotron", "Forge Lite"), "grok": ("grok", "Grok")}
 CR_KEY_PATTERN = PROJECT_KEY_PATTERN.strip("^$") + r"-\d{1,9}"  # APX-12
 # Status changes Hunter hears about, and how often the bot looks for them
 FORGE_NOTIFY = frozenset({"building", "review", "failed"})
@@ -429,8 +437,11 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await forge_cancel(update, parts[2].strip() if len(parts) == 3 else "")
     if len(parts) >= 2 and parts[1].lower() in ("hide", "unhide"):
         return await forge_hide(update, parts[1].lower(), parts[2].strip() if len(parts) == 3 else "")
-    lite = len(parts) >= 2 and parts[1].lower() == "lite"
-    if lite:
+    if len(parts) == 2 and parts[1].lower() == "grok":
+        return await forge_grok_trial(update)
+    # lite and grok name who builds it instead of Claude
+    lane = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in FORGE_LANES else None
+    if lane:
         parts = [parts[0], *(parts[2].split(maxsplit=1) if len(parts) == 3 else [])]
     if len(parts) < 3 or not parts[2].strip():
         await message.reply_text(FORGE_USAGE)
@@ -443,13 +454,13 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/change-requests", headers=_api_headers(),
                                     json={"project": key, "text": request,
-                                          **({"model": "nemotron"} if lite else {})}, timeout=10)
+                                          **({"model": FORGE_LANES[lane][0]} if lane else {})}, timeout=10)
     except Exception as e:
         logger.error("Forge request error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
         return
     if res.status_code == 201:
-        await message.reply_text(f"{res.json()['key']} queued" + (" for Forge Lite" if lite else ""))
+        await message.reply_text(f"{res.json()['key']} queued" + (f" for {FORGE_LANES[lane][1]}" if lane else ""))
     elif res.status_code == 404:
         await message.reply_text(f"Unknown project key {key}.\n\n{FORGE_USAGE}")
     else:
@@ -506,6 +517,47 @@ async def forge_cancel(update: Update, argument: str):
         await message.reply_text(f"Could not cancel {key}: {_detail(res)}".strip())
     else:
         await message.reply_text(f"Could not cancel {key} ({res.status_code}): {_detail(res)}".strip())
+
+
+def grok_trial_text(trial: dict) -> str:
+    if not trial["jobs"]:
+        return "No Grok jobs yet. Queue one with /forge grok APX <request>."
+    by_itself = trial["merged"] - trial["merged_with_help"] - trial["merged_unknown"]
+    lines = [f"Grok trial: {trial['finished']} of {trial['jobs']} jobs finished",
+             f"Merged as Grok wrote it: {by_itself}",
+             f"Merged after a fix or a second try: {trial['merged_with_help']}",
+             f"Failed: {trial['failed']}, closed unmerged: {trial['closed']}"]
+    if trial["merged_unknown"]:
+        lines.append(f"Merged, could not check who fixed what: {trial['merged_unknown']}")
+    lines.append(f"Waiting: {trial['waiting']}, in review: {trial['in_review']}")
+    if trial["not_started"]:
+        lines.append(f"Failed before Grok started, not counted: {trial['not_started']}")
+    if trial["cut_off"]:
+        lines.append(f"Cut off by a restart of the worker, not counted: {trial['cut_off']}")
+    if trial["judged"]:
+        lines.append(f"Rescued: {trial['rescued']} of {trial['judged']} (the trial stops above about 3 in 10)")
+    used = trial["allowance_used"]
+    lines.append(f"Allowance used: {'Grok did not say' if used is None else f'about {used:g}% of a period'}, "
+                 f"{trial['input_tokens'] + trial['output_tokens']:,} tokens in {trial['runs']} runs")
+    if trial["over_limit"]:
+        lines.append("\nMore than 3 in 10 needed rescuing. The plan is to stop here and move it to after v1, if you agree.")
+    return "\n".join(lines)
+
+
+async def forge_grok_trial(update: Update):
+    """/forge grok: how the trial of the Grok lane is going."""
+    import httpx
+    message = update.effective_message
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.get(f"{API_URL}/api/change-requests/grok-trial", headers=_api_headers(),
+                                   timeout=10)
+        text = (grok_trial_text(res.json()) if res.status_code == 200
+                else f"Could not fetch the Grok trial ({res.status_code}).")
+    except Exception as e:
+        logger.error("Forge Grok trial error: %s", type(e).__name__)
+        text = "Could not reach the APEX API."
+    await message.reply_text(text)
 
 
 async def forge_hide(update: Update, word: str, argument: str):
@@ -1899,7 +1951,10 @@ NO_FINDINGS_YET = ("Findings come from Sentry errors, Plausible traffic and Post
                    "each hour, once they are set up; Oracle's daily findings engine adds more in "
                    "Stage 5.")
 WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
-                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14")
+                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14\n"
+                "/weekly review — the last review Oracle wrote (every Monday at 7:15)")
+NO_REVIEW_YET = ("Oracle hasn't written a weekly review yet. The first one comes on Monday at 7:15. "
+                 "/weekly counts the last 7 days.")
 WEEKLY_MAX_DAYS = 31
 BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
                "/build <ref> — draft a build spec for an idea (you approve it first), or show its "
@@ -2050,14 +2105,18 @@ def weekly_reply(week: dict) -> str:
 async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     words = (message.text or "").split()
-    if len(words) > 2 or (len(words) == 2 and not (
+    written = len(words) == 2 and words[1].lower() == "review"
+    if len(words) > 2 or (len(words) == 2 and not written and not (
             re.fullmatch(r"[0-9]{1,2}", words[1]) and 1 <= int(words[1]) <= WEEKLY_MAX_DAYS)):
         await message.reply_text(WEEKLY_USAGE)
         return
-    days = int(words[1]) if len(words) == 2 else 7
     try:
-        reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week",
-                                            params={"days": days}))
+        if written:
+            found = await api_json("GET", "/api/weekly/reviews", "fetch the weekly review")
+            reply = found[0]["message"] if found else NO_REVIEW_YET
+        else:
+            reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week", params={
+                "days": int(words[1]) if len(words) == 2 else 7}))
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):
@@ -2486,6 +2545,9 @@ class Pending:
         self.asked_for = asked_for
         self.needs_key = needs_key
         self.asked_on = asked_on  # Telegram's time for the question, when it gave one
+        # An offer (to keep a receipt), not part of a request: a message sent before it is not a
+        # try at an answer
+        self.unasked = False
 
 
 def _too_late(update: Update, waiting: Pending) -> bool:
@@ -2568,6 +2630,8 @@ async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
     if not _sent_after(update, waiting):
         # Sent before the question: never its answer, and not run either (it may be the key)
         pending = waiting
+        if waiting.unasked:  # a message of its own: handled as one, and the offer stays open
+            return False
         await update.effective_message.reply_text(EARLY_KEY_REPLY)
         return True
     if _too_late(update, waiting):
@@ -2599,7 +2663,7 @@ async def ask_first(message, command: str, needs_key: bool = False, question: st
     asked = None
     # Shown whole, in as many pieces as Telegram needs; an answer counts after the last one
     for piece in split_message(question or PENDING_REPLY.format(command=command)):
-        asked = await message.reply_text(piece)
+        asked = await message.reply_text(piece, disable_web_page_preview=True)
     asked_in = getattr(asked, "message_id", None)
     if not isinstance(asked_in, int):
         asked_in = getattr(message, "message_id", None)
@@ -2745,6 +2809,183 @@ async def transcribe_memo(message, memo) -> str | None:
                                  f"{_detail(res)}")
         return None
     return str(res.json().get("text") or "").strip()
+
+
+# ── Pictures and receipts ─────────────────────────────────────────
+# A photo, or a JPEG or PNG sent as a file, is read by the vision model on this PC (POST
+# /api/austin/picture) and Austin says what it shows. What was written under it is a question about
+# it, or "receipt". Nothing read from a picture is ever run, sent to Hermes or taken as a yes. A
+# receipt can be kept as a project's note, through the same two typed answers as any /note: which
+# project, then yes.
+
+PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in src/vision.py)
+# The API's worst case: two questions, each with its wait for the GPU and its own time limit
+# (GPU_WAIT_SECONDS in src/vision.py, the deadline of "vision" in src/llm.py)
+PICTURE_TIMEOUT_SECONDS = 640
+PICTURE_CONNECT_SECONDS = 5  # an API that is not running is known within this
+# The whole download: Telegram's own limit is for each piece, and the next picture waits for this one
+PICTURE_DOWNLOAD_SECONDS = 120
+CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
+RECEIPT_ITEMS_SHOWN = 15
+KEEP_RECEIPT = ("Nothing is booked. To keep it as a note, send the project's key and I'll show you the "
+                "note first. Or send no.")
+KEEP_ONE_AT_A_TIME = ("Nothing is booked. To keep one of these receipts as a note, send that one on its "
+                      "own.")
+KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about a "
+              "note now. To keep this receipt as one, send it again after that.")
+picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
+# What was written under each of the newest albums. Telegram puts that on one of its pictures only,
+# the first or the last, so each waits until no other picture of its album has come for this long
+ALBUM_SECONDS = 1.5
+ALBUMS_KEPT = 20
+album_captions: dict[str, str] = {}
+album_seen: dict[str, float] = {}  # when the last picture of an album came in
+
+
+def picture_reply(body: dict) -> str:
+    """What the picture shows, as the API read it, for a picture that was not read as a receipt."""
+    lines = [body["answer"] or "I can't say what this shows."]
+    if body["text"]:
+        lines.append("The words in it:\n" + body["text"])
+    return "\n\n".join(lines)
+
+
+def receipt_money(receipt: dict, value: float) -> str:
+    """12.50 USD, or 12.50 when the receipt doesn't say in what."""
+    return f"{value:,.2f} {receipt['currency']}".rstrip()
+
+
+def receipt_day(receipt: dict) -> str | None:
+    day = receipt["day"] and date.fromisoformat(receipt["day"])
+    return f"{day.strftime('%b')} {day.day}, {day.year}" if day else None
+
+
+def receipt_reply(receipt: dict) -> str:
+    lines = ["Receipt: " + ", ".join(filter(None, (receipt["shop"] or "shop not read",
+                                                   receipt_day(receipt))))]
+    items = receipt["items"]
+    lines += [f"- {one_line(item['name']) or 'item'}: "
+              + ("not read" if item["amount"] is None else f"{item['amount']:,.2f}")
+              for item in items[:RECEIPT_ITEMS_SHOWN]]
+    if receipt["item_count"] > RECEIPT_ITEMS_SHOWN:
+        lines.append(f"- and {receipt['item_count'] - RECEIPT_ITEMS_SHOWN} more")
+    lines += [f"{name.capitalize()}: {receipt[name]:,.2f}" for name in ("subtotal", "tax", "tip")
+              if receipt[name] is not None]
+    lines.append("Total: " + ("not read" if receipt["total"] is None
+                              else receipt_money(receipt, receipt["total"])))
+    if receipt["problems"]:
+        lines.append("\nCheck the receipt itself: " + "; ".join(receipt["problems"]) + ".")
+    return "\n".join(lines)
+
+
+def receipt_note(receipt: dict) -> str:
+    """The receipt as one line for a note, without the braces that ask_first's {key} uses."""
+    parts = [receipt["shop"] or "shop not read", receipt["day"] or "date not read"]
+    if receipt["total"] is not None:
+        parts.append(f"total {receipt_money(receipt, receipt['total'])}")
+    if receipt["tax"] is not None:
+        parts.append(f"tax {receipt_money(receipt, receipt['tax'])}")
+    read = "read from a photo" + (", with figures to check" if receipt["problems"] else "")
+    return re.sub(r"[{}]", "", f"Receipt: {', '.join(parts)} ({read})")
+
+
+async def album_caption(album: str, caption: str) -> str:
+    """What was written under the album, once all of its pictures are in."""
+    now = _monotonic()
+    album_seen.pop(album, None)  # last again: the one longest without a picture is first
+    album_seen[album] = now
+    if caption:
+        album_captions[album] = caption
+    while len(album_seen) > ALBUMS_KEPT:
+        idle = next(iter(album_seen))
+        if now - album_seen[idle] <= ALBUM_SECONDS:  # its pictures still wait for its words
+            break
+        del album_seen[idle]
+        album_captions.pop(idle, None)
+    while (left := album_seen.get(album, 0) + ALBUM_SECONDS - _monotonic()) > 0:
+        await asyncio.sleep(left)
+    return album_captions.get(album, caption)
+
+
+@owner_only
+async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A photo or a picture sent as a file: what it shows, or what a receipt says."""
+    global pending
+    message = update.effective_message
+    caption, album = message.caption or "", getattr(message, "media_group_id", None)
+    if album:
+        caption = await album_caption(album, caption)
+    # Telegram sends a photo in several sizes: the largest is the easiest to read
+    sizes = message.photo or ()
+    picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
+    if picture is None:
+        return
+    if (picture.file_size or 0) > PICTURE_MAX_BYTES:
+        await message.reply_text("That picture is over 20 MB, more than I can fetch from Telegram. "
+                                 "Send it as a photo instead of a file.")
+        return
+    typing = asyncio.create_task(show_typing(update.effective_chat))
+    try:
+        async with picture_turn:
+            body = await read_picture(message, picture, caption)
+    finally:
+        typing.cancel()
+    if body is None:
+        return
+    async with hermes_turn:
+        # A picture is a new message: whatever waited for a yes before it is dropped. A question
+        # about something sent after it, while it was being read, stays open
+        if pending is not None and (pending.asked_for or pending.asked_in) < message.message_id:
+            pending = None
+        receipt = body["receipt"]
+        # No previews: Telegram would open an address that is only written in the picture
+        for piece in split_message(receipt_reply(receipt) if receipt else picture_reply(body)):
+            await message.reply_text(piece, disable_web_page_preview=True)
+        if not receipt or not (receipt["shop"] or receipt["total"] is not None):
+            return
+        if album or pending is not None:  # one question can wait at a time
+            await message.reply_text(KEEP_ONE_AT_A_TIME if album else KEEP_LATER)
+            return
+        await ask_first(message, "/note {key} " + receipt_note(receipt), needs_key=True,
+                        question=KEEP_RECEIPT)
+        if pending is not None:
+            # A command sent while the picture was being read came before the question: only one
+            # sent after the question means the owner moved on
+            pending.asked_for, pending.unasked = None, True
+
+
+async def read_picture(message, picture, caption: str) -> dict | None:
+    """What the API read in the picture, or None after telling the owner what went wrong."""
+    import httpx
+    from urllib.parse import quote
+    try:
+        async with asyncio.timeout(PICTURE_DOWNLOAD_SECONDS):
+            data = bytes(await (await picture.get_file()).download_as_bytearray())
+    except Exception as e:  # a timeout too
+        logger.error("Could not download a picture (%s)", type(e).__name__)
+        await message.reply_text("Could not download the picture from Telegram. Try again.")
+        return None
+    try:
+        # trust_env: a picture must not go through a proxy that the environment names
+        async with httpx.AsyncClient(trust_env=False) as client:
+            res = await client.post(f"{API_URL}/api/austin/picture", content=data,
+                                    headers={**_api_headers(),
+                                             "X-Picture-Caption": quote(caption[:CAPTION_CHARS]),
+                                             "Content-Type": "application/octet-stream"},
+                                    timeout=httpx.Timeout(PICTURE_TIMEOUT_SECONDS,
+                                                          connect=PICTURE_CONNECT_SECONDS))
+    except Exception as e:
+        logger.error("Picture request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return None
+    if res.status_code >= 400:
+        await message.reply_text(_detail(res) or f"Could not read the picture ({res.status_code}).")
+        return None
+    try:
+        return res.json()
+    except ValueError:
+        await message.reply_text("Could not read the APEX API's answer about the picture.")
+        return None
 
 
 @owner_only
@@ -3443,6 +3684,8 @@ def build_app() -> Application:
                                    block=False))
     app.add_handler(MessageHandler(filters.VOICE & filters.UpdateType.MESSAGE,
                                    voice_message, block=False))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE)
+                                   & filters.UpdateType.MESSAGE, picture_message, block=False))
     return app
 
 

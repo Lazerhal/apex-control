@@ -15,6 +15,19 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
+  # Also routing class 1: reads pictures (src/vision.py), so what is in them stays on this PC. The
+  # -instruct build answers at once; the plain one thinks first
+  - model_name: vision
+    litellm_params:
+      model: ollama_chat/qwen3-vl:8b-instruct
+      api_base: http://ollama.internal:11434
+      num_ctx: 16384  # room for the largest picture src/vision.py takes (MAX_PIXELS) and the answer
+      keep_alive: 5m  # rarely used: the card is given back sooner than after local
+      timeout: 180  # the first load of the day alone can take 80 seconds (infra/ollama/README.md)
+    model_info:
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
   # Also routing class 1, for Hermes (infra/hermes), which needs at least 64,000 tokens of context.
   # qwen3:14b stops at 40,960
   - model_name: agent

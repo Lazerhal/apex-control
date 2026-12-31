@@ -126,7 +126,9 @@ _READS = [
      "approvals"),
     (r"(?:send\s+(?:me\s+)?|show\s+(?:me\s+)?|give\s+me\s+)?(?:the\s+|my\s+|a\s+)?(?:morning\s+)?brief(?:ing)?"
      r"(?:\s+now)?|brief\s+me", "brief"),
-    (r"(?:the\s+|my\s+|a\s+)?weekly(?:\s+(?:review|summary|report))?|how\s+(?:was|did)\s+(?:the|my|this)\s+week"
+    (r"(?:send\s+(?:me\s+)?|show\s+(?:me\s+)?|give\s+me\s+)?(?:the\s+|my\s+|a\s+)?weekly\s+review",
+     "weekly review"),
+    (r"(?:the\s+|my\s+|a\s+)?weekly(?:\s+(?:summary|report))?|how\s+(?:was|did)\s+(?:the|my|this)\s+week"
      r"(?:\s+go)?", "weekly"),
     (r"(?:any\s+|show\s+(?:me\s+)?|list\s+)?(?:the\s+)?recommendations|what\s+do\s+you\s+recommend",
      "recommend"),
@@ -475,6 +477,8 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
     if name in TYPED_ONLY:
         return Understood(REFUSE, reply=TYPED_ONLY_REPLY.format(name=name))
     args = parts[1:]
+    if name == "weekly" and [word.lower() for word in args] == ["review"]:
+        return Understood(RUN, "/weekly review")
     if name in READ_ONLY:
         return Understood(RUN, f"/{name}") if not args else None
     if name in READ_ONLY_KEYED:
@@ -496,7 +500,7 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
             return None
     if name in ("task", "note", "forge", "decide", "friction"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
-                "status", "cancel", "lite", "hide", "unhide"):
+                "status", "cancel", "lite", "grok", "hide", "unhide"):
             return None
         return Understood(ASK, f"/{name} {key} {args[1]}")
     if name == "mode":

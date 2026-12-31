@@ -7,7 +7,7 @@ The database enforces the same lists with CHECK constraints; the transition rule
 MODULES = ("forge", "sentinel", "austin", "scout", "ledger", "scribe", "oracle", "nexus", "core")
 DEFAULT_MODULE = "core"
 
-CR_MODELS = ("claude", "nemotron", "local")
+CR_MODELS = ("claude", "nemotron", "local", "grok")
 CR_STATUSES = ("queued", "planning", "building", "review", "approved",
                "merged", "rejected", "failed", "cancelled")
 
@@ -31,11 +31,12 @@ FINISHED = frozenset({"merged", "rejected", "failed", "cancelled"})
 # built. Others (review: a PR is waiting for a person) are cancelled from the dashboard.
 CANCELLABLE_FROM_TELEGRAM = ("queued", "building")
 
-# The projects whose repos are public: the only ones an outside model (nemotron) may work on. The
-# worker also checks that the checkout's origin is this repo, and that GitHub says it is public
+# The projects whose repos are public: the only ones an outside model (nemotron, grok) may work on.
+# The worker also checks that the checkout's origin is this repo, and that GitHub says it is
+# public. Grok may review PRs of private repos (src/grok_repos.py), but not build in them
 PUBLIC_REPOS = {"APX": "https://github.com/Lazerhal/apex-control"}
 PUBLIC_REPO_KEYS = frozenset(PUBLIC_REPOS)
-OUTSIDE_MODELS = frozenset({"nemotron"})
+OUTSIDE_MODELS = frozenset({"nemotron", "grok"})
 
 PROJECT_KEY_PATTERN = r"^[A-Z]{2,5}$"
 

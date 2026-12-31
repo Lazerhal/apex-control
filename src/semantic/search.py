@@ -63,7 +63,8 @@ _AN_ITEM = ("SELECT embedding FROM semantic_chunks "
 
 async def _search(db: AsyncSession, query: str, values: dict, model: str, *,
                   kinds: list[str] | None = None, project_id: uuid.UUID | None = None,
-                  not_project_id: uuid.UUID | None = None, limit: int = LIMIT,
+                  not_project_id: uuid.UUID | None = None,
+                  item_ids: list[uuid.UUID] | None = None, limit: int = LIMIT,
                   min_score: float | None = None) -> list[Hit]:
     await require_pgvector(db)
     filters, values = [], {**values, "model": model, "limit": limit, "outliving": _OUTLIVING}
@@ -78,6 +79,9 @@ async def _search(db: AsyncSession, query: str, values: dict, model: str, *,
     if not_project_id is not None:
         filters.append(f"AND {_PROJECT} IS DISTINCT FROM CAST(:not_project_id AS uuid)")
         values["not_project_id"] = not_project_id
+    if item_ids is not None:
+        filters.append("AND c.item_id = ANY(CAST(:item_ids AS uuid[]))")
+        values["item_ids"] = list(item_ids)
     rows = await db.execute(text(_SQL.format(query=query, project=_PROJECT,
                                              filters=" ".join(filters))), values)
     return [Hit(**row) for row in rows.mappings()
@@ -88,7 +92,7 @@ async def closest(db: AsyncSession, vector: list[float], model: str, **filters) 
     """The items closest to a vector of this model, the closest first.
 
     filters: kinds, project_id (only this project's), not_project_id (only what is not this
-    project's), limit and min_score."""
+    project's), item_ids (only these), limit and min_score."""
     return await _search(db, _A_VECTOR, {"vector": vector}, model, **filters)
 
 
