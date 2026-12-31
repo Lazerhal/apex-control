@@ -122,7 +122,8 @@ _READS = [
      "approvals"),
     (r"(?:send\s+(?:me\s+)?|show\s+(?:me\s+)?|give\s+me\s+)?(?:the\s+|my\s+|a\s+)?(?:morning\s+)?brief(?:ing)?"
      r"(?:\s+now)?|brief\s+me", "brief"),
-    (r"(?:the\s+|my\s+|a\s+)?weekly(?:\s+(?:review|summary|report))?|how\s+(?:was|did)\s+(?:the|my|this)\s+week"
+    (r"(?:show\s+(?:me\s+)?)?(?:the\s+|my\s+|a\s+)?weekly\s+review", "weekly review"),
+    (r"(?:the\s+|my\s+|a\s+)?weekly(?:\s+(?:summary|report))?|how\s+(?:was|did)\s+(?:the|my|this)\s+week"
      r"(?:\s+go)?", "weekly"),
     (r"(?:any\s+|show\s+(?:me\s+)?|list\s+)?(?:the\s+)?recommendations|what\s+do\s+you\s+recommend",
      "recommend"),

@@ -20,6 +20,7 @@ import {
   SPEND_ROWS,
   usd,
 } from '@/lib/reports';
+import ReviewSection from './review-section';
 
 const PRIORITY_COLORS: Record<string, string> = {
   critical: '#EF4444', high: '#F59E0B', medium: '#3B82F6', low: '#6B7280', backlog: '#4B5563',
@@ -95,6 +96,7 @@ export default function ReportsPage() {
   const [report, setReport] = useState<Report | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [refreshes, setRefreshes] = useState(0); // for the review, which loads by itself
 
   // The period whose newest load failed: no longer loading, though its report is not in
   const [failedPeriod, setFailedPeriod] = useState<string | null>(null);
@@ -139,7 +141,7 @@ export default function ReportsPage() {
           </p>
         </div>
         {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
-        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
       </div>
 
       {loadError && (
@@ -147,6 +149,8 @@ export default function ReportsPage() {
           {loadError}
         </div>
       )}
+
+      {period === 'week' && <ReviewSection refreshes={refreshes} />}
 
       {stale && r && (
         <p role="status" style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
@@ -157,8 +161,7 @@ export default function ReportsPage() {
         <div style={{ opacity: stale ? 0.5 : 1 }}>
           <p style={{ fontSize: '15px', margin: '0 0 6px' }}>{headline(r)}</p>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 20px' }}>
-            Worked out just now from what APEX stores.{r.period === 'week'
-              && " Oracle's written weekly review (Stage 5) will add its own summary and next week's plan here."}
+            Worked out just now from what APEX stores.
           </p>
 
           <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>

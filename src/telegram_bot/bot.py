@@ -66,7 +66,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/idea <title> | <description> — log an idea\n"
         "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
         "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
-        "/weekly [days] — what happened in the last 7 days\n"
+        "/weekly [days] — what happened in the last 7 days; /weekly review — Oracle's last review\n"
         "/costs — costs and income, last 30 days\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
@@ -1659,7 +1659,10 @@ NO_FINDINGS_YET = ("Findings come from Sentry errors, Plausible traffic and Post
                    "each hour, once they are set up; Oracle's daily findings engine adds more in "
                    "Stage 5.")
 WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
-                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14")
+                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14\n"
+                "/weekly review — the last review Oracle wrote (every Monday at 7:15)")
+NO_REVIEW_YET = ("Oracle hasn't written a weekly review yet. The first one comes on Monday at 7:15. "
+                 "/weekly counts the last 7 days.")
 WEEKLY_MAX_DAYS = 31
 BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
                "/build <ref> — draft a build spec for an idea (you approve it first), or show its "
@@ -1810,14 +1813,18 @@ def weekly_reply(week: dict) -> str:
 async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     words = (message.text or "").split()
-    if len(words) > 2 or (len(words) == 2 and not (
+    written = len(words) == 2 and words[1].lower() == "review"
+    if len(words) > 2 or (len(words) == 2 and not written and not (
             re.fullmatch(r"[0-9]{1,2}", words[1]) and 1 <= int(words[1]) <= WEEKLY_MAX_DAYS)):
         await message.reply_text(WEEKLY_USAGE)
         return
-    days = int(words[1]) if len(words) == 2 else 7
     try:
-        reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week",
-                                            params={"days": days}))
+        if written:
+            found = await api_json("GET", "/api/weekly/reviews", "fetch the weekly review")
+            reply = found[0]["message"] if found else NO_REVIEW_YET
+        else:
+            reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week", params={
+                "days": int(words[1]) if len(words) == 2 else 7}))
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):

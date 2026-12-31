@@ -2,8 +2,8 @@
 
 Everything here is worked out on request from what APEX already stores: tasks, Forge change
 requests, approvals, events, model calls, Ledger income, findings, machine alerts and the GitHub
-ingestor's last read. Nothing is written. Oracle's written weekly review (Stage 5) will add its
-own words on top; until then this is the review's data.
+ingestor's last read. Nothing is written. Oracle's written weekly review (src/weekly_review.py) is
+made from the week's report.
 """
 from datetime import datetime, timedelta, timezone
 

@@ -143,7 +143,9 @@ def test_everything_else_is_for_hermes(text):
 def test_only_commands_the_bot_has_are_used():
     assert understood("send me the brief", COMMANDS - {"brief"}) is None
     assert understood("weekly review") is None
-    assert understood("weekly review", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
+    assert understood("weekly summary", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
+    assert understood("show me my weekly review", COMMANDS | {"weekly"}) == Understood(
+        RUN, "/weekly review")
 
 
 def test_a_project_named_like_a_rule_word_keeps_the_rules():

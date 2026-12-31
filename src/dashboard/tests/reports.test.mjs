@@ -74,6 +74,45 @@ describe('headline', () => {
   });
 });
 
+describe('the weekly review', () => {
+  const review = {
+    since: '2026-12-28T13:15:00Z', until: '2027-01-04T13:15:00Z', written_at: '2027-01-04T13:16:00Z',
+    model: 'qwen3:14b', note: null,
+  };
+  const now = Date.parse('2027-01-04T15:16:00Z');
+
+  test('its days, in the viewer\'s time zone', () => {
+    assert.equal(reports.reviewSpan(review, 'America/Chicago'), 'Dec 28 – Jan 4');
+    const late = { since: '2026-12-28T02:00:00Z', until: '2027-01-04T02:00:00Z' };
+    assert.equal(reports.reviewSpan(late, 'America/Chicago'), 'Dec 27 – Jan 3');
+  });
+
+  test('whose words it is in', () => {
+    assert.match(reports.reviewSource(review, now), /^Written 2 h ago by the local model \(qwen3:14b\), which can be wrong\./);
+    assert.equal(reports.reviewSource({ ...review, model: null, note: 'The local model gave no answer: local timed out' }, now),
+      'Written 2 h ago, in plain facts only. The local model gave no answer: local timed out.');
+    assert.equal(reports.reviewSource({ ...review, model: null }, now), 'Written 2 h ago, in plain facts only.');
+  });
+
+  test('its numbers', () => {
+    assert.equal(reports.numberText(12, 'count'), '12');
+    assert.equal(reports.numberText(1.5, 'usd'), '$1.50');
+  });
+
+  test('no more weeks are asked for than the API gives, and the types have its fields', () => {
+    const weekly = readFileSync(fileURLToPath(new URL('../../api/routers/weekly.py', import.meta.url)), 'utf8');
+    assert.ok(reports.REVIEWS_SHOWN <= Number(weekly.match(/^MAX_REVIEWS = (\d+)$/m)[1]));
+    const python = readFileSync(fileURLToPath(new URL('../../weekly_review.py', import.meta.url)), 'utf8');
+    const lib = readFileSync(modulePath, 'utf8').match(/export type WeeklyReview = \{([\s\S]*?)\n\};/)[1];
+    const fields = [...python.matchAll(/^class (?:WeeklyReview|StoredReview)\(.*\):\n((?: {4}.*\n)+)/gm)]
+      .flatMap(m => [...m[1].matchAll(/^ {4}(\w+):/gm)].map(f => f[1]));
+    assert.ok(fields.length > 10);
+    for (const field of fields.filter(f => f !== 'message')) { // Austin's text, not used by the page
+      assert.match(lib, new RegExp(`^  ${field}:`, 'm'), field);
+    }
+  });
+});
+
 describe('formatting', () => {
   test('dollars and income', () => {
     assert.equal(reports.usd(12.5), '$12.50');

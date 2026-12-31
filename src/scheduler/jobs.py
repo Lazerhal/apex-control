@@ -79,6 +79,11 @@ async def covert_batch() -> None:
     await start_in_covert()
 
 
+async def weekly_review() -> str | None:
+    from src.weekly_review import run_job
+    return await run_job()
+
+
 async def machine_readings() -> None:
     from src.machine.jobs import take_readings
     await take_readings()
@@ -202,6 +207,15 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         # Only looks and starts: the batch itself runs as the night-batch job, in the background
         run=covert_batch, timeout_seconds=30, grace_seconds=60, quiet=True),
+    JobSpec(
+        id="weekly-review", name="Weekly review",
+        description="Oracle writes up the last seven days and a plan for the next, on the local "
+                    "model, for Telegram and the Reports page. Off when WEEKLY_REVIEW is false.",
+        # Monday, once the night's own GPU work is over and before the day's begins
+        trigger=lambda tz: CronTrigger(day_of_week="mon", hour=7, minute=15, timezone=tz),
+        # Two questions to the model, each at most 15 minutes behind other work on the GPU. A
+        # PC that was off on Monday still gets its review, up to a day and a half late
+        run=weekly_review, timeout_seconds=3600, grace_seconds=36 * 3600, module="oracle"),
     JobSpec(
         id="machine-readings", name="Machine readings",
         description="Reads the GPU, CPU, memory and disks, saves them, and starts and ends "
