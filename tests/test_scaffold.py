@@ -194,6 +194,7 @@ def test_points_of_a_section():
         "one goes on", "two x"]
     assert starter.points("A line\nthat goes on.\n\nAnother.") == ["A line that goes on.", "Another."]
     assert starter.points("Slow.\n\n- lost\n- late", prose=True) == ["Slow.", "lost", "late"]
+    assert starter.points("### Step 1\nWrite\nit down\n### Step 2\nBuild") == ["Write it down", "Build"]
     assert starter.points("- None.\n- TBD\n-  \n---") == []
     assert starter.points("### Data\n* [a link](https://x.y) and *this*") == ["a link and this"]
 
@@ -253,11 +254,14 @@ def files_raw(template):
     ({".GIT/hooks/x": b"x"}, "isn't safe"), ({"a\nb": b"x"}, "isn't safe"), ({"docs": b"x"}, "both as a file"),
     ({".env": b"A=1"}, ".env holds"), ({"c.txt": b"ghp_" + b"a1" * 18}, "c.txt holds"),
     ({"deploy/prod.key": b"x"}, "prod.key holds"), ({"s.py": b"DB_PASSWORD = 'correct-horse'"}, "s.py holds"),
-    ({"s.py": b"api_key: 'hunter2x9'"}, "s.py holds")])
+    ({"s.py": b"api_key: 'hunter2x9'"}, "s.py holds"), ({"s": b"x://postgres:h7Fd9sKq2@localhost/a"}, "s holds"),
+    ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
 def test_files_that_may_not_be_there(template, why):
     with pytest.raises(starter.NotSafe, match=why):
         files_raw(template)
-    harmless = b"password = 'Enter it here'\nHEADER_TOKEN = 'X-Api-Token'\npassword_url = '/reset-password'\n"
+    harmless = b"access_token = oauth2_client.fetch_token()\ntoken = settings.oauth2_token\n<li data-key=\"section-1-heading\">"
+    harmless += b"\nurl: postgres://postgres:postgres@localhost:5432/app\nPOSTGRES_PASSWORD: 'postgres'\n"
+    harmless += b"password = 'Enter it here'\nHEADER_TOKEN = 'X-Api-Token'\npassword_url = '/reset-password'\n"
     assert files_raw({".env.example": b"API_KEY=\n", "app.py": harmless, "logo.png": b"\x89PNG\x00\xff"})["logo.png"] == b"\x89PNG\x00\xff"
 
 
@@ -544,7 +548,7 @@ async def test_a_try_that_was_cut_off_is_cleared_up_and_done_again(client, ready
     assert await outcome(db, key) == ("ok", False)
 
 
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("changed", [False, True, None])
 async def test_cut_off_between_the_folder_and_the_database(client, ready, places, db, told, changed):
     key = await ask(client, ready)
     await confirm(client, key)
@@ -552,6 +556,9 @@ async def test_cut_off_between_the_folder_and_the_database(client, ready, places
     work, target = places / ".apex-scaffold-0-x", places / "quote-tracker"
     await scaffold._make_folder(work, {"README.md": b"x"}, frozenset(), request_id, "m")
     scaffold._place(work, target)
+    if changed is None:  # between the two steps of _place()
+        os.rename(target, places / f".apex-scaffold-{key[2:]}-x")
+        target.mkdir()
     if changed:
         (target / "mine.txt").write_text("mine")
     await scaffold.run_job(sessions())
@@ -677,6 +684,12 @@ async def test_what_keeps_a_repo_off_github(client, made):
     add(made.folder, {"data.json": "x" * 600_000 + f" sk-ant-{'a1b2' * 10}"})
     assert "data.json looks like" in await refused(client, made.idea, 409, "/github")
     git(made.folder, "reset", "-q", "--hard", "HEAD~1")
+    # Renamed since: it is the same file under a name that says nothing
+    add(made.folder, {"dev.env": "DB_PASS=abc"})
+    git(made.folder, "mv", "dev.env", "dev.env.example")
+    git(made.folder, "commit", "-qm", "renamed")
+    assert "dev.env is or was in the repo" in await refused(client, made.idea, 409, "/github")
+    git(made.folder, "reset", "-q", "--hard", "HEAD~2")
     git(made.folder, "commit", "-q", "--allow-empty", "-m", f"sk-ant-{'a1b2' * 10}")
     assert "A commit's message looks like" in await refused(client, made.idea, 409, "/github")
     git(made.folder, "reset", "-q", "--hard", "HEAD~1")
@@ -701,7 +714,11 @@ async def test_a_commit_since_he_read_it_is_not_sent(client, made, db):
     ((0, "<html>"), "nothing was pushed"), (None, "git push failed")])
 async def test_when_github_says_no_the_project_stays_as_it_was(client, made, db, told, answer, why):
     if answer is None:
-        made.bare.rename(made.bare.with_name("gone"))
+        hook = made.bare / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        git(made.bare, "config", "core.hooksPath", str(hook.parent))
     else:
         made.answers(**{"user/repos": answer})
     before = git(made.folder, "rev-parse", "HEAD")
@@ -755,6 +772,43 @@ async def test_stopped_around_the_push(client, made, db, told, monkeypatch, arri
         assert git(made.folder, "remote") == ""
 
 
+async def test_a_push_whose_answer_was_lost(client, made, db, monkeypatch):
+    """It arrived all the same. When GitHub can't be asked right away, the next round finds out."""
+    real = scaffold._git
+    for asked in ("at once", "later"):
+        if asked == "later":
+            await db.execute("update projects set github_repo = null")
+            git(made.folder, "remote", "remove", "origin")
+            git(made.bare, "update-ref", "-d", "refs/heads/main")
+            made.answers()
+
+        async def lost(folder, *args, **kwargs):
+            if args[0] == "ls-remote" and asked == "later":
+                raise scaffold.GitFailed("no network")
+            out = await real(folder, *args, **kwargs)
+            if args[0] == "push":
+                made.answers(**{"repos/Lazerhal/quote-tracker": (0, json.dumps({"private": True}))})
+                raise scaffold.GitFailed("git push failed")
+            return out
+        with monkeypatch.context() as losing:
+            losing.setattr(scaffold, "_git", lost)
+            key = await publish(client, made)
+        assert await outcome(db, key) == (("ok", False) if asked == "at once" else (None, False))
+        await scaffold.run_job(sessions())
+        assert await outcome(db, key) == ("ok", False)
+        assert await db.fetchval("select github_repo from projects") == "https://github.com/Lazerhal/quote-tracker"
+
+
+async def test_an_apex_id_that_is_taken_is_drawn_again(client, ready, places, db, monkeypatch):
+    from src.api.routers import projects
+    await client.post("/api/projects", json={"name": "Other", "type": "saas"})
+    taken = await db.fetchval("select apex_id from projects")
+    drawn = iter([taken, "APEX-PROD-202612-0A1B"])
+    monkeypatch.setattr(projects, "generate_apex_id", lambda kind: next(drawn))
+    await make(client, ready)
+    assert await db.fetchval("select apex_id from projects where key = 'QUT'") == "APEX-PROD-202612-0A1B"
+
+
 async def test_the_database_fails_after_the_push(client, made, db, monkeypatch):
     async def fail(*args, **kwargs):
         raise OSError
@@ -788,7 +842,7 @@ async def test_what_became_of_it_is_not_looked_for_for_ever(client, made, db, to
 async def test_build_repo_in_telegram(bot, client, ready, places, db):
     name = ref(ready["id"])
     assert f"/build {name} repo shows what would be made" in await send(bot, f"/build {name}")
-    reply = await send(bot, f"/build {name} repo name=Shop quotes Key=shq  folder=shop-quotes")
+    reply = await send(bot, f"/build {name} repo name=Shop  quotes Key=shq  folder=shop-quotes")
     assert "Name: Shop quotes\nProject key: SHQ" in reply and "Folder: ~/repos/shop-quotes (" in reply
     number = await db.fetchval("select max(number) from approval_requests")
     assert reply.endswith(f"A-{number} filed (L3). Approve it with /approve A-{number}, then /confirm A-{number} "

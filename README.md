@@ -579,8 +579,8 @@ page uses `/api/ideas/{id}/spec` (`src/api/routers/idea_specs.py`); only you can
 Once you have approved a spec, `/build ref repo` works out the project it would become and files an
 `idea.scaffold` request that says exactly what will be made: the name, the project key, the type, the
 folder and every file (`src/scaffold.py`). The Ideas page does the same under Repo and project, and
-shows what is in each file. Nothing is made until you `/approve` it and `/confirm` the code (L3, and
-never more automatic than that). About a minute later the `idea-scaffolds` job:
+shows what is in each file. Nothing is made until you `/approve` it and `/confirm` the code (L3; were you to
+promote the type to L4, these requests would still ask). About a minute later the `idea-scaffolds` job:
 
 - makes the folder in `~/repos` (`SCAFFOLD_DIR`), a git repo with the starter files in one commit;
 - registers the project in APEX, in planning, with the spec's first steps as its tasks;

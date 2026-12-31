@@ -1573,7 +1573,7 @@ class ApiProblem(Exception):
 
 
 async def api_json(method: str, path: str, what: str, owner: bool = False,
-                   check_first: str | None = None, **kwargs):
+                   check_first: str | None = None, timeout: float = 10, **kwargs):
     """The API's answer as data. `what` says in the error what did not work: "add the note".
     owner: the call passes on a message from the owner (an approval decision), so it says who
     sent it; only owner_only handlers may set it."""
@@ -1592,7 +1592,7 @@ async def api_json(method: str, path: str, what: str, owner: bool = False,
     try:
         async with httpx.AsyncClient() as client:
             res = await client.request(method, f"{API_URL}{path}", headers=headers,
-                                       timeout=10, **kwargs)
+                                       timeout=timeout, **kwargs)
     except Exception as e:
         logger.error("Could not %s: %s", what, type(e).__name__)
         raise ApiProblem("Could not reach the APEX API." + check_first) from None
@@ -2075,7 +2075,8 @@ async def repo_step(idea: dict, rest: str) -> str:
     """/build <ref> repo: files the request for the repo and project, or for GitHub, and shows it."""
     path = f"/api/ideas/{idea['id']}/repo"
     if rest.lower() == "github":
-        filed = await api_json("POST", f"{path}/github", "ask for GitHub", owner=True)
+        filed = await api_json("POST", f"{path}/github", "ask for GitHub", owner=True,
+                               timeout=60)  # every file in its history is looked through first
     else:
         filed = await api_json("POST", path, "ask for the repo", owner=True, json=repo_options(rest))
     if filed["level"] == "L1":

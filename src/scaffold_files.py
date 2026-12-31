@@ -158,7 +158,8 @@ def _plain(text: str) -> str:
 def points(body: str, prose: bool = False) -> list[str]:
     """What a section lists: the entries of its outermost list, without what is nested below them. A
     section without a list gives its paragraphs. prose: paragraphs between the lists count too."""
-    lines = [line for line in body.splitlines() if not re.match(r"\s*(?:#{1,6}\s|```|-{3,}\s*$)", line)]
+    # A sub-heading, a rule or a code block's edge is no point, and ends the one before it
+    lines = ["" if re.match(r"\s*(?:#{1,6}\s|```|-{3,}\s*$)", line) else line for line in body.splitlines()]
     marks = [re.match(r"(\s*)(?:[-*+]|\d{1,3}[.)])\s+(\S.*)", line) for line in lines]
     depth = min((len(mark[1].expandtabs(4)) for mark in marks if mark), default=None)
     prose = prose or depth is None
@@ -335,7 +336,7 @@ def starter_files(project: Project, apex_id: str, day: date) -> dict[str, bytes]
         found[path] = content
     written = write(documents(project, apex_id, day), project.type, STAGE)
     found |= {path: text.encode() for path, text in {**written, SPEC_FILE: _spec(project)}.items()}
-    _check(found)
+    _check(found, written)
     return dict(sorted(found.items()))
 
 
@@ -344,17 +345,39 @@ def _assigned(match: re.Match) -> bool:
     nothing, and here it would keep a repo from being made. So not a sentence, a placeholder, a value
     that itself says password (a field's name, an address), or a key's name without a digit in it."""
     name, value = (match[1] or match[4]).casefold(), match[3] or match[5]
-    if re.search(r"\s", value) or PLACEHOLDER.search(value) or "password" in value.casefold():
+    if re.search(r"\s", value) or PLACEHOLDER.search(value) or re.search(r"password|^postgres$", value.casefold()):
         return False
     return bool(re.search(r"pass|pwd", name) or re.search(r"\d", value))
 
 
+# What a value is in code that only names a secret: a call, an attribute, or words with a number
+_CODE = re.compile(r"[a-z_][a-z0-9_]{0,30}(?:\.(?:[a-z_][a-z0-9_]{0,30}|[A-Za-z_]{1,40}))+|[a-z]+(?:[-_](?:[a-z]+|\d{1,3}))+")
+_LOGIN = re.compile(r"(?:[a-z][a-z0-9+]*://)?([^\s:/@]*):([^\s:/@]*)@?")
+_LOCAL_HOST = re.compile(r"@?(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|[a-z]+(?=[:/])|example\.)")
+
+
+def _harmless(match: re.Match) -> bool:
+    """A match of SECRETS or SECRET_SHAPES that is no secret after all: the login of a database on the
+    same PC, or code that gets a value from somewhere."""
+    found, after = match[0], match.string[match.end():match.end() + 40]
+    if login := _LOGIN.fullmatch(found):
+        return login[1] == login[2] and bool(_LOCAL_HOST.match(after))
+    value = re.split(r"[:=]", found, maxsplit=1)[-1].strip(" \t'\"")
+    return bool(re.match(r"[\w-]*[ \t'\"]*[:=]", found)) and (after[:1] in ("(", "[") or bool(_CODE.fullmatch(value)))
+
+
 def looks_secret(path: str, text: str) -> bool:
-    return bool(secret_path(path) or unsafe(text) or SECRETS.search(text) or SECRET_SHAPES.search(text)
-                or any(map(_assigned, ASSIGNED.finditer(text))))
+    return bool(secret_path(path) or unsafe(text) or any(map(_assigned, ASSIGNED.finditer(text)))
+                or any(not _harmless(m) for shape in (SECRETS, SECRET_SHAPES) for m in shape.finditer(text)))
 
 
-def _check(files: dict[str, bytes]) -> None:
+def pieces(text: str, size: int = 50_000, overlap: int = 9_000):
+    """A long text in parts, each quick to look through; what one part cuts in two, the next has whole."""
+    for start in range(0, max(len(text) - overlap, 1), size - overlap):
+        yield text[start:start + size]
+
+
+def _check(files: dict[str, bytes], written: dict[str, str]) -> None:
     folders = {"/".join(path.split("/")[:n]) for path in files for n in range(1, path.count("/") + 1)}
     for path, content in files.items():
         parts = path.split("/")
@@ -363,6 +386,8 @@ def _check(files: dict[str, bytes]) -> None:
             raise NotSafe("the template has a file whose name isn't safe to use")
         if path in folders:
             raise NotSafe(f"the template has {path} both as a file and as a folder")
-        if looks_secret(path, content.decode("utf-8", "replace")):
+        text = content.decode("utf-8", "replace")
+        # Scribe has no exceptions: with one of these in a document it would stop writing it
+        if looks_secret(path, text) or path in written and SECRETS.search(text):
             where = "the spec or the idea's name" if path in STARTERS or written_by_apex(path) else path
             raise NotSafe(f"{where} holds something that looks like a key, token or password")

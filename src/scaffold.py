@@ -53,7 +53,6 @@ from src.idea_build import BuildRefused, ref
 from src.scribe import context_pack
 from src.scribe.context_pack import MAX_FILE_BYTES, PackRefused, head, tree
 from src.scribe.handoff import GitFailed
-from src.scribe.schema import PATTERNS
 from src.scribe.store import zone
 from src.scribe.sync import to_the_end
 
@@ -72,7 +71,7 @@ GIT_TIMEOUT = 60
 PUSH_TIMEOUT = 180
 SETTLE_TRIES = 10              # rounds in which to find out what became of a push
 MAX_TEMPLATE_FILES = 300
-MAX_CHECKED_FILES, MAX_CHECKED_BYTES = 3_000, 50_000_000  # before a push
+MAX_CHECKED_FILES, MAX_CHECKED_BYTES = 5_000, 10_000_000  # before a push
 # The commit is APEX's: no name or address of Hunter's is guessed. No hooks, signing or settings of
 # his git either
 GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false",
@@ -195,7 +194,8 @@ async def _template(folder: Path, commit: str, kind: str, files: list) -> starte
 def _name(given: str | None, idea: Idea) -> str:
     if given is None:
         return starter.default_name(idea.title)
-    if given != " ".join(given.split()) or not given.isprintable() or not 1 <= len(given) <= starter.NAME_CHARS:
+    given = re.sub(" +", " ", given.strip(" "))
+    if not given.isprintable() or not 1 <= len(given) <= starter.NAME_CHARS:
         raise BuildRefused(422, f"A project's name is one line of at most {starter.NAME_CHARS} characters")
     return given
 
@@ -327,12 +327,17 @@ async def _git(folder: Path, *arguments: str, timeout: float = GIT_TIMEOUT, logi
 
 async def _check_history(folder: Path, commit: str) -> int:
     """How many files the commit has. BuildRefused if anything that goes up with it looks like a secret:
-    every version of every file in its history, and the commits' messages."""
-    names: dict[str, str] = {}
-    for line in (await _git(folder, "rev-list", "--objects", commit)).splitlines():
-        sha, _, path = line.partition(" ")
-        if path:
-            names[sha] = path
+    every version of every file in its history, under every name it had, and the commits' messages."""
+    again = ("Taking it out in a new commit isn't enough, since the earlier ones go up too: make those commits "
+             "again without it")
+    # Every name: a file that was renamed is one object, listed under one name only
+    for path in set((await _git(folder, "log", "--format=", "--name-only", "-z", "--no-renames", "-m", "--root",
+                                commit)).split("\0")):
+        if starter.looks_secret(path.strip("\n"), ""):
+            raise BuildRefused(409, f"{path} is or was in the repo, and a file of that name holds secrets. {again}")
+    listed = (line.partition(" ") for line in
+              (await _git(folder, "rev-list", "--objects", commit)).splitlines())
+    names = {sha: path for sha, _, path in listed if path}
     shown = await context_pack._git(folder, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
                                     stdin="".join(f"{sha}\n" for sha in names).encode()) if names else b""
     if shown is None:
@@ -342,17 +347,20 @@ async def _check_history(folder: Path, commit: str) -> int:
     if len(sizes) > MAX_CHECKED_FILES or sum(sizes.values()) > MAX_CHECKED_BYTES:
         raise BuildRefused(409, "It is too large for APEX to look through for keys and passwords first, so "
                                 "putting it on GitHub is yours to do")
-    again = ("Taking it out in a new commit isn't enough, since the earlier ones go up too: make those commits "
-             "again without it")
-    for sha in sizes:
-        content = await context_pack._git(folder, "cat-file", "blob", sha)
-        if content is None:
+    answer = await context_pack._git(folder, "cat-file", "--batch",
+                                     stdin="".join(f"{sha}\n" for sha in sizes).encode()) if sizes else b""
+    at = 0
+    for sha, size in sizes.items():
+        at = (answer or b"").find(b"\n", at) + 1  # after the line that names it
+        content = (answer or b"")[at:at + size]
+        if not at or len(content) != size:
             raise GitFailed("git cat-file failed")
-        text = await asyncio.to_thread(content.decode, "utf-8", "replace")
-        if b"\x00" in content:  # UTF-16 is text too, with a NUL beside each letter
-            text = text.replace("\x00", "")
-        if await asyncio.to_thread(starter.looks_secret, names[sha], text):
-            raise BuildRefused(409, f"{names[sha]} looks like it holds a key, token or password. {again}")
+        at += size + 1
+        # UTF-16 is text too, with a NUL beside each letter
+        text = content.replace(b"\x00", b"").decode("utf-8", "replace")
+        for part in starter.pieces(text):
+            if await asyncio.to_thread(starter.looks_secret, "", part):
+                raise BuildRefused(409, f"{names[sha]} looks like it holds a key, token or password. {again}")
     if starter.looks_secret("", await _git(folder, "log", "--format=%B", commit)):
         raise BuildRefused(409, f"A commit's message looks like it holds a key, token or password. {again}")
     return len(await tree(folder, commit))
@@ -372,16 +380,16 @@ async def make_github_plan(db: AsyncSession, idea: Idea) -> GitHubPlan:
         raise BuildRefused(409, f"{project.key} has no git repo at {project.local_path or 'any folder'} on this PC")
     if not re.fullmatch(starter.FOLDER_PATTERN, folder.name):
         raise BuildRefused(409, f"{folder.name} can't be a repo's name here")
+    owner = get_settings().github_username
+    repo = f"{owner}/{folder.name}"
     try:
-        if (await _git(folder, "remote")).strip():
+        if (await _git(folder, "remote")).split() not in ([], ["origin"] if await _has_remote(folder, repo) else []):
             raise BuildRefused(409, f"{project.local_path} has a git remote already, so APEX leaves it to you")
         commit = (await _git(folder, "rev-parse", "--verify", f"refs/heads/{starter.BRANCH}^{{commit}}")).strip()
         commits = int(await _git(folder, "rev-list", "--count", commit))
         files = await _check_history(folder, commit)
     except GitFailed as e:
         raise BuildRefused(409, f"{project.local_path} can't be read: {e}") from None
-    owner = get_settings().github_username
-    repo = f"{owner}/{folder.name}"
     try:
         login = (await gh_api("user")).get("login")
         if str(login).casefold() != owner.casefold():
@@ -514,17 +522,22 @@ async def _take_away(folder: Path, root: Path, number: int) -> None:
     await to_the_end(shutil.rmtree, aside)
 
 
-async def _clear(session_factory, request_id: uuid.UUID, number: int, folder: str) -> None:
+async def _clear(session_factory, request_id: uuid.UUID, number: int, folder: str,
+                 cut_off: bool = False) -> None:
     """Takes away what a try left behind that didn't finish. The folder with the project's name goes only
-    when the database has no project for it, and nobody has changed anything in it."""
+    when the database has no project for it, and nobody has changed anything in it. cut_off: at the start of
+    a round, when a folder of this request still being there means that APEX was stopped."""
     root = root_folder()
-    for left in root.glob(f"{WORK}{number}-*"):
-        await to_the_end(shutil.rmtree, left)
+    left = list(root.glob(f"{WORK}{number}-*"))
+    for folder_left in left:
+        await to_the_end(shutil.rmtree, folder_left)
     async with session_factory() as db:
         # Locked: a commit whose answer was lost is over by then
         unfinished = await _locked(db, request_id) is not None
     target = root / folder
-    if unfinished and (as_made := await _untouched(target, request_id)) is not None:
+    if cut_off and unfinished and left and target.is_dir() and not target.is_symlink() and not any(target.iterdir()):
+        target.rmdir()  # APEX stopped between the two steps of _place()
+    elif unfinished and (as_made := await _untouched(target, request_id)) is not None:
         if not as_made:
             raise BuildRefused(409, f"an earlier try stopped halfway and left {target}, and something in it "
                                     "changed since. Move it away, then ask again")
@@ -532,6 +545,18 @@ async def _clear(session_factory, request_id: uuid.UUID, number: int, folder: st
 
 
 # The project
+
+async def _free_apex_id(kind: str, session_factory) -> str:
+    """An ID for the project, which its files name before it has a row. Its random part is short, so one
+    that is taken isn't rare enough to fail on."""
+    from src.api.routers.projects import APEX_ID_TRIES, generate_apex_id  # late: it imports this module
+    async with session_factory() as db:
+        for _ in range(APEX_ID_TRIES):
+            apex_id = generate_apex_id(kind)
+            if await db.scalar(select(Project.id).where(Project.apex_id == apex_id)) is None:
+                return apex_id
+    raise RuntimeError("no free APEX ID")
+
 
 def _rows(db: AsyncSession, plan: Plan, apex_id: str, day: date) -> Project:
     """The project as APEX has it: the same facts as in the files (scaffold_files.documents)."""
@@ -565,15 +590,13 @@ async def _scaffold(request_id: uuid.UUID, number: int, action: dict, descriptio
     if (not all(isinstance(value, str) for value in values) or type(action.get("spec")) is not int
             or not re.fullmatch(starter.FOLDER_PATTERN, action["folder"])):
         raise BuildRefused(409, "it isn't a request as APEX writes them")
-    await _clear(session_factory, request_id, number, action["folder"])
+    await _clear(session_factory, request_id, number, action["folder"], cut_off=True)
     async with session_factory() as db:
         plan = await make_plan(db, await _idea(db, action), Options(*values),
                                guessed_type=action.get("guessed_type") is True)
     if plan.project.spec.number != action["spec"] or plan.describe() != description:
         raise BuildRefused(409, CHANGED)
-    from src.api.routers.projects import generate_apex_id  # late: the router imports much of APEX
-    apex_id, day = generate_apex_id(plan.project.type), datetime.now(zone()).date()
-    assert re.fullmatch(PATTERNS["apex_id"], apex_id)
+    apex_id, day = await _free_apex_id(plan.project.type, session_factory), datetime.now(zone()).date()
     files = plan.files(apex_id, day)
     work = root_folder() / f"{WORK}{number}-{secrets.token_hex(4)}"
     await _make_folder(work, files, plan.project.template.executable, request_id,
@@ -646,8 +669,21 @@ async def _create_private(repo: str) -> None:
         raise GitHubError("GitHub's answer isn't the private repo that was asked for, so nothing was pushed")
 
 
-LOOK = ("Look on GitHub whether the repo is there. If it isn't, ask again. If it is and it's empty, delete it "
-        "there first, or push to it yourself: APEX deletes nothing on GitHub.")
+LOOK = ("Look on GitHub whether the repo is there. If it isn't, ask again. If it is, delete it there first, or "
+        "push to it yourself: APEX deletes nothing on GitHub.")
+
+
+async def _has_remote(folder: Path, repo: str) -> bool:
+    """Whether the folder's remote is the one APEX set for this repo."""
+    if "origin" not in (await _git(folder, "remote")).split():
+        return False
+    return (await _git(folder, "config", "--get", "remote.origin.url")).strip() == f"https://github.com/{repo}.git"
+
+
+async def _arrived(folder: Path, repo: str, commit: str) -> bool:
+    """Whether the private repo has the commit as its main. GitFailed or GitHubError when it can't be told."""
+    there = (await _git(folder, "ls-remote", "origin", f"refs/heads/{starter.BRANCH}", login=True)).split()
+    return there[:1] == [commit] and (await gh_api(f"repos/{repo}")).get("private") is True
 
 
 async def _publish(request_id: uuid.UUID, action: dict, description: str, session_factory) -> str:
@@ -664,24 +700,23 @@ async def _publish(request_id: uuid.UUID, action: dict, description: str, sessio
             return "done meanwhile" if req is None else "paused"
         req.proposed_action = {**action, "started": approvals.now().isoformat(timespec="seconds")}
         await db.commit()
-    remote = False
     try:
         await _create_private(plan.repo)
+        if await _has_remote(plan.folder, plan.repo):  # from a try nobody could tell the end of
+            await _git(plan.folder, "remote", "remove", "origin")
         await _git(plan.folder, "remote", "add", "origin", f"{plan.url}.git")
-        remote = True
         # The very commit he read about
         await _git(plan.folder, "push", "--quiet", "--no-verify", "origin",
                    f"{plan.commit}:refs/heads/{starter.BRANCH}", timeout=PUSH_TIMEOUT, login=True)
-    except Exception as e:
-        logger.exception("%s could not be put on GitHub", plan.key)
-        why = str(e) if isinstance(e, (GitHubError, GitFailed)) else type(e).__name__
-        if remote:
-            try:
-                await _git(plan.folder, "remote", "remove", "origin")
-            except GitFailed:
-                why += ", and the git remote origin is still set"
+    except (GitHubError, GitFailed) as e:
+        logger.warning("%s could not be put on GitHub: %s", plan.key, e)
+        # Only the answer may have been lost. When GitHub can't be asked either, the next round finds out
+        if await _has_remote(plan.folder, plan.repo):
+            if await _arrived(plan.folder, plan.repo, plan.commit):
+                return await _published(request_id, plan.project_id, plan.repo, plan.folder, session_factory)
+            await _git(plan.folder, "remote", "remove", "origin")
         await _end(session_factory, request_id, "failed",
-                   f"{plan.key} isn't on GitHub ({plan.url}): {why}. {LOOK} The project on this PC is as it was.")
+                   f"{plan.key} isn't on GitHub ({plan.url}): {e}. {LOOK} The project on this PC is as it was.")
         return "failed"
     return await _published(request_id, plan.project_id, plan.repo, plan.folder, session_factory)
 
@@ -710,26 +745,17 @@ async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, fo
 
 
 async def _settle(db: AsyncSession, request_id: uuid.UUID, action: dict, session_factory) -> str:
-    """APEX stopped after it had begun. If the very commit arrived in a private repo, the rest is done now.
-    If not, nothing is tried again: the remote APEX set goes, and Hunter is told to look."""
+    """APEX stopped after it had begun, or couldn't tell how it went. If the very commit arrived in a private
+    repo, the rest is done now. If not, nothing is tried again: the remote APEX set goes, and Hunter is told
+    to look. When GitHub can't be asked, a later round tries again (SETTLE_TRIES)."""
     project_id, repo = uuid.UUID(str(action.get("project_id"))), str(action.get("repo"))
     path = await db.scalar(select(Project.local_path).where(Project.id == project_id))
     await db.rollback()  # nothing is held while git and GitHub work
     folder = Path(path or "").expanduser()
-    url = f"https://github.com/{repo}.git"
-    try:
-        if (await _git(folder, "config", "--get", "remote.origin.url")).strip() == url:
-            there = (await _git(folder, "ls-remote", "origin", f"refs/heads/{starter.BRANCH}", login=True)).split()
-            if there[:1] == [action.get("commit")] and (await gh_api(f"repos/{repo}")).get("private") is True:
-                return await _published(request_id, project_id, repo, folder, session_factory)
-            await _git(folder, "remote", "remove", "origin")
-    except (GitFailed, GitHubError, OSError) as e:
-        logger.warning("What became of %s can't be told: %s", repo, e)
-        try:
-            if (await _git(folder, "config", "--get", "remote.origin.url")).strip() == url:
-                await _git(folder, "remote", "remove", "origin")
-        except (GitFailed, OSError):
-            pass  # there is none
+    if await _has_remote(folder, repo):
+        if await _arrived(folder, repo, str(action.get("commit"))):
+            return await _published(request_id, project_id, repo, folder, session_factory)
+        await _git(folder, "remote", "remove", "origin")
     await _end(session_factory, request_id, "failed", (
         f"APEX stopped while it was putting {repo} on GitHub, so it may be half done. {LOOK}"), counts=False)
     return "cut off"
