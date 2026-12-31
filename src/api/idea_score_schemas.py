@@ -50,5 +50,6 @@ class IdeaScore(BaseModel):
     waiting: bool  # the job still has to look at it
     asked: bool  # Hunter asked for a new score, which hasn't come yet
     questions_open: bool  # Austin is asking about the idea: a score waits for that, an hour at most
+    decided: bool  # promoted, archived, rejected or killed: the score can't be changed any more
     problem: Optional[str]  # why the last try gave no score
     scored_at: Optional[str]

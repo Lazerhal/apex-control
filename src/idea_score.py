@@ -10,8 +10,9 @@ score_breakdown with everything they are worked out from:
      "factors": {"<factor>": {"weight", "value", "by": "hunter"/"model"/null, "reason", "quote"}},
      "suggested": {"<factor>": {"value", "reason", "quote"}},   what the model said
      "own": {"<factor>": {"value", "reason", "at"}},            what Hunter set: it always wins
-     "asked": true while Hunter waits for a new score, "tries": n, "tried": "<the hash they were for>",
-     "problem": "<why the last one gave no score>"}
+     "asked": true while Hunter waits for a new score,
+     "tries": n, "misses": n, "missed_at": "<time>",    answers that couldn't be used, and no answers
+     "tried": "<hash>", "problem": "<why>"}             the text those were for, and the last one's why
 
 An idea is scored when it is new and again when its text or his answers to Austin's questions change;
 while those questions are open it waits for them, an hour at most since the last answer. That
@@ -29,11 +30,12 @@ import hashlib
 import logging
 import sys
 import uuid
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from src import approvals
 from src import idea_rules as rules
@@ -49,7 +51,12 @@ KIND = "idea.score"
 DECIDED = frozenset({"promoted", "archived", "rejected", "killed"})
 # Ideas the model is asked about in one round: each takes a minute or so on the local model
 PER_ROUND = 3
+# Answers about one idea that can't be used, before it is left alone
 MAX_TRIES = 6
+# When the model gives no answer at all it is most likely down: after as many misses the idea is tried
+# once an hour, and left alone after about a day
+MAX_MISSES = 30
+MISSED_WAIT = timedelta(hours=1)
 # Idea intake's statuses while Austin still asks about an idea (clarification_state), and how long
 # after the last change a score waits for the answers
 QUESTIONS_OPEN = ("to_read", "asking", "to_finish")
@@ -59,6 +66,7 @@ GPU_WAIT_SECONDS = 60
 ANSWER_TOKENS = 2500
 # Of what the model gets: its context (16,384 tokens) also holds the answer
 IDEA_CHARS = 12_000
+ANSWERS_CHARS = 5_000  # of those, at most this much of his answers; the idea's own text gets the rest
 AROUND_CHARS = 8_000
 MAX_ASSETS = 40
 
@@ -86,13 +94,9 @@ Answer with JSON only, all ten factors, like this:
 @dataclass(frozen=True)
 class Material:
     title: str
+    basis: str  # a hash that changes when anything the score rests on does, also past what is cut
     text: str  # the idea in Hunter's words, with his answers
     labelled: str  # the same, with what each answer is about: what the model reads
-
-    @property
-    def basis(self) -> str:
-        """Changes when what the score rests on does."""
-        return hashlib.sha256(f"{self.title}\n{self.labelled}".encode("utf-8", "replace")).hexdigest()[:32]
 
     @property
     def own_words(self) -> str:
@@ -120,10 +124,14 @@ def answers(idea: Idea) -> list[tuple[str, str]]:
 
 def material(idea: Idea) -> Material:
     """The spec isn't in it: a model wrote that from this same text."""
-    raw, given = (idea.raw_description or "").strip(), answers(idea)
-    text = "\n\n".join([raw, *(a for _, a in given)])
-    labelled = "\n\n".join([raw, *(f"{label}: {a}" for label, a in given)])
-    return Material(idea.title, text[:IDEA_CHARS], labelled[:IDEA_CHARS])
+    raw, said = (idea.raw_description or "").strip(), answers(idea)
+    text = "\n\n".join(answer for _, answer in said)[:ANSWERS_CHARS]
+    labelled = "\n\n".join(f"{label}: {answer}" for label, answer in said)
+    basis = hashlib.sha256(f"{idea.title}\n{raw}\n\n{labelled}".encode("utf-8", "replace"))
+    labelled = labelled[:ANSWERS_CHARS]
+    raw = raw[:IDEA_CHARS - len(labelled)]
+    return Material(idea.title, basis.hexdigest()[:32], f"{raw}\n\n{text}".strip(),
+                    f"{raw}\n\n{labelled}".strip())
 
 
 async def around(db: AsyncSession) -> str:
@@ -156,14 +164,40 @@ def _part(breakdown, name: str) -> dict:
 
 
 def judged(idea: Idea) -> rules.Judged:
-    return rules.judge(_part(idea.score_breakdown, "suggested"), _part(idea.score_breakdown, "own"))
+    """The idea's score as it is now. One that is decided keeps what it had then, also when the rules
+    have changed since."""
+    kept = idea.score_breakdown
+    result = rules.judge(_part(kept, "suggested"), _part(kept, "own"))
+    if idea.status not in DECIDED or not isinstance(kept, dict) or kept.get("rules") == rules.RULES:
+        return result
+    weights = {name: one.get("weight") for name, one in _part(kept, "factors").items()
+               if isinstance(one, dict)}
+    low, high = (kept.get("range") if _is_range(kept.get("range")) else (result.low, result.high))
+    return rules.Judged(
+        [replace(v, factor=replace(v.factor, weight=weights[v.factor.id]))
+         if type(weights.get(v.factor.id)) is int else v for v in result.factors],
+        idea.score_total, idea.recommendation, low, high, idea.score_explanation or result.explanation)
 
 
-def _tries(idea: Idea) -> int:
-    """How often the idea was tried as it reads now: a changed one starts again."""
+def _is_range(value) -> bool:
+    return isinstance(value, list) and len(value) == 2 and all(type(n) is int for n in value)
+
+
+def _count(idea: Idea, name: str) -> int:
+    """How many tries or misses there were for the idea as it reads now: a changed one starts again."""
     kept = idea.score_breakdown if isinstance(idea.score_breakdown, dict) else {}
-    value = kept.get("tries") if kept.get("tried") == material(idea).basis else None
+    value = kept.get(name) if kept.get("tried") == material(idea).basis else None
     return value if type(value) is int and value > 0 else 0
+
+
+def _missed_lately(idea: Idea) -> bool:
+    """Whether the model gave no answer so often that the idea waits for its hourly try."""
+    if _count(idea, "misses") < MAX_TRIES:
+        return False
+    try:
+        return approvals.now() - datetime.fromisoformat(idea.score_breakdown["missed_at"]) < MISSED_WAIT
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def was_asked(idea: Idea) -> bool:
@@ -190,13 +224,18 @@ def waiting(idea: Idea, automatic: bool = True) -> bool:
 
 def due(idea: Idea, automatic: bool) -> bool:
     """Whether the job looks at it in this round."""
-    return waiting(idea, automatic) and (was_asked(idea) or not questions_open(idea))
+    return (waiting(idea, automatic) and not _missed_lately(idea)
+            and (was_asked(idea) or not questions_open(idea)))
 
 
 def looked_at(idea: Idea) -> bool:
     """Whether there is anything to say about it: it was read, or Hunter set a value himself."""
     kept = idea.score_breakdown if isinstance(idea.score_breakdown, dict) else {}
     return bool(kept.get("scored_at") or _part(kept, "own"))
+
+
+# No tries behind it
+FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None}
 
 
 def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, **changes) -> rules.Judged:
@@ -207,7 +246,8 @@ def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, 
     own = _part(old, "own") if own is None else own
     result = rules.judge(suggested, own)
     idea.score_breakdown = {
-        **{name: old.get(name) for name in ("basis", "scored_at", "asked", "tries", "tried", "problem")},
+        **{name: old.get(name) for name in ("basis", "scored_at", "asked", "tries", "misses", "missed_at",
+                                             "tried", "problem")},
         **changes,
         "rules": rules.RULES, "state": result.state, "range": [result.low, result.high],
         "suggested": suggested, "own": own,
@@ -215,6 +255,8 @@ def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, 
                                   "reason": v.reason, "quote": v.quote} for v in result.factors}}
     idea.score_total, idea.recommendation = result.total, result.recommendation
     idea.score_explanation = result.explanation if looked_at(idea) else None
+    # Its time of change stays: that says when the idea changed, and questions_open() goes by it
+    flag_modified(idea, "updated_at")
     return result
 
 
@@ -240,7 +282,7 @@ def drop_own(idea: Idea, factor_id: str) -> None:
 
 
 def ask_again(idea: Idea) -> None:
-    keep(idea, asked=True, tries=0, problem=None)
+    keep(idea, asked=True, **FRESH)
 
 
 # ── The idea-scores job ───────────────────────────────────────────
@@ -271,8 +313,8 @@ async def _refresh_rules(db: AsyncSession) -> int:
 
 
 async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool = True) -> str:
-    """Scores one idea and keeps the score. Returns what happened: scored, too-little, held (the GPU
-    is held: stop the round), busy or later (none this time: tried again), or why it isn't scored.
+    """Scores one idea and keeps the score. Returns what happened: scored, too-little, held or busy
+    (the GPU had no turn) or no answer (stop the round), later (tried again), or why it isn't scored.
 
     automatic: APEX may score by itself (idea.score is L4). Without it only an asked one is."""
     from src.llm import GpuBusyError, GpuHeldError, ProviderError
@@ -281,7 +323,7 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
         if idea is None or not due(idea, automatic):
             return "not waiting"
         m, others = material(idea), await around(db)
-    suggested, problem = rules.nothing_said(), None
+    suggested, problem, missed = rules.nothing_said(), None, False
     if not m.thin:  # else nothing for the model to go by: only what is missing is said
         try:
             answer = await model.complete(SYSTEM, prompt(m, others), task_type="idea.score",
@@ -291,8 +333,10 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
             return "held"  # not a try: the GPU is Hunter's for now
         except GpuBusyError:
             return "busy"  # nor is this: the model was never asked
-        except (ProviderError, rules.BadAnswer) as e:
-            problem = str(e) or "the model gave no answer"
+        except ProviderError as e:
+            problem, missed = str(e) or "the model gave no answer", True
+        except rules.BadAnswer as e:
+            problem = str(e)
         except Exception as e:  # counts as a try too, so it can't repeat for ever
             logger.exception("Idea %s: scoring failed", ref(idea_id))
             problem = f"scoring failed ({type(e).__name__})"
@@ -309,16 +353,15 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
         if by_itself and (await approvals.type_level(db, KIND, share=True)).level != "L4":
             return "not automatic"
         if problem:
-            tries = _tries(idea) + 1
-            if tries < MAX_TRIES:
-                keep(idea, tries=tries, tried=m.basis, problem=problem[:200])
-                await db.commit()
-                return "later"
-            # Given up until its text changes or Hunter asks: the values it had stay
-            keep(idea, tries=tries, tried=m.basis, problem=problem[:200], basis=m.basis, asked=False)
+            tries, misses = _count(idea, "tries") + (not missed), _count(idea, "misses") + missed
+            done = tries >= MAX_TRIES or misses >= MAX_MISSES
+            keep(idea, tries=tries, misses=misses, tried=m.basis, problem=problem[:200],
+                 missed_at=approvals.now().isoformat() if missed else None,
+                 # Left alone until its text changes or Hunter asks: the values it had stay
+                 **({"basis": m.basis, "asked": False} if done else {}))
             await db.commit()
-            return "gave up"
-        result = keep(idea, suggested=suggested, basis=m.basis, asked=False, tries=0, problem=None,
+            return "gave up" if done else "no answer" if missed else "later"
+        result = keep(idea, suggested=suggested, basis=m.basis, asked=False, **FRESH,
                       scored_at=approvals.now().isoformat())
         title, state = idea.title, result.state
         by_model = not m.thin and any(v.by == "model" for v in result.factors)
@@ -353,12 +396,13 @@ async def score_ideas(session_factory=None, model=None) -> None:
         # Thin ones cost nothing; then what Hunter asked for, then the ones tried the least
         thin = [idea.id for idea in ideas if material(idea).thin]
         rest = sorted((idea for idea in ideas if not material(idea).thin),
-                      key=lambda idea: (not was_asked(idea), _tries(idea)))
+                      key=lambda idea: (not was_asked(idea),
+                                        _count(idea, "tries") + _count(idea, "misses")))
         rest = [idea.id for idea in rest[:PER_ROUND]]
     for idea_id in thin + rest:
         result = await score_one(idea_id, session_factory, model or _model(), automatic)
         logger.info("Idea %s: %s", ref(idea_id), result)
-        if result in ("held", "busy", "paused"):
+        if result in ("held", "busy", "paused", "no answer"):
             break  # the others wait for the next round too
 
 
@@ -409,10 +453,10 @@ async def _main(wanted: str | None, save: bool, model=None) -> int:
                 return 1
         if save:
             idea = await locked(db, idea.id)
-            if idea is None or material(idea).basis != m.basis:
+            if idea is None or idea.status in DECIDED or material(idea).basis != m.basis:
                 print("The idea changed meanwhile: nothing was saved. Run it again.")
                 return 1
-            result = keep(idea, suggested=suggested, basis=m.basis, asked=False, tries=0, problem=None,
+            result = keep(idea, suggested=suggested, basis=m.basis, asked=False, **FRESH,
                           scored_at=approvals.now().isoformat())
         else:
             result = rules.judge(suggested, _part(idea.score_breakdown, "own"))

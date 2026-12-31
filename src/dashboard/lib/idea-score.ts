@@ -31,6 +31,7 @@ export type IdeaScore = {
   waiting: boolean;
   asked: boolean;
   questions_open: boolean;
+  decided: boolean;
   problem: string | null;
   scored_at: string | null;
 };

@@ -17,7 +17,7 @@ const lib = compiled.exports;
 
 const score = (extra = {}) => ({
   idea_ref: 'abc123', state: 'scored', total: 64, recommendation: 'build now', low: 64, high: 64,
-  explanation: '64 of 100: build now.', next_step: null, factors: [], waiting: false, asked: false, questions_open: false, problem: null,
+  explanation: '64 of 100: build now.', next_step: null, factors: [], waiting: false, asked: false, questions_open: false, decided: false, problem: null,
   scored_at: null, ...extra,
 });
 const factor = (extra = {}) => ({

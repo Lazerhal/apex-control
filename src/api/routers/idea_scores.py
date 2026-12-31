@@ -37,7 +37,7 @@ async def _view(db: AsyncSession, idea: Idea) -> IdeaScore:
             suggested_reason=v.suggested_reason, best=v.factor.best, worst=v.factor.worst,
             ask=v.factor.ask) for v in result.factors],
         waiting=idea_score.waiting(idea, automatic), asked=idea_score.was_asked(idea),
-        questions_open=idea_score.questions_open(idea),
+        questions_open=idea_score.questions_open(idea), decided=idea.status in idea_score.DECIDED,
         problem=problem if isinstance(problem, str) else None,
         scored_at=at if isinstance(at, str) else None)
 

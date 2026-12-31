@@ -28,7 +28,7 @@ const field: CSSProperties = {
 
 type Change = (path: string, options: RequestInit) => Promise<boolean>;
 
-function Factor({ factor, busy, change }: { factor: IdeaFactor; busy: boolean; change: Change }) {
+function Factor({ factor, busy, decided, change }: { factor: IdeaFactor; busy: boolean; decided: boolean; change: Change }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('5');
   const [reason, setReason] = useState('');
@@ -57,7 +57,7 @@ function Factor({ factor, busy, change }: { factor: IdeaFactor; busy: boolean; c
         <div>{factor.reason || 'No reason given'}</div>
         {factor.value === null && <div style={{ color: 'var(--text-muted)' }}>{factor.ask}</div>}
         {factor.quote && <div style={{ color: 'var(--text-muted)' }}>“{factor.quote}”</div>}
-        {editing ? (
+        {decided ? null : editing ? (
           <form
             onSubmit={e => { e.preventDefault(); save(); }}
             style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '6px' }}
@@ -140,6 +140,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
       const body: IdeaScore = await apiFetch(`/api/ideas/${ideaId}/score${path}`, options);
       changes.current++; // a load that began meanwhile may not know of the change
       setScore(body);
+      setFailed(false);
       onScore(ideaId, body);
       return true;
     } catch (e) {
@@ -164,16 +165,17 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
         )}
         <span style={{ flex: 1 }} />
         <button onClick={() => setOpen(!open)} aria-expanded={open} style={link}>{open ? 'Hide the factors' : 'The ten factors'}</button>
-        <button onClick={() => change('', { method: 'POST' })} disabled={busy || score.asked} style={{ ...link, opacity: busy || score.asked ? 0.5 : 1 }}>Score again</button>
+        {!score.decided && <button onClick={() => change('', { method: 'POST' })} disabled={busy || score.asked} style={{ ...link, opacity: busy || score.asked ? 0.5 : 1 }}>Score again</button>}
       </div>
       <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', overflowWrap: 'anywhere' }}>{scoreHeadline(score)}</div>
       {score.next_step && <div style={{ fontSize: '12px', marginTop: '4px' }}><span style={{ color: 'var(--text-muted)' }}>Next: </span>{score.next_step}</div>}
       {note && <div style={{ ...muted, marginTop: '4px' }}>{note}</div>}
+      {failed && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px' }}>Could not refresh the score: this is from the last load.</div>}
       {problem && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px' }}>{problem}</div>}
       {open && (
         <div style={{ marginTop: '10px' }}>
-          <div style={{ ...muted, marginBottom: '6px' }}>Each from 1 to 10, and higher is always better. Your own values count instead of the model&apos;s and stay when it is scored again.</div>
-          {score.factors.map(factor => <Factor key={factor.id} factor={factor} busy={busy} change={change} />)}
+          <div style={{ ...muted, marginBottom: '6px' }}>Each from 1 to 10, and higher is always better. {score.decided ? 'The idea is decided, so its score stays as it is.' : 'Your own values count instead of the model’s and stay when it is scored again.'}</div>
+          {score.factors.map(factor => <Factor key={factor.id} factor={factor} busy={busy} decided={score.decided} change={change} />)}
         </div>
       )}
     </div>

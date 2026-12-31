@@ -139,6 +139,13 @@ def test_the_next_step_follows_the_recommendation():
     assert rules.next_step(judge(values(9)), "abc123", False).startswith("/build abc123 in Telegram")
     assert "is ready: /build abc123" in rules.next_step(judge(values(9)), "abc123", True)
     assert rules.next_step(judge(values(6)), "abc123", False).startswith("Test it before building")
+    unsure = judge(values(5, monetization=6, distribution=6, personal_fit=6, code_reuse=None))
+    assert (unsure.low, unsure.high, unsure.recommendation) == (52, 57, "research more")
+    assert rules.next_step(unsure, "abc123", False).startswith("Test it before building")
+    costly = judge(values(6, cost_to_validate=4))
+    assert "isn't cheap (cost to validate 4)" in rules.next_step(costly, "abc123", False)
+    unknown_test = judge(values(5, monetization=6, distribution=6, cost_to_validate=None))
+    assert "Find out first: What is the cheapest way" in rules.next_step(unknown_test, "abc123", False)
     held_back = judge(values(5, distribution=1))
     assert held_back.recommendation == "backlog"
     assert "Distribution potential holds it back most" in rules.next_step(held_back, "abc123", False)
@@ -163,6 +170,16 @@ def test_a_breakdown_edited_by_hand_never_breaks_the_score():
 
 
 # ── What the model says is checked ────────────────────────────────
+
+def test_a_quote_in_many_parts_is_looked_for_quickly():
+    import time
+    text = "the shop sells the parts " * 480
+    started = time.monotonic()
+    assert not rules.quoted("the shop ... " * 20 + "missing words", text)
+    assert rules.quoted("the shop ... " * 20 + "sells the parts", text)
+    assert not rules.quoted("the shop ... " * 200, text)
+    assert time.monotonic() - started < 1
+
 
 def test_an_answer_is_read_from_fences_and_words_around_it():
     found = rules.read_answer("Here:\n```json\n" + answer(values(7)) + "\n```", TEXT)
@@ -336,12 +353,12 @@ async def test_the_model_gets_the_projects_but_not_the_parked_ones(client, idea,
     assert "Sign-in: Email links" in model.calls[0][0]
 
 
-async def test_a_failing_model_is_tried_again_then_left(client, idea, db):
-    from src.llm import ProviderError
-    model = FakeModel(fail=ProviderError("local timed out"))
+async def test_an_idea_without_a_usable_answer_is_tried_again_then_left(client, idea, db):
+    model = FakeModel("no JSON here")
     await run(model)
     score = await score_of(client, idea)
-    assert (score["state"], score["problem"], score["waiting"]) == ("none", "local timed out", True)
+    assert (score["state"], score["waiting"]) == ("none", True)
+    assert score["problem"] == "the answer wasn't the JSON that was asked for"
     for _ in range(idea_score.MAX_TRIES + 2):
         await run(model)
     assert len(model.calls) == idea_score.MAX_TRIES
@@ -361,6 +378,54 @@ async def test_a_failing_model_is_tried_again_then_left(client, idea, db):
     assert res.status_code == 200 and res.json()["waiting"] is True and res.json()["problem"] is None
     await run(FakeModel(answer(values(7))))
     assert (await score_of(client, idea))["total"] == 70
+
+
+async def test_an_outage_is_waited_out(client, idea, db):
+    """A model that gives no answer says nothing about the idea: the round stops, and after some
+    misses it is tried once an hour, so an evening without the model costs no idea its score."""
+    from src.llm import ProviderError
+    await client.post("/api/ideas", json={"title": "Another", "raw_description": TEXT})
+    down = FakeModel(fail=ProviderError("LiteLLM could not be reached"))
+    await run(down)
+    assert len(down.calls) == 1
+    for _ in range(20):
+        await run(down)
+    assert len(down.calls) == 2 * idea_score.MAX_TRIES
+    assert (await score_of(client, idea))["waiting"] is True
+    later = "update ideas set score_breakdown = jsonb_set(score_breakdown, '{missed_at}', '\"2026-01-01T00:00:00+00:00\"')"
+    await db.execute(later)
+    await run(FakeModel(answer(values(7))))
+    assert await db.fetchval("select count(*) from ideas where score_total = 70") == 2
+    # One that never gets an answer is left alone in the end
+    await client.post(f"/api/ideas/{idea['id']}/score")
+    for _ in range(idea_score.MAX_MISSES + 3):
+        await run(down)
+        await db.execute(later)
+    score = await score_of(client, idea)
+    assert (score["waiting"], score["total"], score["problem"]) == (False, 70, "LiteLLM could not be reached")
+    assert len(down.calls) == 2 * idea_score.MAX_TRIES + idea_score.MAX_MISSES
+
+
+async def test_scoring_does_not_count_as_a_change_of_the_idea(client, idea, db):
+    before = await db.fetchval("select updated_at from ideas")
+    await client.put(f"/api/ideas/{idea['id']}/score/complexity", json={"value": 7})
+    await run(FakeModel("no JSON here"))
+    await run(FakeModel(answer(values(7))))
+    assert await db.fetchval("select updated_at from ideas") == before
+
+
+async def test_answers_count_beside_a_very_long_idea(client, idea, db):
+    long = " ".join(f"word{n}" for n in range(3000))
+    await db.execute("update ideas set raw_description = $1", long)
+    model = FakeModel(answer(values(7), quote="word1 word2"))
+    await run(model)
+    await db.execute("update ideas set clarification_state = $1", intake(
+        earning={"value": "Shops with ten people pay", "source": "said"}))
+    await run(model)
+    assert len(model.calls) == 2 and "Earning: Shops with ten people pay" in model.calls[1][0]
+    # A change past what the model gets is a change too
+    await db.execute("update ideas set raw_description = raw_description || ' more'")
+    assert (await score_of(client, idea))["waiting"] is True
 
 
 async def test_a_bad_answer_keeps_the_score_it_had(client, idea, db):
@@ -535,7 +600,15 @@ async def test_a_decided_idea_has_no_next_step(client, idea, db):
     assert "Its spec is ready" in (await score_of(client, idea))["next_step"]
     await db.execute("update ideas set status = 'promoted'")
     score = await score_of(client, idea)
-    assert (score["total"], score["next_step"]) == (70, None)
+    assert (score["total"], score["next_step"], score["decided"]) == (70, None, True)
+    # Rules that changed since say nothing about it either
+    await db.execute("update ideas set score_total = 66, score_explanation = 'As it was.', score_breakdown = "
+                     "jsonb_set(jsonb_set(score_breakdown, '{rules}', '0'), "
+                     "'{factors,monetization,weight}', '30')")
+    await run(FakeModel(answer(values(1))))
+    score = await score_of(client, idea)
+    assert (score["total"], score["explanation"]) == (66, "As it was.")
+    assert factor(score, "monetization")["weight"] == 30
 
 
 # ── Where it shows ────────────────────────────────────────────────
@@ -549,6 +622,16 @@ def test_the_job_is_scheduled():
     from src.scheduler.jobs import JOBS
     (job,) = [j for j in JOBS if j.id == "idea-scores"]
     assert job.run.__name__ == "idea_scores" and job.module == "oracle"
+
+
+async def test_the_keyboard_command_leaves_an_idea_decided_meanwhile(client, idea, db, capsys):
+    class DecidesIt(FakeModel):
+        async def complete(self, *args, **kwargs):
+            await db.execute("update ideas set status = 'rejected'")
+            return await super().complete(*args, **kwargs)
+    assert await idea_score._main(idea["id"][:6], True, DecidesIt(answer(values(7)))) == 1
+    assert "nothing was saved" in capsys.readouterr().out
+    assert await db.fetchval("select score_total from ideas") is None
 
 
 async def test_the_keyboard_command(client, idea, db, capsys):

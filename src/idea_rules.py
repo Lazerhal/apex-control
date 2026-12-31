@@ -25,6 +25,8 @@ RULES = 1
 LOWEST, HIGHEST = 1, 10
 MAX_REASON = 300
 MAX_QUOTE = 200
+# A longer one isn't a few words any more
+MAX_RAW_QUOTE = 1_000
 
 # The words a suggestion may rest on: the idea's own, or also APEX's list of projects and reusable parts
 IDEA, ANYTHING = "idea", "anything"
@@ -115,11 +117,20 @@ def quoted(quote: str, *texts: str) -> bool:
     """Whether these words are in one of the texts, as whole words and in this order. A quote may
     leave something out with an ellipsis, but each part has two words at least: a single one is in
     nearly any text."""
+    if len(quote) > MAX_RAW_QUOTE:
+        return False
     parts = [part for part in map(_plain, re.split(r"\.{3,}|…", quote)) if part]
     if not parts or any(" " not in part for part in parts):
         return False
-    pattern = r"\b.*?\b".join(map(re.escape, parts))
-    return any(re.search(rf"\b{pattern}\b", _plain(text)) for text in texts)
+
+    def holds(text: str) -> bool:
+        at = 0
+        for part in parts:
+            if (found := text.find(f" {part} ", at)) < 0:
+                return False
+            at = found + len(part) + 1  # on the space after it, which the next part may start with
+        return True
+    return any(holds(f" {_plain(text)} ") for text in texts)
 
 
 def _line(value, limit: int) -> str:
@@ -262,16 +273,19 @@ def _rounded(numerator: int, denominator: int) -> int:
     return (2 * numerator + denominator) // (2 * denominator)
 
 
+def _band(score: int) -> int:
+    """0 reject, 1 backlog, 2 in the middle, 3 build."""
+    return sum(score >= limit for limit in (KEEP_AT, TEST_AT, BUILD_AT))
+
+
 def recommend(low: int, high: int, test_value: int | None) -> str:
     """What to do with an idea whose score lies between low and high. When what isn't known could
     change the answer, finding that out comes first."""
-    def band(score: int) -> int:
-        return sum(score >= limit for limit in (KEEP_AT, TEST_AT, BUILD_AT))
-    if band(low) != band(high):
+    if _band(low) != _band(high):
         return RESEARCH
-    if band(low) == 2:
+    if _band(low) == 2:
         return RESEARCH if test_value is None or test_value >= CHEAP_TEST else BACKLOG
-    return (REJECT, BACKLOG, None, BUILD)[band(low)]
+    return (REJECT, BACKLOG, None, BUILD)[_band(low)]
 
 
 def _said(v: Valued) -> str:
@@ -325,14 +339,19 @@ def next_step(judged: Judged, ref: str, has_spec: bool) -> str:
     if judged.recommendation == BUILD:
         return (f"Its spec is ready: /build {ref} shows it." if has_spec
                 else f"/build {ref} in Telegram drafts a build spec; you approve it first.")
-    # In the backlog and rejected, no value for what isn't known would change the answer
-    if judged.unknown and judged.recommendation in (None, RESEARCH):
+    test = next(v for v in judged.factors if v.factor.id == "cost_to_validate")
+    if judged.total is None or _band(judged.low) != _band(judged.high):
         return f"Find out first: {judged.unknown[0].factor.ask}"
+    # From here on no value for what isn't known would change the answer, but whether a test is cheap
     if judged.recommendation == RESEARCH:
-        return "Test it before building it, in the cheapest way there is."
-    # Where the most points are missing
-    weakest = max(judged.factors, key=lambda v: v.factor.weight - v.points)
+        return (f"Find out first: {test.factor.ask}" if test.value is None
+                else "Test it before building it, in the cheapest way there is.")
+    if judged.recommendation == BACKLOG and _band(judged.low) == 2:
+        return f"Keep it for later: it would need a test first, and that isn't cheap (cost to validate {test.value})."
     if judged.recommendation == BACKLOG:
+        # Where the most points are missing
+        weakest = max((v for v in judged.factors if v.value is not None),
+                      key=lambda v: v.factor.weight - v.points)
         return f"Keep it for later. {weakest.factor.name} holds it back most."
     return "Let it go, unless you see a factor differently: then set your own value."
 
