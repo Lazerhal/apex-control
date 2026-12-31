@@ -35,6 +35,7 @@ class Draft:
     signals: list[str]
     suggested_action: str
     expected_benefit: str | None = None
+    estimated_effort: str | None = None  # small, medium or large; None: not known
     # Plausible: an open finding whose ref starts with this is the same finding from an
     # earlier week (or of another severity), and is updated rather than made again
     family: str | None = None

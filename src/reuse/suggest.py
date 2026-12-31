@@ -1,0 +1,458 @@
+"""Oracle's cross-project suggestions: what one project already has that would help another.
+
+    .venv/bin/python -m src.reuse.suggest          # what it would suggest, and why; saves nothing
+    .venv/bin/python -m src.reuse.suggest GGD      # only what is for this project
+    .venv/bin/python -m src.reuse.suggest --save   # what the daily job does, now
+
+Facts decide, from what APEX already stores (match.py has the rules, nothing here is guessed by a
+model):
+
+- the reuse registry, and where the hourly reuse check found each known pattern (check.py)
+- each project's own open tasks, known issues, risks and findings: what it needs
+- what other projects finished: tasks, issues, findings, Forge requests and merged changes
+- semantic search (src/semantic), when it is set up: what is close in meaning, and not only in the
+  same words. Without it there are fewer suggestions, and the ones that hang on it stay as they are
+
+At most MAX_OPEN suggestions wait for an answer at a time, MAX_EACH a project. Each is a finding of
+type reuse-suggestion, so the Reuse page, the Findings page and /recommend show it. Rejecting one
+(Dismiss on the Reuse page), or marking it done, is for good: it isn't made again. One that nobody
+decided on is withdrawn when what it went by is no longer so. It only suggests: no project is
+changed.
+
+The local model on this PC puts the reason in a sentence of its own, above the plain facts
+(wording.py). Nothing goes to an outside model.
+"""
+import argparse
+import asyncio
+import logging
+import sys
+import uuid
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.config import get_settings
+from src.db.models import (
+    ChangeRequest, KnownIssue, Project, Recommendation, ReusableAsset, Risk, Task,
+)
+from src.db.session import AsyncSessionLocal
+from src.findings_ingest.sources import Draft
+from src.findings_ingest.store import ref_of, take_turns
+from src.findings_ingest.store import save as save_findings
+from src.llm import EMBEDDING_MODELS
+from src.reuse.check import inside, memory_of, own_file
+from src.reuse.match import (
+    CLOSE, FIX_CLOSE, Candidate, Closeness, Facts, Need, Size, Solved, candidates, name_of,
+)
+from src.reuse.patterns import BY_ID
+from src.reuse.wording import Writer
+from src.scribe.context_pack import CODE, Blob, PackRefused, head, tree, under
+from src.scribe.diff_summary import summaries
+from src.scribe.handoff import GitFailed, one_line
+from src.semantic.index import SemanticError, index_state
+from src.semantic.search import similar_items
+
+logger = logging.getLogger(__name__)
+
+SUGGESTION_TYPE = "reuse-suggestion"
+SOURCE = "oracle"
+JOB = "reuse-suggestions"
+FAMILY = f"{SOURCE} reuse "             # and the candidate's own ref
+MAX_OPEN, MAX_EACH = 5, 2               # that wait for an answer, in all and for one project
+UNDECIDED = (None, "new", "reviewed")   # Hunter hasn't said what he does with it
+CLOSED = ("rejected", "done")
+WITHDRAWN = "Withdrawn by Oracle"       # how the signal on one it closed itself starts
+NO_LONGER_SO = "What it went by was no longer so"
+BY_MEANING = "(found by meaning)"       # how the signal of one that hangs on semantic search ends
+FINISHED_SINCE = timedelta(days=365)
+TITLE_CHARS = 120
+# Findings about the project itself, not Oracle's own or about its documents and costs
+FINDING_SOURCES = (None, "sentry", "plausible", "posthog")
+PROBLEM_FINDINGS = ("bug-fix", "ux-improvement", "performance", "security")
+NEEDS_COMPARED = 200                    # with everything that was finished, by meaning
+BYTES_A_LINE = 40
+
+
+# ── The facts ─────────────────────────────────────────────────────
+
+def _title(text: str | None) -> str:
+    """The first line of a text, short enough to quote."""
+    return one_line(next((line for line in (text or "").splitlines() if line.strip()), ""), TITLE_CHARS)
+
+
+def _source(finding: Recommendation) -> str | None:
+    return (ref_of(finding.supporting_signals) or "").split(" ", 1)[0] or None
+
+
+async def _needs(db: AsyncSession, ids: list) -> list[Need]:
+    """What is open in each project."""
+    needs = []
+    for t in await db.scalars(select(Task).where(
+            Task.project_id.in_(ids), or_(Task.status.is_(None), Task.status.not_in(("done", "cancelled"))),
+            Task.type.not_in(("documentation", "research")))):
+        needs.append(Need("task", t.id, t.project_id, _title(t.title), t.priority,
+                          f"{t.apex_task_id or 'a task'}, open, {t.priority}", t.type in ("bug", "security")))
+    for i in await db.scalars(select(KnownIssue).where(
+            KnownIssue.project_id.in_(ids),
+            or_(KnownIssue.fix_status.is_(None), KnownIssue.fix_status.not_in(("resolved", "wont-fix"))))):
+        needs.append(Need("issue", i.id, i.project_id, _title(i.description), i.severity,
+                          f"{i.apex_issue_id or 'a known issue'}, open, {i.severity}",
+                          i.type != "missing-feature"))
+    for r in await db.scalars(select(Risk).where(
+            Risk.project_id.in_(ids), or_(Risk.status.is_(None), Risk.status == "open"))):
+        needs.append(Need("risk", r.id, r.project_id, _title(r.title), r.impact,
+                          f"{r.apex_risk_id or 'a risk'}, open risk", False))
+    for f in await db.scalars(select(Recommendation).where(
+            Recommendation.project_id.in_(ids), Recommendation.type.in_(PROBLEM_FINDINGS),
+            or_(Recommendation.status.is_(None), Recommendation.status.not_in(CLOSED)))):
+        if _source(f) in FINDING_SOURCES:
+            needs.append(Need("finding", f.id, f.project_id, _title(f.title), f.severity,
+                              f"an open finding, {f.severity}", True))
+    return [need for need in needs if need.title]
+
+
+async def _finished(db: AsyncSession, projects: Iterable[Project], now: datetime) -> list[Solved]:
+    """What was finished in each project in the last year, with where the work is when APEX knows."""
+    since, ids, found = now - FINISHED_SINCE, [p.id for p in projects], []
+    for t in await db.scalars(select(Task).where(
+            Task.project_id.in_(ids), Task.status == "done", Task.completed_at >= since)):
+        found.append(Solved("task", t.id, t.project_id, _title(t.title), t.apex_task_id or "a task",
+                            t.completed_at))
+    for i in await db.scalars(select(KnownIssue).where(
+            KnownIssue.project_id.in_(ids), KnownIssue.fix_status == "resolved",
+            KnownIssue.resolved_at >= since)):
+        found.append(Solved("issue", i.id, i.project_id, _title(i.description),
+                            i.apex_issue_id or "a known issue", i.resolved_at))
+    for f in await db.scalars(select(Recommendation).where(
+            Recommendation.project_id.in_(ids), Recommendation.type.in_(PROBLEM_FINDINGS),
+            Recommendation.status == "done", Recommendation.reviewed_at >= since)):
+        if _source(f) in FINDING_SOURCES:
+            found.append(Solved("finding", f.id, f.project_id, _title(f.title), "a finding", f.reviewed_at))
+    for c in await db.scalars(select(ChangeRequest).where(
+            ChangeRequest.project_id.in_(ids), ChangeRequest.status == "merged",
+            ChangeRequest.finished_at >= since)):
+        found.append(Solved("request", c.id, c.project_id, _title(c.text), c.key, c.finished_at,
+                            place=f"PR #{c.pr_number}" if c.pr_number else None))
+    for project in projects:
+        for s in await summaries(db, project.id, since):
+            found.append(Solved("change", uuid.uuid5(project.id, s.commit), project.id, _title(s.title),
+                                s.label, s.merged_at, place=f"commit {s.commit[:7]}",
+                                size=Size(s.files, s.added) if s.files else None))
+    return [one for one in found if one.title]
+
+
+async def _closeness(db: AsyncSession, assets: list[ReusableAsset], needs: list[Need],
+                     finished: list[Solved]) -> Closeness | None:
+    """What semantic search has close to each registry entry and to each open problem. None when it
+    can't say: off, not set up, or nothing is indexed."""
+    if not get_settings().semantic_search:
+        return None
+    model = EMBEDDING_MODELS["embed"].model
+    try:
+        indexed, _ = await index_state(db, model)
+        if not indexed:
+            return None
+        close = Closeness()
+        kinds = ["task", "issue", "risk", "finding"]
+        # An item found may have changed or been closed since it was indexed: only what was read
+        # just now counts
+        open_now = {(need.kind, need.id) for need in needs}
+        for asset in assets:
+            for hit in await similar_items(db, model, "asset", asset.id, kinds=kinds, limit=50,
+                                           min_score=CLOSE):
+                if (hit.kind, hit.item_id) in open_now:
+                    close.to_asset[asset.id, hit.kind, hit.item_id] = hit.score
+        done = {(one.kind, one.id) for one in finished}
+        problems = sorted((n for n in needs if n.problem), key=lambda n: (-n.weight, str(n.id)))
+        for need in problems[:NEEDS_COMPARED]:
+            for hit in await similar_items(db, model, need.kind, need.id, kinds=kinds, limit=20,
+                                           not_project_id=need.project_id, min_score=FIX_CLOSE):
+                if (hit.kind, hit.item_id) in done:
+                    close.to_problem[need.kind, need.id, hit.kind, hit.item_id] = hit.score
+        return close
+    except SemanticError as e:
+        logger.info("Reuse suggestions go by words alone: %s", e)
+        return None
+
+
+@dataclass
+class Checkouts:
+    """The files on the main branches, listed once a project. Only their names and sizes are read."""
+    listed: dict[uuid.UUID, list[Blob] | None] = field(default_factory=dict)
+
+    async def files(self, project: Project) -> list[Blob]:
+        if project.id not in self.listed:
+            self.listed[project.id] = await self._list(project)
+        return self.listed[project.id] or []
+
+    @staticmethod
+    async def _list(project: Project) -> list[Blob] | None:
+        folder = Path(project.local_path).expanduser() if project.local_path else None
+        if folder is None or not (folder / ".git").exists():
+            return None
+        try:
+            commit = await head(folder, project.primary_branch or "main")
+            return [blob for blob in await tree(folder, commit.sha) if blob.regular and own_file(blob.path)]
+        except (GitFailed, PackRefused, OSError) as e:
+            logger.info("The size of what %s has is not known: %s", name_of(project), e)
+            return None
+
+    async def size(self, project: Project, path: str | None) -> Size | None:
+        """Of a file or a folder of the project."""
+        if (place := inside(path)) is None:
+            return None
+        files = [blob for blob in await self.files(project) if under(blob.path, (place,))]
+        if not files:
+            return None
+        return Size(len(files), max(1, sum(blob.size for blob in files) // BYTES_A_LINE), language(files))
+
+    async def language(self, project: Project) -> str | None:
+        return language(await self.files(project))
+
+
+LANGUAGES = {"Python": ("py",), "JavaScript or TypeScript": (
+    "js", "jsx", "cjs", "mjs", "ts", "tsx", "mts", "cts", "vue")}
+_LANGUAGE_OF = {ending: name for name, endings in LANGUAGES.items() for ending in endings}
+
+
+def language(files: list[Blob]) -> str | None:
+    """What most of the code in these files is written in."""
+    amounts = Counter()
+    for blob in files:
+        ending = blob.path.rpartition(".")[2].lower()
+        if ending in CODE:
+            amounts[_LANGUAGE_OF.get(ending, ending.upper())] += blob.size
+    return amounts.most_common(1)[0][0] if amounts else None
+
+
+async def gather(db: AsyncSession, now: datetime) -> Facts:
+    projects = {p.id: p for p in await db.scalars(
+        select(Project).where(Project.deleted_at.is_(None)).order_by(Project.created_at, Project.id))}
+    assets = list(await db.scalars(select(ReusableAsset).order_by(ReusableAsset.name, ReusableAsset.id)))
+    needs = await _needs(db, list(projects))
+    finished = await _finished(db, projects.values(), now)
+    return Facts(projects=projects, assets=assets, needs=needs, finished=finished,
+                 memories={i: memory_of(p) for i, p in projects.items()},
+                 patterns={a.id: BY_ID[a.id] for a in assets if a.id in BY_ID},
+                 closeness=await _closeness(db, assets, needs, finished))
+
+
+async def measured(found: list[Candidate], facts: Facts) -> list[Candidate]:
+    """With how large the thing is, and what both projects are written in, where a checkout says."""
+    checkouts, result = Checkouts(), []
+    for candidate in found:
+        source = facts.projects[candidate.source_id]
+        size = candidate.size or await checkouts.size(source, candidate.path)
+        result.append(replace(candidate, size=size, target_language=await checkouts.language(
+            facts.projects[candidate.target_id])))
+    return result
+
+
+# ── Which ones ────────────────────────────────────────────────────
+
+@dataclass
+class Choice:
+    """What becomes of the candidates, and of the suggestions there are."""
+    chosen: list[Candidate] = field(default_factory=list)      # open ones that still hold, and new ones
+    answered: list[Candidate] = field(default_factory=list)    # rejected or done: not again
+    waiting: list[Candidate] = field(default_factory=list)     # there are enough open ones
+    over: list[Recommendation] = field(default_factory=list)   # what they went by is no longer so
+    returned: list[Recommendation] = field(default_factory=list)  # withdrawn once, and chosen again
+
+
+def _withdrawn(finding: Recommendation) -> bool:
+    return finding.status == "done" and any(
+        isinstance(s, str) and s.startswith(WITHDRAWN) for s in finding.supporting_signals or [])
+
+
+def _by_meaning(finding: Recommendation) -> bool:
+    return any(isinstance(s, str) and s.endswith(BY_MEANING) for s in finding.supporting_signals or [])
+
+
+def choose(found: list[Candidate], findings: list[Recommendation], searched: bool) -> Choice:
+    """found: every candidate, the best first. findings: the suggestions made so far, the newest first.
+    searched: semantic search could say what is close, so what it once found and isn't here is over."""
+    choice, by_ref = Choice(), {}
+    for finding in findings:
+        if (ref := ref_of(finding.supporting_signals)) and ref.startswith(FAMILY):
+            by_ref.setdefault((finding.project_id, ref), finding)
+    there = {(c.target_id, FAMILY + c.ref): c for c in found}
+    waiting = Counter()  # for Hunter's answer, by project
+    used = set()         # what a project needs, that something was suggested for
+    new = []
+    for key, finding in by_ref.items():
+        if finding.status in CLOSED:
+            continue
+        if candidate := there.get(key):
+            choice.chosen.append(candidate)
+            used |= candidate.need_keys
+        elif not searched and _by_meaning(finding):
+            pass  # can't be judged now, so it stays as it is
+        else:
+            choice.over.append(finding)
+            continue
+        if finding.status in UNDECIDED:
+            waiting[finding.project_id] += 1
+    for candidate in found:
+        finding = by_ref.get((candidate.target_id, FAMILY + candidate.ref))
+        if finding is None or _withdrawn(finding):
+            new.append((candidate, finding))
+        elif finding.status in CLOSED:
+            choice.answered.append(candidate)
+            used |= candidate.need_keys  # the same need isn't brought up again with something else
+    for candidate, finding in new:
+        if candidate.need_keys and candidate.need_keys <= used:
+            continue
+        if waiting.total() >= MAX_OPEN or waiting[candidate.target_id] >= MAX_EACH:
+            choice.waiting.append(candidate)
+            continue
+        waiting[candidate.target_id] += 1
+        used |= candidate.need_keys
+        choice.chosen.append(candidate)
+        if finding is not None:
+            choice.returned.append(finding)
+    return choice
+
+
+async def _suggestions(db: AsyncSession, hold: bool = False) -> list[Recommendation]:
+    query = (select(Recommendation).where(Recommendation.type == SUGGESTION_TYPE)
+             .order_by(Recommendation.created_at.desc(), Recommendation.id)
+             .execution_options(populate_existing=True))
+    return list(await db.scalars(query.with_for_update() if hold else query))
+
+
+# ── Saving it ─────────────────────────────────────────────────────
+
+def draft_of(candidate: Candidate, facts: Facts, words: str | None = None) -> Draft:
+    """The finding for a candidate. words: the local model's, above the plain facts."""
+    said = candidate.text(facts)
+    return Draft(
+        source=SOURCE, project_key=facts.projects[candidate.target_id].key, ref=FAMILY + candidate.ref,
+        type=SUGGESTION_TYPE, severity=candidate.severity, title=said.title,
+        rationale=f"{words}\n\n{said.why}" if words else said.why,
+        signals=[*said.evidence, *([f"{said.meaning} {BY_MEANING}"] if said.meaning else [])],
+        suggested_action=said.action, expected_benefit=said.benefit, estimated_effort=candidate.effort)
+
+
+def words_kept(finding: Recommendation | None, plain: str) -> str | None:
+    """The model's words on a finding whose facts are still these."""
+    text = finding.rationale if finding is not None else ""
+    return text.removesuffix(f"\n\n{plain}") if text.endswith(f"\n\n{plain}") else None
+
+
+def _end(finding: Recommendation, now: datetime) -> None:
+    """What it went by is gone: the project has one now, or what asked for it is closed."""
+    if finding.status in UNDECIDED:
+        finding.status, finding.reviewed_at = "done", now
+        mark = f"{WITHDRAWN} on {now:%Y-%m-%d}: what it went by is no longer so"
+    else:  # Hunter decided to do it, so when it is done is his to say
+        mark = f"{NO_LONGER_SO} on {now:%Y-%m-%d}"
+        finding.severity = "low"
+    if not any(isinstance(s, str) and s.startswith((WITHDRAWN, NO_LONGER_SO))
+               for s in finding.supporting_signals or []):
+        finding.supporting_signals = [mark, *(finding.supporting_signals or [])]
+
+
+@dataclass
+class Result:
+    facts: Facts
+    choice: Choice
+    counts: dict | None = None   # of store.save, when it was saved
+    worded: int = 0
+
+
+async def look(now: datetime | None = None, session_factory=AsyncSessionLocal
+               ) -> tuple[Facts, list[Candidate], list[Recommendation]]:
+    async with session_factory() as db:
+        facts = await gather(db, now or datetime.now(timezone.utc))
+        findings = await _suggestions(db)
+        db.expunge_all()
+    return facts, await measured(candidates(facts), facts), findings
+
+
+async def suggest(save: bool = False, writer: Writer | None = None, now: datetime | None = None,
+                  session_factory=AsyncSessionLocal) -> Result:
+    now = now or datetime.now(timezone.utc)
+    facts, found, before = await look(now, session_factory)
+    choice = choose(found, before, facts.closeness is not None)
+    if not save:
+        return Result(facts, choice)
+    # The model may take minutes, so it is asked before anything is locked
+    by_ref = {(f.project_id, ref_of(f.supporting_signals)): f for f in reversed(before)}
+    words = {}
+    for candidate in choice.chosen:
+        key, plain = (candidate.target_id, FAMILY + candidate.ref), candidate.text(facts).why
+        words[key] = words_kept(by_ref.get(key), plain) or (
+            await writer.sentence(candidate, facts) if writer else None)
+    async with session_factory() as db:
+        # Once more, held until they are saved: Hunter may have answered one meanwhile
+        await take_turns(db)
+        choice = choose(found, await _suggestions(db, hold=True), facts.closeness is not None)
+        for finding in choice.over:
+            _end(finding, now)
+        for finding in choice.returned:
+            finding.status, finding.reviewed_at, finding.generated_at = "new", None, now
+        drafts = [draft_of(c, facts, words.get((c.target_id, FAMILY + c.ref))) for c in choice.chosen]
+        counts = await save_findings(db, drafts, now, made_by=JOB)
+    return Result(facts, choice, counts, sum(1 for text in words.values() if text))
+
+
+async def run_job() -> None:
+    """The scheduled job."""
+    await suggest(save=True, writer=Writer.local())
+
+
+# ── By hand ───────────────────────────────────────────────────────
+
+def lines_of(candidate: Candidate, facts: Facts) -> list[str]:
+    said = candidate.text(facts)
+    return [said.title, f"  Why: {said.why}", *(f"  - {line}" for line in said.evidence),
+            *([f"  - {said.meaning}"] if said.meaning else []), f"  Do: {said.action}"]
+
+
+async def _main(key: str | None, save: bool) -> int:
+    result = await suggest(save, Writer.local() if save else None)
+    facts, choice = result.facts, result.choice
+    wanted = {p.id for p in facts.projects.values() if key is None or p.key == key.upper()}
+    if not wanted:
+        print(f"There is no project {key.upper()[:20]}" if key else "There are no projects")
+        return 1
+
+    def ours(found: list[Candidate]) -> list[Candidate]:
+        return [c for c in found if c.target_id in wanted]
+    for candidate in ours(choice.chosen):
+        print("\n".join(lines_of(candidate, facts)) + "\n")
+    if not ours(choice.chosen):
+        print("Nothing to suggest.")
+    for title, found in (("Answered before, so not suggested again", choice.answered),
+                         (f"Kept back, since at most {MAX_OPEN} wait for an answer, {MAX_EACH} a project",
+                          choice.waiting)):
+        if found := ours(found):
+            print(f"{title}:\n" + "\n".join(f"  - {c.text(facts).title}" for c in found))
+    print("Semantic search was used." if facts.closeness is not None
+          else "Semantic search is not set up or off, so only the same words were matched.")
+    if result.counts:
+        print(f"Findings: {result.counts['made']} made, {result.counts['updated']} updated, "
+              f"{len(choice.over)} over. {result.worded} in the local model's words.")
+    else:
+        print("Nothing was saved.")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.reuse.suggest", description="What one project has that another could use.")
+    parser.add_argument("key", nargs="?", help="only what is for this project, such as GGD")
+    parser.add_argument("--save", action="store_true",
+                        help="also make the findings of every project, as the daily job does")
+    args = parser.parse_args(argv)
+    return asyncio.run(_main(args.key, args.save))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

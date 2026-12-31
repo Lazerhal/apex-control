@@ -116,9 +116,8 @@ xAI's side.
 templates, workflows, configs and docs one project has and others can use. The Reuse page shows and
 edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
-project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
-findings of type `reuse-suggestion`; nothing writes those yet (the cross-project suggestion engine
-will).
+project's repo links to that file on GitHub. Above the registry the page shows Oracle's
+cross-project suggestions (below).
 
 The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
 
@@ -141,13 +140,49 @@ this one. To see it without waiting for the job:
     .venv/bin/python -m src.reuse GGD      # one
     .venv/bin/python -m src.reuse --save   # what the job does, now
 
+### Cross-project suggestions
+
+Every morning at 6:40 the `reuse-suggestions` job (`src/reuse/suggest.py`) looks for something one
+project has that would help another, and suggests it on the Reuse page. Plain rules decide
+(`src/reuse/match.py`), on what APEX already stores:
+
+| It suggests | When |
+|---|---|
+| A pattern the project doesn't have | The hourly check found none on its main branch, and open tasks, known issues, risks or findings of its own are about it |
+| Another project's version | Its own has open problems (one high, or several), and the other's has none |
+| Logging that keeps secrets out, or analytics | It has none, and it signs people in or takes payments, or is live at its own address |
+| An entry you added yourself | What is open in the project is about it: two of its tags or its whole name in one title, so tags are worth filling in |
+| How another project solved it | An open problem reads like something another project finished in the last year |
+
+Each one says where the thing lives, what in the project it goes by, and about how much work it is: by
+the size of the files in the checkout on this PC, one step more when the other project is in another
+language. That is a rough guess. The local model (qwen3:14b on this PC) may put the reason in a sentence
+above the plain facts. It is kept only when every name and number in it is in the facts, and no other
+model is ever asked.
+
+**Few, and yours to decide.** At most five wait for an answer at a time, two a project. **Dismiss** is
+for good: that thing isn't suggested to that project again (Undo is there until you leave the page;
+later, reopen it on the Findings page). So is marking it done. One you haven't decided on is taken back
+by itself when its reason is gone, such as when the task is closed or you add the project to the entry's
+"used by". Nothing is ever changed in a project. Projects that are paused, parked, retired or only an
+idea get none, but what they have can still be offered to others.
+
+**With semantic search** (below) an item also counts when it is close in meaning to an entry and to no
+other, for half as much as one with the same words. While it is off or not set up, only words count, and
+suggestions that hung on it stay as they are. How close is close enough (`CLOSE`, `CLEARLY` and
+`FIX_CLOSE` in `match.py`) was not measured on real items yet: the preview prints each score.
+
+    .venv/bin/python -m src.reuse.suggest          # what it would suggest, and why; saves nothing
+    .venv/bin/python -m src.reuse.suggest GGD      # only for this project
+    .venv/bin/python -m src.reuse.suggest --save   # what the job does, now
+
 ## Semantic search
 
 `src/semantic/` finds what APEX holds about every project by meaning: "checkout breaks on phones"
 finds a finding called "Cart button does nothing on iOS". It covers projects, registry entries,
 findings, ideas, tasks, notes, decisions, known issues, risks and Scout reports, without what went with a
 deleted project (nor private Scout reports, handoffs or Scribe's files; `sources.py` says why). It is the ground
-for Oracle's registry work, cross-project suggestions and finding de-duplication, which come later.
+for Oracle's cross-project suggestions (above), and for finding de-duplication, which comes later.
 
 - **The model** is `qwen3-embedding:0.6b` in Ollama, `embed` in LiteLLM. It turns a text into 1,024
   numbers, on this PC's GPU only, through the GPU broker: a search goes ahead of batch work, and the

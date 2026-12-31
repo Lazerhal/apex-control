@@ -141,6 +141,11 @@ async def reuse_check() -> None:
     await run_job()
 
 
+async def reuse_suggestions() -> None:
+    from src.reuse.suggest import run_job
+    await run_job()
+
+
 async def claude_tokens() -> None:
     from src.ledger.claude_tokens import run_job
     await run_job()
@@ -278,6 +283,15 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
+    JobSpec(
+        id="reuse-suggestions", name="Reuse suggestions",
+        description="Suggests what one project has that would help another, as findings on the Reuse "
+                    "page: at most five that wait for an answer. By plain rules; the local model only "
+                    "puts them in words. It only suggests: no project is changed.",
+        # Once a day, so that dismissing one doesn't bring the next within the hour
+        trigger=lambda tz: CronTrigger(hour=6, minute=40, timezone=tz),
+        # The rules take seconds, and five answers of the local model a few minutes at most each
+        run=reuse_suggestions, timeout_seconds=30 * 60, module="oracle", quiet=True),
     JobSpec(
         id="ledger-income", name="Income",
         description="Reads income from Stripe and Gumroad (read only) for the Costs page and "

@@ -38,6 +38,9 @@ class Pattern:
     signs: tuple[re.Pattern, ...] = ()
     files: re.Pattern | None = None         # a whole path, in small letters
     by_folder: bool = False                 # it is a folder of files: name the folder, not each file
+    # What a task or a problem that is about it says (see spaced), as a pattern. Not a word that is
+    # used for other things too: "prompt" alone may be a question to a user. For suggest.py
+    asks: str | None = None
 
     @property
     def id(self) -> uuid.UUID:
@@ -47,6 +50,8 @@ class Pattern:
 PATTERNS = (
     Pattern(
         slug="auth", name="Sign-in and sessions", type="code", tags=("auth", "login", "security"),
+        asks=r"auth|authentication|log ?ins?|sign ?ins?|sign ?ups?|o ?auth|password resets?|jwt"
+             r"|(?:session|login) cookies?|(?:two|2) factor|2fa",
         description="Signing in, tokens or cookies that keep someone signed in, and the check that "
                     "guards a page or an API route. APEX's version signs JWTs, takes them from a "
                     "header or a cookie, and also lets its own bot in with a key.",
@@ -59,6 +64,7 @@ PATTERNS = (
     Pattern(
         slug="billing", name="Billing and subscriptions", type="code",
         tags=("billing", "payments", "subscriptions"),
+        asks=r"billing|check ?outs?|subscriptions?|pay ?walls?|payments?|stripe|pay ?pal|refunds?",
         description="Taking payment: checkout, plans, the webhook that says someone paid, and the "
                     "limits of a free plan. The parts worth sharing are checking the webhook's "
                     "signature, handling the same event twice, and one place that says what a plan "
@@ -71,6 +77,8 @@ PATTERNS = (
     Pattern(
         slug="analytics", name="Analytics and error tracking", type="code",
         tags=("analytics", "monitoring", "metrics"),
+        asks=r"analytics|ga4|plausible|post ?hog|sentry|search console|(?:error|event|visitor) tracking"
+             r"|error monitoring",
         description="Sending or reading visits, events and errors: Google Analytics, Plausible, "
                     "PostHog, Sentry. APEX's version reads Sentry, Plausible and PostHog and turns "
                     "what stands out into findings; src/service_ingest reads Google Analytics and "
@@ -83,6 +91,7 @@ PATTERNS = (
                _any(r"@sentry/", r"\bsentry_sdk\b", r"\bsentry\.init\b"))),
     Pattern(
         slug="telegram", name="Telegram bot handlers", type="code", tags=("telegram", "bot"),
+        asks=r"telegram",
         description="A Telegram bot's commands and messages: only the owner may use it, long answers "
                     "are split, and a command that changes something asks first. APEX's version is "
                     "Austin.",
@@ -95,6 +104,7 @@ PATTERNS = (
     Pattern(
         slug="markdown", name="Markdown readers and validators", type="code",
         tags=("markdown", "docs", "validation"),
+        asks=r"markdown|front ?matter|mdx",
         description="Reading structured markdown, checking that nothing required is missing, and "
                     "writing it back without losing anything. APEX's version is Scribe: a schema, a "
                     "parser and writer, a validator and a score.",
@@ -106,6 +116,7 @@ PATTERNS = (
                _any(r"\byaml\.safe_load\b", r"\brequired_?sections?\b"))),
     Pattern(
         slug="prompts", name="Prompts for AI models", type="prompt", tags=("ai", "prompts", "llm"),
+        asks=r"(?:system|ai|llm|model) prompts?|prompt (?:injections?|templates?)|llms?",
         description="Prompts with a fixed frame around text that isn't trusted, the answer asked for "
                     "in a form that code can check, and what happens when it isn't. APEX's review "
                     "prompts fence the text with a random marker; src/llm.py sends each job to a "
@@ -123,6 +134,7 @@ PATTERNS = (
     Pattern(
         slug="deploy", name="Deploy and service setup", type="config",
         tags=("deploy", "docker", "hosting"),
+        asks=r"deploys?|deployed|deploying|deployments?|docker|dockerfiles?|docker compose|systemd|rollbacks?",
         description="How a project is put live and kept running: Docker and Compose files, the "
                     "host's settings, systemd units and deploy scripts. APEX's version keeps each "
                     "service in its own folder with pinned images, closed networks and a README.",
@@ -136,6 +148,7 @@ PATTERNS = (
                    r"deploy(?:[_.-][\w.-]+)?\.(?:py|[cm]?js|ts)$")),
     Pattern(
         slug="affiliate", name="Affiliate links", type="code", tags=("affiliate", "links", "revenue"),
+        asks=r"affiliates?|sponsored links?",
         description="Turning a product link into one that earns: adding the tag in one place, "
                     "marking the link as sponsored, telling readers about it, and counting clicks.",
         names="affiliates?",
@@ -145,6 +158,7 @@ PATTERNS = (
     Pattern(
         slug="components", name="Interface components", type="component",
         tags=("ui", "react", "dashboard"),
+        asks=r"(?:ui|interface|shared|react) components?|design system|side ?bar|stat tiles?",
         description="The pieces pages are made of: lists with filters, stat tiles, forms, badges, a "
                     "sidebar, a live feed. APEX's version keeps what a page works out apart from how "
                     "it looks (src/dashboard/lib), so that part has tests.",
@@ -153,6 +167,7 @@ PATTERNS = (
     Pattern(
         slug="logging", name="Logging that keeps secrets out", type="code",
         tags=("logging", "security"),
+        asks=r"logging|logger|log files?|redact(?:s|ed|ing|ion)?|(?:secrets?|keys?|tokens?) in (?:the )?logs?",
         description="One place that sets up the log, and a filter that takes keys and tokens out of "
                     "every line. APEX's version does so for every logger, tracebacks included.",
         source=("APX", "src/log_safety.py"),
@@ -172,16 +187,25 @@ RULES = hashlib.sha256(repr([
     for p in PATTERNS] + [ENOUGH, FOR_ITS_NAME, SEARCH]).encode()).hexdigest()[:12]
 
 
+def spaced(text: str) -> str:
+    """The words of a text in small letters, each between spaces. A name with a capital inside is
+    two words (PostHog, SignIn), so `names` and `asks` have those with " ?" in it."""
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    return f" {' '.join(re.findall(r'[a-z0-9]+', text.lower()))} "
+
+
 def words_of(path: str) -> str:
-    """The words of a path without its ending, in small letters, each between spaces:
-    "src/AuthContext.tsx" is " src auth context ". A name with a capital inside is two words
-    (PostHog, SignIn), so `names` has those with " ?" in it."""
-    path = re.sub(r"\.\w+$", "", path)
-    path = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", path)
-    return f" {' '.join(re.findall(r'[a-z0-9]+', path.lower()))} "
+    """The words of a path without its ending: "src/AuthContext.tsx" is " src auth context "."""
+    return spaced(re.sub(r"\.\w+$", "", path))
 
 
 _NAMES = {p.slug: re.compile(rf" (?:{p.names}) ") for p in PATTERNS if p.names}
+_ASKS = {p.slug: re.compile(rf" (?:{p.asks}) ") for p in PATTERNS if p.asks}
+
+
+def asks_for(pattern: Pattern, text: str) -> bool:
+    """Whether the title of a task, a problem or the like is about the pattern."""
+    return pattern.slug in _ASKS and _ASKS[pattern.slug].search(spaced(text)) is not None
 
 
 def points(pattern: Pattern, path: str, text: str) -> int:
