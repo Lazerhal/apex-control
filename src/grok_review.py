@@ -33,6 +33,7 @@ runs it by itself on new commits.
 """
 import argparse
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -42,10 +43,11 @@ import shutil
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import TextIO
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
@@ -67,6 +69,7 @@ logger = logging.getLogger(__name__)
 REPO = DEFAULT_REPO
 DEFAULT_ABOUT = "a Python (FastAPI, SQLAlchemy, Telegram bot) and Next.js project"
 AUTHORS = ("Lazerhal", "LazerhalDev")
+PAGE = 100  # comments read at a time
 
 # Reviews that reached Grok but could not be logged, by day in APEX_TIMEZONE, in this process
 # only: the daily limit of the automatic reviews counts them too (src/grok_auto_review.py)
@@ -96,7 +99,12 @@ def repo_url(repo: str) -> str:
 GIT_LOGIN = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
 GH_TIMEOUT = 60
 GIT_TIMEOUT = 300  # the first copy of the repo is about 20 MB
+COPY_WAIT = 2 * GIT_TIMEOUT + 60  # for another run to be done with the copy: a clone and a fetch
+LOCK_WAIT = 0.5  # between looks at whether it is
 GROK_TIMEOUT = 1200
+# The check of the points normally takes half a minute to 2.5 minutes. A stuck one must not hold up
+# the other PRs: the review is posted without it
+CHECK_TIMEOUT = 300
 START_TIMEOUT = 60  # until Grok has reported its tools, normally within 3 seconds
 EXIT_TIMEOUT = 10
 # About 100,000 tokens, for the diff and the whole files together. The diff goes first: a file
@@ -239,6 +247,14 @@ class NothingToReview(ReviewError):
     """The commit has nothing Grok may review: trying it again cannot help."""
 
 
+class AlreadyRunning(ReviewError):
+    """Another run, by hand or automatic, is reviewing this PR right now."""
+
+
+class AlreadyReviewed(ReviewError):
+    """The commit of an automatic review got its review from another run meanwhile."""
+
+
 def error_end(text: str) -> str:
     """The end of a program's error output, where the cause usually is, safe to show."""
     return cut_text(scrub(text.strip()), MAX_LOGGED, keep_end=True)
@@ -259,6 +275,22 @@ async def gh(*args: str) -> str:
 async def read_pr(number: int, repo: str = REPO) -> dict:
     return json.loads(await gh("pr", "view", str(number), "-R", repo, "--json",
                                "author,headRefOid,isCrossRepository,isDraft,state"))
+
+
+async def has_review(repo: str, number: int, commit: str) -> bool:
+    """Whether the PR has a Grok review of this commit, posted by the owner or the worker (anyone
+    else could post such a comment to stop the review)."""
+    heading = f"### Grok review of {commit[:7]}"
+    page = 1
+    while True:
+        comments = json.loads(await gh(
+            "api", f"repos/{repo}/issues/{number}/comments?per_page={PAGE}&page={page}"))
+        if any((comment.get("user") or {}).get("login") in AUTHORS
+               and str(comment.get("body", "")).startswith(heading) for comment in comments):
+            return True
+        if len(comments) < PAGE:
+            return False
+        page += 1
 
 
 @dataclass(frozen=True)
@@ -493,10 +525,66 @@ class Code:
         return found
 
 
+def _lock(path: Path) -> TextIO | None:
+    """The file, locked for the caller alone until it is closed, or None if someone else has it
+    (this process or another). The system unlocks it when a run ends, however it ends."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = open(path, "a")
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        file.close()
+        return None
+    except BaseException:
+        file.close()
+        raise
+    return file
+
+
+@contextmanager
+def only_review(repo: str, number: int):
+    """Only one review of a PR at a time, a hand run and the automatic reviews together."""
+    folder = cache_folder(repo)
+    try:
+        held = _lock(folder.with_name(f"{folder.name}.pr-{number}.lock"))
+    except OSError as e:
+        # No cache folder, so no copy of the repo either: a review of the diff is still worth having
+        logger.warning("Grok review of PR #%s: no lock (%s), so another run could review it too",
+                       number, e.strerror)
+        yield
+        return
+    if held is None:
+        raise AlreadyRunning(f"{repo} PR #{number} is being reviewed right now. Run this again once "
+                             "that review is posted.")
+    with held:
+        yield
+
+
+@asynccontextmanager
+async def _copy_lock(folder: Path):
+    """Only one run at a time makes or updates the copy of a repo. Reading it needs no lock: git
+    only adds to it."""
+    until = time.monotonic() + COPY_WAIT
+    try:
+        while (held := _lock(folder.with_name(f"{folder.name}.fetch.lock"))) is None:
+            if time.monotonic() >= until:
+                raise ReviewError("Another run kept the copy of the repo busy.")
+            await asyncio.sleep(LOCK_WAIT)
+    except OSError as e:  # the review goes on with the diff only
+        raise ReviewError(f"No folder for the copy of the repo ({e.strerror}).") from None
+    with held:
+        yield
+
+
 async def fetch_code(number: int, commit: str, repo: str = REPO) -> Code:
     """The repo at the PR's commit, from a local copy of the repo that is kept up to date here.
     The first time, the whole repo is copied."""
-    folder, url = cache_folder(repo), repo_url(repo)
+    folder = cache_folder(repo)
+    async with _copy_lock(folder):
+        return await _update_copy(folder, repo_url(repo), number, commit)
+
+
+async def _update_copy(folder: Path, url: str, number: int, commit: str) -> Code:
     if not (folder / "HEAD").exists():
         shutil.rmtree(folder, ignore_errors=True)  # what a cut-off first copy left
         try:
@@ -747,16 +835,22 @@ async def check_points(code: Code, points: list[Point], changed: list[str],
     """Has Grok keep or drop each point, after it sees the code the point names. False if there
     was nothing to show it."""
     found, room = [], MAX_CHECK
-    for point in points:
-        text = await point_code(code, point, changed) if room > 0 else ""
-        room -= len(text)
-        found.append(text)
+    until = time.monotonic() + CHECK_TIMEOUT  # for the searches and Grok's answer together
+    try:
+        async with asyncio.timeout(CHECK_TIMEOUT):
+            for point in points:
+                text = await point_code(code, point, changed) if room > 0 else ""
+                room -= len(text)
+                found.append(text)
+    except TimeoutError:
+        raise ReviewError("Finding the code that the points name took too long.") from None
     if not any(found):
         return False
     repo = repo or Repo(REPO, "APX", DEFAULT_ABOUT)
     run = new_run("grok.review_check")
     try:
-        answer = await ask_grok(build_check_prompt(points, found, repo.described), run=run)
+        answer = await ask_grok(build_check_prompt(points, found, repo.described),
+                                max(1, until - time.monotonic()), run=run)
     finally:
         if run.duration_ms is not None:
             await log_run(run, one_session, project_key=repo.project_key)
@@ -979,7 +1073,8 @@ def build_comment(review: str, commit: str, left_out: list[str], diff_only: list
         rest = parse_points(review)[1]
     saw = ("the diff and the whole changed files" if whole else "only the diff")
     note = {True: " A second look checked each point against the code it names.",
-            False: " The check of its points failed, so none was dropped.",
+            False: " Its points were not checked against the code they name (that step failed or took "
+                   "too long), so none was dropped.",
             None: ""}[checked]
     if lessons:
         note += f" It also made this repo's {lessons} learned check{'s' if lessons > 1 else ''}"
@@ -1036,9 +1131,17 @@ async def review(number: int, dry_run: bool = False, settled: str | None = None,
     """Reviews the PR and posts the comment. Returns the comment's URL, or with dry_run its text.
 
     settled: the automatic review's commit. Only that commit is reviewed (a newer one has not
-    waited its settle time), and a PR that is, or becomes, a draft is refused. allowed: Grok's
-    list of repos, if the caller has read it already."""
+    waited its settle time), once, and a PR that is, or becomes, a draft is refused. allowed:
+    Grok's list of repos, if the caller has read it already."""
     target = check_repo(repo, await allowed_repos() if allowed is None else allowed)
+    with only_review(target.name, number):
+        # Looked up again now that no other run can be posting it
+        if settled is not None and await has_review(target.name, number, settled):
+            raise AlreadyReviewed("Another run reviewed this commit meanwhile.")
+        return await _review(number, target, dry_run, settled)
+
+
+async def _review(number: int, target: Repo, dry_run: bool, settled: str | None) -> str:
     repo = target.name
     drafts = settled is None
     pr = await read_pr(number, repo)
