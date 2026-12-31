@@ -228,6 +228,16 @@ async def test_failure_is_recorded_without_its_message(start, db, use_jobs, work
     assert await db.fetchval("select count(*) from events") == 1  # quiet
 
 
+async def test_a_job_that_still_fails_sends_no_second_event(start, db, use_jobs, work):
+    use_jobs(quiet=True)
+    await start()
+    for work.error in (ValueError("private text"), jobs.StillFailing("private text")):
+        await service.run_job("nightly")
+    row = await registry(db)
+    assert (row["last_result"], row["last_error"]) == ("failed", "StillFailing")  # the supervisor's
+    assert await db.fetchval("select count(*) from events where kind = 'job.failed'") == 1
+
+
 async def test_running_keeps_the_error_of_the_run_before(start, db, use_jobs, work):
     use_jobs(quiet=True)
     await start()
