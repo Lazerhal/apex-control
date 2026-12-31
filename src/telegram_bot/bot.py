@@ -71,6 +71,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
         "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
         "/weekly [days] — what happened in the last 7 days\n"
+        "/friction [KEY] — what keeps getting in the way; /friction <KEY> <text> logs something\n"
         "/costs — costs and income, last 30 days\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
@@ -2031,6 +2032,146 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 
+# ── /friction ─────────────────────────────────────────────────────
+
+FRICTION_USAGE = (
+    "Usage:\n/friction — what keeps getting in the way, in every project, worst first\n"
+    "/friction <KEY> — the same for one project\n"
+    "/friction <KEY> <text> — log something that bugs you, e.g. /friction APX deploys take too "
+    "long. Said again in similar words, it counts for the same item\n"
+    "Start the text with bug:, user: (it hurts users) or adoption: (it keeps people from using "
+    "it) for another kind\n"
+    "/friction <ref> fixed, ignored or open — mark an item\n"
+    "/friction <ref> again [text] — count one of yours once more\n"
+    "/friction <ref> split — the last thing counted for it was something else")
+FRICTION_SHOWN = 10
+FRICTION_MAX_CHARS = 1000  # MAX_SAID in src/api/friction_schemas.py
+FRICTION_PREFIXES = {"bug": "bug", "user": "pain", "users": "pain", "pain": "pain",
+                     "annoyance": "annoyance", "adoption": "adoption"}
+# Longer than any project key, so /friction <KEY> and /friction <ref> never mix
+FRICTION_REF = re.compile(r"[0-9a-f]{6,12}")
+
+
+def friction_where(item: dict) -> str:
+    project = item["project"]
+    return (project["key"] or one_line(project["name"], 30)) if project else "APEX"
+
+
+def friction_line(item: dict) -> str:
+    """How often and when, or what kind of open item it is."""
+    if item["times"] is None:
+        return ("An open finding: /recommend marks it" if item["close_in"] == "findings"
+                else "A known issue in the project's documents")
+    last = datetime.fromisoformat(item["last_at"]).astimezone(local_zone())
+    often = plural(item["times"], "time")
+    if item["days"] > 1:
+        often += f" on {item['days']} days"
+    said = "You said it " if item["source"] == "report" else ""
+    back = ". Back after it was marked fixed" if item["came_back"] else ""
+    return f"{said}{often}, last {last.strftime('%b')} {last.day}{back}"
+
+
+def friction_reply(log: dict, title: str) -> str:
+    items = log["items"]
+    if not items:
+        return (f"{title}: nothing.\nLog something that bugs you with /friction <KEY> <text>. "
+                "Errors that repeat, requests you keep turning down, findings and known issues "
+                "come in by themselves.")
+    count = len(items) + log["more"]
+    lines = [f"{title} ({count}), repeats of the last {log['days']} days:"]
+    for item in items[:FRICTION_SHOWN]:
+        lines.append(f"\n{item['ref'][:6]} [{item['kind']}, {item['severity']}] "
+                     f"{friction_where(item)}: {one_line(item['title'])}")
+        lines.append(friction_line(item))
+    if count > FRICTION_SHOWN:
+        lines.append(f"\n… and {count - FRICTION_SHOWN} more on the Findings page")
+    lines.append("\nMark one: /friction <ref> fixed (or ignored, open)")
+    return "\n".join(lines)
+
+
+def friction_parts(text: str) -> tuple[str, dict]:
+    """The text without its bug:, user: or adoption: in front, and the kind that asks for."""
+    found = re.match(r"([a-z]+)\s*:\s*(?=\S)", text, re.IGNORECASE)
+    kind = FRICTION_PREFIXES.get(found.group(1).lower()) if found else None
+    return (text[found.end():], {"kind": kind}) if kind else (text, {})
+
+
+async def log_friction(text: str, **said) -> str:
+    text, kind = friction_parts(text)
+    if len(text) > FRICTION_MAX_CHARS:
+        raise ApiProblem(f"That is {len(text)} characters: {FRICTION_MAX_CHARS} at most. Nothing "
+                         "was logged.")
+    said |= {"text": text, **kind} if text else {}
+    answer = await api_json("POST", "/api/friction", "log it", json={"source": "telegram", **said})
+    item, ref = answer["item"], answer["item"]["ref"][:6]
+    if not answer["counted"]:
+        return f"Logged for {friction_where(item)}: {one_line(item['title'])} ({ref}, {item['kind']})"
+    # A way to undo a wrong guess, since only words were compared. With this report's own id:
+    # another may be counted for the same item by then
+    undo = f"\nSomething else? /friction {ref} split {answer['note_id'][:6]}"
+    return (f"Counted for {ref}, {plural(item['times'], 'time')} now: {one_line(item['title'])}"
+            + ("" if "again" in said else undo))
+
+
+async def change_friction(ref: str, what: str, text: str) -> str:
+    """/friction <ref> and what to do with it."""
+    if what == "again":
+        return await log_friction(text, again=ref)
+    note = text.lower() if what == "split" and FRICTION_REF.fullmatch(text.lower()) else ""
+    if text and not note or what not in ("fixed", "ignored", "open", "split"):
+        raise ApiProblem(FRICTION_USAGE)
+    if what == "split":
+        item = await api_json("POST", f"/api/friction/{ref}/split", "split it",
+                              check_first=" Check /friction before sending it again.",
+                              **({"params": {"note": note}} if note else {}))
+        return f"An item of its own now: {one_line(item['title'])} ({item['ref'][:6]})"
+    item = await api_json("PATCH", f"/api/friction/{ref}", "mark it", json={"status": what})
+    # What APEX counts by itself needs a few repeats before it is an item again
+    if what == "open":
+        after = ""
+    elif item["source"] == "report":
+        after = ". It comes back if you say it again"
+    else:
+        after = ". It stays away" if what == "ignored" else ". It comes back if it keeps happening"
+    return f"{item['ref'][:6]} marked {what}: {one_line(item['title'])}{after}"
+
+
+@owner_only
+async def cmd_friction(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Oracle's friction log (src/friction.py): list it, add to it, mark an item."""
+    message = update.effective_message
+    # The whole message, not context.args: the text keeps its line breaks
+    parts = (message.text or "").split(maxsplit=2)
+    words = (message.text or "").split(maxsplit=3)
+    try:
+        if len(parts) == 1:
+            reply = friction_reply(await api_json(
+                "GET", "/api/friction", "fetch the friction log"), "Friction")
+        elif FRICTION_REF.fullmatch(parts[1].lower()):
+            if is_edit(update):
+                raise ApiProblem(NOT_DECIDED_ON_EDIT)
+            reply = await change_friction(parts[1].lower(),
+                                          words[2].lower() if len(words) > 2 else "",
+                                          words[3].strip() if len(words) > 3 else "")
+        else:
+            key = parts[1].upper()
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key):
+                raise ApiProblem(FRICTION_USAGE)
+            project = await find_project(key)
+            if len(parts) == 2:
+                reply = friction_reply(await api_json(
+                    "GET", "/api/friction", "fetch the friction log", params={"project": key}),
+                    f"Friction in {project['name']}")
+            else:
+                if is_edit(update):
+                    raise ApiProblem(NOT_ADDED_AGAIN)
+                reply = await log_friction(parts[2].strip(), project=key)
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
 # ── Scout ─────────────────────────────────────────────────────────
 
 SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
@@ -3222,6 +3363,7 @@ COMMANDS = {
     "summary": (cmd_summary, True),
     "recommend": (cmd_recommend, True),
     "weekly": (cmd_weekly, True),
+    "friction": (cmd_friction, True),
     "build": (cmd_build, True),
     "approvals": (cmd_approvals, True),
     "approve": (cmd_approve, True),
