@@ -1618,8 +1618,10 @@ async def cmd_task(project: dict, text: str) -> str:
 
 DECIDE_USAGE = ("Usage:\n/decide <KEY> <what> because <why> — log a decision, e.g. /decide APX Backups go to "
                 "Google Drive because it is free up to 15 GB\n"
-                "/decide <KEY> <what> | <why> | <what would reopen it> — the same, in parts (the last "
-                "one may be left out)\n"
+                "/decide <KEY> <what> because <why> | <what would reopen it> — the same, and when to "
+                "look at it again\n"
+                "/decide <KEY> <what> | <why> | <what would reopen it> — in parts. The last one may be "
+                "left out, but not when the word because is in the first\n"
                 "/decide <KEY> instead of D-12: <what> because <why> — it takes D-12's place\n"
                 "/decide <KEY> — the decisions that stand\n"
                 "/decide <KEY> D-12 — one, with its reasons\n"

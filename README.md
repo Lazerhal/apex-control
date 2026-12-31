@@ -1058,9 +1058,11 @@ again (`src/scribe/decisions.py`). It is the project's decision log, `docs/decis
 to be edited by hand before. Three ways to add to it, all with the reason:
 
 - Telegram: `/decide APX Backups go to Google Drive because it is free up to 15 GB`, or in parts,
-  `/decide APX what | why | what would reopen it`. Plain words and voice memos work too ("log a
-  decision for APX: ... because ..."), after your yes. `/decide APX` lists the ones that stand,
-  `/decide APX D-12` shows one with its reasons, and `/decide APX ? backup` searches them.
+  `/decide APX what | why | what would reopen it`. After a `because`, a single `|` comes before what
+  would reopen it: write all three parts for a decision that has the word itself. The answer shows how
+  it was read. Plain words and voice memos work too ("log a decision for APX: ... because ..."), after
+  your yes. `/decide APX` lists the ones that stand, `/decide APX D-12` shows one with its reasons, and
+  `/decide APX ? backup` searches them.
 - The dashboard's Decisions page, for all projects, with the fields the short form leaves out: what
   else was considered, what it was about, who decided it and when.
 - A Claude session on this PC, which says who decided it:

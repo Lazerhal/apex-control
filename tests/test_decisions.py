@@ -119,7 +119,7 @@ async def test_a_new_decision_takes_an_old_ones_place(client, apx, log):
 
 @pytest.mark.parametrize("more, says", [
     ({"decision_made": " "}, "Say what was decided"), ({"rationale": ""}, "Say why"),
-    ({"decision_made": None}, "Say what was decided"),
+    ({"decision_made": None}, "Say what was decided"), ({"rationale": "*Missing*"}, "Say why"),
     ({"title": "x" * 201}, "The title can have 200"), ({"rationale": "x" * 5001}, "The reason can have 5000"),
     ({"options_considered": ["x"] * 21}, "At most 20 options"),
     ({"context": f"The key is {KEY_LIKE}"}, "looks like a key")])
@@ -289,7 +289,8 @@ async def test_a_quoted_handoff_does_not_name_a_replaced_decision(client, db, ap
     assert "- D-001: Backups go to Google Drive" in file.read_text()
     file.write_text(file.read_text().replace("Ask the owner what comes first", "Ask Hunter about the backups")
                     .replace("- D-001: Backups go to Google Drive",
-                             "- D-001: Backups go to Google Drive\n- Look at the tests first"))
+                             "- Look at the tests first\n  and the log\n- D-001: Backups go to Google Drive\n"
+                             "- (left out of scope) Move the old ones"))
     await sync(client, apx)
     await log("Backups go to Backblaze", instead_of="D-001")
     res = await client.post(f"/api/projects/{apx['id']}/handoffs/auto")
@@ -297,7 +298,15 @@ async def test_a_quoted_handoff_does_not_name_a_replaced_decision(client, db, ap
     says = res.json()["next_model_should"]
     assert "From the handoff of" in says and "Ask Hunter about the backups" in says
     assert "- D-002: Backups go to Backblaze" in says and "D-001" not in says
-    assert says.count("Already decided") == 1 and "- Look at the tests first" in says
+    assert says.count("Already decided") == 1
+    assert "- Look at the tests first\n  and the log\n- (left out of scope) Move the old ones" in says
+
+
+def test_what_apex_named_is_left_out_of_a_quote_and_nothing_else():
+    from src.scribe.handoff import DECIDED, LEFT_OUT, _without_named
+    named = f"{DECIDED}\n- D-002: One\n- {LEFT_OUT}\n- and 3 earlier ones"
+    assert _without_named(f"Start.\n\n{named}\n\nFrom before") == "Start.\n\nFrom before"
+    assert _without_named(f"Start.\n\n{named}\n- Mine\n\n- D-1: typed") == "Start.\n\n- Mine\n\n- D-1: typed"
 
 
 # ── /decide ───────────────────────────────────────────────────────
@@ -332,6 +341,8 @@ async def test_decide_reads_which_one_is_replaced(bot, apx, log, text, old):  # 
 @pytest.mark.parametrize("text, expected", [
     ("Drive because it is free | It is full", ("Drive", "it is free", "It is full")),
     ("Drive | it is free", ("Drive", "it is free", None)),
+    # As the usage says: after a because, a single | comes before what would reopen it
+    ("Drive because of the price | it is full", ("Drive", "of the price", "it is full")),
     ("Drive because of the price | it is free | It is full",
      ("Drive because of the price", "it is free", "It is full")),
     ("Drive, because it is free because we use Google", ("Drive", "it is free because we use Google", None))])

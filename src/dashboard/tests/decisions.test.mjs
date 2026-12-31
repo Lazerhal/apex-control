@@ -93,7 +93,26 @@ test('a delete between two pages leaves none out', async () => {
   assert.deepEqual(found.map(d => d.id), ['b', 'c', 'd', 'e']);
 });
 
+test('one logged between two pages is there too', async () => {
+  let list = ['b', 'c', 'd', 'e', 'f'].map(id => decision({ id }));
+  const found = await lib.allDecisions(async (path) => {
+    const offset = Number(new URL(path, 'http://x').searchParams.get('offset') ?? 0);
+    const page = { total: list.length, decisions: list.slice(offset, offset + 2) };
+    if (list.length === 5) list = [decision({ id: 'a' }), ...list];
+    return page;
+  });
+  assert.deepEqual(found.map(d => d.id), ['a', 'b', 'c', 'd', 'e', 'f']);
+});
+
 test('one that was just deleted is out of the list without loading it again', () => {
+  const chain = [
+    decision({ id: 'd4', ref: 'D-004', replaces: ['D-002', 'D-003'] }),
+    decision({ id: 'd2', ref: 'D-002', replaced_by: 'D-004', replaces: ['D-001'] }),
+    decision({ replaced_by: 'D-002' }),
+  ];
+  // What came after it now takes the place of what it had replaced
+  assert.deepEqual(lib.withoutDeleted(chain, chain[1]).map(d => [d.id, d.replaced_by, d.replaces]),
+    [['d4', null, ['D-001', 'D-003']], ['d1', 'D-004', []]]);
   const list = [
     decision({ id: 'd3', ref: 'D-002', replaced_by: 'D-003', replaces: ['D-001'] }),
     decision({ id: 'd2', project: OLD, replaced_by: 'D-002' }),

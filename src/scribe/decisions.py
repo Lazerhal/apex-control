@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.db.models import Decision, Project
 from src.db.session import AsyncSessionLocal
 from src.events import emit
+from src.scribe.markdown import MISSING
 from src.scribe.store import DECISIONS_DELETED, zone
 from src.scribe.validate import SECRET, validate
 
@@ -151,7 +152,9 @@ def _cleaned(values: dict) -> dict:
             if value and (len(value) > MAX_OPTIONS or any(len(o) > OPTION_CHARS for o in value)):
                 raise DecisionProblem(f"At most {MAX_OPTIONS} options, of {OPTION_CHARS} characters each.")
         elif name in LIMITS:
-            value = (value or "").strip() or None
+            value = (value or "").strip()
+            if value in ("", MISSING):  # docs/decisions.md reads MISSING as nothing too
+                value = None
             if name == "title" and value:
                 value = " ".join(value.split())
             if value and len(value) > LIMITS[name]:

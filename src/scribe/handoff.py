@@ -42,8 +42,10 @@ LEFT_OUT = "(left out: it looks like it holds a key, token or password)"
 DECISIONS_NAMED = 8   # of the ones that stand, in every handoff
 DECIDED = ("Already decided, so not to be opened again without a new reason (docs/decisions.md says why, "
            "and what would reopen each):")
-# Only the lines compose writes under it: one that somebody typed right after them is theirs
-_DECIDED_BLOCK = re.compile(re.escape(DECIDED) + r"[ \t]*(?:\n- (?:D-\d+: |and \d+ earlier|\(left out).*)*\n*")
+# The list compose writes under it, and what one of its own lines looks like: any other line that is
+# between them or right after them was typed by somebody
+_DECIDED_BLOCK = re.compile(re.escape(DECIDED) + r"[ \t]*((?:\n(?:- |  ).*)*)\n*")
+_NAMED = re.compile(rf"- (?:D-\d+: .*|and \d+ earlier ones|{re.escape(LEFT_OUT)})\s*")
 UNDER_WAY = ("queued", "planning", "building", "review", "approved")
 
 
@@ -183,10 +185,18 @@ async def what_happened(session, project: Project, since: datetime,
     return [requests, tasks, lines], names
 
 
+def _without_named(text: str) -> str:
+    """The text without the decisions APEX had named in it, and with what somebody typed among them."""
+    def typed(block: re.Match) -> str:
+        lines = [line for line in block[1].splitlines() if line and not _NAMED.fullmatch(line)]
+        return "\n".join(lines) + "\n\n" if lines else ""
+    return _DECIDED_BLOCK.sub(typed, text)
+
+
 def _quote(last: Handoff | None, name: str) -> str | None:
     """What the last handoff by a person or a session said."""
-    # Without the decisions APEX had named in it: they are named anew, and one may be replaced since
-    text = _DECIDED_BLOCK.sub("", getattr(last, name) or "").strip() if last else ""
+    # The decisions that stand are named anew, and one it named may be replaced since
+    text = _without_named(getattr(last, name) or "").strip() if last else ""
     if not text or name == "what_is_blocked" and text.rstrip(".").casefold() in (
             "nothing", "none", "nothing that apex knows of"):
         return None
