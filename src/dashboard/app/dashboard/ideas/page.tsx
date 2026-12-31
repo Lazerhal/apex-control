@@ -76,14 +76,18 @@ export default function IdeasPage() {
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
+  // Scores that open ideas showed since the newest load began: its answer may be older than those
+  const newerScores = useRef(new Map<string, Pick<Idea, 'score_total' | 'recommendation'>>());
 
   // State is set only in the promise's callbacks, after the answer arrives
   const load = useCallback((): Promise<void> => {
     const ticket = ++latestLoad.current;
+    const newer: typeof newerScores.current = new Map();
+    newerScores.current = newer;
     return apiFetch('/api/ideas')
       .then((data: Idea[]) => {
         if (ticket !== latestLoad.current) return;
-        setIdeas(data);
+        setIdeas(data.map(i => ({ ...i, ...newer.get(i.id) })));
         setError(null);
       })
       .catch(e => {
@@ -101,7 +105,9 @@ export default function IdeasPage() {
 
   // An open idea loads its whole score: the list then shows the same
   const showScore = useCallback((id: string, score: IdeaScore) => {
-    setIdeas(prev => prev.map(i => i.id === id ? { ...i, score_total: score.total, recommendation: score.recommendation } : i));
+    const shown = { score_total: score.total, recommendation: score.recommendation };
+    newerScores.current.set(id, shown);
+    setIdeas(prev => prev.map(i => i.id === id ? { ...i, ...shown } : i));
   }, []);
 
   const save = async () => {
