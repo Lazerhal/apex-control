@@ -37,6 +37,11 @@ const body: CSSProperties = {
 // How often a spec that is being drafted is looked at again
 const WAITING_MS = 30_000;
 
+type Draft = { text: string; base: number };
+
+// Edits that aren't saved yet, by idea: they outlive closing the idea, or opening another
+const unsaved = new Map<string, Draft>();
+
 // One idea's build spec: read it, change it, approve it, or have it drafted (again). onStatus: called
 // with the idea's status after each load, so the list above shows the same. refresh: a number that
 // changes when the page's Refresh is pressed
@@ -48,9 +53,14 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
   const [problem, setProblem] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => unsaved.has(ideaId));
   // The text being edited and the version it was started from
-  const [draft, setDraft] = useState<{ text: string; base: number } | null>(null);
+  const [draft, keepDraft] = useState<Draft | null>(() => unsaved.get(ideaId) ?? null);
+  const setDraft = (next: Draft | null) => {
+    if (next) unsaved.set(ideaId, next);
+    else unsaved.delete(ideaId);
+    keepDraft(next);
+  };
   const [comment, setComment] = useState<string | null>(null);
   const [old, setOld] = useState<SpecVersionText | null>(null);
   const [looks, setLooks] = useState(0);
@@ -65,6 +75,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
         if (!newest || changes.current !== before) return;
         setSpec(loaded);
         setFailed(false);
+        if (loaded.request) setNotice(null); // the request's own line says it from here on
         onStatus(ideaId, loaded.idea_status);
       },
       (e: unknown) => {
@@ -130,7 +141,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
   };
 
   const redraft = async () => {
-    if (await ask('/spec/redraft', { comment: comment?.trim() || null })) setComment(null);
+    if (await ask('/spec/redraft', { comment: comment?.trim() || null, base: spec?.now?.number })) setComment(null);
   };
 
   const show = (version: SpecVersion) => run(async () => {

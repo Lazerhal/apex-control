@@ -55,6 +55,17 @@ def test_a_section_counts_when_something_stands_under_it():
     assert idea_spec.missing(SPEC.replace("## Open questions\n- None yet\n", "")) == ["Open questions"]
 
 
+@pytest.mark.parametrize("body", ["", "- TBD\n- TBD", "1. TBD", "_TBD_", "### Data", "### Data\n- to be decided",
+                                  "**N/A**", "...\n\n---"])
+def test_placeholders_alone_say_nothing(body):
+    assert idea_spec.missing(SPEC.replace("- One page", body)) == ["Technical approach"]
+
+
+@pytest.mark.parametrize("body", ["None", "- TBD\n- Postgres", "### Data\nOne table", "3 pages", "Pas décidé"])
+def test_anything_else_does(body):
+    assert idea_spec.missing(SPEC.replace("- One page", body)) == []
+
+
 @pytest.mark.parametrize("heading", ["## problem", "### Problem:", "## **Problem**", "# 1. Problem",
                                      "  ## Problem  ", "##\tProblem", "## Problem ##"])
 def test_a_heading_may_be_written_in_other_ways(heading):
@@ -334,6 +345,24 @@ async def test_an_ask_at_l1_takes_nothing_back(client, idea, spec, db):
     res = await client.post(path(idea, "/redraft"), json={"comment": "smaller"})
     assert (res.status_code, res.json()["level"]) == (201, "L1")
     assert await approved_spec(idea) == (1, SPEC)
+
+
+async def test_at_l1_a_request_that_can_still_be_drafted_stays(client, idea, spec, db):
+    first = (await client.post(path(idea, "/redraft"), json={"comment": "one"})).json()
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.to_spec', 'L1', 0) "
+                     "on conflict (type) do update set level = 'L1'")
+    res = await client.post(path(idea, "/redraft"), json={"comment": "two"})
+    assert res.status_code == 409 and f"/approve {first['key']}" in res.json()["detail"]
+    await ok(client, first["key"])
+    await idea_build.draft_specs(sessions(), FakeModel(answer=SMALLER))
+    assert (await client.get(path(idea))).json()["now"]["text"] == SMALLER
+
+
+async def test_a_comment_on_an_older_version_is_refused(client, idea, spec):
+    await client.put(path(idea), json={"text": SMALLER, "base": 1})
+    res = await client.post(path(idea, "/redraft"), json={"comment": "drop the second", "base": 1})
+    assert res.status_code == 409 and "that is version 2" in res.json()["detail"]
+    assert (await client.post(path(idea, "/redraft"), json={"comment": "x", "base": 2})).status_code == 201
 
 
 async def test_a_draft_that_changes_nothing_is_a_failed_try(client, idea, spec, db, monkeypatch, told):

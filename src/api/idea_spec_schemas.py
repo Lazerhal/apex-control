@@ -34,6 +34,8 @@ class SpecRedraft(RequestModel):
 
     # What to change in the spec there is. None: a new draft from the idea as it is now
     comment: Optional[str] = Field(default=None, max_length=idea_spec.MAX_COMMENT_CHARS)
+    # The version he was looking at. None: whichever is the newest
+    base: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("comment")
     @classmethod

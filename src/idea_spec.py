@@ -86,11 +86,22 @@ def looks_like_spec(text: str) -> bool:
     return len(sections(text)) >= MIN_SECTIONS
 
 
+def _says_something(body: str) -> bool:
+    """Whether a line of it is more than a sub-heading or a placeholder."""
+    for line in body.splitlines():
+        line = line.strip()
+        if re.match(r"#+\s", line):
+            continue
+        line = re.sub(r"^(?:[-*+]|\d+[.)])\s", "", line)
+        if " ".join(re.findall(r"[^\W_]+", line.casefold())) not in _FILLER:
+            return True
+    return False
+
+
 def missing(text: str) -> list[str]:
     """The sections that aren't there, or have nothing under them, in SECTIONS' order."""
     found = sections(text)
-    return [name for name in SECTIONS
-            if " ".join(re.findall(r"\w+", found.get(name, "").casefold())) in _FILLER]
+    return [name for name in SECTIONS if not _says_something(found.get(name, ""))]
 
 
 # ── The versions ──────────────────────────────────────────────────
@@ -178,7 +189,7 @@ def keep(idea: Idea, text: str, by: str, comment: str | None = None) -> Version:
     return current(idea)
 
 
-def _wanted(idea: Idea, number: int) -> Version:
+def wanted(idea: Idea, number: int) -> Version:
     """The current version, which has to be the one Hunter was looking at."""
     now = current(idea)
     if idea.status not in WITH_SPEC or now is None:
@@ -191,13 +202,13 @@ def _wanted(idea: Idea, number: int) -> Version:
 
 def change(idea: Idea, text: str, base: int) -> Version:
     """Hunter's own text, written from version `base`."""
-    now = _wanted(idea, base)
+    now = wanted(idea, base)
     return now if text == now.text else keep(idea, text, HUNTER)
 
 
 def approve(idea: Idea, number: int, by: str) -> Version:
     """Hunter approves the version he read. One with a section missing isn't ready to build from."""
-    now = _wanted(idea, number)
+    now = wanted(idea, number)
     if absent := missing(now.text):
         raise SpecRefused(f"there is nothing under {listed(absent)} yet. Fill that in on the Ideas "
                           "page (\"None\" will do where there is nothing), or ask for another draft")

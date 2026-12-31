@@ -133,7 +133,9 @@ export default function IdeasPage() {
     }
   };
 
-  const shown = sortIdeas(filterIdeas(ideas, { status, search }), sort);
+  // The open idea stays, also when a step in it gives it another status than the one picked below
+  const matching = filterIdeas(ideas, { status, search });
+  const shown = sortIdeas(ideas.filter(i => i.id === open || matching.includes(i)), sort);
   const counts = countIdeas(ideas);
   const titleLength = charCount(title.trim());
 
@@ -207,15 +209,15 @@ export default function IdeasPage() {
       )}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip label="all" active={status === 'all'} onClick={() => setStatus('all')} />
-        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => setStatus(s)} />)}
+        <Chip label="all" active={status === 'all'} onClick={() => { setStatus('all'); setOpen(null); }} />
+        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => { setStatus(s); setOpen(null); }} />)}
       </div>
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="newest" active={sort === 'newest'} onClick={() => setSort('newest')} />
         <Chip label="highest score" active={sort === 'score'} onClick={() => setSort('score')} />
         <input
           value={search}
-          onChange={e => setSearch(e.target.value)}
+          onChange={e => { setSearch(e.target.value); setOpen(null); }}
           placeholder="Search ideas"
           aria-label="Search ideas"
           style={{ ...inputStyle, width: '220px', padding: '6px 12px', fontSize: '12px', borderRadius: '20px' }}

@@ -125,7 +125,8 @@ async def redraft_spec(idea_id: uuid.UUID, data: SpecRedraft, who: str = Depends
     changed, without one a new one from the idea as it is now."""
     idea = await _idea(db, idea_id, lock=True)
     try:
-        req = await idea_build.request_redraft(db, idea, data.comment, requested_by="hunter")
+        req = await idea_build.request_redraft(db, idea, data.comment, requested_by="hunter",
+                                               base=data.base)
     except (idea_build.BuildRefused, approvals.Refused) as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return IdeaBuildFiled(key=approval_rules.key(req.number), level=req.level, status=req.status,

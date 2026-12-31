@@ -104,22 +104,30 @@ async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
         requested_by=requested_by, automatic=automatic)
 
 
-async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *,
-                          requested_by: str) -> ApprovalRequest:
+async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, requested_by: str,
+                          base: int | None = None) -> ApprovalRequest:
     """Files Hunter's request for another draft of the idea's spec: the one there is with the change
     he asks for, or without a comment a new one from the idea as it is now. One of his that still
-    waits is replaced. An approved spec waits for his approval again. idea must be locked."""
+    waits is replaced. An approved spec waits for his approval again. base: the version he was looking at,
+    when that is known. idea must be locked."""
     now, name = idea_spec.current(idea), ref(idea.id)
     if idea.status not in WITH_SPEC or now is None:
         raise BuildRefused(409, f"No new draft for {name}: " + (
             f"the idea is {idea.status}" if idea.status in NO_NEW_SPEC
             else f"it has no spec yet. /build {name} asks for one"))
+    if base is not None:
+        try:
+            idea_spec.wanted(idea, base)
+        except idea_spec.SpecRefused as e:
+            raise BuildRefused(409, f"{name}: {e}") from None
     if comment and len(now.text) > MAX_REDRAFT_CHARS:
         raise BuildRefused(409, f"The spec for {name} is too long for the local model to write again "
                                 f"({len(now.text):,} characters, it can do {MAX_REDRAFT_CHARS:,}). "
                                 "Change it on the Ideas page")
-    # At L1 it is only a suggestion: APEX drafts nothing, so what he approved stands
-    if (await approvals.type_level(db, KIND)).level != "L1":
+    # At L1 it is only a suggestion: APEX drafts nothing, so what he approved stands, and so does a
+    # request from before that can still be drafted
+    drafts = (await approvals.type_level(db, KIND)).level != "L1"
+    if drafts:
         idea_spec.reopen(idea)
     what = (f"with this change:\n\n{comment}\n\nThe rest stays as it is." if comment
             else "from the start, with what is known of the idea now.")
@@ -129,7 +137,7 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *,
                      f"spec of the idea {name} again, {what}\n\nVersion {now.number}, the one there is, "
                      "stays among the earlier versions. The new one waits for your approval."),
         action={"idea_id": str(idea.id), "step": "spec", "base": now.number, "comment": comment},
-        requested_by=requested_by, automatic=True, replace=True)
+        requested_by=requested_by, automatic=True, replace=drafts)
 
 
 async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
@@ -144,6 +152,8 @@ async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
                ApprovalRequest.status.in_(tuple(rules.OPEN))
                | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
         .with_for_update(skip_locked=True))).scalars().all()
+    for req in asked:
+        req.response_note = req.response_note or "Not needed any more: the spec was changed or approved since"
     cancelled = [req for req in asked if req.status in rules.OPEN]
     for req in cancelled:
         _cancel(req)
