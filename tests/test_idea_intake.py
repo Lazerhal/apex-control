@@ -197,6 +197,26 @@ async def test_a_voice_memo_logs_an_idea_and_answers_a_question(asking, client):
     assert asking.hermes.asked == []
 
 
+async def test_a_slow_memo_never_replaces_what_was_sent_after_it(asking, client):
+    from tests.test_austin_plain import FakeMemo
+    await command(asking, f"/idea {IDEA}")
+    question, = await asking.look()
+    memo, replies = replying_to(None, question, memo=FakeMemo())  # sent first
+    await reply(asking, "Lost quotes", question)
+    asking.words = "Late quotes."
+    await asking.bot.voice_message(memo, context())
+    assert replies == ["Heard: Late quotes.",
+                       "You sent something newer about this (problem), so I kept that."]
+    assert known(await the_idea(client))["problem"] == ("Lost quotes", "said")
+    # Set by hand counts as newer too, and always goes through
+    second, = await asking.look()
+    memo, replies = replying_to(None, second, memo=FakeMemo())
+    ref = (await the_idea(client))["id"][:6]
+    await command(asking, f"/idea {ref} money A fee")
+    await asking.bot.voice_message(memo, context())
+    assert known(await the_idea(client))["earning"] == ("A fee", "said")
+
+
 # ── Only a reply to the question answers it ───────────────────────
 
 async def test_no_other_message_is_taken_for_an_answer(asking, client, db):
@@ -577,6 +597,50 @@ async def test_what_he_does_while_the_model_reads_wins(client, app, db):
         assert all(f["value"] is None for f in body["fields"])
     finally:
         app.dependency_overrides.pop(get_reader)
+
+
+async def test_words_taken_back_while_the_model_reads_are_not_his(client, app, db):
+    from src.api.routers.idea_intake import get_reader
+    idea = await new(client, raw_description="An app for quotes")
+    path = f"/api/ideas/{idea['id']}/intake"
+    await client.post(f"{path}/field", json={"field": "problem", "value": "Late at machine shops"})
+
+    class Slow(Reader):
+        async def complete(self, *args, **options):
+            await client.post(f"{path}/field", json={"field": "problem", "value": "Late at bakeries"})
+            return await super().complete(*args, **options)
+    app.dependency_overrides[get_reader] = lambda: Slow(answer(
+        audience=("machine shops", "", ""), first_version=("for quotes", "", "")))
+    try:
+        fields = {f["name"]: (f["value"], f["source"])
+                  for f in (await client.post(f"{path}/read")).json()["fields"]}
+    finally:
+        app.dependency_overrides.pop(get_reader)
+    assert fields["audience"] == ("machine shops", "guess")
+    assert fields["problem"] == ("Late at bakeries", "said")
+    assert fields["first_version"] == ("for quotes", "said")
+    # What he said meanwhile is read at the end
+    assert json.loads(await db.fetchval("select clarification_state from ideas"))["fresh"] is True
+
+
+async def test_an_earlier_summary_says_nothing_about_the_next(client):
+    idea = await new(client)
+    path = f"/api/ideas/{idea['id']}/intake"
+
+    async def summary():
+        return [d["round"] for d in (await client.get("/api/ideas/intake/due")).json()
+                if d["what"] == "summary"]
+    await client.post(f"{path}/stop")
+    assert await summary() == [1]
+    await client.post(f"{path}/ask")
+    await client.post(f"{path}/stop")
+    assert await summary() == [2]
+    await client.post(f"{path}/sent", json={"round": 1})  # late
+    assert await summary() == [2]
+    await client.post(f"{path}/sent", json={"round": 2})
+    assert await summary() == []
+    for body in ({}, {"number": 1, "round": 1}):
+        assert (await client.post(f"{path}/sent", json=body)).status_code == 422
 
 
 async def test_the_answers_reach_the_build_spec(client, db, told):  # noqa: F811

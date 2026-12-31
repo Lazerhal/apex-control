@@ -6,6 +6,8 @@ clarification_state (JSONB), so it survives a restart of the API or the bot:
     {"status": "to_read" | "asking" | "to_finish" | "done",
      "stopped": bool,   Hunter ended the questions
      "told": bool,      Austin sent the summary
+     "round": int,      how often the questions have ended: which summary that is
+     "messages": {name: the id of Hunter's newest Telegram message about the field},
      "read": bool,      the model has read the idea
      "fresh": bool,     something was said that the model has not read
      "fields": {name: {"value": text, "source": "said" | "guess",
@@ -99,8 +101,8 @@ class IntakeRefused(Exception):
 
 def begin() -> dict:
     """The state of an idea whose intake starts now."""
-    return {"status": TO_READ, "stopped": False, "told": False, "read": False,
-            "fresh": False, "fields": {}, "questions": []}
+    return {"status": TO_READ, "stopped": False, "told": False, "round": 0, "messages": {},
+            "read": False, "fresh": False, "fields": {}, "questions": []}
 
 
 def state_of(idea: Idea) -> dict | None:
@@ -162,7 +164,7 @@ def answers_text(idea: Idea) -> str:
 # ── Changing the state ────────────────────────────────────────────
 
 def _done(state: dict) -> None:
-    state["status"], state["told"] = DONE, False
+    state["status"], state["told"], state["round"] = DONE, False, state["round"] + 1
 
 
 def _advance(state: dict) -> None:
@@ -210,9 +212,9 @@ def _say(state: dict, name: str, value: str) -> str | None:
     return was
 
 
-def apply_reading(state: dict, reading: "Reading | None") -> None:
+def apply_reading(state: dict, reading: "Reading | None", changed: bool = False) -> None:
     """What the model made of the text, or None when it could not be asked. Words of Hunter's that
-    are kept already always stay."""
+    are kept already always stay. changed: he said something else while it read."""
     for f in FIELDS:
         if reading and not said(state, f.name):
             if quote := reading.quotes.get(f.name):
@@ -223,7 +225,7 @@ def apply_reading(state: dict, reading: "Reading | None") -> None:
     first = state["status"] == TO_READ
     state["read"] = state["read"] or reading is not None
     # Without a model nothing was guessed yet: it is tried once more at the end
-    state["fresh"] = first and reading is None
+    state["fresh"] = first and (reading is None or changed)
     if first and _ask_about(state, reading.questions if reading else {}):
         state["status"] = ASKING
     else:
@@ -258,10 +260,13 @@ def ask_again(state: dict | None) -> dict:
     return state
 
 
-def set_field(state: dict | None, name: str, value: str) -> tuple[dict, str | None]:
+def set_field(state: dict | None, name: str, value: str,
+              message: int | None = None) -> tuple[dict, str | None]:
     """/idea <ref> <word> <text>. Returns the state and the words it replaces, if any."""
     if state is None:
         state = {**begin(), "status": DONE, "told": True}  # one field set: no questions follow
+    if message is not None:
+        state["messages"][name] = message
     return state, _say(state, name, value)
 
 
@@ -271,15 +276,17 @@ def _word(text: str) -> str:
 
 @dataclass(frozen=True)
 class Replied:
-    what: str            # answered, changed, skipped, stopped or unchanged
+    what: str            # answered, changed, skipped, stopped, unchanged or older
     label: str
     was: str | None = None
     last: bool = False   # that was the last open question
 
 
-def reply(state: dict, number: int, text: str) -> Replied:
+def reply(state: dict, number: int, text: str, message: int | None = None) -> Replied:
     """Hunter's reply to question `number`: an answer, skip or stop. An answer to a question that
-    was answered before replaces that answer; one to a skipped or closed question is kept too."""
+    was answered before replaces that answer; one to a skipped or closed question is kept too.
+    message: its id in Telegram, where ids only go up. A memo takes longer than a typed message, so
+    one that was sent before his newest word about the field changes nothing."""
     if not 1 <= number <= len(asked(state)):
         raise IntakeRefused("that question isn't known")
     question = asked(state)[number - 1]
@@ -289,6 +296,10 @@ def reply(state: dict, number: int, text: str) -> Replied:
             return Replied("unchanged", label)
         stop(state)
         return Replied("stopped", label)
+    if message is not None:
+        if message < state["messages"].get(question["field"], 0):
+            return Replied("older", label)
+        state["messages"][question["field"]] = message
     was_open = question["state"] == OPEN
     if word in SKIP_WORDS:
         if not was_open:
@@ -395,6 +406,17 @@ def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
             del quotes[name]
             guesses.setdefault(name, _cut(words, MAX_GUESS_CHARS))
     return Reading(quotes, origins, guesses, questions)
+
+
+def still_said(reading: Reading | None, own: list[str]) -> Reading | None:
+    """The reading with its quotes checked once more: words he took back while the model read are
+    his no more, only a guess."""
+    if reading is None:
+        return None
+    gone = {name: words for name, words in reading.quotes.items()
+            if not any(found_in(words, text) for text in own)}
+    return Reading({n: w for n, w in reading.quotes.items() if n not in gone}, reading.origins,
+                   {**gone, **reading.guesses}, reading.questions)
 
 
 def text_of(idea: Idea) -> str:

@@ -416,11 +416,17 @@ async def known_idea(update: Update, text: str) -> str | None:
         reply = f"OK, no more questions about {title}."
     else:
         done = await api_json("POST", f"{path}/field", "keep that", check_first="",
-                              json={"field": intake.WORDS[action], "value": words[2]})
+                              json={"field": intake.WORDS[action], "value": words[2],
+                                    "message": message_id_of(update.effective_message)})
         label = next(f["label"] for f in done["intake"]["fields"] if f["word"] == action)
         reply = f"Kept for {title}. {label}: {words[2]}" + was_text(done["was"])
     intake_wake.set()
     return reply
+
+
+def message_id_of(message) -> int | None:
+    found = getattr(message, "message_id", None)
+    return found if isinstance(found, int) else None
 
 
 def was_text(was: str | None) -> str:
@@ -446,20 +452,22 @@ async def intake_reply(message, text: str) -> bool:
     if (question := intake.question_replied_to(message)) is None:
         return False
     # Like a command, it means the owner moved on: a yes after it runs nothing asked before
-    sent_in = getattr(message, "message_id", None)
-    if isinstance(sent_in, int) and (last_command_id is None or sent_in > last_command_id):
+    sent_in = message_id_of(message)
+    if sent_in is not None and (last_command_id is None or sent_in > last_command_id):
         last_command_id = sent_in
     asked_about_idea = None
     ref, number = question
     try:
         done = await api_json("POST", "/api/ideas/intake/reply", "keep that answer",
                               check_first=" Reply to the question once more.",
-                              json={"ref": ref, "number": number, "text": text})
+                              json={"ref": ref, "number": number, "text": text,
+                                    "message": sent_in})
     except ApiProblem as e:
         await message.reply_text(str(e))
         return True
     label = done["label"]
     reply = {"changed": f"Kept. {label}: {one_line(text, intake.ANSWER_SHOWN)}" + was_text(done["was"]),
+             "older": f"You sent something newer about this ({label.lower()}), so I kept that.",
              "unchanged": f"Nothing to change: that question ({label.lower()}) is over already."
              }.get(done["what"])
     if done["last"]:
@@ -491,18 +499,19 @@ class IntakeWatch:
         self.reading: asyncio.Task | None = None  # one idea is read at a time
         self.read_after: dict[str, float] = {}    # by idea: no read until then (_monotonic)
         # Sent, but the API did not record it yet: never sent again by this process
-        self.unrecorded: set[tuple[str, int | None]] = set()
+        # (the idea's id, "number" or "round", which one)
+        self.unrecorded: set[tuple[str, str, int]] = set()
         # A send whose answer was lost, so that it may have arrived: sent once more at most
-        self.unconfirmed: set[tuple[str, int | None]] = set()
+        self.unconfirmed: set[tuple[str, str, int]] = set()
         # What Telegram won't take, whatever it is about them: /idea <ref> still shows it
-        self.refused: set[tuple[str, int | None]] = set()
+        self.refused: set[tuple[str, str, int]] = set()
 
 
 async def intake_once(bot, watch: IntakeWatch) -> None:
     """Does what is due for each idea: has it read, sends its question or its summary."""
     global asked_about_idea
-    for idea_id, number in list(watch.unrecorded):
-        await intake_sent(watch, idea_id, number)
+    for key in list(watch.unrecorded):
+        await intake_sent(watch, key)
     for item in await api_json("GET", "/api/ideas/intake/due", "look at the ideas"):
         if item["what"] == "read":
             if ((watch.reading is None or watch.reading.done())
@@ -510,11 +519,12 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
                 # Apart, so that a read of some minutes holds up no other idea's questions
                 watch.reading = asyncio.create_task(intake_read(watch, item["idea_id"]))
             continue
-        number = item["intake"]["question"]["number"] if item["what"] == "question" else None
-        key = (item["idea_id"], number)
+        asks = item["what"] == "question"
+        key = ((item["idea_id"], "number", item["intake"]["question"]["number"]) if asks
+               else (item["idea_id"], "round", item["round"]))
         if key in watch.unrecorded or key in watch.refused:
             continue
-        text = intake.summary_text(item) if number is None else intake.question_text(item)
+        text = intake.question_text(item) if asks else intake.summary_text(item)
         try:
             for piece in split_message(text):
                 await bot.send_message(chat_id=OWNER_ID, text=piece, disable_web_page_preview=True)
@@ -531,20 +541,21 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
                 return
         watch.unconfirmed.discard(key)
         watch.unrecorded.add(key)
-        if number is not None:
+        if asks:
             asked_about_idea = (_monotonic(), item["title"])
-        await intake_sent(watch, *key)
+        await intake_sent(watch, key)
 
 
-async def intake_sent(watch: IntakeWatch, idea_id: str, number: int | None) -> None:
+async def intake_sent(watch: IntakeWatch, key: tuple[str, str, int]) -> None:
     """Has the API record that it went out, or leaves it for the next look."""
+    idea_id, what, which = key
     try:
         await api_json("POST", f"/api/ideas/{idea_id}/intake/sent", "record the question",
-                       json={"number": number})
+                       json={what: which})
     except ApiProblem as e:
         if "(404)" not in str(e):  # a deleted idea is asked about no more
             return
-    watch.unrecorded.discard((idea_id, number))
+    watch.unrecorded.discard(key)
 
 
 async def intake_read(watch: IntakeWatch, idea_id: str) -> None:

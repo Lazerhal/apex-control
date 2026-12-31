@@ -7,7 +7,7 @@ twice when the bot or the API restarts. Every change is made with the idea's row
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,8 @@ class Reply(RequestModel):
     ref: str = Field(pattern=r"^[0-9a-f]{6}$")
     number: int = Field(ge=1, le=1_000)
     text: str = Field(min_length=1, max_length=intake.MAX_ANSWER_CHARS)
+    # Its id in Telegram: a memo that took long never replaces what he sent after it
+    message: int | None = Field(default=None, ge=1)
 
     @field_validator("text")
     @classmethod
@@ -38,6 +40,7 @@ class Reply(RequestModel):
 class SetField(RequestModel):
     field: str = Field(pattern=f"^({'|'.join(intake.BY_NAME)})$")
     value: str = Field(min_length=1, max_length=intake.MAX_ANSWER_CHARS)
+    message: int | None = Field(default=None, ge=1)
 
     @field_validator("value")
     @classmethod
@@ -48,8 +51,15 @@ class SetField(RequestModel):
 
 
 class Sent(RequestModel):
-    # The question that went out, or null for the summary
+    # The question that went out, or the round of the summary that did
     number: int | None = Field(default=None, ge=1, le=1_000)
+    round: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def one_of_them(self):
+        if (self.number is None) == (self.round is None):
+            raise ValueError("give number or round")
+        return self
 
 
 def get_reader() -> llm.RoutedModel:
@@ -114,7 +124,8 @@ async def due(db: AsyncSession = Depends(get_db)):
         else:
             continue
         found.append(IntakeDue(what=what, idea_id=idea.id, ref=idea_build.ref(idea.id),
-                               title=idea.title, intake=intake.view(state)))
+                               title=idea.title, intake=intake.view(state),
+                               round=state["round"] if what == "summary" else None))
     return found
 
 
@@ -134,7 +145,7 @@ async def reply(data: Reply, db: AsyncSession = Depends(get_db)):
     _not_moved_on(idea)
     state = intake.state_of(idea)
     try:
-        result = intake.reply(state, data.number, data.text)
+        result = intake.reply(state, data.number, data.text, data.message)
     except intake.IntakeRefused as e:
         _refuse(idea, str(e))
     title = idea.title
@@ -158,20 +169,23 @@ async def read(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db),
     idea = await _locked(db, idea_id)
     state = intake.state_of(idea)
     if state is not None and state["status"] == step:  # else he stopped it meanwhile
-        intake.apply_reading(state, reading)
+        # He may have changed an answer meanwhile, which the model quoted from
+        now = intake.own_words(idea)
+        intake.apply_reading(state, intake.still_said(reading, now), changed=now != own)
         await _keep(db, idea, state)
     return intake.view(state)
 
 
 @router.post("/{idea_id}/intake/sent", response_model=IdeaIntake)
 async def sent(idea_id: uuid.UUID, data: Sent, db: AsyncSession = Depends(get_db)):
-    """Austin sent the question, or the summary: it is not sent again."""
+    """Austin sent the question, or the summary: it is not sent again. The word that an earlier
+    round's summary went out says nothing about this one's."""
     idea = await _locked(db, idea_id)
     state = intake.state_of(idea)
     if state is None or (data.number or 0) > len(intake.asked(state)):
         _refuse(idea, "that question isn't known")
     if data.number is None:
-        state["told"] = True
+        state["told"] = state["told"] or data.round == state["round"]
     else:
         intake.asked(state)[data.number - 1]["sent"] = True
     await _keep(db, idea, state)
@@ -211,6 +225,6 @@ async def set_field(idea_id: uuid.UUID, data: SetField, db: AsyncSession = Depen
     """/idea <ref> <word> <text>: one field in Hunter's own words, in place of what it held."""
     idea = await _locked(db, idea_id)
     _not_moved_on(idea)
-    state, was = intake.set_field(intake.state_of(idea), data.field, data.value)
+    state, was = intake.set_field(intake.state_of(idea), data.field, data.value, data.message)
     await _keep(db, idea, state)
     return IntakeSet(intake=intake.view(state), was=was)

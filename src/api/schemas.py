@@ -561,11 +561,12 @@ class IntakeDue(BaseModel):
     ref: str
     title: str
     intake: IdeaIntake
+    round: Optional[int]  # of a summary
 
 class IntakeReplied(BaseModel):
     ref: str
     title: str
-    what: Literal["answered", "changed", "skipped", "stopped", "unchanged"]
+    what: Literal["answered", "changed", "skipped", "stopped", "unchanged", "older"]
     label: str
     was: Optional[str]
     last: bool
