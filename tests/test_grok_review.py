@@ -324,6 +324,28 @@ async def test_worker_prs_are_reviewed(fakes):
     assert fakes.comment
 
 
+BY_GROK = {"messageHeadline": "APX-1: Sort the ideas", "messageBody": "Assisted-by: Grok (Grok Build)"}
+MERGE = {"messageHeadline": "Merge branch 'main' into forge/APX-1", "messageBody": ""}
+BY_CLAUDE = {"messageHeadline": "Fix it", "messageBody": "Co-Authored-By: Claude <noreply@anthropic.com>"}
+
+
+@pytest.mark.parametrize("settled", [None, SHA])  # by hand, and the automatic reviews
+async def test_grok_never_reviews_its_own_pr(fakes, settled):
+    fakes.github(pull(author={"login": "LazerhalDev"}, commits=[BY_GROK, BY_GROK, MERGE]))
+    with pytest.raises(grok_review.NothingToReview, match="Grok wrote this PR"):
+        await grok_review.review(39, settled=settled)
+    assert fakes.seen is None and fakes.comment is None
+
+
+async def test_a_grok_pr_that_someone_else_fixed_is_reviewed_and_says_so(fakes):
+    fakes.github(pull(commits=[BY_GROK, BY_CLAUDE]))
+    await grok_review.review(39)
+    assert "Grok also wrote 1 of this PR's commits" in fakes.comment
+    fakes.github(pull(commits=[BY_CLAUDE]))
+    await grok_review.review(39)
+    assert "Grok also wrote" not in fakes.comment
+
+
 async def test_a_repo_not_on_the_list_never_reaches_grok(fakes):
     with pytest.raises(ReviewError, match="not on Grok's list"):
         await grok_review.review(39, repo="Lazerhal/secret-stuff")

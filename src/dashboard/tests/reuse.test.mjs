@@ -152,4 +152,17 @@ describe('the form', () => {
     assert.equal(reuse.saveError(422, 'No live project with key ZZZ'), 'No live project with key ZZZ');
     assert.equal(reuse.saveError(500, null), 'Could not save the entry.');
   });
+
+  test('a suggestion shows its reasons and evidence', () => {
+    assert.deepEqual(reuse.reasonsOf({ rationale: 'In its words.\n\nGGD has none.\n' }), ['In its words.', 'GGD has none.']);
+    assert.deepEqual(reuse.evidenceOf({ supporting_signals: ['Where it lives: APX', 'Work: x', 'Source: oracle reuse entry 1'] }),
+      ['Where it lives: APX', 'Work: x']);
+    assert.deepEqual(reuse.evidenceOf({ supporting_signals: null }), []);
+  });
+
+  test('the effort words are the ones the API side uses', () => {
+    const rules = readFileSync(new URL('../../reuse/match.py', import.meta.url), 'utf8');
+    const line = rules.match(/EFFORT_WORDS = (\{.*\})/)[1];
+    assert.deepEqual(reuse.EFFORT_WORDS, JSON.parse(line));
+  });
 });
