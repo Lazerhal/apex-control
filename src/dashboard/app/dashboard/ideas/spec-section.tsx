@@ -80,7 +80,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       },
       (e: unknown) => {
         console.error(e);
-        if (newest) setFailed(true);
+        if (newest && changes.current === before) setFailed(true);
       },
     );
     return () => { newest = false; };

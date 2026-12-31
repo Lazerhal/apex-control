@@ -318,7 +318,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(system, user, task_type="idea.spec", sensitive=True, whole=True)
-        spec = storable(answer or "")
+        spec = idea_spec.unwrapped(storable(answer or ""))
         problem = (None if looks_like_spec(spec) and spec != before else
                    "the model gave an empty answer" if not spec else
                    "the model changed nothing" if spec == before else

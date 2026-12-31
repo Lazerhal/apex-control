@@ -8,10 +8,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules, approvals, idea_build, idea_spec
-from src.api.idea_spec_schemas import (IdeaSpec, SpecApprove, SpecChange, SpecRedraft, SpecRequest,
-                                       SpecVersion, SpecVersionText)
+from src.api.idea_spec_schemas import (IdeaSpec, SpecApprove, SpecChange, SpecRedraft,
+                                       SpecRedraftFiled, SpecRequest, SpecVersion, SpecVersionText)
 from src.api.routers.approvals import owner
-from src.api.schemas import IdeaBuildFiled
 from src.auth import get_current_user_or_bot
 from src.db.models import Idea
 from src.db.session import get_db
@@ -118,7 +117,7 @@ async def approve_spec(idea_id: uuid.UUID, data: SpecApprove, who: str = Depends
     return view
 
 
-@router.post("/redraft", response_model=IdeaBuildFiled, status_code=status.HTTP_201_CREATED)
+@router.post("/redraft", response_model=SpecRedraftFiled, status_code=status.HTTP_201_CREATED)
 async def redraft_spec(idea_id: uuid.UUID, data: SpecRedraft, who: str = Depends(hunter),
                        db: AsyncSession = Depends(get_db)):
     """Asks for another draft (idea.to_spec, at its level): with a comment the spec there is with that
@@ -129,5 +128,5 @@ async def redraft_spec(idea_id: uuid.UUID, data: SpecRedraft, who: str = Depends
                                                base=data.base)
     except (idea_build.BuildRefused, approvals.Refused) as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
-    return IdeaBuildFiled(key=approval_rules.key(req.number), level=req.level, status=req.status,
-                          idea_ref=idea_build.ref(idea_id))
+    return SpecRedraftFiled(key=approval_rules.key(req.number), level=req.level, status=req.status,
+                            idea_ref=idea_build.ref(idea_id), base=req.proposed_action["base"])

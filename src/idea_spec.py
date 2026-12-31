@@ -61,6 +61,8 @@ class SpecRefused(Exception):
 
 def _heading(line: str) -> str | None:
     """The section a line is the heading of, if it is one of SECTIONS."""
+    if re.match(r" {4}| {0,3}\t", line):
+        return None  # an indented code block
     line = line.strip()
     name = line.lstrip("#")
     if name == line or not name[:1].isspace():
@@ -71,15 +73,27 @@ def _heading(line: str) -> str | None:
 
 def sections(text: str) -> dict[str, str]:
     """What stands under each of SECTIONS that the text has. Any other heading is part of the
-    section it stands in."""
+    section it stands in, and so is one in an example (a code block)."""
     found: dict[str, list[str]] = {}
-    here = None
+    here = fence = None
     for line in text.splitlines():
-        if (name := _heading(line)) is not None:
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{re.escape(fence)}{re.escape(fence[0])}*\s*", line):
+                fence = None
+        elif opened := re.match(r" {0,3}(`{3,}|~{3,})", line):
+            fence = opened[1]
+        elif (name := _heading(line)) is not None:
             here = found.setdefault(name, [])
-        elif here is not None:
+            continue
+        if here is not None:
             here.append(line)
     return {name: "\n".join(lines).strip() for name, lines in found.items()}
+
+
+def unwrapped(text: str) -> str:
+    """The text without a code fence around all of it, which local models like to add."""
+    whole = re.fullmatch(r"(`{3,}|~{3,})(?:markdown|md)?[ \t]*\n(.*)\n\1[ \t]*", text.strip(), re.DOTALL)
+    return whole[2].strip() if whole else text
 
 
 def looks_like_spec(text: str) -> bool:

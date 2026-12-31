@@ -83,6 +83,7 @@ export function specFormError(text: string): string | null {
 
 // The message for a change that failed, from the API's status code (null: it never got an answer)
 export function specError(status: number | null, detail: string | null = null): string {
+  if (status === null) return 'No answer came back, so it may have worked. Refresh to see before you try again.';
   if (status === 403) return 'Only you can change or approve a spec, and this login isn’t the owner’s.';
   if (status === 409 && detail) return detail;
   if (status === 404) return 'It is gone. Refresh the page.';

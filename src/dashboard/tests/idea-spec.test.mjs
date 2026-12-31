@@ -68,6 +68,8 @@ describe('an edited spec', () => {
   test('that is refused says why', () => {
     assert.equal(lib.specError(409, 'abc123: version 1 isn’t the newest'), 'abc123: version 1 isn’t the newest');
     assert.match(lib.specError(403), /Only you/);
-    assert.match(lib.specError(null), /Try again/);
+    assert.match(lib.specError(500), /Try again/);
+    // It may have been stored all the same
+    assert.match(lib.specError(null), /^No answer came back, so it may have worked\. Refresh/);
   });
 });

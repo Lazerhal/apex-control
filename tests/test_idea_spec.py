@@ -77,6 +77,24 @@ def test_other_headings_belong_to_the_section_they_stand_in():
     assert idea_spec.sections(text)["Technical approach"] == "### Data\n- a table\n#hashtag"
 
 
+@pytest.mark.parametrize("block", ["```sh\n# Problem\nmake it\n```", "~~~~\n## Open questions\n~~~\n~~~~",
+                                   "    # Problem\n    make it", "```\n## Problem\n``` \n"])
+def test_a_heading_in_an_example_is_no_section(block):
+    text = SPEC.replace("- One page", f"{block}\n- One page")
+    found = idea_spec.sections(text)
+    assert found["Technical approach"].endswith("- One page") and found["Problem"] == "It is hard."
+    # Nor does one stand in for the section itself
+    assert idea_spec.missing(text.replace("## Problem\nIt is hard.\n", "")) == ["Problem"]
+
+
+async def test_a_draft_in_a_code_fence_is_kept_without_it(client, idea, db, told):
+    key = (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"]
+    await ok(client, key)
+    await idea_build.draft_specs(sessions(), FakeModel(answer=f"```markdown\n{SPEC}\n```"))
+    assert await db.fetchval("select structured_description from ideas") == SPEC
+    assert idea_spec.unwrapped("```\na\n```\nb\n") == "```\na\n```\nb\n"
+
+
 async def test_a_draft_with_an_empty_section_is_tried_again_then_kept_and_named(
         client, idea, db, told):
     key = (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"]
@@ -397,7 +415,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert reply.startswith(f"Build spec for Quote tracker ({r}), version 1\n") and SPEC in reply
     assert f"/build {r} approve 1" in reply and f"/build {r} redo <what>" in reply
     reply = await send(bot, f"/build {r} redo Only quotes.\nNo invoices.")
-    assert " filed (L2): the spec for Quote tracker again, with this changed: Only quotes." in reply
+    assert " filed (L2): the spec for Quote tracker again, version 1 with this changed: Only quotes." in reply
     key = reply.split()[0]
     asked = await db.fetchval("select proposed_action->>'comment' from approval_requests "
                               "order by number desc limit 1")
