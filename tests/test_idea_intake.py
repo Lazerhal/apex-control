@@ -332,6 +332,16 @@ async def test_a_first_word_that_only_looks_like_a_ref_is_an_idea(asking, client
     assert len((await client.get("/api/ideas")).json()) == 1
 
 
+async def test_an_ordinary_word_that_is_also_a_ref(asking, client, db):
+    await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                     "('facade00-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    await command(asking, "/idea facade painting quotes")
+    ideas = {i["title"]: i for i in (await client.get("/api/ideas")).json()}
+    assert ideas["facade painting quotes"]["raw_description"] == "facade painting quotes"
+    # With a word that goes after a ref, it is that idea
+    assert "Kept for Other." in await command(asking, "/idea facade money a fee")
+
+
 async def test_a_title_of_its_own_and_one_that_is_too_long(asking, client):
     await command(asking, "/idea New tool | A calculator for X")
     await command(asking, "/idea " + "word " * 40 + "| and more")
@@ -422,17 +432,27 @@ async def test_what_telegram_did_not_take_is_sent_later(asking):
     assert await asking.look() == []
 
 
-async def test_a_question_that_may_have_arrived_is_sent_once_more_at_most(asking):
+async def test_a_question_that_may_have_arrived_is_sent_again_ever_more_seldom(asking, monkeypatch):
+    now, tries = [1000.0], []
+    monkeypatch.setattr(asking.bot, "_monotonic", lambda: now[0])
     await command(asking, f"/idea {IDEA}")
-    tries = []
+    real = asking.telegram.send_message
 
     async def lost(chat_id, text, **options):
-        tries.append(text)
+        tries.append(now[0] - 1000)
         raise TimedOut()  # it may be in the chat, only the answer never came
     asking.telegram.send_message = lost
-    await asking.look()
-    await asking.look()
-    assert len(tries) == 2 and tries[0] == tries[1]
+    for _ in range(3 * 240):  # three hours of looks
+        await asking.bot.intake_once(asking.telegram, asking.watch)
+        if asking.watch.reading:
+            await asking.watch.reading
+        now[0] += asking.bot.INTAKE_POLL_SECONDS
+    assert tries == [15, 75, 675, 4275, 7875]
+    # It counts as sent only once Telegram has taken it
+    asking.telegram.send_message = real
+    now[0] += 3600
+    assert "Question 1 of 4" in (await asking.look())[0]
+    assert await asking.look() == []
 
 
 async def test_a_question_the_api_could_not_record_is_not_sent_twice(asking, monkeypatch):

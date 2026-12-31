@@ -385,16 +385,19 @@ async def new_idea(title: str, description: str) -> str:
 
 async def known_idea(update: Update, text: str) -> str | None:
     """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
-    "facade" reads as a ref too: it is one only if an idea has it. With a digit in it, and a word
-    after it that goes with a ref, it is a mistyped ref rather than an idea."""
+    "facade" reads as a ref too: it is one only if an idea has it and the next word goes with a ref.
+    With a digit in it, it is no word: then a slip is said to be one, and never logged as an idea."""
     words = text.split(maxsplit=2)
     if not words or not intake.REF.fullmatch(words[0].lower()):
         return None
     action = words[1].lower().rstrip(":,") if len(words) > 1 else None
+    is_word = not any(map(str.isdigit, words[0]))
+    if is_word and action not in (None, intake.ASK, intake.STOP, *intake.WORDS):
+        return None
     try:
         idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[0], "idea")
     except NoSuchRef:
-        if action is None or intake.names_an_idea(text) and any(map(str.isdigit, words[0])):
+        if action is None or intake.names_an_idea(text) and not is_word:
             raise
         return None
     ref, path = short_ref(idea["id"]), f"/api/ideas/{idea['id']}/intake"
@@ -440,6 +443,9 @@ INTAKE_POLL_SECONDS = 15
 INTAKE_READ_TIMEOUT = 270
 INTAKE_READ_AGAIN_SECONDS = 60  # after a read the API gave no answer for
 INTAKE_HINT_SECONDS = 15 * 60
+# After a send whose answer was lost, the wait before the next one: it may have arrived, so it is
+# repeated seldom, but a question that never came would leave the idea waiting for good
+INTAKE_SEND_AGAIN_SECONDS = (60, 600, 3600)
 # When Austin last asked about an idea, while nothing he sent since answered it or got the hint
 asked_about_idea: tuple[float, str] | None = None
 
@@ -501,8 +507,8 @@ class IntakeWatch:
         # Sent, but the API did not record it yet: never sent again by this process
         # (the idea's id, "number" or "round", which one)
         self.unrecorded: set[tuple[str, str, int]] = set()
-        # A send whose answer was lost, so that it may have arrived: sent once more at most
-        self.unconfirmed: set[tuple[str, str, int]] = set()
+        # Sends whose answer was lost: how many, and no other until then (_monotonic)
+        self.unconfirmed: dict[tuple[str, str, int], tuple[int, float]] = {}
         # What Telegram won't take, whatever it is about them: /idea <ref> still shows it
         self.refused: set[tuple[str, str, int]] = set()
 
@@ -522,7 +528,8 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
         asks = item["what"] == "question"
         key = ((item["idea_id"], "number", item["intake"]["question"]["number"]) if asks
                else (item["idea_id"], "round", item["round"]))
-        if key in watch.unrecorded or key in watch.refused:
+        lost, not_before = watch.unconfirmed.get(key, (0, 0))
+        if key in watch.unrecorded or key in watch.refused or lost and _monotonic() < not_before:
             continue
         text = intake.question_text(item) if asks else intake.summary_text(item)
         try:
@@ -534,12 +541,11 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
             continue
         except TelegramError as e:  # not reachable: tried again on the next look
             logger.warning("Idea %s: %s not sent (%s)", item["ref"], item["what"], type(e).__name__)
-            if not sending.may_have_arrived(e):
-                return
-            if key not in watch.unconfirmed:
-                watch.unconfirmed.add(key)
-                return
-        watch.unconfirmed.discard(key)
+            if sending.may_have_arrived(e):
+                waits = INTAKE_SEND_AGAIN_SECONDS
+                watch.unconfirmed[key] = (lost + 1, _monotonic() + waits[min(lost, len(waits) - 1)])
+            return
+        watch.unconfirmed.pop(key, None)
         watch.unrecorded.add(key)
         if asks:
             asked_about_idea = (_monotonic(), item["title"])
