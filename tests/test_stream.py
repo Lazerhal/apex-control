@@ -1,6 +1,8 @@
 """GET /api/events/stream against a real server and the real trigger."""
 import asyncio
+import gc
 import json
+import logging
 import os
 import socket
 import sys
@@ -203,6 +205,28 @@ async def test_load_error_ends_stream(server, auth, db, events_unavailable, capl
     assert await no_listeners(db)
 
 
+async def test_a_load_timeout_leaves_no_dead_connection_in_the_pool(db, monkeypatch, caplog):
+    """One that stays in is thrown out at its next use, and a timeout just then lost its slot."""
+    from sqlalchemy import event
+    from src.db.session import engine
+    returned = []
+
+    def checkin(connection, record):
+        returned.append(connection)
+    monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.2)
+    event.listen(engine.sync_engine, "checkin", checkin)
+    try:
+        async with db.transaction():
+            await db.execute("lock table events in access exclusive mode")
+            with pytest.raises(TimeoutError):
+                await stream_module._load_event_json(str(uuid.uuid4()))
+        assert await wait_until(lambda: returned)
+    finally:
+        event.remove(engine.sync_engine, "checkin", checkin)
+    assert returned == [None]  # an empty slot, for a new connection
+    assert "Exception terminating connection" not in caplog.text
+
+
 async def test_load_timeout_ends_stream(server, auth, db, monkeypatch, caplog):
     monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.5)
     other = await asyncpg.connect(os.environ["DATABASE_URL"])
@@ -218,7 +242,7 @@ async def test_load_timeout_ends_stream(server, auth, db, monkeypatch, caplog):
     assert await no_listeners(db)
 
 
-async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch):
+async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch, caplog):
     from src.db.session import engine
     monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.2)
     for _ in range(35):  # more than pool_size + max_overflow
@@ -229,6 +253,100 @@ async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch):
     monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 5)
     assert await stream_module._load_event_json(str(uuid.uuid4())) is None
     assert await wait_until(lambda: engine.pool.checkedout() == 0)
+    # A close that is itself cut off loses a place in the pool now and then
+    assert "Exception terminating connection" not in caplog.text
+
+
+async def test_a_close_that_hangs_does_not_hold_the_stream(monkeypatch):
+    """As with a database that stopped answering: asyncpg's own close has no time limit."""
+    closing = asyncio.Event()
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def get(self, *_):
+            await asyncio.Event().wait()
+
+        async def __aexit__(self, *_):
+            closing.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(stream_module, "AsyncSessionLocal", Session)
+    monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(stream_module, "DB_CLOSE_SECONDS", 0.2)
+    queue = asyncio.Queue()
+    queue.put_nowait(str(uuid.uuid4()))
+    async with asyncio.timeout(5):
+        assert [m async for m in stream_module._sse_messages(queue)] == [": connected\n\n"]
+    assert closing.is_set()
+    assert await wait_until(lambda: not stream_module._loads)
+
+
+@pytest.mark.filterwarnings("ignore:The garbage collector is trying to clean up")
+async def test_a_connection_that_went_silent_does_not_keep_its_place(database, monkeypatch,
+                                                                     caplog):
+    """Its close never ends: asyncpg waits without a limit for an answer to its cancel request."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    # A log record that pytest keeps would hold on to the connection
+    caplog.set_level(logging.CRITICAL, "sqlalchemy.pool.impl.AsyncAdaptedQueuePool")
+    address, silent, writers = urlsplit(database), asyncio.Event(), []
+
+    async def forward(reader, writer):
+        while data := await reader.read(65536):
+            if silent.is_set():
+                return  # nothing more arrives, and nobody hears that it is over
+            writer.write(data)
+            await writer.drain()
+
+    async def proxy(reader, writer):
+        up_reader, up_writer = await asyncio.open_connection(address.hostname, address.port)
+        writers.extend((writer, up_writer))
+        await asyncio.gather(forward(reader, up_writer), forward(up_reader, writer),
+                             return_exceptions=True)
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    engine = create_async_engine(
+        address._replace(scheme="postgresql+asyncpg",
+                         netloc=f"{address.username}:{address.password}@127.0.0.1:{port}").geturl(),
+        pool_pre_ping=True)
+    monkeypatch.setattr(stream_module, "AsyncSessionLocal", async_sessionmaker(engine))
+    monkeypatch.setattr(stream_module, "DB_CLOSE_SECONDS", 0.3)
+    try:
+        assert await stream_module._load_event_json(str(uuid.uuid4())) is None
+        monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.3)
+        silent.set()
+        async with asyncio.timeout(5):
+            with pytest.raises(TimeoutError, match="did not close"):
+                await stream_module._load_event_json(str(uuid.uuid4()))
+        assert await wait_until(lambda: not stream_module._loads)
+
+        def given_back():
+            gc.collect()
+            return engine.pool.checkedout() == 0
+        assert await wait_until(given_back)
+    finally:
+        for writer in writers:
+            writer.transport.abort()
+        server.close()
+        await engine.dispose()
+
+
+async def test_a_slow_close_does_not_lose_an_event_already_read(monkeypatch):
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def get(self, *_):
+            return None
+
+        async def __aexit__(self, *_):
+            await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(stream_module, "AsyncSessionLocal", Session)
+    monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.1)
+    assert await stream_module._load_event_json(str(uuid.uuid4())) is None
 
 
 # ── Bounded queue ─────────────────────────────────────────────────
