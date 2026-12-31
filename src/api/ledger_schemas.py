@@ -281,4 +281,4 @@ class PurchasesResponse(BaseModel):
     total_usd: float
     count: int
     projects: list[PurchaseTotal]
-    items: list[PurchaseItem]  # the newest first, LISTED of them at most
+    items: list[PurchaseItem]  # the newest first, `most` of them at most

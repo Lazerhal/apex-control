@@ -6,6 +6,8 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { usd } from '@/lib/costs';
 import {
   NOTE_MAX,
+  ROWS,
+  ROWS_MAX,
   type Purchase,
   type PurchaseBody,
   type PurchaseForm,
@@ -54,6 +56,7 @@ function failure(what: string, e: unknown): string {
 export default function PurchasesSection({ projects, refresh }: { projects: string[]; refresh?: string }) {
   // Its own window, not the page's: a receipt can be older than 90 days, and must be found here to be removed
   const [span, setSpan] = useState(SPANS[1].days);
+  const [rows, setRows] = useState(ROWS);
   const [data, setData] = useState<Purchases | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [form, setForm] = useState<PurchaseForm | null>(null);
@@ -66,7 +69,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
-    return apiFetch(purchasesPath(span)).then(
+    return apiFetch(purchasesPath(span, rows)).then(
       (body: Purchases) => {
         if (id !== latestLoad.current) return;
         setData(body);
@@ -77,7 +80,7 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
         if (id === latestLoad.current) setLoadFailed(true);
       },
     );
-  }, [span]);
+  }, [span, rows]);
   useEffect(() => { load(); }, [load, refresh]);
   // The newest load, so the list after a change is for the days shown by then
   const latestLoadFn = useRef(load);
@@ -200,7 +203,8 @@ export default function PurchasesSection({ projects, refresh }: { projects: stri
           </table>
           {data.count > data.items.length && (
             <p style={{ margin: '8px 0 0', fontSize: '12px', color: 'var(--text-muted)' }}>
-              The newest {data.items.length} of {data.count}. The total counts them all.
+              The newest {data.items.length} of {data.count}. The total counts them all.{' '}
+              {rows < ROWS_MAX && <button style={button} onClick={() => setRows(data.items.length + ROWS)}>Show more</button>}
             </p>
           )}
         </div>

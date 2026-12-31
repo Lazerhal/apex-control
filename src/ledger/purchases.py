@@ -18,7 +18,8 @@ from src.config import get_settings
 from src.db.models import LedgerPurchase, Project
 from src.ledger.register import amount
 
-LISTED = 200  # rows a list shows; the totals count them all
+LISTED = 200       # rows a list shows unless more are asked for; the totals count them all
+MOST_LISTED = 5000
 
 
 def today() -> date:
@@ -36,9 +37,9 @@ class Purchases:
 
 
 async def recent(db: AsyncSession, days: int, project_id: uuid.UUID | None = None,
-                 shared: bool = False) -> Purchases:
+                 shared: bool = False, most: int = LISTED) -> Purchases:
     """What was bought in the last `days` days, today included: for one project, only what belongs
-    to none (shared), or everything."""
+    to none (shared), or everything. The rows are the newest `most`."""
     since = today() - timedelta(days=days - 1)
     wanted = [LedgerPurchase.bought_on >= since]
     if project_id is not None:
@@ -48,7 +49,7 @@ async def recent(db: AsyncSession, days: int, project_id: uuid.UUID | None = Non
     rows = (await db.execute(
         select(LedgerPurchase, Project).outerjoin(Project, Project.id == LedgerPurchase.project_id)
         .where(*wanted).order_by(LedgerPurchase.bought_on.desc(), LedgerPurchase.created_at.desc(),
-                                 LedgerPurchase.id).limit(LISTED))).all()
+                                 LedgerPurchase.id).limit(most))).all()
     sums = (await db.execute(
         select(LedgerPurchase.project_id, func.sum(LedgerPurchase.amount_usd), func.count())
         .where(*wanted).group_by(LedgerPurchase.project_id))).all()

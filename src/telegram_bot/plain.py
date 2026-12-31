@@ -229,7 +229,7 @@ _NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 
 REQUEST_WORDS = re.compile(
     r"^(?:add|create|make|put|log|save|write|take|jot|record|note|task|idea|new|remind|switch|"
     r"change|set|turn|shut|restart|reboot|power|pause|resume|research|look\s+up|search|scout|"
-    r"forge|build)\b",
+    r"forge|build|book|bought|i\s+bought)\b",
     re.IGNORECASE)
 
 

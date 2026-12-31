@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.ledger import purchases
 from tests.test_austin_plain import austin, say  # noqa: F401
@@ -108,12 +109,33 @@ async def test_what_a_removed_project_bought_stays(client, ggd):
     assert found["count"] == 1 and found["items"][0]["project"]["name"] == "GearGame Daily"
 
 
-async def test_a_long_list_is_cut_but_counted_whole(client, ggd, monkeypatch):
-    monkeypatch.setattr(purchases, "LISTED", 2)
+async def test_a_long_list_is_cut_but_counted_whole(client, ggd):
     for amount in ("1", "2", "3"):
         await client.post(PATH, json=body(amount_usd=amount, tax_usd=None))
-    found = await booked(client)
+    found = (await client.get(PATH, params={"most": 2})).json()
     assert (len(found["items"]), found["count"], found["total_usd"]) == (2, 3, 6.0)
+    # The older ones can be asked for too
+    found = (await client.get(PATH, params={"most": purchases.MOST_LISTED})).json()
+    assert len(found["items"]) == 3
+    for most in (0, purchases.MOST_LISTED + 1):
+        assert (await client.get(PATH, params={"most": most})).status_code == 422
+
+
+async def test_the_list_and_its_totals_are_of_one_moment(client, ggd, monkeypatch):
+    """One booked while the list is being read is in both or in neither."""
+    await client.post(PATH, json=body(amount_usd="1", tax_usd=None))
+    execute, reads = AsyncSession.execute, []
+
+    async def slow(self, statement, *args, **kwargs):
+        found = await execute(self, statement, *args, **kwargs)
+        if "ledger_purchases" in str(statement) and str(statement).startswith("SELECT") and not reads:
+            reads.append(statement)
+            await client.post(PATH, json=body(amount_usd="2", tax_usd=None))
+        return found
+    monkeypatch.setattr(AsyncSession, "execute", slow)
+    found = (await client.get(PATH)).json()
+    assert reads and (len(found["items"]), found["count"], found["total_usd"]) == (1, 1, 1.0)
+    assert (await booked(client))["count"] == 2
 
 
 async def test_purchases_need_a_login(app):

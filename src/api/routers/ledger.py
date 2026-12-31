@@ -323,11 +323,14 @@ def _purchase(row: LedgerPurchase, project: Project | None) -> PurchaseItem:
 @router.get("/purchases", response_model=PurchasesResponse)
 async def list_purchases(days: int = Query(90, ge=1, le=36_600),
                          project: ProjectKeyRef | None = None, shared: bool = False,
+                         most: int = Query(purchases.LISTED, ge=1, le=purchases.MOST_LISTED),
                          db: AsyncSession = Depends(get_db)):
-    """What was bought once in the last `days` days, the newest first: for one project, only what
-    belongs to none (shared), or everything."""
+    """What was bought once in the last `days` days, the newest `most` first: for one project, only
+    what belongs to none (shared), or everything. The totals count them all."""
+    # One snapshot, as above: the list and its totals agree
+    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
     project_id = (await _project(db, project)).id if project else None
-    found = await purchases.recent(db, days, project_id, shared)
+    found = await purchases.recent(db, days, project_id, shared, most)
     return PurchasesResponse(
         days=days, since=found.since, total_usd=found.total_usd, count=found.count,
         projects=[PurchaseTotal(project=_ref(p) if p else None, total_usd=total, count=count)

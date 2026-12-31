@@ -60,8 +60,12 @@ export function spanWith(day: string, today: string, shown: number): number {
   return SPANS.find(s => s.days >= shown && back < s.days)?.days ?? shown;
 }
 
-export function purchasesPath(days: number): string {
-  return `/api/ledger/purchases?days=${days}`;
+// How many more rows "Show more" asks for: LISTED in src/ledger/purchases.py, up to its MOST_LISTED
+export const ROWS = 200;
+export const ROWS_MAX = 5000;
+
+export function purchasesPath(days: number, rows: number = ROWS): string {
+  return `/api/ledger/purchases?days=${days}&most=${Math.min(rows, ROWS_MAX)}`;
 }
 
 export function emptyPurchaseForm(today: string): PurchaseForm {

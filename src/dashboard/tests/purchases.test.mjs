@@ -1,8 +1,19 @@
+// Tests for lib/purchases.ts: the Costs page's "Bought once" form, time spans and texts.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import * as purchases from '../lib/purchases.ts';
+
+const modulePath = fileURLToPath(new URL('../lib/purchases.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const purchases = compiled.exports;
 
 const GGD = { id: 'p1', apex_id: 'CONT-001', key: 'GGD', name: 'GearGame Daily' };
 const usd = value => `$${value.toFixed(2)}`;
@@ -53,6 +64,14 @@ describe('how far back', () => {
     const router = readFileSync(fileURLToPath(new URL('../../api/routers/ledger.py', import.meta.url)), 'utf8');
     const most = Number(/list_purchases\(days: int = Query\(90, ge=1, le=([\d_]+)\)/.exec(router)[1].replace('_', ''));
     assert.ok(purchases.SPANS.every(s => s.days <= most));
+  });
+
+  test('more rows can be asked for, up to what the API takes', () => {
+    assert.equal(purchases.purchasesPath(365), '/api/ledger/purchases?days=365&most=200');
+    assert.equal(purchases.purchasesPath(90, 5100), '/api/ledger/purchases?days=90&most=5000');
+    const python = readFileSync(fileURLToPath(new URL('../../ledger/purchases.py', import.meta.url)), 'utf8');
+    assert.equal(Number(/^LISTED = (\d+)/m.exec(python)[1]), purchases.ROWS);
+    assert.equal(Number(/^MOST_LISTED = (\d+)/m.exec(python)[1]), purchases.ROWS_MAX);
   });
 });
 
