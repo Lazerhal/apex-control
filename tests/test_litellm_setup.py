@@ -161,14 +161,18 @@ def test_key_is_made_once_with_limits(litellm, capsys):
 def test_hermes_gets_only_the_model_on_this_pc(litellm, monkeypatch, capsys):
     monkeypatch.setenv("LITELLM_HERMES_KEY", "sk-hermes")
     litellm.keys.KEYS = litellm.all_keys
-    litellm.answers = {"/key/update": 200}
+    litellm.answers = {"/key/update": 200, "/key/delete": 404}
     assert litellm.keys.main() == 0
     assert litellm.calls[1][2] == {
         "key": "sk-hermes", "key_alias": "hermes", "models": ["agent"],
         "allowed_routes": ["/v1/chat/completions", "/v1/models"],
         "max_budget": 1, "budget_duration": "30d"}
-    assert len(litellm.calls) == 2
+    # A key it had before is taken away
+    assert [c[::2] for c in litellm.calls[2:]] == [("/key/delete", {"key_aliases": ["claude"]})]
     assert capsys.readouterr().out == "apex: ready\nhermes: ready\nclaude: not set up\n"
+    litellm.answers["/key/delete"] = 500
+    assert litellm.keys.main() == 1
+    assert "the old key could not be removed (500)" in capsys.readouterr().out
 
 
 def test_the_paid_model_has_a_key_and_a_lasting_budget_of_its_own(litellm, monkeypatch, capsys):

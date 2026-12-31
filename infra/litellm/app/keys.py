@@ -59,7 +59,12 @@ def main() -> int:
     failures, seen = 0, {os.environ.get("LITELLM_MASTER_KEY")}
     for key in KEYS:
         if key.get("optional") and not os.environ.get(key["env"]):
-            print(f"{key['key_alias']}: not set up")
+            # One that was there before is not to go on opening its model. 404: there was none
+            status = call("/key/delete", {"key_aliases": [key["key_alias"]]})
+            gone = status in (200, 404)
+            print(f"{key['key_alias']}: " + ("not set up" if gone else
+                                             f"not set up, but the old key could not be removed ({status})"))
+            failures += not gone
             continue
         value = os.environ[key["env"]]
         # Registered twice, a key would keep only the last one's limits

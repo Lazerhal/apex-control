@@ -880,6 +880,7 @@ async def test_a_fault_fails_the_job_once_a_night(router, settings, card, monkey
     monkeypatch.setattr(run, "_samples", broken)
     with pytest.raises(KeyError):
         await run.run_job()
+    assert "it failed (KeyError)" in run.last[1].stopped
     assert await run.run_job() == SKIPPED
 
 

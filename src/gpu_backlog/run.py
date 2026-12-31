@@ -298,8 +298,10 @@ async def run_round(settings=None, any_hour: bool = False) -> Round:
             await _claude(round_, _tonight, settings, now, may_start, sessions)
         except Yielded as e:
             round_.stopped = str(e)
-        except Exception:
+        except Exception as e:
             _tonight.broken = True
+            round_.stopped = f"it failed ({type(e).__name__}), and is left alone until the next night"
+            last = (now, round_)
             raise
     last = (now, round_)
     if round_.done or round_.notes:
