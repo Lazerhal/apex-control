@@ -651,6 +651,33 @@ async def test_words_taken_back_while_the_model_reads_are_not_his(client, app, d
     assert json.loads(await db.fetchval("select clarification_state from ideas"))["fresh"] is True
 
 
+async def test_an_answer_changed_during_the_last_reading_is_read_too(client, app, db):
+    from src.api.routers.idea_intake import get_reader
+    idea = await new(client, raw_description="An app for quotes")
+    path = f"/api/ideas/{idea['id']}/intake"
+    await client.post(f"{path}/field", json={"field": "problem", "value": "Late at machine shops"})
+    state = json.loads(await db.fetchval("select clarification_state from ideas"))
+    await db.execute("update ideas set clarification_state = $1",
+                     json.dumps({**state, "status": "to_finish"}))
+
+    class Slow(Reader):
+        async def complete(self, *args, **options):
+            if not self.calls:
+                await client.post(f"{path}/field",
+                                  json={"field": "problem", "value": "Late at bakeries"})
+            return await super().complete(*args, **options)
+    model = Slow(*(answer(audience=("", guess, "")) for guess in ("shop owners", "bakers")))
+    app.dependency_overrides[get_reader] = lambda: model
+    try:
+        assert (await client.post(f"{path}/read")).json()["status"] == "to_finish"
+        assert [what for what, _ in await due(client)] == ["read"]
+        body = (await client.post(f"{path}/read")).json()
+    finally:
+        app.dependency_overrides.pop(get_reader)
+    assert (body["status"], body["fields"][1]["value"]) == ("done", "bakers")
+    assert [what for what, _ in await due(client)] == ["summary"]
+
+
 async def test_what_others_keep_in_the_state_stays(client, app, db):
     """The versions of an idea's spec are there too, also for an idea from before intake."""
     from src.api.routers.idea_intake import get_reader

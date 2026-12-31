@@ -227,11 +227,12 @@ def apply_reading(state: dict, reading: "Reading | None", changed: bool = False)
     first = state["status"] == TO_READ
     state["read"] = state["read"] or reading is not None
     # Without a model nothing was guessed yet: it is tried once more at the end
-    state["fresh"] = first and (reading is None or changed)
+    state["fresh"] = changed or first and reading is None
     if first and _ask_about(state, reading.questions if reading else {}):
         state["status"] = ASKING
-    else:
+    elif first or not changed or all(said(state, f.name) for f in FIELDS):
         _done(state)
+    # else still to finish: its guesses come from words he has replaced, so it reads once more
 
 
 def stop(state: dict) -> None:
