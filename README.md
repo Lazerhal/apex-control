@@ -112,12 +112,33 @@ xAI's side.
 ## Reuse registry and the Reuse page
 
 `reusable_assets` is the shared component and reuse registry: code, components, prompts,
-templates, workflows, configs and docs one project has and others can use. The Reuse page keeps
-it by hand for now (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
+templates, workflows, configs and docs one project has and others can use. The Reuse page shows and
+edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
 project's repo links to that file on GitHub. Beside the registry the page shows Oracle's open
-findings of type `reuse-suggestion`. Oracle's registry work (Stage 5) seeds and checks the
-registry and writes those suggestions; until then the page starts empty.
+findings of type `reuse-suggestion`; nothing writes those yet (the cross-project suggestion engine
+will).
+
+The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
+
+- **Seeds** the registry with the ten patterns most projects end up needing (`patterns.py`): sign-in,
+  billing, analytics, Telegram handlers, markdown validators, prompts, deploy files, affiliate links,
+  interface components and logging. Each comes in once. After that it is yours: an entry you change
+  stays changed, and one you delete stays deleted.
+- **Finds** which projects have each pattern, and where, by file names and common libraries. "Found
+  in" on the page means that a project has its own version; "used by" is what you filled in.
+- **Checks** that the path of every entry is still on its project's main branch. It sets "last
+  checked" to today, or the page says "not in this PC's copy of the main branch" (`git fetch` in the
+  checkout if it is on GitHub). Changing where an entry points clears its "last checked".
+
+It reads each project's main branch in its checkout on this PC (`local_path`), as last fetched: not
+the working folder, never an `.env`. A project without a checkout is named at the top of the page.
+Only paths are kept, in the database (`projects.metadata`), so nothing of a private repo comes into
+this one. To see it without waiting for the job:
+
+    .venv/bin/python -m src.reuse          # every project, saves nothing
+    .venv/bin/python -m src.reuse GGD      # one
+    .venv/bin/python -m src.reuse --save   # what the job does, now
 
 ## Reports page
 

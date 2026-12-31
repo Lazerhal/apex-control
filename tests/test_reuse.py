@@ -22,7 +22,8 @@ async def add(client, **body):
 
 
 async def test_empty(client):
-    assert (await client.get("/api/reuse")).json() == {"assets": [], "suggestions": []}
+    assert (await client.get("/api/reuse")).json() == {
+        "assets": [], "checks": [], "suggestions": []}
 
 
 async def test_add_list_and_resolve_projects(client, db):
