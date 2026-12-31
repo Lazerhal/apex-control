@@ -12,8 +12,8 @@ for another draft, with a comment on what should change. That is a new idea.to_s
 type's level (L2), and the version it starts from stays among the earlier ones. It ends when he changes
 or approves the spec himself meanwhile: his own word wins.
 
-The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
-Stage 6 of the master plan and start from idea_spec.approved(); /build says so for an approved spec.
+The step after it (spec -> scaffolded repo, idea.scaffold, L3) is in src/scaffold.py and starts from
+idea_spec.approved().
 
 While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume. While
 the GPU is held (/gpu gaming or using) they wait too, and that round stops. A request the model

@@ -115,10 +115,13 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
                           user: dict = Depends(get_current_user_or_bot)):
     # An idea's spec request is filed only by /build (POST /api/ideas/{id}/build), which lets
     # only Hunter's own request through at once; the idea-specs job acts on every approved one
+    # A repo's is filed by /build too (POST /api/ideas/{id}/repo): the job makes what its text says
     from src.idea_build import KIND as IDEA_SPEC
-    if data.type == IDEA_SPEC or data.type.startswith(IDEA_SPEC + "."):
-        raise HTTPException(status_code=422, detail=f"{IDEA_SPEC} is filed with /build "
-                                                    "(POST /api/ideas/{id}/build)")
+    from src.scaffold import KIND as IDEA_REPO
+    for kind, path in ((IDEA_SPEC, "build"), (IDEA_REPO, "repo")):
+        if data.type == kind or data.type.startswith(kind + "."):
+            raise HTTPException(status_code=422, detail=f"{kind} is filed with /build "
+                                                        f"(POST /api/ideas/{{id}}/{path})")
     # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
     # file one that way; anyone else's waits for an OK
     automatic = user.get("type") == "bot"

@@ -1812,12 +1812,14 @@ BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
                "/build <ref> approve <version> — the spec is good to build from\n"
                "/build <ref> redo <what to change> — another draft with that changed; without a "
                "change, a new one from the idea as it is now\n"
-               "/build <ref> v1 — an earlier version")
+               "/build <ref> v1 — an earlier version\n"
+               "/build <ref> repo — a repo and project from the approved spec (you approve it first). "
+               "To choose: /build <ref> repo key=ABC name=My tool type=saas folder=my-tool\n"
+               "/build <ref> repo github — put that repo on GitHub, private (you approve it first)")
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
-SCAFFOLD_LATER = ("Scaffolding a repo from the spec (L3, with a confirm code) comes with the idea "
-                  "pipeline in Stage 6.")
+REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=\s*", re.IGNORECASE)
 
 
 def short_ref(item_id: str) -> str:
@@ -1986,6 +1988,10 @@ def idea_list(ideas: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def repo_next(ref: str) -> str:
+    return f"Its repo and project: /build {ref} repo shows what would be made, and asks for your OK."
+
+
 def spec_text(idea: dict, spec: dict) -> str:
     """An idea's spec with where it stands and what Hunter can do with it."""
     now, ref = spec["now"], spec["idea_ref"]
@@ -1998,7 +2004,7 @@ def spec_text(idea: dict, spec: dict) -> str:
         lines.append(f"Nothing under: {', '.join(spec['missing'])}. Fill that in on the Ideas page, "
                      "or ask for another draft.")
     if spec["state"] == "approved":
-        lines.append(f"You approved this version. {SCAFFOLD_LATER}")
+        lines.append(f"You approved this version. {repo_next(ref)}")
     elif not spec["missing"]:
         lines.append(f"Good to build from? /build {ref} approve {now['number']}")
     if req := spec["request"]:
@@ -2028,8 +2034,58 @@ def filed_text(filed: dict, what: str, ref: str) -> str:
             "the local model on this PC then drafts it, and I tell you when it's ready.")
 
 
+def repo_options(rest: str) -> dict:
+    """key=ABC name=My tool: a value goes on until the next of the four words."""
+    parts = REPO_OPTION.split(rest)
+    names = [name.lower() for name in parts[1::2]]
+    if parts[0].strip() or len(names) != len(set(names)):
+        raise ApiProblem(BUILD_USAGE)
+    return dict(zip(names, (value.strip() for value in parts[2::2])))
+
+
+def made_text(idea: dict, repo: dict) -> str:
+    """Where an idea that became a project stands."""
+    project, ref = repo["project"], repo["idea_ref"]
+    if project is None:
+        return f"{one_line(idea['title'])} ({ref}) became a project that is deleted now."
+    lines = [f"{one_line(idea['title'])} ({ref}) is a project: {project['key']}, {one_line(project['name'])}"]
+    if project["local_path"]:
+        lines.append(f"Folder: {project['local_path']}")
+    if project["github_repo"]:
+        lines.append(f"GitHub: {project['github_repo']}")
+    elif req := repo["request"]:
+        lines.append(f"GitHub: {req['key']} " + ("starts within a minute" if req["approved"]
+                                               else f"waits for your OK, /approve {req['key']}"))
+    else:
+        lines.append(f"GitHub: not there. /build {ref} repo github asks to put it there, private")
+    return "\n".join(lines)
+
+
+def repo_filed(filed: dict, description: str) -> str:
+    """What the request would make, and how to say yes."""
+    key = filed["key"]
+    if filed["level"] == "L1":
+        return (f"{key} filed, but idea.scaffold is at L1 (suggest only) after a failure or a correction, so "
+                "APEX won't do it. /promote idea.scaffold moves it back to L3; then ask again.")
+    return (f"{description}\n\n{key} filed ({filed['level']}). Approve it with /approve {key}, then "
+            f"/confirm {key} <code> within 60 seconds. It is done a minute later, and I tell you.")
+
+
+async def repo_step(idea: dict, rest: str) -> str:
+    """/build <ref> repo: files the request for the repo and project, or for GitHub, and shows it."""
+    path = f"/api/ideas/{idea['id']}/repo"
+    if rest.lower() == "github":
+        filed = await api_json("POST", f"{path}/github", "ask for GitHub", owner=True)
+    else:
+        filed = await api_json("POST", path, "ask for the repo", owner=True, json=repo_options(rest))
+    if filed["level"] == "L1":
+        return repo_filed(filed, "")
+    req = await api_json("GET", f"/api/approvals/{filed['key']}", "fetch the request")
+    return repo_filed(filed, req["description"])
+
+
 async def spec_step(idea: dict, step: str, rest: str) -> str:
-    """/build <ref> approve, redo or v<number>: the answer for Hunter."""
+    """/build <ref> approve, redo, repo or v<number>: the answer for Hunter."""
     path, ref = f"/api/ideas/{idea['id']}/spec", short_ref(idea["id"])
     if re.fullmatch(r"v\d{1,6}", step) and not rest:
         old = await api_json("GET", f"{path}/versions/{int(step[1:])}", "fetch that version")
@@ -2047,7 +2103,9 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
                               check_first=f" /build {ref} shows whether it is approved.",
                               json={"version": int(rest.lstrip("v"))})
         return (f"Approved: version {spec['now']['number']} of the spec for "
-                f"{one_line(idea['title'])}.\n{SCAFFOLD_LATER}")
+                f"{one_line(idea['title'])}.\n{repo_next(ref)}")
+    if step == "repo":
+        return await repo_step(idea, rest)
     if step == "redo":
         filed = await api_json("POST", f"{path}/redraft", "ask for another draft", owner=True,
                                json={"comment": rest or None})
@@ -2060,8 +2118,9 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
 
 @owner_only
 async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The idea pipeline's first step: a build spec (idea.to_spec, L2) and Hunter's approval of it,
-    see src/idea_build.py and src/idea_spec.py."""
+    """The idea pipeline from an idea to a repo: a build spec (idea.to_spec, L2) and Hunter's approval of
+    it, see src/idea_build.py and src/idea_spec.py, then its repo and project (idea.scaffold, L3), see
+    src/scaffold.py."""
     message = update.effective_message
     # What to change keeps its line breaks
     words = (message.text or "").split(None, 3)
@@ -2076,6 +2135,9 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 spec = await api_json("GET", f"/api/ideas/{idea['id']}/spec", "fetch the spec")
             if spec and spec["now"]:
                 reply = spec_text(idea, spec)
+            elif idea["status"] == "promoted" and len(words) == 2:
+                reply = made_text(idea, await api_json("GET", f"/api/ideas/{idea['id']}/repo",
+                                                       "fetch its repo"))
             elif is_edit(update):
                 reply = NOT_ADDED_AGAIN
             elif len(words) > 2:
