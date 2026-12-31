@@ -130,6 +130,8 @@ def lane(fakes, settings, repo, monkeypatch, tmp_path):  # noqa: F811
             {"events": events, "write": WRITE if write is None else write, **more}))
 
     def allowance(*percents, **more):
+        if more.get("writes_slowly"):  # as long as the real one: a busy test runner can be slow
+            monkeypatch.setattr(grok, "RENEW_SECONDS", 45)
         (fakes.bin / "allowance_plan.json").write_text(json.dumps(
             {"answers": [one if isinstance(one, dict) else billing(one) for one in percents], **more}))
 
