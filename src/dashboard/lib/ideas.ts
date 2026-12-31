@@ -12,6 +12,7 @@ export type IntakeField = {
 export type IdeaIntake = {
   status: 'to_read' | 'asking' | 'to_finish' | 'done';
   stopped: boolean;
+  asked: boolean; // false when fields were only set by hand
   fields: IntakeField[];
   question: { number: number; total: number; text: string } | null;
 };
@@ -91,7 +92,9 @@ export function intakeState({ id, status, intake }: { id: string; status: string
   if (intake.status === 'to_finish') return 'All questions are answered; the last gaps are being filled in.';
   const open = intake.fields.filter(f => f.source !== 'said').length;
   if (open === 0) return 'You have said something about every part.';
-  return `${intake.stopped ? 'You stopped the questions.' : 'The questions are over.'} Send Austin /idea ${id.replaceAll('-', '').slice(0, 6)} ask to go on.`;
+  const ask = `Send Austin /idea ${id.replaceAll('-', '').slice(0, 6)} ask`;
+  if (intake.stopped) return `You stopped the questions. ${ask} to go on.`;
+  return intake.asked ? `The questions are over. ${ask} to go on.` : `Austin never asked about this one. ${ask} to start.`;
 }
 
 // The message for a failed save, from the API's status code (null when the request never got an answer)

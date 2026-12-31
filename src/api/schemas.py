@@ -552,6 +552,7 @@ class IdeaIntake(BaseModel):
     """What is known of an idea, field by field (src/idea_intake.py)."""
     status: Literal["to_read", "asking", "to_finish", "done"]
     stopped: bool
+    asked: bool  # whether there were questions at all: not when fields were only set by hand
     fields: list[IntakeField]
     question: Optional[IntakeQuestion]
 
@@ -562,6 +563,7 @@ class IntakeDue(BaseModel):
     title: str
     intake: IdeaIntake
     round: Optional[int]  # of a summary
+    has_spec: bool  # the build spec was drafted already, so it knows nothing of what he says now
 
 class IntakeReplied(BaseModel):
     ref: str

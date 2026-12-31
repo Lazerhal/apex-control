@@ -107,12 +107,14 @@ def begin() -> dict:
             "read": False, "fresh": False, "fields": {}, "questions": []}
 
 
+def _is_intake(state) -> bool:
+    return isinstance(state, dict) and state.get("status") in (TO_READ, ASKING, TO_FINISH, DONE)
+
+
 def state_of(idea: Idea) -> dict | None:
     """The idea's intake as a copy that may be changed, or None if it never had one."""
     state = idea.clarification_state
-    if not isinstance(state, dict) or state.get("status") not in (TO_READ, ASKING, TO_FINISH, DONE):
-        return None
-    return {**begin(), **copy.deepcopy(state)}
+    return {**begin(), **copy.deepcopy(state)} if _is_intake(state) else None
 
 
 def said(state: dict, name: str) -> bool:
@@ -133,11 +135,11 @@ def open_question(state: dict) -> int | None:
 
 def view(state) -> dict | None:
     """The intake as the API shows it: every field in order, also those still empty."""
-    if isinstance(state, dict) and state.get("status"):
+    if _is_intake(state):
         state = {**begin(), **state}
         n = open_question(state)
         return {
-            "status": state["status"], "stopped": state["stopped"],
+            "status": state["status"], "stopped": state["stopped"], "asked": bool(asked(state)),
             "fields": [{"name": f.name, "word": f.word, "label": f.label,
                         **(state["fields"].get(f.name) or {"value": None, "source": None})}
                        for f in FIELDS],
@@ -204,10 +206,13 @@ def _say(state: dict, name: str, value: str) -> str | None:
         question["state"], question["answer"] = ANSWERED, None
     about[-1]["answer"] = value
     was = before["value"] if before and before["value"] != value else None
+    answers = [f["value"] for f in state["fields"].values()
+               if f["source"] == SAID and not f.get("quoted")]
     for field in state["fields"].values() if was else ():
-        # Words that were taken from the answer this one replaces are his no more
+        # Words that were taken from the answer this one replaces, and are in none of the others,
+        # are his no more
         if (field.get("quoted") == "answer" and found_in(field["value"], was)
-                and not found_in(field["value"], value)):
+                and not any(found_in(field["value"], text) for text in answers)):
             field["source"] = GUESS
             del field["quoted"]
     _advance(state)

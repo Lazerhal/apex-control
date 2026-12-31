@@ -12,7 +12,7 @@ from src import idea_build, idea_intake as intake
 from src.llm import GpuHeldError, ProviderError
 from src.telegram_bot import intake as texts
 from tests.test_approvals import told  # noqa: F401 (fixture)
-from tests.test_austin_plain import austin, context, message, say  # noqa: F401 (fixture)
+from tests.test_austin_plain import _ids, austin, context, message, say  # noqa: F401 (fixture)
 
 IDEA = ("A quote tracker. It reads the emails that ask for quotes, for small machine shops like "
         "ours.\nIt drafts the answer.")
@@ -59,7 +59,7 @@ class FakeTelegram:
         if self.error:
             raise self.error
         self.sent.append(text)
-        return SimpleNamespace(message_id=5000 + len(self.sent))
+        return SimpleNamespace(message_id=next(_ids))
 
 
 @pytest.fixture
@@ -254,6 +254,25 @@ async def test_a_question_to_hermes_gets_no_hint(asking):
     await command(asking, f"/idea {IDEA}")
     await asking.look()
     assert await say(asking, "What is 2+2?") == ["Hermes: What is 2+2?"]
+
+
+async def test_what_cannot_be_an_answer_gets_no_hint(asking, client):
+    early = next(_ids)
+    await command(asking, f"/idea {IDEA}")
+    question, = await asking.look()
+    # Sent before the question, and handled after it: Hermes was busy
+    assert await say(asking, "Tell me more", message_id=early) == ["Hermes: Tell me more"]
+    # A reply to something else
+    assert await reply(asking, "that one", "Hermes: anything") == ["Hermes: that one"]
+    # Another part of the idea set by hand: the question is still open
+    ref = (await the_idea(client))["id"][:6]
+    await command(asking, f"/idea {ref} limits No budget")
+    assert (await say(asking, "They come late"))[0].startswith("This goes to Hermes.")
+    # The questions are over
+    await reply(asking, "Lost quotes", question)
+    await asking.look()
+    await command(asking, f"/idea {ref} stop")
+    assert await say(asking, "Good morning") == ["Hermes: Good morning"]
 
 
 async def test_a_yes_after_an_answer_runs_nothing_asked_before_it(asking, db):
@@ -701,6 +720,37 @@ async def test_what_others_keep_in_the_state_stays(client, app, db):
         app.dependency_overrides.pop(get_reader)
 
 
+async def test_a_status_of_another_part_is_no_intake(client, db):
+    idea = await new(client, ask=False)
+    await db.execute("update ideas set clarification_state = $1", json.dumps({"status": "scored"}))
+    listed, = (await client.get("/api/ideas")).json()
+    assert listed["id"] == idea["id"] and listed["intake"] is None
+    assert await due(client) == []
+
+
+async def test_only_set_by_hand_was_never_asked_about(client):
+    idea = await new(client, ask=False)
+    path = f"/api/ideas/{idea['id']}/intake"
+    body = (await client.post(f"{path}/field", json={"field": "problem", "value": "late"})).json()
+    assert (body["intake"]["status"], body["intake"]["asked"]) == ("done", False)
+
+
+async def test_a_summary_says_when_the_spec_came_first(asking, client, db):
+    await command(asking, f"/idea {IDEA}")
+    question, = await asking.look()
+    late = "The build spec was drafted before the questions were over"
+    await db.execute("update ideas set status = 'spec_ready', structured_description = 'A spec'")
+    await reply(asking, "stop", question)
+    summary, = await asking.look()
+    assert late in summary
+    await db.execute("update ideas set status = 'new', structured_description = null")
+    await command(asking, f"/idea {(await the_idea(client))['id'][:6]} ask")
+    question, = await asking.look()
+    await reply(asking, "stop", question)
+    summary, = await asking.look()
+    assert late not in summary
+
+
 async def test_an_earlier_summary_says_nothing_about_the_next(client):
     idea = await new(client)
     path = f"/api/ideas/{idea['id']}/intake"
@@ -828,6 +878,29 @@ def test_every_field_said_leaves_nothing_to_ask():
     assert all(q["state"] == "answered" and q["answer"] == "x" for q in state["questions"])
     with pytest.raises(intake.IntakeRefused, match="every field"):
         intake.ask_again(state)
+
+
+def test_words_that_another_answer_has_too_stay_his():
+    state = {**intake.begin(), "status": "asking"}
+    for name, value in (("problem", "Quotes for machine shops are late"),
+                        ("reach", "Forums where machine shops talk")):
+        intake.set_field(state, name, value)
+    state["fields"]["audience"] = {"value": "machine shops", "source": "said", "quoted": "answer"}
+    intake.set_field(state, "problem", "Quotes are late")
+    assert state["fields"]["audience"]["source"] == "said"
+    intake.set_field(state, "reach", "Forums")
+    assert state["fields"]["audience"] == {"value": "machine shops", "source": "guess"}
+
+
+@pytest.mark.parametrize("told, title", [
+    ("A tool for shop supplies, e.g. coolant. It saves time.", "A tool for shop supplies, e.g. coolant"),
+    ("Quotes for shops (i.e. small ones). More later.", "Quotes for shops (i.e. small ones)"),
+    ("Coolant, oil, etc. in one list! Nice.", "Coolant, oil, etc. in one list"),
+    ("Sell it in the U.S. first. Then abroad.", "Sell it in the U.S. first"),
+    ("A quote tracker. It drafts.", "A quote tracker"), ("A list for etc.", "A list for etc")])
+def test_an_abbreviation_does_not_end_the_title(told, title):  # noqa: F811
+    from src.telegram_bot import plain
+    assert plain.idea_title(told) == title
 
 
 def test_the_words_austin_takes_are_the_fields():

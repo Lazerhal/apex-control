@@ -87,7 +87,7 @@ describe('ideaPayload', () => {
 
 describe('intakeState', () => {
   const id = '3fa2-c1de';
-  const intake = (extra = {}) => ({ status: 'done', stopped: false, question: null, fields: [
+  const intake = (extra = {}) => ({ status: 'done', stopped: false, asked: true, question: null, fields: [
     { name: 'problem', label: 'Problem', value: 'late quotes', source: 'said' },
     { name: 'reach', label: 'How people find it', value: 'forums', source: 'guess' },
   ], ...extra });
@@ -100,6 +100,7 @@ describe('intakeState', () => {
   test('says how to go on while something is only guessed or empty', () => {
     assert.equal(ideas.intakeState({ id, status: 'new', intake: intake() }), 'The questions are over. Send Austin /idea 3fa2c1 ask to go on.');
     assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ stopped: true }) }), /^You stopped the questions\./);
+    assert.equal(ideas.intakeState({ id, status: 'new', intake: intake({ asked: false }) }), 'Austin never asked about this one. Send Austin /idea 3fa2c1 ask to start.');
     const said = intake().fields.map(f => ({ ...f, source: 'said' }));
     assert.match(ideas.intakeState({ id, status: 'new', intake: intake({ fields: said }) }), /every part/);
   });

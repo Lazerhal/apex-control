@@ -428,11 +428,16 @@ def _idea_text(rest: str) -> str:
     return f"{title.rstrip('.')} | {rest}"
 
 
+# What the full stop after it doesn't end a sentence for: e.g., i.e., U.S., etc., Mr.
+_ABBREVIATION = re.compile(r"(?:[a-z]\.)+[a-z]|etc|vs|approx|incl|mrs?|ms|dr|inc|ltd", re.IGNORECASE)
+
+
 def idea_title(text: str) -> str:
     """A title for an idea told in one go: its first sentence, cut to what a title takes."""
     line = _one_line(text)
-    first = re.match(r"(.{8,}?)[.!?]\s", line + " ")
-    title = (first.group(1) if first else line).replace("|", "/")
+    end = next((m.start() for m in re.finditer(r"[.!?]\s", line + " ") if m.start() >= 8
+                and not _ABBREVIATION.fullmatch(line[:m.start()].split()[-1].lstrip("(\"'“‘"))), None)
+    title = line[:end].replace("|", "/")
     if len(title) > IDEA_TITLE_CHARS:
         title = title[:IDEA_TITLE_CHARS].rsplit(" ", 1)[0] or title[:IDEA_TITLE_CHARS]
     return title.strip(" ,.:;-–—")

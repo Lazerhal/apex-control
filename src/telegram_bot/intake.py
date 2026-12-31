@@ -92,8 +92,10 @@ def fields_text(intake: dict, ref: str, asks: bool = True) -> str:
 def summary_text(item: dict) -> str:
     """Sent once the questions are over."""
     start = "No more questions" if item["intake"]["stopped"] else "That's all I need"
+    spec = ("The build spec was drafted before the questions were over, so it may miss your later "
+            "answers.\n\n" if item["has_spec"] else "")
     return (f"{start} about {_line(item['title'])} ({item['ref']}). It is saved.\n\n"
-            + fields_text(item["intake"], item["ref"]))
+            + spec + fields_text(item["intake"], item["ref"]))
 
 
 def idea_text(idea: dict, ref: str) -> str:

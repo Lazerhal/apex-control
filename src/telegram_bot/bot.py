@@ -4,6 +4,7 @@ import os
 import re
 import unicodedata
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
@@ -387,6 +388,7 @@ async def known_idea(update: Update, text: str) -> str | None:
     """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
     "facade" reads as a ref too: it is one only if an idea has it and the next word goes with a ref.
     With a digit in it, it is no word: then a slip is said to be one, and never logged as an idea."""
+    global asked_about_idea
     words = text.split(maxsplit=2)
     if not words or not intake.REF.fullmatch(words[0].lower()):
         return None
@@ -412,17 +414,20 @@ async def known_idea(update: Update, text: str) -> str | None:
         return NOT_ADDED_AGAIN
     title = one_line(idea["title"])
     if action == intake.ASK:
-        await api_json("POST", f"{path}/ask", "ask about the idea", check_first="")
+        now = await api_json("POST", f"{path}/ask", "ask about the idea", check_first="")
         reply = f"I go on with the questions about {title}."
     elif action == intake.STOP:
-        await api_json("POST", f"{path}/stop", "stop the questions", check_first="")
+        now = await api_json("POST", f"{path}/stop", "stop the questions", check_first="")
         reply = f"OK, no more questions about {title}."
     else:
         done = await api_json("POST", f"{path}/field", "keep that", check_first="",
                               json={"field": intake.WORDS[action], "value": words[2],
                                     "message": message_id_of(update.effective_message)})
-        label = next(f["label"] for f in done["intake"]["fields"] if f["word"] == action)
+        now = done["intake"]
+        label = next(f["label"] for f in now["fields"] if f["word"] == action)
         reply = f"Kept for {title}. {label}: {words[2]}" + was_text(done["was"])
+    if asked_about_idea and asked_about_idea.idea_id == idea["id"] and not now["question"]:
+        asked_about_idea = None  # its questions are over: what he says next is no lost answer
     intake_wake.set()
     return reply
 
@@ -446,8 +451,18 @@ INTAKE_HINT_SECONDS = 15 * 60
 # After a send whose answer was lost, the wait before the next one: it may have arrived, so it is
 # repeated seldom, but a question that never came would leave the idea waiting for good
 INTAKE_SEND_AGAIN_SECONDS = (60, 600, 3600)
-# When Austin last asked about an idea, while nothing he sent since answered it or got the hint
-asked_about_idea: tuple[float, str] | None = None
+
+
+@dataclass(frozen=True)
+class AskedAbout:
+    at: float  # _monotonic
+    idea_id: str
+    title: str
+    message: int | None  # the question's id in Telegram, where ids only go up
+
+
+# Austin's last question about an idea, while nothing he sent since answered it or got the hint
+asked_about_idea: AskedAbout | None = None
 
 
 async def intake_reply(message, text: str) -> bool:
@@ -491,10 +506,15 @@ async def intake_hint(message, text: str) -> None:
     global asked_about_idea
     if asked_about_idea is None or text.rstrip().endswith("?"):
         return
-    (asked_at, title), asked_about_idea = asked_about_idea, None
-    if _monotonic() - asked_at < INTAKE_HINT_SECONDS:
+    if getattr(message, "reply_to_message", None) is not None:
+        return  # a reply to something else, so he knows how
+    sent_in = message_id_of(message)
+    if None not in (sent_in, asked_about_idea.message) and sent_in < asked_about_idea.message:
+        return  # sent before the question, and waited for Hermes: no answer to it
+    asked, asked_about_idea = asked_about_idea, None
+    if _monotonic() - asked.at < INTAKE_HINT_SECONDS:
         await message.reply_text(
-            f"This goes to Hermes. If it was your answer about {one_line(title)}, reply to my "
+            f"This goes to Hermes. If it was your answer about {one_line(asked.title)}, reply to my "
             "question's message with it: only then do I keep it.")
 
 
@@ -534,7 +554,8 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
         text = intake.question_text(item) if asks else intake.summary_text(item)
         try:
             for piece in split_message(text):
-                await bot.send_message(chat_id=OWNER_ID, text=piece, disable_web_page_preview=True)
+                sent = await bot.send_message(chat_id=OWNER_ID, text=piece,
+                                              disable_web_page_preview=True)
         except BadRequest as e:
             logger.error("Idea %s: Telegram refused the %s (%s)", item["ref"], item["what"], e)
             watch.refused.add(key)
@@ -548,7 +569,8 @@ async def intake_once(bot, watch: IntakeWatch) -> None:
         watch.unconfirmed.pop(key, None)
         watch.unrecorded.add(key)
         if asks:
-            asked_about_idea = (_monotonic(), item["title"])
+            asked_about_idea = AskedAbout(_monotonic(), item["idea_id"], item["title"],
+                                          message_id_of(sent))
         await intake_sent(watch, key)
 
 

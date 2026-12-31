@@ -127,7 +127,8 @@ async def due(db: AsyncSession = Depends(get_db)):
             continue
         found.append(IntakeDue(what=what, idea_id=idea.id, ref=idea_build.ref(idea.id),
                                title=idea.title, intake=intake.view(state),
-                               round=state["round"] if what == "summary" else None))
+                               round=state["round"] if what == "summary" else None,
+                               has_spec=bool(idea.structured_description)))
     return found
 
 
