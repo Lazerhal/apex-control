@@ -299,6 +299,7 @@ async def test_an_l1_spec_request_does_not_block_the_idea(bot, idea, client, db,
                      "('idea.to_spec', 'L1', 0)")
     reply = await send(bot, f"/build {ref(idea['id'])}")
     assert "is at L1 (suggest only)" in reply and "/promote idea.to_spec" in reply
+    assert reply.endswith(f"\n/build {ref(idea['id'])}")  # to copy as it stands
     key = reply.split()[0]
     assert (await client.post(f"/api/approvals/{key}/approve")).status_code == 200
     model = FakeModel()

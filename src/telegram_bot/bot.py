@@ -2018,7 +2018,7 @@ def filed_text(filed: dict, what: str, ref: str) -> str:
     if filed["level"] == "L1":
         return (f"{filed['key']} filed, but idea.to_spec is at L1 (suggest only) "
                 "after a failure or a correction, so APEX won't draft the spec. "
-                f"/promote idea.to_spec moves it back to L2; then /build {ref} again.")
+                f"/promote idea.to_spec moves it back to L2; then ask once more:\n/build {ref}")
     if filed["status"] == "approved":
         return (f"{filed['key']} approved automatically ({filed['level']}): the local "
                 f"model works on it ({what}), and I tell you when it's ready.")
@@ -2043,10 +2043,11 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
             # Never a version he may not have seen
             raise ApiProblem(f"Which version? The newest is {spec['now']['number']}, /build {ref} shows "
                              f"it: /build {ref} approve {spec['now']['number']}")
-        spec = await api_json("POST", f"{path}/approve", "approve the spec", owner=True,
-                              check_first=f" /build {ref} shows whether it is approved.",
-                              json={"version": int(rest.lstrip("v"))})
-        return (f"Approved: version {spec['now']['number']} of the spec for "
+        number = int(rest.lstrip("v"))
+        await api_json("POST", f"{path}/approve", "approve the spec", owner=True,
+                       check_first=f" /build {ref} shows whether it is approved.",
+                       json={"version": number})
+        return (f"Approved: version {number} of the spec for "
                 f"{one_line(idea['title'])}.\n{SCAFFOLD_LATER}")
     if step == "redo":
         filed = await api_json("POST", f"{path}/redraft", "ask for another draft", owner=True,
