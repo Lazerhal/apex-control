@@ -64,7 +64,8 @@ def public_page(url: str | None, most: int = MAX_URL) -> str | None:
 
 async def addresses(host: str) -> list[str]:
     """The addresses of a server on the internet. BrowserError when one of them is this PC's or the
-    home network's, whatever the name says; OSError when there are none."""
+    home network's, whatever the name says; OSError when there are none. Only IPv4: with IPv6, what is
+    at home can have an address of the internet's too, and nothing here would tell it apart."""
     try:
         found = [str(ipaddress.ip_address(host))]
     except ValueError:
@@ -74,6 +75,8 @@ async def addresses(host: str) -> list[str]:
         address = ipaddress.ip_address(one.split("%", 1)[0])
         if not (getattr(address, "ipv4_mapped", None) or address).is_global:
             raise BrowserError(INSIDE)
+    if not (found := [one for one in found if ":" not in one]):
+        raise OSError("no IPv4 address")
     return found
 
 

@@ -260,19 +260,20 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
 async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], client: httpx.AsyncClient) -> None:
     """A page that does not answer is a finding only while the internet works from here, asked now:
     else it is this PC's own connection, not the site."""
-    async def now(url: str) -> Seen:
+    async def now(url: str) -> Seen | None:
         try:
             return await answer(client, url)
         except browser.BrowserError:
-            return Seen()  # it answered with something
-    if (await now(ELSEWHERE)).problems == (NO_ANSWER,):
+            return None  # it leads to an address at home
+    there = await now(ELSEWHERE)
+    if there is None or there.problems == (NO_ANSWER,):
         out.errors.append(f"{len(silent)} did not answer and GitHub does not either, so this PC may be "
                           "offline")
         return
     # All at once: one after the other could outlast the job, which would then save nothing
     states = await asyncio.gather(*(now(page.url) for page, *_ in silent))
     for (page, _, last), seen in zip(silent, states, strict=True):
-        if seen.problems:  # still silent, or an error by now
+        if seen and seen.problems:  # still silent, or an error by now
             out.drafts.append(draft(page, last, seen))
         else:
             out.unsure.append(f"{page.key} {page.url}: did not answer twice, then did")
