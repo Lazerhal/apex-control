@@ -234,6 +234,10 @@ def test_each_day_starts_with_another_page():
     firsts = {site_look.in_turn(todo, date(2027, 1, day))[0] for day in (1, 2, 3)}
     assert firsts == set(todo) and site_look.in_turn([], date(2027, 1, 1)) == []
     assert sorted(site_look.in_turn(todo, date(2027, 1, 2)), key=str) == todo
+    # More than a day's worth: each still has its turn
+    many = [Page("GGD", f"https://example.com/{n}") for n in range(site_look.MOST_PAGES + 5)]
+    days = [site_look.in_turn(many, date(2027, 1, day)) for day in range(1, 29)]
+    assert {len(day) for day in days} == {site_look.MOST_PAGES} and set(sum(days, [])) == set(many)
 
 
 async def test_a_page_that_could_not_be_looked_at_is_said_once_and_keeps_its_finding():
@@ -267,13 +271,15 @@ async def test_which_pages(client):
     await project(client, "OLD", "https://old.example.com", stage="retired")
     await project(client, "BAT", "https://parked.example.com", stage="parked")
     await project(client, "PRX", "praxis.example.com")
-    settings = SimpleNamespace(site_look_pages=f"dcl={TWO}, GGD={ONE}, GGD=http://10.0.0.1,{ONE}")
+    settings = SimpleNamespace(site_look_pages=f"dcl={TWO}, GGD={ONE}, GGD=http://10.0.0.1,{ONE}, BAT={TWO}, NOPE={TWO}")
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         found, wrong, left_out = await site_look.pages(db, settings)
     assert found == [Page("GGD", ONE), Page("PRX", "https://praxis.example.com"), Page("DCL", TWO)]
-    assert left_out == ["DCL: its Live URL is not the address of a page on the internet"]
-    assert len(wrong) == 2 and all("KEY=https://example.com/page" in w for w in wrong)
+    assert left_out == ["DCL: its Live URL is not the address of a page on the internet",
+                        "BAT: parked or retired, so its SITE_LOOK_PAGES are not opened"]
+    assert len(wrong) == 3 and all("KEY=https://example.com/page" in w for w in wrong[:2])
+    assert wrong[2].endswith("no live project with the key NOPE")
 
 
 @pytest.fixture

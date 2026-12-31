@@ -1728,7 +1728,7 @@ To see what it would make without writing anything, then to run it once:
 Once a day at 5:30 the `site-look` job (`src/site_look.py`) opens each live project's page as a visitor
 would and says when it looks broken: an error, a blank page, pictures that did not load, words over
 other words, or code where words belong. It looks at every project's Live URL (not parked or retired
-ones), and at the pages in `SITE_LOOK_PAGES`, 25 at most, starting one further each day. A Live URL
+ones) and at their pages in `SITE_LOOK_PAGES`, 25 a day at most, starting one further each day. A Live URL
 that is no address on the internet is left out; the hand run names it. Nothing is changed on a site.
 
 A Chrome on this PC takes a picture of about two screens (`src/browser.py`), and the vision model on
