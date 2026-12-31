@@ -12,8 +12,8 @@ record the type builds up.
    branch as it was when he read the request. It uses the gh login of the user APEX runs as.
 
 What he read is what is made: the job works the request out again and compares it with the text he
-approved. If anything changed since (the spec, the templates, a key or folder taken meanwhile), it
-makes nothing and says so.
+approved, and the files with a fingerprint of theirs from then. If anything changed since (the spec,
+the templates, what APEX itself writes, a key or folder taken meanwhile), it makes nothing and says so.
 
 The first step is all or nothing. The files are written into a folder of their own beside the
 others (.apex-scaffold-...), and only a finished one gets the project's name, in the same moment as
@@ -24,6 +24,7 @@ APEX deletes nothing: when a push fails there, Hunter is told what was left.
 While APEX is paused (/pause) nothing is made: approved requests wait for /resume.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -66,7 +67,7 @@ REQUESTED_BY = "austin"
 TEMPLATES_REPO = "https://github.com/Lazerhal/apex-project-templates"
 
 WORK = ".apex-scaffold-"       # the start of a folder that isn't finished
-MARK = "apex-scaffold"         # in .git: the request the folder was made for
+MARK = "apex-scaffold"         # in .git: the request the folder was made for, and its one commit
 GIT_TIMEOUT = 60
 PUSH_TIMEOUT = 180
 SETTLE_TRIES = 10              # rounds in which to find out what became of a push
@@ -106,7 +107,17 @@ class Plan:
         project = self.project
         return {"idea_id": str(self.idea_id), "step": "scaffold", "spec": project.spec.number,
                 "name": project.name, "key": project.key, "type": project.type,
-                "folder": project.folder, "guessed_type": self.guessed_type}
+                "folder": project.folder, "guessed_type": self.guessed_type,
+                "contents": self.contents}
+
+    @property
+    def contents(self) -> str:
+        """A fingerprint of every file's text, which the description only names. Always with the same
+        stand-ins, since the project's ID and day are only known when it is made."""
+        found = hashlib.sha256()
+        for path, content in sorted(self.files(day=date(2000, 1, 1)).items()):
+            found.update(f"{path}\0{path in self.project.template.executable}\0{len(content)}\0".encode() + content)
+        return found.hexdigest()
 
     def files(self, apex_id: str | None = None, day: date | None = None) -> dict[str, bytes]:
         """The files. Before the project has its ID and its day, with a stand-in for both."""
@@ -489,10 +500,11 @@ async def _make_folder(work: Path, files: dict[str, bytes], executable: frozense
                 file.chmod(file.stat().st_mode | 0o111)
     await to_the_end(write)
     await _git(work, "init", "--quiet", "--template=", f"--initial-branch={starter.BRANCH}")
-    await to_the_end((work / ".git" / MARK).write_text, str(request_id))
     # --force: a personal ignore list may name CLAUDE.md or docs
     await _git(work, "add", "--all", "--force")
     await _git(work, "commit", "--quiet", "--no-verify", "-m", message)
+    commit = (await _git(work, "rev-parse", "HEAD")).strip()
+    await to_the_end((work / ".git" / MARK).write_text, f"{request_id} {commit}")
 
 
 def _place(work: Path, target: Path) -> None:
@@ -508,12 +520,14 @@ def _place(work: Path, target: Path) -> None:
 async def _untouched(folder: Path, request_id: uuid.UUID) -> bool | None:
     """Whether the folder is the one made for this request, as it was made. None: it isn't that one."""
     try:
-        if (folder / ".git" / MARK).read_text(encoding="utf-8").strip() != str(request_id):
-            return None
+        made_for, _, commit = (folder / ".git" / MARK).read_text(encoding="utf-8").strip().partition(" ")
     except (OSError, UnicodeDecodeError):
         return None
+    if made_for != str(request_id):
+        return None
     changed = await _git(folder, "status", "--porcelain", "--ignored")
-    return not changed.strip() and (await _git(folder, "rev-list", "--all", "--count")).strip() == "1"
+    # The very commit: one that was amended is still the only one
+    return not changed.strip() and (await _git(folder, "rev-list", "--all")).split() == [commit]
 
 
 async def _take_away(folder: Path, root: Path, number: int) -> None:
@@ -594,7 +608,8 @@ async def _scaffold(request_id: uuid.UUID, number: int, action: dict, descriptio
     async with session_factory() as db:
         plan = await make_plan(db, await _idea(db, action), Options(*values),
                                guessed_type=action.get("guessed_type") is True)
-    if plan.project.spec.number != action["spec"] or plan.describe() != description:
+    if (plan.project.spec.number != action["spec"] or plan.describe() != description
+            or plan.contents != action.get("contents")):
         raise BuildRefused(409, CHANGED)
     apex_id, day = await _free_apex_id(plan.project.type, session_factory), datetime.now(zone()).date()
     files = plan.files(apex_id, day)
@@ -705,8 +720,9 @@ async def _publish(request_id: uuid.UUID, action: dict, description: str, sessio
         if await _has_remote(plan.folder, plan.repo):  # from a try nobody could tell the end of
             await _git(plan.folder, "remote", "remove", "origin")
         await _git(plan.folder, "remote", "add", "origin", f"{plan.url}.git")
-        # The very commit he read about
-        await _git(plan.folder, "push", "--quiet", "--no-verify", "origin",
+        # The very commit he read about, and nothing that his git's settings would send along: tags and
+        # other repos inside this one weren't looked through
+        await _git(plan.folder, "push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "origin",
                    f"{plan.commit}:refs/heads/{starter.BRANCH}", timeout=PUSH_TIMEOUT, login=True)
     except (GitHubError, GitFailed) as e:
         logger.warning("%s could not be put on GitHub: %s", plan.key, e)

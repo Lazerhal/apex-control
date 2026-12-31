@@ -84,7 +84,8 @@ def places(tmp_path, monkeypatch):
     (home / "hooks" / "pre-commit").write_text("#!/bin/sh\nexit 1\n")
     (home / "hooks" / "pre-commit").chmod(0o755)
     (home / ".gitconfig").write_text(f"[core]\n\texcludesFile = {home}/ignore\n\thooksPath = {home}/hooks\n"
-                                     "[commit]\n\tgpgSign = true\n[init]\n\tdefaultBranch = other\n")
+                                     "[commit]\n\tgpgSign = true\n[init]\n\tdefaultBranch = other\n"
+                                     "[push]\n\tfollowTags = true\n")
     templates = home / "repos" / "apex-project-templates"
     templates.mkdir()
     git(templates, "init", "-q", "-b", "main")
@@ -479,6 +480,27 @@ async def test_what_changed_since_he_read_it_stops_it(client, ready, places, db,
     assert await db.fetchval("select level from action_levels where type = 'idea.scaffold'") == "L3"
 
 
+async def test_an_update_of_apex_that_changes_a_files_text_stops_it(client, ready, places, db, told, monkeypatch):
+    """The request names the files; what is in them is held to what he could read then, too."""
+    key = await ask(client, ready)
+    await confirm(client, key)
+    real = starter.starter_files
+    with monkeypatch.context() as updated:
+        updated.setattr(starter, "starter_files", lambda *args: {**real(*args), "CLAUDE.md": b"Other rules"})
+        await scaffold.run_job(sessions())
+    assert await outcome(db, key) == ("failed", True) and "something changed since" in told[-1]
+    assert left(places) == []
+
+
+async def test_the_day_between_the_request_and_the_job_does_not_stop_it(client, ready, places, db):
+    key = await ask(client, ready)
+    contents = json.loads(await db.fetchval("select proposed_action from approval_requests"))["contents"]
+    async with sessions()() as session:
+        idea = await session.get(scaffold.Idea, uuid.UUID(ready["id"]))
+        plan = await scaffold.make_plan(session, idea, scaffold.Options())
+    assert plan.files(day=date(2027, 1, 1)) != plan.files(day=date(2027, 1, 2)) and plan.contents == contents
+
+
 @pytest.mark.parametrize("taken", ["key", "folder", "spec"])
 async def test_what_is_taken_at_the_last_moment(client, ready, places, db, told, monkeypatch, taken):
     real = scaffold._make_folder
@@ -548,7 +570,7 @@ async def test_a_try_that_was_cut_off_is_cleared_up_and_done_again(client, ready
     assert await outcome(db, key) == ("ok", False)
 
 
-@pytest.mark.parametrize("changed", [False, True, None])
+@pytest.mark.parametrize("changed", [False, True, "amended", None])
 async def test_cut_off_between_the_folder_and_the_database(client, ready, places, db, told, changed):
     key = await ask(client, ready)
     await confirm(client, key)
@@ -561,6 +583,9 @@ async def test_cut_off_between_the_folder_and_the_database(client, ready, places
         target.mkdir()
     if changed:
         (target / "mine.txt").write_text("mine")
+    if changed == "amended":  # still one commit, and nothing beside it
+        git(target, "add", "-A")
+        git(target, "commit", "-q", "--amend", "--no-edit")
     await scaffold.run_job(sessions())
     assert left(places) == ["quote-tracker"]
     if changed:
@@ -649,12 +674,13 @@ async def test_github_is_a_step_of_its_own_and_private(client, made, db, told):
     assert "Repo: Lazerhal/quote-tracker, private" in req["description"]
     assert f"up to {head[:7]} (2 commits, " in req["description"]
     assert creations(made) == []
+    git(made.folder, "tag", "-a", "v1", "-m", "a tag's message isn't looked through")
     (made.folder / "later.txt").write_text("not committed")
     await confirm(client, key)
     await scaffold.run_job(sessions())
     (call,) = creations(made)
     assert "private=true" in call and "name=quote-tracker" in call
-    assert git(made.bare, "rev-parse", "main") == head
+    assert git(made.bare, "rev-parse", "main") == head and git(made.bare, "tag") == ""
     assert git(made.folder, "remote", "get-url", "origin").endswith("Lazerhal/quote-tracker.git")
     assert git(made.folder, "status", "-sb").split("\n")[0] == "## main...origin/main"
     row = await db.fetchrow("select github_repo, repo_visibility from projects")
