@@ -141,6 +141,11 @@ async def reuse_check() -> None:
     await run_job()
 
 
+async def daily_findings() -> str | None:
+    from src.daily_findings import run_job
+    return await run_job()
+
+
 async def claude_tokens() -> None:
     from src.ledger.claude_tokens import run_job
     await run_job()
@@ -278,6 +283,16 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
+    JobSpec(
+        id="daily-findings", name="Daily findings",
+        description="Looks once a day across everything APEX stores about each project, makes at most a "
+                    "few findings with their evidence, and ranks all open ones into the day's list. It "
+                    "only suggests. Off when DAILY_FINDINGS is false.",
+        # After the kill scores (6:20) and before the morning brief, which lists them
+        trigger=lambda tz: CronTrigger(hour=6, minute=30, timezone=tz),
+        # Only APEX's own tables are read; the local model is asked three times at most, each about 3
+        # minutes and as long a wait for the GPU
+        run=daily_findings, timeout_seconds=30 * 60, module="oracle", quiet=True),
     JobSpec(
         id="ledger-income", name="Income",
         description="Reads income from Stripe and Gumroad (read only) for the Costs page and "

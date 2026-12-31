@@ -18,7 +18,7 @@ counts. After "fixed" only what happens later counts, so an item that isn't fixe
 "ignored" stays away, except a report Hunter makes again. Findings and known issues are closed
 where they live, not here.
 
-No model reads anything here. Oracle's recommendation engine is meant to read friction_log().
+No model reads anything here. Oracle's daily look (src/daily_findings.py) reads friction_log().
 """
 import hashlib
 import re
@@ -398,6 +398,10 @@ async def _report_items(db, marks, projects: dict,
 def _finding_kind(finding: Recommendation) -> str | None:
     """None: a finding about something else (more traffic, costs, docs), so no friction."""
     words = (ref_of(finding.supporting_signals) or "").split()
+    if words[:1] == ["daily"] and words[1:2] not in (["down"], ["ci"], ["tag"]):
+        # Oracle's daily look (src/daily_findings.py) reads this log, and makes findings of its worst
+        # items: they would come back as items of their own. What is broken still counts
+        return None
     if finding.type == "bug-fix":  # nobody can make a plan at all: something broke
         return "bug"
     if len(words) > 2 and (words[0], words[2]) in ADOPTION_REFS:

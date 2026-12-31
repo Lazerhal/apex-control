@@ -1794,6 +1794,7 @@ async def cmd_summary(project: dict, text: str) -> str:
 # ── /recommend, /weekly and /build ────────────────────────────────
 
 RECOMMEND_USAGE = ("Usage:\n/recommend — the open findings of every live project, most severe first\n"
+                   "/recommend today — Oracle's list of the day, with the evidence\n"
                    "/recommend <KEY> — one project's open findings, e.g. /recommend GGD\n"
                    "/recommend <ref> <status> — mark a finding: reviewed, accepted, in-progress, "
                    "done, rejected or new, e.g. /recommend 3fa2c1 accepted")
@@ -1801,8 +1802,10 @@ FINDING_STATUSES = ("new", "reviewed", "accepted", "rejected", "in-progress", "d
 FINDINGS_SHOWN = 10
 FINDINGS_SEARCHED = 500  # the API's most in one answer
 NO_FINDINGS_YET = ("Findings come from Sentry errors, Plausible traffic and PostHog's app funnel "
-                   "each hour, once they are set up; Oracle's daily findings engine adds more in "
-                   "Stage 5.")
+                   "each hour, once they are set up, and from Oracle's look at everything else each "
+                   "morning (/recommend today).")
+NO_DAILY_LIST = ("Oracle hasn't made a daily list yet: it does every morning at 6:30 (unless "
+                 "DAILY_FINDINGS is false).")
 WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
                 "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14")
 WEEKLY_MAX_DAYS = 31
@@ -1868,6 +1871,9 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
             findings = await api_json("GET", "/api/findings", "fetch the findings",
                                       params={"limit": FINDINGS_SEARCHED})
             reply = "\n".join(finding_lines(findings, "Open findings"))
+        elif len(words) == 2 and words[1].lower() == "today":
+            daily = await api_json("GET", "/api/findings/daily", "fetch the daily findings")
+            reply = daily["message"] if daily else NO_DAILY_LIST
         elif len(words) == 2:
             key = words[1].upper()
             if not re.fullmatch(PROJECT_KEY_PATTERN, key):
@@ -3003,6 +3009,15 @@ async def brief_attention_lines(now: datetime) -> list[str]:
     return ["Needs attention:", *(lines or ["Nothing that APEX can see"])]
 
 
+async def brief_findings_lines(now: datetime) -> list[str]:
+    """What Oracle's daily look named this morning. Nothing on a day without a list: the supervisor
+    says so when its job fails."""
+    async def read():
+        daily = await api_json("GET", "/api/findings/daily", "fetch the daily findings")
+        return daily["brief"] if daily and daily["day"] == now.date().isoformat() else []
+    return await _brief_part("daily findings", read)
+
+
 FORGE_ENDED = ("merged", "failed", "rejected", "cancelled")
 FORGE_PAGE = 100  # the API's list gives at most 500; one status rarely has this many
 
@@ -3067,8 +3082,10 @@ async def brief_pr_lines(now: datetime) -> list[str]:
 async def morning_brief_text(now: datetime) -> str:
     title = f"Good morning. {now.strftime('%A, %B')} {now.day}"
     automatic = await brief_automatic_lines(now)
+    findings = await brief_findings_lines(now)
     return "\n".join([title, "", *await brief_google_lines(now),
                       "", *await brief_attention_lines(now),
+                      *(["", *findings] if findings else []),
                       *(["", *automatic] if automatic else []),
                       "", *await brief_forge_lines(now), "", *await brief_pr_lines(now),
                       "", *await brief_apex_lines()])

@@ -347,3 +347,28 @@ describe('checkProblem', () => {
     assert.equal(problem(null), null);
   });
 });
+
+describe('the daily list', () => {
+  const now = Date.UTC(2026, 11, 31, 18, 0);
+  const list = { day: '2026-12-31', written_at: '2026-12-31T12:31:00Z', skipped: [
+    { source: 'GitHub', why: 'last read Dec 28', projects: ['GGD', 'DCL'], set_up: true },
+    { source: 'Credit watchdog', why: 'its last run failed', projects: [], set_up: true },
+    { source: 'GA4', why: 'not set up', projects: ['DCL'], set_up: false }] };
+
+  test("is today's only on the day it was written, in the viewer's time zone", () => {
+    assert.equal(findings.dailyTitle(list, now, 'America/Chicago'), "Today's findings");
+    assert.equal(findings.dailyTitle(list, now + 86_400_000, 'America/Chicago'), 'Findings of Dec 31');
+    assert.equal(findings.dailyTitle({ ...list, written_at: 'soon' }, now, 'America/Chicago'), 'Findings of Dec 31');
+  });
+
+  test('says how old each piece of evidence is', () => {
+    assert.equal(findings.proofLabel({ source: 'GA4', text: 'x', at: '2026-12-31T15:00:00Z' }, now), 'GA4, read 3 h ago');
+    assert.equal(findings.proofLabel({ source: 'Tasks', text: 'x', at: null }, now), 'Tasks');
+  });
+
+  test('tells what could not be read from what is not set up', () => {
+    assert.deepEqual(findings.dailySkipped(list), {
+      unread: ['GitHub for GGD, DCL: last read Dec 28', 'Credit watchdog: its last run failed'],
+      notSetUp: ['GA4 for DCL: not set up'] });
+  });
+});
