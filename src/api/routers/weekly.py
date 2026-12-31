@@ -3,8 +3,8 @@
 Each live project that isn't parked, with anything in the window gets its counts (tasks finished and added, notes,
 handoffs, Forge change requests opened, merged and failed, new findings), with the titles of the
 tasks finished; then the ideas logged, the approval requests decided, and the model calls with
-their cost. Nothing is written and no model is asked: the weekly review Oracle writes (Stage 5 of
-the master plan) can build on these numbers.
+their cost. Nothing is written and no model is asked. The review Oracle writes every Monday
+(src/weekly_review.py) builds on these numbers; GET /api/weekly/reviews gives the ones there are.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +20,7 @@ from src.db.models import (
 from src import approval_rules
 from src.db.session import get_db
 from src.model_log import ON_A_PLAN
+from src.weekly_review import StoredReview, reviews
 
 router = APIRouter(prefix="/api/weekly", tags=["weekly"])
 
@@ -27,6 +28,8 @@ DEFAULT_DAYS = 7
 MAX_DAYS = 31
 # Titles of finished tasks listed per project; the count covers them all
 DONE_TITLES = 10
+# A year of Oracle's reviews
+MAX_REVIEWS = 52
 
 
 class WeeklyTask(BaseModel):
@@ -70,8 +73,18 @@ def _per_project(rows) -> dict:
 async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
                  db: AsyncSession = Depends(get_db)):
     until = datetime.now(timezone.utc)
-    since = until - timedelta(days=days)
+    return await counted(db, until - timedelta(days=days), until)
 
+
+@router.get("/reviews", response_model=list[StoredReview])
+async def weekly_reviews(limit: int = Query(1, ge=1, le=MAX_REVIEWS),
+                         db: AsyncSession = Depends(get_db)):
+    """The weekly reviews Oracle wrote, the newest first."""
+    return await reviews(db, limit)
+
+
+async def counted(db: AsyncSession, since: datetime, until: datetime) -> WeeklyResponse:
+    """What happened from since up to until."""
     def count(model, when, *where):
         return (select(model.project_id, func.count(model.id))
                 .where(when >= since, when <= until, *where).group_by(model.project_id))
@@ -84,6 +97,7 @@ async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
     for project_id, task_id, title in done:
         done_by.setdefault(project_id, []).append(WeeklyTask(apex_task_id=task_id, title=title))
     shown = ChangeRequest.hidden_at.is_(None)  # a hidden request counts nowhere
+    ended = func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at)  # as the report counts
     counts = {
         "tasks_added": _per_project(await db.execute(count(Task, Task.created_at))),
         "notes": _per_project(await db.execute(count(Note, Note.created_at))),
@@ -91,10 +105,10 @@ async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
         "changes_opened": _per_project(await db.execute(
             count(ChangeRequest, ChangeRequest.created_at, shown))),
         "changes_merged": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.finished_at, shown,
+            count(ChangeRequest, ended, shown,
                   ChangeRequest.status == "merged"))),
         "changes_failed": _per_project(await db.execute(
-            count(ChangeRequest, ChangeRequest.finished_at, shown,
+            count(ChangeRequest, ended, shown,
                   ChangeRequest.status == "failed"))),
         "findings_new": _per_project(await db.execute(
             count(Recommendation, func.coalesce(Recommendation.generated_at,
@@ -136,7 +150,7 @@ async def weekly(days: int = Query(DEFAULT_DAYS, ge=1, le=MAX_DAYS),
                func.coalesce(func.sum(ModelRun.cost_usd).filter(~on_plan), 0),
                func.coalesce(func.sum(ModelRun.cost_usd).filter(on_plan), 0))
         .where(ModelRun.created_at >= since, ModelRun.created_at <= until))).one()
-    return WeeklyResponse(since=since, until=until, days=days, projects=projects,
+    return WeeklyResponse(since=since, until=until, days=(until - since).days, projects=projects,
                           ideas_logged=ideas.scalar() or 0, approvals=approvals,
                           model_calls=calls[0], model_calls_failed=calls[1],
                           model_cost_usd=float(calls[2]), model_plan_usd=float(calls[3]))

@@ -34,6 +34,8 @@ REOPEN_AFTER = timedelta(hours=24)
 OPEN = ("new", "reviewed", "accepted", "in-progress")
 CAME_BACK = " It came back after this finding was marked done."
 QUIET_SIGNAL = "Quiet at the last read"
+NOT_SEEN = "No longer seen at the last look, or Oracle no longer looks at the page. Before: "
+# By the first two words of the ref, else by its source
 QUIET_RATIONALE = {
     "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
     "plausible": "Back within the usual range at the last read. Before: ",
@@ -43,8 +45,11 @@ QUIET_RATIONALE = {
               "Before: ",
     # src/scribe/freshness.py
     "scribe": "Not behind the code any more, or the project is no longer worked on. Before: ",
-    # src/site_look.py
-    "oracle": "No longer seen at the last look, or Oracle no longer looks at the page. Before: ",
+    # src/kill_score.py
+    "oracle": "Not flagged any more, or the project is parked or retired. Before: ",
+    # src/site_look.py: what the server answers, and what a picture of the page shows
+    "oracle answer": NOT_SEEN,
+    "oracle look": NOT_SEEN,
 }
 # The module a source's findings come from, when it isn't sentinel
 MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle"}
@@ -71,7 +76,8 @@ def fill(finding: Recommendation, draft: Draft, rationale: str | None = None) ->
     """Brings the finding's words and numbers up to date. True when anything changed."""
     values = {"type": draft.type, "severity": draft.severity, "title": draft.title,
               "rationale": rationale or draft.rationale, "supporting_signals": draft.all_signals(),
-              "suggested_action": draft.suggested_action, "expected_benefit": draft.expected_benefit}
+              "suggested_action": draft.suggested_action, "expected_benefit": draft.expected_benefit,
+              "estimated_effort": draft.estimated_effort}
     changed = False
     for name, value in values.items():
         if getattr(finding, name) != value:
@@ -85,7 +91,10 @@ def quiet(finding: Recommendation, now: datetime) -> bool:
     signals = list(finding.supporting_signals or [])
     if any(isinstance(s, str) and s.startswith(QUIET_SIGNAL) for s in signals):
         return False
-    source = (ref_of(signals) or "").split(" ", 1)[0]
+    words = (ref_of(signals) or "").split(" ")
+    source = " ".join(words[:2])
+    if source not in QUIET_RATIONALE:
+        source = words[0]
     ref = [s for s in signals if isinstance(s, str) and s.startswith(REF_PREFIX)]
     rest = [s for s in signals if s not in ref]
     finding.supporting_signals = [*rest, f"{QUIET_SIGNAL} ({now:%Y-%m-%d %H:%M} UTC)", *ref]
@@ -93,6 +102,12 @@ def quiet(finding: Recommendation, now: datetime) -> bool:
         + (finding.rationale or "")
     finding.severity = "low"
     return True
+
+
+async def take_turns(db: AsyncSession) -> None:
+    """One save at a time, the hourly job and a hand run alike, until commit: two at once would
+    both find no finding for a new ref and make it twice. Before any finding is locked, always."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
 
 
 async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
@@ -105,9 +120,7 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     (keys with no live project, which get nothing). made_by: the source the events of new
     findings name (the credit watchdog saves its own here too)."""
     now = now or datetime.now(timezone.utc)
-    # One save at a time, the hourly job and a hand run alike, until commit: two at once would
-    # both find no finding for a new ref and make it twice
-    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
+    await take_turns(db)
     counts = {"made": 0, "updated": 0, "reopened": 0, "unchanged": 0, "quieted": 0, "left": 0}
     unknown: set[str] = set()
     keys = ({d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}

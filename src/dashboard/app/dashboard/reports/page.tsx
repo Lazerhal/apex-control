@@ -1,6 +1,7 @@
 'use client';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import ReviewSection from './review-section';
 import { apiFetch } from '@/lib/api';
 import {
   HEALTH_COLORS,
@@ -20,6 +21,7 @@ import {
   SPEND_ROWS,
   usd,
 } from '@/lib/reports';
+import KillScoreSection from './kill-score-section';
 
 const PRIORITY_COLORS: Record<string, string> = {
   critical: '#EF4444', high: '#F59E0B', medium: '#3B82F6', low: '#6B7280', backlog: '#4B5563',
@@ -98,6 +100,8 @@ export default function ReportsPage() {
 
   // The period whose newest load failed: no longer loading, though its report is not in
   const [failedPeriod, setFailedPeriod] = useState<string | null>(null);
+  // The kill scores load by themselves; this tells them that Refresh was pressed
+  const [refreshes, setRefreshes] = useState(0);
   const latestLoad = useRef(0);
   const load = useCallback((): Promise<void> => {
     const id = ++latestLoad.current;
@@ -139,7 +143,7 @@ export default function ReportsPage() {
           </p>
         </div>
         {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
-        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
       </div>
 
       {loadError && (
@@ -147,6 +151,8 @@ export default function ReportsPage() {
           {loadError}
         </div>
       )}
+
+      {period === 'week' && <ReviewSection loadedAt={r?.until} />}
 
       {stale && r && (
         <p role="status" style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
@@ -157,8 +163,7 @@ export default function ReportsPage() {
         <div style={{ opacity: stale ? 0.5 : 1 }}>
           <p style={{ fontSize: '15px', margin: '0 0 6px' }}>{headline(r)}</p>
           <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 20px' }}>
-            Worked out just now from what APEX stores.{r.period === 'week'
-              && " Oracle's written weekly review (Stage 5) will add its own summary and next week's plan here."}
+            Worked out just now from what APEX stores.
           </p>
 
           <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
@@ -315,6 +320,9 @@ export default function ReportsPage() {
           )}
         </div>
       )}
+
+      {/* The same for both periods, and there also when the report itself can't be loaded */}
+      <KillScoreSection refresh={refreshes} />
     </div>
   );
 }
