@@ -56,12 +56,15 @@ def register(key: dict) -> str:
 
 
 def main() -> int:
-    failures = 0
+    failures, seen = 0, {os.environ.get("LITELLM_MASTER_KEY")}
     for key in KEYS:
         if key.get("optional") and not os.environ.get(key["env"]):
             print(f"{key['key_alias']}: not set up")
             continue
-        problem = register(key)
+        value = os.environ[key["env"]]
+        # Registered twice, a key would keep only the last one's limits
+        problem = "the same key as another one: make a new one" if value in seen else register(key)
+        seen.add(value)
         print(f"{key['key_alias']}: {problem or 'ready'}")
         failures += bool(problem)
     return int(failures > 0)

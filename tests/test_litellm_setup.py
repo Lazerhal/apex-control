@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 import re
 import tempfile
 import threading
@@ -183,6 +184,17 @@ def test_the_paid_model_has_a_key_and_a_lasting_budget_of_its_own(litellm, monke
     assert capsys.readouterr().out == "apex: ready\nhermes: ready\nclaude: ready\n"
     # No other key opens it
     assert [key["key_alias"] for key in litellm.all_keys if "claude" in key["models"]] == ["claude"]
+
+
+@pytest.mark.parametrize("other", ["LITELLM_APEX_KEY", "LITELLM_MASTER_KEY"])
+def test_a_key_used_twice_keeps_its_first_limits(litellm, monkeypatch, capsys, other):
+    monkeypatch.setenv("LITELLM_HERMES_KEY", "sk-hermes")
+    monkeypatch.setenv("LITELLM_CLAUDE_KEY", os.environ[other])
+    litellm.keys.KEYS = litellm.all_keys
+    litellm.answers = {"/key/update": 200}
+    assert litellm.keys.main() == 1
+    assert [call[2]["key_alias"] for call in litellm.calls] == ["apex", "hermes"]
+    assert "claude: the same key as another one" in capsys.readouterr().out
 
 
 def test_claude_is_optional_and_its_price_is_stated():

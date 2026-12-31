@@ -523,6 +523,21 @@ async def test_calls_at_the_same_time_share_the_limit(db, router, paid, monkeypa
     assert sum(isinstance(d, claude.LimitReached) for d in done) == 3 and len(router.asked) == 2
 
 
+async def test_each_call_counts_once_whichever_record_has_it(db, router, paid):
+    await claude.ask(JOB, JOB.samples[0], paid, NOW)  # in both
+    await add_asked(db, JOB, JOB.samples[1], usd="0.02")  # model_runs couldn't be written
+    for cost in (Decimal("0.03"), None, Decimal("NaN")):  # their events are gone
+        await db.execute(
+            "insert into model_runs (id, task_type, model, provider, routing_class, cost_usd, created_at) "
+            "values (gen_random_uuid(), 'backlog.claude', 'm', 'anthropic', '2', $1, $2)",
+            cost, NOW - timedelta(days=9))
+    unknown = max(claude.most(job, sample) for job in TYPES for sample in job.samples)
+    async with AsyncSessionLocal() as session:
+        tonight, total = await claude.spent(session, NOW)
+    assert total == Decimal("0.0016") + Decimal("0.02") + Decimal("0.03") + 2 * unknown
+    assert tonight == Decimal("0.0016") + Decimal("0.02")
+
+
 async def test_no_question_is_paid_for_twice(db, router, paid):
     """Two checks by hand, or one during the nightly job, choose the same sample."""
     router.hold = asyncio.Event()
@@ -689,8 +704,16 @@ async def test_it_does_not_start_while_anything_wants_the_gpu(db, router, settin
 async def test_a_short_burst_on_the_card_is_not_a_game(card):
     card[:] = [90.0, 85.0, 3.0]
     assert await run.card_busy() is None
+
+
+async def test_a_card_that_cant_be_read_is_not_taken_for_idle(card, monkeypatch):
     card[:] = [None]
-    assert await run.card_busy() is None
+    assert "doesn't say how busy" in await run.card_busy()
+
+    async def no_card():
+        return []
+    monkeypatch.setattr(run, "read_gpus", no_card)
+    assert "doesn't say how busy" in await run.card_busy()
 
 
 @pytest.mark.parametrize("what", ["hold", "pause", "batch", "job", "hours"])

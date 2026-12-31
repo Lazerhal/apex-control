@@ -11,20 +11,22 @@ GPU_BACKLOG_CLAUDE is true, and what keeps the cost down is here, not in whoever
   same time can't both ask it.
 
 Each call is also a row in model_runs with its cost, as every call through LiteLLM, so Ledger, the
-Costs page and the credit watchdog count it. The limits go by whichever of the two records is higher.
+Costs page and the credit watchdog count it. The limits count each call once, from either record: a
+call that only model_runs knows of (its event is gone) is spent money too.
 The key it uses (LITELLM_CLAUDE_KEY) opens nothing but this model and has a budget of its own in
 LiteLLM (infra/litellm/app/keys.py), which holds if everything here fails.
 """
 import re
+import uuid
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import case, func, select, text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import Event, ModelRun
-from src.gpu_backlog.samples import JobType, Sample
+from src.gpu_backlog.samples import TYPES, JobType, Sample
 from src.ledger import prices
 from src.llm import Model, ProviderError, RoutedModel
 
@@ -57,11 +59,13 @@ class Unanswered(Exception):
 class ClaudeModel(RoutedModel):
     """Claude through LiteLLM. Not one of llm.MODELS, so nothing else in APEX can ask it."""
     run: ModelRun | None = None  # the last call's
+    run_id: uuid.UUID | None = None  # for the next call: its question names it, so both count once
     cut_off = False  # whether its answer ran into the token limit
     models = {"claude": Model("anthropic", "claude-sonnet-5-6", "2", on_this_pc=False, deadline=125)}
 
     async def _post(self, path: str, payload: dict, run: ModelRun) -> dict:
         self.run, self.cut_off = run, False
+        run.id = self.run_id
         # This model turns down a request with a temperature
         body = await super()._post(path, {k: v for k, v in payload.items() if k != "temperature"}, run)
         if (listed := list_price(run)) is not None:
@@ -110,6 +114,7 @@ class Asked(BaseModel):
     input_tokens: int | None = None
     output_tokens: int | None = None
     error: str | None = None
+    run: str | None = None  # its id in model_runs
 
     @property
     def counted(self) -> Decimal:
@@ -159,19 +164,25 @@ def settled(tries: list[Asked], night: str) -> str | None:
 
 
 async def spent(db: AsyncSession, now: datetime) -> tuple[Decimal, Decimal]:
-    """(tonight, in all), the higher of the questions' own record and model_runs."""
+    """(tonight, in all): each question at the higher of its own cost and the one model_runs has for
+    it, and the calls in model_runs that no question names. One of those without a cost counts as the
+    most a call can cost."""
     asked = await questions(db)
-    night = night_of(now)
     began = datetime.combine((now - timedelta(hours=12)).date(), time(12), tzinfo=now.tzinfo)
-    cost = case((ModelRun.cost_usd == Decimal("NaN"), 0), else_=func.coalesce(ModelRun.cost_usd, 0))
-    logged_tonight, logged = (await db.execute(
-        select(func.coalesce(func.sum(cost).filter(ModelRun.created_at >= began), 0),
-               func.coalesce(func.sum(cost), 0)).where(ModelRun.task_type == TASK))).one()
-    return (max(sum((a.counted for a in asked if a.night == night), Decimal(0)), logged_tonight),
-            max(sum((a.counted for a in asked), Decimal(0)), logged))
+    unknown = max(most(job, sample) for job in TYPES for sample in job.samples)
+    rows = await db.execute(select(ModelRun.id, ModelRun.cost_usd, ModelRun.created_at)
+                            .where(ModelRun.task_type == TASK))
+    logged = {str(id_): (None if cost is None or cost.is_nan() else cost, at)
+              for id_, cost, at in rows}
+    calls = [(max(a.counted, logged.pop(a.run, (None, None))[0] or Decimal(0)),
+              a.night == night_of(now)) for a in asked]
+    calls += [(unknown if cost is None else cost, at >= began) for cost, at in logged.values()]
+    return (sum((cost for cost, tonight in calls if tonight), Decimal(0)),
+            sum((cost for cost, _ in calls), Decimal(0)))
 
 
-async def _reserve(db: AsyncSession, job: JobType, sample: Sample, settings, now: datetime) -> Event:
+async def _reserve(db: AsyncSession, job: JobType, sample: Sample, settings, now: datetime,
+                   run_id: uuid.UUID) -> Event:
     """Saves the most the call can cost, or raises LimitReached or AlreadyAsked. One at a time, a run
     by hand included: the lock holds from the look at what was asked and spent until the reservation
     counts."""
@@ -188,7 +199,8 @@ async def _reserve(db: AsyncSession, job: JobType, sample: Sample, settings, now
                                f"cost ${cost:.2f} ({name})")
     event = Event(kind=KIND, source=SOURCE, module="ledger", target=f"{job.key}/{sample.key}"[:50],
                   payload=Asked(job=job.key, sample=sample.key, asked=job.asked(sample), model=MODEL,
-                                night=night_of(now), reserved_usd=cost).model_dump(mode="json"))
+                                night=night_of(now), reserved_usd=cost,
+                                run=str(run_id)).model_dump(mode="json"))
     db.add(event)
     await db.commit()
     return event
@@ -207,8 +219,9 @@ async def ask(job: JobType, sample: Sample, settings, now: datetime, model: Clau
     if session_factory is None:
         from src.db.session import AsyncSessionLocal as session_factory
     model = model or ClaudeModel("claude", settings.litellm_claude_key, max_tokens=MAX_ANSWER_TOKENS)
+    model.run_id = uuid.uuid4()
     async with session_factory() as db:
-        event_id = (await _reserve(db, job, sample, settings, now)).id
+        event_id = (await _reserve(db, job, sample, settings, now, model.run_id)).id
     model.run, problem, said = None, None, ""
     try:
         said = await model.complete(job.system, sample.question, task_type=TASK, sensitive=False)

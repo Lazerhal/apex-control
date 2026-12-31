@@ -110,7 +110,9 @@ async def card_busy() -> str | None:
             gpus = await read_gpus()
         except Exception as e:  # nvidia-smi is there and fails: better not than on top of a game
             return f"the GPU can't be read ({type(e).__name__})"
-        used = max((gpu.util_pct or 0.0 for gpu in gpus), default=0.0)
+        if not gpus or any(gpu.util_pct is None for gpu in gpus):
+            return "nvidia-smi doesn't say how busy the GPU is"
+        used = max(gpu.util_pct for gpu in gpus)
         if used < BUSY_PCT:
             return None
     return f"something else is using the GPU ({used:.0f}%)"
