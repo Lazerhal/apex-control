@@ -167,9 +167,15 @@ def command(program: str, url: str, picture: Path, profile: Path, proxy: str | N
     """proxy: the only way out it has. None: it runs in a sandbox with no network
     (src/forge_worker/pages.py), where the page is on this machine and Chrome can't set up a sandbox
     of its own."""
-    # Without <-loopback>, Chrome goes to localhost past the proxy
-    limits = [f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>"] if proxy \
-        else ["--no-sandbox", "--disable-dev-shm-usage"]  # and /dev/shm may be small or missing there
+    if proxy is None:  # /dev/shm may be small or missing there
+        limits = ["--no-sandbox", "--disable-dev-shm-usage"]
+    else:
+        limits = [
+            # Without the second one, Chrome goes to localhost past the proxy
+            f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>", "--disable-quic",
+            # WebRTC sends UDP past a proxy too. Which of the two counts depends on the Chrome
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
     return [program, "--headless=new", f"--screenshot={picture}", f"--user-data-dir={profile}",
             f"--window-size={WIDTH},{HEIGHT}", f"--virtual-time-budget={SETTLE_SECONDS * 1000}",
             "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check",

@@ -78,6 +78,7 @@ async def test_a_picture_is_taken_with_an_empty_profile(fake_chrome, monkeypatch
     # All it loads goes through the proxy, localhost too; it is gone with the browser
     (proxy,) = [a.split("=", 1)[1] for a in args if a.startswith("--proxy-server=")]
     assert "--proxy-bypass-list=<-loopback>" in args
+    assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args  # UDP knows no proxy
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", int(proxy.rsplit(":", 1)[1]))
     (profile,) = [a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir=")]
@@ -288,7 +289,7 @@ async def test_only_the_same_kind_of_trouble_counts_twice():
     assert (found.drafts, len(found.fine), len(look.slept)) == ([], 1, 2)
     (draft,) = (await Look({ONE: [200, 502, 503]}, BLANK).run(ONE)).drafts
     assert draft.severity == "high" and draft.ref == f"oracle answer <{ONE}>"
-    assert "The first time it answers with an error (502), the second time" in draft.rationale
+    assert "First it answers with an error (502), then it" in draft.rationale
     (draft,) = (await Look({ONE: [502, 200, 200]}, BLANK, BLANK).run(ONE)).drafts
     assert (draft.severity, draft.ref) == ("medium", f"oracle look <{ONE}>")
 
@@ -308,6 +309,10 @@ async def test_a_silent_page_is_a_finding_only_when_the_internet_works():
     assert [d.title for d in found.drafts] == ["https://one.invalid/ does not answer"]
     found = await Look({ONE: [None, None, 200]}, FINE).run(ONE, TWO)
     assert found.drafts == [] and "then did" in found.unsure[0]
+    # It answers again, with an error: that is no recovery
+    (draft,) = (await Look({ONE: [None, None, 503]}).run(ONE)).drafts
+    assert draft.title == f"{ONE} answers with an error (503)"
+    assert "First it does not answer, then it" in draft.rationale
 
 
 async def test_what_a_wall_shows_is_no_finding():
@@ -315,8 +320,13 @@ async def test_what_a_wall_shows_is_no_finding():
     assert found.drafts == found.fine == []
     for url, said in zip((ONE, TWO), found.unsure, strict=True):
         assert url in said and "turns programs away" in said
-    # Nor does it quiet a finding from the day before; the server did answer
-    assert found.covered() == [("GGD", f"oracle answer <{ONE}>"), ("GGD", f"oracle answer <{TWO}>")]
+    # Nor does it quiet a finding from the day before, not even that the page was down
+    assert found.covered() == []
+
+
+async def test_only_the_last_look_says_the_server_is_back():
+    found = await Look({ONE: [200, 500, "http://10.0.0.1/"]}, BLANK).run(ONE)
+    assert "not on the internet" in found.errors[0] and found.covered() == []
 
 
 async def test_many_silent_pages_are_asked_at_the_same_time():
@@ -447,7 +457,7 @@ async def test_the_job_makes_one_finding_a_page_and_quiets_it(client, job, db):
     assert finding["title"].endswith("It says error 1020.")
     await job(FINE)
     (finding,) = await findings(client)
-    assert finding["severity"] == "low" and finding["rationale"].startswith("The page looked fine")
+    assert finding["severity"] == "low" and finding["rationale"].startswith("No longer seen at the last look")
 
 
 async def test_a_page_not_looked_at_any_more_keeps_no_open_finding(client, job):

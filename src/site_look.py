@@ -77,7 +77,7 @@ class Seen:
 class Looked:
     drafts: list[Draft] = field(default_factory=list)
     fine: list[Page] = field(default_factory=list)
-    served: list[Page] = field(default_factory=list)  # the server gave the page, whatever it shows
+    served: list[Page] = field(default_factory=list)  # the server gave the page at the last look, whatever it shows
     errors: list[str] = field(default_factory=list)
     unsure: list[str] = field(default_factory=list)   # neither fine nor a finding, in words
     left: int = 0          # not looked at: no time, or the GPU was held
@@ -172,17 +172,17 @@ def draft(page: Page, first: Seen, last: Seen) -> Draft:
         before = first.problems[0]
         return Draft(
             **common, severity="high", title=clean(f"{address} {problem}", 200),
-            rationale="Oracle opened the page twice. " + (
-                f"Both times it {problem}." if before == problem
-                else f"The first time it {before}, the second time it {problem}."),
-            signals=[f"The page {problem}"], suggested_action=f"Open {address} and fix it.",
+            rationale="Oracle opened the page more than once. " + (
+                f"Each time it {problem}." if before == problem
+                else f"First it {before}, then it {problem}."),
+            signals=[f"The page {problem}"], suggested_action=f"Open {page.url} and fix it.",
             expected_benefit="Visitors get the page")
     return Draft(
         **common, severity="medium", title=clean(f"{address} looks broken: {problem}", 200),
         rationale="Oracle took a picture of the page twice, and the vision model on this PC saw "
                   "something broken both times. It can be wrong: open the page to see for yourself.",
         signals=[f"Seen: {seen}" for seen in last.problems],
-        suggested_action=f"Open {address} and look for: {problem} If the page is right as it is, "
+        suggested_action=f"Open {page.url} and look for: {problem} If the page is right as it is, "
                          "mark this finding rejected and it stays away.",
         expected_benefit="Visitors see a page that works")
 
@@ -202,10 +202,12 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
     started = clock()
 
     async def once(page: Page) -> Seen:
+        if page in out.served:
+            out.served.remove(page)  # only the last look counts
         said = await answer(client, page.url)
         if said.problems:
             return said
-        if page not in out.served:
+        if not said.walled:
             out.served.append(page)
         problems = await reader.problems(await take(program, page.url))
         return Seen(tuple(problems), PICTURE, said.walled)
@@ -236,8 +238,6 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
         except (browser.BrowserError, vision.VisionError) as e:
             failed.setdefault(str(e), []).append(page.key)
             continue
-        if last.where == SERVER and page in out.served:
-            out.served.remove(page)  # it was, before the looks that count
         if not last.problems and last.walled:
             # Not fine either: that wall may be all there was to see, so an open finding stays
             out.unsure.append(f"{page.key} {page.url}: the site turns programs away; nothing looks "
@@ -260,20 +260,20 @@ async def look(todo: list[Page], program: str, reader: vision.Reader, client: ht
 async def _silent(out: Looked, silent: list[tuple[Page, Seen, Seen]], client: httpx.AsyncClient) -> None:
     """A page that does not answer is a finding only while the internet works from here, asked now:
     else it is this PC's own connection, not the site."""
-    async def still(url: str) -> bool:
+    async def now(url: str) -> Seen:
         try:
-            return (await answer(client, url)).problems == (NO_ANSWER,)
+            return await answer(client, url)
         except browser.BrowserError:
-            return False  # it answered with something
-    if await still(ELSEWHERE):
+            return Seen()  # it answered with something
+    if (await now(ELSEWHERE)).problems == (NO_ANSWER,):
         out.errors.append(f"{len(silent)} did not answer and GitHub does not either, so this PC may be "
                           "offline")
         return
     # All at once: one after the other could outlast the job, which would then save nothing
-    states = await asyncio.gather(*(still(page.url) for page, *_ in silent))
-    for (page, first, last), is_silent in zip(silent, states, strict=True):
-        if is_silent:
-            out.drafts.append(draft(page, first, last))
+    states = await asyncio.gather(*(now(page.url) for page, *_ in silent))
+    for (page, _, last), seen in zip(silent, states, strict=True):
+        if seen.problems:  # still silent, or an error by now
+            out.drafts.append(draft(page, last, seen))
         else:
             out.unsure.append(f"{page.key} {page.url}: did not answer twice, then did")
 
@@ -345,8 +345,7 @@ async def _main(args) -> int:
     async with AsyncSessionLocal() as db:
         todo, errors, left_out = await pages(db, settings)
     async with browser.only_out() as proxy, make_client(proxy) as client:
-        found = await look(in_turn(todo, datetime.now(timezone.utc).date()), settings.look_browser, reader,
-                           client)
+        found = await look(todo, settings.look_browser, reader, client)
     for page in found.fine:
         print(f"{page.key} {page.url}: fine")
     for item in found.drafts:
