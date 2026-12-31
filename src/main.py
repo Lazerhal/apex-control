@@ -12,7 +12,7 @@ from src.api.routers import (approvals, change_requests, costs, docs, findings, 
 from src.api.routers import reports, reuse, search
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, ledger
-from src.api.routers import austin, friction, grok, weekly
+from src.api.routers import austin, friction, grok, idea_scores, weekly
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -87,6 +87,7 @@ app.include_router(handoffs.router, dependencies=[Depends(get_current_user_or_bo
 app.include_router(changes.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(docs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(ideas.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(idea_scores.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(costs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(claude_tokens.router, dependencies=[Depends(get_current_user_or_bot)])

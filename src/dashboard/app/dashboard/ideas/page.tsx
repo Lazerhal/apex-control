@@ -16,6 +16,8 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
+import type { IdeaScore } from '@/lib/idea-score';
+import ScoreSection from './score-section';
 
 const STATUS_COLORS: Record<string, string> = {
   new: '#8B5CF6',
@@ -69,6 +71,8 @@ export default function IdeasPage() {
   const [description, setDescription] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // An open idea's score loads by itself; this tells it that Refresh was pressed
+  const [refreshes, setRefreshes] = useState(0);
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
@@ -94,6 +98,11 @@ export default function IdeasPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // An open idea loads its whole score: the list then shows the same
+  const showScore = useCallback((id: string, score: IdeaScore) => {
+    setIdeas(prev => prev.map(i => i.id === id ? { ...i, score_total: score.total, recommendation: score.recommendation } : i));
+  }, []);
 
   const save = async () => {
     const form = { title, description };
@@ -138,7 +147,7 @@ export default function IdeasPage() {
             Every idea logged from Telegram or here, newest first or by score
           </p>
         </div>
-        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button onClick={() => { setRefreshes(n => n + 1); load(); }} style={smallButton}>Refresh</button>
         <button
           onClick={() => { setAdding(a => !a); setFormError(null); }}
           // The form stays open while a save runs, so its result (or error) is never lost
@@ -245,11 +254,7 @@ export default function IdeasPage() {
                 {isOpen && (
                   <div style={{ marginTop: '10px' }}>
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
-                    {idea.recommendation && (
-                      <div style={{ fontSize: '12px', marginBottom: '6px' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Recommendation: </span>{idea.recommendation}
-                      </div>
-                    )}
+                    <ScoreSection ideaId={idea.id} refresh={refreshes} onScore={showScore} />
                   </div>
                 )}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>

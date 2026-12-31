@@ -1975,6 +1975,8 @@ def idea_list(ideas: list[dict]) -> str:
     lines = [f"Ideas ({len(ideas)}), newest first:"]
     for idea in ideas[:IDEAS_SHOWN]:
         score = f", {idea['score_total']}/100" if idea.get("score_total") is not None else ""
+        if score and idea.get("recommendation"):
+            score += f", {idea['recommendation']}"
         lines.append(f"{short_ref(idea['id'])} [{idea['status']}{score}] {one_line(idea['title'])}")
     if len(ideas) > IDEAS_SHOWN:
         lines.append(f"… and {len(ideas) - IDEAS_SHOWN} more on the Ideas page")
