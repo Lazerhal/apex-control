@@ -240,7 +240,7 @@ what APEX already stores: no model, no calls, no settings.
 
 | Part | Points | All of them when |
 |---|---|---|
-| Work | 35 | Nobody has worked on it for 90 days in development (counted from 14), 240 live (from 60), 180 paused (from 30), 120 before that (from 30). Work is a commit on the main branch, a task, a note, a decision, a Forge request, a handoff somebody wrote, a Claude Code session or its stage set on its page; never what a bot or APEX itself did |
+| Work | 35 | Nobody has worked on it for 90 days in development (counted from 14), 240 live (from 60), 180 paused (from 30), 120 before that (from 30). Work is a commit on the main branch, a task, a note, a decision, a Forge request, a handoff somebody wrote, a Claude Code session or its stage set on its page; never what a bot or APEX itself did, the Forge worker's runs included |
 | Money | 25 | It costs $20 a month or more, and brings in nothing; less for a smaller loss, or when some of it comes in. Costs are Ledger's; income is Ledger's average over 90 days (a younger project's over its own days), or what the project's documents say when Ledger has never read any in US dollars |
 | Use | 25 | Nobody visited it in 7 days; none from 50 visitors on (GA4, or Search Console's clicks when they are more) |
 | Upkeep | 15 | 5 for each critical and 3 for each high finding or known issue that is open, 5 for a hosted part that is down (not for a paused project), 4 for checks that fail on the main branch |

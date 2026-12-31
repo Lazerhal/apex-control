@@ -104,7 +104,10 @@ async def _signs(db: AsyncSession, ids: list, now: datetime) -> dict:
         ("a note", Note, Note.created_at, None),
         ("a decision", Decision, Decision.created_at, None),
         ("a handoff", Handoff, Handoff.created_at, Handoff.session_tool.is_distinct_from(AUTO_TOOL)),
-        ("a Claude Code session", ClaudeLogMessage, ClaudeLogMessage.at, None),
+        # Not the Forge worker's (origin_of in src/ledger/claude_tokens.py): what was asked of it counts
+        # from its request, not from when it got to it
+        ("a Claude Code session", ClaudeLogMessage, ClaudeLogMessage.at,
+         ClaudeLogMessage.origin != "worker"),
         # A decision too: one that was just paused starts afresh (src/api/routers/projects.py)
         ("its stage set", Event, Event.created_at,
          and_(Event.kind == "project.updated", Event.payload["fields"].contains(["stage"]))),
@@ -162,12 +165,16 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
              and (s.backfilled_at is not None
                   or (s.backfill_until is not None and s.backfill_until <= since))}
     dollars, lately = IncomeRecord.currency == "usd", IncomeRecord.occurred_at >= since
+    # Gumroad doesn't say how much of such a sale went back, so only what is sure is added up
+    partly = IncomeRecord.partly_refunded
     minor, foreign, earned = defaultdict(int), set(), {}  # earned: since when, in US dollars
-    for project_id, source, account, net, first, others, recent in await db.execute(
+    in_part = set()
+    for project_id, source, account, net, first, others, unsure, recent in await db.execute(
             select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
-                   func.coalesce(func.sum(IncomeRecord.net_minor).filter(dollars, lately), 0),
+                   func.coalesce(func.sum(IncomeRecord.net_minor).filter(dollars, lately, ~partly), 0),
                    func.min(IncomeRecord.occurred_at).filter(dollars),
-                   func.count().filter(~dollars, lately), func.count().filter(lately))
+                   func.count().filter(~dollars, lately), func.count().filter(partly, lately),
+                   func.count().filter(lately))
             .where(IncomeRecord.project_id.is_not(None))
             .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account)):
         if first is not None:
@@ -175,6 +182,8 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
         minor[project_id] += int(net)
         if others:
             foreign.add(project_id)
+        if unsure:
+            in_part.add(project_id)
         if recent:  # one whose key was taken out since may have had more sales
             needed[project_id].add((source, account))
     found = {}
@@ -188,6 +197,8 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
         unseen = None
         if project.id in foreign:
             unseen = "some of its income isn't in US dollars"
+        elif project.id in in_part:
+            unseen = "part of a sale was paid back, and Gumroad doesn't say how much"
         elif project.id in earned and not read:
             unseen = "no key for its income is set any more"
         elif read and not read <= whole:

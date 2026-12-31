@@ -364,6 +364,14 @@ async def test_work_that_is_no_commit(client, db, sql):
     assert part(await one(client), "work")["points"] == 0
 
 
+async def test_forges_own_sessions_are_no_work(client, db):
+    """An old request that the worker only got to now is no new work of anybody's."""
+    project = await dead(client, db)
+    await db.execute("insert into claude_log_messages (key, session_id, project_id, origin, model, at) "
+                     "values ('k', 's', $1, 'worker', 'm', now())", uuid.UUID(project["id"]))
+    assert part(await one(client), "work")["points"] == 35
+
+
 async def test_apexs_own_handoffs_are_no_work(client, db):
     from src.scribe.store import AUTO_TOOL
     project = await dead(client, db)
@@ -478,6 +486,19 @@ async def test_a_young_projects_income_is_over_its_own_days(client, db, stripe, 
     await income(db, project, 30, days=first_sale)
     evidence = part(await one(client), "money")["evidence"]
     assert f"Income: ${monthly:.2f} a month (the average of the last {over} days)" in evidence
+
+
+async def test_a_sale_refunded_in_part_isnt_counted_as_whole(client, db, stripe):
+    project = await dead(client, db)
+    await read_whole(db)
+    await income(db, project, 90)
+    await db.execute("update income_records set partly_refunded = true")
+    item = await one(client)
+    assert part(item, "money")["state"] == "unknown"
+    assert "Gumroad doesn't say how much" in part(item, "money")["reason"]
+    assert item["verdict"] == "retire"  # it was "simplify" while the sale counted as whole
+    await income(db, project, 90)  # enough without it
+    assert part(await one(client), "money")["reason"].startswith("It pays for itself: $30.00 in")
 
 
 async def test_an_old_sale_in_other_money_leaves_the_documents_income(client, db, stripe):
