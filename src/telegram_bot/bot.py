@@ -9,12 +9,13 @@ from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from telegram import Update
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
 )
 from src import approval_rules, log_safety
-from src.telegram_bot import plain
+from src.telegram_bot import plain, sending
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 from src.grok_rules import MAX_DECIDED, LessonRefProblem, lesson_ids
@@ -31,7 +32,7 @@ OWNER_ID = int(settings.telegram_owner_chat_id)
 def owner_only(func):
     """Decorator — silently drops anything that is not the owner in their private chat with the
     bot. The owner's messages in a group are dropped too: a reply there would be read by the
-    whole group."""
+    whole group. A reply that times out is sent again (src/telegram_bot/sending.py)."""
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user, chat = update.effective_user, update.effective_chat
         if not user or user.id != OWNER_ID:
@@ -41,7 +42,8 @@ def owner_only(func):
             logger.warning("Blocked owner message outside the owner's private chat (chat %s, type %s)",
                            getattr(chat, "id", None), getattr(chat, "type", None))
             return
-        return await func(update, context)
+        with sending.replying():
+            return await func(update, context)
     return wrapper
 
 
@@ -134,6 +136,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"  P&L: ${fin['monthly_profit_usd']:.2f}/mo"
             )
             await update.effective_message.reply_text(text)
+    except TelegramError:
+        raise  # the reply failed, not what it says: it has been tried again already
     except Exception as e:
         logger.error(f"Status error: {e}")
         await update.effective_message.reply_text(f"Error fetching status: {e}")
@@ -162,6 +166,8 @@ async def cmd_projects(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"  Cost: ${p['monthly_cost_usd']}/mo"
                 )
             await update.effective_message.reply_text("\n".join(lines))
+    except TelegramError:
+        raise  # the reply failed, not what it says: it has been tried again already
     except Exception as e:
         await update.effective_message.reply_text(f"Error: {e}")
 
@@ -482,6 +488,8 @@ async def forge_cancel(update: Update, argument: str):
             res = await client.post(f"{API_URL}/api/change-requests/{key}/cancel",
                                     params=[("only_from", s) for s in CANCELLABLE_FROM_TELEGRAM],
                                     headers=_api_headers(), timeout=10)
+    except TelegramError:
+        raise  # the reply failed, not what it says: it has been tried again already
     except Exception as e:
         logger.error("Forge cancel error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
@@ -626,9 +634,11 @@ async def stop_forge_watch(app: Application):
 
 
 async def start_background(app: Application):
-    """The Forge notifications, and the morning brief if MORNING_BRIEF_TIME is set."""
+    """The Forge, approval and Grok lesson notices, and the morning brief if MORNING_BRIEF_TIME is
+    set."""
     await start_forge_watch(app)
     app.bot_data["approval_watch"] = asyncio.create_task(approval_watch(app.bot))
+    app.bot_data["lesson_watch"] = asyncio.create_task(lesson_watch(app.bot))
     if settings.morning_brief_time:
         app.bot_data["morning_brief"] = asyncio.create_task(
             morning_brief_loop(app.bot, settings.morning_brief_time))
@@ -643,12 +653,13 @@ async def stop_background(app: Application):
             await task
         except asyncio.CancelledError:
             pass
-    if task := app.bot_data.get("morning_brief"):
-        task.cancel()
-        try:  # it ends before the bot it sends with is closed
-            await task
-        except asyncio.CancelledError:
-            pass
+    for name in ("lesson_watch", "morning_brief"):
+        if task := app.bot_data.get(name):
+            task.cancel()
+            try:  # it ends before the bot it sends with is closed
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 # ── Approvals: /approvals /approve /reject /confirm /pause /resume ─
@@ -1334,6 +1345,102 @@ async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply = "Could not read the APEX API's answer."
     for piece in split_message(reply):
         await message.reply_text(piece, disable_web_page_preview=True)
+
+
+LESSON_POLL_SECONDS = 60
+LESSON_EVENT_WINDOW = 20  # the job proposes lessons once a day
+LESSONS_TOLD = "austin.lessons_told"  # the event that says which runs Hunter was told about
+# From this hour to this hour (APEX_TIMEZONE) the notice makes a sound. The job runs at 5:10, and
+# a notice at that hour waits in the chat without one
+LESSON_SOUND_HOURS = (7, 22)
+# Seconds before each next try of a notice that did not get through: soon at first, then hourly,
+# so that an outage of some hours does not lose it. The morning brief says the same anyway
+LESSON_WAITS = (60, 300, 900) + (3600,) * 9
+
+
+def lessons_waiting(count: int) -> str:
+    return f"{plural(count, 'Grok lesson')} {'is' if count == 1 else 'are'} waiting for your OK"
+
+
+class LessonWatch:
+    """What the Grok lesson notices have seen: each run that proposed lessons is told once."""
+
+    def __init__(self):
+        # The runs told about, given up, or with nothing left to decide. Starts with those an
+        # earlier process recorded as told, so a restart neither loses a notice nor repeats one
+        self.told: set | None = None
+        self.trying: set = set()  # the runs the failed tries below are about
+        self.attempts = 0
+        self.not_before: datetime | None = None  # no try until then
+
+
+async def lesson_notify_once(bot, watch: LessonWatch, now: datetime | None = None) -> None:
+    """Tells Hunter when the grok-learn job (or a run by hand) has proposed lessons: how many are
+    new, how many wait, and how to read them. One message, however many runs it is about."""
+    now = now or datetime.now(local_zone())
+    # In UTC: in one zone Python compares wall-clock times, also across a clock change
+    moment = now.astimezone(timezone.utc)
+    if watch.not_before and moment < watch.not_before:
+        return
+    if watch.told is None:
+        records = await api_json("GET", "/api/events", "fetch the lesson notices",
+                                 params={"kind": LESSONS_TOLD, "limit": LESSON_EVENT_WINDOW})
+        watch.told = {run for e in records for run in (e.get("payload") or {}).get("runs") or ()}
+    events = await api_json("GET", "/api/events", "fetch the lesson events",
+                            params={"kind": "grok.lessons_proposed", "limit": LESSON_EVENT_WINDOW})
+    new = [e for e in events if e["id"] not in watch.told]
+    if not new:
+        return
+    runs = {e["id"] for e in new}
+    if runs != watch.trying:
+        # Another run since: its lessons get their own tries, not what is left of the last one's
+        watch.trying, watch.attempts = runs, 0
+    # Only the lessons of these runs that still wait: Hunter may have decided on some already
+    undecided = {lesson["id"] for lesson in await api_json(
+        "GET", "/api/grok/lessons", "read the lessons",
+        params={"status": "proposed", "limit": LESSONS_FETCHED})}
+    added = undecided & {lesson for e in new for lesson in (e.get("payload") or {}).get("lessons") or ()}
+    if not added:
+        watch.told |= runs
+        return
+    waiting = (await api_json("GET", "/api/grok", "read Grok's state"))["lessons_proposed"]
+    text = (f"Grok proposed {plural(len(added), 'new lesson')}. {lessons_waiting(waiting)}.\n"
+            "Read them with /grok lessons")
+    silent = not LESSON_SOUND_HOURS[0] <= now.hour < LESSON_SOUND_HOURS[1]
+    try:
+        await bot.send_message(chat_id=OWNER_ID, text=text, disable_notification=silent)
+    except Exception as e:
+        wait = retry_wait(e)  # None: refused, and sending it again can't help
+        if wait is not None and not isinstance(e, RetryAfter):
+            # A pause Telegram asks for is no failed try, however long it is
+            watch.attempts += 1
+            wait = LESSON_WAITS[watch.attempts - 1] if watch.attempts <= len(LESSON_WAITS) else None
+        if wait is not None:
+            watch.not_before = moment + timedelta(seconds=wait)
+            logger.warning("Grok lesson notice not sent (%s); trying again in %d s",
+                           type(e).__name__, wait)
+            return
+        # Not recorded as told: after a restart it is tried again
+        logger.error("Grok lesson notice given up (%s)", type(e).__name__)
+        watch.told |= runs
+        return
+    watch.told |= runs
+    try:
+        await api_json("POST", "/api/events", "record the lesson notice", json={
+            "kind": LESSONS_TOLD, "source": "bot", "target": plural(len(added), "lesson"),
+            "payload": {"runs": sorted(runs)}})
+    except ApiProblem:
+        logger.warning("Grok lesson notice sent but not recorded: a restart may send it again")
+
+
+async def lesson_watch(bot, interval: float = LESSON_POLL_SECONDS):
+    watch = LessonWatch()
+    while True:
+        try:
+            await lesson_notify_once(bot, watch)
+        except Exception as e:
+            logger.warning("Grok lesson notices: poll failed (%s)", type(e).__name__)
+        await asyncio.sleep(interval)
 
 
 class ApprovalWatch:
@@ -2710,7 +2817,7 @@ async def _brief_part(what: str, read):
 
 async def brief_attention_lines(now: datetime) -> list[str]:
     """Anything broken or waiting: machine alerts, failing CI on a default branch, a GitHub read
-    that fails, and approval requests waiting for Hunter."""
+    that fails, and approval requests and Grok lessons waiting for Hunter."""
     async def alerts():
         found = await api_json("GET", "/api/machine/alerts", "fetch the machine alerts",
                                params={"include_ended": "false", "limit": BRIEF_ALERTS_SHOWN + 1})
@@ -2746,8 +2853,12 @@ async def brief_attention_lines(now: datetime) -> list[str]:
         word = "request is" if len(waiting) == 1 else "requests are"
         return [f"{count} approval {word} waiting for you: /approvals"]
 
+    async def lessons():
+        waiting = (await api_json("GET", "/api/grok", "read Grok's state"))["lessons_proposed"]
+        return [f"{lessons_waiting(waiting)}: /grok lessons"] if waiting else []
+
     lines = [*await _brief_part("machine alerts", alerts), *await _brief_part("GitHub status", github),
-             *await _brief_part("approvals", approvals)]
+             *await _brief_part("approvals", approvals), *await _brief_part("Grok lessons", lessons)]
     return ["Needs attention:", *(lines or ["Nothing that APEX can see"])]
 
 
@@ -3080,6 +3191,7 @@ async def cmd_pasted(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def build_app() -> Application:
     app = (Application.builder().token(settings.telegram_bot_token)
+           .request(sending.ReplyRequest())
            .post_init(start_background).post_shutdown(stop_background).build())
     # Group -1 runs before the commands (group 0), and does not stop them
     app.add_handler(TypeHandler(Update, log_update), group=-1)
