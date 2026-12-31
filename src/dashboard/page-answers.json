@@ -1303,6 +1303,103 @@
     "count": 0
    }
   },
+  "/api/findings/daily": {
+   "day": "2026-12-31",
+   "picks": [
+    {
+     "finding_id": "0c2d89ea-fcfe-4c38-a054-39136209c949",
+     "project": {
+      "id": "d933b9f7-1a2e-433c-a1d8-279a39193388",
+      "apex_id": "APEX-SAAS-202612-6165",
+      "key": "EXS",
+      "name": "Example Shop"
+     },
+     "severity": "high",
+     "type": "bug-fix",
+     "title": "A made-up error on the checkout page",
+     "why": "It happened 12 times.",
+     "said": null,
+     "step": "Look at the made-up stack trace.",
+     "evidence": [
+      {
+       "source": "Sentry",
+       "text": "12 events in 24 hours",
+       "at": null
+      }
+     ],
+     "points": 70,
+     "new": false,
+     "status": "new"
+    }
+   ],
+   "still_open": 0,
+   "held": 0,
+   "open": [],
+   "read": [
+    {
+     "source": "Costs",
+     "at": null,
+     "projects": []
+    },
+    {
+     "source": "Tasks",
+     "at": null,
+     "projects": []
+    },
+    {
+     "source": "Friction log",
+     "at": null,
+     "projects": []
+    }
+   ],
+   "skipped": [
+    {
+     "source": "GitHub",
+     "why": "no GitHub repo is set",
+     "projects": [
+      "EXS",
+      "EXB"
+     ],
+     "set_up": false
+    },
+    {
+     "source": "Hosting",
+     "why": "not set up",
+     "projects": [
+      "EXS"
+     ],
+     "set_up": false
+    },
+    {
+     "source": "GA4",
+     "why": "not set up",
+     "projects": [
+      "EXS"
+     ],
+     "set_up": false
+    },
+    {
+     "source": "Search Console",
+     "why": "not set up",
+     "projects": [
+      "EXS"
+     ],
+     "set_up": false
+    }
+   ],
+   "model": null,
+   "note": "the local model gave no answer: no model is asked for made-up answers",
+   "on": true,
+   "id": "73309fac-944f-4724-9840-ed6daf4b6017",
+   "written_at": "2026-12-31T21:24:33.534898Z",
+   "message": "Oracle's findings for Thursday, Dec 31\n\n1. 0c2d89 [high] EXS: A made-up error on the checkout page\nWhy: It happened 12 times.\n- Sentry: 12 events in 24 hours\nDo: Look at the made-up stack trace.\n\nMark one: /recommend <ref> accepted (or reviewed, in-progress, done, rejected)",
+   "brief": [
+    "Oracle's findings today (1):",
+    "0c2d89 [high] EXS: A made-up error on the checkout page",
+    "Do: Look at the made-up stack trace",
+    "With the evidence: /recommend today."
+   ]
+  },
   "/api/friction": {
    "days": 30,
    "items": [

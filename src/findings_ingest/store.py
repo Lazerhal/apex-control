@@ -40,6 +40,8 @@ QUIET_RATIONALE = {
     "sentry": "No events in the last 24 hours at the last read (or resolved in Sentry). Before: ",
     "plausible": "Back within the usual range at the last read. Before: ",
     "posthog": "Back within the usual range at the last read. Before: ",
+    # Oracle's daily look (src/daily_findings.py)
+    "daily": "Oracle's last daily look didn't find this any more. Before: ",
     # The credit watchdog (src/ledger/watchdog.py)
     "ledger": "Not at a threshold at the last look (what is spent, watched or read changed). "
               "Before: ",
@@ -52,7 +54,7 @@ QUIET_RATIONALE = {
     "oracle look": NOT_SEEN,
 }
 # The module a source's findings come from, when it isn't sentinel
-MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle"}
+MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle", "daily": "oracle"}
 
 
 def ref_of(signals) -> str | None:

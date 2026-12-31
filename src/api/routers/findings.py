@@ -1,8 +1,8 @@
 """The Findings page: Oracle's recommendations for every live project, and marking them.
 
 Findings live in the recommendations table. Sentinel's findings ingestor (src/findings_ingest)
-writes them from Sentry errors and Plausible traffic once those are set up; Oracle's daily
-improvement engine comes later. Until then the list may well be empty.
+writes them from Sentry errors and Plausible traffic once those are set up, and Oracle's daily look
+(src/daily_findings.py) from everything else APEX stores.
 """
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +16,7 @@ from sqlalchemy.orm import contains_eager
 from src.api.schemas import (
     FINDING_CLOSED_STATUSES, FindingItem, FindingUpdate, ProjectKeyRef, SafeText,
 )
+from src import daily_findings
 from src.config import get_settings
 from src.db.models import (
     Event, JobsRegistry, Project, Recommendation, SchedulerJob, not_parked,
@@ -148,6 +149,13 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
                                       count=len(settings.plausible_site_list)),
         posthog=FindingsCheckSource(on=settings.posthog_ready,
                                     count=len(settings.posthog_project_list)))
+
+
+@router.get("/daily", response_model=daily_findings.ShownList | None)
+async def the_daily_list(db: AsyncSession = Depends(get_db)):
+    """Oracle's newest daily list: what it named, why, on what evidence, and what it could not look at,
+    each finding with its status now. Null until the first one."""
+    return await daily_findings.newest(db)
 
 
 @router.patch("/{finding_id}", response_model=FindingItem)
