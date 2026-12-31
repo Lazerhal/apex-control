@@ -267,10 +267,11 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
                 print(text + "\n")
             else:
                 one.said.write_text(json.dumps({"text": text, "broken": broken}))
-                if not await still_open(one, pr[1], pr[2]):
+                there = again and await is_there(pr[1], pr[2], text, one.taken_at)
+                if not there and not await still_open(one, pr[1], pr[2]):  # asked last
                     shutil.rmtree(one.folder, ignore_errors=True)
                     continue
-                if not (again and await is_there(pr[1], pr[2], text, one.taken_at)):
+                if not there:
                     await post(pr[1], pr[2], text)
         except vision.NoTurn:
             held, tried = True, tried - 1  # it waits where it is

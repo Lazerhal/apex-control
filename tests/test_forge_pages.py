@@ -510,6 +510,8 @@ async def left(client, db, apx, tmp_path, monkeypatch):  # noqa: F811
                 if left.meanwhile:
                     await left.meanwhile()
                 return json.dumps({"state": left.state})
+            if left.meanwhile:
+                await left.meanwhile()
             asked = re.fullmatch(r"repos/example/shop/issues/7/comments\?since=\d{4}-\d\d-\d\dT[\d:]{8}Z"
                                  r"&per_page=100&page=(\d+)", args[1])
             if asked[1] == "1":
@@ -660,6 +662,20 @@ async def test_what_changed_while_github_answered(left, db):
     folder = await left(SHOP)
     left.meanwhile = lambda: db.execute("update change_requests set status = 'queued', pr_url = null")
     assert await forge_look.run(reader=reader(FINE, FINE)) == 0 and left.posts == [] and not folder.exists()
+
+
+async def test_what_changed_while_an_earlier_comment_was_looked_for(left, db):
+    folder = await left(SHOP)
+    left.fails = True
+    with pytest.raises(forge_look.LookError):
+        await forge_look.run(reader=reader(FINE, FINE))
+    left.fails, left.state = False, "open"
+
+    async def meanwhile():
+        left.meanwhile = None  # only while the comments are read, which come first
+        await db.execute("update change_requests set status = 'queued', pr_url = null")
+    left.meanwhile = meanwhile
+    assert await forge_look.run(reader=reader()) == 0 and left.posts == [] and not folder.exists()
 
 
 async def test_pages_past_the_limit_are_named(left):
