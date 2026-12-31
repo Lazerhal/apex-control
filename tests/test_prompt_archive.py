@@ -309,6 +309,14 @@ async def test_a_pr_the_login_cannot_see_yet_is_tried_again(client, forge, githu
     assert await read_results() == 5
 
 
+async def test_one_never_tried_is_read_even_after_a_long_stop(client, forge, github, db):
+    await forge.request(text="one")
+    await collect()
+    await db.execute("update prompt_archive set created_at = now() - interval '20 days'")
+    github.pulls[101] = {"commits": 1, "body": pr_body("one", "Did.")}
+    assert await read_results() == 1
+
+
 @pytest.mark.parametrize("answer", [None, [], "a page"])
 async def test_an_answer_that_is_no_pr_is_asked_for_again(client, forge, github, monkeypatch, answer):
     await forge.request(text="one")

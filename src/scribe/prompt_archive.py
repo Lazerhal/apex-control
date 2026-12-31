@@ -203,7 +203,8 @@ async def read_results(db: AsyncSession, now: datetime) -> int:
     A PR that can't be read now is tried again in the next runs, those not tried yet first, so one
     that never works doesn't keep the others waiting."""
     await db.execute(update(PromptArchive).where(
-        PromptArchive.result_pending, PromptArchive.created_at <= now - READ_FOR)
+        PromptArchive.result_pending, PromptArchive.created_at <= now - READ_FOR,
+        PromptArchive.checked_at.is_not(None))  # one never tried, as after a long stop, still is
         .values(result_pending=False))
     # The request's own PR: the entry's link is Hunter's to change
     waiting = (await db.execute(
