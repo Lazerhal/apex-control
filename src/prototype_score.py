@@ -17,13 +17,15 @@ is kept is in projects.metadata["prototype"]:
 
 - first, commit, code, tests, looked: the first commit's day, the commit looked at, its number of code
   and test files, and the day of that look. refused: why the last look failed; the rest is from before
-- waiting, live: the last day APEX saw it before it was live, and the first day it saw it live
+- waiting, live: the last day APEX saw it before it was live, and the first day it saw it live. missed:
+  true when it was live before anybody looked, so that day isn't known and never will be
 - own: {line: {"value", "reason", "at"}}, what Hunter set: it always counts
 - words: {"basis", "went_well", "holds_back", "tries"}, the model's sentences and what they were made from
 """
 import argparse
 import asyncio
 import logging
+import re
 import sys
 import uuid
 from collections import defaultdict
@@ -107,6 +109,7 @@ class Memory:
     refused: str | None = None
     waiting: date | None = None
     live: date | None = None
+    missed: bool = False
     own: dict[str, dict] = field(default_factory=dict)
     words: dict = field(default_factory=dict)
 
@@ -120,7 +123,7 @@ class Memory:
         return cls(
             _day(kept.get("first")), text_of(kept.get("commit")) or None, _number(kept.get("code")),
             _number(kept.get("tests")), _day(kept.get("looked")), text_of(kept.get("refused")) or None,
-            _day(kept.get("waiting")), _day(kept.get("live")),
+            _day(kept.get("waiting")), _day(kept.get("live")), kept.get("missed") is True,
             {line: {"value": value_of(mine["value"]), "reason": text_of(mine.get("reason")),
                     "at": text_of(mine.get("at"))}
              for line, mine in own.items()
@@ -132,7 +135,7 @@ class Memory:
             return value.isoformat() if value else None
         return {"first": day(self.first), "commit": self.commit, "code": self.code, "tests": self.tests,
                 "looked": day(self.looked), "refused": self.refused, "waiting": day(self.waiting),
-                "live": day(self.live), "own": self.own, "words": self.words}
+                "live": day(self.live), "missed": self.missed, "own": self.own, "words": self.words}
 
 
 async def _change(session_factory, project_id: uuid.UUID, change) -> Memory | None:
@@ -183,10 +186,15 @@ class Look:
     refused: str | None = None
 
 
+# In a test folder, or named like a test, but none
+NO_TEST_FOLDERS = frozenset(("fixtures", "testdata", "__snapshots__", "stories"))
+NO_TEST = re.compile(r"(?:__init__|conftest|(?:.*[._-])?(?:setup|helpers?|utils?|stories))\.\w+$")
+
+
 def _is_test(path: str) -> bool:
     *folders, name = path.lower().split("/")
-    return (_is_code(name) and not OTHER_FOLDERS & set(folders)
-            and bool(TEST_FOLDERS & set(folders) or TEST_FILE.match(name)))
+    return (_is_code(name) and not (OTHER_FOLDERS | NO_TEST_FOLDERS) & set(folders)
+            and bool(TEST_FOLDERS & set(folders) or TEST_FILE.match(name)) and not NO_TEST.match(name))
 
 
 async def look(project: Project, before: Memory) -> Look:
@@ -226,11 +234,16 @@ def _remember(seen: Look, today: date):
         if not seen.refused:
             memory.first, memory.commit = seen.first, seen.commit
             memory.code, memory.tests, memory.looked = seen.code, seen.tests, today
-        if not launched(project):
-            memory.waiting = today
-        elif memory.live is None and memory.waiting and today - memory.waiting <= LIVE_GAP:
+        if project.stage != ProjectStage.live.value:
+            # A paused one with an address may have been live: that says nothing about when
+            if not launched(project):
+                memory.waiting = today
+        elif memory.live is None and not memory.missed:
             # Only when APEX saw it just before that: else it may have been live for months
-            memory.live = today
+            if memory.waiting and today - memory.waiting <= LIVE_GAP:
+                memory.live = today
+            else:
+                memory.missed = True
     return change
 
 
@@ -485,14 +498,14 @@ def _wants_words(build: Build) -> bool:
 
 
 async def _word(session_factory, build: Build, model) -> bool:
-    """Has the model word one build, and keeps what can stand. False: no answer, stop asking."""
+    """Has the model word one build, and keeps what can stand. False: the GPU has no turn, stop asking."""
     from src.llm import GpuBusyError, GpuHeldError, ProviderError
     made_from = basis(build.card)
     try:
         words = await _ask(model, build)
-    except (GpuHeldError, GpuBusyError, ProviderError) as e:
+    except ProviderError as e:  # not a try: the next run asks again
         logger.info("No words for the scorecard of %s: %s", build.project.key or build.project.apex_id, e)
-        return False  # not a try: the next run asks again
+        return not isinstance(e, (GpuHeldError, GpuBusyError))
 
     def change(_, memory: Memory) -> None:
         same = memory.words.get("basis") == made_from
@@ -588,7 +601,8 @@ async def _main(key: str | None, write: bool, worded: bool, model=None) -> int:
         print(f"There is no project {key.upper()[:20]}")
         return 1
     if not key and not found.builds:
-        print(f"No new builds: no project's first commit is at most {NEW_DAYS} days old.")
+        print(f"No new builds{' that APEX can tell' if found.unsure else ''}: no first commit at most "
+              f"{NEW_DAYS} days ago.")
     print("Saved." if write else "Nothing was saved.")
     return 1 if failed else 0
 

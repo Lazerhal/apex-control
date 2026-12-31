@@ -71,6 +71,8 @@ NOT_TO_EARN = ("infrastructure", "governed-system")
 EARNING = {"billing": "taking payment", "affiliate": "affiliate links"}
 # Live within this many days gets all the points, after this many none
 FAST_DAYS, SLOW_DAYS = 14, 90
+# The points of 10 that one which isn't live yet can have
+NOT_LIVE_AT_MOST = 6
 # A repo with a test file for every so many code files has enough of them
 CODE_FILES_A_TEST = 10
 # Outside services: up to this many are no burden, from this many they are all the burden there is
@@ -132,6 +134,8 @@ class Check:
     fix: str
     evidence: tuple[str, ...] = ()
     urgent: bool = False  # broken now: it comes before anything else
+    # The same without what changes every day, for the local model: it is asked again for other facts
+    steady: str | None = None
 
 
 def plural(n: int, one: str, many: str | None = None) -> str:
@@ -181,13 +185,18 @@ def _quality(f: Facts) -> list[Check]:
     fix = ("bring back what is down: the Integrations page names it" if f.down else
            "solve its critical problems first: the Findings page and its known issues have them" if critical else
            "work through its high problems: the Findings page and its known issues have them")
-    problems = Check(
-        " and ".join(said) if said else "No critical or high problem is open in APEX",
-        max(0.0, 5 - 2.5 * (len(critical) + len(f.down)) - len(high)), 5, fix,
-        tuple([f"Down: {name}" for name in f.down[:SHOWN]]
-              + [f"{p.severity.capitalize()}: {p.text}" for p in (critical + high)[:SHOWN]]
-              + [f"Not read lately, so it may be down: {name}" for name in f.not_read[:SHOWN]]),
-        urgent=bool(critical or f.down))
+    if f.not_read and not said:
+        problems = Check("No critical or high problem is open in APEX, but whether what hosts it is up isn't known",
+                         None, 5, "look at its hosts on the Integrations page: APEX couldn't read them lately",
+                         tuple(f"Not read lately: {name}" for name in f.not_read[:SHOWN]))
+    else:
+        problems = Check(
+            " and ".join(said) if said else "No critical or high problem is open in APEX",
+            max(0.0, 5 - 2.5 * (len(critical) + len(f.down)) - len(high)), 5, fix,
+            tuple([f"Down: {name}" for name in f.down[:SHOWN]]
+                  + [f"{p.severity.capitalize()}: {p.text}" for p in (critical + high)[:SHOWN]]
+                  + [f"Not read lately, so it may be down: {name}" for name in f.not_read[:SHOWN]]),
+            urgent=bool(critical or f.down))
     states = {PASSES: ("The checks on its main branch pass", 5),
               FAILS: ("The checks on its main branch fail", 0),
               NO_CHECKS: ("No checks run on its main branch", 0)}
@@ -219,16 +228,18 @@ def _speed(f: Facts) -> list[Check]:
     if days <= FAST_DAYS:
         return [Check(f"{plural(days, 'day')} since its first commit: too early to say", None, 10,
                       "put a first version live, however small", (first,))]
-    # It can only take longer than this
+    # It can only take longer than this, and what isn't live yet hasn't gone well yet
     return [Check(f"Its stage isn't live yet, {plural(days, 'day')} after its first commit",
-                  10 * _ramp(days, FAST_DAYS, SLOW_DAYS), 10,
-                  "put a first version live, however small", (first,))]
+                  min(NOT_LIVE_AT_MOST, 10 * _ramp(days, FAST_DAYS, SLOW_DAYS)), 10,
+                  "put a first version live, however small", (first,), steady="Its stage isn't live yet")]
 
 
 def _monetization(f: Facts) -> list[Check]:
     checks = []
-    # Before it is live no income is no news, but what did come in counts
-    if f.launched or (f.income_usd or 0) > 0:
+    if not f.launched and not (f.income_usd or 0) > 0:  # what did come in counts all the same
+        checks.append(Check("It isn't live yet, so whether it earns can't be known", None, 6,
+                            "put a first version live, however small"))
+    else:
         fix = "find out what somebody would pay for, and ask for it on the site"
         if f.income_usd is None:
             checks.append(Check(f"What it earns isn't known: {f.income_unseen or 'APEX reads no income for it'}",
@@ -330,6 +341,11 @@ class Scored:
         return self.left_out or ". ".join(check.said for check in self.checks)
 
     @property
+    def steady(self) -> str:
+        """The reason as the local model gets it."""
+        return self.left_out or ". ".join(check.steady or check.said for check in self.checks)
+
+    @property
     def evidence(self) -> list[str]:
         return [said for check in self.checks for said in check.evidence if said]
 
@@ -381,7 +397,9 @@ def text_of(value, limit: int = MAX_REASON) -> str:
 def _worth(checks: list[Check]) -> int | None:
     known = [check for check in checks if check.got is not None]
     of = sum(check.of for check in known)
-    if not known or of <= HALF_A_LINE * sum(check.of for check in checks):
+    # What is broken is no less broken while the rest isn't known
+    if not known or (of <= HALF_A_LINE * sum(check.of for check in checks)
+                     and not any(check.urgent for check in known)):
         return None
     return _round(LOWEST + (HIGHEST - LOWEST) * sum(check.got for check in known) / of)
 
@@ -425,6 +443,10 @@ def _band(score: int) -> str:
     return WELL if score >= WELL_AT else MIXED if score >= MIXED_AT else WEAK
 
 
+def _broken(lines: list[Scored]) -> bool:
+    return any(check.urgent for one in lines for check in one.checks)
+
+
 def _summary(lines: list[Scored], score: int | None, result: str, low: int, high: int) -> str:
     unknown = [one for one in lines if one.counts and one.value is None]
     if score is None:
@@ -433,6 +455,8 @@ def _summary(lines: list[Scored], score: int | None, result: str, low: int, high
                 f"{sum(one.counts for one in lines)} {'has' if known == 1 else 'have'} a value. "
                 f"Not known: {_names(unknown)}.")
     parts = [f"{score} of 100: {result}"]
+    if result != _band(score):
+        parts.append("Something is broken now, so it isn't called better than that")
     strong = sorted((one for one in lines if one.value is not None and one.value >= GOOD_FROM),
                     key=lambda one: -one.value)
     weak = sorted((one for one in lines if one.value is not None and one.value <= WEAK_TO),
@@ -465,6 +489,8 @@ def judge(facts: Facts, own: dict | None = None) -> Card:
     score = _round(10 * points / weight) if weight >= ENOUGH * whole else None
     low, high = (_round(10 * (points + (whole - weight) * end) / whole) for end in (LOWEST, HIGHEST))
     result = TOO_LITTLE if score is None else _band(score)
+    if result == WELL and _broken(lines):
+        result = MIXED
     return Card(lines, result, score, low, high, _summary(lines, score, result, low, high),
                 _next_step(lines, score))
 
@@ -503,7 +529,7 @@ _PRAISE = re.compile(
 
 def _lines_for_model(lines: list[Scored]) -> list[str]:
     """Only sentences written here: never a finding's title or anything else that others wrote."""
-    return [f"{one.line.name}: {one.reason}." for one in lines]
+    return [f"{one.line.name}: {one.steady}." for one in lines]
 
 
 def _worked_out(lines: list[Scored]) -> list[Scored]:
@@ -528,20 +554,22 @@ def basis(card: Card) -> str | None:
 
 def _fits(sentence, about: list[Scored], others: list[Scored], banned: re.Pattern) -> str:
     """The sentence when it is about these lines and says nothing that their facts don't, else ""."""
-    text = text_of(sentence, MAX_WORDS + 1)
+    text = text_of(sentence, 2 * MAX_WORDS)  # longer than what is kept: a cut one must not pass
+    if text and text[-1] not in ".!":
+        text += "."
     if not text or len(text) > MAX_WORDS or re.search(r"https?:|www\.|[<>`{}\[\]]", text):
         return ""
     # Names are looked for as whole words
     said = {word.casefold() for word in re.findall(_WORD, text)}
     if not any(one.line.id in said for one in about) or any(one.line.id in said for one in others):
         return ""
-    facts = " ".join(one.reason for one in about if one.line.id in said)
+    facts = " ".join(one.steady for one in about if one.line.id in said)
     if not set(_NUMBER.findall(text)) <= set(_NUMBER.findall(facts)):
         return ""
     known = {word.casefold() for word in re.findall(_WORD, facts)}
     if any(word[0].casefold() not in known for of in (banned, _COUNTED) for word in of.finditer(text)):
         return ""
-    return text if text[-1] in ".!" else f"{text}."
+    return text
 
 
 def read_words(answer: str, card: Card) -> dict[str, str]:
