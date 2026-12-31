@@ -83,9 +83,18 @@ def hours_over(settings, any_hour: bool) -> bool:
     return not any_hour and not in_hours(now, settings.gpu_backlog_window)
 
 
-async def wanted(settings, ours: frozenset[str] = frozenset()) -> str | None:
+async def wanted(ours: frozenset[str] = frozenset()) -> str | None:
     """Why the backlog can't use the GPU now, or None. ours: the names in the GPU's queue of what it
-    is doing itself."""
+    is doing itself. With no way to know, it stops: nobody waits for this work, and the next round
+    looks again."""
+    try:
+        return await _wanted(ours)
+    except Exception as e:
+        logger.warning("Whether the GPU is wanted could not be told (%s)", type(e).__name__)
+        return f"APEX couldn't tell whether the GPU is wanted ({type(e).__name__})"
+
+
+async def _wanted(ours: frozenset[str]) -> str | None:
     if await night_batch.apex_paused():
         return "APEX is paused (/pause)"
     if night_batch.running():
@@ -123,11 +132,7 @@ async def _until_wanted(settings, ours: frozenset[str], any_hour: bool) -> str:
         await asyncio.sleep(WATCH_SECONDS)
         if hours_over(settings, any_hour):
             return HOURS_OVER
-        try:
-            reason = await wanted(settings, ours)
-        except Exception as e:  # with no way to know, it stops: nobody waits for this work
-            reason = f"APEX couldn't tell whether the GPU is wanted ({type(e).__name__})"
-        if reason:
+        if reason := await wanted(ours):
             return reason
 
 
@@ -219,7 +224,7 @@ async def _claude(round_: Round, night: Night, settings, now: datetime, may_star
         for job, sample in todo:
             if not may_start():
                 return
-            if reason := await wanted(settings):
+            if reason := await wanted():
                 raise Yielded(reason)
             try:
                 answer = await claude.ask(job, sample, settings, now)
@@ -241,7 +246,7 @@ async def _no_answer(round_: Round, night: Night, settings, who: str, why: str) 
     """A model gave nothing. When something else wants the GPU, that is why: then Yielded is raised.
     Else it is the model's own trouble (it is down, or the card has no room for it), and what doesn't
     need it goes on."""
-    if await wanted(settings):
+    if await wanted():
         raise Yielded(why)
     _failed(round_, night, who, why)
 
@@ -282,7 +287,7 @@ async def run_round(settings=None, any_hour: bool = False) -> Round:
             return any_hour or (time.monotonic() - started < START_WITHIN
                                 and not hours_over(settings, any_hour))
         try:
-            if reason := await wanted(settings) or await card_busy():
+            if reason := await wanted() or await card_busy():
                 raise Yielded(reason)
             await _index(round_, _tonight, settings, any_hour)
             while True:

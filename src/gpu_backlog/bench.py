@@ -243,11 +243,11 @@ async def uses(db: AsyncSession, now: datetime) -> dict[str, Use]:
     it is no small job (Forge, Grok)."""
     kinds = {task: job.key for job in TYPES for task in job.tasks}
     cost = case((ModelRun.cost_usd == Decimal("NaN"), 0), else_=func.coalesce(ModelRun.cost_usd, 0))
+    ok = ModelRun.status == "ok"
     rows = await db.execute(
-        select(ModelRun.task_type, ModelRun.provider,
-               func.count().filter(ModelRun.status == "ok"), func.sum(cost),
-               func.coalesce(func.sum(ModelRun.input_tokens), 0),
-               func.coalesce(func.sum(ModelRun.output_tokens), 0))
+        select(ModelRun.task_type, ModelRun.provider, func.count().filter(ok), func.sum(cost),
+               func.coalesce(func.sum(ModelRun.input_tokens).filter(ok), 0),
+               func.coalesce(func.sum(ModelRun.output_tokens).filter(ok), 0))
         .where(ModelRun.task_type.in_(kinds), ModelRun.routing_class != ON_A_PLAN,
                ModelRun.created_at >= now - timedelta(days=MONTH_DAYS))
         .group_by(ModelRun.task_type, ModelRun.provider))

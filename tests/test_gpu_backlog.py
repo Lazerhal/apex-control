@@ -378,6 +378,10 @@ async def test_the_money(db):
     # Refused by a hold: it never ran
     await db.execute("insert into model_runs (id, task_type, model, provider, routing_class, status) "
                      "values (gen_random_uuid(), 'austin.understand', 'm', 'local', '1', 'failed')")
+    # Its answer was of no use: it counts for nothing either
+    await db.execute("insert into model_runs (id, task_type, model, provider, routing_class, status, "
+                     "input_tokens, output_tokens) values (gen_random_uuid(), 'austin.understand', "
+                     "'m', 'local', '1', 'failed', 1000000, 100000)")
     await add_run("austin.understand", "local", 0)
     await add_run("austin.understand", "local", 0, days=40)  # too long ago
     await add_run("scout.research", "anthropic", 4, routing="2")
@@ -753,6 +757,8 @@ async def test_when_it_cant_tell_it_stops(db, router, settings, card, monkeypatc
     monkeypatch.setattr(night_batch, "apex_paused", broken)
     async with asyncio.timeout(5):
         assert "couldn't tell" in (await going).stopped
+    # It is no fault of a round's: the night goes on once it can tell again
+    assert "couldn't tell" in (await run.run_round(settings)).stopped and not run._tonight.broken
 
 
 # ── A round ───────────────────────────────────────────────────────
@@ -1033,6 +1039,13 @@ async def test_the_command(db, settings, router, card, capsys, monkeypatch):
     assert await cli._main(["check", "--claude"]) == 0
     assert "so it wasn't asked" in capsys.readouterr().out
     assert router.by("claude") == [f"notes/{s.key}" for s in JOB.samples if s is not JOB.samples[1]]
+    before = len(router.asked)
+    card[:] = [90.0]
+    assert await cli._main(["check"]) == 1
+    shown = capsys.readouterr().out
+    assert "The GPU now: something else is using the GPU (90%)" in shown
+    assert "qwen3:14b: not asked" in shown and len(router.asked) == before
+    card[:] = [0.0]
     router.reply["agent"] = httpx.Response(401)
     assert await cli._main(["check"]) == 1
     assert "gpt-oss:20b: agent returned 401" in capsys.readouterr().out
