@@ -4,9 +4,11 @@ Every call to a model on this PC goes through here first: the "local" model in L
 local reviews, the overnight batch's drafts) and Hermes. A job says which Ollama model it needs and
 whether someone waits on it:
 
-- interactive: Austin's replies (Hermes, /scout private), voice memos and pictures. They go first.
-- batch: the overnight batch and the local reviews. They take turns behind interactive jobs, and
-  never take the last slot, so a question from Hunter does not wait behind them.
+- interactive: Austin's replies (Hermes, /scout private), voice memos, pictures and a semantic
+  search. They go first.
+- batch: the overnight batch, the local reviews and the semantic index. They take turns behind
+  interactive jobs, and never take the last slot, so a question from Hunter does not wait behind
+  them.
 
 The card holds one model at a time (OLLAMA_MAX_LOADED_MODELS=1) and answers two questions at once
 (OLLAMA_NUM_PARALLEL=2, infra/ollama). So jobs for the loaded model share its two slots, and a job
@@ -64,6 +66,8 @@ MODEL_BYTES = {
     # "vision" (src/vision.py): num_ctx 16384, q8_0 cache, 2 slots. Not measured yet: its 6.2 GB
     # file, about 2.6 GB of cache and room to work on a picture
     "qwen3-vl:8b-instruct": int(10.5e9),
+    # "embed" (src/semantic): num_ctx 4096. Not measured yet: its 0.64 GB file with room to spare
+    "qwen3-embedding:0.6b": int(2e9),
 }
 HEADROOM_BYTES = 256 * 2**20  # left over for Windows' own changes while a model loads
 # How long a job waits for the GPU before it is given up, unless its caller says otherwise

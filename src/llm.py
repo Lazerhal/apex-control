@@ -8,6 +8,7 @@ the GPU broker (src/gpu_broker.py) gives the call its turn.
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import time
 import uuid
@@ -49,6 +50,10 @@ MODELS = {
                     sees=True),
     "nemotron": Model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", "1.5", on_this_pc=False,
                       deadline=125, free=True),
+}
+# Models that turn a text into a vector rather than answer it (EmbeddingModel). On this PC only
+EMBEDDING_MODELS = {
+    "embed": Model("local", "qwen3-embedding:0.6b", "1", on_this_pc=True, deadline=65, free=True),
 }
 
 
@@ -97,13 +102,13 @@ def _cost(response: httpx.Response, free: bool) -> Decimal | None:
     return cost if cost.is_finite() and 0 <= cost < 10_000 else None
 
 
-class RoutedModel:
-    """One of MODELS, asked through LiteLLM."""
+class _Routed:
+    """A model asked through LiteLLM: its turn on the GPU, the call and its log."""
+    models: dict[str, Model]
 
     def __init__(self, name: str, api_key: str, transport=None, session_factory=None,
-                 max_tokens: int = MAX_ANSWER_TOKENS, gpu_kind: str = gpu_broker.BATCH,
-                 gpu_wait: float | None = None, broker: gpu_broker.GpuBroker | None = None,
-                 gpu_stop_on_hold: bool = False):
+                 gpu_kind: str = gpu_broker.BATCH, gpu_wait: float | None = None,
+                 broker: gpu_broker.GpuBroker | None = None, gpu_stop_on_hold: bool = False):
         """transport is for tests. session_factory defaults to the app's sessions.
 
         gpu_kind: for a model on this PC, "interactive" when someone waits on the answer, else
@@ -112,11 +117,10 @@ class RoutedModel:
         wait for it to end. broker defaults to this process's."""
         if gpu_kind not in gpu_broker.KINDS:
             raise ValueError(f"gpu_kind must be one of {gpu_broker.KINDS}")
-        self.name, self.spec = name, MODELS[name]
+        self.name, self.spec = name, self.models[name]
         self.model = self.spec.model
         self.api_key = api_key.strip()
         self.transport, self.session_factory = transport, session_factory
-        self.max_tokens = max_tokens
         self.gpu_kind, self.gpu_wait, self.broker = gpu_kind, gpu_wait, broker
         self.gpu_stop_on_hold = gpu_stop_on_hold
 
@@ -128,20 +132,15 @@ class RoutedModel:
                           self.gpu_wait if wait is None else wait,
                           stop_on_hold=self.gpu_stop_on_hold)
 
-    async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
-                       project_id: uuid.UUID | None = None,
-                       fallback_reason: str | None = None, gpu_wait: float | None = None,
-                       picture: str | None = None, schema: dict | None = None) -> str:
-        """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
-        gpu_wait: for this call, how long it may wait for its turn on the GPU. picture: one to ask
-        about, as a data: URL; always taken as private. schema: a JSON schema the answer follows."""
-        if (sensitive or picture is not None) and not self.spec.on_this_pc:
+    async def _logged(self, call, *, task_type: str, sensitive: bool,
+                      project_id: uuid.UUID | None = None, fallback_reason: str | None = None,
+                      gpu_wait: float | None = None):
+        """What call(run) gives, asked on the model's turn and logged in model_runs."""
+        if sensitive and not self.spec.on_this_pc:
             raise ValueError(f"sensitive work must not go to {self.name}")
-        if picture is not None and not self.spec.sees:
-            raise ValueError(f"{self.name} can't read a picture")
         run = ModelRun(project_id=project_id, task_type=task_type, model=self.model,
                        provider=self.spec.provider, routing_class=self.spec.routing_class,
-                       data_sensitivity="high" if sensitive or picture is not None else "low",
+                       data_sensitivity="high" if sensitive else "low",
                        fallback_occurred=fallback_reason is not None,
                        fallback_reason=fallback_reason and fallback_reason[:200],
                        status="failed", error="cut off")  # until it turns out otherwise
@@ -150,7 +149,7 @@ class RoutedModel:
             try:
                 async with self._gpu_turn(task_type, gpu_wait):
                     started = time.monotonic()  # the time on the model, not in the queue
-                    answer = await self._ask(system, user, run, picture, schema)
+                    answer = await call(run)
             except gpu_broker.GpuHeldNow as e:
                 raise GpuHeldError(str(e)) from None
             except gpu_broker.GpuUnavailable as e:
@@ -166,29 +165,23 @@ class RoutedModel:
                 logger.warning("LiteLLM gave no token count for %s", self.name)
             await log_run(run, self.session_factory)
 
-    async def _ask(self, system: str, user: str, run: ModelRun, picture: str | None = None,
-                   schema: dict | None = None) -> str:
+    async def _post(self, path: str, payload: dict, run: ModelRun) -> dict:
+        """LiteLLM's reply to the payload, with its tokens and cost put in the run."""
         if not self.api_key:
             raise ProviderError("LITELLM_APEX_KEY is not set")
-        question = user if picture is None else [
-            {"type": "text", "text": user}, {"type": "image_url", "image_url": {"url": picture}}]
-        shape = {} if schema is None else {"response_format": {
-            "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
         try:
             # httpx's timeouts are per read: this bounds the whole call
             async with asyncio.timeout(self.spec.deadline), httpx.AsyncClient(
                     transport=self.transport, trust_env=False,
                     timeout=httpx.Timeout(self.spec.deadline, connect=CONNECT_TIMEOUT)) as client:
                 response = await client.post(
-                    f"{LITELLM_URL}/v1/chat/completions",
+                    f"{LITELLM_URL}{path}",
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={"model": self.name, "temperature": 0.2, "stream": False,
-                          "max_tokens": self.max_tokens,
+                    json={"model": self.name,
                           # What the call is called in Langfuse
                           "metadata": {"trace_name": run.task_type,
                                        "generation_name": run.task_type},
-                          "messages": [{"role": "system", "content": system},
-                                       {"role": "user", "content": question}], **shape})
+                          **payload})
         except (httpx.TimeoutException, TimeoutError):
             raise ProviderError(f"{self.name} timed out") from None
         except httpx.HTTPError as e:
@@ -209,8 +202,73 @@ class RoutedModel:
         run.input_tokens = _tokens(body, "prompt_tokens")
         run.output_tokens = _tokens(body, "completion_tokens")
         run.cost_usd = _cost(response, self.spec.free)
-        try:
-            answer = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise ProviderError("the reply held no answer") from None
-        return _clean(answer, shaped=schema is not None)
+        return body
+
+
+class RoutedModel(_Routed):
+    """One of MODELS, asked a question."""
+    models = MODELS
+
+    def __init__(self, name: str, api_key: str, transport=None, session_factory=None,
+                 max_tokens: int = MAX_ANSWER_TOKENS, **options):
+        """options: the GPU's, as in _Routed."""
+        super().__init__(name, api_key, transport, session_factory, **options)
+        self.max_tokens = max_tokens
+
+    async def complete(self, system: str, user: str, *, task_type: str, sensitive: bool,
+                       project_id: uuid.UUID | None = None,
+                       fallback_reason: str | None = None, gpu_wait: float | None = None,
+                       picture: str | None = None, schema: dict | None = None) -> str:
+        """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
+        gpu_wait: for this call, how long it may wait for its turn on the GPU. picture: one to ask
+        about, as a data: URL; always taken as private. schema: a JSON schema the answer follows."""
+        if picture is not None and self.spec.on_this_pc and not self.spec.sees:
+            raise ValueError(f"{self.name} can't read a picture")
+        question = user if picture is None else [
+            {"type": "text", "text": user}, {"type": "image_url", "image_url": {"url": picture}}]
+        shape = {} if schema is None else {"response_format": {
+            "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
+
+        async def ask(run: ModelRun) -> str:
+            body = await self._post("/v1/chat/completions", {
+                "temperature": 0.2, "stream": False, "max_tokens": self.max_tokens,
+                "messages": [{"role": "system", "content": system},
+                             {"role": "user", "content": question}], **shape}, run)
+            try:
+                answer = body["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                raise ProviderError("the reply held no answer") from None
+            return _clean(answer, shaped=schema is not None)
+        # A picture is private whatever the caller says: _logged refuses a model outside this PC
+        return await self._logged(ask, task_type=task_type,
+                                  sensitive=sensitive or picture is not None,
+                                  project_id=project_id, fallback_reason=fallback_reason,
+                                  gpu_wait=gpu_wait)
+
+
+def _vectors(body: dict, wanted: int, dimensions: int) -> list[list[float]]:
+    """The reply's vectors in the order of the texts, or ProviderError: a missing, short or
+    non-finite one must never be stored as if it meant something."""
+    try:
+        found = {row["index"]: row["embedding"] for row in body["data"]}
+        vectors = [[float(x) for x in found[i]] for i in range(wanted)]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ProviderError("the reply held no usable vectors") from None
+    if len(body["data"]) != wanted or any(
+            len(v) != dimensions or not all(math.isfinite(x) for x in v) or not any(v)
+            for v in vectors):
+        raise ProviderError("the reply held no usable vectors")
+    return vectors
+
+
+class EmbeddingModel(_Routed):
+    """One of EMBEDDING_MODELS: texts in, one vector each out."""
+    models = EMBEDDING_MODELS
+
+    async def embed(self, texts: list[str], dimensions: int, *, task_type: str,
+                    gpu_wait: float | None = None) -> list[list[float]]:
+        """A vector of this many numbers for each text, in their order."""
+        async def ask(run: ModelRun) -> list[list[float]]:
+            body = await self._post("/v1/embeddings", {"input": texts}, run)
+            return _vectors(body, len(texts), dimensions)
+        return await self._logged(ask, task_type=task_type, sensitive=True, gpu_wait=gpu_wait)

@@ -42,6 +42,20 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
+  # Also routing class 1: turns texts into vectors for APEX's semantic search (src/semantic). It
+  # answers no questions
+  - model_name: embed
+    litellm_params:
+      model: ollama/qwen3-embedding:0.6b
+      api_base: http://ollama.internal:11434
+      num_ctx: 4096  # room for the longest piece src/semantic sends (MAX_CHARS)
+      keep_alive: 5m  # small and rarely used: the card is given back sooner than after a chat model
+      timeout: 60
+    model_info:
+      mode: embedding
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
   # Routing class 1.5: cheap and hosted, for non-sensitive work only. Never private repos,
   # customer data or machine-shop data
   - model_name: nemotron

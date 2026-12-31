@@ -9,7 +9,7 @@ import httpx
 import pytest
 import yaml
 
-from src.llm import MODELS, ProviderError, RoutedModel
+from src.llm import EMBEDDING_MODELS, MODELS, EmbeddingModel, ProviderError, RoutedModel
 from tests.conftest import ROOT
 
 KEY = "sk-key-123"
@@ -196,12 +196,54 @@ async def test_an_answer_outlives_a_broken_log(caplog):
     assert "Failed to log a call to qwen3:14b" in caplog.text and "the question" not in caplog.text
 
 
+def embedder(answer, **options):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return answer
+    made = EmbeddingModel("embed", KEY, httpx.MockTransport(handler), **options)
+    made.requests = requests
+    return made
+
+
+def vectors(*rows):
+    return {"data": [{"index": i, "embedding": v} for i, v in rows], "usage": {"prompt_tokens": 7}}
+
+
+async def test_vectors_come_in_the_order_of_the_texts(db):
+    llm = embedder(httpx.Response(200, json=vectors((1, [0, 1]), (0, [0.5, 0.5]))))
+    assert await llm.embed(["first secret", "second"], 2, task_type="t") == [[0.5, 0.5], [0, 1]]
+    (request,) = llm.requests
+    assert str(request.url) == "http://127.0.0.1:4000/v1/embeddings"
+    assert json.loads(request.content) == {
+        "model": "embed", "input": ["first secret", "second"],
+        "metadata": {"trace_name": "t", "generation_name": "t"}}
+    (row,) = await db.fetch("select * from model_runs")
+    assert (row["model"], row["provider"], row["data_sensitivity"], row["input_tokens"],
+            row["cost_usd"], row["status"]) == ("qwen3-embedding:0.6b", "local", "high", 7, 0, "ok")
+    assert "secret" not in str(dict(row))
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"data": None}, {"data": ["x"]}, vectors((0, [1, 0])), vectors((0, [1, 0]), (0, [1, 0])),
+    vectors((0, [1, 0]), (1, [1])), vectors((0, [1, 0]), (1, [0, 0])),
+    vectors((0, [1, 0]), (1, [1, "NaN"])), vectors((0, [1, 0]), (1, None)),
+    vectors((0, [1, 0]), (1, [1, 0]), (2, [1, 0]))])
+async def test_unusable_vectors_are_a_failure(db, body):
+    with pytest.raises(ProviderError, match="no usable vectors"):
+        await embedder(httpx.Response(200, json=body)).embed(["a", "b"], 2, task_type="t")
+    assert await db.fetchval("select status from model_runs") == "failed"
+
+
 def test_models_match_the_router():
     config = yaml.safe_load((ROOT / "infra/litellm/app/config.yaml").read_text())
     routed = {entry["model_name"]: entry["litellm_params"] for entry in config["model_list"]}
     prices = {entry["model_name"]: entry["model_info"] for entry in config["model_list"]}
-    assert routed.keys() - {"agent"} == MODELS.keys()  # agent is Hermes's, APEX's key can't use it
-    for name, spec in MODELS.items():
+    ours = {**MODELS, **EMBEDDING_MODELS}
+    assert routed.keys() - {"agent"} == ours.keys()  # agent is Hermes's, APEX's key can't use it
+    assert all(spec.on_this_pc for spec in EMBEDDING_MODELS.values())
+    for name, spec in ours.items():
         assert spec.free == (prices[name]["input_cost_per_token"] == 0
                              and prices[name]["output_cost_per_token"] == 0)
         assert routed[name]["model"].split("/", 1)[1] == spec.model
