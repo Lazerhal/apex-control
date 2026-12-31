@@ -10,19 +10,22 @@ import http.client
 import json
 import os
 import re
+import resource
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 DAY = re.compile(r"(\d{4}-\d\d-\d\d)([T ][\d:.]+(?:Z|[+-]\d\d:?\d\d)?)?")
 OUTPUT_KEPT = 3000  # characters of a build's or server's last words
+MAX_FILE_BYTES = 512 * 1024 * 1024  # of anything written in here: a build's output, a picture, a log
+MAX_BODY_BYTES = 32 * 1024 * 1024   # of what the site answers or a page sends
 # A stream that opens and says nothing. A real one would never end, and Chrome takes the picture once
 # the page has nothing left to load
 OPEN_STREAM = """window.EventSource=class{constructor(url){this.url=url;this.readyState=1;
@@ -88,6 +91,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_any(self):
         length = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= length <= MAX_BODY_BYTES:
+            self.close_connection = True
+            return self.say(413, b"", [])
         sent = self.rfile.read(length) if length else None
         path, under = urlsplit(self.path).path, self.server.job["api"]
         if path == under or path.startswith(under + "/"):
@@ -111,7 +117,9 @@ class Handler(BaseHTTPRequestHandler):
             site.request(self.command, self.path, body=sent,
                          headers={**headers, "Host": f"127.0.0.1:{self.server.job['front_port']}"})
             res = site.getresponse()
-            body = res.read()
+            body = res.read(MAX_BODY_BYTES + 1)
+            if len(body) > MAX_BODY_BYTES:
+                return self.say(502, b"The site answered with too much", [("Content-Type", "text/plain")])
         except (OSError, http.client.HTTPException):
             return self.say(502, b"The site did not answer", [("Content-Type", "text/plain")])
         finally:
@@ -167,7 +175,7 @@ def up(port: int) -> bool:
 
 def look(job: dict, out: Path) -> list[dict]:
     kept = json.loads(Path(job["answers"]).read_text())
-    days = (date.today() - date.fromisoformat(kept["made_up_on"])).days
+    days = (datetime.now(timezone.utc).date() - date.fromisoformat(kept["made_up_on"])).days
     answers = fresh(kept["answers"], days)
     if job["build"]:
         code, said = run(job["build"], job["build_seconds"])
@@ -199,6 +207,18 @@ def look(job: dict, out: Path) -> list[dict]:
     return pages
 
 
+def hold_back() -> None:
+    """For this and all it starts: no file grows without end, and when the PC runs out of memory, this
+    is what the system stops first, not APEX."""
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    most = MAX_FILE_BYTES if hard == resource.RLIM_INFINITY else min(MAX_FILE_BYTES, hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (most, most))
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass  # the limits on time are left
+
+
 def main(argv: list[str]) -> int:
     job, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
     try:
@@ -212,5 +232,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    hold_back()
     print(datetime.now().isoformat(timespec="seconds"), "started", flush=True)
     sys.exit(main(sys.argv[1:]))

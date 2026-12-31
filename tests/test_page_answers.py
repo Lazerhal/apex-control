@@ -128,9 +128,10 @@ async def test_the_answers_are_what_the_api_would_give(app, answers, client, db)
 async def test_every_page_has_its_answers(answers):
     asked = set()
     for file in [*DASHBOARD.glob("app/**/*.tsx"), *DASHBOARD.glob("components/**/*.tsx"),
-                 *DASHBOARD.glob("lib/*.ts")]:
-        # A call with nothing after the address only reads
-        for path in re.findall(r"""apiFetch\(\s*['"`](/[^'"`]*)['"`]\s*\)""", file.read_text()):
+                 *DASHBOARD.glob("lib/**/*.ts")]:
+        # A call that names no method only reads
+        for path in re.findall(r"""apiFetch\(\s*['"`](/[^'"`]*)['"`]\s*(?:\)|,(?!\s*\{[^}]*\bmethod\b))""",
+                               file.read_text()):
             path = re.sub(r"\?.*|\$\{\w*(?:Query\(|query\}|q\}).*", "", path)
             asked.add(re.sub(r"\$\{[^}]*\}", "{id}", path))
     assert len(asked) > 25 and not asked - set(answers["answers"]), "Add them to READS above"

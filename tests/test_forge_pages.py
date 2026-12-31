@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import stat
+import subprocess
 import sys
 import time
 from datetime import date, timedelta
@@ -183,6 +184,19 @@ def test_a_picture_cut_off_halfway_is_none(tmp_path):
     (tmp_path / "1.png").write_bytes(png() + browser.PNG_END)
     assert pages.read_result(tmp_path, ["/", "/b", "/c"]).pages == [
         ("/", None, []), ("/b", png() + browser.PNG_END, []), ("/c", None, [])]
+
+
+def test_what_it_writes_is_limited(tmp_path):
+    """In a process of its own, since what it starts gets the limit too and nothing can raise it again."""
+    code = ("import subprocess, sys; sys.path.insert(0, sys.argv[1]); import look_inside as l\n"
+            "l.MAX_FILE_BYTES = 1000; l.hold_back(); l.hold_back()\n"
+            "print(open('/proc/self/oom_score_adj').read().strip(), flush=True)\n"
+            "sys.exit(subprocess.run([sys.executable, '-c', \"open('big', 'wb').write(b'x' * 50000)\"],"
+            " stderr=subprocess.DEVNULL).returncode)")
+    done = subprocess.run([sys.executable, "-c", code, str(Path(look_inside.__file__).parent)],
+                          cwd=tmp_path, capture_output=True, text=True)
+    assert done.returncode != 0 and (tmp_path / "big").stat().st_size <= 1000, done.stderr
+    assert done.stdout.strip() == "1000"
 
 
 # ── Inside it ─────────────────────────────────────────────────────
@@ -384,10 +398,17 @@ async def left(client, db, apx, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(get_settings(), "forge_pictures_dir", str(top))
 
     async def gh(*args):
+        if args[0] == "api":
+            assert re.fullmatch(r"repos/example/shop/issues/7/comments\?since=\d{4}-\d\d-\d\dT[\d:]{8}Z&per_page=100",
+                                args[1])
+            return json.dumps([{"body": "Looks good"}, {"body": None}] + [
+                {"body": text.replace("\n", "\r\n")} for *_, text in left.posts])
         assert args[:2] == ("pr", "comment")
-        if left.fails:
+        if left.fails is True:
             raise forge_look.ReviewError("gh pr comment failed: down")
         left.posts.append((args[2], args[4], Path(args[6]).read_text()))
+        if left.fails:  # "after": GitHub has it, and gh broke off
+            raise forge_look.ReviewError("gh pr comment failed: timed out")
         return ""
     monkeypatch.setattr(forge_look, "gh", gh)
 
@@ -477,6 +498,29 @@ async def test_a_comment_that_did_not_go_is_tried_again(left):
     look["taken_at"] = time.time() - forge_look.KEPT_SECONDS - 60
     (second / pages.LOOK_FILE).write_text(json.dumps(look))
     assert await forge_look.run(reader=reader()) == 0 and not second.exists() and len(left.posts) == 1
+
+
+async def test_a_comment_that_got_through_after_all_is_not_posted_twice(left):
+    folder = await left(SHOP)
+    left.fails = "after"
+    with pytest.raises(forge_look.LookError, match="timed out"):
+        await forge_look.run(reader=reader(FINE, FINE))
+    left.fails = False
+    assert await forge_look.run(reader=reader()) == 1
+    assert len(left.posts) == 1 and not folder.exists()
+
+
+async def test_a_pr_merged_while_the_model_read_gets_no_comment(left, db):
+    folder = await left(SHOP)
+    model = reader(FINE, FINE)
+    problems = model.problems
+
+    async def merged(picture):
+        await db.execute("update change_requests set status = 'merged'")
+        return await problems(picture)
+    model.problems = merged
+    assert await forge_look.run(reader=model) == 0 and left.posts == []
+    assert await forge_look.run(reader=reader()) == 0 and not folder.exists()
 
 
 async def test_pages_past_the_limit_are_named(left):

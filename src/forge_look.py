@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import select
@@ -151,6 +152,17 @@ async def post(repo: str, number: str, text: str) -> None:
         await gh("pr", "comment", number, "-R", repo, "--body-file", body.name)
 
 
+async def is_there(repo: str, number: str, text: str, since: float) -> bool:
+    """Whether an earlier try got through after all: GitHub had it, and gh or this process ended before
+    that was written down."""
+    after = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    found = json.loads(await gh("api", f"repos/{repo}/issues/{number}/comments?since={after}&per_page=100"))
+
+    def same(one: str) -> str:
+        return "\n".join(line.rstrip() for line in one.strip().splitlines())
+    return any(same(comment.get("body") or "") == same(text) for comment in found)
+
+
 async def said_of(one: Waiting, reader: vision.Reader | None) -> tuple[str, int]:
     """(the comment, how many pages look broken), read now or at an earlier try to post it."""
     try:
@@ -187,28 +199,39 @@ async def run(dry_run: bool = False, reader: vision.Reader | None = None, most: 
         return await _run(top, dry_run, reader, most) if free else 0
 
 
-async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
+async def the_request(key: str) -> tuple[ChangeRequest | None, re.Match | None]:
+    """(the request, its PR while that waits for a review)."""
     from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        request = await db.scalar(select(ChangeRequest).where(ChangeRequest.key == key))
+    if request is None or request.status not in WAITS_FOR:
+        return request, None
+    return request, PR.fullmatch(request.pr_url or "")
+
+
+async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
     done, tried, errors = 0, 0, []
     for one in waiting(top):
         if tried >= most:
             break
-        async with AsyncSessionLocal() as db:
-            request = await db.scalar(select(ChangeRequest).where(ChangeRequest.key == one.key))
-        pr = PR.fullmatch(request.pr_url or "") if request is not None else None
-        if pr is None or request.status not in WAITS_FOR or time.time() - one.taken_at > KEPT_SECONDS:
+        request, pr = await the_request(one.key)
+        if pr is None or time.time() - one.taken_at > KEPT_SECONDS:
             if not dry_run:
                 logger.info("The pictures of %s are deleted: its PR is not open, or they are old", one.key)
                 shutil.rmtree(one.folder, ignore_errors=True)
             continue
         tried += 1
         try:
+            again = one.said.is_file()
             text, broken = await said_of(one, reader)
             if dry_run:
                 print(text + "\n")
             else:
                 one.said.write_text(json.dumps({"text": text, "broken": broken}))
-                await post(pr[1], pr[2], text)
+                if (await the_request(one.key))[1] is None:  # merged or closed while the model read
+                    continue  # the next run deletes them
+                if not (again and await is_there(pr[1], pr[2], text, one.taken_at)):
+                    await post(pr[1], pr[2], text)
         except vision.NoTurn:
             break  # they wait where they are
         except Exception as e:  # whatever is wrong with one must not stop the others
