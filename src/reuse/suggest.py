@@ -47,8 +47,8 @@ from src.findings_ingest.store import save as save_findings
 from src.llm import EMBEDDING_MODELS
 from src.reuse.check import inside, memory_of, own_file
 from src.reuse.match import (
-    ALSO_READ, FIX_CLOSE, IN_MEANING, Candidate, Closeness, Facts, Need, Size, Solved, candidates,
-    entry_ref, fix_ref, name_of,
+    ALSO_READ, FIX_CLOSE, IN_MEANING, Candidate, Closeness, Facts, Need, Said, Size, Solved,
+    candidates, entry_ref, fix_ref, name_of,
 )
 from src.reuse.patterns import BY_ID
 from src.reuse.wording import Writer
@@ -378,10 +378,13 @@ def draft_of(candidate: Candidate, facts: Facts, words: str | None = None) -> Dr
         suggested_action=said.action, expected_benefit=said.benefit, estimated_effort=candidate.effort)
 
 
-def words_kept(finding: Recommendation | None, plain: str) -> str | None:
-    """The model's words on a finding whose facts are still these."""
-    text = finding.rationale if finding is not None else ""
-    return text.removesuffix(f"\n\n{plain}") if text.endswith(f"\n\n{plain}") else None
+def words_kept(finding: Recommendation | None, said: Said) -> str | None:
+    """The model's words on a finding, while it says the same of the same open items: they may name one."""
+    if finding is None or not set(said.items) <= {s for s in finding.supporting_signals or []
+                                                  if isinstance(s, str)}:
+        return None
+    text, plain = finding.rationale, f"\n\n{said.why}"
+    return text.removesuffix(plain) if text.endswith(plain) else None
 
 
 def _end(finding: Recommendation, now: datetime) -> None:
@@ -425,14 +428,17 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
     by_ref = {(f.project_id, ref_of(f.supporting_signals)): f for f in reversed(before)}
     words, asked = {}, {(c.target_id, c.ref): c for c in choice.chosen}
     for candidate in choice.chosen:
-        key, plain = (candidate.target_id, FAMILY + candidate.ref), candidate.text(facts).why
-        words[key] = words_kept(by_ref.get(key), plain) or (
+        said = candidate.text(facts)
+        text = words_kept(by_ref.get((candidate.target_id, FAMILY + candidate.ref)), said) or (
             await writer.sentence(candidate, facts) if writer else None)
+        if text:
+            words[candidate.target_id, candidate.ref] = text, said
     async with session_factory() as db:
         # Once more, held until they are saved: Hunter may have answered one meanwhile, or closed what
-        # it was about. What only came up since waits for the next run
+        # it was about, or the project may have it now. What only came up since waits for the next run
         await take_turns(db)
-        facts.needs = await _needs(db, list(facts.projects))
+        facts = await gather(db, now)
+        remember(facts, before)
         was_open = {f.id for f in before if f.status not in CLOSED}
         found = [replace(c, size=was.size, target_language=was.target_language)
                  for c in candidates(facts) if (was := asked.get((c.target_id, c.ref)))]
@@ -444,9 +450,16 @@ async def suggest(save: bool = False, writer: Writer | None = None, now: datetim
             _end(finding, now)
         for finding in choice.returned:
             finding.status, finding.reviewed_at, finding.generated_at = "new", None, now
-        drafts = [draft_of(c, facts, words.get((c.target_id, FAMILY + c.ref))) for c in choice.chosen]
+        drafts, worded = [], 0
+        for candidate in choice.chosen:
+            text, was = words.get((candidate.target_id, candidate.ref), (None, None))
+            said = candidate.text(facts)
+            if text and (said.why, said.items) != (was.why, was.items):
+                text = None  # they are about what it was then
+            drafts.append(draft_of(candidate, facts, text))
+            worded += text is not None
         counts = await save_findings(db, drafts, now, made_by=JOB)
-    return Result(facts, choice, counts, sum(1 for text in words.values() if text))
+    return Result(facts, choice, counts, worded)
 
 
 async def run_job() -> None:

@@ -74,7 +74,9 @@ PATTERNS = (
     Pattern(
         slug="billing", name="Billing and subscriptions", type="code",
         tags=("billing", "payments", "subscriptions"),
-        asks=r"billing|(?<=^ )checkouts?(?! (?:of|the|a|step|action|job|branch|folder|director|path|code|main) )"
+        asks=r"billing"
+             r"|(?<=^ )checkouts?(?! (?:of|the|a|steps?|actions?|jobs?|branch(?:es)?|folders?|director(?:y|ies)"
+             r"|paths?|code|main) )"
              r"|check ?out (?:pages?|flows?|forms?|buttons?|sessions?|screens?|links?|totals?)"
              r"|(?:stripe|pay ?pal|cart|guest|shop|order|payment|mobile) check ?outs?"
              r"|(?<! newsletter )(?<! email )(?<! event )(?<! push )(?<! activity )subscriptions?"

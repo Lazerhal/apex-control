@@ -146,6 +146,7 @@ class Said:
     title: str
     why: str
     evidence: list[str]
+    items: list[str]     # the lines of the evidence that name what is open
     action: str
     benefit: str
 
@@ -222,12 +223,12 @@ class Candidate:
             own = facts.memories[self.target_id].found[facts.patterns[self.asset.id].slug]
             more = f" and {own.more} more" if own.more else ""
             evidence.append(f"{target}'s own: {', '.join(own.places)}{more}")
-        evidence += [f"{target}, {m.line}" for m in self.matched[:SHOWN]]
+        evidence += (items := [f"{target}, {m.line}" for m in self.matched[:SHOWN]])
         if (more := len(self.matched) - SHOWN) > 0:
             evidence.append(f"{target} has {_count(more, 'more open item')} about it")
         evidence.append(self._work(target))
         title, why, action, benefit = getattr(self, f"_{self.kind}")(facts, source, target)
-        return Said(title[:200], why, evidence, action, benefit)
+        return Said(title[:200], why, evidence, items, action, benefit)
 
     def _place(self, facts: Facts) -> str:
         if self.solved:

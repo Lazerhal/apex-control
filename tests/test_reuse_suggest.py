@@ -453,15 +453,44 @@ async def test_what_is_saved_is_what_is_open_after_the_model_wrote(client, db, t
     (made,) = await shown(client)
     text = made["rationale"] + " ".join(made["supporting_signals"])
     assert "Password reset mails" in text and "Add a login page" not in text
+    assert ITS_WORDS not in text  # they were about what was open then
 
 
-async def test_what_was_closed_while_it_ran_gets_no_suggestion(client, db, two):
+@pytest.mark.parametrize("change", [
+    "update tasks set status = 'done'",
+    "update reusable_assets set used_by_projects = array(select project_id from tasks)",
+    "update projects set stage = 'parked' where key = 'GGD'",
+    "update projects set deleted_at = now() where key = 'APX'",
+])
+async def test_what_changed_while_it_ran_gets_no_suggestion(client, db, two, change):
     class Slow:
         async def sentence(self, candidate, facts):
-            await db.execute("update tasks set status = 'done'")
+            await db.execute(change)
             return None
     await suggest.suggest(save=True, writer=Slow(), now=NOW)
     assert await shown(client) == []
+
+
+async def test_the_models_words_go_with_the_items_they_were_about(client, db, two):
+    """Also when the plain facts read the same: one item closed, and another one came."""
+    _, ggd = two
+    second = await task(db, ggd, "Password reset mails", priority="medium")
+
+    class Says:
+        asked = 0
+
+        async def sentence(self, candidate, facts):
+            self.asked += 1
+            return f"Look {self.asked}. {ITS_WORDS}"
+    writer = Says()
+    for change, look in ((None, 1), (None, 1), ("update tasks set status = 'done' where id = $1", 2)):
+        if change:
+            await db.execute(change, second)
+            await task(db, ggd, "Ask for 2FA", priority="medium")
+        await suggest.suggest(save=True, writer=writer, now=NOW)
+        (made,) = await shown(client)
+        assert made["rationale"].startswith(f"Look {look}. ")
+        assert '2 open items are about it, such as "Add a login page"' in made["rationale"]
 
 
 # ── Semantic search ───────────────────────────────────────────────
@@ -668,6 +697,7 @@ def test_only_the_model_on_this_pc_is_asked():
     ("billing", "Checkout fails", True), ("billing", "Check the outline", False),
     ("billing", "Check out the new layout", False), ("billing", "CheckOut page is slow", True),
     ("billing", "GitHub checkout step fails in CI", False),
+    ("billing", "Checkout directory is wrong", False), ("billing", "Checkout folders pile up", False),
     ("billing", "Refresh the local checkout", False), ("billing", "Checkout step fails", False),
     ("billing", "Stripe checkout breaks on phones", True), ("billing", "Newsletter subscriptions bounce", False),
     ("auth", "Add structured logging in production", False),
