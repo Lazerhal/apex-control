@@ -25,7 +25,7 @@ REF_PREFIX = "Source: "
 class Draft:
     """One finding a reader wants there to be. store.py makes it, or updates the one it made
     before for the same ref."""
-    source: str          # sentry or plausible
+    source: str          # sentry, plausible or posthog, or scribe (src/scribe/freshness.py)
     project_key: str     # the APEX project key it belongs to (GGD)
     ref: str             # stable for the same issue or the same site, kind and week
     type: str

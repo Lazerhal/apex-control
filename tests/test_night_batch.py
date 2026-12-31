@@ -391,6 +391,24 @@ async def test_the_owner_is_told_and_a_failure_fails_the_job(monkeypatch, github
     assert chat == "42" and "GGD drafts: what-works" in text and "Not done:\n- review of #2" in text
 
 
+async def test_what_the_owner_has_to_set_right_is_sent_by_itself(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "night_batch_enabled", True)
+    monkeypatch.setattr(settings, "telegram_bot_token", "token")
+    sent = []
+
+    async def send(token, chat, text):
+        sent.append(text)
+        return True
+
+    async def work(report, settings):
+        report.notes.append("GGD: its checkout has no branch main")
+    monkeypatch.setattr(night_batch, "send", send)
+    monkeypatch.setattr(night_batch, "work", work)
+    await night_batch.run_night_batch()  # and the job doesn't fail
+    assert sent == ["🌙 Overnight batch\nTo set right:\n- GGD: its checkout has no branch main"]
+
+
 async def test_a_long_report_is_sent_whole_in_parts(monkeypatch, github):
     settings = get_settings()
     monkeypatch.setattr(settings, "night_batch_enabled", True)
