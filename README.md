@@ -219,17 +219,29 @@ With `MORNING_BRIEF_TIME=07:00` (HH:MM in `APEX_TIMEZONE`) in `.env`, Austin sen
 brief each day at that time. It holds today's calendar events, the emails from the last 24
 hours (sender and subject only, out of the 10 newest), what needs attention (open machine
 alerts, CI failing on a project's default branch, a GitHub read that fails or is out of date,
-approval requests waiting for you), what APEX did automatically (L4 approvals) in the last day
-with how to undo each where it can be, Forge's change requests that are open or ended since
+approval requests and Grok lessons waiting for you), what APEX did automatically (L4 approvals) in
+the last day with how to undo each where it can be, Forge's change requests that are open or ended since
 yesterday, each project's open pull requests with their CI (as the GitHub ingestor last read
 them), open and critical tasks, new ideas, and each project's documents score. It only reads
 the API's own lists (`/api/machine/alerts`, `/api/integrations`, `/api/approvals`,
-`/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it at once.
+`/api/grok`, `/api/change-requests`, `/api/dashboard/summary`, `/api/projects`). `/brief` sends it
+at once.
 Empty (the default) means no brief at the set time; `/brief` still works. If the calendar, the
 email or any part from the API cannot be read, that part is one line and the rest still comes. A network error from
 Telegram is tried 3 times, 5 minutes apart (or as long as Telegram asks); a refusal such as a
 blocked bot is not tried again. If the PC was asleep and the brief is more than 3 hours late, that
 day's brief is skipped. The bot reads the setting at start: restart `apex-bot` after changing it.
+
+### Replies that time out
+
+A reply to one of your messages that times out on the way to Telegram, or whose connection drops,
+is sent again after 1 and 4 seconds (`src/telegram_bot/sending.py`). If Austin could not
+connect at all, Telegram never got the message, so sending it again can't show it twice. If only
+Telegram's answer was lost, the reply may be there already, and Telegram has no way to ask: it is
+sent again once, so now and then you may see one twice. Austin waits up to 10 seconds for an answer
+before counting it as lost. The next command waits meanwhile, so no try starts more than 20 seconds
+after the first. After the last try the log says `Reply given up`. The
+notices and the morning brief keep their own retries.
 
 ### Plain-language requests
 
@@ -1685,7 +1697,12 @@ reads the PRs merged in the last 21 days by the owner or the worker, each once f
 
 One learning run goes at a time, the job's or a hand run's (a Postgres advisory lock).
 
-What it learns is only proposed. `/grok lessons` lists the proposed ones with their refs;
+What it learns is only proposed. Austin tells you within a minute of a run that proposed lessons:
+how many are new, how many wait, and to read them with `/grok lessons`. Between 22:00 and 7:00
+(`APEX_TIMEZONE`) that message makes no sound. If Telegram can't be reached it is tried again for
+some hours, or when Telegram asks for a pause, after that pause. An `austin.lessons_told` event
+records what was told, so a restart neither loses nor repeats it. The morning brief says how many
+wait for as long as any do. `/grok lessons` lists the proposed ones with their refs;
 `/grok ok L-12` puts one into reviews and `/grok no L-12` drops it. Several go at once, at most
 100: `/grok ok L12 L14 L20`, a range `/grok ok L20-L25` (or `L20 to L25`), or both; commas work
 too. The reply says for each one whether it was approved or rejected now, already had that
