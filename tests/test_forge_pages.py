@@ -205,6 +205,16 @@ def test_what_it_writes_is_limited(tmp_path):
     assert done.stdout.strip() == "1000"
 
 
+
+def test_a_home_folder_behind_a_link(tmp_path, monkeypatch):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "real")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    with pytest.raises(pages.PagesError, match="not in a folder of its own"):
+        pages.sandbox("b", pages.read_site(site_file()), Path("/t/site"), Path("/m"), "/usr/bin/node",
+                      str(tmp_path / "real" / "chrome"), Path("/j"), Path("/o"))
+
+
 # ── Inside it ─────────────────────────────────────────────────────
 
 def test_dates_move_along():
@@ -497,6 +507,8 @@ async def left(client, db, apx, tmp_path, monkeypatch):  # noqa: F811
     async def gh(*args):
         if args[0] == "api":
             if args[1] == "repos/example/shop/pulls/7":
+                if left.meanwhile:
+                    await left.meanwhile()
                 return json.dumps({"state": left.state})
             asked = re.fullmatch(r"repos/example/shop/issues/7/comments\?since=\d{4}-\d\d-\d\dT[\d:]{8}Z"
                                  r"&per_page=100&page=(\d+)", args[1])
@@ -519,7 +531,7 @@ async def left(client, db, apx, tmp_path, monkeypatch):  # noqa: F811
                          THE_PR, key)
         pages.keep(taken, top / f"{key}.1", {"pr": THE_PR, "commit": COMMIT})
         return top / f"{key}.1"
-    left.posts, left.fails, left.top, left.state = [], False, top, "open"
+    left.posts, left.fails, left.top, left.state, left.meanwhile = [], False, top, "open", None
     return left
 
 
@@ -642,6 +654,12 @@ async def test_what_changed_while_the_model_read(left, db, change):
     if change == "built once more":  # those get the comment
         assert await forge_look.run(reader=reader(FINE, FINE)) == 1
         assert "at fffffff" in left.posts[0][2] and not newer.exists()
+
+
+async def test_what_changed_while_github_answered(left, db):
+    folder = await left(SHOP)
+    left.meanwhile = lambda: db.execute("update change_requests set status = 'queued', pr_url = null")
+    assert await forge_look.run(reader=reader(FINE, FINE)) == 0 and left.posts == [] and not folder.exists()
 
 
 async def test_pages_past_the_limit_are_named(left):

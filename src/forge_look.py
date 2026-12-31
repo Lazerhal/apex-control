@@ -241,9 +241,9 @@ async def the_request(one: Waiting) -> tuple[ChangeRequest | None, re.Match | No
 
 async def still_open(one: Waiting, repo: str, number: str) -> bool:
     """Whether the comment has a place now: the model took its time, and APEX itself hears of a merge
-    only later."""
-    return (await the_request(one))[1] is not None \
-        and json.loads(await gh("api", f"repos/{repo}/pulls/{number}"))["state"] == "open"
+    only later. What is here is checked last, because GitHub's answer takes a moment too."""
+    return json.loads(await gh("api", f"repos/{repo}/pulls/{number}"))["state"] == "open" \
+        and (await the_request(one))[1] is not None
 
 
 async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
