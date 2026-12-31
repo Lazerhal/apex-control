@@ -47,7 +47,7 @@ BEFORE_CODE = ("idea", "planning")
 NOT_FOR_VISITORS = ("infrastructure", "governed-system")
 # A shortfall of this much a month gets all the points, if nothing comes in
 SHORTFALL_FULL_USD = 20.0
-INCOME_DAYS = 90
+INCOME_DAYS = 90  # what its average is taken over, or as long as the project exists
 # Visitors in 7 days from which a site counts as used: where the traffic findings start too
 VISITORS_ENOUGH = 50
 # With GA4 at zero, this many search clicks mean that its tag is gone, not the visitors
@@ -200,11 +200,15 @@ def judge_work(f: Facts, now: datetime) -> Part:
     return Part(WORK, "judged", reason, _points(WORK, share), evidence)
 
 
-def _not_launched(f: Facts) -> str | None:
+def _not_asked(name: str, f: Facts, so: str, evidence: list[str]) -> Part | None:
+    """The money or use part of a project that has neither to show. None for one that has."""
     if f.type in NOT_FOR_VISITORS:
-        return "It isn't made to earn or to be visited"
+        # Live, it does its job without them, so they count as nothing against it. Left out, half of
+        # its score would be work, and one that simply runs would be flagged for being left alone
+        return Part(name, "judged" if f.stage == "live" else "left-out",
+                    f"It isn't made to earn or to be visited, so {so}", evidence=evidence)
     if not f.launched:
-        return "It isn't live yet"
+        return Part(name, "left-out", f"It isn't live yet, so {so}", evidence=evidence)
     return None
 
 
@@ -216,9 +220,8 @@ def judge_money(f: Facts) -> Part:
             evidence.append("Mostly: " + _named([f"{name} {usd(cost)}" for name, cost in f.top_costs]))
     if f.income_usd is not None:
         evidence.append(f"Income: {usd(f.income_usd)} a month ({f.income_from})")
-    if why := _not_launched(f):
-        return Part(MONEY, "left-out", f"{why}, so what it earns isn't held against it",
-                    evidence=evidence)
+    if part := _not_asked(MONEY, f, "what it earns isn't held against it", evidence):
+        return part
     # Whatever it earns, nothing is short of nothing
     if f.cost_usd is not None and f.cost_usd <= 0:
         return Part(MONEY, "judged", "It costs nothing to keep", evidence=evidence)
@@ -249,9 +252,8 @@ def judge_use(f: Facts) -> Part:
         evidence.append(f"GA4: {plural(f.visitors, 'visitor')} in 7 days")
     if f.search_clicks is not None:
         evidence.append(f"Search Console: {plural(f.search_clicks, 'click')} from Google in 7 days")
-    if why := _not_launched(f):
-        return Part(USE, "left-out", f"{why}, so visitors aren't counted against it",
-                    evidence=evidence)
+    if part := _not_asked(USE, f, "visitors aren't counted against it", evidence):
+        return part
     # Whichever saw more: GA4 misses who blocks it, and Search Console sees only Google's
     seen = max(f.visitors or 0, f.search_clicks or 0)
     if seen >= VISITORS_ENOUGH:
@@ -307,6 +309,9 @@ def _suggestion(score: int, work: Part, f: Facts) -> str:
         return "keep"
     earns = bool(f.income_usd and f.income_usd > 0 and f.cost_usd is not None
                  and f.income_usd >= f.cost_usd)
+    # Paused a short while ago, maybe on this very advice: that is a decision, give it time
+    if f.stage == "paused" and not work.points:
+        return "keep"
     # Someone works on it, or it pays its way: stopping isn't what it needs
     if earns or not work.points:
         return "simplify"
@@ -333,6 +338,9 @@ def judge(f: Facts, now: datetime) -> Judged:
     counted = sorted((p for p in judged if p.points), key=lambda p: -p.points)
     if verdict in FLAGGED:
         summary = ". ".join(p.reason for p in counted)
+    elif score >= FLAG_AT:
+        summary = ("It is paused and was looked at lately, so it is left alone for now. Against it: "
+                   + ". ".join(p.reason for p in counted))
     else:
         summary = "Nothing much speaks against it" + (
             f". Most of its score: {counted[0].reason}" if counted else "")

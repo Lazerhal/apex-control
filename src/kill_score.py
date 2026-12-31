@@ -20,13 +20,13 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Text, func, or_, select
+from sqlalchemy import Text, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.routers.integrations import feed_from_row, github_status
 from src.db.models import (
-    ChangeRequest, ClaudeLogMessage, Decision, Handoff, IncomeRecord, IncomeSource, KnownIssue, Note,
-    Project, ProjectStage, Recommendation, RepoActivity, ServiceRead, Task,
+    ChangeRequest, ClaudeLogMessage, Decision, Event, Handoff, IncomeRecord, IncomeSource, KnownIssue,
+    Note, Project, ProjectStage, Recommendation, RepoActivity, ServiceRead, Task,
 )
 from src.db.session import AsyncSessionLocal
 from src.findings_ingest.sources import REF_PREFIX, Draft
@@ -40,7 +40,7 @@ from src.ledger.register import MONTH_DAYS, ProjectLedger, amount
 from src.ledger.sync import accounts as income_accounts
 from src.ledger.totals import INCOME_FRESH
 from src.scribe.handoff import one_line
-from src.scribe.store import AUTO_TOOL
+from src.scribe.store import AUTO_TOOL, zone
 from src.service_ingest.run import SOURCES
 from src.service_ingest.run import targets as service_targets
 
@@ -105,6 +105,9 @@ async def _signs(db: AsyncSession, ids: list, now: datetime) -> dict:
         ("a decision", Decision, Decision.created_at, None),
         ("a handoff", Handoff, Handoff.created_at, Handoff.session_tool.is_distinct_from(AUTO_TOOL)),
         ("a Claude Code session", ClaudeLogMessage, ClaudeLogMessage.at, None),
+        # A decision too: one that was just paused starts afresh (src/api/routers/projects.py)
+        ("its stage set", Event, Event.created_at,
+         and_(Event.kind == "project.updated", Event.payload["fields"].contains(["stage"]))),
     )
     signs = defaultdict(list)
     for what, model, when, only in kinds:
@@ -159,14 +162,16 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
              and (s.backfilled_at is not None
                   or (s.backfill_until is not None and s.backfill_until <= since))}
     dollars, lately = IncomeRecord.currency == "usd", IncomeRecord.occurred_at >= since
-    minor, foreign, earned = defaultdict(int), set(), set()
-    for project_id, source, account, net, others, recent in await db.execute(
+    minor, foreign, earned = defaultdict(int), set(), {}  # earned: since when, in US dollars
+    for project_id, source, account, net, first, others, recent in await db.execute(
             select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
                    func.coalesce(func.sum(IncomeRecord.net_minor).filter(dollars, lately), 0),
+                   func.min(IncomeRecord.occurred_at).filter(dollars),
                    func.count().filter(~dollars, lately), func.count().filter(lately))
             .where(IncomeRecord.project_id.is_not(None))
             .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account)):
-        earned.add(project_id)
+        if first is not None:
+            earned[project_id] = min(first, earned.get(project_id, first))
         minor[project_id] += int(net)
         if others:
             foreign.add(project_id)
@@ -174,7 +179,12 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
             needed[project_id].add((source, account))
     found = {}
     for project in projects:
-        read, monthly = needed.get(project.id), minor[project.id] / 100 * MONTH_DAYS / INCOME_DAYS
+        read = needed.get(project.id)
+        # A project of 45 days has had 45 days to earn in, unless it sold before APEX knew it. Not
+        # under a month: a first good day would count thirtyfold
+        began = [at for at in (project.created_at, earned.get(project.id)) if at is not None]
+        days = min(INCOME_DAYS, max(MONTH_DAYS, (now - min(began)).days)) if began else INCOME_DAYS
+        monthly = minor[project.id] / 100 * MONTH_DAYS / days
         unseen = None
         if project.id in foreign:
             unseen = "some of its income isn't in US dollars"
@@ -182,14 +192,14 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
             unseen = "no key for its income is set any more"
         elif read and not read <= whole:
             unseen = f"Ledger hasn't read all of the last {INCOME_DAYS} days"
-        # What the documents say is Ledger's own figure of 30 days once it has read any income
-        # (src/ledger/totals.py). Before that it is what somebody wrote, for what Ledger has no key
+        # What the documents say is Ledger's own figure of 30 days once it has read any income in US
+        # dollars (src/ledger/totals.py). Before that it is what somebody wrote, for what Ledger has no key
         # for, such as affiliate links
         written = 0.0 if project.id in earned else amount(project.monthly_revenue_usd) or 0.0
         if written > 0:
             found[project.id] = (written, "as written in its documents", unseen)
         elif read or project.id in earned:
-            found[project.id] = (monthly, f"the average of the last {INCOME_DAYS} days", unseen)
+            found[project.id] = (monthly, f"the average of the last {days} days", unseen)
         else:
             found[project.id] = (None, "", None)
     return found
@@ -302,6 +312,9 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
         created = [(min(project.created_at, now), "the project was created")] if project.created_at else []
         open_tasks, finished_tasks = tasks.get(project.id, (0, 0))
         income_usd, income_from, income_unseen = income[project.id]
+        # The evidence names the day it was here
+        dated = [[(at.astimezone(zone()), what) for at, what in found]
+                 for found in (on_github + signs.get(project.id, []) + created, maybe)]
         rows = services[project.id]
         read_well = {(row.source, row.target) for row in rows if feed_from_row(row, now).state == "ok"}
         # One that was never read has no row yet, only its place in the settings
@@ -310,7 +323,7 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
         facts = Facts(
             type=project.type, stage=project.stage, created_at=project.created_at,
             has_live_url=bool((project.live_url or "").strip()),
-            signs=on_github + signs.get(project.id, []) + created, maybe=maybe, work_unseen=unseen,
+            signs=dated[0], maybe=dated[1], work_unseen=unseen,
             open_tasks=open_tasks, finished_tasks=finished_tasks,
             **_costs(ledgers.get(project.id)),
             income_usd=income_usd, income_from=income_from, income_unseen=income_unseen,
@@ -393,7 +406,8 @@ def lines_of(scored: Scored, now: datetime) -> list[str]:
     if judged.missing:
         lines.append(f"  To judge it, APEX lacks {'; '.join(judged.missing)}")
     if at := scored.answered_at(now):
-        lines.append(f"  You answered its finding on {at:%Y-%m-%d} ({scored.finding.status})")
+        lines.append(f"  You answered its finding on {at.astimezone(zone()):%Y-%m-%d} "
+                     f"({scored.finding.status})")
     return lines
 
 

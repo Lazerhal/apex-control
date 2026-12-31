@@ -58,11 +58,13 @@ export function partPoints(part: KillPart): string {
   return part.state === 'unknown' ? 'not known' : 'not counted';
 }
 
-// What the job does with a finding you answered; null while there is nothing to say
-export function answeredLine(score: KillScore): string | null {
+// What the job does with a finding you answered, with the day in the viewer's time zone (or
+// timeZone); null while there is nothing to say
+export function answeredLine(score: KillScore, timeZone?: string): string | null {
   const finding = score.finding;
   if (!finding?.answered_at || !FLAGGED.includes(score.verdict)) return null;
-  const day = finding.answered_at.slice(0, 10);
+  const day = new Date(finding.answered_at)
+    .toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone });
   return `You marked its finding ${finding.status} on ${day}, so APEX doesn't bring it up again for 90 days after that.`;
 }
 

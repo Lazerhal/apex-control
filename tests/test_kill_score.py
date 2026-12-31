@@ -160,6 +160,28 @@ def test_what_is_not_live_or_not_for_visitors_isnt_judged_on_money_and_use():
     assert (server.score, server.verdict, server.missing) == (0, "keep", [])
 
 
+@pytest.mark.parametrize("kind", ["infrastructure", "governed-system"])
+def test_what_runs_by_itself_isnt_flagged_for_being_left_alone(kind):
+    server = {"type": kind, "visitors": None, "cost_usd": 12, "income_usd": None}
+    left = judge(facts(idle=900, **server), NOW)
+    assert points(left) == {"work": 35, "money": 0, "use": 0, "upkeep": 0}
+    assert (left.score, left.verdict) == (35, "keep")
+    # Broken too, it is worth a look
+    broken = judge(facts(idle=900, problems=[Problem("critical", "x")] * 3, **server), NOW)
+    assert (broken.score, broken.verdict) == (50, "pause")
+    # One that never went live has only stopped
+    assert judge(facts(idle=90, **{**server, "stage": "active-development"}), NOW).verdict == "pause"
+
+
+def test_what_was_just_paused_is_left_alone():
+    dead = {"cost_usd": 20, "visitors": 0, "search_clicks": 0, "stage": "paused", "has_live_url": True}
+    lately = judge(facts(idle=1, **dead), NOW)
+    assert (lately.score, lately.verdict) == (50, "keep")
+    assert lately.summary.startswith("It is paused and was looked at lately, so it is left alone for now. "
+                                     "Against it: It costs $20.00 a month")
+    assert judge(facts(idle=60, **dead), NOW).verdict == "retire"
+
+
 def test_too_little_data_gives_no_score():
     judged = judge(facts(idle=300, visitors=None, income_usd=None), NOW)
     assert (judged.verdict, judged.score) == ("too-little-data", None)
@@ -368,10 +390,10 @@ async def test_commits_that_dont_tell(client, db, read, why):
 async def test_a_repo_that_isnt_set_or_read(client, db):
     project = await new_project(client, db, github_repo=None)
     assert "no GitHub repo is set" in part(await one(client), "work")["reason"]
-    await client.patch(f"/api/projects/{project['id']}", json={"stage": "planning"})
+    # Not through the API: a stage set there counts as looked at
+    await db.execute("update projects set stage = 'planning'")
     assert part(await one(client), "work")["points"] == 35  # there is no code yet to have a repo
-    await client.patch(f"/api/projects/{project['id']}",
-                       json={"stage": "live", "github_repo": "https://github.com/o/r"})
+    await db.execute("update projects set stage = 'live', github_repo = 'https://github.com/o/r'")
     assert "hasn't been read yet" in part(await one(client), "work")["reason"]
 
 
@@ -442,6 +464,35 @@ async def test_one_good_month_doesnt_make_it_pay(client, db, stripe):
     await db.execute("update projects set monthly_revenue_usd = 45")
     money = part(await one(client), "money")
     assert money["reason"] == "It costs $20.00 a month and earns $15.00"
+
+
+@pytest.mark.parametrize("age, first_sale, monthly, over", [
+    (45, 10, 20, 45), (400, 10, 10, 90),
+    (45, 60, 15, 60),  # it sold before APEX knew it
+    (31, 1, 29.03, 31)])
+async def test_a_young_projects_income_is_over_its_own_days(client, db, stripe, age, first_sale, monthly,
+                                                            over):
+    project = await new_project(client, db, age=age)
+    await cost(db, project, 100)
+    await read_whole(db)
+    await income(db, project, 30, days=first_sale)
+    evidence = part(await one(client), "money")["evidence"]
+    assert f"Income: ${monthly:.2f} a month (the average of the last {over} days)" in evidence
+
+
+async def test_an_old_sale_in_other_money_leaves_the_documents_income(client, db, stripe):
+    """Ledger writes its own figure there only once it has read income in US dollars."""
+    project = await dead(client, db, monthly_revenue_usd=50)
+    await income(db, project, 30, days=200, currency="eur")
+    await read_whole(db)
+    money = part(await one(client), "money")
+    assert "Income: $50.00 a month (as written in its documents)" in money["evidence"]
+    assert money["reason"].startswith("It pays for itself")
+    # And without such a key any more
+    await db.execute("update income_records set source = 'gumroad', account = 'gumroad'")
+    assert part(await one(client), "money")["reason"].startswith("It pays for itself")
+    await income(db, project, 300, days=200)
+    assert part(await one(client), "money")["reason"] == "It costs $20.00 a month and earns nothing"
 
 
 async def test_an_account_whose_key_was_taken_out(client, db, stripe, monkeypatch):
@@ -608,6 +659,33 @@ async def test_a_finding_goes_quiet_when_it_is_worked_on_again_or_parked(client,
     await kill_score.run_job()
     (row,) = await findings(db)
     assert row["severity"] == "low"
+
+
+async def test_a_project_paused_on_its_advice_is_left_alone(client, db):
+    project = await dead(client, db, live_url="https://one.example")
+    await db.execute("update repo_activity set last_commit_at = now() - interval '200 days'")
+    await kill_score.run_job()
+    assert (await one(client))["verdict"] == "pause"
+    assert (await client.patch(f"/api/projects/{project['id']}", json={"name": "One"})).status_code == 200
+    assert part(await one(client), "work")["points"] > 0  # that says nothing about its stage
+    assert (await client.patch(f"/api/projects/{project['id']}", json={"stage": "paused"})).status_code == 200
+    item = await one(client)
+    assert item["verdict"] == "keep"
+    assert part(item, "work")["reason"] == "Worked on in the last day (its stage set)"
+    await kill_score.run_job()
+    (row,) = await findings(db)
+    assert row["severity"] == "low" and row["title"].startswith("Consider pausing")
+    # Months later nothing has come of it
+    await db.execute("update events set created_at = now() - interval '120 days' where kind = 'project.updated'")
+    assert (await one(client))["verdict"] == "retire"
+
+
+async def test_the_evidence_names_the_day_it_was_here(client, db):
+    project = await new_project(client, db)
+    await repo(db, project)
+    await db.execute("update repo_activity set last_commit_at = '2026-03-02 03:00+00'")
+    evidence = part(await one(client), "work")["evidence"]
+    assert any(said.startswith("A commit on the main branch: 2026-03-01 (") for said in evidence)
 
 
 async def test_too_little_data_leaves_an_open_finding_as_it_is(client, db):

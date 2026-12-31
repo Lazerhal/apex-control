@@ -55,9 +55,14 @@ describe('headline', () => {
 });
 
 describe('a finding you answered', () => {
-  const finding = { id: 'f', status: 'rejected', answered_at: '2026-12-30T12:00:00Z' };
+  const finding = { id: 'f', status: 'rejected', answered_at: '2026-12-31T03:00:00Z' };
+  test('names the day it was for you', () => {
+    const on = (timeZone) => kill.answeredLine(score('pause', 60, { finding }), timeZone);
+    assert.match(on('America/Chicago'), /marked its finding rejected on Dec 30, 2026/);
+    assert.match(on('UTC'), /rejected on Dec 31, 2026/);
+  });
   test('is said only for a project that is still flagged', () => {
-    assert.match(kill.answeredLine(score('pause', 60, { finding })), /marked its finding rejected on 2026-12-30/);
+    assert.notEqual(kill.answeredLine(score('pause', 60, { finding })), null);
     assert.equal(kill.answeredLine(score('keep', 10, { finding })), null);
     assert.equal(kill.answeredLine(score('pause', 60, { finding: { ...finding, answered_at: null } })), null);
     assert.equal(kill.answeredLine(score('pause', 60)), null);
