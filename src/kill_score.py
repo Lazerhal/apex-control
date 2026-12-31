@@ -41,6 +41,7 @@ from src.ledger.sync import accounts as income_accounts
 from src.ledger.totals import INCOME_FRESH
 from src.scribe.handoff import one_line
 from src.scribe.store import AUTO_TOOL
+from src.service_ingest.run import SOURCES
 from src.service_ingest.run import targets as service_targets
 
 # Decided already: no score, and an open finding says nothing any more
@@ -52,6 +53,7 @@ ASK_AGAIN = timedelta(days=90)
 CLOSED = ("rejected", "done")
 ISSUE_CLOSED = ("resolved", "wont-fix")
 URGENT = ("critical", "high")
+HOSTS = ("railway", "render", "supabase")  # of the service ingestors' sources, those that can be down
 TASKS_BACK = timedelta(days=90)
 TITLE_CHARS = 120
 
@@ -137,7 +139,8 @@ def _on_github(project: Project, row: RepoActivity | None,
     pulls = [pr.updated_at for pr in gh.open_prs if pr.updated_at and not _bot(pr.author)]
     if pulls:
         maybe.append((min(max(pulls), now), "a change or a comment on an open pull request"))
-    return signs, maybe, unseen, gh.state == "ok" and gh.ci == "failure"
+    # As last read, however long ago: a read that fails since puts nothing right
+    return signs, maybe, unseen, gh.ci == "failure"
 
 
 async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> dict:
@@ -310,8 +313,10 @@ async def score_all(db: AsyncSession, now: datetime | None = None) -> Scores:
             visitors=_count(rows, listed[project.key], "ga4", "Users", "no visits", now),
             search_clicks=_count(rows, listed[project.key], "search_console", "Clicks", "no data", now),
             problems=problems.get(project.id, []), ci_failing=ci_failing,
-            down=[one_line(row.name or row.source, 60) for row in rows
-                  if (feed := feed_from_row(row, now)).state == "ok" and feed.health == "bad"])
+            # As last read, like the checks
+            down=[one_line(row.name or row.source, 60) for row in rows if row.health == "bad"],
+            not_read=sorted({SOURCES.get(row.source, row.source) for row in rows
+                             if row.source in HOSTS and feed_from_row(row, now).state != "ok"}))
         scores.projects.append(Scored(project, judge(facts, now), findings.get(project.id)))
     scores.projects.sort(key=lambda s: (s.judged.verdict not in FLAGGED, s.judged.score is None,
                                         -(s.judged.score or 0)))  # stable: by key within a score

@@ -516,8 +516,22 @@ async def test_upkeep(client, db):
                          pid, f"Issue {status}", severity, status)
     upkeep = part(await one(client), "upkeep")
     assert upkeep["evidence"] == ["Critical: critical new bug-fix", "High: Issue open"]
-    assert upkeep["reason"] == ("1 critical problem open; 1 high problem open; railway down; "
-                                "its checks fail on the main branch")
+    said = "1 critical problem open; 1 high problem open; railway down; its checks fail on the main branch"
+    assert upkeep["reason"] == said
+    # What was broken at the last good read still is, as far as APEX knows, when it can't be read
+    await db.execute("update service_reads set error = 'Railway did not answer'")
+    await db.execute("update repo_activity set error = 'gh failed'")
+    upkeep = part(await one(client), "upkeep")
+    assert upkeep["reason"] == said
+    assert upkeep["evidence"][-1] == "Not read lately, so this may be out of date: Railway"
+
+
+async def test_a_done_task_without_a_time(client, db):
+    project = await dead(client, db)
+    await db.execute("insert into tasks (id, project_id, title, priority, type, status, created_at) values "
+                     "(gen_random_uuid(), $1, 'x', 'low', 'feature', 'done', now() - interval '300 days')",
+                     uuid.UUID(project["id"]))
+    assert part(await one(client), "work")["points"] == 35
 
 
 # ── Findings ──────────────────────────────────────────────────────

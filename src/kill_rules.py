@@ -95,6 +95,7 @@ class Facts:
     problems: list[Problem] = field(default_factory=list)
     ci_failing: bool = False
     down: list[str] = field(default_factory=list)  # hosted parts that are down
+    not_read: list[str] = field(default_factory=list)  # hosts that couldn't be read lately
 
     @property
     def launched(self) -> bool:
@@ -286,8 +287,11 @@ def judge_upkeep(f: Facts) -> Part:
     if f.ci_failing:
         points += UPKEEP_POINTS["ci"]
         reasons.append("its checks fail on the main branch")
+    if f.not_read:
+        evidence.append(f"Not read lately, so this may be out of date: {', '.join(f.not_read)}")
     if not reasons:
-        return Part(UPKEEP, "judged", "Nothing urgent is broken or waiting that APEX knows of")
+        return Part(UPKEEP, "judged", "Nothing urgent is broken or waiting that APEX knows of",
+                    evidence=evidence)
     said = "; ".join(reasons)
     return Part(UPKEEP, "judged", said[0].upper() + said[1:],
                 float(min(points, WEIGHTS[UPKEEP])), evidence)
