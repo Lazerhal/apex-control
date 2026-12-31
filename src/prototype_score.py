@@ -18,9 +18,11 @@ is kept is in projects.metadata["prototype"]:
 - first, commit, code, tests, looked: the first commit's day, the commit looked at, its number of code
   and test files, and the day of that look. refused: why the last look failed; the rest is from before
 - waiting, live: the last day APEX saw it before it was live, and the first day it saw it live. missed:
-  true when it was live before anybody looked, so that day isn't known and never will be
+  true when it was live before anybody looked, so that day isn't known and never will be. The day of one
+  that leaves live within TAKEN_BACK is forgotten: that was a mistake
 - own: {line: {"value", "reason", "at"}}, what Hunter set: it always counts
-- words: {"basis", "went_well", "holds_back", "tries"}, the model's sentences and what they were made from
+- words: {"basis", "went_well", "holds_back", "tries"}, the model's sentences and what they were made from.
+  They are shown only while the facts are still those
 """
 import argparse
 import asyncio
@@ -46,7 +48,7 @@ from src.db.models import (
 )
 from src.db.session import AsyncSessionLocal
 from src.ledger.load import load_register
-from src.ledger.register import MONTH_DAYS, ProjectLedger, amount, covers
+from src.ledger.register import MONTH_DAYS, ProjectLedger, amount, owner
 from src.ledger.sync import accounts as income_accounts
 from src.ledger.totals import INCOME_FRESH
 from src.prototype_rules import (
@@ -73,6 +75,10 @@ NOT_A_BUILD = (ProjectStage.parked.value, ProjectStage.retired.value, ProjectSta
 CLOSED = ("rejected", "done")
 ISSUE_CLOSED = ("resolved", "wont-fix")
 URGENT = ("critical", "high")
+# Findings that say nothing about how well it works: money, visitors, ideas, and its documents, which
+# count under maintainability
+NOT_QUALITY = ("cost-reduction", "traffic-opportunity", "monetisation", "reuse-suggestion", "experiment",
+               "kill-score", "doc-fix")
 HOSTS = ("railway", "render", "supabase")  # of the service ingestors' sources, those that can be down
 TITLE_CHARS = 120
 GPU_WAIT_SECONDS = 60
@@ -81,6 +87,8 @@ MAX_TRIES = 3  # answers about one result that can't be used, before it stays wi
 # A project seen before it was live, and live at most this long after, went live that day. After a longer
 # gap (the PC was off) nobody saw when
 LIVE_GAP = timedelta(days=2)
+# One that leaves live again within this long was set live by mistake: that day is forgotten
+TAKEN_BACK = timedelta(days=3)
 PER_ROUND = 5  # builds the model is asked about in one run
 
 
@@ -188,7 +196,8 @@ class Look:
 
 # In a test folder, or named like a test, but none
 NO_TEST_FOLDERS = frozenset(("fixtures", "testdata", "__snapshots__", "stories"))
-NO_TEST = re.compile(r"(?:__init__|conftest|(?:.*[._-])?(?:setup|helpers?|utils?|stories))\.\w+$")
+# (test_utils.py is one: pytest runs every test_*.py)
+NO_TEST = re.compile(r"(?!test_.*\.py$)(?:__init__|conftest|(?:.*[._-])?(?:setup|helpers?|utils?|stories))\.\w+$")
 
 
 def _is_test(path: str) -> bool:
@@ -238,6 +247,8 @@ def _remember(seen: Look, today: date):
             # A paused one with an address may have been live: that says nothing about when
             if not launched(project):
                 memory.waiting = today
+                if memory.live and today - memory.live <= TAKEN_BACK:
+                    memory.live = None
         elif memory.live is None and not memory.missed:
             # Only when APEX saw it just before that: else it may have been live for months
             if memory.waiting and today - memory.waiting <= LIVE_GAP:
@@ -263,8 +274,9 @@ class Build:
 
     @property
     def words(self) -> dict[str, str]:
-        """The model's sentences, as far as they fit the card as it is now."""
-        return fitting(self.memory.words, self.card)
+        """The model's sentences, while the facts they were made from are still the card's."""
+        kept = self.memory.words
+        return fitting(kept, self.card) if kept.get("basis") == basis(self.card) else {}
 
 
 @dataclass
@@ -314,7 +326,8 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
             found[project.id] = {"income_unseen": "some of its income isn't in US dollars"}
         elif written > 0:
             # Once Ledger has read any, the documents have Ledger's own figure
-            found[project.id] = {"income_usd": written, "income_from": "As its documents say, a month"}
+            found[project.id] = {"income_usd": written, "income_from": "From its documents, not read by Ledger",
+                                 "income_written": True}
         elif accounts and accounts <= whole:
             found[project.id] = {"income_usd": net[project.id] / 100, "income_from": "Net income that Ledger read"}
         elif accounts:
@@ -326,13 +339,16 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
     return found
 
 
-def _money(ledger: ProjectLedger | None, documented: list[str]) -> dict:
+def _money(ledger: ProjectLedger | None, documented: list[str], every_vendor: dict[str, str]) -> dict:
     """What it costs, and the outside services it needs: Ledger's vendors, and those its documents name
-    (documented) that aren't one of the vendors."""
+    (documented) that aren't one of the vendors. every_vendor: the status of all of Ledger's vendors by
+    name, for a documented name is the vendor's that fits it best, whichever project uses that one. What
+    was cancelled there isn't needed any more, also when the documents still name it."""
     vendors = [line.vendor.name for line in ledger.dependencies
-               if line.dependency.status == "in-use"] if ledger else []
+               if line.dependency.status == "in-use" and line.vendor.status != "cancelled"] if ledger else []
     services = {name.strip().casefold(): one_line(name, 60) for name in documented
-                if not any(covers(vendor, name) for vendor in vendors)}
+                if (vendor := owner(name, every_vendor)) not in vendors
+                and every_vendor.get(vendor) != "cancelled"}
     services |= {name.strip().casefold(): one_line(name, 60) for name in vendors}
     known = ledger is not None and ledger.recorded and not ledger.unknown
     return {"cost_usd": round(ledger.total_usd, 2) if known else None,
@@ -374,6 +390,7 @@ async def _problems(db: AsyncSession, ids: list) -> dict[uuid.UUID, list[Problem
     for project_id, severity, title in await db.execute(
             select(Recommendation.project_id, Recommendation.severity, Recommendation.title)
             .where(Recommendation.project_id.in_(ids), Recommendation.severity.in_(URGENT),
+                   Recommendation.type.not_in(NOT_QUALITY),
                    or_(Recommendation.status.is_(None), Recommendation.status.not_in(CLOSED)))
             .order_by(Recommendation.created_at.desc(), Recommendation.id)):
         problems[project_id].append(Problem(severity, one_line(title, TITLE_CHARS)))
@@ -414,7 +431,9 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
     gone = {p.id: reuse.memory_of(p).missing for p in everyone}  # registry entries whose path isn't there
     repos = {row.project_id: row for row in await db.scalars(
         select(RepoActivity).where(RepoActivity.project_id.in_(ids)))}
-    ledgers = {pl.project.id: pl for pl in (await load_register(db, now, MONTH_DAYS)).projects}
+    register = await load_register(db, now, MONTH_DAYS)
+    ledgers = {pl.project.id: pl for pl in register.projects}
+    vendors = {row.vendor.name: row.vendor.status for row in register.vendors}
     income, planned = await _income(db, projects, now), await _planned_income(db, ids)
     problems, patterns = await _problems(db, ids), _patterns(everyone)
     scored = set(await db.scalars(select(DocSyncState.project_id).where(
@@ -451,7 +470,8 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
         patterns=patterns[project.id], uses=uses[project.id], gives=gives[project.id],
         **_checks(project, repos.get(project.id), now), problems=problems[project.id], down=down[project.id],
         not_read=not_read[project.id],
-        **income[project.id], **_money(ledgers.get(project.id), documented[project.id]), planned_income=planned[project.id],
+        **income[project.id], **_money(ledgers.get(project.id), documented[project.id], vendors),
+        planned_income=planned[project.id],
         docs_score=project.completeness_score if project.id in scored else None,
         docs_behind=sorted(doc_memory.behind(doc_memory.of(project), project.stage)),
     ) for project, memory in wanted}

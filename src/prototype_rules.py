@@ -115,6 +115,7 @@ class Facts:
     income_usd: float | None = None  # None: not known
     income_unseen: str | None = None  # why it isn't
     income_from: str = ""
+    income_written: bool = False  # only its documents say so: it may be an estimate
     cost_usd: float | None = None  # a month; None: some of it isn't known, or nothing is recorded
     planned_income: list[str] = field(default_factory=list)  # ways to earn its documents name
     docs_score: int | None = None  # None: Scribe hasn't scored them yet
@@ -237,7 +238,8 @@ def _speed(f: Facts) -> list[Check]:
 
 def _monetization(f: Facts) -> list[Check]:
     checks = []
-    if not f.launched and not (f.income_usd or 0) > 0:  # what did come in counts all the same
+    # What did come in before it was live counts all the same, but not what its documents expect
+    if not f.launched and (f.income_written or not (f.income_usd or 0) > 0):
         checks.append(Check("It isn't live yet, so whether it earns can't be known", None, 6,
                             "put a first version live, however small"))
     else:
@@ -249,14 +251,15 @@ def _monetization(f: Facts) -> list[Check]:
         elif f.income_usd <= 0:
             checks.append(Check("It earned nothing in the last 30 days", 0, 6, fix, (f.income_from,)))
         else:
-            earns, evidence = f"${f.income_usd:,.2f}", [f.income_from]
+            earned = (f"Its documents say it earns ${f.income_usd:,.2f} a month" if f.income_written else
+                      f"It earned ${f.income_usd:,.2f} in 30 days")
+            evidence = [f.income_from]
             if f.cost_usd is None:
-                said, got = f"It earned {earns} in 30 days; what it costs isn't all known", 4
+                said, got = f"{earned}; what it costs isn't all known", 4
                 fix = "fill in what it costs on the Costs page"
             else:
                 covered = f.income_usd >= f.cost_usd
-                said = (f"It earned {earns} in 30 days, " + ("which covers its" if covered else "less than its")
-                        + " costs")
+                said = f"{earned}, {'which covers its' if covered else 'less than its'} costs"
                 got = 6 if covered else 4
                 evidence.append(f"Costs: ${f.cost_usd:,.2f} a month")
             checks.append(Check(said, got, 6, fix, tuple(evidence)))

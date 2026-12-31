@@ -278,7 +278,9 @@ The plan names only the five lines, so the points and limits are a first choice,
 
 **What isn't known** is said and never guessed: a line needs more than half of its points known, and the
 score three fifths of the lines, or there is only what is missing. APEX knows the day a project went live
-only when it looked at it at most two days before.
+only when it looked at it at most two days before, and it forgets a day that was taken back within three:
+that was a mistake. Income that only the documents name may be an estimate, so it is said to be theirs and
+counts once the project is live. Findings about money, visitors, ideas or documents don't count for quality.
 
 **Your own values.** Change on a line sets yours, which counts instead of the one worked out until you
 press Drop mine.
@@ -286,7 +288,7 @@ press Drop mine.
 The hourly `prototype-scores` job reads the main branches, with git and without fetching, and has the
 local model (never an outside one) put a new result into two sentences. A sentence is only kept when it
 is about lines that belong there and has no number and no judgment that isn't in their facts; without
-one the plain summary is all there is. Nothing here changes a project.
+one, or once those facts have changed, the plain summary is all there is. Nothing here changes a project.
 
     .venv/bin/python -m src.prototype_score               # every new build; saves nothing
     .venv/bin/python -m src.prototype_score DCL           # one project, new or not

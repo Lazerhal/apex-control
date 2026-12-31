@@ -153,6 +153,7 @@ def test_speed(more, value):
     # Before it is live a way to be paid isn't enough to go by, but what did come in counts
     ({"launched": False, "income_usd": None}, None), ({"launched": False, "income_usd": 0.0}, None),
     ({"launched": False, "income_usd": 5.0, "cost_usd": 50.0}, 8),
+    ({"income_written": True}, 10), ({"launched": False, "income_written": True}, None),
 ])
 def test_monetization(more, value):
     assert line("monetization", **more).value == value
@@ -398,6 +399,8 @@ async def test_what_is_read_of_a_main_branch(db, shop, repo):
     ("tests/test_app.py", True), ("src/app.test.ts", True), ("test/pay.js", True), ("web/__tests__/form.jsx", True),
     ("pkg/pay_test.go", True), ("tests/__init__.py", False), ("tests/conftest.py", False), ("tests/data.json", False),
     ("src/Button.stories.tsx", False), ("tests/fixtures/shop.py", False), ("tests/db_helpers.py", False),
+    ("tests/test_utils.py", True), ("tests/test_helpers.py", True), ("src/pay/test_setup.py", True),
+    ("web/test_utils.ts", False), ("tests/test-utils.tsx", False), ("spec/test_helper.rb", False),
     ("node_modules/a/test/x.js", False), ("src/app.py", False), ("jest.setup.js", False)])
 def test_what_is_a_test(path, is_one):
     assert score._is_test(path) is is_one
@@ -482,6 +485,19 @@ async def test_the_day_it_went_live(db, shop):
     await db.execute("update projects set stage = 'active-development'")
     await score.save(model=Model(), now=NOW + timedelta(days=1))
     assert (await kept(db, shop["id"]))["live"] == str(ago(4))
+
+
+async def test_live_by_mistake_is_forgotten(db, shop):
+    # Two days live by mistake, back, and ten days later it really is
+    for day, stage in ((14, "active-development"), (13, "live"), (11, "live"), (11, "active-development"),
+                       (1, "active-development"), (0, "live")):
+        await db.execute("update projects set stage = $1", stage)
+        await score.save(model=Model(), now=NOW - timedelta(days=day))
+        if (day, stage) == (11, "active-development"):
+            assert (await kept(db, shop["id"]))["live"] is None
+    assert (await kept(db, shop["id"]))["live"] == str(TODAY)
+    [build] = (await cards()).builds
+    assert build.card.line("speed").reason == "Live 30 days after its first commit"
 
 
 async def test_nobody_saw_when_it_went_live(db, shop):
@@ -604,6 +620,43 @@ async def test_the_services_its_documents_name_count_too(db, shop):
     assert "It needs 3 outside services" in build.card.line("maintainability").reason
 
 
+@pytest.mark.parametrize("vendors, documented, needed", [
+    # Cancelled: not needed any more, also when the documents still name it
+    ([("Sentry", "cancelled", True), ("Stripe", "active", True)], ["Sentry Team"], ["stripe"]),
+    ([("Sentry", "cancelled", False)], ["Sentry", "Resend"], ["resend"]),
+    ([("Stripe", "cancelling", True), ("Neon", "paused", True)], [], ["neon", "stripe"]),
+    # The vendor that fits a name best has it, whether or not this project uses that one
+    ([("Google", "active", True), ("Google Analytics", "active", False)], ["Google Analytics 4"],
+     ["google", "google analytics 4"]),
+    ([("Google", "active", True), ("Google Analytics", "active", True)], ["Google Analytics 4"],
+     ["google", "google analytics"]),
+    ([("Google", "active", True), ("Google Analytics", "cancelled", False)], ["Google Analytics 4"], ["google"]),
+])
+async def test_which_vendor_a_service_is(db, shop, vendors, documented, needed):
+    shp = uuid.UUID(shop["id"])
+    for name, status, used in vendors:
+        vendor = await db.fetchval("insert into ledger_vendors (id, name, status) values (gen_random_uuid(), $1, $2) "
+                                   "returning id", name, status)
+        if used:
+            await db.execute("insert into ledger_dependencies (id, vendor_id, project_id, status) "
+                             "values (gen_random_uuid(), $1, $2, 'in-use')", vendor, shp)
+    for name in documented:
+        await db.execute("insert into services (id, project_id, name, purpose, criticality, status) values "
+                         "(gen_random_uuid(), $1, $2, 'x', 'important', 'active')", shp, name)
+    await score.save(model=Model(), now=NOW)
+    assert [name.lower() for name in (await cards()).builds[0].facts.services] == needed
+
+
+@pytest.mark.parametrize("kind, counts", [
+    ("bug-fix", True), ("security", True), ("performance", True), ("ux-improvement", True),
+    ("cost-reduction", False), ("traffic-opportunity", False), ("kill-score", False), ("doc-fix", False)])
+async def test_only_findings_about_how_it_works_are_quality(db, shop, kind, counts):
+    await db.execute("insert into recommendations (id, project_id, type, severity, title, rationale, status) "
+                     "select gen_random_uuid(), id, $1, 'high', 'Look at this', 'x', 'new' from projects", kind)
+    await score.save(model=Model(), now=NOW)
+    assert (await cards()).builds[0].facts.problems == ([Problem("high", "Look at this")] if counts else [])
+
+
 async def test_checks_read_long_ago_are_not_known(db, shop):
     await db.execute("update projects set github_repo = 'o/shop'")
     await db.execute("insert into repo_activity (id, project_id, repo, ci_state, checked_at, ok_at, open_prs, "
@@ -649,6 +702,13 @@ async def test_income_in_another_currency_is_not_added_up(db, shop):
 async def test_income_that_only_its_documents_name(db, shop):
     await db.execute("update projects set monthly_revenue_usd = 12.5")
     assert await earned(db, shop) == (12.5, None)
+    [build] = (await cards()).builds
+    assert "Its documents say it earns $12.50 a month" in build.card.line("monetization").reason
+    # What they expect of it before it is live isn't income
+    await db.execute("update projects set stage = 'active-development'")
+    reason = (await cards()).builds[0].card.line("monetization").reason
+    assert "12.50" not in reason and "It isn't live yet" in reason
+    await db.execute("update projects set stage = 'live'")
     # Not once Ledger read some, for then that figure is Ledger's from before
     await income(db, shop["id"], 100, days=40)
     assert await earned(db, shop) == (None, "no key for its income is set any more")
@@ -703,6 +763,15 @@ async def test_words_that_no_longer_fit_are_not_shown_and_asked_for_again(db, sc
     newer = SPEED.replace("19", "18")
     await score.save(model=Model(answer(newer)), now=NOW)
     assert (await kept(db, scored["id"]))["words"][GOOD] == newer
+
+
+async def test_words_from_other_facts_are_not_shown_though_they_could_fit(db, scored):
+    await score.save(model=Model(answer("Speed was fine.")), now=NOW)
+    assert (await cards()).builds[0].words == {GOOD: "Speed was fine."}
+    await db.execute("update projects set metadata = jsonb_set(metadata, '{prototype,live}', $1)",
+                     json.dumps(str(ago(12))))
+    [build] = (await cards()).builds
+    assert build.words == {} and score._wants_words(build)
 
 
 async def test_a_failing_build_does_not_keep_the_others_from_their_words(client, db, scored):
