@@ -123,7 +123,8 @@ def ref(project: Project) -> CostProjectRef:
 async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depends(get_db)):
     """Every live project's costs, cost items and services, and model spend over the last
     `days` days, with model runs that belong to no project listed as shared."""
-    since = datetime.now(timezone.utc) - timedelta(days=days)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
     # Every query below reads one snapshot: a project made or deleted meanwhile is either in
     # all of the answer (its summary, items, services and spend) or in none of it
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
@@ -186,9 +187,13 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
             cost_usd=round(cost, 6)))
         (plan if row.on_plan else paid)[project.id if project else None] += cost
     # The projects' own API keys, from the providers' cost reports (src/ledger/spend.py): paid,
-    # with requests as runs. A report never names a failed or unpriced request
+    # with requests as runs. A report never names a failed or unpriced request. A project whose
+    # reports aren't all read yet is marked, by the same rule as Ledger's "unknown"
     kept = await api_spend.named_ids(db)
-    for row in (await db.execute(api_spend.by_model(since, kept))).all():
+    read = await api_spend.reads(db)
+    incomplete = set(await api_spend.behind(db, now, kept=kept, read=read)) & set(live)
+    spans = api_spend.windows(kept, read, now, days)
+    for row in (await db.execute(api_spend.by_model(spans))).all():
         project = live.get(row.project_id)
         if project is None:
             continue
@@ -219,7 +224,8 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
         income=income[p.id].figures(),
         cost_efficiency_flag=p.cost_efficiency_flag or "healthy",
         items_monthly_usd=round(item_monthly[p.id], 4), per_use_items=per_use[p.id],
-        model_paid_usd=round(paid[p.id], 6), model_plan_usd=round(plan[p.id], 6))
+        model_paid_usd=round(paid[p.id], 6), model_paid_incomplete=p.id in incomplete,
+        model_plan_usd=round(plan[p.id], 6))
         for p in projects]
 
     all_income = Income()
@@ -229,7 +235,7 @@ async def get_costs(days: int = Query(30, ge=1, le=365), db: AsyncSession = Depe
         projects_monthly_usd=round(sum(r.monthly_cost_usd for r in rows), 2),
         items_monthly_usd=round(sum(item_monthly.values()), 4),
         revenue_monthly_usd=round(sum(r.monthly_revenue_usd for r in rows), 2),
-        model_paid_usd=round(sum(paid.values()), 6),
+        model_paid_usd=round(sum(paid.values()), 6), model_paid_incomplete=bool(incomplete),
         model_plan_usd=round(sum(plan.values()), 6),
         shared_model_paid_usd=round(paid[None], 6),
         income=all_income.figures(),

@@ -5,11 +5,13 @@ never leave the PC. Nothing it makes is used without a person:
 
 1. Local reviews: every open PR of apex-control by the owner or the worker that has none for its
    latest commit gets one, as an advisory comment (src/local_review.py).
-2. Document drafts: for each project, each document Scribe shows as missing something is drafted
+2. Summaries: what each change merged into a project lately did, in plain words, to read in the
+   report, on the project's page and in /summary (src/scribe/diff_summary.py).
+3. Document drafts: for each project, each document Scribe shows as missing something is drafted
    from the project's repo into night_drafts_dir/<KEY>/, never into Scribe's own folder. A draft
    is kept only if Scribe can read it back without a problem. Copying it in is a person's choice.
 
-Both run as batch jobs on the GPU broker (src/gpu_broker.py): behind Hunter's own questions, and
+All run as batch jobs on the GPU broker (src/gpu_broker.py): behind Hunter's own questions, and
 not while a hold is on the GPU (/gpu). A hold stops the rest of the night's work, which is left for
 the next night rather than waiting for the GPU.
 
@@ -42,6 +44,7 @@ from src.config import get_settings
 from src.db.models import Project, not_parked
 from src.db.session import AsyncSessionLocal
 from src.grok_review import REPO, ReviewError, check_pr, gh
+from src.scribe import diff_summary
 from src.scribe.markdown import parse
 from src.scribe.schema import FILES, is_missing, load
 from src.scribe.validate import validate
@@ -110,14 +113,19 @@ Rules:
 @dataclass
 class Report:
     reviewed: list[int] = field(default_factory=list)
+    changes: list[str] = field(default_factory=list)  # a line each: what a merged change did
     drafted: dict[str, list[str]] = field(default_factory=dict)
     failed: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # told beside the rest, and no failure
     held: str | None = None  # why the rest was left for the next night
 
     def message(self) -> str:
         lines = ["🌙 Overnight batch"]
         if self.reviewed:
             lines.append("Local reviews: " + ", ".join(f"#{n}" for n in self.reviewed))
+        if self.changes:
+            lines.append("What was merged (summed up by the local model, which can be wrong):")
+            lines.extend(f"- {change}" for change in self.changes)
         for key, names in self.drafted.items():
             lines.append(f"{key} drafts: " + ", ".join(Path(n).stem for n in names))
         if self.drafted:
@@ -127,6 +135,9 @@ class Report:
         if self.failed:
             lines.append("Not done:")
             lines.extend(f"- {failure}" for failure in self.failed)
+        if self.notes:
+            lines.append("To set right:")
+            lines.extend(f"- {note}" for note in self.notes)
         return "\n".join(lines)
 
 
@@ -179,6 +190,22 @@ async def review_open_prs(report: Report) -> None:
         except Exception as e:
             logger.exception("The local review of #%s failed", number)
             report.failed.append(f"review of #{number}: {type(e).__name__}")
+
+
+async def summarize_changes(report: Report, settings) -> None:
+    model = llm.RoutedModel(diff_summary.MODEL, settings.litellm_apex_key,
+                            gpu_kind=gpu_broker.BATCH, gpu_stop_on_hold=True)
+    result = diff_summary.Result()
+    try:
+        await diff_summary.summarize_new(model, result)
+    except llm.GpuHeldError as e:
+        raise GpuHeld(str(e)) from None
+    finally:  # also what was done before a hold, or before the PC left Covert
+        report.changes += [f"{key} {summary.label}: {summary.headline}"
+                           + ("" if summary.model else " (its own title)")
+                           for key, summary in result.done]
+        report.failed += result.failed
+        report.notes += result.notes
 
 
 def formats(name: str) -> str:
@@ -399,7 +426,8 @@ async def apex_paused() -> bool:
 
 
 async def work(report: Report, settings) -> None:
-    """The night's work: the local reviews, then the drafts. A hold on the GPU stops the rest."""
+    """The night's work: the local reviews, the summaries, then the drafts. A hold on the GPU stops
+    the rest."""
     try:
         await check_gpu()
         try:
@@ -409,6 +437,13 @@ async def work(report: Report, settings) -> None:
         except Exception as e:
             logger.exception("The local reviews failed")
             report.failed.append(f"reviews: {e if isinstance(e, ReviewError) else type(e).__name__}")
+        try:
+            await summarize_changes(report, settings)
+        except GpuHeld:
+            raise
+        except Exception as e:
+            logger.exception("The summaries failed")
+            report.failed.append(f"summaries: {type(e).__name__}")
         try:
             model = llm.RoutedModel("local", settings.litellm_apex_key, max_tokens=ANSWER_TOKENS,
                                     gpu_kind=gpu_broker.BATCH, gpu_stop_on_hold=True)
@@ -587,8 +622,8 @@ async def _run(settings) -> str:
             await work(report, settings)
         outcome = LEFT if report.held == LEFT_COVERT else HELD if report.held else FINISHED
     finally:  # what was done is told even if the job is stopped (its time limit)
-        if (report.reviewed or report.drafted or report.failed or report.held) \
-                and settings.telegram_bot_token:
+        if (report.reviewed or report.changes or report.drafted or report.failed or report.held
+                or report.notes) and settings.telegram_bot_token:
             for part in parts(report.message()):
                 told = await send(settings.telegram_bot_token, settings.telegram_owner_chat_id,
                                   part) and told

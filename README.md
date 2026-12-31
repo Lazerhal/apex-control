@@ -685,13 +685,31 @@ case) is left as it is, with its projects, and running it again adds nothing.
 ```
 
 **One figure everywhere.** The Projects page, the dashboard, the Costs page's projects table,
-the reports and Telegram show each project's monthly total from its docs (the costs section).
-The `ledger-totals` job writes Ledger's figures there every hour (`src/ledger/totals.py`): the
-monthly fixed and variable costs (per-use vendors and paid model spend are variable), the
-monthly total and the annual estimate, for each live project whose register has nothing
-unknown. A project with a cost still unknown keeps its docs as they are until it is filled in.
-Only APEX's database changes, through Scribe's store, so the docs folder follows at the next
-scribe-sync.
+the reports and Telegram show each project's monthly total and revenue from its docs (the costs
+and metrics sections). The `ledger-totals` job writes Ledger's figures there every hour, and so
+does every change saved in the Costs page's Ledger section, right away (`src/ledger/totals.py`):
+
+- **Costs:** the monthly fixed and variable costs (per-use vendors and paid model spend are
+  variable), the monthly total and the annual estimate, for each live project whose register has
+  nothing unknown. A project with a cost still unknown keeps its docs as they are until it is
+  filled in. One whose last recorded cost goes away (its only vendor removed, its model spend out
+  of the window) goes to $0 once, so Ledger's old figure doesn't stay; a figure typed in after
+  that is left alone.
+- **Revenue:** the net income of the last 30 days, for each project Ledger has read US dollar
+  income of, once every Stripe or Gumroad account it came from has been read whole for those 30
+  days and in the last day. Any other project keeps the estimate in its docs.
+
+A vendor's own lines in the docs follow it too (`src/ledger/follow.py`). When its price, plan or
+shares change on the Costs page, each cost item and service of that vendor that had Ledger's old
+figure (the project's share, or the whole bill) takes the new one, and a service's tier that was
+the old plan becomes the new plan. A line with another figure is someone's own: it stays, and
+"To fill in" lists the difference with two buttons, one to change Ledger and one to use Ledger's
+figure in the docs (`POST /api/ledger/vendors/{id}/projects/{KEY}/docs`).
+
+Only APEX's database changes, through Scribe's store or its rows, so the docs folder follows at
+the next scribe-sync. Ledger's writers (these saves, the job and `fixes --apply`) take turns
+(`src/ledger/lock.py`), and lock what they compare first, so none of them writes over an edit
+made meanwhile.
 
 ```sh
 .venv/bin/python -m src.ledger totals --dry-run   # what it would change, saving nothing
@@ -712,7 +730,10 @@ found done or made, so a later run never redoes one that was changed back or tak
 (it lists it instead); the Anthropic API amount is the one fix a later run is for. The totals job also leaves alone a project with nothing in use recorded (no
 in-use vendor, docs cost or paid model spend), one with a key in `ANTHROPIC_COST_TARGETS`
 whose cost history isn't complete up to the last two days, since its missing days would count
-as $0, and one that uses the Anthropic API vendor with no key named at all.
+as $0, and one that uses the Anthropic API vendor with no key named at all. Until then the Costs
+page and `/costs` mark that project's paid model spend as not all read yet. The spend of a key
+that is up to date is counted over its last 30 (or 7, or 90) complete days, ending where its
+history does, so a report that is a day late doesn't lower the month.
 
 ## Claude Code tokens (Ledger)
 
@@ -801,7 +822,9 @@ leave it, and nothing it makes is used without a person:
 
 1. Every open PR of this repo by the owner or the worker without a local review of its latest
    commit gets one (see Local review).
-2. For each project with a local repo, each of these documents that Scribe shows as missing
+2. What was merged into each project lately is summed up in plain words (see What merged changes
+   did).
+3. For each project with a local repo, each of these documents that Scribe shows as missing
    something is drafted from the repo: project overview, repo access, tech stack, environment
    variables (names only, read from the code; `.env` files are never read), integrations and what
    works. A draft is kept only if Scribe reads it back without a problem, and goes to
@@ -810,7 +833,7 @@ leave it, and nothing it makes is used without a person:
    it changes.
 
 Austin then tells the owner what was done and what failed. Each question is logged in model_runs
-as `local.review` or `night.doc_draft`.
+as `local.review`, `scribe.diff_summary` or `night.doc_draft`.
 
 It is also Covert mode's night shift. The `covert-batch` job looks every minute: once the PC has
 switched to Covert (`/mode covert`, or the Machine page), it starts the batch, once for that
@@ -836,6 +859,40 @@ through Austin how many seconds after the switch away it stopped: it passes with
 Covert. It leaves the batch's record of which switch had its run alone,
 so a real batch still runs for that switch when `NIGHT_BATCH_ENABLED` is true.
 
+### What merged changes did
+
+`src/scribe/diff_summary.py` says in plain words what each change merged into a project did: a
+headline and up to four points, from its diff, by the `local` model (qwen3:14b on this PC, so private
+code stays here and it costs nothing). The overnight batch does it for every project in development or
+live, at most 20 changes and 45 minutes a night, each project's newest first and the projects in turns.
+A project's first run goes back 14 days. After that it catches up on whatever has been missed since
+then, also a merge that was fetched late, as long as it is not older than 60 days. By hand, from the
+live folder:
+
+    .venv/bin/python -m src.scribe.diff_summary                         # the same, now
+    .venv/bin/python -m src.scribe.diff_summary APX --pr 114 --dry-run  # one PR (again), only printed
+    .venv/bin/python -m src.scribe.diff_summary APX --show              # those there are
+
+They show in Austin's report of the batch, in `/summary KEY`, on the project's page ("What was
+merged") and at `GET /api/projects/{id}/changes?days=30`. The days count from the merge, not from when it
+was summed up.
+
+A change is a merged pull request, or a commit made on the main branch directly, read with git from the
+checkout in `local_path` as it is: nothing is fetched, so a merge shows up once the checkout has it.
+If the checkout doesn't have the project's main branch, the one GitHub calls its main is read; without
+that either, the report says under "To set right" that the project's main branch is wrong in APEX.
+READMEs are read first, then code and settings; tests only when there is nothing else, and generated
+files never. A long file is cut, and a large change is read in up to three parts; the page says how many
+of the files were read. Files that may hold secrets are left out and anything shaped like a key is
+replaced, in titles and names too, as for Grok (`src/grok_guard.py`), though the model is on this PC: the
+report goes to Telegram.
+
+The model's sentences are checked before they are kept: a file, function, setting, command or number in
+one must be in the change itself. An answer that fails is asked for once more, then the sentences that
+fail are dropped, and without a good headline the change shows under its own title. That stops invented
+names, not a wrong reading, so take a summary as a pointer to the pull request. Each one is an event
+(`change.summarized`) with the commit, so a change is summed up once.
+
 ## Project documents (Scribe)
 
 Every project has the same set of documents: `APEX.md` as the summary, and one file per subject in
@@ -858,6 +915,41 @@ nothing in it is read in, when something in it is doubtful: it was changed in AP
 wrong, it looks like a secret, or a row was taken out. `GET /api/projects/{id}/docs` shows the score,
 what is missing and why a file was left; `POST /api/projects/{id}/docs/sync` syncs at once. `APEX.md`
 is only written, never read.
+
+### Documents behind the code
+
+The `doc-freshness` job (`src/scribe/freshness.py`) looks every hour, for each project in development
+or live, whether its code changed and its documents didn't. By hand:
+
+    .venv/bin/python -m src.scribe.freshness          # every active project, saves nothing
+    .venv/bin/python -m src.scribe.freshness GGD      # one
+    .venv/bin/python -m src.scribe.freshness --save   # what the job does, now
+
+Each document is held against the main branch:
+
+| Document | Behind when |
+| --- | --- |
+| Environment variables | the code or a committed `.env.example` came to read a name that isn't listed, or one that is listed is nowhere in the code any more |
+| Tech stack (with how to run and deploy) | a dependency came that it doesn't name, or one it names went; another Node or Python is asked for than the one it gives; a package script it says to run is gone; Docker or hosting files changed more than 2 days after it |
+| Integrations | a known service (`KNOWN_SERVICES`) came into the code that it doesn't name, or one it names left |
+| What works | 10 or more changes on the main branch since it changed, the newest 14 days or more after |
+
+Only what came or went since a check last found the document in line with the code counts (at first,
+since APEX began to watch it), so a name that was always left out is not reported, and what is still
+wrong stays reported however often the document is edited. The code is looked at as it was a day ago: a session has that day to write its documents. It is read with git
+from the checkout in `local_path`, without fetching, and never from the working folder; from a
+`.env.example` only the names before the `=` are taken. No model is involved. A project without a
+checkout has only GitHub's newest commit to go by (the GitHub ingestor's): 14 days after the
+documents' last change counts as behind. While a package file makes no sense, or the checkout is gone,
+what the last check found stands until the document is changed.
+
+It shows in three places: "its docs are out of date" on the Reports page, a warning in
+`GET /api/projects/{id}/docs` and `/missing`, and one `doc-fix` finding for the project. Change the
+documents and the first two clear at the next sync; the finding is marked quiet at the next check, or
+says what is left. If the documents it names are right as they are, mark the finding done or
+rejected: the code it was made from counts as known from then on. APEX begins to watch a document from when it last read it in or
+imported it, or else from the first sync. All of this is kept in the project's metadata (`doc_freshness`),
+and the documents themselves are never changed by it. The event `docs.stale` names the files.
 
 ### Documents kept in a project's repo
 
@@ -890,6 +982,61 @@ in `local_path`, without fetching), finished tasks, change requests, decisions, 
 notes. No model is involved. The last handoff a person or a session wrote is quoted for 30 days. There
 is no handoff while a section the project needs is empty: the event `handoff.refused` says which.
 `POST /api/projects/{id}/handoffs/auto` writes one at once.
+
+### Context packs (Repomix)
+
+`src/scribe/context_pack.py` packs a project's repo into one file, so that a Claude or Grok session
+starts with the project in view instead of digging for it:
+
+    .venv/bin/python -m src.scribe.context_pack APX                     # the whole project, for Claude
+    .venv/bin/python -m src.scribe.context_pack APX --only src/ledger   # that part, in full
+    .venv/bin/python -m src.scribe.context_pack APX --for grok          # public repos only
+    .venv/bin/python -m src.scribe.context_pack APX --tokens 200000     # a longer one
+    .venv/bin/python -m src.scribe.context_pack check                   # is Repomix installed
+
+The packs are `for-claude.xml` and `for-grok.xml` (with `--only`, `for-claude-part.xml`) in
+`~/.local/state/apex/packs/<KEY>/` (`SCRIBE_PACKS_DIR`), readable only by the user APEX runs as.
+APEX sends them nowhere: give Claude Code the path, or attach the file to a chat. The `context-packs`
+job writes the first two again every night at 23:55, after the handoffs, for each project in
+development or live that has a checkout on this PC.
+
+A pack holds, in at most about `SCRIBE_PACK_TOKENS` tokens (default 80,000):
+
+- the tree of the whole repo, with the first line of what each code file says it is;
+- for Claude, the project's documents from Scribe that help with the code: the last handoff first,
+  then the overview, known issues, tasks, decisions, tech stack and environment variables (names
+  only); never costs or metrics;
+- `CLAUDE.md`, `AGENTS.md`, the README (cut when it is very long) and the manifests in full;
+- the code as an outline (imports, classes and signatures), the files changed most often in the last
+  300 commits first, until the room is used up.
+
+Tests, migrations, lock files, data and styles are only named in the tree. `--only` leaves out the
+documents and gives the files under those paths in full, tests too. A file that doesn't fit gets an
+outline, or only its name, and one over 400,000 bytes is left out: the command says which.
+
+It reads the main branch as committed, as the checkout last fetched it, and says which commit that
+is. If the checkout has never fetched that branch, a pack for Claude is made of the local one, which
+may have commits that aren't pushed; a pack for Grok never is. It never reads the working folder, so nothing uncommitted and no `.env` can get in. The rules of
+[what never goes to Grok](#what-never-goes-to-grok) hold for every pack, for Claude too: files that
+may hold secrets are left out, and anything shaped like a key or token becomes `[redacted]`.
+Repomix's own secret check runs after that, and a file it objects to is left out. Repomix itself
+only gets a throwaway folder with the chosen files, without APEX's environment or the repo's own
+Repomix settings.
+
+A pack for Grok is only made of a repo in `PUBLIC_REPOS` (`src/forge_rules.py`) whose origin is
+that repo, while GitHub says it is public, from a commit that GitHub has on that repo's main branch,
+and without Scribe's documents. When a repo is taken off that list, the nightly job deletes the packs
+made for Grok.
+
+Repomix needs Node 22 or newer and is installed once, by hand, with everything it needs pinned in
+`infra/repomix/package-lock.json`:
+
+    cd ~/repos/apex-control/infra/repomix && npm ci --ignore-scripts
+
+Until then the job does nothing. A service's PATH may not have Node: the packer also looks at nvm's,
+newest first, and `SCRIBE_NODE_BIN` names another. To move to a newer Repomix, change the version in
+`infra/repomix/package.json`, run `npm install --package-lock-only` there and then the line above,
+and run `tests/test_context_pack.py` on a PC that has it (CI skips the tests that need it).
 
 ## Newsletter and lists (Listmonk)
 
@@ -1189,7 +1336,7 @@ own address: no proxy, no redirects followed, never in a log, an error or the pa
 | Supabase | The project's status (healthy, paused, coming up), Postgres version and region, and the health of db, auth, rest and storage | `SUPABASE_PROJECTS=DCL=ref`, `SUPABASE_ACCESS_TOKEN=sbp_...` | A scoped access token (Account, Access tokens): start from No access, give Project admin: Read on the one project, nothing else |
 | Search Console | Clicks, impressions, click rate and average position for the 7 days ending 3 days ago (Google's data lags), the change on the 7 days before, and the top 3 queries. Every 6 hours | `SEARCH_CONSOLE_SITES=GGD=sc-domain:example.com` (or `https://example.com/` for a URL-prefix property) | None: the Google login from `scripts/google_auth.py`, which now also asks for `webmasters.readonly`. Turn on the Google Search Console API in the Google Cloud project first, then run the script again |
 | GA4 | Users, sessions, page views and engagement rate for the last 7 full days (GA4's own "7daysAgo" to "yesterday", in the property's time zone), the change on the 7 days before, the top 3 pages by views and the top 3 channels by sessions. A week with no visits needs a look: the GA4 tag may have come off the site. Every 6 hours | `GA4_PROPERTIES=GGD=123456789`: the property ID, the number in GA4's Admin, Property details (not the `G-...` measurement ID) | None: the same Google login, which now also asks for `analytics.readonly`. Turn on the Google Analytics Data API in the Google Cloud project first, then run the script again. The Google account needs at least Viewer on the property. After adding `GA4_PROPERTIES` to `.env`, restart the API (`sudo systemctl restart apex-api`) before reading by hand: the scheduled job runs in the API and reads the settings when it starts, so until then it takes the GA4 row for one taken out of the settings and drops it |
-| Anthropic API | What the project's own API key (or workspace) cost on each of the last 30 full UTC days, per model, from Anthropic's Usage and Cost Analytics API (`GET /v1/organizations/analytics/cost`). The page shows the 30-day and 7-day cost, the top models and how far Anthropic's data is complete (it lands within 4 to 24 hours). Each read replaces those days in `api_spend_days`, only days Anthropic says are complete (a partial day is read again next time, and a 30-day piece that comes back empty with no completeness date leaves its stored days alone), and Ledger adds them to the project's paid model spend (Costs page and `/costs`). `api_spend_reads` keeps how far each target's history is complete: a read starts there, or 30 days back if that is earlier, so a gap left by an outage is filled. Until it has complete days, a read goes back to Jan 1, 2026 (Anthropic's first day; up to 365 days) in 30-day requests, so Ledger's longer windows have the history. Costs without a completeness date are refused rather than stored. The days stay while the target is named in `ANTHROPIC_COST_TARGETS`, even with the admin key taken out; they go with the target. List key IDs or workspaces, not both, or a key inside a listed workspace would count twice. Every 6 hours | `ANTHROPIC_COST_TARGETS=DCL=apikey_...` (the key's ID, shown with the key in the Claude Console's API keys list; never the key itself) or `DCL=wrkspc_...` for a whole workspace, `ANTHROPIC_ADMIN_KEY=sk-ant-admin...` | An Admin API key (Claude Console, Settings, Admin keys; only an organization's admins can make one, and an individual Console account has to set up an organization first). It can read and manage the whole organization, so it goes into Bitwarden first; APEX sends it only to that one cost address, with GET. Give it an expiry and rotate it |
+| Anthropic API | What the project's own API key (or workspace) cost on each of the last 30 full UTC days, per model, from Anthropic's Usage and Cost Analytics API (`GET /v1/organizations/analytics/cost`). The page shows the 30-day and 7-day cost, the top models and how far Anthropic's data is complete (it lands within 4 to 24 hours). Each read replaces those days in `api_spend_days`, only days Anthropic says are complete (a partial day is read again next time, and a 30-day piece that comes back empty with no completeness date leaves its stored days alone), and Ledger adds them to the project's paid model spend (Costs page and `/costs`). `api_spend_reads` keeps how far each target's history is complete: a read starts there, or 30 days back if that is earlier, so a gap left by an outage is filled. Until it has complete days, a read goes back to Jan 1, 2026 (Anthropic's first day; up to 365 days) in 30-day requests, so Ledger's longer windows have the history. Costs without a completeness date, a longer report with a page that has none, and an answer that doesn't say whether there is more are refused rather than stored. The feed needs a look when the first days it asked for aren't vouched for, since the history can't move past them. The days stay while the target is named in `ANTHROPIC_COST_TARGETS`, even with the admin key taken out; they go with the target. List key IDs or workspaces, not both, or a key inside a listed workspace would count twice. Every 6 hours | `ANTHROPIC_COST_TARGETS=DCL=apikey_...` (the key's ID, shown with the key in the Claude Console's API keys list; never the key itself) or `DCL=wrkspc_...` for a whole workspace, `ANTHROPIC_ADMIN_KEY=sk-ant-admin...` | An Admin API key (Claude Console, Settings, Admin keys; only an organization's admins can make one, and an individual Console account has to set up an organization first). It can read and manage the whole organization, so it goes into Bitwarden first; APEX sends it only to that one cost address, with GET. Give it an expiry and rotate it |
 
 Stripe and Gumroad are not read again: the page shows how Ledger's hourly reads went and each
 project's income for the last 30 days, from its own tables (Income (Ledger)). Metricool is not

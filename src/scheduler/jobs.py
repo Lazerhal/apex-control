@@ -54,9 +54,19 @@ async def sync_documents() -> None:
     await sync_all()
 
 
+async def doc_freshness() -> None:
+    from src.scribe.freshness import run_job
+    await run_job()
+
+
 async def write_handoffs() -> None:
     from src.scribe.handoff import write_handoffs as write
     await write()
+
+
+async def context_packs() -> str | None:
+    from src.scribe.context_pack import pack_all
+    return None if await pack_all() else SKIPPED
 
 
 async def night_batch() -> None:
@@ -156,15 +166,32 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
         run=sync_documents, timeout_seconds=300, module="scribe", quiet=True),
     JobSpec(
+        id="doc-freshness", name="Document freshness",
+        description="Compares each active project's documents with its code, and makes a finding "
+                    "when the code changed more than a day ago and they didn't.",
+        # Reads the checkouts with git, a few seconds a project
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        run=doc_freshness, timeout_seconds=600, module="scribe", quiet=True),
+    JobSpec(
         id="auto-handoff", name="Automatic handoffs",
         description="Writes a handoff for each project something happened in since its last one.",
         trigger=lambda tz: CronTrigger(hour=23, minute=40, timezone=tz),
         run=write_handoffs, timeout_seconds=600, module="scribe"),
     JobSpec(
+        id="context-packs", name="Context packs",
+        description="Packs each active project's repo into one file for Claude, and a public "
+                    "one for Grok too, kept on this PC. Does nothing until Repomix is installed "
+                    "(infra/repomix).",
+        # After the handoffs, which go in. A pack takes a few seconds, and at most about 3 minutes
+        # (REPOMIX_TIMEOUT_SECONDS): over before the overnight batch
+        trigger=lambda tz: CronTrigger(hour=23, minute=55, timezone=tz),
+        run=context_packs, timeout_seconds=45 * 60, module="scribe"),
+    JobSpec(
         id="night-batch", name="Overnight batch",
-        description="Local reviews of open PRs and drafts of missing documents, on the local model. "
-                    "Does nothing until NIGHT_BATCH_ENABLED is true.",
-        # After the handoffs, before the 3:00 backup. At most 6 files a project, 2 tries each
+        description="Local reviews of open PRs, summaries of what was merged and drafts of missing "
+                    "documents, on the local model. Does nothing until NIGHT_BATCH_ENABLED is true.",
+        # After the handoffs, before the 3:00 backup. The summaries start no new one after 45
+        # minutes; of the drafts at most 6 files a project, 2 tries each
         trigger=lambda tz: CronTrigger(hour=1, minute=30, timezone=tz),
         run=night_batch, timeout_seconds=3 * 3600, grace_seconds=2 * 3600),
     JobSpec(
@@ -239,9 +266,10 @@ JOBS = (
         run=claude_tokens, timeout_seconds=900, module="ledger", quiet=True),
     JobSpec(
         id="ledger-totals", name="Ledger totals into the docs",
-        description="Writes each project's monthly costs from Ledger's register into its docs, "
-                    "so the Projects page, the dashboard and the Costs page show one figure. "
-                    "A project with a cost still unknown is left as it is.",
+        description="Writes each project's monthly costs from Ledger's register, and its net "
+                    "income where Ledger reads it, into its docs, so the Projects page, the "
+                    "dashboard and the Costs page show one figure. A project's costs are left as "
+                    "they are while one is still unknown.",
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few queries and one docs write a project
         run=ledger_totals, timeout_seconds=300, module="ledger", quiet=True),

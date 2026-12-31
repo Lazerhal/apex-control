@@ -190,12 +190,14 @@ def costs_text(body: dict) -> str:
         # As the Costs page's hasIncome: anything that came in or went back, in any currency
         has_income = any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd",
                                              "net_usd", "other_currency", "partly_refunded"))
-        if not (month or row["model_paid_usd"] or has_income):
+        incomplete = row.get("model_paid_incomplete")
+        if not (month or row["model_paid_usd"] or incomplete or has_income):
             continue
         label = row["project"]["key"] or row["project"]["apex_id"]
         parts = [f"costs {dollars(month)}/mo"]
-        if row["model_paid_usd"]:
-            parts.append(f"models {dollars(row['model_paid_usd'])}")
+        if row["model_paid_usd"] or incomplete:
+            parts.append(f"models {dollars(row['model_paid_usd'])}"
+                         + (" so far (not all read yet)" if incomplete else ""))
         if any(income[k] for k in ("sales", "sales_usd", "refunds_usd", "fees_usd", "net_usd")):
             parts.append(f"income {dollars(income['net_usd'])} net")
         if income["refunds_usd"]:
@@ -207,7 +209,8 @@ def costs_text(body: dict) -> str:
     totals = body["totals"]
     income = totals["income"]
     lines.append(f"\nCosts: {dollars(total_month)}/mo ({dollars(total_month * 12)}/yr)")
-    lines.append(f"Paid to models: {dollars(totals['model_paid_usd'])}")
+    lines.append(f"Paid to models: {dollars(totals['model_paid_usd'])}"
+                 + (" so far (not all read yet)" if totals.get("model_paid_incomplete") else ""))
     lines.append(f"Income: {dollars(income['sales_usd'])} from {income['sales']} "
                  f"{'sale' if income['sales'] == 1 else 'sales'}, "
                  f"refunds and disputes {dollars(income['refunds_usd'])}, "
@@ -1532,6 +1535,24 @@ def open_task_lines(tasks: list[dict]) -> list[str]:
     return lines
 
 
+CHANGES_DAYS, CHANGES_SHOWN = 14, 5
+
+
+def change_lines(changes: list[dict]) -> list[str]:
+    """What was merged lately, in the overnight batch's words, the newest first. A change it has no
+    words for has its own title."""
+    if not changes:
+        return []
+    lines = [f"Merged in the last {CHANGES_DAYS} days, summed up by the local model:"]
+    for change in changes[:CHANGES_SHOWN]:
+        name = f"#{change['number']}" if change["number"] else change["commit"][:7]
+        lines.append(f"{name} {one_line(change['headline'], 200)}"
+                     + ("" if change["model"] else " (its own title)"))
+    if len(changes) > CHANGES_SHOWN:
+        lines.append(f"… and {len(changes) - CHANGES_SHOWN} more")
+    return [*lines, ""]
+
+
 def project_command(usage: str, adds: bool):
     """For a command that takes a project's key and maybe a text: the handler gets the project and
     the text, and what goes wrong is told to the owner. adds: whether a text adds something."""
@@ -1654,6 +1675,7 @@ async def cmd_summary(project: dict, text: str) -> str:
     base = f"/api/projects/{project['id']}"
     handoffs = await api_json("GET", f"{base}/handoffs", "fetch the handoffs")
     docs = await api_json("GET", f"{base}/docs", "fetch the documents")
+    changes = await api_json("GET", f"{base}/changes?days={CHANGES_DAYS}", "fetch what was merged")
     tasks = await api_json("GET", f"{base}/tasks", "fetch the tasks")
     lines = [f"{project['name']} ({project['key']})", f"Stage: {project['stage']}"]
     if project["status_note"]:
@@ -1668,7 +1690,7 @@ async def cmd_summary(project: dict, text: str) -> str:
             ("Blocked", "what_is_blocked"), ("Next", "next_model_should"))]
     else:
         lines += ["", "No handoff yet."]
-    return "\n".join([*lines, "", *open_task_lines(tasks)])
+    return "\n".join([*lines, "", *change_lines(changes), *open_task_lines(tasks)])
 
 
 # ── /recommend, /weekly and /build ────────────────────────────────
