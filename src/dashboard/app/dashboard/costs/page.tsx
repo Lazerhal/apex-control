@@ -178,7 +178,7 @@ export default function CostsPage() {
   const header = (
     <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
       <div style={{ flex: 1 }}>
-        <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Costs</h1>
+        <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Costs and income</h1>
         <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
           What each project costs, the services it pays for, what models cost it, and what came in
         </p>
