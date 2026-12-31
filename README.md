@@ -570,7 +570,8 @@ about what it leaves out, one short question at a time (`src/idea_intake.py`).
 - **Without the local model** (it is down, or the GPU is held or busy for a minute), the questions
   are fixed ones and nothing is guessed.
 - Everything is on the idea (`ideas.clarification_state`), and a question's last line says which one
-  it is, so a restart loses nothing and an answer works days later. The bot asks
+  it is, so the questions go on after a restart and an answer works days later. Only what you send in
+  the seconds the bot itself restarts is dropped, like any message then: reply again. The bot asks
   `GET /api/ideas/intake/due` every 15 seconds what to send next.
 - `/build ref` gives the local model your answers along with the idea. Ideas from before intake are
   left alone until you ask.

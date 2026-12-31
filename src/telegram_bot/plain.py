@@ -19,6 +19,8 @@ Nothing here calls anything: the bot does the rest.
 import re
 from dataclasses import dataclass
 
+from src.telegram_bot import intake
+
 RUN, ASK, REFUSE, UNCLEAR = "run", "ask", "refuse", "unclear"
 
 # Commands a plain-language request may map to, and whether they only read
@@ -439,9 +441,10 @@ def idea_title(text: str) -> str:
 def idea_parts(text: str) -> tuple[str, str] | None:
     """(title, description) of an idea: "title | description", or one told in one go, which then is
     all of the description. None when it says too little to be one."""
+    text = text.strip("| \t\r\n")
     title, bar, description = (part.strip() for part in text.partition("|"))
     if not (bar and title and description and len(title) <= IDEA_TITLE_CHARS):
-        title, description = idea_title(text), text.strip()
+        title, description = idea_title(text), text
     return (title, description) if title and len(text.replace("|", " ").split()) > 1 else None
 
 
@@ -456,6 +459,8 @@ def _in_own_words(text: str) -> Understood | None:
     for word: line breaks, project names and the full stops too, which the rules take out."""
     m = _IDEA.fullmatch(_FILLER.sub("", text.strip(), count=1))
     words = m.group("rest").strip(" \t\r\n,:;") if m else ""
+    if intake.names_an_idea(words):  # "idea 3fa2c1 money ...": about one that is there
+        return Understood(ASK, f"/idea {words}")
     command = idea_command(words)
     return Understood(ASK, command) if command else None
 

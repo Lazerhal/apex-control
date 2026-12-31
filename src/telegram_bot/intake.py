@@ -29,6 +29,14 @@ USAGE = (
     "/idea <ref> <word> <text> — set one part yourself. The words: " + ", ".join(WORDS))
 
 
+def names_an_idea(text: str) -> bool:
+    """Whether /idea's text reads as one about an idea that is there: a full ref, alone or with a
+    word that goes after one."""
+    words = text.lower().split(maxsplit=2)
+    return bool(words) and re.fullmatch(r"[0-9a-f]{6,12}", words[0]) is not None and (
+        len(words) == 1 or words[1].rstrip(":,") in (ASK, STOP, *WORDS))
+
+
 def _line(text) -> str:
     return " ".join(str(text or "").split())
 
@@ -73,8 +81,10 @@ def fields_text(intake: dict, ref: str, asks: bool = True) -> str:
     if empty:
         parts.append("Still open: " + ", ".join(f["label"].lower() for f in empty))
     if asks and (left := guessed + empty):
-        parts.append(f"/idea {ref} ask goes on with the questions, and /idea {ref} "
-                     f"{left[0]['word']} <text> sets one yourself (words: "
+        # While questions are under way, ask is refused
+        more = (f"/idea {ref} ask goes on with the questions, and " if intake["status"] == "done"
+                else "")
+        parts.append(f"{more}/idea {ref} {left[0]['word']} <text> sets one yourself (words: "
                      + ", ".join(f["word"] for f in left) + ").")
     return "\n\n".join(parts)
 
@@ -95,7 +105,9 @@ def idea_text(idea: dict, ref: str) -> str:
     if idea["status"] in MOVED_ON:
         return text + fields_text(intake, ref, asks=False)
     if intake["status"] == "to_read":
-        return text + "The local model reads it now; then I ask about what it leaves out."
+        text += "The local model reads it now; then I ask about what it leaves out."
+        known = any(f["value"] for f in intake["fields"])
+        return text + ("\n\n" + fields_text(intake, ref, asks=False) if known else "")
     if question := intake["question"]:
         text += (f"Waiting for your answer to question {question['number']} of {question['total']}: "
                  f"{_line(question['text'])}\n\n")

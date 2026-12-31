@@ -290,12 +290,14 @@ async def test_idea_ref_shows_asks_stops_and_sets(asking, client):
                       json={"field": "reach", "value": "shop forums"})
     assert "Edited messages" in await command(asking, f"/idea {ref} money none", edited=True)
     assert await command(asking, f"/idea {ref} ask") == "I go on with the questions about A quote tracker."
+    shown = await command(asking, f"/idea {ref}")
+    assert "The local model reads it now" in shown and "- How it could earn: A fee" in shown
     question, = await asking.look()
     assert "What goes wrong with quotes today?" in question
     shown = await command(asking, f"/idea {ref}")
     assert shown.startswith(f"A quote tracker ({ref}, new)\n\n{IDEA}\n\nWaiting for your answer to "
                             "question 1 of 2: What goes wrong with quotes today?")
-    assert "- How it could earn: A fee\n" in shown
+    assert "- How it could earn: A fee\n" in shown and f"/idea {ref} ask" not in shown
     assert "under way already" in await command(asking, f"/idea {ref} ask")
 
 
@@ -303,6 +305,7 @@ async def test_a_first_word_that_only_looks_like_a_ref_is_an_idea(asking, client
     await command(asking, "/idea facade money calculator for painters")
     assert (await the_idea(client))["title"] == "facade money calculator for painters"
     assert await command(asking, "/idea facade") == "No idea facade."
+    assert await command(asking, "/idea 3fa2c7 money $20 a month") == "No idea 3fa2c7."
     for text in ("/idea", "/idea word", "/idea |"):
         assert await command(asking, text) == texts.USAGE
     assert "Edited messages" in await command(asking, "/idea one more thing", edited=True)
@@ -315,6 +318,21 @@ async def test_a_title_of_its_own_and_one_that_is_too_long(asking, client):
     long, short = (await client.get("/api/ideas")).json()
     assert (short["title"], short["raw_description"]) == ("New tool", "A calculator for X")
     assert len(long["title"]) <= 120 and long["raw_description"].endswith("word | and more")
+
+
+async def test_a_bar_with_nothing_beside_it_is_no_part_of_the_idea(asking, client):
+    await command(asking, "/idea | foo bar")
+    idea = await the_idea(client)
+    assert (idea["title"], idea["raw_description"]) == ("foo bar", "foo bar")
+
+
+async def test_plain_words_about_an_idea_that_is_there(asking, client):
+    await command(asking, f"/idea {IDEA}")
+    ref = (await the_idea(client))["id"][:6]
+    assert (await say(asking, f"idea {ref} money sell it"))[0].startswith(
+        f"I read that as:\n/idea {ref} money sell it\n")
+    await say(asking, "yes")
+    assert known(await the_idea(client))["earning"] == ("sell it", "said")
 
 
 async def test_the_models_reading_of_a_request_never_rewords_the_idea(asking, client):
@@ -346,7 +364,8 @@ async def test_the_fixed_questions_are_asked_without_a_model(asking, client, pro
     ref = (await the_idea(client))["id"][:6]
     await command(asking, f"/idea {ref} ask")
     question, = await asking.look()
-    assert "Question 6 of 10" in question
+    # First what was never asked about, then what he skipped
+    assert "Question 6 of 10" in question and intake.BY_NAME["reach"].question in question
 
 
 async def test_nothing_but_the_local_model_reads_an_idea():
@@ -488,6 +507,7 @@ async def test_ideas_logged_before_intake_are_left_alone(client, db):
     assert (await client.post(f"{path}/field", json={"field": "reach", "value": " forums "})
             ).json()["intake"]["status"] == "done"
     assert await due(client) == []  # one field set by hand asks nothing
+    assert await db.fetchval("select count(*) from events where kind = 'idea.intake_done'") == 0
     assert (await client.post(f"{path}/ask")).json()["status"] == "to_read"
     assert await due(client) == [("read", old["id"])]
     assert (await client.get(f"/api/ideas/{old['id']}")).json()["intake"]["fields"][5] == {
@@ -615,6 +635,21 @@ def test_short_and_long_answers_all_reach_the_spec():
         "\n\nWhat the owner also said:\nWho it's for: us\nHow it could earn: app")
     text = spec_text("x", problem="a" * 4000, reach="forums")
     assert "How people find it: forums" in text and len(text) < intake.SPEC_ANSWER_CHARS
+
+
+def test_words_from_an_answer_go_with_it():
+    state = intake.begin()
+    state, _ = intake.set_field(state, "problem", "Late quotes at machine shops")
+    own = ["Quotes", "an app for quotes", "Late quotes at machine shops"]
+    reading = intake.parse_reading(answer(audience=("machine shops", "", ""),
+                                          first_version=("an app", "", "")), own)
+    intake.apply_reading(state, reading)
+    assert intake.said(state, "audience") and intake.said(state, "first_version")
+    state, was = intake.set_field(state, "problem", "Late quotes at bakeries")
+    assert was == own[2]
+    # No longer his words, so a guess again; what the idea says stays
+    assert state["fields"]["audience"] == {"value": "machine shops", "source": "guess"}
+    assert intake.said(state, "first_version")
 
 
 def test_words_used_for_two_fields_are_not_taken_as_said():

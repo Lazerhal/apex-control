@@ -79,7 +79,8 @@ def _not_moved_on(idea: Idea) -> None:
 async def _keep(db: AsyncSession, idea: Idea, state: dict) -> None:
     """Saves the state and unlocks the idea. The event says that the intake ended, never what was
     said."""
-    ended = state["status"] == intake.DONE and (intake.state_of(idea) or {}).get("status") != intake.DONE
+    before = intake.state_of(idea)  # None: one field set by hand, no questions
+    ended = state["status"] == intake.DONE and before is not None and before["status"] != intake.DONE
     idea.clarification_state = state
     idea_id = idea.id
     await db.commit()

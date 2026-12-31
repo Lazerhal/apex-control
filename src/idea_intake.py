@@ -9,7 +9,8 @@ clarification_state (JSONB), so it survives a restart of the API or the bot:
      "read": bool,      the model has read the idea
      "fresh": bool,     something was said that the model has not read
      "fields": {name: {"value": text, "source": "said" | "guess",
-                       "quoted": true when the words are in one of his texts already}},
+                       "quoted": "idea" or "answer", when the model found the words in the
+                                 idea or in his answer about another field}},
      "questions": [{"field": name, "question": text, "answer": text or null, "sent": bool,
                     "state": "open" | "answered" | "skipped" | "closed",
                     "by_hand": true when he set the field with /idea and was never asked}]}
@@ -175,9 +176,11 @@ def _advance(state: dict) -> None:
 
 
 def _ask_about(state: dict, texts: dict[str, str]) -> bool:
-    """Adds a question for each field Hunter has said nothing about, MAX_QUESTIONS at most."""
-    missing = [f for f in FIELDS if not said(state, f.name)][:MAX_QUESTIONS]
+    """Adds a question for each field Hunter has said nothing about, MAX_QUESTIONS at most. Those
+    never asked about come before the ones he skipped."""
     earlier = {q["field"]: q["question"] for q in state["questions"]}
+    missing = sorted((f for f in FIELDS if not said(state, f.name)),
+                     key=lambda f: f.name in earlier)[:MAX_QUESTIONS]
     state["questions"] += [
         {"field": f.name, "question": texts.get(f.name) or earlier.get(f.name) or f.question,
          "answer": None, "sent": False, "state": OPEN} for f in missing]
@@ -196,8 +199,15 @@ def _say(state: dict, name: str, value: str) -> str | None:
     for question in about:
         question["state"], question["answer"] = ANSWERED, None
     about[-1]["answer"] = value
+    was = before["value"] if before and before["value"] != value else None
+    for field in state["fields"].values() if was else ():
+        # Words that were taken from the answer this one replaces are his no more
+        if (field.get("quoted") == "answer" and found_in(field["value"], was)
+                and not found_in(field["value"], value)):
+            field["source"] = GUESS
+            del field["quoted"]
     _advance(state)
-    return before["value"] if before and before["value"] != value else None
+    return was
 
 
 def apply_reading(state: dict, reading: "Reading | None") -> None:
@@ -206,7 +216,8 @@ def apply_reading(state: dict, reading: "Reading | None") -> None:
     for f in FIELDS:
         if reading and not said(state, f.name):
             if quote := reading.quotes.get(f.name):
-                state["fields"][f.name] = {"value": quote, "source": SAID, "quoted": True}
+                state["fields"][f.name] = {"value": quote, "source": SAID,
+                                           "quoted": reading.origins[f.name]}
             elif guess := reading.guesses.get(f.name):
                 state["fields"][f.name] = {"value": guess, "source": GUESS}
     first = state["status"] == TO_READ
@@ -312,6 +323,7 @@ _NOTHING = frozenset({"", "unknown", "n a", "na", "none", "not specified", "not 
 @dataclass(frozen=True)
 class Reading:
     quotes: dict[str, str]     # words that are in Hunter's text, checked
+    origins: dict[str, str]    # where each quote is: the idea, or an answer
     guesses: dict[str, str]
     questions: dict[str, str]
 
@@ -353,7 +365,7 @@ def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
         return None
     if not isinstance(body, dict) or not any(isinstance(body.get(f.name), dict) for f in FIELDS):
         return None
-    quotes, guesses, questions = {}, {}, {}
+    quotes, origins, guesses, questions = {}, {}, {}, {}
     # All of the idea is the idea, not what it says about one field. So is its title, unless that
     # is just one of the idea's sentences
     title, idea = _word(own_words[0]), _word(own_words[1])
@@ -366,9 +378,10 @@ def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
             continue
         quote, guess = storable(part.get("quote")), storable(part.get("guess"))
         if _word(quote) not in _NOTHING:
-            words = next(filter(None, (found_in(quote, text) for text in own_words)), None)
+            place, words = next(((n, words) for n, text in enumerate(own_words)
+                                 if (words := found_in(quote, text))), (None, None))
             if words and _word(words) not in whole:
-                quotes[f.name] = words
+                quotes[f.name], origins[f.name] = words, "idea" if place < 2 else "answer"
             else:
                 # Not his words, or all of them
                 guess = guess or quote
@@ -381,7 +394,7 @@ def parse_reading(answer: str, own_words: list[str]) -> Reading | None:
         if seen.count(_word(words)) > 1:
             del quotes[name]
             guesses.setdefault(name, _cut(words, MAX_GUESS_CHARS))
-    return Reading(quotes, guesses, questions)
+    return Reading(quotes, origins, guesses, questions)
 
 
 def text_of(idea: Idea) -> str:
