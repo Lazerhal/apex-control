@@ -138,11 +138,14 @@ class Settings(BaseSettings):
     voice_gpu_free_gb: float = Field(2.0, ge=0, le=64)
     # The memo's language as a code (en). Empty: worked out from each memo
     voice_language: str = "en"
-    # Grok reviews of new PR commits of every repo on Grok's list, every 15 minutes
+    # Grok reviews of new PR commits of every repo on Grok's list, looked for every 5 minutes
     # (src/grok_auto_review.py, src/grok_repos.py). At most this many a day, hand runs included;
     # 0 or GROK_AUTO_REVIEW=false: none
     grok_auto_review: bool = True
     grok_reviews_per_day: int = Field(100, ge=0)
+    # How many of them may run at the same time. They share one Grok login: try two on this PC
+    # before setting 2 (README: Two reviews at once)
+    grok_reviews_at_once: int = Field(1, ge=1, le=4)
     # Grok's lessons (src/grok_lessons.py): once a day the grok-learn job reads merged fix PRs and
     # CodeRabbit's points on merged PRs, and proposes checks for Hunter to approve. At most this
     # many calls to Grok a day for it, apart from the reviews. false or 0: none

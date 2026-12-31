@@ -1527,14 +1527,15 @@ To see what it would make without writing anything, then to run it once:
     .venv/bin/python -m src.grok_review 12 --repo Lazerhal/voltforge   # a PR of another repo
 
 A second opinion from Grok Build on an open PR of a repo on Grok's list (below), run by hand or by
-the `grok-review` job. It takes a few minutes (a small PR about 4, at most 40). Grok gets the diff
+the `grok-review` job. It takes a few minutes (a small PR about 4, rarely over 25). Grok gets the diff
 (without the npm, yarn, pnpm, Poetry and uv lock files) and the whole of each changed file at the
 PR's latest commit, with line numbers: files over 60 KB, and files that don't fit beside the diff in
 300,000 characters, go as diff only, and the comment names them. It labels each point sure, likely
 or hunch; the comment lists sure and likely first and hunches under "To check". Then a second Grok
 call gets each point with the code it names (the lines it cites, and where each name in backticks
 is defined or used in the repo at that commit) and keeps or drops it; dropped points stay in the
-comment, folded, with the reason. If that call fails, nothing is dropped. The code comes from a
+comment, folded, with the reason. If that call fails or takes over 5 minutes, nothing is dropped and
+the comment says the points were not checked. The code comes from a
 copy of the repo in `~/.cache/apex/grok-review/<owner>/<name>.git` (made the first time with the
 `gh` login as git's credential helper, updated each run); if it can't be read, Grok gets the diff
 only and nothing is checked.
@@ -1621,22 +1622,44 @@ proposed twice: Grok sees the repo's lessons when it learns. At most `GROK_LESSO
 
 ### Automatic Grok reviews
 
-The `grok-review` job (`src/grok_auto_review.py`) runs every 15 minutes in the API and reviews
-every PR that needs it, repo by repo, lowest number first: an open PR of a repo on Grok's list by
+The `grok-review` job (`src/grok_auto_review.py`) looks every 5 minutes in the API and starts a
+review of every PR that needs it, the longest waiting first: an open PR of a repo on Grok's list by
 the owner or the worker, not a draft, not from a fork, whose latest commit has no "Grok review of …"
-comment from the owner or the worker yet. A repo whose PRs can't be read does not stop the others;
-the job fails at the end and names it, so the supervisor reports it. New reviews start only in the
-first 8 minutes of a run, so it stays inside the job's 75-minute limit even if every step of the
-last review takes as long as it may; the rest wait for the next run. A commit is reviewed once it
-has been the latest for 10 minutes, so a quick run of pushes gets one review. A failed review is
-tried once more on a later run, and the PRs after it still get theirs; if it fails again, the job
-fails and the supervisor reports it.
+comment from the owner or the worker yet. A commit is reviewed once it has been the latest for 3
+minutes, so a quick run of pushes gets one review. With Grok free, a review starts 3 to 8 minutes
+after the push.
+
+The reviews run in the background, one at a time (`GROK_REVIEWS_AT_ONCE`, below), so new commits are
+noticed during a long one, and the next review starts as soon as one ends. The job itself is over in
+seconds: `lslocks -u -n -o PATH | grep pr-` lists the reviews under way, by hand or not, and says
+nothing when there are none. A PR never has two reviews at the same time: a hand run during an
+automatic review of the same PR says so and stops, and the job leaves a PR alone while a hand run has
+it. A review that takes more than an hour is stopped. A failed review is tried once more 15 minutes
+later, and the other PRs get theirs meanwhile; if it fails again, the PR gets no review until its next
+commit or a restart of the API, and the job fails for 25 minutes, so that the supervisor reports it. A
+repo whose PRs can't be read does not stop the others; the job fails and names it. A review that a
+restart of the API cuts off starts over after it.
 
 It is on unless `GROK_AUTO_REVIEW=false` is in `.env`. `GROK_REVIEWS_PER_DAY` (default 100; 0
 turns it off too) caps the reviews a day across every repo, counted from model_runs since midnight
-in `APEX_TIMEZONE`, hand runs included: past the cap it waits for the next day, and hand runs still
-work. A value in `.env` wins over the default. Restart the API after a change. It needs the API's
-user to have the Grok and `gh` logins above.
+in `APEX_TIMEZONE`, hand runs and running reviews included: past the cap it waits for the next day,
+and hand runs still work. A value in `.env` wins over the default. Restart the API after a change. It
+needs the API's user to have the Grok and `gh` logins above.
+
+#### Two reviews at once
+
+`GROK_REVIEWS_AT_ONCE` (default 1, at most 4) is how many automatic reviews may run at the same time.
+They share one Grok login, which Grok renews every few hours. If two of them renewed it at the same
+moment and got in each other's way, Grok would be signed out and every review would fail until
+`grok login`. So try that on this PC first, while no review runs. This makes two Groks renew the login
+together, then asks a third time with what is left:
+
+    cd "$(mktemp -d)"
+    for n in 1 2; do GROK_AUTH_EARLY_INVALIDATION_SECS=21000 grok -p "Reply with the word ready" & done; wait
+    grok -p "Reply with the word ready"
+
+Three times "ready": put `GROK_REVIEWS_AT_ONCE=2` in `.env` and restart the API. Anything about signing
+in: leave it at 1, run `grok login`, then restart the API so that it tries again what failed meanwhile.
 
 ## Local review
 

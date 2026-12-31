@@ -1,4 +1,5 @@
 """The Grok reviewer, with fake gh, grok and bwrap programs: nothing here reaches GitHub or xAI."""
+import asyncio
 import json
 import os
 import subprocess
@@ -523,6 +524,67 @@ async def test_the_copy_of_the_repo_is_kept_and_updated(fakes):
         git(ORIGIN, "update-ref", "refs/pull/39/head", SHA)
 
 
+async def test_a_pr_has_one_review_at_a_time(fakes):
+    with grok_review.only_review(grok_review.REPO, 39):  # by another run
+        for settled in (None, SHA):
+            with pytest.raises(grok_review.AlreadyRunning, match="PR #39 is being reviewed right now"):
+                await grok_review.review(39, settled=settled)
+        assert fakes.seen is None
+        await grok_review.review(41)  # another PR isn't held up
+    await grok_review.review(39)
+    assert len(fakes.calls) == 4
+
+
+async def test_a_run_in_another_process_counts_until_it_ends(fakes):
+    folder = grok_review.cache_folder()
+    folder.parent.mkdir(parents=True)
+    program = ("import fcntl, sys, time\n"
+               "file = open(sys.argv[1], 'a')\nfcntl.flock(file, fcntl.LOCK_EX)\n"
+               "print('locked', flush=True)\ntime.sleep(60)\n")
+    other = subprocess.Popen([sys.executable, "-c", program, f"{folder}.pr-39.lock"],
+                             stdout=subprocess.PIPE)
+    try:
+        assert other.stdout.readline() == b"locked\n"
+        with pytest.raises(grok_review.AlreadyRunning):
+            await grok_review.review(39)
+    finally:
+        other.kill()  # however it ends
+        other.wait()
+        other.stdout.close()
+    assert await grok_review.review(39)
+
+
+async def test_runs_take_turns_to_update_the_copy_of_the_repo(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "LOCK_WAIT", 0.01)
+    commands, under_way, real = [], [], grok_review._git
+
+    async def watched(folder, *args):
+        name = next((arg for arg in args if arg in ("clone", "fetch")), None)
+        if name:
+            commands.append(name)
+            under_way.append(name)
+            assert len(under_way) == 1
+            await asyncio.sleep(0.02)
+        try:
+            return await real(folder, *args)
+        finally:
+            if name:
+                under_way.pop()
+    monkeypatch.setattr(grok_review, "_git", watched)
+    codes = await asyncio.gather(*(grok_review.fetch_code(39, SHA) for _ in range(3)))
+    assert commands == ["clone", "fetch", "fetch", "fetch"]  # copied once
+    for code in codes:
+        assert await code.read("src/app.py")
+
+
+async def test_a_copy_kept_busy_means_a_diff_only_review(fakes, monkeypatch):
+    monkeypatch.setattr(grok_review, "LOCK_WAIT", 0.01)
+    monkeypatch.setattr(grok_review, "COPY_WAIT", 0.05)
+    async with grok_review._copy_lock(grok_review.cache_folder()):
+        await grok_review.review(39)
+    assert "which saw only the diff." in fakes.comment
+
+
 async def test_a_commit_that_is_not_there_is_refused(fakes):
     with pytest.raises(ReviewError, match="could not be fetched"):
         await grok_review.fetch_code(39, "b" * 40)
@@ -599,7 +661,29 @@ async def test_all_points_dropped(fakes):
 async def test_a_failed_check_drops_nothing(fakes):
     fakes.grok_answers(SURE, "")  # an empty answer is a failed call
     await grok_review.review(39)
-    assert SURE in fakes.comment and "The check of its points failed, so none was dropped." in fakes.comment
+    assert SURE in fakes.comment and "Its points were not checked" in fakes.comment
+
+
+async def test_slow_searches_for_the_check_do_not_hold_up_the_review(fakes, monkeypatch):
+    async def slow(*args):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(grok_review, "point_code", slow)
+    monkeypatch.setattr(grok_review, "CHECK_TIMEOUT", 0.05)
+    fakes.grok_answers(SURE)
+    await grok_review.review(39)
+    assert len(fakes.calls) == 1  # Grok's second look is left out
+    assert SURE in fakes.comment and "Its points were not checked" in fakes.comment
+
+
+async def test_a_stuck_check_does_not_hold_up_the_review(fakes, monkeypatch):
+    assert grok_review.CHECK_TIMEOUT < grok_review.GROK_TIMEOUT
+    monkeypatch.setattr(grok_review, "CHECK_TIMEOUT", 3)
+    (fakes.folder / "script.json").write_text(json.dumps({"calls": [
+        {"events": [INIT, {**RESULT, "result": SURE}]}, {"events": [INIT], "sleep": 30}]}))
+    started = time.monotonic()
+    await grok_review.review(39)
+    assert time.monotonic() - started < 15 and len(fakes.calls) == 2
+    assert SURE in fakes.comment and "Its points were not checked" in fakes.comment
 
 
 async def test_no_problems_needs_no_check(fakes):
