@@ -21,21 +21,42 @@ router = APIRouter(prefix="/api/events", tags=["events"])
 NOTIFY_CHANNEL = "apex_events"
 HEARTBEAT_SECONDS = 15
 DB_TIMEOUT_SECONDS = 5
+# How long a stream then waits for the connection to close
+DB_CLOSE_SECONDS = 5
 # Most notifications one stream may have waiting before it is ended
 QUEUE_MAXSIZE = 1000
 LISTEN_DSN = db_url.replace("postgresql+asyncpg://", "postgresql://")
 
+async def _read_event_json(event_id: str) -> str | None:
+    # Not anyio's own timeout: that cancels again and again, also while the pool closes the
+    # connection, which now and then left its place in the pool taken for good
+    async with asyncio.timeout(DB_TIMEOUT_SECONDS), AsyncSessionLocal() as session:
+        event = await session.get(Event, uuid.UUID(event_id))
+    if event is None:
+        return None
+    return EventResponse.model_validate(event).model_dump_json()
+
+# Loads still running, also those no stream waits for any more: asyncio itself keeps no hold on them
+_loads: set[asyncio.Task] = set()
+
+def _load_done(task: asyncio.Task) -> None:
+    _loads.discard(task)
+    if not task.cancelled():
+        task.exception()  # seen, so asyncio doesn't log it as never retrieved
+
 async def _load_event_json(event_id: str) -> str | None:
     """JSON for one event, or None if it no longer exists. Raises if it cannot be loaded."""
-    # Shielded so a client disconnect cannot interrupt a pooled connection mid-query
+    # Its own task, so nothing cuts it off: a connection to a database that stopped answering can
+    # take minutes to close, and the stream must not wait for that
+    task = asyncio.create_task(_read_event_json(event_id))
+    _loads.add(task)
+    task.add_done_callback(_load_done)
+    # Shielded so a client disconnect leaves no load behind that ends in time
     with anyio.CancelScope(shield=True):
-        # Not anyio's own timeout: that cancels again and again, also while the pool closes the
-        # connection, which now and then left its place in the pool taken for good
-        async with asyncio.timeout(DB_TIMEOUT_SECONDS), AsyncSessionLocal() as session:
-            event = await session.get(Event, uuid.UUID(event_id))
-        if event is None:
-            return None
-        return EventResponse.model_validate(event).model_dump_json()
+        await asyncio.wait({task}, timeout=DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS)
+    if not task.done():
+        raise TimeoutError("The database did not answer, and its connection is still closing")
+    return task.result()
 
 class _Backlog:
     """Notifications waiting to be sent on one stream. Overflowing it ends the stream."""

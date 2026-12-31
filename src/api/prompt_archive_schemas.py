@@ -57,7 +57,8 @@ class PromptFields(RequestModel):
     @field_validator("tags")
     @classmethod
     def tags_cleaned(cls, value):
-        return list(dict.fromkeys(tag for tag in (t.strip().lower() for t in value) if tag))
+        # As typed: Scribe looks for keys in them before it makes them small letters
+        return [tag for tag in (t.strip() for t in value) if tag]
 
 
 class PromptCreate(PromptFields):

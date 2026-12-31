@@ -233,6 +233,33 @@ async def test_repeated_load_timeouts_do_not_drain_the_pool(db, monkeypatch, cap
     assert "Exception terminating connection" not in caplog.text
 
 
+async def test_a_close_that_hangs_does_not_hold_the_stream(monkeypatch):
+    """As with a database that stopped answering: asyncpg's own close has no time limit."""
+    closing, answered = asyncio.Event(), asyncio.Event()
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def get(self, *_):
+            await asyncio.Event().wait()
+
+        async def __aexit__(self, *_):
+            closing.set()
+            await answered.wait()
+
+    monkeypatch.setattr(stream_module, "AsyncSessionLocal", Session)
+    monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(stream_module, "DB_CLOSE_SECONDS", 0.2)
+    queue = asyncio.Queue()
+    queue.put_nowait(str(uuid.uuid4()))
+    async with asyncio.timeout(5):
+        assert [m async for m in stream_module._sse_messages(queue)] == [": connected\n\n"]
+    assert closing.is_set() and len(stream_module._loads) == 1  # left to finish by itself
+    answered.set()
+    assert await wait_until(lambda: not stream_module._loads)
+
+
 # ── Bounded queue ─────────────────────────────────────────────────
 
 async def test_burst_within_the_limit_is_delivered(server, auth, db):

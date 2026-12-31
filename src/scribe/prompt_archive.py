@@ -56,7 +56,8 @@ SCOUT_PROVIDERS = {"grok": "xai"}  # as model_runs names it; the others have one
 _REQUEST = "## The request\n\n"
 _DID = re.compile(r"^## What [^\n]{1,40} did\n\n", re.MULTILINE)
 _FILES = "\n\n## Files committed by the worker\n"
-_FENCE = re.compile(r"^ {0,3}(?:```|~~~)", re.MULTILINE)  # where a code example starts or ends
+# Where a code example starts or ends: the marks, and what follows them on the line
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$", re.MULTILINE)
 NO_SUMMARY = "(no summary)"
 
 
@@ -108,6 +109,18 @@ def title_of(prompt: str) -> str:
     return "Prompt"
 
 
+def _in_code(text: str) -> bool:
+    """Whether the text stops inside a code example. One ends at the same mark, at least as long
+    as the one it began with, so a longer one can show a shorter one."""
+    fence = ""
+    for marks, rest in _FENCE.findall(text):
+        if not fence:
+            fence = marks if marks[0] == "~" or "`" not in rest else ""
+        elif marks.startswith(fence) and not rest.strip():
+            fence = ""
+    return bool(fence)
+
+
 def builder_said(body: str | None, request: str) -> str | None:
     """What the builder said it did, from the PR text the Forge worker wrote. The request comes
     before it in that text and may hold any heading, so it is stepped over first."""
@@ -116,8 +129,8 @@ def builder_said(body: str | None, request: str) -> str | None:
     found = _DID.match(body, before + len(_REQUEST) + len(request) + 2) if before >= 0 else None
     if found is None:  # edited on GitHub: the last such heading, not one in a code example if there is another
         headings = list(_DID.finditer(body))
-        plain = [m for m in headings if len(_FENCE.findall(body, 0, m.start())) % 2 == 0]
-        found = next(reversed(plain or headings), None)
+        found = next((m for m in reversed(headings) if not _in_code(body[:m.start()])),
+                     headings[-1] if headings else None)
     if found is None:
         return None
     end = body.rfind(_FILES, found.end())
@@ -286,7 +299,8 @@ def _clean_fields(fields: dict) -> tuple[dict, bool]:
             hidden = hidden or found
     if fields.get("tags"):
         tags = [safe(tag, MAX_TAG) for tag in fields["tags"]]
-        cleaned["tags"] = list(dict.fromkeys(tag for tag, _ in tags))
+        # Small letters only now: some keys are known by their capitals
+        cleaned["tags"] = list(dict.fromkeys(tag.lower() for tag, _ in tags))
         hidden = hidden or any(found for _, found in tags)
     return cleaned, hidden
 

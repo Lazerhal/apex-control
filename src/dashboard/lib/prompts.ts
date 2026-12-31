@@ -62,6 +62,13 @@ export function withChange(list: PromptList, id: string, entry: PromptItem | nul
   return { ...list, items: list.items.filter(item => item.id !== id), total: list.total - 1 };
 }
 
+// An entry after its prompt was copied. Only the count is taken over, so an answer that comes late
+// never undoes an edit
+export function withUse<T extends PromptItem>(item: T, used: PromptItem): T {
+  if (item.id !== used.id || item.used_count >= used.used_count) return item;
+  return { ...item, used_count: used.used_count, last_used_at: used.last_used_at };
+}
+
 // The same kinds as KINDS in src/scribe/prompt_rules.py (checked in the tests)
 export const KINDS = ['build', 'research', 'review', 'writing', 'planning', 'other'];
 export const PAGE = 20;
@@ -168,8 +175,9 @@ export type PromptBody = {
   note: string | null;
 };
 
+// As typed: the API looks for keys in them before it makes them small letters
 export function splitTags(text: string): string[] {
-  return Array.from(new Set(text.split(',').map(t => t.trim().toLowerCase()).filter(Boolean)));
+  return Array.from(new Set(text.split(',').map(t => t.trim()).filter(Boolean)));
 }
 
 function clean(form: PromptForm): PromptBody {

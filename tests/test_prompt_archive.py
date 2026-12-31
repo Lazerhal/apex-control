@@ -178,6 +178,9 @@ def test_an_edited_pr_text_still_gives_the_last_answer():
 def test_a_heading_in_a_code_example_is_no_start(fence):
     said = f"Added a template.\n\n{fence}md\n## What Claude Code did\n\nexample\n{fence}\n\nDone."
     assert archive.builder_said(pr_body("Changed on GitHub", said), "Do it") == said
+    # A longer mark shows a shorter one
+    said = f"Added it.\n\n{fence[0]}{fence}md\n{fence}\n## What Claude Code did\n\nx\n{fence}\n{fence[0]}{fence}\n\nDone."
+    assert archive.builder_said(pr_body("Changed on GitHub", said), "Do it") == said
     # A code example left open before it: better that heading than none
     assert archive.builder_said(pr_body(f"{fence}\nopen", "Did it."), "Do it") == "Did it."
 
@@ -507,6 +510,15 @@ async def test_adding_one_by_hand(client, db):
         assert rows and GITHUB_KEY not in str([tuple(row) for row in rows])
     event = await db.fetchrow("select * from events where kind = 'prompt.archived'")
     assert event["module"] == "scribe" and "Plan" not in event["payload"]
+
+
+async def test_a_key_among_the_tags_is_found_by_its_capitals(client, db):
+    key = "AKIA" + "A1B2C3D4" * 2
+    entry = await add(client, tags=["Shop", key, "shop"])
+    assert entry["tags"] == ["shop", "[redacted]"] and entry["redacted"] is True
+    changed = await client.patch(f"/api/prompts/{entry['id']}", json={"tags": [key, "Trip"]})
+    assert changed.json()["tags"] == ["[redacted]", "trip"]
+    assert key.lower() not in str([tuple(r) for r in await db.fetch("select * from prompt_archive")]).lower()
 
 
 async def test_a_private_key_saves_nothing(client, db):

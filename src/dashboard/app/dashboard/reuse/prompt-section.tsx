@@ -23,6 +23,7 @@ import {
   sourceText,
   wasRedacted,
   withChange,
+  withUse,
   withSaved,
 } from '@/lib/prompts';
 
@@ -213,6 +214,9 @@ export default function PromptSection() {
     setSaid({ ok: true, text: 'Prompt copied.' });
     try {
       const used: PromptDetail = await apiFetch(promptPath(entry.id, 'used'), { method: 'POST' });
+      setLoaded(prev => prev?.list
+        ? { ...prev, list: { ...prev.list, items: prev.list.items.map(item => withUse(item, used)) } } : prev);
+      setSaved(prev => prev && { ...prev, entry: withUse(prev.entry, used) });
       if (id === asked.current) setOpen({ id: entry.id, entry: used });
     } catch (e) {
       console.error(e); // it was copied all the same

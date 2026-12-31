@@ -37,6 +37,16 @@ test('a change shows in the list at once', () => {
   assert.equal(prompts.withChange(list, 'e9', null), list);
 });
 
+test('a copy is counted, and an answer that comes late undoes nothing', () => {
+  const listed = entry({ title: 'New', used_count: 0, last_used_at: null });
+  const used = entry({ title: 'Old', used_count: 1, last_used_at: '2026-12-31T04:00:00Z' });
+  const counted = { ...listed, used_count: 1, last_used_at: used.last_used_at };
+  assert.deepEqual(prompts.withUse(listed, used), counted);
+  assert.equal(prompts.withUse(counted, { ...used, used_count: 0 }), counted);
+  const other = entry({ id: 'e2', used_count: 0 });
+  assert.equal(prompts.withUse(other, used), other);
+});
+
 describe('paths', () => {
   test('the list asks for what the filters say', () => {
     assert.equal(prompts.promptsPath({}), '/api/prompts?limit=20');
@@ -85,9 +95,9 @@ describe('words', () => {
 describe('the form', () => {
   const form = (extra = {}) => ({ ...prompts.emptyForm(), prompt: ' Do it ', ...extra });
   test('a new entry', () => {
-    assert.deepEqual(prompts.bodyOf(form({ project: 'apx', tags: ' UI, ui,,x ', rating: '4' })).body, {
+    assert.deepEqual(prompts.bodyOf(form({ project: 'apx', tags: ' UI, UI,,x ', rating: '4' })).body, {
       title: null, kind: 'other', prompt: 'Do it', result: null, project: 'APX', model: null, link: null,
-      tags: ['ui', 'x'], rating: 4, note: null,
+      tags: ['UI', 'x'], rating: 4, note: null,
     });
   });
   test('plain mistakes', () => {
