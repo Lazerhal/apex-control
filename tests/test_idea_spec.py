@@ -357,7 +357,7 @@ def test_a_spec_is_never_approved_by_plain_words():
 
     def check(command):
         return check_command(command, frozenset({"APX"}), frozenset({"build"}))
-    assert check("/build 3fa2c1 redo smaller").text == "/build 3fa2c1 redo smaller"
+    assert check("/build 3fa2c1 redo smaller").command == "/build 3fa2c1 redo smaller"
     assert check("/build 3fa2c1 approve 1") is None and check("/build 3fa2c1 Approve") is None
 
 
