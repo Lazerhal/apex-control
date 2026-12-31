@@ -7,8 +7,13 @@ business) for a short build spec, keeps it on the idea (structured_description),
 spec_ready and has Austin say so. The request's outcome is recorded, so idea.to_spec builds its
 record like every other action type.
 
+What he does with the spec then is in src/idea_spec.py: he approves it, changes it himself, or asks
+for another draft, with a comment on what should change. That is a new idea.to_spec request at the
+type's level (L2), and the version it starts from stays among the earlier ones. A draft for a version
+that was changed or approved meanwhile isn't kept: his own word wins.
+
 The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
-Stage 6 of the master plan; /build says so for an idea whose spec is ready.
+Stage 6 of the master plan and start from idea_spec.approved(); /build says so for an approved spec.
 
 While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume. While
 the GPU is held (/gpu gaming or using) they wait too, and that round stops. A request the model
@@ -18,53 +23,44 @@ failed), and Austin says so. An idea deleted, or moved on (NO_NEW_SPEC), before 
 ends its request the same way, and the idea is left as it is.
 """
 import logging
-import re
 import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src import approvals
+from src import approvals, idea_spec
 from src.config import get_settings
 from src.db.models import ApprovalRequest, Idea
 from src.events import emit
+from src.idea_spec import (  # noqa: F401 (looks_like_spec, SPEC_READY: also used from here)
+    MAX_REDRAFT_CHARS, MAX_SPEC_CHARS, RAW_CHARS, SPEC_APPROVED, SPEC_READY, WITH_SPEC, looks_like_spec)
 
 logger = logging.getLogger(__name__)
 
 KIND = "idea.to_spec"
-SPEC_READY = "spec_ready"
 # Statuses of an idea that /build no longer files a spec request for
-NO_NEW_SPEC = frozenset({SPEC_READY, "promoted", "archived", "rejected", "killed"})
+NO_NEW_SPEC = WITH_SPEC | {"promoted", "archived", "rejected", "killed"}
 REQUESTED_BY = "austin"
-# Short enough to read in Telegram, long enough for a first spec
-SPEC_TOKENS = 1500
-MAX_SPEC_CHARS = 20_000
+# Enough to write a spec of MAX_REDRAFT_CHARS again whole; a first one is far shorter
+SPEC_TOKENS = 3_000
 # How long one draft may wait for its turn on the GPU in a round, and how often it is tried
 GPU_WAIT_SECONDS = 60
 MAX_TRIES = 12
+# After as many tries a draft with a section missing is kept all the same, and Austin names it
+COMPLETE_TRIES = 3
 # Rounds a request may get no turn on the GPU (other work holds it) before it ends: a day of rounds
 MAX_BUSY_ROUNDS = 288
 # Specs drafted in one round: each can take a few minutes on the local model
 PER_ROUND = 2
-# Of the idea's text, what the model gets: its context (16,384 tokens) also holds the answer
-RAW_CHARS = 8_000
-
-SYSTEM = """You turn a raw product or project idea into a short build spec for its owner.
-Write plain Markdown with exactly these sections, in this order:
-## Problem
-## Who it is for
-## Core features for a first version
-## Out of scope for now
-## Technical approach
-## Open questions
-## First three steps
-Keep it under 600 words. Use short bullet points. Say only what the idea supports; where it does \
-not say, list the gap under Open questions instead of inventing an answer. Do not add a title."""
-
 
 def ref(idea_id: uuid.UUID | str) -> str:
     """The short reference Austin shows for an idea: the first 6 characters of its id."""
     return str(idea_id).replace("-", "")[:6]
+
+
+def ask_again(idea_id, action: dict) -> str:
+    """What Hunter sends to ask for the request's draft once more."""
+    return f"/build {ref(idea_id)}" + (" redo" if "base" in action else "")
 
 
 class BuildRefused(Exception):
@@ -93,35 +89,69 @@ async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
     waits or is under way. idea must be locked, so two /build at once file one request."""
     if idea.status in NO_NEW_SPEC:
         detail = ("its spec is ready: /build " + ref(idea.id) + " shows it"
-                  if idea.status == SPEC_READY else f"it is {idea.status}")
+                  if idea.status in WITH_SPEC else f"it is {idea.status}")
         raise BuildRefused(409, f"No spec request for {ref(idea.id)}: {detail}")
-    if (pending := await open_request(db, idea.id)) is not None:
+    return await _file(
+        db, idea, title=f"Draft a build spec for the idea: {idea.title}",
+        description=("APEX asks the local model on this PC (never an outside one) for a short "
+                     "build spec of this idea: problem, users, first-version features, what is "
+                     "out of scope, technical approach, open questions and first steps. It is "
+                     "kept on the idea; nothing else changes. Scaffolding a repo is a later "
+                     "step with its own approval (L3).\n\n"
+                     f"Idea {ref(idea.id)}: {idea.title}\n\n{idea.raw_description}"),
+        action={"idea_id": str(idea.id), "step": "spec"},
+        requested_by=requested_by, automatic=automatic)
+
+
+async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *,
+                          requested_by: str) -> ApprovalRequest:
+    """Files Hunter's request for another draft of the idea's spec: the one there is with the change
+    he asks for, or without a comment a new one from the idea as it is now. One of his that still
+    waits is replaced. An approved spec waits for his approval again. idea must be locked."""
+    now, name = idea_spec.current(idea), ref(idea.id)
+    if idea.status not in WITH_SPEC or now is None:
+        raise BuildRefused(409, f"No new draft for {name}: " + (
+            f"the idea is {idea.status}" if idea.status in NO_NEW_SPEC
+            else f"it has no spec yet. /build {name} asks for one"))
+    if comment and len(now.text) > MAX_REDRAFT_CHARS:
+        raise BuildRefused(409, f"The spec for {name} is too long for the local model to write again "
+                                f"({len(now.text):,} characters, it can do {MAX_REDRAFT_CHARS:,}). "
+                                "Change it on the Ideas page")
+    idea_spec.reopen(idea)
+    what = (f"with this change:\n\n{comment}\n\nThe rest stays as it is." if comment
+            else "from the start, with what is known of the idea now.")
+    return await _file(
+        db, idea, title=f"Draft the build spec again for the idea: {idea.title}",
+        description=(f"APEX asks the local model on this PC (never an outside one) to write the build "
+                     f"spec of the idea {name} again, {what}\n\nVersion {now.number}, the one there is, "
+                     "stays among the earlier versions. The new one waits for your approval."),
+        action={"idea_id": str(idea.id), "step": "spec", "base": now.number, "comment": comment},
+        requested_by=requested_by, automatic=True, replace=True)
+
+
+async def _file(db: AsyncSession, idea: Idea, *, title: str, description: str, action: dict,
+                requested_by: str, automatic: bool, replace: bool = False) -> ApprovalRequest:
+    """replace: a request that still waits for Hunter's OK gives way to this one."""
+    pending = await open_request(db, idea.id)
+    if pending is not None and not (replace and pending.status in rules.OPEN):
         what = ("is approved and waits for the local model (it runs every 5 minutes, not while "
                 "APEX is paused or the GPU is held)" if pending.status == "approved"
                 else "waits for your OK: /approve " + rules.key(pending.number))
         raise BuildRefused(409, f"The spec for {ref(idea.id)} {what}")
     # A waiting L1 request (filed while the type was L1) is replaced by this one, so they don't
     # pile up; held in this transaction with the idea's lock
-    stale = (await db.execute(
-        select(ApprovalRequest)
-        .where(ApprovalRequest.type == KIND, ApprovalRequest.level == "L1",
-               ApprovalRequest.status.in_(tuple(rules.OPEN)),
-               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id))
-        .with_for_update())).scalars().all()
+    waiting = [ApprovalRequest.type == KIND, ApprovalRequest.status.in_(tuple(rules.OPEN)),
+               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id)]
+    if not replace:
+        waiting.append(ApprovalRequest.level == "L1")
+    stale = (await db.execute(select(ApprovalRequest).where(*waiting).with_for_update())
+             ).scalars().all()
     for old in stale:
         old.status, old.decided_by, old.responded_at = "cancelled", REQUESTED_BY, approvals.now()
         old.confirm_code_hash = old.confirm_channel = old.confirm_expires_at = None
-    req = await approvals.create(
-        db, kind=KIND, title=f"Draft a build spec for the idea: {idea.title}"[:200],
-        description=("APEX asks the local model on this PC (never an outside one) for a short "
-                     "build spec of this idea: problem, users, first-version features, what is "
-                     "out of scope, technical approach, open questions and first steps. It is "
-                     "kept on the idea; nothing else changes. Scaffolding a repo is a later "
-                     "step with its own approval (L3).\n\n"
-                     f"Idea {ref(idea.id)}: {idea.title}\n\n{idea.raw_description}")[:20_000],
-        requested_by=requested_by,
-        proposed_action={"idea_id": str(idea.id), "step": "spec"},
-        automatic=automatic)
+    req = await approvals.create(db, kind=KIND, title=title[:200], description=description[:20_000],
+                                 requested_by=requested_by, proposed_action=action,
+                                 automatic=automatic)
     for old in stale:
         await approvals.approval_event("approval.cancelled", old, REQUESTED_BY, to="cancelled")
     return req
@@ -167,30 +197,24 @@ async def _tell(text: str) -> None:
         logger.exception("Austin could not be told: %s", text.split("\n")[0])
 
 
-# The headings SYSTEM asks for, each on a line of its own
-SECTIONS = ("Problem", "Who it is for", "Core features for a first version", "Out of scope for now",
-            "Technical approach", "Open questions", "First three steps")
-# A refusal or a line of junk is no spec: at least this many of SECTIONS must be there
-MIN_SECTIONS = 4
-
-
-def looks_like_spec(text: str) -> bool:
-    return sum(bool(re.search(rf"^##\s+{re.escape(heading)}\s*$", text, re.MULTILINE))
-               for heading in SECTIONS) >= MIN_SECTIONS
-
-
 def storable(text: str) -> str:
     """The text as Postgres can keep it: no NUL, no lone surrogate."""
     return "".join(c for c in text if c != "\x00" and not 0xD800 <= ord(c) <= 0xDFFF).strip()
 
 
-def _gone(idea: Idea | None) -> str | None:
-    """Why no spec is kept for the idea any more, or None if it still wants one."""
+def _gone(idea: Idea | None, action: dict) -> str | None:
+    """Why no spec is kept for the idea any more, or None if it still wants the one the request
+    (its proposed_action) asks for."""
     if idea is None or idea.deleted_at is not None:
         return "the idea was deleted"
-    if idea.status in NO_NEW_SPEC:
+    if "base" not in action:
+        return f"the idea is {idea.status} now" if idea.status in NO_NEW_SPEC else None
+    now = idea_spec.current(idea)
+    if idea.status not in WITH_SPEC or now is None:
         return f"the idea is {idea.status} now"
-    return None
+    if now.number != action["base"]:
+        return f"version {now.number} of its spec came in meanwhile"
+    return f"you approved version {now.number} meanwhile" if idea.status == SPEC_APPROVED else None
 
 
 async def _idea(db: AsyncSession, idea_id, lock: bool = False) -> Idea | None:
@@ -223,7 +247,8 @@ async def _busy(session_factory, request_id, name: str, idea_id, why: str) -> st
             return "busy"  # the round goes on: the next request may get a turn
         await _end(db, req, "failed",
                    f"{name}: no spec drafted for the idea {ref(idea_id)}: the GPU had no turn "
-                   f"for it in {MAX_BUSY_ROUNDS} rounds ({why}). /build {ref(idea_id)} asks again.",
+                   f"for it in {MAX_BUSY_ROUNDS} rounds ({why}). "
+                   f"{ask_again(idea_id, req.proposed_action)} asks again.",
                    counts=False)
         return "gave up"
 
@@ -239,20 +264,23 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         name = rules.key(req.number)
         idea_id = (req.proposed_action or {}).get("idea_id")
         idea = await _idea(db, idea_id)
-        if why := _gone(idea):
+        action = req.proposed_action or {}
+        if why := _gone(idea, action):
             await _end(db, req, "failed", f"{name}: no spec drafted, {why}.", counts=False)
             return why
         if await approvals.is_paused(db):
             await db.rollback()
             return "paused"
-        title, raw = idea.title, idea.raw_description[:RAW_CHARS]
+        title, comment = idea.title, action.get("comment")
+        system, user = idea_spec.prompt(idea, comment)
+        before = idea.structured_description if comment else None
         await db.commit()  # no lock held while the model works
     try:
-        answer = await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
-                                      sensitive=True)
+        answer = await model.complete(system, user, task_type="idea.spec", sensitive=True)
         spec = storable(answer or "")
-        problem = (None if looks_like_spec(spec) else
+        problem = (None if looks_like_spec(spec) and spec != before else
                    "the model gave an empty answer" if not spec else
+                   "the model changed nothing" if spec == before else
                    "the answer wasn't a spec (too few of its sections)")
     except GpuHeldError:
         return "held"  # not a try: the GPU is Hunter's for now
@@ -264,6 +292,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
     except Exception as e:  # anything else counts as a try too, so it can't repeat for ever
         logger.exception("%s: the spec draft failed", name)
         spec, problem = "", f"the draft failed ({type(e).__name__})"
+    absent = [] if problem else idea_spec.missing(spec[:MAX_SPEC_CHARS])
     async with session_factory() as db:
         req = await _locked(db, request_id)
         if req is None:
@@ -273,8 +302,9 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             # Paused while the model worked: nothing is kept, and it is drafted again after /resume
             await db.rollback()
             return "paused"
-        if problem:
+        if problem or (absent and _count(req, "tries") + 1 < COMPLETE_TRIES):
             tries = _count(req, "tries") + 1
+            problem = problem or f"nothing under {idea_spec.listed(absent)}"
             if tries < MAX_TRIES:
                 req.proposed_action = {**(req.proposed_action or {}), "tries": tries}
                 await db.commit()
@@ -282,18 +312,20 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
                 return "later"
             await _end(db, req, "failed",
                        f"{name}: no spec drafted for the idea {ref(idea_id)} in {MAX_TRIES} "
-                       f"tries ({problem}). /build {ref(idea_id)} asks again.", counts=False)
+                       f"tries ({problem}). {ask_again(idea_id, action)} asks again.", counts=False)
             return "gave up"
         idea = await _idea(db, idea_id, lock=True)
-        if why := _gone(idea):
+        if why := _gone(idea, action):
             # Moved on while the model worked: the idea is left as it is
             await _end(db, req, "failed", f"{name}: no spec kept, {why}.", counts=False)
             return why
-        idea.structured_description = spec[:MAX_SPEC_CHARS]
-        idea.status = SPEC_READY
+        number = idea_spec.keep(idea, spec[:MAX_SPEC_CHARS], idea_spec.MODEL, comment).number
         await approvals.record_outcome(db, req, "ok", "idea-specs")
-    await _tell(f"Spec ready for the idea {ref(idea_id)}: {title[:100]}\n"
-                f"/build {ref(idea_id)} shows it.")
+    await _tell(f"Spec ready for the idea {ref(idea_id)}{f', version {number}' if number > 1 else ''}: "
+                f"{title[:100]}\n"
+                + (f"Nothing under {idea_spec.listed(absent)}: the local model left that out.\n"
+                   if absent else "")
+                + f"/build {ref(idea_id)} shows it, to approve or change.")
     try:
         await emit("idea.spec_ready", "api", module="core",
                    payload={"idea_id": str(idea_id), "approval": name})

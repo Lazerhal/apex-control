@@ -109,7 +109,8 @@ async def test_weekly_counts_findings_only_in_the_window(client, apx, db):
 # ── /build ────────────────────────────────────────────────────────
 
 SPEC = ("## Problem\nIt is hard.\n## Who it is for\nThe shop.\n## Core features for a first "
-        "version\n- Quotes\n## Open questions\n- None yet")
+        "version\n- Quotes\n## Out of scope for now\nNone.\n## Technical approach\n- One page\n"
+        "## Open questions\n- None yet\n## First three steps\n1. Ask the shop")
 
 
 class FakeModel:
@@ -170,7 +171,7 @@ async def test_an_approved_spec_is_drafted_kept_and_shown(bot, idea, client, db,
     assert (await client.get("/api/weekly")).json()["approvals"]["approved"] == 1
     reply = await send(bot, f"/build {ref(idea['id'])}")
     assert reply.startswith("Build spec for Quote tracker") and "It is hard." in reply
-    assert "Stage 6" in reply
+    assert f"/build {ref(idea['id'])} approve 1" in reply
     # Done once: another round asks nothing
     await idea_build.draft_specs(sessions(), model)
     assert len(model.calls) == 1

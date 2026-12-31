@@ -1,0 +1,374 @@
+"""An idea's build spec after the first draft (src/idea_spec.py): its sections, Hunter's own changes,
+another draft, his approval, and the earlier versions, in the API and in Telegram."""
+import json
+import uuid
+
+import pytest
+from sqlalchemy import select
+
+from src import idea_build, idea_spec
+from src.db.models import Idea
+from tests.conftest import INTERNAL_KEY
+from tests.test_approvals import told  # noqa: F401 (fixture)
+from tests.test_austin_build_weekly import SPEC, FakeModel, idea, ref, sessions  # noqa: F401 (fixtures)
+from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
+
+SMALLER = SPEC.replace("- Quotes", "- Quotes only")
+
+
+def path(idea, step=""):
+    return f"/api/ideas/{idea['id']}/spec{step}"
+
+
+async def ok(client, key):
+    assert (await client.post(f"/api/approvals/{key}/approve")).status_code == 200
+
+
+@pytest.fixture
+async def spec(client, idea, told):
+    """The idea with a first spec, drafted by the model."""
+    filed = (await client.post(f"/api/ideas/{idea['id']}/build")).json()
+    await ok(client, filed["key"])
+    await idea_build.draft_specs(sessions(), FakeModel())
+    view = (await client.get(path(idea))).json()
+    assert (view["state"], view["now"]["number"], view["now"]["by"]) == ("ready", 1, "model")
+    return view
+
+
+async def approved_spec(idea):
+    """What the scaffold step gets."""
+    async with sessions()() as db:
+        row = (await db.execute(select(Idea).where(Idea.id == uuid.UUID(idea["id"])))).scalar_one()
+        found = idea_spec.approved(row)
+        return found and (found.number, found.text)
+
+
+# ── The sections ──────────────────────────────────────────────────
+
+def test_a_section_counts_when_something_stands_under_it():
+    assert idea_spec.missing(SPEC) == []
+    assert idea_spec.missing("") == list(idea_spec.SECTIONS)
+    text = SPEC.replace("It is hard.", "TBD").replace("- One page", "- ...")
+    assert idea_spec.missing(text) == ["Problem", "Technical approach"]
+    # "None" says that there is nothing; a heading that isn't there is missing too
+    assert idea_spec.missing(SPEC.replace("## Open questions\n- None yet\n", "")) == ["Open questions"]
+
+
+@pytest.mark.parametrize("heading", ["## problem", "### Problem:", "## **Problem**", "# 1. Problem",
+                                     "  ## Problem  ", "##\tProblem", "## Problem ##"])
+def test_a_heading_may_be_written_in_other_ways(heading):
+    assert idea_spec.missing(SPEC.replace("## Problem", heading)) == []
+
+
+def test_other_headings_belong_to_the_section_they_stand_in():
+    text = SPEC.replace("- One page", "### Data\n- a table\n#hashtag")
+    assert idea_spec.sections(text)["Technical approach"] == "### Data\n- a table\n#hashtag"
+
+
+async def test_a_draft_with_an_empty_section_is_tried_again_then_kept_and_named(
+        client, idea, db, told):
+    key = (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"]
+    await ok(client, key)
+    model = FakeModel(answer=SPEC.replace("- One page", ""))
+    for _ in range(idea_build.COMPLETE_TRIES - 1):
+        await idea_build.draft_specs(sessions(), model)
+        assert await db.fetchval("select status from ideas") == "new"
+    await idea_build.draft_specs(sessions(), model)
+    assert len(model.calls) == idea_build.COMPLETE_TRIES
+    assert any("Nothing under Technical approach" in m for m in told)
+    view = (await client.get(path(idea))).json()
+    assert (view["state"], view["missing"]) == ("ready", ["Technical approach"])
+    # It isn't ready to build from
+    res = await client.post(path(idea, "/approve"), json={"version": 1})
+    assert res.status_code == 409 and "nothing under Technical approach" in res.json()["detail"]
+    assert await approved_spec(idea) is None
+
+
+# ── What the model reads ──────────────────────────────────────────
+
+async def test_the_draft_uses_the_answers_and_the_score_but_no_guesses(client, idea, db, told):
+    state = {"status": "done", "fields": {
+        "audience": {"value": "Small job shops", "source": "said"},
+        "problem": {"value": "machine shop quotes", "source": "said", "quoted": "idea"},
+        "earning": {"value": "Ten dollars a month", "source": "guess"}}}
+    await db.execute("update ideas set clarification_state = $1, score_explanation = $2",
+                     json.dumps(state), "64 of 100: build now. Not known: reach.")
+    key = (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"]
+    await ok(client, key)
+    model = FakeModel()
+    await idea_build.draft_specs(sessions(), model)
+    (text, task, sensitive), = model.calls
+    assert (task, sensitive) == ("idea.spec", True)
+    assert text.count("Small job shops") == 1 and "Who it's for: Small job shops" in text
+    assert "64 of 100: build now" in text and "Ten dollars" not in text
+    assert "Problem:" not in text  # the idea says it already
+    # What was asked and answered is left as it was
+    kept = json.loads(await db.fetchval("select clarification_state from ideas"))
+    assert {name: kept[name] for name in state} == state
+
+
+def test_a_long_answer_leaves_room_for_the_others():
+    row = Idea(title="t", raw_description="d", clarification_state={"fields": {
+        "problem": {"value": "x" * 9_000, "source": "said"},
+        "reach": {"value": "forums", "source": "said"}, "odd": "no field"}})
+    said = idea_spec.answers(row)
+    assert said.endswith("How people find it: forums") and len(said) < idea_spec.ANSWER_CHARS + 100
+    assert idea_spec.answers(Idea(title="t", raw_description="d", clarification_state=[1])) == ""
+
+
+# ── Approving ─────────────────────────────────────────────────────
+
+async def test_hunter_approves_the_version_he_read(client, idea, spec, db):
+    assert await approved_spec(idea) is None
+    res = await client.post(path(idea, "/approve"), json={"version": 2})
+    assert res.status_code == 409 and "that is version 1" in res.json()["detail"]
+    for _ in range(2):  # sent twice: once approved
+        res = await client.post(path(idea, "/approve"), json={"version": 1})
+        assert (res.status_code, res.json()["state"]) == (200, "approved")
+        assert res.json()["approved_at"] and res.json()["idea_status"] == "spec_approved"
+    assert await approved_spec(idea) == (1, SPEC)
+    events = await db.fetch("select payload from events where kind = 'idea.spec_approved'")
+    assert [json.loads(e["payload"]) for e in events] == [{"idea_id": idea["id"], "version": 1}]
+    # /build has nothing more to draft
+    res = await client.post(f"/api/ideas/{idea['id']}/build")
+    assert res.status_code == 409 and "spec is ready" in res.json()["detail"]
+
+
+async def test_only_hunter_changes_or_approves_a_spec(client, idea, spec, anon):
+    shared = {"X-Bot-Auth": INTERNAL_KEY}
+    for method, step, body in (("PUT", "", {"text": SMALLER, "base": 1}),
+                               ("POST", "/approve", {"version": 1}),
+                               ("POST", "/redraft", {"comment": "smaller"})):
+        assert (await anon.request(method, path(idea, step), json=body)).status_code == 401
+        res = await anon.request(method, path(idea, step), json=body, headers=shared)
+        assert res.status_code == 403 and "Only Hunter" in res.json()["detail"], step
+    # Reading it is for anyone signed in
+    assert (await anon.get(path(idea), headers=shared)).json()["now"]["text"] == SPEC
+
+
+# ── His own changes ───────────────────────────────────────────────
+
+async def test_his_own_text_is_the_next_version_and_takes_the_approval_back(client, idea, spec):
+    await client.post(path(idea, "/approve"), json={"version": 1})
+    # The same text is no change
+    same = (await client.put(path(idea), json={"text": SPEC + "\n", "base": 1})).json()
+    assert (same["now"]["number"], same["state"]) == (1, "approved")
+    view = (await client.put(path(idea), json={"text": SMALLER, "base": 1})).json()
+    assert (view["now"]["number"], view["now"]["by"], view["state"]) == (2, "hunter", "ready")
+    assert [v["number"] for v in view["earlier"]] == [1] and "text" not in view["earlier"][0]
+    assert await approved_spec(idea) is None
+    # Written from a version that isn't the newest any more: not kept
+    res = await client.put(path(idea), json={"text": "## Problem\nold", "base": 1})
+    assert res.status_code == 409 and "that is version 2" in res.json()["detail"]
+    old = (await client.get(path(idea, "/versions/1"))).json()
+    assert (old["text"], old["by"]) == (SPEC, "model")
+    assert (await client.get(path(idea, "/versions/2"))).json()["text"] == SMALLER
+    res = await client.get(path(idea, "/versions/9"))
+    assert res.status_code == 404 and "Kept: 1, 2" in res.json()["detail"]
+    for body in ({"text": " ", "base": 2}, {"text": "x" * 20_001, "base": 2}, {"text": "a\u0000b", "base": 2},
+                 {"text": "x"}, {"text": "x", "base": 2, "by": "model"}):
+        assert (await client.put(path(idea), json=body)).status_code == 422
+
+
+async def test_only_so_many_earlier_versions_are_kept(client, idea, spec):
+    for n in range(1, idea_spec.EARLIER_KEPT + 3):
+        res = await client.put(path(idea), json={"text": f"{SPEC} {n}", "base": n})
+        assert res.status_code == 200
+    kept = [v["number"] for v in res.json()["earlier"]]
+    assert kept == list(range(idea_spec.EARLIER_KEPT + 2, 2, -1))
+
+
+async def test_an_idea_without_a_spec_or_one_that_moved_on_takes_no_change(client, idea, db, told):
+    empty = (await client.get(path(idea))).json()
+    assert (empty["state"], empty["now"], empty["closed"]) == ("none", None, False)
+    for res in (await client.put(path(idea), json={"text": SPEC, "base": 1}),
+                await client.post(path(idea, "/approve"), json={"version": 1}),
+                await client.post(path(idea, "/redraft"), json={})):
+        assert res.status_code == 409 and "no spec yet" in res.json()["detail"]
+    await db.execute("update ideas set status = 'archived', structured_description = $1", SPEC)
+    view = (await client.get(path(idea))).json()
+    assert (view["closed"], view["now"]["number"]) == (True, 1)
+    for res in (await client.put(path(idea), json={"text": SMALLER, "base": 1}),
+                await client.post(path(idea, "/approve"), json={"version": 1}),
+                await client.post(path(idea, "/redraft"), json={"comment": "x"})):
+        assert res.status_code == 409 and "archived" in res.json()["detail"]
+    await db.execute("update ideas set deleted_at = now()")
+    assert (await client.get(path(idea))).status_code == 404
+
+
+async def test_a_spec_from_before_versions_is_version_1(client, idea, db):
+    await db.execute("update ideas set status = 'spec_ready', structured_description = $1, "
+                     "clarification_state = '{\"spec\": {\"now\": 7, \"earlier\": [3]}}'", SPEC)
+    view = (await client.get(path(idea))).json()
+    assert (view["now"]["number"], view["now"]["at"], view["earlier"]) == (1, None, [])
+    assert (await client.post(path(idea, "/approve"), json={"version": 1})).json()["state"] == "approved"
+
+
+# ── Another draft ─────────────────────────────────────────────────
+
+async def test_another_draft_changes_what_he_asks_and_waits_for_him(client, idea, spec, db, told):
+    await client.post(path(idea, "/approve"), json={"version": 1})
+    filed = await client.post(path(idea, "/redraft"), json={"comment": " Only quotes, no invoices "})
+    assert (filed.status_code, filed.json()["level"], filed.json()["status"]) == (201, "L2", "pending")
+    view = (await client.get(path(idea))).json()
+    # Asking for something else takes the approval back at once
+    assert view["state"] == "ready" and await approved_spec(idea) is None
+    assert view["request"] == {"key": filed.json()["key"], "level": "L2", "approved": False,
+                               "comment": "Only quotes, no invoices"}
+    model = FakeModel(answer=SMALLER)
+    await idea_build.draft_specs(sessions(), model)
+    assert model.calls == []  # not before his OK
+    await ok(client, filed.json()["key"])
+    await idea_build.draft_specs(sessions(), model)
+    (text, *_), = model.calls
+    assert SPEC in text and "Only quotes, no invoices" in text and "Track machine shop quotes" in text
+    view = (await client.get(path(idea))).json()
+    assert (view["now"]["number"], view["now"]["text"], view["state"]) == (2, SMALLER, "ready")
+    assert view["now"]["comment"] == "Only quotes, no invoices" and view["request"] is None
+    assert (await client.get(path(idea, "/versions/1"))).json()["text"] == SPEC
+    assert any(m.startswith(f"Spec ready for the idea {ref(idea['id'])}, version 2") for m in told)
+
+
+async def test_without_a_comment_the_draft_starts_over(client, idea, spec):
+    filed = (await client.post(path(idea, "/redraft"), json={})).json()
+    await ok(client, filed["key"])
+    model = FakeModel(answer=SMALLER)
+    await idea_build.draft_specs(sessions(), model)
+    assert SPEC not in model.calls[0][0]
+    assert (await client.get(path(idea))).json()["now"]["number"] == 2
+
+
+async def test_a_new_comment_replaces_one_that_still_waits(client, idea, spec, db):
+    first = (await client.post(path(idea, "/redraft"), json={"comment": "one"})).json()
+    second = (await client.post(path(idea, "/redraft"), json={"comment": "two"})).json()
+    rows = await db.fetch("select number, status from approval_requests order by number")
+    assert [r["status"] for r in rows] == ["approved", "cancelled", "pending"]
+    assert first["key"] != second["key"]
+    await ok(client, second["key"])
+    res = await client.post(path(idea, "/redraft"), json={"comment": "three"})
+    assert res.status_code == 409 and "waits for the local model" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("step, why", [("change", "version 2 of its spec came in meanwhile"),
+                                       ("approve", "you approved version 1 meanwhile"),
+                                       ("archive", "the idea is archived now")])
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_a_draft_never_replaces_what_he_did_meanwhile(client, idea, spec, db, told, step, why, when):
+    filed = (await client.post(path(idea, "/redraft"), json={"comment": "smaller"})).json()
+    await ok(client, filed["key"])
+
+    async def act():
+        if step == "change":
+            await client.put(path(idea), json={"text": SPEC + "\nmine", "base": 1})
+        elif step == "approve":
+            await client.post(path(idea, "/approve"), json={"version": 1})
+        else:
+            await db.execute("update ideas set status = 'archived'")
+
+    class Meanwhile(FakeModel):
+        async def complete(self, *args, **kwargs):
+            await act()
+            return await super().complete(*args, **kwargs)
+    if when == "before":
+        await act()
+    model = Meanwhile(answer=SMALLER) if when == "during" else FakeModel(answer=SMALLER)
+    await idea_build.draft_specs(sessions(), model)
+    assert len(model.calls) == (when == "during")
+    assert SMALLER != await db.fetchval("select structured_description from ideas")
+    row = await db.fetchrow("select outcome, outcome_by from approval_requests order by number desc")
+    # Not counted against the type: nothing went wrong
+    assert row["outcome"] == "failed" and row["outcome_by"].endswith("(not counted)")
+    assert any(why in m for m in told)
+
+
+async def test_a_draft_that_changes_nothing_is_a_failed_try(client, idea, spec, db, monkeypatch, told):
+    monkeypatch.setattr(idea_build, "MAX_TRIES", 2)
+    filed = (await client.post(path(idea, "/redraft"), json={"comment": "smaller"})).json()
+    await ok(client, filed["key"])
+    for _ in range(2):
+        await idea_build.draft_specs(sessions(), FakeModel())
+    assert (await client.get(path(idea))).json()["now"]["number"] == 1
+    assert any("changed nothing" in m and f"/build {ref(idea['id'])} redo asks again" in m for m in told)
+
+
+async def test_a_spec_too_long_to_write_again_is_refused(client, idea, spec):
+    long = SPEC + "\n" + "x" * idea_spec.MAX_REDRAFT_CHARS
+    assert (await client.put(path(idea), json={"text": long, "base": 1})).status_code == 200
+    await client.post(path(idea, "/approve"), json={"version": 2})
+    res = await client.post(path(idea, "/redraft"), json={"comment": "smaller"})
+    assert res.status_code == 409 and "too long" in res.json()["detail"]
+    assert (await approved_spec(idea))[0] == 2  # a refused ask takes nothing back
+    for body in ({"comment": " "}, {"comment": "x" * 2_001}):
+        assert (await client.post(path(idea, "/redraft"), json=body)).status_code == 422
+    # From the start it can
+    assert (await client.post(path(idea, "/redraft"), json={})).status_code == 201
+
+
+# ── Telegram ──────────────────────────────────────────────────────
+
+async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea, spec, db):
+    r = ref(idea["id"])
+    reply = await send(bot, f"/build {r}")
+    assert reply.startswith(f"Build spec for Quote tracker ({r}), version 1\n") and SPEC in reply
+    assert f"/build {r} approve 1" in reply and f"/build {r} redo <what>" in reply
+    reply = await send(bot, f"/build {r} redo Only quotes.\nNo invoices.")
+    assert " filed (L2): the spec for Quote tracker again, with this changed: Only quotes." in reply
+    key = reply.split()[0]
+    asked = await db.fetchval("select proposed_action->>'comment' from approval_requests "
+                              "order by number desc limit 1")
+    assert asked == "Only quotes.\nNo invoices."
+    assert f"it waits for your OK, /approve {key}" in await send(bot, f"/build {r}")
+    await ok(client, key)
+    assert "waits for the local model" in await send(bot, f"/build {r}")
+    await idea_build.draft_specs(sessions(), FakeModel(answer=SMALLER))
+    reply = await send(bot, f"/build {r}")
+    assert "version 2\nYou asked for: Only quotes. No invoices." in reply
+    assert f"Earlier: /build {r} v1" in reply
+    old = await send(bot, f"/build {r} V1")
+    assert old.startswith("Version 1 of the spec for Quote tracker") and SPEC in old
+    # Without a number nothing is approved: a newer version may have come in
+    reply = await send(bot, f"/build {r} approve")
+    assert "The newest is 2" in reply and f"/build {r} approve 2" in reply
+    assert "isn't the newest" in await send(bot, f"/build {r} approve 1")
+    assert "Edited messages" in await send(bot, f"/build {r} approve 2", edited=True)
+    assert await approved_spec(idea) is None
+    reply = await send(bot, f"/build {r} approve 2")
+    assert reply.startswith("Approved: version 2 of the spec for Quote tracker.") and "Stage 6" in reply
+    assert await approved_spec(idea) == (2, SMALLER)
+    reply = await send(bot, f"/build {r}")
+    assert "You approved this version." in reply and "approve 2" not in reply
+    for wrong in ("maybe", "approve it now", "v1 please", "v"):
+        assert (await send(bot, f"/build {r} {wrong}")).startswith("Usage:"), wrong
+
+
+async def test_an_incomplete_spec_says_so_in_telegram(bot, client, idea, db):
+    r = ref(idea["id"])
+    assert "has no spec yet" in await send(bot, f"/build {r} approve 1")
+    assert "has no spec yet" in await send(bot, f"/build {r} redo smaller")
+    await db.execute("update ideas set status = 'spec_ready', structured_description = $1",
+                     SPEC.replace("It is hard.", ""))
+    reply = await send(bot, f"/build {r}")
+    assert "Nothing under: Problem." in reply and f"/build {r} approve" not in reply
+
+
+def test_a_spec_is_never_approved_by_plain_words():
+    """What the local model reads in a message may ask for a draft, never approve one."""
+    from src.telegram_bot.plain import check_command
+
+    def check(command):
+        return check_command(command, frozenset({"APX"}), frozenset({"build"}))
+    assert check("/build 3fa2c1 redo smaller").text == "/build 3fa2c1 redo smaller"
+    assert check("/build 3fa2c1 approve 1") is None and check("/build 3fa2c1 Approve") is None
+
+
+# ── Beside idea intake ────────────────────────────────────────────
+
+async def test_idea_intake_leaves_the_spec_as_it_is(client, idea, spec):
+    """Both keep what they know in clarification_state. Runs once src/idea_intake.py is there."""
+    pytest.importorskip("src.idea_intake")
+    await client.put(path(idea), json={"text": SMALLER, "base": 1})
+    for step, body in (("field", {"field": "earning", "value": "Ten dollars a month"}), ("ask", None)):
+        res = await client.post(f"/api/ideas/{idea['id']}/intake/{step}", json=body)
+        assert res.status_code == 200, res.text
+        view = (await client.get(path(idea))).json()
+        assert (view["now"]["number"], len(view["earlier"])) == (2, 1), step
