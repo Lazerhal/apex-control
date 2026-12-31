@@ -73,6 +73,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/costs — costs and income, last 30 days\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
+        "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only); /forge grok shows how it goes\n"
         "/forge status — the last 5 change requests\n"
         "/forge cancel <KEY-n> — cancel a queued or building request\n"
         "/forge hide <KEY-n> — take a finished request out of the lists (/forge unhide brings it back)\n"
@@ -386,11 +387,15 @@ FORGE_USAGE = (
     "/forge <KEY> <request> — queue a change request, e.g. /forge APX Add a health check\n"
     "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude: docs, tests and "
     "small fixes on public repos\n"
+    "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only)\n"
+    "/forge grok — how the Grok trial is going\n"
     "/forge status — the last 5 change requests\n"
     "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12\n"
     "/forge hide <KEY-n> — take a finished request out of the lists and counts; nothing is "
     "deleted, and /forge unhide <KEY-n> brings it back"
 )
+# /forge lite and /forge grok: the model that builds, and its name in the reply
+FORGE_LANES = {"lite": ("nemotron", "Forge Lite"), "grok": ("grok", "Grok")}
 CR_KEY_PATTERN = PROJECT_KEY_PATTERN.strip("^$") + r"-\d{1,9}"  # APX-12
 # Status changes Hunter hears about, and how often the bot looks for them
 FORGE_NOTIFY = frozenset({"building", "review", "failed"})
@@ -428,8 +433,11 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await forge_cancel(update, parts[2].strip() if len(parts) == 3 else "")
     if len(parts) >= 2 and parts[1].lower() in ("hide", "unhide"):
         return await forge_hide(update, parts[1].lower(), parts[2].strip() if len(parts) == 3 else "")
-    lite = len(parts) >= 2 and parts[1].lower() == "lite"
-    if lite:
+    if len(parts) == 2 and parts[1].lower() == "grok":
+        return await forge_grok_trial(update)
+    # lite and grok name who builds it instead of Claude
+    lane = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in FORGE_LANES else None
+    if lane:
         parts = [parts[0], *(parts[2].split(maxsplit=1) if len(parts) == 3 else [])]
     if len(parts) < 3 or not parts[2].strip():
         await message.reply_text(FORGE_USAGE)
@@ -442,13 +450,13 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/change-requests", headers=_api_headers(),
                                     json={"project": key, "text": request,
-                                          **({"model": "nemotron"} if lite else {})}, timeout=10)
+                                          **({"model": FORGE_LANES[lane][0]} if lane else {})}, timeout=10)
     except Exception as e:
         logger.error("Forge request error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
         return
     if res.status_code == 201:
-        await message.reply_text(f"{res.json()['key']} queued" + (" for Forge Lite" if lite else ""))
+        await message.reply_text(f"{res.json()['key']} queued" + (f" for {FORGE_LANES[lane][1]}" if lane else ""))
     elif res.status_code == 404:
         await message.reply_text(f"Unknown project key {key}.\n\n{FORGE_USAGE}")
     else:
@@ -505,6 +513,47 @@ async def forge_cancel(update: Update, argument: str):
         await message.reply_text(f"Could not cancel {key}: {_detail(res)}".strip())
     else:
         await message.reply_text(f"Could not cancel {key} ({res.status_code}): {_detail(res)}".strip())
+
+
+def grok_trial_text(trial: dict) -> str:
+    if not trial["jobs"]:
+        return "No Grok jobs yet. Queue one with /forge grok APX <request>."
+    by_itself = trial["merged"] - trial["merged_with_help"] - trial["merged_unknown"]
+    lines = [f"Grok trial: {trial['finished']} of {trial['jobs']} jobs finished",
+             f"Merged as Grok wrote it: {by_itself}",
+             f"Merged after a fix or a second try: {trial['merged_with_help']}",
+             f"Failed: {trial['failed']}, closed unmerged: {trial['closed']}"]
+    if trial["merged_unknown"]:
+        lines.append(f"Merged, could not check who fixed what: {trial['merged_unknown']}")
+    lines.append(f"Waiting: {trial['waiting']}, in review: {trial['in_review']}")
+    if trial["not_started"]:
+        lines.append(f"Failed before Grok started, not counted: {trial['not_started']}")
+    if trial["cut_off"]:
+        lines.append(f"Cut off by a restart of the worker, not counted: {trial['cut_off']}")
+    if trial["judged"]:
+        lines.append(f"Rescued: {trial['rescued']} of {trial['judged']} (the trial stops above about 3 in 10)")
+    used = trial["allowance_used"]
+    lines.append(f"Allowance used: {'Grok did not say' if used is None else f'about {used:g}% of a period'}, "
+                 f"{trial['input_tokens'] + trial['output_tokens']:,} tokens in {trial['runs']} runs")
+    if trial["over_limit"]:
+        lines.append("\nMore than 3 in 10 needed rescuing. The plan is to stop here and move it to after v1, if you agree.")
+    return "\n".join(lines)
+
+
+async def forge_grok_trial(update: Update):
+    """/forge grok: how the trial of the Grok lane is going."""
+    import httpx
+    message = update.effective_message
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.get(f"{API_URL}/api/change-requests/grok-trial", headers=_api_headers(),
+                                   timeout=10)
+        text = (grok_trial_text(res.json()) if res.status_code == 200
+                else f"Could not fetch the Grok trial ({res.status_code}).")
+    except Exception as e:
+        logger.error("Forge Grok trial error: %s", type(e).__name__)
+        text = "Could not reach the APEX API."
+    await message.reply_text(text)
 
 
 async def forge_hide(update: Update, word: str, argument: str):

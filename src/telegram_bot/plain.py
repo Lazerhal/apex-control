@@ -469,7 +469,7 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     if name in ("task", "note", "forge", "friction"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
-                "status", "cancel", "lite", "hide", "unhide"):
+                "status", "cancel", "lite", "grok", "hide", "unhide"):
             return None
         return Understood(ASK, f"/{name} {key} {args[1]}")
     if name == "mode":

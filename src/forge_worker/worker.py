@@ -12,20 +12,21 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from src.db.models import ChangeRequest, ControlState, Handoff, ModelRun, Project
+from src.db.models import ChangeRequest, ControlState, Event, Handoff, ModelRun, Project
 from src.events import emit
 from src.forge_rules import FINISHED, PUBLIC_REPOS, can_transition, model_refusal
-from src.forge_worker import lite
+from src.forge_worker import grok, lite
 from src.forge_worker.runner import (ClaudeRun, CommandResult, child_env, redact, redact_command,
                                      run_claude, run_command, scrub)
 from src.forge_worker.settings import WorkerSettings
+from src.grok_rules import GROK_TRAILER, commits_by
 from src.model_log import ON_A_PLAN, log_run
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,10 @@ ACTOR = "forge-worker"
 # Held while a job runs, so two workers never build at the same time
 LOCK_KEY = 0x464F524745  # "FORGE"
 LITE_MODEL = "nemotron"  # built by Forge Lite (see lite.py), not by Claude Code
-SUPPORTED_MODELS = frozenset({"claude", LITE_MODEL})
+GROK_MODEL = "grok"  # built by the Grok lane (see grok.py)
+SUPPORTED_MODELS = frozenset({"claude", LITE_MODEL, GROK_MODEL})
+GROK_TASK_TYPE = "forge.grok"  # in model_runs
+GROK_STARTED = "forge.grok_started"  # in events
 MAX_ERROR_LENGTH = 4000
 MAX_CLAUDE_MD_LENGTH = 50_000
 # The only MCP configuration Claude gets: no servers
@@ -115,8 +119,12 @@ class Job:
         return self.model == LITE_MODEL
 
     @property
+    def grok(self) -> bool:
+        return self.model == GROK_MODEL
+
+    @property
     def builder(self) -> str:
-        return "Forge Lite" if self.lite else "Claude Code"
+        return "Forge Lite" if self.lite else "Grok" if self.grok else "Claude Code"
 
     def payload(self, **extra) -> dict:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
@@ -391,8 +399,10 @@ class Worker:
         logger.info("Forge job %s: PR %s, now %s", job.key,
                     "merged" if new == "merged" else "closed without merging", new)
         await self.status_event(job, old, new)
+        trial = ({"others_commits": await self.others_commits(job, pr_url)}
+                 if job.grok and new == "merged" else {})
         await self.event("forge.pr_merged" if new == "merged" else "forge.pr_closed", job,
-                         pr_url=pr_url)
+                         pr_url=pr_url, **trial)
         return True
 
     async def cleanup(self, job: Job, pr_head: str | None) -> str | None:
@@ -498,6 +508,9 @@ class Worker:
             cr.turns_used = 0
             if cr.model not in SUPPORTED_MODELS:
                 error = f"model '{cr.model}' is not yet supported by the Forge worker"
+            elif cr.model == GROK_MODEL and not self.settings.grok:
+                error = ("the Grok lane is off: set FORGE_GROK=true in the worker's settings and restart "
+                         "it, or queue the request for Claude")
             else:
                 # The API checked this too, but the project's key can have changed since
                 error = model_refusal(cr.model, project.key)
@@ -524,15 +537,15 @@ class Worker:
     async def build(self, job: Job) -> None:
         run_rules = None
         try:
-            # Forge Lite runs no commands, so the rules for them are not its concern
-            rules, problem = ({}, None) if job.lite else self.load_rules()
+            # Forge Lite and Grok run no commands, so the rules for them are not their concern
+            rules, problem = ({}, None) if job.lite or job.grok else self.load_rules()
             if problem or (problem := await self.prepare_worktree(job)):
                 await self.finish(job, "failed", problem)
                 return
             await self.event("forge.worktree_created", job, branch=job.branch,
                              worktree_path=str(job.worktree), base=f"origin/{job.base_branch}")
-            if job.lite:
-                await self.build_lite(job)
+            if job.lite or job.grok:
+                await (self.build_lite(job) if job.lite else self.build_grok(job))
                 return
             claude_md, problem = self.read_claude_md(job.worktree)
             if problem:
@@ -581,7 +594,7 @@ class Worker:
     async def build_lite(self, job: Job) -> None:
         """The part of build() from the new worktree on, for Forge Lite. Its failures are
         recorded by build(). No npm ci: it cannot run anything that would need it."""
-        problem = await self.lite_repo_problem(job) or await self.lite_setup_problem()
+        problem = await self.public_repo_problem(job) or await self.lite_setup_problem()
         rules, key = "", ""
         if not problem:
             rules, problem = self.read_claude_md(job.worktree)
@@ -616,26 +629,106 @@ class Worker:
                          stopped_because=run.stopped, exit_code=run.exit_code)
         await self.conclude(job, run)
 
-    async def lite_repo_problem(self, job: Job) -> str | None:
+    async def build_grok(self, job: Job) -> None:
+        """The part of build() from the new worktree on, for the Grok lane. As for Forge Lite."""
+        s = self.settings
+        rules, login, left, before = "", {}, 0.0, None
+        problem = (await self.public_repo_problem(job)
+                   or await grok.setup_problem(s.bwrap_bin, s.grok_bin, s.command_timeout_seconds)
+                   or await self.grok_jobs_problem())
+        program = grok.find_grok(s.grok_bin)
+        if not problem:
+            # Also renews a login that would end during the run
+            before = await grok.read_allowance(program, s.timeout_minutes * 60 + grok.LOGIN_SPARE_SECONDS)
+            if before is None and s.grok_reserve_percent:
+                problem = (f"Grok did not say how much of its allowance is used, and {s.grok_reserve_percent}% is kept "
+                           "for its reviews. Run python -m src.forge_worker.grok on the build node, or set "
+                           "FORGE_GROK_RESERVE_PERCENT=0 to go by the weekly number of jobs alone")
+            elif before and before.used >= 100 - s.grok_reserve_percent:
+                problem = (f"Grok's allowance is {before}, and the last {s.grok_reserve_percent}% is kept for its "
+                           "reviews; queue the request again after that, or for Claude")
+        if not problem:
+            login, left, problem = grok.login(grok.own_folder())
+        limit = min(s.timeout_minutes * 60, left - grok.LOGIN_SPARE_SECONDS)
+        if not problem and limit < min(s.timeout_minutes * 60, grok.MIN_RUN_SECONDS):
+            problem = "Grok's login ends too soon and was not renewed; run grok login on the build node"
+        if not problem:
+            rules, problem = self.read_claude_md(job.worktree)
+        if not problem and (status := await self.current_status(job)) != "building":
+            problem = f"the request became {status} before Grok started"
+        if problem:
+            await self.finish(job, "failed", problem)
+            return
+        logger.info("Forge job %s: starting Grok in %s on %s (allowance: %s)", job.key, job.worktree,
+                    job.branch, before or "not known")
+        if not await self.event(GROK_STARTED, job):  # what the weekly number of jobs is counted from
+            await self.finish(job, "failed", "Grok's start could not be recorded, so it was not started; "
+                                             "queue the request again")
+            return
+        run, started = grok.GrokRun(key=login["key"]), time.monotonic()
+        try:
+            await grok.start(s, run, login, job.worktree, limit, lambda: self.wait_until_not_building(job),
+                             grok.prompt(job.key, job.project_key, job.text, rules))
+        finally:
+            # Also when the worker is stopping: a later poll runs git in this worktree
+            try:
+                if nested := lite.remove_nested_git(job.worktree):
+                    run.problem = f"it made {', '.join(nested)[:200]}, which the worker removed"
+            finally:
+                await self.log_model_run(job, run, started, provider="xai",
+                                         model=run.model or s.grok_model or "grok", routing_class=ON_A_PLAN)
+        after = await grok.read_allowance(program) if before else None
+        await self.event("forge.grok_finished", job, "ok" if run.succeeded else "error",
+                         turns_used=run.turns, timed_out=run.timed_out, stopped_because=run.stopped,
+                         exit_code=run.exit_code, allowance_before=before and before.used,
+                         allowance_after=after and after.used, allowance_ends=before and before.ends)
+        if (status := await self.current_status(job)) != "building":
+            # Cancelled while Grok was finishing: no PR for it. finish() leaves its status alone
+            await self.finish(job, "failed", f"the request became {status} before its change was published")
+            return
+        await self.conclude(job, run, limit)
+
+    async def grok_jobs_problem(self) -> str | None:
+        """Why no Grok job may start now, or None: as many as a week may have ran in the last 7 days."""
+        most = self.settings.grok_jobs_per_week
+        async with self.sessions() as session:
+            # Written before each start, or Grok does not start: a run's own record may be missing
+            ran = await session.scalar(select(func.count()).select_from(Event).where(
+                Event.kind == GROK_STARTED, Event.created_at >= datetime.now(timezone.utc) - timedelta(days=7)))
+        return (f"{ran} Grok jobs ran in the last 7 days, the most allowed (FORGE_GROK_JOBS_PER_WEEK); "
+                "queue the request again later, or for Claude") if ran >= most else None
+
+    async def others_commits(self, job: Job, pr_url: str) -> int | None:
+        """How many commits of a merged Grok PR someone else wrote (Claude or Hunter fixed it), for the
+        trial's count of rescued jobs. None if gh could not say."""
+        try:
+            seen = await run_command([self.settings.gh_bin, "pr", "view", pr_url, "--json", "commits"],
+                                     str(Path.home()), PR_CHECK_TIMEOUT_SECONDS,
+                                     gh_config=self.settings.gh_config_dir)
+            return commits_by(json.loads(seen.out)["commits"])[1] if seen.ok else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    async def public_repo_problem(self, job: Job) -> str | None:
         """Why this checkout may not be sent to an outside model, or None. Going by the project's
         key is not enough: its local_path can point to any repo."""
         cwd, repo = str(job.worktree), PUBLIC_REPOS.get(job.project_key)
         origin = await self.run_git("remote", "get-url", "--all", "origin", cwd=cwd)
         if not repo or not origin.ok or origin.out.strip().removesuffix(".git") != repo.removesuffix(".git"):
-            return f"Forge Lite only works on public repos, and origin is not {job.project_key}'s public one"
+            return f"{job.builder} only works on public repos, and origin is not {job.project_key}'s public one"
         seen = await run_command([self.settings.gh_bin, "repo", "view", repo, "--json", "visibility",
                                   "--jq", ".visibility"], cwd, self.settings.command_timeout_seconds,
                                  gh_config=self.settings.gh_config_dir)
         if not seen.ok:
             return f"could not check with gh that {repo} is public: {seen.message()}"
         if seen.out.strip() != "PUBLIC":
-            return f"Forge Lite only works on public repos, and GitHub does not say {repo} is public"
-        # OpenCode follows symlinks, also to what the sandbox holds outside the worktree
+            return f"{job.builder} only works on public repos, and GitHub does not say {repo} is public"
+        # OpenCode, for one, follows symlinks, also to what the sandbox holds outside the worktree
         files = await self.run_git("ls-files", "--stage", cwd=cwd)
         if not files.ok:
             return f"git ls-files failed (exit {files.code}): {files.message()}"
         if any(line.startswith("120000 ") for line in files.out.splitlines()):
-            return "the project has symlinks, which Forge Lite does not work with"
+            return f"the project has symlinks, which {job.builder} does not work with"
         return None
 
     async def lite_setup_problem(self) -> str | None:
@@ -668,6 +761,19 @@ class Worker:
         if not_its_own := sorted(name for name in outgoing if name and not lite.may_change(name)):
             return (f"Forge Lite changed files it may not: {', '.join(not_its_own[:10])}; nothing was "
                     f"committed or pushed. It may only change {lite.ALLOWED_TEXT}. Queue the request "
+                    "for Claude instead")
+        return None
+
+    async def grok_change_problem(self, job: Job, run: grok.GrokRun, outgoing: set[str]) -> str | None:
+        """Why Grok's staged changes may not be published, or None."""
+        staged = await self.run_git("diff", "--cached", "--text", "--no-ext-diff", cwd=str(job.worktree))
+        if not staged.ok:
+            return f"git diff failed (exit {staged.code}): {staged.message()}"
+        if problem := grok.change_problem(staged.out, run.key):
+            return f"{problem}. Check {job.worktree} by hand"
+        if not_its_own := sorted(name for name in outgoing if name and not grok.may_change(name)):
+            return (f"Grok changed files it may not: {', '.join(not_its_own[:10])}; nothing was "
+                    f"committed or pushed. It may only change {grok.ALLOWED_TEXT}. Queue the request "
                     "for Claude instead")
         return None
 
@@ -1126,11 +1232,14 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         except (ValueError, KeyError, IndexError, TypeError):
             return f"could not read gh's answer: {scrub(result.out)[:200]!r}"
 
-    async def conclude(self, job: Job, run: ClaudeRun) -> None:
+    async def conclude(self, job: Job, run: ClaudeRun, limit: float | None = None) -> None:
+        """limit: how many seconds the run could take, if not the usual time (Grok's login ends)."""
         s = self.settings
         problems = []
         if run.timed_out:
-            problems.append(f"timed out after {s.timeout_minutes:g} minutes")
+            short = limit is not None and limit < s.timeout_minutes * 60
+            problems.append(f"timed out after {limit / 60:.0f} minutes, when Grok's login ended" if short
+                            else f"timed out after {s.timeout_minutes:g} minutes")
         if run.hit_turn_cap:
             problems.append(f"hit the turn cap ({s.max_turns} turns) before finishing")
         if not problems and not run.succeeded:
@@ -1143,7 +1252,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         denials = list(dict.fromkeys(redact_command(d) for d in run.denials if not self.worker_only(d)))
         refused = [d for d in denials if d.startswith("Bash(")]
         if other := [d for d in denials if not d.startswith("Bash(")]:
-            problems.append(f"needs approval in headless mode: {', '.join(other)} "
+            problems.append(f"Grok tried what it may not do: {', '.join(other)}" if job.grok else
+                            f"needs approval in headless mode: {', '.join(other)} "
                             f"(add to the allow rules in {s.rules_file} if safe)")
         fields = {"turns_used": run.turns}
         if problems:
@@ -1171,7 +1281,8 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
     def title(job: Job, run: ClaudeRun) -> str:
         """<KEY>: <short summary>, from the first line of Claude's whole last message (never its
         error output), or else of the request."""
-        last = (run.result or {}).get("result")
+        # Grok's goes through its own filter for keys and tokens first
+        last = run.last_message if isinstance(run, grok.GrokRun) else (run.result or {}).get("result")
         # Claude's summary may already start with the key: drop it so the title isn't "KEY: KEY: ..."
         own_key = re.compile(rf"^(?:{re.escape(job.key)}\s*:\s*)+", re.IGNORECASE)
         for source in (last if isinstance(last, str) else "", job.text):
@@ -1243,9 +1354,12 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
                     f"nothing was committed or pushed. Check {job.worktree} by hand")
         if job.lite and (problem := await self.lite_change_problem(job, run, outgoing)):
             return problem
+        if job.grok and (problem := await self.grok_change_problem(job, run, outgoing)):
+            return problem
         title = self.title(job, run)
-        if files and (problem := await self.git(
-                "commit", "-q", "-m", title, "-m", LITE_CO_AUTHOR if job.lite else CO_AUTHOR, cwd=cwd)):
+        # Grok's line also tells its reviewer that this is its own PR (src/grok_review.py)
+        author = LITE_CO_AUTHOR if job.lite else GROK_TRAILER if job.grok else CO_AUTHOR
+        if files and (problem := await self.git("commit", "-q", "-m", title, "-m", author, cwd=cwd)):
             return problem
         if self.settings.gh_config_dir:
             # Git LFS uploads the real content in a pre-push hook, and hooks are off with the own
@@ -1265,10 +1379,13 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
         listed = "\n".join(f"- `{name}`" for name in files[:50]) + (
             f"\n- ... and {len(files) - 50} more" if len(files) > 50 else "")
         # Refused commands first: a refused build or test run means the change is untested
-        untested = ("**Nothing was run**: Forge Lite cannot run commands, so the checks on this PR are "
-                    "the change's first test.\n\n" if job.lite else "")
+        untested = (f"**Nothing was run**: {job.builder} cannot run commands, so the checks on this PR are "
+                    "the change's first test.\n\n" if job.lite or job.grok else "")
+        if job.grok:
+            untested += ("**Grok does not review this PR**, because it wrote it: CodeRabbit's review is "
+                         "the second opinion.\n\n")
         made_with = (f"OpenCode and NVIDIA Nemotron (`{self.settings.lite_model}`)" if job.lite
-                     else "[Claude Code](https://claude.com/claude-code)")
+                     else "Grok Build" if job.grok else "[Claude Code](https://claude.com/claude-code)")
         body = (f"Forge change request {job.key}.\n\n{self.install_section(job.install_problems)}"
                 f"{self.refused_section(refused or [])}{untested}"
                 f"## The request\n\n{job.text}\n\n"
@@ -1341,19 +1458,21 @@ You are in a git worktree on branch {job.branch}, made from origin/{job.base_bra
             return
         failure = run.failure
         await log_run(ModelRun(
-            project_id=job.project_id, task_type="forge.lite" if job.lite else "forge.build",
+            project_id=job.project_id,
+            task_type="forge.lite" if job.lite else GROK_TASK_TYPE if job.grok else "forge.build",
             provider=provider, model=model[:100], routing_class=routing_class,
-            data_sensitivity="low" if job.lite else "high",  # Claude also gets private repos
+            data_sensitivity="low" if job.lite or job.grok else "high",  # Claude also gets private repos
             duration_ms=int((time.monotonic() - started) * 1000),
             status="failed" if failure else "ok", error=failure and failure[:200], **run.usage),
             self.sessions)
 
     # ── Events ────────────────────────────────────────────────────
 
-    async def event(self, kind: str, job: Job, status: str = "ok", cost_usd=None, **payload):
-        await emit(kind, SOURCE, module="forge", project_id=job.project_id, actor=ACTOR,
-                   status=status, cost_usd=cost_usd, payload=job.payload(**payload),
-                   session_factory=self.sessions)
+    async def event(self, kind: str, job: Job, status: str = "ok", cost_usd=None, **payload) -> bool:
+        """Whether the event was stored."""
+        return await emit(kind, SOURCE, module="forge", project_id=job.project_id, actor=ACTOR,
+                          status=status, cost_usd=cost_usd, payload=job.payload(**payload),
+                          session_factory=self.sessions) is not None
 
     async def status_event(self, job: Job, old: str, new: str, **extra) -> None:
         """The same event the API emits for a status change, so the feed shows both alike."""

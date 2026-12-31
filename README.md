@@ -711,8 +711,8 @@ conversation until `/new`. That needs `HERMES_API_KEY` in APEX's `.env`, the sam
 (except for the first word, see above). The supervisor reports when Hermes is down.
 
 Claude Code, Forge Lite and Grok use their own logins, not LiteLLM, and are not in Langfuse. Their
-runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build` and `forge.lite`
-from the Forge worker, `grok.review` and `grok.review_check` from the Grok review, `grok.learn`
+runs are in `model_runs` too (`src/model_log.py`), one row per run: `forge.build`, `forge.lite`
+and `forge.grok` from the Forge worker, `grok.review` and `grok.review_check` from the Grok review, `grok.learn`
 from Grok's lessons. Rows with the
 routing class `plan` ran on a subscription: `cost_usd` is then what the run would have cost at list
 price, not money spent, so leave them out when you add up spending. A Claude Code or Grok run that
@@ -1813,6 +1813,10 @@ together, then asks a third time with what is left:
 Three times "ready": put `GROK_REVIEWS_AT_ONCE=2` in `.env` and restart the API. Anything about signing
 in: leave it at 1, run `grok login`, then restart the API so that it tries again what failed meanwhile.
 
+Grok never reviews a PR it wrote itself ([the Grok lane](#the-grok-lane-a-trial)): not in this job
+and not by hand. It tells by the last line of the commits, `Assisted-by: Grok (Grok Build)`. If
+someone else added commits, it reviews the PR and the comment says how many are its own.
+
 ## Local review
 
     .venv/bin/python -m src.local_review 39            # review PR #39 and post one comment
@@ -1834,7 +1838,7 @@ Takes queued change requests oldest first, one at a time. For `model=claude` it 
 worktree and `forge/<KEY>-<n>` branch from fresh `origin/<primary branch>`, runs `claude -p` in
 it under the rules in `~/repos/.claude/settings.json`, and moves the request to `review` when a
 PR is open or `failed` with the reason. `nemotron` goes to [Forge Lite](#forge-lite) instead of
-Claude. `local` is not supported yet.
+Claude, and `grok` to [the Grok lane](#the-grok-lane-a-trial). `local` is not supported yet.
 
 Before fetching, the worker checks the project's `primary_branch` against origin's default
 branch (`git ls-remote --symref origin HEAD`) and fails the request, naming both, if they differ.
@@ -1887,7 +1891,8 @@ branch exactly at the PR's head commit. Otherwise it leaves them, logs why, and 
 later polls (every 10 minutes, `FORGE_CLEANUP_RETRY_SECONDS`) until the ownership record is gone.
 
 From Telegram, Austin takes `/forge <KEY> <request>` (queues a change request), `/forge lite <KEY>
-<request>` (the same, for Forge Lite), `/forge
+<request>` (the same, for Forge Lite), `/forge grok <KEY> <request>` (the same, for Grok; `/forge
+grok` alone shows how its trial is going), `/forge
 status` (the last 5) and `/forge cancel <KEY-n>` (cancels a queued or building request through
 the API and replies with its new status; a running build is stopped by the worker; one that
 reached review is left alone), and `/forge hide <KEY-n>` or `/forge unhide <KEY-n>` for a finished
@@ -1944,6 +1949,53 @@ chmod 600 ~/.config/apex/forge-lite-nvidia.key
 ```
 
 If something is missing, only Forge Lite requests fail, with the reason; Claude's go on.
+
+### The Grok lane (a trial)
+
+Requests with `model=grok` (`/forge grok APX Sort the ideas list by score`) are built by Grok Build,
+to see whether it saves Claude usage. It is off: until `FORGE_GROK=true` is in the worker's settings
+such a request fails and says so. The queue, worktree, branch, commit, PR and your merge are the same
+as for Claude. The trial is 5 to 10 small jobs on APX; `/forge grok` counts the PRs merged, the jobs
+someone else had to rescue and the allowance used. More than about 3 in 10 rescued ends it. A request
+that failed before Grok started, or that a restart of the worker cut off, is not held against it.
+Hiding a request does not take it out of this count. A fix made while solving a merge conflict is not
+seen: only commits of their own are.
+
+Public code only, checked as for Forge Lite (so APX alone; on private repos Grok only reviews).
+**Don't put anything private in a `/forge grok` request.** What holds it in, the strongest first:
+
+- Forge Lite's bubblewrap sandbox: the system's programs and the request's worktree, with a read-only
+  `.git`, and nothing else. So none of Claude Code's settings, hooks or MCP servers, no `.env`, and
+  nothing of Grok's own `~/.grok`.
+- Five tools: read_file, grep, list_dir, search_replace and write. No shell, web, subagents or MCP.
+  Grok reports its tools as it starts, and the worker stops it if there is any other or it calls one.
+  So it cannot run tests: the PR says so, and the PR's checks are the first test.
+- Its login is a copy of this PC's Grok login without the part that renews it, so it ends by itself
+  (usually within hours). Only a grok.com login: never an API key, which would be paid by use.
+- The worker refuses to commit a change to any file but docs and the ones in `CODE_FILES`
+  (`src/forge_worker/grok.py`): nothing about sign-in, approvals, money, migrations, secrets, power or
+  Forge. It also refuses one that holds the login or anything shaped like a key, or is over 600 lines.
+- Grok never reviews its own PR (see [Automatic Grok reviews](#automatic-grok-reviews)).
+
+Reviews come first. Before each job the worker asks Grok how much of the plan's allowance is used
+(what `/usage` shows; asking uses none of it) and starts only below 100 minus
+`FORGE_GROK_RESERVE_PERCENT` (default 50). It also starts at most `FORGE_GROK_JOBS_PER_WEEK` (default
+10) in 7 days. If Grok does not say how much is used, no job starts, unless that percent is 0: then only
+the second limit holds.
+
+Needs Grok Build signed in and bubblewrap (see [Grok review](#grok-review)), and ripgrep. To check the
+setup without using any allowance, in the live folder, as the user the worker runs as:
+
+```sh
+.venv/bin/python -m src.forge_worker.grok
+```
+
+With `--try` it also has Grok make one file in a throwaway folder in the sandbox, which shows that this
+version of Grok keeps to its five tools (a little allowance). Run that once before the first job, and
+again after a new version of Grok.
+
+Then set `FORGE_GROK=true` in `~/.config/apex/forge-worker.env` and restart `apex-forge-worker`. To turn
+it off, set it to `false` and restart; requests for Claude and Forge Lite don't notice.
 
 ### Claude Code version and install
 
