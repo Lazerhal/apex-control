@@ -132,21 +132,24 @@ export default function IdeasPage() {
   // Again whenever an idea's status changes here, and now and then for what APEX does by itself
   const statuses = ideas.map(i => `${i.id} ${i.status}`).join();
   useEffect(() => {
-    let newest = true;
-    const look = () => apiFetch('/api/idea-gates').then(
-      (data: IdeaGate[]) => {
-        if (!newest) return;
-        setGates(byIdea(data));
-        setGatesFailed(false);
-      },
-      (e: unknown) => {
-        console.error(e);
-        if (newest) setGatesFailed(true);
-      },
-    );
+    let newest = 0; // only the last look's answer counts: an older one can come in after it
+    const look = () => {
+      const ticket = ++newest;
+      return apiFetch('/api/idea-gates').then(
+        (data: IdeaGate[]) => {
+          if (ticket !== newest) return;
+          setGates(byIdea(data));
+          setGatesFailed(false);
+        },
+        (e: unknown) => {
+          console.error(e);
+          if (ticket === newest) setGatesFailed(true);
+        },
+      );
+    };
     look();
     const timer = setInterval(look, GATES_MS);
-    return () => { newest = false; clearInterval(timer); };
+    return () => { newest = -1; clearInterval(timer); };
   }, [statuses, refreshes]);
 
   const again = useCallback(() => { setRefreshes(n => n + 1); load(); }, [load]);

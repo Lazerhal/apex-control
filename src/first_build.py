@@ -133,9 +133,10 @@ async def request(db: AsyncSession, idea: Idea, plan: Plan, *, requested_by: str
     be locked."""
     # Held, in create()'s order, so that the level can't drop between here and the filing
     await approvals.control_state(db, share=True)
-    if (await approvals.type_level(db, KIND, share=True)).level == "L1":
-        raise BuildRefused(409, "forge.code_change is at L1 (suggest only) after a failure or a correction. "
-                                "/promote forge.code_change moves it back to L2; then ask again")
+    record = await approvals.type_level(db, KIND, share=True)  # a parent's, unless it has its own
+    if record.level == "L1":
+        raise BuildRefused(409, f"{record.type} is at L1 (suggest only) after a failure or a correction. "
+                                f"/promote {record.type} moves it back to L2; then ask again")
     # Locked before anything is decided: an /approve of one at the same moment is over by now, or waits
     waiting = (await db.execute(
         select(ApprovalRequest)

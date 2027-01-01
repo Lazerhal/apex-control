@@ -767,6 +767,16 @@ async def test_github_is_a_step_of_its_own_and_private(client, made, db, told):
     assert "is on GitHub already" in await refused(client, made.idea, 409, "/github")
 
 
+async def test_a_deleted_idea_is_not_named_as_the_next_step(client, made, db, told):
+    """Deleted while GitHub was asked: the repo is there, and the project stays."""
+    await publish(client, made)
+    assert "/build" in told[-1]
+    await db.execute("update ideas set deleted_at = now()")
+    await scaffold._published(uuid.uuid4(), await db.fetchval("select id from projects"),
+                              "Lazerhal/quote-tracker", made.folder, sessions())
+    assert "is on GitHub, private" in told[-1] and "/build" not in told[-1]
+
+
 async def test_what_keeps_a_repo_off_github(client, made):
     for changed, why in (({"user": (0, json.dumps({"login": "LazerhalDev"}))}, "logged in as LazerhalDev"),
                          ({"repos/Lazerhal/quote-tracker": (0, "{}")}, "already a repo Lazerhal/quote-tracker"),

@@ -62,10 +62,11 @@ async def move_idea(idea_id: uuid.UUID, data: IdeaMove, who: str = Depends(hunte
         changed = await idea_gates.move(db, idea, data.to)
     except idea_build.BuildRefused as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
+    after = idea.status  # before it is read again: another step can have come since
     await db.refresh(idea)
     if changed:
         await emit("idea.moved", "api", module="core", actor=who[:50],
-                   payload={"idea_id": str(idea_id), "from": before, "to": idea.status})
+                   payload={"idea_id": str(idea_id), "from": before, "to": after})
     return IdeaMoved(changed=changed, gate=await _gate(db, idea))
 
 

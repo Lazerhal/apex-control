@@ -45,6 +45,7 @@ test('what a step that failed says', () => {
   assert.match(lib.gateError(403), /owner/);
   assert.equal(lib.gateError(409, 'abc123 is a project now'), 'abc123 is a project now');
   assert.match(lib.gateError(404), /gone/);
-  assert.match(lib.gateError(null), /Try again/);
+  assert.match(lib.gateError(422), /Try again/);
+  for (const unclear of [null, 500, 502]) assert.match(lib.gateError(unclear), /may have worked/);
   assert.match(lib.startedNote({ key: 'A-9' }), /^A-9 is filed/);
 });

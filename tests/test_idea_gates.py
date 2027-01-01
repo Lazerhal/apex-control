@@ -520,7 +520,11 @@ async def test_it_always_waits_for_his_ok_and_a_suggestion_is_not_filed(bot, cli
     key = reply.split("\n\n")[-1].split()[0]
     assert f"/approve {key}, then /confirm {key} <code>" in reply
     await db.execute("update action_levels set level = 'L1'")
-    assert "/promote forge.code_change" in await start(client, on_github, 409)
+    assert "/promote forge.code_change moves" in await start(client, on_github, 409)
+    # A record of its own is the one that counts, so that is the one he can move
+    await db.execute("insert into action_levels (type, level, clean_runs) values ($1, 'L1', 0)", first_build.KIND)
+    await db.execute("update action_levels set level = 'L2' where type = 'forge.code_change'")
+    assert f"/promote {first_build.KIND} moves" in await start(client, on_github, 409)
     assert await db.fetchval("select status from approval_requests where number = $1", int(key[2:])) == "pending"
 
 

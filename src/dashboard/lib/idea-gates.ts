@@ -50,10 +50,14 @@ export function startedNote(filed: { key: string }): string {
   return `${filed.key} is filed. The Approvals page shows what Forge would be told; approve it there.`;
 }
 
-// The message for a step that failed, from the API's status code (null: it never got an answer)
+// The message for a step that failed, from the API's status code (null: it never got an answer). Without an
+// answer, or with a server error, the step can have been taken all the same
 export function gateError(status: number | null, detail: string | null = null): string {
   if (status === 403) return 'Only you can decide that, and this login isn’t the owner’s.';
   if (status === 409 && detail) return detail;
   if (status === 404) return 'It is gone. Refresh the page.';
+  if (status === null || status >= 500) {
+    return 'No clear answer came back, so it may have worked. See where it stands before you try again.';
+  }
   return 'That didn’t work. Try again.';
 }

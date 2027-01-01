@@ -785,7 +785,8 @@ async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, fo
     """The branch is there: APEX's side of it."""
     url = f"https://github.com/{repo}"
     async with session_factory() as db:
-        idea_id = await db.scalar(select(Idea.id).where(Idea.promoted_to_project_id == project_id))
+        idea_id = await db.scalar(select(Idea.id).where(
+            Idea.promoted_to_project_id == project_id, Idea.deleted_at.is_(None)).limit(1))
         req = await _locked(db, request_id)
         project = await db.scalar(select(Project).where(Project.id == project_id).with_for_update())
         if project is not None:
