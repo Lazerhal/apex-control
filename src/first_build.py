@@ -30,6 +30,7 @@ ACTOR = "idea-scaffolds"
 TASK_DONE = ("done", "cancelled")
 # Change requests that came to nothing: another first build may follow them
 GAVE_UP = ("failed", "rejected", "cancelled")
+OVER = (ProjectStage.parked.value, ProjectStage.retired.value)  # stages in which nothing is built
 OTHERS_SHOWN = 5
 
 _TEXT = """\
@@ -90,8 +91,8 @@ async def make_plan(db: AsyncSession, idea: Idea, task_id: str | None = None, lo
         query.with_for_update(key_share=True) if lock else query)
     if not project or not project.key:
         raise BuildRefused(409, f"{name} isn't a project yet: /build {name} shows its next step")
-    if project.stage == ProjectStage.parked.value:
-        raise BuildRefused(409, f"{project.key} is parked. Move it to another stage first")
+    if project.stage in OVER:
+        raise BuildRefused(409, f"{project.key} is {project.stage}. Move it to another stage first")
     if not project.github_repo:
         raise BuildRefused(409, f"{project.key} isn't on GitHub yet, and Forge works from there: "
                                 f"/build {name} repo github")
@@ -202,5 +203,8 @@ async def run_job(session_factory=None) -> None:
                    ApprovalRequest.level != "L1", ApprovalRequest.outcome.is_(None))
             .order_by(ApprovalRequest.responded_at, ApprovalRequest.number)))
     for request_id in due:
-        async with session_factory() as db:  # one that fails is tried again in the next round
-            logger.info("First build %s: %s", request_id, await _queue(db, request_id))
+        try:
+            async with session_factory() as db:
+                logger.info("First build %s: %s", request_id, await _queue(db, request_id))
+        except Exception:  # nothing was queued: it is tried again in the next round, and the others go on
+            logger.exception("First build %s could not be queued", request_id)

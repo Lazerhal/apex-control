@@ -54,7 +54,7 @@ export default function GateSection({ gate, onStep }: { gate: IdeaGate; onStep: 
           >{STEP_LABELS[step]}</button>
         ))}
       </div>
-      {notice && <div role="status" style={{ ...muted, marginTop: '4px' }}>{notice}</div>}
+      {notice && !gate.request && <div role="status" style={{ ...muted, marginTop: '4px' }}>{notice}</div>}
       {problem && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px', overflowWrap: 'anywhere' }}>{problem}</div>}
     </div>
   );

@@ -180,6 +180,8 @@ async def test_a_parked_or_deleted_project(client, on_github, db):
     await db.execute("update projects set stage = 'parked'")
     assert (await gate(client, on_github))["now"] == "Its project QUT is parked."
     assert "QUT is parked" in await start(client, on_github, 409)
+    await db.execute("update projects set stage = 'retired'")
+    assert (await gate(client, on_github))["waits_for"] is None
     await db.execute("update projects set stage = 'planning', deleted_at = now()")
     now = await gate(client, on_github)
     assert (now["stage"], now["next"], now["can"]) == ("closed", None, [])
@@ -295,7 +297,8 @@ def test_what_an_idea_comes_back_as():
     assert before(made_up(text=SPEC, spec=spec, aside={"from": "spec_ready"})) == "spec_ready"
     assert before(made_up(text=None, spec=spec, aside={"from": "spec_approved"})) == "new"
     assert before(made_up(text=SPEC, aside={"from": "spec_ready"})) == "spec_ready"  # from before versions
-    assert before(made_up(text=SPEC, aside="?")) == "new" and before(made_up(aside={"from": "promoted"})) == "new"
+    assert before(made_up(text=SPEC, aside="?")) == "spec_ready" and before(made_up(text="a note")) == "new"
+    assert before(made_up(aside={"from": "promoted"})) == "new"
 
 
 async def test_setting_it_aside_ends_what_was_asked(client, idea, ready, db, told):
@@ -349,7 +352,46 @@ async def test_open_questions_end_without_a_summary(client, db):
     assert res.status_code == 200 and res.json()["status"] == "to_read"
 
 
-async def test_only_he_moves_an_idea_or_starts_a_build(client, app, idea, on_github):
+async def test_questions_that_started_again_end_too(client, idea, db):
+    await move(client, idea, "backlog")
+    path = f"/api/ideas/{idea['id']}/intake"
+    assert (await client.post(f"{path}/ask")).status_code == 200
+    assert (await client.get("/api/ideas/intake/due")).json() != []
+    assert (await move(client, idea, "backlog"))["changed"] is False
+    assert (await client.get("/api/ideas/intake/due")).json() == []
+    # A summary that was due isn't sent any more either
+    await change(idea, lambda row: setattr(row, "clarification_state", {
+        **row.clarification_state, "status": "done", "told": False}))
+    await move(client, idea, "drop")
+    await move(client, idea, "resume")
+    assert (await client.get("/api/ideas/intake/due")).json() == []
+
+
+async def test_what_a_deleted_project_left_waiting_ends_with_the_idea(client, on_github, db):
+    key = await start(client, on_github)
+    project = await db.fetchval("select id from projects")
+    assert (await client.delete(f"/api/projects/{project}")).status_code in (200, 204)
+    await move(client, on_github, "drop")
+    assert await db.fetchval("select status from approval_requests where number = $1", int(key[2:])) == "cancelled"
+
+
+async def test_one_build_that_fails_does_not_hold_up_the_next(client, on_github, db, told, monkeypatch):
+    await approve(client, await start(client, on_github))
+    real, calls = first_build._queue, []
+
+    async def queue(session, request_id):
+        calls.append(request_id)
+        if len(calls) == 1:
+            raise RuntimeError("the database went away")
+        return await real(session, request_id)
+    monkeypatch.setattr(first_build, "_queue", queue)
+    await first_build.run_job(sessions())
+    assert await db.fetchval("select count(*) from change_requests") == 0
+    await first_build.run_job(sessions())
+    assert await db.fetchval("select count(*) from change_requests") == 1
+
+
+async def test_only_he_moves_an_idea_or_starts_a_build(client, app, idea, on_github, db):
     import httpx
     from tests.conftest import INTERNAL_KEY
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test",
@@ -357,6 +399,11 @@ async def test_only_he_moves_an_idea_or_starts_a_build(client, app, idea, on_git
         for step, body in (("move", {"to": "drop"}), ("start", {})):
             res = await other.post(f"/api/idea-gates/{idea['id']}/{step}", json=body)
             assert res.status_code == 403 and "Only Hunter" in res.json()["detail"], res.text
+        # Nor does somebody else's request for a spec take one out of his backlog
+        await db.execute("update ideas set status = 'backlog', structured_description = null, "
+                         "clarification_state = '{}', promoted_to_project_id = null")
+        res = await other.post(f"/api/ideas/{idea['id']}/build")
+        assert res.status_code == 409 and await db.fetchval("select status from ideas") == "backlog"
 
 
 async def test_what_the_api_refuses(client, idea):
@@ -429,11 +476,15 @@ async def test_a_paused_apex_gives_forge_nothing(client, on_github, db, told):
     assert await db.fetchval("select count(*) from change_requests") == 1
 
 
-async def test_it_always_waits_for_his_ok_and_a_suggestion_is_not_filed(client, on_github, db):
+async def test_it_always_waits_for_his_ok_and_a_suggestion_is_not_filed(bot, client, on_github, db):
     await db.execute("insert into action_levels (type, level, clean_runs) values ('forge.code_change', 'L4', 0)")
     key = await start(client, on_github)
     req = (await client.get(f"/api/approvals/{key}")).json()
     assert (req["type"], req["level"], req["status"]) == ("forge.code_change.first_build", "L2", "pending")
+    await db.execute("update action_levels set level = 'L3'")
+    reply = await send(bot, f"/build {ref(on_github['id'])} start")
+    key = reply.split("\n\n")[-1].split()[0]
+    assert f"/approve {key}, then /confirm {key} <code>" in reply
     await db.execute("update action_levels set level = 'L1'")
     assert "/promote forge.code_change" in await start(client, on_github, 409)
     assert await db.fetchval("select status from approval_requests where number = $1", int(key[2:])) == "pending"

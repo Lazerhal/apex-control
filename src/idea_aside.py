@@ -28,7 +28,8 @@ def before(idea: Idea) -> str:
     state = _state(idea)
     kept = state.get("aside")
     was = kept.get("from") if isinstance(kept, dict) else None
-    if was is None and isinstance(state.get("spec"), dict):
+    if was is None and (isinstance(state.get("spec"), dict)
+                        or idea_spec.looks_like_spec(idea.structured_description or "")):
         was = idea_spec.SPEC_APPROVED  # closed before APEX kept this: the spec's own state says more
     if was not in idea_spec.WITH_SPEC or idea_spec.current(idea) is None:
         return NEW
@@ -42,9 +43,10 @@ def set_aside(idea: Idea, to: str) -> None:
         state["aside"] = {"from": idea.status or NEW,
                           "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     asked = idea_intake.state_of(idea)
-    if asked is not None and asked["status"] != idea_intake.DONE:
-        idea_intake.stop(asked)
-        state |= {**asked, "told": True}  # no summary: this was his word, and Austin answers it
+    if asked is not None:
+        if asked["status"] != idea_intake.DONE:
+            idea_intake.stop(asked)
+        state |= {**asked, "told": True}  # no summary any more: this was his word, and Austin answers it
     idea.status, idea.clarification_state = to, state
 
 

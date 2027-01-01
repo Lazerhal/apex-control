@@ -54,7 +54,7 @@ function Stat({ label, value, color }: { label: string; value: number; color?: s
 }
 
 // How often the page looks again where the ideas stand
-const GATES_MS = 30_000;
+const GATES_MS = 10_000;
 
 const inputStyle = {
   width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '7px',

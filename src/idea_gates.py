@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
 from src import first_build, idea_aside, idea_build, idea_intake, idea_spec, scaffold
-from src.db.models import ApprovalRequest, ChangeRequest, Idea, Project, ProjectStage
+from src.db.models import ApprovalRequest, ChangeRequest, Idea, Project
 from src.idea_build import BuildRefused, ref
 
 YOU, APEX = "you", "apex"
@@ -51,16 +51,16 @@ async def move(db: AsyncSession, idea: Idea, to: str) -> bool:
         idea_aside.bring_back(idea)
         await db.commit()
         return True
-    if status == MOVES[to] or (to == DROP and status in idea_aside.CLOSED):
-        return False
+    there = status == MOVES[to] or (to == DROP and status in idea_aside.CLOSED)
     making = await scaffold.open_request(db, idea.id)
     if making is not None and making.status == "approved":
         raise BuildRefused(409, f"{rules.key(making.number)} is approved, so {name} becomes a project within a "
                                 "minute (not while APEX is paused)")
-    idea_aside.set_aside(idea, MOVES[to])
+    # Also when it is there already: questions can have started again since
+    idea_aside.set_aside(idea, status if there else MOVES[to])
     await idea_build.end_requests(db, idea, "Not needed any more: you set the idea aside",
-                                  ApprovalRequest.type.in_((idea_build.KIND, scaffold.KIND)))
-    return True
+                                  ApprovalRequest.type.in_(KINDS))  # later steps' too, of a deleted project
+    return not there
 
 
 # ── Where they stand ──────────────────────────────────────────────
@@ -151,8 +151,8 @@ def _as_project(known: Known, build: str) -> Standing:
     if project is None or not project.key:
         return Standing("closed", None, "It became a project that is deleted now.")
     key = project.key
-    if project.stage == ProjectStage.parked.value:
-        return Standing("closed", None, f"Its project {key} is parked.")
+    if project.stage in first_build.OVER:
+        return Standing("closed", None, f"Its project {key} is {project.stage}.")
     alive = [cr for cr in known.builds if cr.status not in first_build.GAVE_UP]
     if merged := next((cr for cr in alive if cr.status == "merged"), None):
         return Standing("built", None, f"It is {key} now, and its first build is merged ({merged.key}).",

@@ -87,9 +87,9 @@ async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest 
 async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
                        automatic: bool = True) -> ApprovalRequest:
     """Files the idea's spec request (idea.to_spec), unless it has a spec, or a request for one
-    waits or is under way. An idea in the backlog is taken out of it. idea must be locked, so two
-    /build at once file one request."""
-    if idea.status == idea_aside.BACKLOG and idea_aside.before(idea) not in WITH_SPEC:
+    waits or is under way. Hunter's own request (automatic) takes an idea out of the backlog. idea must
+    be locked, so two /build at once file one request."""
+    if automatic and idea.status == idea_aside.BACKLOG and idea_aside.before(idea) not in WITH_SPEC:
         idea_aside.bring_back(idea)
     if idea.status in NO_NEW_SPEC | idea_aside.ASIDE:
         name = ref(idea.id)

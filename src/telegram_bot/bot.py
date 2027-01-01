@@ -2582,8 +2582,9 @@ async def start_step(idea: dict, task: str) -> str:
         shown = (await api_json("GET", f"/api/approvals/{key}", "fetch the request"))["description"]
     except ApiProblem as e:
         shown = f"{e} But the request is there. Read what Forge would be told on the Approvals page."
-    return (f"{shown}\n\n{key} filed ({filed['level']}). /approve {key} gives it to Forge within a minute, "
-            f"/reject {key} doesn't.")
+    code = f", then /confirm {key} <code> within 60 seconds," if filed["level"] == "L3" else ""
+    return (f"{shown}\n\n{key} filed ({filed['level']}). /approve {key}{code} gives it to Forge within a "
+            f"minute, /reject {key} doesn't.")
 
 
 async def spec_step(idea: dict, step: str, rest: str) -> str:
