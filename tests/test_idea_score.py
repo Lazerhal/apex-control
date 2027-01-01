@@ -776,6 +776,13 @@ async def test_unknown_ideas_and_factors(client, idea):
     assert (await client.put(f"/api/ideas/{idea['id']}/score/charm", json={"value": 7})).status_code == 422
 
 
+@pytest.mark.parametrize("status", ["spec_ready", "spec_approved"])
+async def test_an_idea_with_a_spec_is_not_sent_for_another(client, idea, db, status):
+    await run(FakeModel(answer(values(9))))
+    await db.execute("update ideas set status = $1", status)
+    assert (await score_of(client, idea))["next_step"] == f"Its spec is ready: /build {idea['id'][:6]} shows it."
+
+
 async def test_a_decided_idea_has_no_next_step(client, idea, db):
     await run(FakeModel(answer(values(7))))
     assert (await score_of(client, idea))["next_step"].startswith("/build ")
