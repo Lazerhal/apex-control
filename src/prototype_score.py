@@ -250,7 +250,9 @@ def _remember(seen: Look, today: date):
             # A paused one with an address may have been live: that says nothing about when
             if not launched(project):
                 memory.waiting = today
-                if memory.live and today - memory.live <= TAKEN_BACK:
+                # Pausing doesn't take it back: it was live
+                if (memory.live and today - memory.live <= TAKEN_BACK
+                        and project.stage != ProjectStage.paused.value):
                     memory.live = None
         elif memory.live is None and not memory.missed:
             # Only when APEX saw it just before that: else it may have been live for months

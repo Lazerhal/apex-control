@@ -501,6 +501,13 @@ async def test_live_by_mistake_is_forgotten(db, shop):
     assert build.card.line("speed").reason == "Live 30 days after its first commit"
 
 
+async def test_pausing_a_day_later_keeps_the_day_it_went_live(db, shop):
+    for day, stage in ((4, "active-development"), (3, "live"), (2, "paused"), (0, "live")):
+        await db.execute("update projects set stage = $1", stage)
+        await score.save(model=Model(), now=NOW - timedelta(days=day))
+    assert (await kept(db, shop["id"]))["live"] == str(ago(3))
+
+
 async def test_nobody_saw_when_it_went_live(db, shop):
     await score.save(model=Model(), now=NOW - timedelta(days=15))
     await db.execute("update projects set stage = 'live'")
