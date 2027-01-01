@@ -153,6 +153,21 @@ async def test_only_hunter_changes_a_draft(client, anon):
     assert (await one(client, ref["key"]))["text"] == WORDS
 
 
+async def test_a_key_in_his_words_is_not_saved(client):
+    ref = await filed()
+    made_up = "sk-" + "a1B2" * 10
+    res = await client.patch(f"/api/ventures/drafts/{ref['key']}", json={"text": f"Use {made_up}"})
+    assert res.status_code == 409 and "looks like a key" in res.json()["detail"] and made_up not in res.text
+    assert (await one(client, ref["key"]))["text"] == WORDS
+
+
+async def test_a_deleted_projects_draft_is_on_no_card(client, apx, db):
+    await filed(apx)
+    await db.execute("update projects set deleted_at = now() where key = 'APX'")
+    body = await page(client)
+    assert body["drafts"] == [] and role_of(body, "cmo")["requests"] == []
+
+
 async def test_an_expired_draft_cannot_be_changed(client, db):
     ref = await filed()
     await db.execute("update approval_requests set expires_at = now() - interval '1 minute'")

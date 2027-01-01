@@ -78,6 +78,7 @@ def test_every_way_is_a_kind_of_the_cmo():
     (GOOD + " Hi [Name]", "nothing to fill in"),
     (GOOD + " Or see https://other.example.com", "no address"),
     (GOOD + " " + "x" * 400, "too long"),
+    ("x" * (400 - len(" [link]") - 2) + " [link]", "too long"),  # with the address in its place
     ("The best page for hunters: [link]", "doesn't say this: best"),
     ("It is free for hunters. [link]", "doesn't say this: free"),
     ("Hunters love it, and people say so. [link]", "doesn't say this: people say"),
@@ -243,6 +244,18 @@ async def test_a_project_parked_while_the_model_wrote_gets_none(client, db):
             await db.execute("update projects set stage = 'parked'")
             return await super().complete(*args, **options)
     assert (await promotion.look(Slow())).none == {"GGD": "it isn't live any more"}
+
+
+async def test_a_pause_while_the_model_wrote_stops_the_job_but_not_a_hand_run(client, db):
+    await live(client, db)
+
+    class Pausing(Model):
+        async def complete(self, *args, **options):
+            await client.post("/api/control/pause")
+            return await super().complete(*args, **options)
+    result = await promotion.look(Pausing())
+    assert (result.stopped, result.made) == ("APEX was paused", {}) and await drafted(client) == []
+    assert (await promotion.look(Pausing(), "GGD", asked=True)).made
 
 
 async def test_two_looks_at_once_file_one(client, db):

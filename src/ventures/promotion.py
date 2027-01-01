@@ -248,7 +248,7 @@ def problems_in(words: Words, material: Material) -> list[str]:
         wrong.append(f"write {LINK_MARK} exactly once in the text")
     if way.subject and not words.subject:
         wrong.append("the email has no subject")
-    if len(text) > way.limit:
+    if len(text.replace(LINK_MARK, _address(material.project) or "")) > way.limit:
         wrong.append(f"too long: at most {way.limit} characters")
     if len(words.subject) > 100:
         wrong.append("the subject is too long: at most 100 characters")
@@ -365,6 +365,9 @@ async def look(model, key: str | None = None, save: bool = True, asked: bool = F
             async with session_factory() as db:
                 # Until the filing commits: another run that wrote one meanwhile is seen here
                 await db.execute(select(func.pg_advisory_xact_lock(FILING_LOCK)))
+                if not asked and await approvals.is_paused(db):
+                    result.stopped = "APEX was paused"
+                    break
                 fresh = await db.get(Project, project.id)
                 if fresh is None or fresh.deleted_at is not None or fresh.stage != ProjectStage.live.value:
                     result.none[name] = "it isn't live any more"
