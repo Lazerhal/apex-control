@@ -32,7 +32,7 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/decisions /api/findings
 /api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts /api/reports
 /api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
-/api/ventures /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
+/api/ventures /api/ventures/shop /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
 
@@ -108,6 +108,18 @@ async def made_up(client, db) -> dict[str, str]:
                 role="cmo", kind=kind, where="A made-up place", subject=subject, text=said,
                 why="It is live.", sources=[drafts.Source(label="Its own description", text="Sells made-up things")]),
                 await session.get(Project, uuid.UUID(first["id"])))
+    from src.ventures import shop
+    res = await client.put("/api/ventures/shop/facts", json={
+        "name": "Example Machine Works", "work": "Made-up brackets", "area": "Exampleville",
+        "signature": "Example Owner"})
+    assert res.status_code == 200, res.text
+    asked = shop.Ask(kind="reply", theirs="Hi, could you make one made-up bracket?")
+    async with AsyncSessionLocal() as session:
+        await drafts.file(session, drafts.Draft(
+            role="cro", kind="reply", where="To them. You send it yourself: APEX has no address of theirs",
+            text="Hi,\n\nThanks for your message. The price is [fill in: the price].\n\nExample Owner",
+            why="You asked for a reply to their message.",
+            sources=[drafts.Source(label="What they wrote", text=asked.theirs)], details={"ask": asked.model_dump()}))
     from src.daily_findings import run
     await run(NoModel(), None)  # Oracle's list of the day
     for minutes in range(0, 180, 10):

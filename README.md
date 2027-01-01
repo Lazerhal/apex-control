@@ -680,6 +680,7 @@ reject - Reject a request: /reject A-n, optionally with a reason
 confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
 promote - Move an action type up a level after a clean record: /promote type
 ventures - Drafts for your OK: /ventures, or /ventures A-n for one to copy
+lead - Draft a message for the machine shop: /lead reply their message; /lead shows the other ways
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
@@ -900,6 +901,7 @@ copy.
 | CFO | Ledger | costs a month, income of the last 30 days, what renews within 14 days | |
 | COO | Sentinel and Forge | failing checks, machine alerts, jobs that went wrong, Forge requests that failed or wait for your review | |
 | CMO | the local model, Scout | how the last look for promotion went | how a live project could be promoted |
+| CRO | the local model | which of the machine shop's facts aren't written down yet | messages to the shop's leads and customers, when you ask |
 
 Each role also shows the approval requests that belong with it (`oracle` and `idea` with the CEO, `ledger`
 and `money` with the CFO, and so on). They are decided on the Approvals page as always.
@@ -939,6 +941,45 @@ link is the project's own. It is asked once more when that fails, and then there
 stop the usual slips, not every wrong word (a made-up name that opens a sentence gets through), so read a draft before you approve it. Where it says "a forum
 or group", finding one that allows such posts is yours.
 
+### The machine shop's messages (CRO)
+
+The CRO drafts one message at a time, to one person or business you name, and only when you ask: a reply to
+a message you paste, a follow-up on a draft you approved (or on a message you paste), or a first message to
+a business. It reads no mailbox, looks up nobody and has no list. There is no quote list and no reminder.
+
+1. **Write the shop's facts down once**, under "The machine shop" on the Ventures page: its name, what it makes,
+   its machines, its area, what else a draft may say, and how you sign. They are kept in a file on this PC,
+   `~/.local/state/apex/shop.json` (`VENTURES_SHOP_FILE`), that only your user can read. They are in no database, so
+   the nightly backup doesn't have them.
+2. **Ask for a draft** there, or in Telegram:
+
+   ```
+   /lead reply <their message>
+   /lead reply say <your words, in one line>
+   <their message on the next lines>
+   /lead followup A-12 <your words, if any>
+   /lead new <business>: <your words>
+   ```
+
+3. It comes as a request of type `outreach.reply`, `outreach.followup` or `outreach.intro`. Read it on the page or
+   with `/ventures A-n`, change what you like, approve it, copy it and send it yourself.
+
+**Where a promise may come from.** A price, a date, a tolerance, another number, a process or material the shop
+works with and a yes to the job are taken only from the facts and from your own words (`src/ventures/shop_words.py`).
+From the other side's message they may only be repeated as theirs ("you asked for 40 by March 3"). The model writes
+`[fill in: ...]` where it lacks something. Code checks each sentence, has the model try once more, and puts
+what still rests on nothing between `[check: ...]`. The page counts these places. The checks go by words, so they
+can miss a wrong sentence and mark a right one: read the whole draft before you approve it.
+
+**Who gets to see it.** Only the `local` model on this PC gets these words, never Grok, Nemotron or Claude. The
+role is `private`: the request's title and description, Austin's notice, `/api/approvals`, events and logs say only
+that a draft is there. The words themselves, with what you pasted, are in the request in APEX's database, and the API
+gives them to you alone (your dashboard login, or Austin with your key). Telegram is the one way out of this PC: what
+you send with `/lead`, and a draft you open with `/ventures A-n`, pass through its servers. On the page they don't.
+
+A draft is written in the background, five at once at most. While the GPU is held (`/gpu`) none is: Austin says so, and
+what you typed can be put back in the form. One that is being written when `apex-api` restarts is lost: ask again.
+
 ### Adding a role, or a kind of draft
 
 1. Write `src/ventures/<id>.py` with a `Role` (`src/ventures/base.py` says what each field is): `kinds` are the
@@ -948,7 +989,8 @@ or group", finding one that allows such posts is yours.
 2. Name it in `ROLES` in `src/ventures/roles.py`. The page, Telegram and the API take it from there.
 3. File drafts with `drafts.file(db, Draft(role=..., kind=..., where=..., text=..., why=..., sources=[...]),
    project)`. What only the role needs (which lead, which list) goes in `details`. It is stored in the
-   approval request, which anyone signed in to the dashboard can read.
+   approval request, which anyone signed in to the dashboard can read, unless the role is `private`: then only
+   you get its drafts, and its requests say nothing of what is in them.
 
 A part that is to act on an approved draft takes requests with `status = 'approved'`, a level other than L1 and
 no `outcome`, sends exactly `drafts.of(req).text`, and reports the outcome (`approvals.record_outcome`). A

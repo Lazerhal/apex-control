@@ -16,7 +16,7 @@ from telegram.ext import (
     ContextTypes, filters
 )
 from src import approval_rules, log_safety
-from src.telegram_bot import intake, plain, sending, ventures
+from src.telegram_bot import intake, lead, plain, sending, ventures
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 from src.grok_rules import MAX_DECIDED, LessonRefProblem, lesson_ids
@@ -89,6 +89,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/reject <A-n> [reason] — reject a request\n"
         "/confirm <A-n> <code> — finish approving an L3 request (within 60 seconds)\n"
         "/ventures — drafts of posts and emails for your OK; /ventures <A-n> gives you one to copy\n"
+        "/lead reply <their message> — draft a message for the machine shop; /lead shows the other ways\n"
         "/promote <type> — move an action type up a level after a clean record\n"
         "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
         "/resume — go on after /pause\n"
@@ -1111,13 +1112,16 @@ async def cmd_ventures(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     words = (message.text or "").split(None, 3)  # the new words keep their line breaks
     replies = [ventures.USAGE]
+    as_hunter = bool(settings.apex_owner_bot_key)  # without that key the private ones stay out
     try:
         ref = approval_ref(words[1]) if len(words) > 1 else None
         part = {"edit": "text", "subject": "subject"}.get(words[2].lower()) if len(words) == 4 else None
         if len(words) == 1:
-            replies = [ventures.listed(await api_json("GET", "/api/ventures/drafts", "fetch the drafts"))]
+            replies = [ventures.listed(await api_json("GET", "/api/ventures/drafts", "fetch the drafts",
+                                                      owner=as_hunter))]
         elif ref and len(words) == 2:
-            replies = [*ventures.one(await api_json("GET", f"/api/ventures/drafts/{ref}", "fetch the draft"))]
+            replies = [*ventures.one(await api_json("GET", f"/api/ventures/drafts/{ref}", "fetch the draft",
+                                                    owner=as_hunter))]
         elif ref and part and is_edit(update):
             replies = [NOT_DECIDED_ON_EDIT]
         elif ref and part:
@@ -1130,6 +1134,24 @@ async def cmd_ventures(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for reply in replies:
         for piece in split_message(reply):
             await message.reply_text(piece, disable_web_page_preview=True)
+
+
+@owner_only
+async def cmd_lead(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A message for the machine shop, drafted by the local model (src/ventures/shop.py)."""
+    message = update.effective_message
+    try:
+        if is_edit(update):
+            reply = NOT_DECIDED_ON_EDIT
+        elif isinstance(ask := lead.parse(message.text or ""), str):
+            reply = ask
+        else:
+            await api_json("POST", "/api/ventures/shop/drafts", "start the draft", owner=True, json=ask,
+                           check_first=" Look at /ventures in a few minutes before you send it again.")
+            reply = lead.started(ask)
+    except ApiProblem as e:
+        reply = str(e)
+    await message.reply_text(reply, disable_web_page_preview=True)
 
 
 @owner_only
@@ -4103,6 +4125,7 @@ COMMANDS = {
     "reject": (cmd_reject, True),
     "confirm": (cmd_confirm, True),
     "ventures": (cmd_ventures, True),
+    "lead": (cmd_lead, True),
     "promote": (cmd_promote, True),
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),

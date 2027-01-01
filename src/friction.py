@@ -38,6 +38,7 @@ from src.findings_ingest.store import ref_of
 from src.machine.alerts import RULES
 from src.scheduler.jobs import JOBS
 from src.scribe.handoff import one_line
+from src.ventures.drafts import PRIVATE_TYPES
 
 KINDS = ("pain", "bug", "annoyance", "adoption")
 STATUSES = ("open", "fixed", "ignored")
@@ -340,7 +341,7 @@ async def _approval_items(db, marks, projects: dict, since) -> list[Item]:
             "approval", key, "annoyance",
             title=f"APEX keeps asking for {kind}, and you turn it down or correct it",
             project=projects.get(project_id) or projects.get(APEX_KEY),
-            detail=one_line(f"A-{number}: {title}" + (f" (you said: {note})" if note else ""),
+            detail=one_line(f"A-{number}: {title}" + (f" (you said: {note})" if note and kind not in PRIVATE_TYPES else ""),
                             DETAIL_CHARS),
             status=status, came_back=back, **_counted(span)))
     return items

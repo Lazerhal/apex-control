@@ -34,6 +34,9 @@ class Role:
     view: Callable[[AsyncSession], Awaitable[list[Line]]] | None = None
     # What happens once Hunter approves one of its drafts, in words he reads before he does
     after: str = READY_TO_COPY
+    # Its drafts are about people outside. Then the words are for Hunter alone: the request's title and
+    # description don't have them, and only he gets them from the API (drafts.for_everyone)
+    private: bool = False
 
     def takes(self, kind: str) -> bool:
         """Whether a request of this type is shown under the role."""
