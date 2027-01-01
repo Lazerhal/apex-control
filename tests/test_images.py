@@ -544,15 +544,41 @@ async def test_a_stop_waits_for_a_write_that_has_begun(maker, monkeypatch):
 
 async def test_one_that_fails_does_not_keep_the_rest(maker, comfyui):
     comfyui.fail = {"status_str": "error", "messages": [["execution_error", {
-        "node_type": "VAEDecode", "exception_type": "torch.OutOfMemoryError"}]]}
+        "node_type": "VAEDecode", "exception_type": "RuntimeError"}]]}
     async def later():
         if len(comfyui.graphs) == 2:
             comfyui.fail = None
     comfyui.during = later
     first, second = await ask(maker, count=2)
     await done(maker)
-    assert now(maker, first).error == "The graphics card ran out of memory"
+    assert now(maker, first).error == "ComfyUI failed in VAEDecode (RuntimeError)"
     assert now(maker, second).status == "made"
+
+
+@pytest.mark.parametrize("times, status", [(1, "made"), (3, "failed")])
+async def test_one_that_runs_out_of_memory_is_made_again_three_times_at_most(maker, comfyui, times, status):
+    async def full():
+        comfyui.fail = {"status_str": "error", "messages": [["execution_error", {
+            "node_type": "VAEDecode", "exception_type": "torch.OutOfMemoryError"}]]} \
+            if len(comfyui.graphs) <= times else None
+    comfyui.during = full
+    picture, = await ask(maker)
+    await done(maker)
+    # Not at once: what took the memory gets until the images job looks again
+    assert now(maker, picture).status == "waiting" and len(comfyui.graphs) == 1
+    assert maker.why_waiting() == "the graphics card ran out of memory. APEX tries again"
+    for _ in range(3):
+        maker.kick()
+        await done(maker)
+    assert now(maker, picture).status == status and len(comfyui.graphs) == min(times + 1, 3)
+    assert now(maker, picture).error == (None if status == "made" else "The graphics card ran out of memory")
+
+
+async def test_the_chat_model_stays_while_another_program_has_the_memory(maker, card, comfyui):
+    card.other, card.ollama = int(9e9), {"qwen3:8b": int(5e9)}
+    await ask(maker)
+    await asyncio.sleep(0.1)
+    assert card.unloaded == [] and comfyui.calls == [] and "in the GPU's queue" in maker.why_waiting()
 
 
 async def test_one_that_takes_too_long_is_stopped(maker, comfyui):
@@ -646,6 +672,40 @@ async def test_deleting_the_one_being_made_stops_it_and_leaves_nothing(maker, co
     await done(maker)
     assert {f.name.split(".")[0].removesuffix("-small") for f in maker.store.folder.iterdir()} == {
         uuid.UUID(kept.id).hex}
+
+
+@pytest.mark.parametrize("full", ["little room", "no writing"])
+async def test_a_full_disk_leaves_the_chat_model_on_the_card(maker, comfyui, card, monkeypatch, full):
+    picture, = await ask(maker)
+    def refuse(*args): raise OSError(28, "No space left on device")
+    with monkeypatch.context() as patch:
+        if full == "little room":
+            patch.setattr(images.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(10**9, 10**9, 10**8))
+        else:
+            patch.setattr(maker.store, "_write", refuse)
+        for _ in range(2):  # every minute
+            await done(maker)
+            assert card.unloaded == [] and comfyui.calls == [] and now(maker, picture).status == "waiting"
+            assert maker.why_waiting() == "images can't be stored on the PC (No space left on device)"
+            maker.kick()
+        await done(maker)
+    maker.kick()
+    await done(maker)
+    assert now(maker, picture).status == "made"
+    assert sorted(f.suffix for f in maker.store.folder.iterdir()) == [".json", ".png", ".png"]
+
+
+async def test_a_request_that_can_not_be_stored_is_refused_whole(maker, monkeypatch):
+    replace, calls = os.replace, []
+    def full(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        replace(*args)
+    monkeypatch.setattr(images.os, "replace", full)
+    with pytest.raises(images.ImageProblem, match="No space left on device"):
+        await ask(maker, count=3)
+    assert len(calls) == 2 and list(maker.store.folder.iterdir()) == []
 
 
 async def test_a_full_disk_is_said(maker, comfyui, monkeypatch):

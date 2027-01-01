@@ -27,10 +27,12 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
 import random
+import shutil
 import sys
 import time
 import uuid
@@ -65,6 +67,7 @@ STATUSES = (WAITING, MAKING, MADE, FAILED)
 WATCH_SECONDS = 3       # between two looks at whether an image may go on
 MOST_IN_A_TURN = 8      # images before the other batch work gets a turn
 MOST_TRIES = 3          # of an image that APEX stopped in the middle of, before it counts as failed
+DISK_ROOM = 500 * 10**6  # free on the disk before a turn starts. An image takes a few MB
 CLEAR_SECONDS = 30      # for the card's memory to come free, before and after a turn
 STOP_SECONDS = 12       # how long the API's own stop waits for a turn to end
 OFF = "Making images is off. How to set it up is in the README, Image generation"
@@ -122,9 +125,23 @@ class Store:
         """Whole or not at all, and for Hunter's user only."""
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         part = path.with_suffix(f"{path.suffix}.part")
-        with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
-            file.write(data)
-        os.replace(part, path)
+        try:
+            with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
+                file.write(data)
+            os.replace(part, path)
+        except OSError:  # a full disk: what there is of it would take the room of something else
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+            raise
+
+    def check_room(self) -> None:
+        """Raises OSError when an image could not be kept: too little room, or nothing can be written."""
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if shutil.disk_usage(self.folder).free < DISK_ROOM:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        check = self.folder / "room.check"
+        self._write(check, b"\0" * 4096)
+        check.unlink(missing_ok=True)
 
     def save(self, picture: Picture) -> None:
         self._write(self._path(picture.id, ".json"),
@@ -256,8 +273,14 @@ class Maker:
                                 created_at=(now + timedelta(microseconds=n)).isoformat(timespec="microseconds"),
                                 seed=(seed + n) % (MAX_SEED + 1), requested_by=requested_by[:100],
                                 project_id=project_id) for n in range(count)]
-            for picture in pictures:
-                await _whole(self.store.save, picture)
+            try:
+                for picture in pictures:
+                    await _whole(self.store.save, picture)
+            except OSError as e:
+                for picture in pictures:  # all of them or none
+                    with contextlib.suppress(OSError):
+                        await _whole(self.store.delete, picture.id)
+                raise ImageProblem(f"This can't be stored on the PC ({e.strerror})") from None
         self.kick()
         return pictures
 
@@ -335,6 +358,10 @@ class Maker:
             # Nothing else of APEX runs on the card now: whatever keeps it busy is someone else's
             if busy := await self._busy():
                 raise NotNow(busy)
+            try:  # before the chat model goes off the card: in vain, that would come back every minute
+                await _whole(self.store.check_room)
+            except OSError as e:
+                raise NotNow(f"images can't be stored on the PC ({e.strerror})") from None
             self.held_up, self._loaded = "ComfyUI is starting", False
             free = await self._make_room()
             try:
@@ -413,6 +440,10 @@ class Maker:
                 # ComfyUI went away, which may not be this image's doing: once more, in a new turn
                 await self._change(picture, status=WAITING)
                 return False
+            if isinstance(e, comfy.NoMemory) and picture.tries < MOST_TRIES:
+                # Another program may have taken it since the turn began: it gets a minute
+                await self._change(picture, status=WAITING)
+                raise NotNow("the graphics card ran out of memory. APEX tries again") from None
             await self._failed(picture, str(e))
             return False
         finally:

@@ -2180,6 +2180,8 @@ until `IMAGE_GENERATION=true`.
 - Nothing is made while you game, while any `/gpu` hold is on, while APEX is paused, or while another program
   keeps the card busy (20% or more). A game that starts stops the image going now within seconds, and that image
   is made again later. The page says what the queue waits for, and APEX looks again every minute.
+- An image that runs out of the card's memory, or whose ComfyUI goes away, is tried three times in all. With less
+  than 500 MB free on the disk nothing is made, and the chat model stays on the card.
 - The chat model is taken off the card first and ComfyUI ends after each turn, so the chat model loads again on the
   next question. That takes it its usual few seconds.
 

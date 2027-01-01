@@ -44,6 +44,10 @@ class NotRunning(ComfyError):
     """ComfyUI did not start, or went away."""
 
 
+class NoMemory(ComfyError):
+    """The card had too little memory left, as when another program took some meanwhile."""
+
+
 def small_size(width: int, height: int) -> tuple[int, int]:
     """About 400 pixels on the long side, in the same shape."""
     return round(width * 3 / 8), round(height * 3 / 8)
@@ -170,7 +174,7 @@ class Comfy:
             if entry:
                 status = entry.get("status") or {}
                 if status.get("status_str") != "success":
-                    raise ComfyError(_failure(status))
+                    raise _failure(status)
                 return {node: entry["outputs"][node]["images"][0] for node in (FULL, SMALL)}
             await asyncio.sleep(self.poll_seconds)
 
@@ -213,16 +217,16 @@ def _refusal(response: httpx.Response) -> str:
         return "no reason given"
 
 
-def _failure(status: dict) -> str:
+def _failure(status: dict) -> ComfyError:
     """Why work failed: the kind of error and where, never its text, which could hold the prompt."""
     for message in status.get("messages") or []:
         if isinstance(message, (list, tuple)) and len(message) == 2 and isinstance(message[1], dict):
             kind, about = message
             if kind == "execution_interrupted":
-                return "The image was stopped"
+                return ComfyError("The image was stopped")
             if kind == "execution_error":
                 error = _short(about.get("exception_type") or "error")
                 if "OutOfMemory" in error:
-                    return "The graphics card ran out of memory"
-                return f"ComfyUI failed in {_short(about.get('node_type') or 'a step')} ({error})"
-    return "ComfyUI failed without saying why"
+                    return NoMemory("The graphics card ran out of memory")
+                return ComfyError(f"ComfyUI failed in {_short(about.get('node_type') or 'a step')} ({error})")
+    return ComfyError("ComfyUI failed without saying why")
