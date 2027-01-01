@@ -348,7 +348,8 @@ async def test_an_approved_spec_comes_back_as_it_was(bot, client, ready, db):
 async def test_a_spec_in_the_backlog_is_not_drafted_over(client, ready):
     await move(client, ready, "backlog")
     view = (await client.get(f"/api/ideas/{ready['id']}/spec")).json()
-    assert view["closed"] and view["state"] == "ready" and view["now"]["number"] == 1
+    assert view["closed"] and view["now"]["number"] == 1
+    assert view["state"] == "approved" and view["approved_at"]  # as it was
     res = await client.post(f"/api/ideas/{ready['id']}/build")
     assert res.status_code == 409 and "resume picks it up again" in res.json()["detail"]
     res = await client.post(f"/api/ideas/{ready['id']}/spec/redraft", json={"comment": "x"})
@@ -507,6 +508,12 @@ async def test_another_task_first(bot, client, on_github, db):
     assert "QUT has no open task. Add one with /task QUT" in await start(client, on_github, 409)
 
 
+async def test_a_task_too_long_to_read_is_not_asked_about(client, on_github, db):
+    await db.execute("update tasks set description = repeat('x', 20000) where apex_task_id = 'T-001'")
+    assert "The description of T-001 is too long" in await start(client, on_github, 409)
+    await start(client, on_github, task="T-002")
+
+
 async def test_it_needs_a_project_on_github(client, ready, db):
     assert "isn't a project yet" in await start(client, ready, 409)
     await make(client, ready)
@@ -566,6 +573,14 @@ async def test_it_always_waits_for_his_ok_and_a_suggestion_is_not_filed(bot, cli
     await db.execute("update action_levels set level = 'L2' where type = 'forge.code_change'")
     assert f"/promote {first_build.KIND} moves" in await start(client, on_github, 409)
     assert await db.fetchval("select status from approval_requests where number = $1", int(key[2:])) == "pending"
+
+
+@pytest.mark.parametrize("record", ["forge.code_change", first_build.KIND])
+async def test_what_the_refusal_says_brings_it_back(client, on_github, db, record):
+    await db.execute("insert into action_levels (type, level, clean_runs) values ($1, 'L1', 0)", record)
+    assert f"/promote {record} moves" in await start(client, on_github, 409)
+    assert (await client.post(f"/api/approvals/levels/{record}/promote")).status_code == 200
+    await start(client, on_github)
 
 
 async def test_it_does_not_count_for_what_forge_may_do_alone(client, on_github, db, told):

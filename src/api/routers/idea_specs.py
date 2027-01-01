@@ -55,7 +55,8 @@ async def _view(db: AsyncSession, idea: Idea) -> IdeaSpec:
     # One in the backlog without a spec can still get one: asking for it takes the idea out of there
     closed = idea.status in idea_build.NO_NEW_SPEC - idea_spec.WITH_SPEC or (
         idea.status == idea_aside.BACKLOG and now is not None)
-    given = idea_spec.approval(idea)
+    # One that is only there to read still says that he approved it
+    given = idea_spec.stands(idea) if closed else idea_spec.approval(idea)
     req = None if closed else await idea_build.open_request(db, idea.id)
     if req and idea_build.gone(idea, req.proposed_action or {}):
         req = None  # left over: no draft would come of it

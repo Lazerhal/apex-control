@@ -33,6 +33,7 @@ GAVE_UP = ("failed", "rejected", "cancelled")
 # Stages in which nothing is built
 OVER = (ProjectStage.paused.value, ProjectStage.parked.value, ProjectStage.retired.value)
 OTHERS_SHOWN = 5
+MAX_CHARS = 20_000  # of a request's text, here as for one that comes in through the API
 
 _TEXT = """\
 Build {task} of {name}: {title}
@@ -114,7 +115,11 @@ async def make_plan(db: AsyncSession, idea: Idea, task_id: str | None = None, lo
     if task is None:
         raise BuildRefused(409, f"{project.key} has no open task {task_id.upper()}. Open: "
                                 + ", ".join(one.apex_task_id for one in tasks[:20]))
-    return Plan(idea.id, project, task, [one for one in tasks if one is not task])
+    plan = Plan(idea.id, project, task, [one for one in tasks if one is not task])
+    if len(plan.describe()) > MAX_CHARS:  # not cut: he reads every word that Forge is told
+        raise BuildRefused(409, f"The description of {task.apex_task_id} is too long to ask about. Make it "
+                                f"shorter, or start with another task: /build {name} start <task>")
+    return plan
 
 
 def still_fits(action: dict, project: Project, task: Task | None) -> bool:
@@ -192,11 +197,11 @@ async def _queue(db: AsyncSession, request_id: uuid.UUID) -> str:
         return "refused"
     cr = await forge_requests.add(db, plan.project, plan.text, "claude", req.requested_by)
     await db.flush()
+    await db.refresh(cr)  # before the commit: Forge can take it right after, and it was created as queued
     req.proposed_action = {**action, "change_request": cr.key}
     key, task = cr.key, plan.task.apex_task_id
     # Commits both together. Not counted: that a build was queued says nothing about the change itself
     await approvals.record_outcome(db, req, "ok", ACTOR, counts=False)
-    await db.refresh(cr)
     await forge_requests.created(cr)
     await idea_build._tell(f"{name}: Forge has it as {key} ({task}). I tell you when its pull request is there.")
     return f"queued as {key}"
