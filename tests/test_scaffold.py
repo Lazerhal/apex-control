@@ -274,7 +274,8 @@ def files_raw(template):
     ({"c.yml": b"password: hunter-secret-42"}, "c.yml holds"), ({"c": b"DB_PASSWORD=blue-horse-42"}, "c holds"),
     ({"k.txt": b"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n" * 3}, "k.txt holds"),
     ({"c.yml": b"db:\n  password: MyPassword!23  # shop\n"}, "c.yml holds"), ({"c": b"DB_PASS=Blue#horse"}, "c holds"),
-    ({"c": b"DB_PASSWORD=Hunter2024"}, "c holds"), ({"c.yml": b"password: xK9vQ2mL  # shop"}, "c.yml holds"),
+    ({"c": b"DB_PASSWORD=Hunter2024"}, "c holds"), ({"c": b'{\n "db_pass": "Hunter2024",\n}'}, "c holds"),
+    ({"s.py": b"PASS = 'Blue#horse'"}, "s.py holds"), ({"c.yml": b"password: xK9vQ2mL  # shop"}, "c.yml holds"),
     ({"s": b"x://shop:password@db.example.net/a"}, "s holds"),
     ({"s.py": b"db_password: 'password!'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword!23'"}, "s.py holds"),
     ({"s.py": b"password = 'SuperSecretPassword'"}, "s.py holds"), ({"s.json": b'{"db_password": "MyStrongPassword"}'}, "s.json holds"), ({"README.md": b"password = 'MyPassword2024'"}, "README.md holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
@@ -287,6 +288,7 @@ def test_files_that_may_not_be_there(template, why):
     harmless += b"DATABASE_URL=postgresql://user:password@localhost:5432/db\n" + b"0a" * 32 + b"\n" + b"1b" * 32 + b"\n"
     harmless += b"2c" * 32 + b"\npassword = get_secret2('x')\npassword: config.db2.password\n"
     harmless += b"password: ${DB_PASSWORD}\npassword = a or b!\ncompass: north!east\nbypass = x != yyyyyyyy\n"
+    harmless += b"pass: 'Step 2 is done!'\nbypass = 'Hunter2024'\ndb_pass = '$DB_Pass1'\n"
     harmless += b"Password: Argon2id\npassword: varchar255\nPassword: OAuth2 Login\n"
     harmless += b"password: 'newPassword'\npassword = 'password'\npassword_key = 'my_password'\n"
     harmless += b"password: 'Current value'\npassword_label = 'new-password'\nPASSWORD_URL = '/new/password?a=b'\n"

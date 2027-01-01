@@ -377,14 +377,14 @@ _PROMPT = re.compile(r"\b(?:passwords?|enter|type|choose|use|your|must|least|cha
                      r"|incorrect|required|missing|too|the|an?|is|are|not|no|to|for|of|or|and)\b", re.IGNORECASE)
 
 
-# password: My!Pass23 without quotes, alone on its line as in YAML and env files. Only with a sign, or with
-# capitals, small letters and digits, which make it no name or number; SECRETS has most others
+# password: My!Pass23 alone on its line as in YAML and env files, or "db_pass": "My!Pass23". Only with a
+# sign, or with capitals, small letters and digits, which make it no name or number; SECRETS has most others
 _BARE = re.compile(
-    r"^[ \t]*(?:-[ \t]+|export[ \t]+)?"
-    r"(?:[\w.-]{0,60}(?:passw(?:or)?d|passphrase|pwd)|(?:[\w.-]{0,60}[_.-])?pass)[ \t]*[:=][ \t]*"
+    r"^[ \t]*(?:-[ \t]+|export[ \t]+)?[\"']?"
+    r"(?:[\w.-]{0,60}(?:passw(?:or)?d|passphrase|pwd)|(?:[\w.-]{0,60}[_.-])?pass)[\"']?[ \t]*[:=][ \t]*[\"']?"
     r"(?![$/])(?=[^\s!@#%^*~+$]*[!@#%^*~+$]"
-    r"|(?!argon2|base64|pbkdf2|bcrypt|sha\d)(?-i:(?=\S*[a-z])(?=\S*[A-Z])(?=\S*\d)[\w-]+(?:\s|$)))"
-    r"(?!\S*://)[^\s()\[\]{}<>,;\"'`]{8,200}[ \t]*(?:#.*)?$",
+    r"|(?!argon2|base64|pbkdf2|bcrypt|sha\d)(?-i:(?=\S*[a-z])(?=\S*[A-Z])(?=\S*\d)[\w-]+(?:[\s\"']|$)))"
+    r"(?!\S*://)[^\s()\[\]{}<>,;\"'`]{8,200}[\"']?,?[ \t]*(?:#.*)?$",
     re.IGNORECASE | re.MULTILINE)
 
 
