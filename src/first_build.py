@@ -117,6 +117,12 @@ async def make_plan(db: AsyncSession, idea: Idea, task_id: str | None = None, lo
     return Plan(idea.id, project, task, [one for one in tasks if one is not task])
 
 
+def still_fits(action: dict, project: Project, task: Task | None) -> bool:
+    """Whether a request's task is open and still says what Hunter read: if not, approving it does nothing."""
+    return task is not None and task.status not in TASK_DONE and Plan(
+        uuid.UUID(str(action["idea_id"])), project, task, []).action == action
+
+
 async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest | None:
     """The idea's request that waits for Hunter, or is approved and not queued yet."""
     return (await db.execute(

@@ -193,6 +193,46 @@ async def set_gap(one):
         row, SPEC.replace("## Open questions\n- None yet\n", "## Open questions\n"), idea_spec.MODEL))
 
 
+async def test_a_repo_request_from_an_older_spec_is_not_his_next_step(bot, client, ready, db, told):
+    """Approving it could only fail, so /build names the step that works."""
+    spec, name = f"/api/ideas/{ready['id']}/spec", ref(ready["id"])
+    async def asks():
+        return (await client.post(f"/api/ideas/{ready['id']}/repo", json={})).json()["key"]
+    async def status(key):
+        return (await client.get(f"/api/approvals/{key}")).json()["status"]
+    key = await asks()
+    await client.post(f"{spec}/approve", json={"version": 1})  # the same version again: it still stands
+    assert (await gate(client, ready))["request"] == key and await status(key) == "pending"
+    # He changes the spec and approves that: the request from before ends with it
+    await client.put(spec, json={"text": SPEC.replace("quotes", "the quotes"), "base": 1})
+    assert await status(key) == "cancelled"
+    await client.post(f"{spec}/approve", json={"version": 2})
+    now = await gate(client, ready)
+    assert (now["stage"], now["request"]) == ("repo", None) and now["next"].startswith(f"/build {name} repo shows")
+    # A version that came another way, with the request still there
+    key = await asks()
+    await set_spec(db, client, ready, SPEC.replace("quotes", "all quotes"))
+    now = await gate(client, ready)
+    assert (now["stage"], now["request"]) == ("repo", None) and await status(key) == "pending"
+    reply = await send(bot, "/build")
+    assert key not in reply and f"/build {name} repo shows" in reply
+    # Approved just before the change, its job ends it and says so
+    await db.execute("update approval_requests set status = 'approved' where number = $1", int(key[2:]))
+    await client.put(spec, json={"text": SPEC, "base": 3})
+    assert await status(key) == "approved"
+    await scaffold.run_job(sessions())
+    assert told[-1].startswith(f"{key}: ") and await db.fetchval("select count(*) from projects where key = 'QUT'") == 0
+
+
+@pytest.mark.parametrize("what", ["title = 'Another thing'", "status = 'done'"])
+async def test_a_first_build_whose_task_changed_is_not_his_next_step(client, on_github, db, what):
+    key = await start(client, on_github)
+    assert (await gate(client, on_github))["request"] == key
+    await db.execute(f"update tasks set {what} where apex_task_id = 'T-001'")
+    now = await gate(client, on_github)
+    assert (now["request"], now["can"]) == (None, ["start"]) and "start shows what Forge" in now["next"]
+
+
 async def test_a_parked_or_deleted_project(client, on_github, db):
     await db.execute("update projects set stage = 'parked'")
     assert (await gate(client, on_github))["now"] == "Its project QUT is parked."

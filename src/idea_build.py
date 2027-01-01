@@ -149,10 +149,15 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
 
 async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
     """Hunter changed or approved the spec himself: a draft he had asked for before that isn't wanted
-    any more. idea must be locked. Commits."""
+    any more, and a repo from another version can't be made any more. idea must be locked. Commits."""
+    from src.scaffold import KIND as SCAFFOLD  # scaffold imports this module
+    now = idea_spec.current(idea)
+    # An approved one is left to its job, which may be at it just now, and ends it with a message
+    other = (ApprovalRequest.type == SCAFFOLD) & ApprovalRequest.status.in_(tuple(rules.OPEN)) & (
+        ApprovalRequest.proposed_action["spec"].astext != str(now.number if now else None))
     await end_requests(db, idea, "Not needed any more: the spec was changed or approved since",
-                       ApprovalRequest.type == KIND,
-                       ApprovalRequest.proposed_action["base"].astext.is_not(None))
+                       ((ApprovalRequest.type == KIND)
+                        & ApprovalRequest.proposed_action["base"].astext.is_not(None)) | other)
 
 
 async def end_requests(db: AsyncSession, idea: Idea, note: str, *which) -> None:

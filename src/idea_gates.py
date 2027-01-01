@@ -16,7 +16,7 @@ an idea is from what those steps keep. It keeps nothing of its own, so what it s
 """
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from sqlalchemy import select
@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
 from src import first_build, idea_aside, idea_build, idea_intake, idea_spec, scaffold
-from src.db.models import ApprovalRequest, ChangeRequest, Idea, Project
+from src.db.models import ApprovalRequest, ChangeRequest, Idea, Project, Task
 from src.idea_build import BuildRefused, ref
 
 YOU, APEX = "you", "apex"
@@ -84,6 +84,7 @@ class Known:
     requests: dict[str, ApprovalRequest]  # by type: it waits for Hunter, or is approved and not done
     project: Project | None = None
     builds: tuple[ChangeRequest, ...] = ()  # of the project, oldest first
+    tasks: dict[str, Task] = field(default_factory=dict)  # of the project, if a first build is asked for
 
 
 def _asked(req: ApprovalRequest, stage: str, what: str, doing: str, **more) -> Standing:
@@ -126,7 +127,9 @@ def standing(idea: Idea, known: Known) -> Standing:
         return Standing("spec", YOU, f"Version {spec.number} of its spec " + (
             f"has nothing under {idea_spec.listed(empty)}." if empty else "waits for you to read it."),
             f"{build} shows it, to {'change' if empty else 'approve or change'}", can=aside)
-    if making := known.requests.get(scaffold.KIND):
+    making = known.requests.get(scaffold.KIND)
+    # From another version of the spec nothing would be made, even if he approves it
+    if making and (making.proposed_action or {}).get("spec") == spec.number:
         # Approved, it becomes a project within a minute: it can't be set aside any more
         return _asked(making, "repo", "make its repo and project", "Its repo and project are being made",
                       can=() if making.status == "approved" else aside)
@@ -171,7 +174,8 @@ def _as_project(known: Known, build: str) -> Standing:
             return _asked(req, "github", f"put {key} on GitHub", f"{key} is being put on GitHub")
         return Standing("github", YOU, f"It is {key} now, on this PC only. Forge builds from GitHub.",
                         f"{build} repo github asks to put it there, private")
-    if req := requests.get(first_build.KIND):
+    req = requests.get(first_build.KIND)
+    if req and first_build.still_fits(req.proposed_action, project, known.tasks.get(req.proposed_action.get("task"))):
         return _asked(req, "build", "have Forge build its first task", "Forge gets its first build within a minute")
     last = known.builds[-1] if known.builds else None
     return Standing("build", YOU, f"The first build, {last.key}, came to nothing ({last.status})." if last
@@ -180,7 +184,7 @@ def _as_project(known: Known, build: str) -> Standing:
 
 
 async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Known]:
-    """What the other steps keep about these ideas, in three queries however many there are."""
+    """What the other steps keep about these ideas, in four queries however many there are."""
     requests: dict[str, dict[str, ApprovalRequest]] = defaultdict(dict)
     for req in await db.scalars(
             select(ApprovalRequest)
@@ -191,15 +195,20 @@ async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Know
         # The newest of a type, as each step's own open_request() has it
         requests[str((req.proposed_action or {}).get("idea_id"))][req.type] = req
     ids = [idea.promoted_to_project_id for idea in ideas if idea.promoted_to_project_id]
-    projects, builds = {}, defaultdict(list)
+    projects, builds, tasks = {}, defaultdict(list), defaultdict(dict)
     if ids:
         projects = {project.id: project for project in await db.scalars(
             select(Project).where(Project.id.in_(ids), Project.deleted_at.is_(None)))}
         for cr in await db.scalars(select(ChangeRequest).where(ChangeRequest.project_id.in_(ids))
                                    .order_by(ChangeRequest.project_id, ChangeRequest.number)):
             builds[cr.project_id].append(cr)
+        for task in await db.scalars(select(Task).where(Task.project_id.in_(
+                [idea.promoted_to_project_id for idea in ideas
+                 if first_build.KIND in requests.get(str(idea.id), {}) and idea.promoted_to_project_id]))):
+            tasks[task.project_id][task.apex_task_id] = task
     return {idea.id: Known(requests.get(str(idea.id), {}), projects.get(idea.promoted_to_project_id),
-                           tuple(builds.get(idea.promoted_to_project_id, ()))) for idea in ideas}
+                           tuple(builds.get(idea.promoted_to_project_id, ())),
+                           tasks.get(idea.promoted_to_project_id, {})) for idea in ideas}
 
 
 async def standings(db: AsyncSession, ideas: list[Idea]) -> list[tuple[Idea, Standing]]:
