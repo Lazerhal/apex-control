@@ -383,6 +383,22 @@ async def test_a_redraft_that_waits_for_his_ok_ends_with_his_own_change(client, 
     assert res.json()["request"]["comment"] == "x"
 
 
+async def test_a_request_held_during_his_change_is_left_out_and_ends_with_the_next(client, idea, spec, db):
+    """E.g. by the sweep of confirmations past their window: his change doesn't wait for it."""
+    filed = (await client.post(path(idea, "/redraft"), json={"comment": "x"})).json()
+    async with db.transaction():
+        await db.execute("select 1 from approval_requests where status = 'pending' for update")
+        view = (await client.put(path(idea), json={"text": SMALLER, "base": 1})).json()
+        assert (view["now"]["number"], view["request"]) == (2, None)
+    status = "select status from approval_requests where number = $1"
+    number = int(filed["key"].split("-")[1])
+    assert await db.fetchval(status, number) == "pending"
+    assert (await client.get(path(idea))).json()["request"] is None
+    again = await client.post(path(idea, "/redraft"), json={"comment": "y"})
+    assert again.status_code == 201 and await db.fetchval(status, number) == "cancelled"
+    assert (await client.get(path(idea))).json()["request"]["comment"] == "y"
+
+
 @pytest.mark.parametrize("base, state", [(1, "you approved version 1 meanwhile"),
                                          (3, "version 1 of its spec came in meanwhile")])
 async def test_the_job_checks_the_version_itself_too(client, idea, spec, db, told, base, state):

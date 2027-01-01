@@ -145,7 +145,8 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
 async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
     """Hunter changed or approved the spec himself: a draft he had asked for before that isn't wanted
     any more. idea must be locked. Commits."""
-    # One that the job is just now ending is left to it: it holds the request and waits for the idea
+    # One that is held just now is left: the job that ends it waits for the idea. Should another hold
+    # it, the spec's view leaves it out (gone), and the next request or step of his ends it
     asked = (await db.execute(
         select(ApprovalRequest)
         .where(ApprovalRequest.type == KIND,
@@ -246,7 +247,7 @@ def storable(text: str) -> str:
     return "".join(c for c in text if c != "\x00" and not 0xD800 <= ord(c) <= 0xDFFF).strip()
 
 
-def _gone(idea: Idea | None, action: dict) -> str | None:
+def gone(idea: Idea | None, action: dict) -> str | None:
     """Why no spec is kept for the idea any more, or None if it still wants the one the request
     (its proposed_action) asks for."""
     if idea is None or idea.deleted_at is not None:
@@ -309,7 +310,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         idea_id = (req.proposed_action or {}).get("idea_id")
         idea = await _idea(db, idea_id)
         action = req.proposed_action or {}
-        if why := _gone(idea, action):
+        if why := gone(idea, action):
             await _end(db, req, "failed", f"{name}: no spec drafted, {why}.", counts=False)
             return why
         if await approvals.is_paused(db):
@@ -362,7 +363,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
                        f"tries ({problem}). {ask_again(idea_id, action)} asks again.", counts=False)
             return "gave up"
         idea = await _idea(db, idea_id, lock=True)
-        if why := _gone(idea, action):
+        if why := gone(idea, action):
             # Moved on while the model worked: the idea is left as it is
             await _end(db, req, "failed", f"{name}: no spec kept, {why}.", counts=False)
             return why

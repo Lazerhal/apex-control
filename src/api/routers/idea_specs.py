@@ -53,6 +53,8 @@ async def _view(db: AsyncSession, idea: Idea) -> IdeaSpec:
     now = _now(idea)
     given = idea_spec.approval(idea)
     req = None if closed else await idea_build.open_request(db, idea.id)
+    if req and idea_build.gone(idea, req.proposed_action or {}):
+        req = None  # left over: no draft would come of it
     return IdeaSpec(
         idea_ref=idea_build.ref(idea.id), idea_status=idea.status or "new",
         state="none" if now is None else "approved" if given else "ready", closed=closed,

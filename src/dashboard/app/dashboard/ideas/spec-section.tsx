@@ -1,5 +1,5 @@
 'use client';
-import { type CSSProperties, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ApiError, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/ideas';
@@ -41,6 +41,9 @@ type Draft = { text: string; base: number };
 
 // Edits that aren't saved yet, by idea: they outlive closing the idea, or opening another
 const unsaved = new Map<string, Draft>();
+// What makes the section that is on the page load again, by idea. A step that ends after its own
+// section was closed tells the one opened since
+const shown = new Map<string, () => void>();
 
 // One idea's build spec: read it, change it, approve it, or have it drafted (again). onStatus: called
 // with the idea's status after each load, so the list above shows the same. refresh: a number that
@@ -64,6 +67,11 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
   const [comment, setComment] = useState<string | null>(null);
   const [old, setOld] = useState<SpecVersionText | null>(null);
   const [looks, setLooks] = useState(0);
+  const look = useCallback(() => setLooks(n => n + 1), []);
+  useEffect(() => {
+    shown.set(ideaId, look);
+    return () => { if (shown.get(ideaId) === look) shown.delete(ideaId); };
+  }, [ideaId, look]);
   // A load that ends after a change must not bring the old spec back
   const changes = useRef(0);
 
@@ -95,9 +103,9 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
   const waiting = !!spec?.request;
   useEffect(() => {
     if (!waiting) return;
-    const timer = setInterval(() => setLooks(n => n + 1), WAITING_MS);
+    const timer = setInterval(look, WAITING_MS);
     return () => clearInterval(timer);
-  }, [waiting]);
+  }, [waiting, look]);
 
   // Runs one step and says why it failed; true when it worked
   const run = async (step: () => Promise<void>): Promise<boolean> => {
@@ -111,10 +119,11 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       console.error(e);
       setProblem(specError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));
       // Something changed since the last load: show it as it is now
-      if (e instanceof ApiError && e.status === 409) setLooks(n => n + 1);
+      if (e instanceof ApiError && e.status === 409) look();
       return false;
     } finally {
       setBusy(false);
+      if (shown.get(ideaId) !== look) shown.get(ideaId)?.();
     }
   };
 
@@ -129,7 +138,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
 
   const ask = (path: string, data: object) => run(async () => {
     setNotice(filedNote(await apiFetch(`/api/ideas/${ideaId}${path}`, { method: 'POST', body: JSON.stringify(data) })));
-    setLooks(n => n + 1);
+    look();
   });
 
   // The version his text comes after. Normally the one he started from; when a newer one came in
@@ -145,8 +154,9 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       return;
     }
     if (await change('', 'PUT', { text: draft.text.trim(), base: savesOver })) {
-      // Closed and opened again meanwhile, he may have typed on: that isn't saved yet, so it stays
-      if (unsaved.get(ideaId) === draft) unsaved.delete(ideaId);
+      // Closed and opened again meanwhile, he may have typed on: that isn't saved yet, so it stays.
+      // The section opened since loads again now, and closes its editor itself if he didn't
+      if (unsaved.get(ideaId) === draft && (shown.get(ideaId) ?? look) === look) unsaved.delete(ideaId);
       keepDraft(null);
     }
   };
