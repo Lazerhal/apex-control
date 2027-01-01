@@ -206,6 +206,8 @@ def test_points_of_a_section():
 def test_code_blocks_in_a_section():
     steps = "1. Install it\n   ```sh\n   # the server\n   - npm i\n   ```\n   and start it\n2. Try it"
     assert starter.points(steps) == ["Install it and start it", "Try it"]
+    assert starter.points("- TBD\n```\n1. Delete the database\n```") == []
+    assert starter.points("```\n1. Draw it\n2. Build it\n```") == ["Draw it", "Build it"]
     assert starter.points("Look:\n~~~~\n```\n# x\n~~~~\nThen decide.") == ["Look:", "Then decide."]
     assert starter.points("```\n1. one\n2. two\n```") == ["one", "two"]  # a model's habit: all of it in a block
     assert starter.points("- one\n```\n- two") == ["one", "two"]  # never closed
@@ -274,6 +276,8 @@ def files_raw(template):
     ({"c.yml": b"password: hunter-secret-42"}, "c.yml holds"), ({"c": b"DB_PASSWORD=blue-horse-42"}, "c holds"),
     ({"k.txt": b"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n" * 3}, "k.txt holds"),
     ({"c.yml": b"db:\n  password: MyPassword!23  # shop\n"}, "c.yml holds"), ({"c": b"DB_PASS=Blue#horse"}, "c holds"),
+    ({"c": b"DB_PASSWORD=Hunter2024"}, "c holds"), ({"c": b'{\n "db_pass": "Hunter2024",\n}'}, "c holds"),
+    ({"s.py": b"PASS = 'Blue#horse'"}, "s.py holds"), ({"c.yml": b"password: xK9vQ2mL  # shop"}, "c.yml holds"),
     ({"s": b"x://shop:password@db.example.net/a"}, "s holds"),
     ({"s.py": b"db_password: 'password!'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword!23'"}, "s.py holds"),
     ({"s.py": b"password = 'SuperSecretPassword'"}, "s.py holds"), ({"s.json": b'{"db_password": "MyStrongPassword"}'}, "s.json holds"), ({"README.md": b"password = 'MyPassword2024'"}, "README.md holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
@@ -286,6 +290,8 @@ def test_files_that_may_not_be_there(template, why):
     harmless += b"DATABASE_URL=postgresql://user:password@localhost:5432/db\n" + b"0a" * 32 + b"\n" + b"1b" * 32 + b"\n"
     harmless += b"2c" * 32 + b"\npassword = get_secret2('x')\npassword: config.db2.password\n"
     harmless += b"password: ${DB_PASSWORD}\npassword = a or b!\ncompass: north!east\nbypass = x != yyyyyyyy\n"
+    harmless += b"pass: 'Step 2 is done!'\nbypass = 'Hunter2024'\ndb_pass = '$DB_Pass1'\n"
+    harmless += b"Password: Argon2id\npassword: varchar255\nPassword: OAuth2 Login\n"
     harmless += b"password: 'newPassword'\npassword = 'password'\npassword_key = 'my_password'\n"
     harmless += b"password: 'Current value'\npassword_label = 'new-password'\nPASSWORD_URL = '/new/password?a=b'\n"
     harmless += b'DB_PASSWORD: "${DB_PASSWORD:?set it in infra/.env}"\n'
@@ -998,6 +1004,7 @@ async def test_a_closed_ideas_spec_can_still_be_read_in_telegram(bot, ready, db)
     assert "Quotes for the shop get **lost**" in reply
     assert reply.endswith(f"The idea is archived, so its spec is only there to read. /build {name} resume "
                           "goes on with it.")
+    assert "has no approved spec" in await send(bot, f"/build {name} repo")
     await db.execute("update ideas set structured_description = null")
     assert "it is archived" in await send(bot, f"/build {name}")
 

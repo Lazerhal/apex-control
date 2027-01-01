@@ -2236,8 +2236,8 @@ BUILD_USAGE = ("Usage:\n/build — where each idea stands, and what comes next\n
                "/build <ref> resume — pick it up again")
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
-ASIDE = ("backlog", "archived", "rejected", "killed")  # src/idea_aside.py
-CLOSED = ("promoted", *ASIDE)  # their spec is only there to read
+CLOSED = ("backlog", *intake.MOVED_ON)  # their spec is only there to read
+ASIDE = tuple(status for status in CLOSED if status != "promoted")  # src/idea_aside.py
 MOVES = ("backlog", "drop", "resume")  # src/idea_gates.py
 SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
 REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=", re.IGNORECASE)
