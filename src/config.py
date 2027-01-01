@@ -100,6 +100,10 @@ class Settings(BaseSettings):
     # How long one try may take: a slow try is stopped and the question asked again, within
     # scout_grok_timeout in all. At least the start wait too
     scout_grok_try_timeout: int = Field(90, ge=60, le=600)
+    # Scout's scans of the live projects (src/scout/scans.py): where their audience is, and what their
+    # competitors do, each again after this many days, at most one scan a day. false: only when asked
+    scout_scans: bool = True
+    scout_scan_days: int = Field(30, ge=7, le=365)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # Scribe's context packs (src/scribe/context_pack.py): each project's repo in one file for

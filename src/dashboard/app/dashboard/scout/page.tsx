@@ -21,6 +21,7 @@ import {
   researchError,
   seconds,
 } from '@/lib/scout';
+import { ScansSection } from './scans-section';
 
 // How often, and for how long, the list is checked for a report whose answer the browser lost
 const POLL_MS = 15_000;
@@ -413,6 +414,9 @@ export default function ScoutPage() {
         />
       </div>
 
+      <ScansSection project={project} />
+
+      <h2 style={{ fontSize: '16px', fontWeight: 600, margin: '0 0 12px' }}>Reports</h2>
       {loadError && shown.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
           {reports.length === 0 && project === 'all'

@@ -20,7 +20,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/ingestors/` — External service data collectors
 - `src/dashboard/` — Next.js frontend (panelised)
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
-- `src/scout/` — Scout: web research with sources
+- `src/scout/` — Scout: web research with sources, and scans of where the live projects' audience is and what their competitors do
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
@@ -114,6 +114,52 @@ folder, as the user the API runs as. It prints the answer, the sources and the t
 If it says Grok started with or called a tool it may not have, that is a tool name this version of
 Grok uses: the name is in the message, and it goes in `SEARCH_TOOLS` only if it is a search on
 xAI's side.
+
+### Growth and competitor scans
+
+    /scout growth DCL          # in Telegram: where the project's audience is
+    /scout competitors DCL     # what its competitors offer, ask, and changed since the last scan
+    .venv/bin/python -m src.scout.scans --about        # what would be said about each project; asks nobody
+    .venv/bin/python -m src.scout.scans growth DCL     # one scan now, saves nothing
+
+Two scans of a live project (`src/scout/scans.py`), built on the research above: the same search, the same page
+reader and the same models. They only read public pages. Scout signs up, lists, posts and writes nowhere.
+
+- **Growth:** directories, communities and newsletters the project's audience uses. Each with what a page says
+  of it, why it may fit (the model's reading, and marked so) and what the place itself says about promotion.
+- **Competitors:** up to six, with what they say they are, offer and ask. The next scan reads the same pages
+  again, and code compares them: other prices, a sentence that is gone, a competitor that wasn't named before.
+  One whose site can't be read keeps what it said, with its old date, for three scans.
+
+**Every claim is a quote.** The model only points at a sentence; code keeps it if it stands word for word on the
+page, near the name it is about, and stores the page and the day it was read. What can't be found again is
+dropped. A scan that found little says so (`result: thin` or `nothing`, and `notes` in words) and fills nothing in.
+
+**What leaves this PC** is the project's name and the sentences of its short description
+(`docs/project-overview.md`) that hold no number, no plan and nothing on how it is built: in the searches, and to
+Nemotron. `--about` shows that for each project, and each scan keeps what it said and searched for. The goal, the
+status note, costs, figures and code are never read for it. A local-only project (VLF, BAT) is scanned only when
+asked: its name isn't searched for, and only the model on this PC reads. A project that isn't live can't be
+scanned: what it is isn't public yet. Grok isn't used.
+
+**Few requests.** At most 10 searches, and 24 pages one after the other, with each site's `robots.txt` asked first
+(`src/scout/robots.py`, RFC 9309, its `Crawl-delay` too, and at least 2 seconds between two reads of a site). A
+site that refuses its `robots.txt`, or asks for more than 30 seconds between reads, is left alone; then what the
+search engine shows of the page is used, and the claim says so.
+
+**By itself** the `scout-scans` job looks at 4:40 and does at most one scan a day: each live project with a public
+Live URL (products, content sites and SaaS), each kind again after `SCOUT_SCAN_DAYS` (30). A failed one is tried
+again after 3 days. `SCOUT_SCANS=false` leaves only those that are asked for. `/pause` holds the job too.
+
+**Findings.** A place whose words on promotion were found and don't forbid it, a changed price, and a competitor
+that two sites name for the first time become findings (`Source: scout ...`, low, L1: suggestions). At most 2 new ones a
+scan, while fewer than 4 of Scout's wait for an answer (2 a project). A rejected one stays away.
+
+**Reading them** from another module: `GET /api/scout/scans` (the newest of each live project and kind, whole;
+`?project=KEY&kind=growth`), `GET /api/scout/scans/history`, or `latest()` and `history()` in Python. The fields
+are in `src/scout/scan_rules.py` (`Scan`). `POST /api/scout/scans` with `{"project", "kind"}` starts one and answers
+202 at once; 409 while another is going. Each scan is kept as an event (`scout.scan`), so there is no table of its
+own. The Scout page shows them all.
 
 ## Reuse registry and the Reuse page
 
@@ -686,7 +732,7 @@ shutdown - Shut the PC down: you approve, then confirm a code
 reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
 grok - Grok's repos and lessons: /grok, /grok add owner/name, /grok lessons, /grok ok L-n or L2-L9
-scout - Research a question: /scout question, or /scout private question
+scout - Research a question: /scout question; or scan a live project: /scout growth KEY, /scout competitors KEY
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
 inbox - The 10 newest emails
