@@ -18,7 +18,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import select, text
@@ -254,10 +254,24 @@ async def mcp(request: Request):
         return _error(wrong, request_id)
 
 
-@router.api_route("/mcp", methods=["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"],
-                  include_in_schema=False)
-async def nothing_else(request: Request):
-    """Only a session with a key learns that there is something here: there are no streams to GET and
-    no sessions to DELETE."""
-    _access(request)
-    raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST"})
+class _NothingElse:
+    """Every other way to ask, whatever the method. Left to FastAPI, it would answer that there is
+    something here. Only a session with a key learns that: there are no streams to GET and no sessions
+    to DELETE."""
+
+    def __init__(self, here: bool):
+        self.here = here
+
+    async def __call__(self, scope, receive, send):
+        if self.here:
+            _access(Request(scope, receive))
+            raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST"})
+        raise HTTPException(404, "Not Found")
+
+
+def add_to(app: FastAPI) -> None:
+    app.include_router(router)
+    # No methods: any. To the app itself, because one in a router is given GET
+    app.add_route("/api/connector/mcp", _NothingElse(here=True), methods=[], include_in_schema=False)
+    # With a slash at the end, FastAPI would send the caller on to the address without it
+    app.add_route("/api/connector/mcp/", _NothingElse(here=False), methods=[], include_in_schema=False)

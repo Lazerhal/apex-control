@@ -78,7 +78,7 @@ app.include_router(auth_router.router)
 # Claude Code's metrics: its own key (APEX_CLAUDE_OTEL_KEY), checked by the route itself
 app.include_router(claude_tokens.otel_router)
 # Claude sessions on this PC: its own two keys (APEX_CONNECTOR_*_KEY), checked by the route itself
-app.include_router(connector.router)
+connector.add_to(app)
 
 # Protected routes — require valid session token
 app.include_router(projects.router, dependencies=[Depends(get_current_user_or_bot)])

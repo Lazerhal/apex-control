@@ -964,7 +964,8 @@ until someone adds it there.
   or a task.
 - **This PC:** machine readings, modes, power and a project's internal address. In any text, a full path
   such as `/home/...` or `C:\...` shows as `[a path on this PC]`, and an address like `192.168.1.20` as
-  `[an address at home]`. How to run a project does come along, with the `~/repos`
+  `[an address at home]`. Where a folder's name has spaces in it, where it ends is a guess that rather
+  takes a few words too many. How to run a project does come along, with the `~/repos`
   folder and ports its document names: a session needs those to work on it.
 - The approval requests themselves (only how many wait), events and error texts of jobs.
 

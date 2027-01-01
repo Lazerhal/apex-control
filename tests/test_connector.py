@@ -230,7 +230,7 @@ async def test_bodies_that_make_no_sense(pc, body, code):
 
 async def test_other_ways_to_ask(pc):
     assert (await ask(pc, "resources/list")).json()["error"]["code"] == -32601
-    for method in ("GET", "DELETE"):
+    for method in ("GET", "HEAD", "DELETE", "OPTIONS", "TRACE", "MADEUP"):
         assert (await pc.request(method, URL, headers=bearer(READ_KEY))).status_code == 405
         assert (await pc.request(method, URL)).status_code == 401
     res = await pc.post(URL, headers={**bearer(READ_KEY), "Content-Type": "text/plain"}, content=b"{}")
@@ -240,6 +240,19 @@ async def test_other_ways_to_ask(pc):
     assert res.status_code == 413
     for name in (None, 3, ["list_projects"], "nothing"):
         assert (await ask(pc, "tools/call", {"name": name})).json()["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST", "DELETE", "OPTIONS", "TRACE", "MADEUP"])
+async def test_its_address_looks_like_any_other_that_isn_t_there(app, method):
+    """To whoever is not a session on this PC, with a slash at the end too."""
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url=HERE) as client:
+        for end in ("", "/"):
+            said = [await client.request(method, path + end, headers={"CF-Ray": "x", **bearer(READ_KEY)})
+                    for path in (URL, "/api/connector/nothing")]
+            assert said[0].status_code == said[1].status_code == 404
+            assert said[0].content == said[1].content and dict(said[0].headers) == dict(said[1].headers)
+        assert (await client.request(method, URL + "/", headers=bearer(READ_KEY))).status_code == 404
 
 
 async def test_every_tool_says_what_it_takes(pc):
@@ -451,7 +464,17 @@ async def test_notes_quoted_in_a_handoff_stay_inside(pc, client, apx, db):
     ("vscode://file/home/someone/a", ""), ("C:/Users/someone/tax.pdf", ""), ("C:\\Users\\Some someone\\tax.pdf", ""),
     ("/mnt/c/Users/Some someone/tax.pdf", ""), ("\\\\wsl$\\Ubuntu\\home\\someone\\x", ""),
     ("\\\\wsl.localhost\\Ubuntu\\home\\someone", ""), ("//wsl$/Ubuntu/home/someone", ""),
-    ("http://localhost:8001/x", None), ("a://b", None), ("ratio 1:2", None),
+    ("file:///C:/Users/someone/x", ""), ("vscode://file/C:/Users/someone/x", ""), ("/C:/Users/someone/x", ""),
+    ("[a](file:///C:/Users/someone/My%20Plan/x)", "[a]()"), ("file://wsl.localhost/Ubuntu/home/someone/x", ""),
+    ("C:\\Users\\x\\My someone folder\\sub dir\\a.txt", ""), ("C:\\x\\someone tax return 2026.pdf", ""),
+    ("D:\\Smith, someone\\secret plan\\x", ""), ("C:\\Users\\x\\The Someone Folder", ""),
+    ('"C:\\Users\\x\\the someone folder"', '""'), ("(C:\\the someone folder)", "()"),
+    ("`/home/x/the someone folder`", "``"), ("/mnt/c/Users/x/My Documents/The someone/a.txt", ""),
+    ("/home/x/the someone plan/a", ""), ("/home/x/the\\ someone\\ plan/a", ""),
+    ("/home/someone/app. Read docs/b", " Read docs/b"), ("/home/someone/a, see src/b.py", ", see src/b.py"),
+    ("/home/someone/run.sh for README.md", " for README.md"),
+    ("C:\\someone\\b and D:\\someone\\d", " and "),
+    ("http://localhost:8001/x", None), ("a://b", None), ("https://x.example/C:/y", None), ("ratio 1:2", None),
     ("~/repos/apex-control", None), ("https://example.com/home/page", None), ("/api/home/x", None),
     ("/homepage", None), ("src/home/x.py", None), ("http://x.example/mnt/c/y", None)])
 def test_paths_on_this_pc_are_hidden(path, left):
@@ -576,6 +599,23 @@ async def test_ideas_and_their_specs(pc, client, db):
     idea = await read(pc, "get_idea", idea=row["idea"].upper())
     assert len(idea["text"]) == 3_000 and idea["spec"] == "## Problem"
     assert "idea: " in await refused(pc, "get_idea", idea="%%%%%%")
+
+
+async def test_a_long_text_can_be_read_whole(pc, client, apx, db):
+    long = "word " * 700 + "the end"
+    await client.post(f"/api/projects/{apx}/tasks", json={"title": "x", "description": "first", "priority": "high"})
+    await client.post(f"/api/projects/{apx}/tasks", json={"title": "long", "priority": "low", "description": long})
+    await finding(db, apx, "bug-fix", "long", "sentry 1", long)
+    await client.post("/api/decisions", json={"project_id": apx, "title": "long", "decision_made": long,
+                                              "rationale": "y"})
+    await client.post("/api/ideas", json={"title": "long", "raw_description": long})
+    for tool, name, field, offset in (("list_tasks", "tasks", "description", 1), ("list_findings", "findings",
+                                      "suggested", 0), ("list_decisions", "decisions", "decided", 0),
+                                      ("list_ideas", "ideas", "text", 0)):
+        (cut,) = (await read(pc, tool, limit=1, offset=offset))[name]
+        assert len(cut[field]) <= 2_000 and cut[field].endswith("\u2026")
+        (whole,) = (await read(pc, tool, limit=1, offset=offset, whole_texts=True))[name]
+        assert whole[field] == long
 
 
 async def test_ideas_whose_references_start_alike_can_both_be_read(pc, client, db):
