@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import uuid
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -490,6 +491,55 @@ async def test_a_service_that_does_not_start_fails_all_at_once(maker, comfyui, e
     await done(maker)
     assert all(now(maker, p).status == "failed" and said in now(maker, p).error for p in pictures)
     assert maker.broker.status()["running"] == []
+
+
+async def test_an_address_that_opens_again_within_seconds_is_waited_for(maker, comfyui):
+    comfyui.up = httpx.ConnectError
+    asyncio.get_running_loop().call_later(0.02, lambda: setattr(comfyui, "up", True))
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == "made"
+
+
+@pytest.mark.parametrize("times, status", [(1, "made"), (3, "failed")])
+async def test_one_whose_comfyui_goes_away_is_made_again_three_times_at_most(maker, comfyui, times, status):
+    async def crash():
+        if len(comfyui.graphs) <= times:
+            raise httpx.ReadError("gone")
+    comfyui.during = crash
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == status and len(comfyui.graphs) == min(times + 1, 3)
+    assert status == "made" or "went away" in now(maker, picture).error
+
+
+async def test_a_card_that_can_not_be_read_for_a_moment_is_read_again(maker, card, monkeypatch):
+    reads, real = [], card.read
+    async def read():
+        reads.append(1)
+        reading = await real()
+        return gpu_broker.VramReading(None, None, None) if len(reads) == 1 else reading
+    monkeypatch.setattr(card, "read", read)
+    await maker._card_free(int(1e9))
+    assert len(reads) == 2
+
+
+async def test_a_stop_waits_for_a_write_that_has_begun(maker, monkeypatch):
+    begun, go_on, keep = threading.Event(), threading.Event(), maker.store.keep
+    def slow(*args):
+        begun.set()
+        go_on.wait(5)
+        return keep(*args)
+    monkeypatch.setattr(maker.store, "keep", slow)
+    picture, = await ask(maker)
+    await asyncio.to_thread(begun.wait, 5)
+    stopping = asyncio.create_task(maker.stop())
+    deleting = asyncio.create_task(maker.delete(picture.id))
+    await asyncio.sleep(0.05)
+    assert not stopping.done() and not deleting.done()
+    go_on.set()
+    await stopping
+    assert await deleting and maker.store.all() == [] and not list(maker.store.folder.glob(f"{picture.id}*"))
 
 
 async def test_one_that_fails_does_not_keep_the_rest(maker, comfyui):

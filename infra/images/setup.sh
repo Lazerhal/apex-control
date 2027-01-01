@@ -6,6 +6,7 @@
 #   bash infra/images/setup.sh           # all of it: about 16.3 GB to download, 25 GB of room
 #   bash infra/images/setup.sh --check   # only says whether all of it is there and right
 set -Eeuo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE  # set, they would point git at another repository
 umask 022  # the service runs as a user of its own, which must be able to read this
 
 COMFYUI=https://github.com/Comfy-Org/ComfyUI.git

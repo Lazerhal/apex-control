@@ -199,6 +199,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+async def _whole(work: Callable, *args):
+    """A write to the store, in a thread, which a stop waits for. A thread can't be stopped: it would
+    write on after the lock is let go, over what the next one did."""
+    task = asyncio.ensure_future(asyncio.to_thread(work, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait({task})
+        raise
+
+
 def _project(picture: Picture) -> uuid.UUID | None:
     return uuid.UUID(picture.project_id) if picture.project_id else None
 
@@ -246,14 +257,14 @@ class Maker:
                                 seed=(seed + n) % (MAX_SEED + 1), requested_by=requested_by[:100],
                                 project_id=project_id) for n in range(count)]
             for picture in pictures:
-                await asyncio.to_thread(self.store.save, picture)
+                await _whole(self.store.save, picture)
         self.kick()
         return pictures
 
     async def delete(self, id_: str) -> bool:
         """Also one that waits, or that is made right now: that is stopped."""
         async with self.changing:
-            return await asyncio.to_thread(self.store.delete, id_)
+            return await _whole(self.store.delete, id_)
 
     def kick(self) -> None:
         """Starts on what waits, unless that is going on already."""
@@ -295,7 +306,7 @@ class Maker:
                 return False
             for name, value in values.items():
                 setattr(picture, name, value)
-            await asyncio.to_thread(self.store.save, picture)
+            await _whole(self.store.save, picture)
             return True
 
     async def _work(self) -> None:
@@ -383,7 +394,7 @@ class Maker:
                 picture.status, picture.error, picture.seconds = MADE, None, seconds
                 picture.made_at = _now().isoformat()
                 try:
-                    await asyncio.to_thread(self.store.keep, picture, images[comfy.FULL], images[comfy.SMALL])
+                    await _whole(self.store.keep, picture, images[comfy.FULL], images[comfy.SMALL])
                 except OSError as e:  # a full disk: made again, it would end the same way
                     raise comfy.ComfyError(f"The image was made but could not be stored ({e.strerror})") from None
             await self._log(picture, started, None)
@@ -398,6 +409,10 @@ class Maker:
             return False  # ComfyUI still works on it: a new turn for the rest
         except comfy.ComfyError as e:
             await self._log(picture, started, str(e))
+            if isinstance(e, comfy.NotRunning) and picture.tries < MOST_TRIES:
+                # ComfyUI went away, which may not be this image's doing: once more, in a new turn
+                await self._change(picture, status=WAITING)
+                return False
             await self._failed(picture, str(e))
             return False
         finally:
@@ -490,7 +505,7 @@ class Maker:
         deadline = time.monotonic() + CLEAR_SECONDS
         while before is not None:
             free = (await self.broker.probe.read()).free_bytes
-            if free is None or free >= before - 10**9:
+            if free is not None and free >= before - 10**9:  # None: it can't be read just now
                 return
             if time.monotonic() >= deadline:
                 logger.warning("The card's memory did not come free after making images")

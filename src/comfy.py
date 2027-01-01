@@ -26,6 +26,7 @@ STEPS, CFG, SAMPLER, SCHEDULER, SHIFT = 8, 1.0, "res_multistep", "simple", 3.0
 FULL, SMALL = "full", "small"  # the nodes that give the image, and a small copy for lists
 
 START_SECONDS = 240   # as long as its service may take to start
+NOBODY_SECONDS = 10   # how long nobody may listen at its address, as while systemd opens it again
 MAKE_SECONDS = 300    # one image, with the model read from a cold disk before the first
 POLL_SECONDS = 1.0
 CALL_SECONDS = 30
@@ -116,6 +117,7 @@ class Comfy:
     async def start(self) -> None:
         """Returns once it answers. The first call waits while systemd starts it."""
         deadline = time.monotonic() + self.start_seconds
+        refused = None  # since when nobody listens
         while True:
             try:
                 left = max(1.0, deadline - time.monotonic())
@@ -124,11 +126,15 @@ class Comfy:
                     return
                 why = f"it answers with an error ({response.status_code})"
             except httpx.ConnectError:
-                # Nobody listens: waiting longer changes nothing
-                raise NotRunning("The image service isn't there: 127.0.0.1:8188 takes no calls "
-                                 "(infra/images/README.md)") from None
+                refused = refused or time.monotonic()
+                if time.monotonic() >= min(deadline, refused + NOBODY_SECONDS):
+                    raise NotRunning("The image service isn't there: 127.0.0.1:8188 takes no calls "
+                                     "(infra/images/README.md)") from None
+                await asyncio.sleep(self.poll_seconds)
+                continue
             except httpx.HTTPError as e:
                 why = type(e).__name__
+            refused = None
             if time.monotonic() >= deadline:
                 raise NotRunning(f"The image service did not start ({why}). On the PC, "
                                  "`journalctl -u apex-comfyui -n 50` says why")
