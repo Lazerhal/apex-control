@@ -49,6 +49,23 @@ async def test_deleted_projects_leave_task_and_recommendation_counts(client, pro
     assert body["recommendations"] == {"new": 1}
 
 
+async def test_unfinished_tasks_count_as_open(client, project, db):
+    tasks = f"/api/projects/{project['id']}/tasks"
+    await client.post(tasks, json={"title": "open"})
+    blocked = (await client.post(tasks, json={"title": "blocked", "priority": "critical"})).json()
+    await client.patch(f"{tasks}/{blocked['id']}", json={"status": "blocked"})
+    progress = (await client.post(tasks, json={"title": "progress"})).json()
+    await client.patch(f"{tasks}/{progress['id']}", json={"status": "in_progress"})
+    cancelled = (await client.post(tasks, json={"title": "cancelled", "priority": "critical"})).json()
+    await client.patch(f"{tasks}/{cancelled['id']}", json={"status": "cancelled"})
+    done = (await client.post(tasks, json={"title": "done"})).json()
+    await client.patch(f"{tasks}/{done['id']}", json={"status": "done"})
+    await client.post(tasks, json={"title": "unset", "priority": "critical"})
+    await db.execute("update tasks set status = null where title = 'unset'")
+    body = (await client.get("/api/dashboard/summary")).json()
+    assert body["tasks"] == {"open": 4, "critical": 2}
+
+
 async def test_null_status_recommendations_count_as_new(client, project, db):
     for title, status in (("named", "new"), ("unset", None), ("accepted", "accepted")):
         await db.execute("""
