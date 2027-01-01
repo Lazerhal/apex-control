@@ -4,6 +4,7 @@ import { ApiError, apiFetch } from '@/lib/api';
 import {
   type IdeaFactor,
   type IdeaScore,
+  type ScoreOrder,
   REASON_MAX,
   RECOMMENDATION_COLORS,
   VALUES,
@@ -95,9 +96,10 @@ function Factor({ factor, busy, decided, change }: { factor: IdeaFactor; busy: b
 const WAITING_MS = 30_000;
 
 // One idea's score with everything behind it. onScore: called with each score that was loaded, so
-// the list above shows the same. refresh: a number that changes when the page's Refresh is pressed
-export default function ScoreSection({ ideaId, refresh, onScore }: {
-  ideaId: string; refresh: number; onScore: (id: string, score: IdeaScore) => void;
+// the list above shows the same; order says which of them are still the newest, also when the idea
+// was closed and opened again meanwhile. refresh: a number that changes when Refresh is pressed
+export default function ScoreSection({ ideaId, refresh, order, onScore }: {
+  ideaId: string; refresh: number; order: ScoreOrder; onScore: (id: string, score: IdeaScore) => void;
 }) {
   const [score, setScore] = useState<IdeaScore | null>(null);
   const [failed, setFailed] = useState(false);
@@ -111,12 +113,13 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
   useEffect(() => {
     let newest = true;
     const before = changes.current;
+    const stillNewest = order.load(ideaId);
     apiFetch(`/api/ideas/${ideaId}/score`).then(
       (body: IdeaScore) => {
         if (!newest || changes.current !== before) return;
         setScore(body);
         setFailed(false);
-        onScore(ideaId, body);
+        if (stillNewest()) onScore(ideaId, body);
       },
       (e: unknown) => {
         console.error(e);
@@ -124,7 +127,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
       },
     );
     return () => { newest = false; };
-  }, [ideaId, refresh, looks, onScore]);
+  }, [ideaId, refresh, looks, order, onScore]);
 
   useEffect(() => {
     if (!score?.waiting) return;
@@ -134,6 +137,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
 
   const change: Change = async (method, path, body) => {
     changes.current++;
+    const stillNewest = order.change(ideaId);
     setBusy(true);
     setProblem(null);
     try {
@@ -141,7 +145,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
       changes.current++; // a load that began meanwhile may not know of the change
       setScore(changed);
       setFailed(false);
-      onScore(ideaId, changed);
+      if (stillNewest()) onScore(ideaId, changed);
       return true;
     } catch (e) {
       console.error(e);

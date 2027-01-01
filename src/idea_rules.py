@@ -278,14 +278,18 @@ def _band(score: int) -> int:
     return sum(score >= limit for limit in (KEEP_AT, TEST_AT, BUILD_AT))
 
 
+def _at(score: int, test_value: int | None) -> str:
+    """What to do with an idea of exactly this score."""
+    if _band(score) == 2:
+        return RESEARCH if test_value is None or test_value >= CHEAP_TEST else BACKLOG
+    return (REJECT, BACKLOG, None, BUILD)[_band(score)]
+
+
 def recommend(low: int, high: int, test_value: int | None) -> str:
     """What to do with an idea whose score lies between low and high. When what isn't known could
     change the answer, finding that out comes first."""
-    if _band(low) != _band(high):
-        return RESEARCH
-    if _band(low) == 2:
-        return RESEARCH if test_value is None or test_value >= CHEAP_TEST else BACKLOG
-    return (REJECT, BACKLOG, None, BUILD)[_band(low)]
+    answer = _at(low, test_value)
+    return answer if answer == _at(high, test_value) else RESEARCH
 
 
 def _said(v: Valued) -> str:
@@ -340,13 +344,13 @@ def next_step(judged: Judged, ref: str, has_spec: bool) -> str:
         return (f"Its spec is ready: /build {ref} shows it." if has_spec
                 else f"/build {ref} in Telegram drafts a build spec; you approve it first.")
     test = next(v for v in judged.factors if v.factor.id == "cost_to_validate")
-    if judged.total is None or _band(judged.low) != _band(judged.high):
+    if judged.total is None or _at(judged.low, test.value) != _at(judged.high, test.value):
         return f"Find out first: {judged.unknown[0].factor.ask}"
     # From here on no value for what isn't known would change the answer, but whether a test is cheap
     if judged.recommendation == RESEARCH:
         return (f"Find out first: {test.factor.ask}" if test.value is None
                 else "Test it before building it, in the cheapest way there is.")
-    if judged.recommendation == BACKLOG and _band(judged.low) == 2:
+    if judged.recommendation == BACKLOG and _band(judged.total) == 2:
         return f"Keep it for later: it would need a test first, and that isn't cheap (cost to validate {test.value})."
     if judged.recommendation == BACKLOG:
         # Where the most points are missing

@@ -72,3 +72,29 @@ describe('changes', () => {
     assert.match(lib.scoreError(null), /Try again/);
   });
 });
+
+describe('which answer the list shows', () => {
+  test('an older change answered late does not replace a newer one', () => {
+    const order = lib.scoreOrder();
+    const first = order.change('a');
+    const second = order.change('a');
+    assert.equal(second(), true);
+    assert.equal(first(), false);
+  });
+  test('answers in order all count, and ideas do not mix', () => {
+    const order = lib.scoreOrder();
+    const first = order.change('a');
+    const other = order.change('b');
+    const second = order.change('a');
+    assert.deepEqual([first(), second(), other()], [true, true, true]);
+  });
+  test('a load that began before a change was shown does not count', () => {
+    const order = lib.scoreOrder();
+    const change = order.change('a');
+    const load = order.load('a');
+    assert.equal(load(), true);
+    assert.equal(change(), true);
+    assert.equal(load(), false);
+    assert.equal(order.load('a')(), true);
+  });
+});

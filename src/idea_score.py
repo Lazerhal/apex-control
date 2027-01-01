@@ -41,7 +41,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from src import approvals
 from src import idea_rules as rules
 from src.config import get_settings
-from src.db.models import Idea, Project, ReusableAsset, not_parked
+from src.db.models import ApprovalRequest, Idea, Project, ReusableAsset, not_parked
 from src.events import emit
 from src.idea_build import SPEC_READY, ref, storable
 
@@ -256,9 +256,8 @@ def looked_at(idea: Idea) -> bool:
     return bool(kept.get("scored_at") or _part(kept, "own"))
 
 
-# No tries behind it
-FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None, "told_at": None,
-         "told_of": None}
+# No tries behind it. told_at stays: Austin's one message a day goes by it
+FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None, "told_of": None}
 
 
 def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, **changes) -> rules.Judged:
@@ -400,7 +399,12 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
                 description=f"Idea {ref(idea_id)}: {title}\n\n{result.explanation}",
                 requested_by="idea-scores", proposed_action={"idea_id": str(idea_id)},
                 undo="set your own values on the Ideas page: they stay")
-            await approvals.record_outcome(db, req, "ok", "idea-scores")
+            # Filing it told others about it: Hunter's correction may be there already, and stays
+            req = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == req.id)
+                                  .with_for_update().execution_options(populate_existing=True))
+            if req is not None and req.outcome is None:
+                await approvals.record_outcome(db, req, "ok", "idea-scores")
+            await db.commit()
         else:
             await db.commit()
     await emit("idea.scored", "api", module="oracle",
@@ -414,9 +418,11 @@ async def _tell_stuck(session_factory) -> None:
     most: when the model is down that is one message, not one for every idea. One that could not be
     sent is tried again in the next round."""
     async with session_factory() as db:
-        ideas = await _ideas(db)
-        if any((since := _since(idea, "told_at")) is not None and since < TELL_EVERY for idea in ideas):
+        # Deleted ones too: the message about one of them went out all the same
+        told = (await db.execute(select(Idea).where(Idea.score_breakdown.is_not(None)))).scalars()
+        if any((since := _since(idea, "told_at")) is not None and since < TELL_EVERY for idea in told):
             return
+        ideas = await _ideas(db)
         untold, lines = {}, []
         for idea in ideas:
             # Tries count for the text as it is now, so a changed idea that is stuck again is news

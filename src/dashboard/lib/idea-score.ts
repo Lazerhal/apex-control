@@ -90,3 +90,27 @@ export function scoreError(status: number | null, detail: string | null = null):
   if (status === 404) return 'The idea is gone. Refresh the page.';
   return 'Could not save that. Try again.';
 }
+
+// Which answer about an idea's score the list may show. Each call gives a check to make when the
+// answer is there: a change counts unless a later change was shown already, and a load counts
+// unless any change was shown since it began, as it may not know of that one
+export function scoreOrder() {
+  let turn = 0;
+  const shown = new Map<string, number>();
+  return {
+    change(id: string): () => boolean {
+      const mine = ++turn;
+      return () => {
+        if (mine < (shown.get(id) ?? 0)) return false;
+        shown.set(id, mine);
+        return true;
+      };
+    },
+    load(id: string): () => boolean {
+      const before = shown.get(id);
+      return () => shown.get(id) === before;
+    },
+  };
+}
+
+export type ScoreOrder = ReturnType<typeof scoreOrder>;

@@ -16,7 +16,7 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
-import type { IdeaScore } from '@/lib/idea-score';
+import { type IdeaScore, scoreOrder } from '@/lib/idea-score';
 import ScoreSection from './score-section';
 
 const STATUS_COLORS: Record<string, string> = {
@@ -102,6 +102,8 @@ export default function IdeasPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const [order] = useState(scoreOrder);
 
   // An open idea loads its whole score: the list then shows the same
   const showScore = useCallback((id: string, score: IdeaScore) => {
@@ -260,7 +262,7 @@ export default function IdeasPage() {
                 {isOpen && (
                   <div style={{ marginTop: '10px' }}>
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
-                    <ScoreSection ideaId={idea.id} refresh={refreshes} onScore={showScore} />
+                    <ScoreSection ideaId={idea.id} refresh={refreshes} order={order} onScore={showScore} />
                   </div>
                 )}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>

@@ -160,6 +160,15 @@ def test_the_next_step_follows_the_recommendation():
     assert rules.next_step(judge(values(9, code_reuse=None)), "abc123", False).startswith("/build")
 
 
+def test_two_bands_with_the_same_answer_leave_nothing_to_find_out():
+    """No cheap test: from 40 and from 50 both say backlog, so the missing factor can't change it."""
+    either = judge(values(5, distribution=6, cost_to_validate=4, code_reuse=None))
+    assert (either.low, either.high, either.recommendation) == (49, 53, "backlog")
+    assert rules.next_step(either, "abc123", False).startswith("Keep it for later")
+    # With a cheap one they differ
+    assert judge(values(5, distribution=6, cost_to_validate=5, code_reuse=None)).recommendation == "research more"
+
+
 def test_hunters_value_counts_and_keeps_the_suggestion_beside_it():
     own = {"monetization": {"value": 2, "reason": "Nobody pays", "at": "x"}}
     result = judge(values(7), own)
@@ -513,6 +522,36 @@ async def test_a_changed_idea_that_is_stuck_again_is_told_again(client, idea, db
     await run(FakeModel("never asked"))
     await run(FakeModel("never asked"))
     assert len(told) == 2
+
+
+async def test_a_score_in_between_does_not_bring_a_second_message_the_same_day(client, idea, db, told):
+    for _ in range(idea_score.MAX_TRIES):
+        await run(FakeModel("no JSON here"))
+    assert len(told) == 1
+    await client.post(f"/api/ideas/{idea['id']}/score")
+    await run(FakeModel(answer(values(7))))
+    assert (await score_of(client, idea))["total"] == 70
+    await client.post("/api/ideas", json={"title": "Another", "raw_description": TEXT})
+    for _ in range(idea_score.MAX_TRIES):
+        await run(FakeModel("no JSON here"))
+    assert len(told) == 1
+    # Nor does deleting the one it was about
+    await db.execute("update ideas set deleted_at = now() where title = 'Quote tracker'")
+    await run(FakeModel("never asked"))
+    assert len(told) == 1
+
+
+async def test_a_correction_made_at_once_is_not_replaced(client, idea, db, monkeypatch):
+    create = approvals.create
+
+    async def corrected_at_once(*args, **kwargs):
+        req = await create(*args, **kwargs)
+        await db.execute("update approval_requests set outcome = 'corrected' where id = $1", req.id)
+        return req
+    monkeypatch.setattr(approvals, "create", corrected_at_once)
+    await run(FakeModel(answer(values(7))))
+    assert await db.fetchval("select outcome from approval_requests where type = 'idea.score'") == "corrected"
+    assert (await score_of(client, idea))["total"] == 70
 
 
 async def test_a_cut_list_of_projects_says_so(client, db, monkeypatch):
