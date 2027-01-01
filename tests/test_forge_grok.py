@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -36,6 +37,7 @@ prompt = sys.argv[sys.argv.index("/opt/prompt.md") - 1]
 with open(here / "grok_calls.jsonl", "a") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "prompt": pathlib.Path(prompt).read_text(),
                         "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+print(plan.get("notes", ""), file=sys.stderr, flush=True)
 for event in plan["events"]:
     print(json.dumps(event), flush=True)
 time.sleep(plan.get("sleep", 0))
@@ -53,6 +55,12 @@ here = pathlib.Path(__file__).parent
 plan = json.loads((here / "allowance_plan.json").read_text())
 with open(here / "allowance_calls.jsonl", "a") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+if sys.argv[1] == "--version":
+    sys.exit(print("grok 1.0.122"))
+if sys.argv[1] == "usage":
+    print(plan.get("usage", ""))
+    print(plan.get("usage_error", ""), file=sys.stderr)
+    sys.exit(plan.get("usage_exit", 0))
 if plan.get("exit"):
     sys.exit(plan["exit"])
 if plan.get("renewed"):
@@ -68,7 +76,8 @@ for line in sys.stdin:
     if asked["method"] == "_x.ai/billing":
         answer = plan["answers"].pop(0) if len(plan["answers"]) > 1 else plan["answers"][0]
         (here / "allowance_plan.json").write_text(json.dumps(plan))
-    print(json.dumps({{"jsonrpc": "2.0", "id": asked["id"], "result": answer}}), flush=True)
+    answer = answer if "error" in answer else {{"result": answer}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": asked["id"], **answer}}), flush=True)
     if asked["method"] == "_x.ai/billing" and plan.get("writes_slowly"):
         time.sleep(1)
         auth.write_text(json.dumps(stored))
@@ -192,7 +201,8 @@ def test_the_command_line(tmp_path):
     named = dict(zip(inside[1:], inside[2:]))
     assert set(named["--tools"].split(",")) == grok.TOOLS
     denied = set(named["--disallowed-tools"].split(","))
-    assert not denied & grok.TOOLS and {"run_terminal_cmd", "web_fetch", "search_tool", "use_tool", "Agent"} <= denied
+    assert not denied & grok.TOOLS and {"run_terminal_cmd", "web_fetch", "search_tool", "use_tool", "Agent",
+                                        "list_dir", "glob", "glob_tool_call"} <= denied
     assert named["--permission-mode"] == "dontAsk" and named["--max-turns"] == "40" and named["--model"] == "grok-5"
     assert not {"--yolo", "--always-approve", "--trust"} & set(inside)
     # In the sandbox: the worktree, its .git read-only, the program and the prompt, nothing of home
@@ -343,7 +353,7 @@ async def test_grok_is_not_stopped_while_it_writes_its_new_login(client, apx, wo
 async def test_a_renewal_during_the_check_after_a_job_is_not_cut_off(lane):  # noqa: F811
     lane.login(soon(minutes=2))
     lane.allowance(10, renewed=soon(hours=5), writes_slowly=True)
-    assert (await grok.read_allowance(str(lane.bin / "grok"))).used == 10
+    assert (await grok.read_allowance(str(lane.bin / "grok")))[0].used == 10
     assert grok.login(grok.own_folder())[1] > 4 * 3600
 
 
@@ -412,14 +422,87 @@ def test_reading_the_allowance(answer, expected):
 
 async def test_a_grok_that_says_nothing(lane):
     lane.allowance(10, exit=1)
-    assert await grok.read_allowance(str(lane.bin / "grok")) is None
-    assert await grok.read_allowance("/no/such/grok") is None
+    assert await grok.read_allowance(str(lane.bin / "grok")) == (
+        None, "its start: Grok ended without an answer; grok usage: answered something else than JSON")
+    assert await grok.read_allowance("/no/such/grok") == (None, "it did not start (FileNotFoundError)")
+
+
+REFUSED = {"error": {"code": -32601, "message": "Method not found", "data": f"someone@example.com {KEY}"}}
+
+
+async def test_a_grok_that_says_it_by_command_only(client, apx, worker, lane, db):  # noqa: F811
+    # As one does that works through its background service
+    ends = soon(days=3)
+    lane.allowance(REFUSED, usage=json.dumps({"status": "ok", "period": "weekly", "usedPercent": 42.5,
+                                              "resetsAt": ends, "partialFailure": None}))
+    assert await grok.read_allowance(str(lane.bin / "grok")) == (grok.Allowance(42.5, ends), "")
+    call = lane.calls("allowance")[-1]
+    assert call["argv"] == ["usage", "--json"] and call["env"]["GROK_HOME"] == str(grok.own_folder())
+    assert call["env"]["GROK_SHARED_DAEMON"] == "false" and "GROK_AUTH" not in call["env"]
+    # It may be cut off, so it must not renew the login early
+    assert call["env"]["GROK_AUTH_EARLY_INVALIDATION_SECS"] == "0"
+    assert (await run_grok(client, worker, db))["status"] == "review"
+
+
+async def test_no_second_question_on_a_login_that_is_ending(lane):  # noqa: F811
+    lane.login(soon(seconds=30))
+    lane.allowance(REFUSED)
+    found, why = await grok.read_allowance(str(lane.bin / "grok"))
+    assert found is None and "not asked, the login has ended or is about to" in why
+    assert [call["argv"][0] for call in lane.calls("allowance")] == ["agent"]
+
+
+@pytest.mark.parametrize("plan,said", [
+    ({"usage_exit": 1, "usage_error": f"not signed in as someone@example.com {KEY}"},
+     "grok usage: exit 1, not signed in as [address] [hidden]"),
+    ({"usage_exit": 1}, "grok usage: exit 1, no reason given"),
+    ({"usage": '{"status": "noBillingData"}'}, "grok usage: answered without a figure (status noBillingData)"),
+    ({"usage": '{"status": "ok", "usedPercent": null}'}, "without a figure (status ok)"),
+    ({"usage": '{"status": "ok", "usedPercent": true}'}, "without a figure (status ok)"),
+    ({"usage": "[]"}, "something else than JSON"),
+    ({"usage": '{"status": "ok", "usedPercent": 5, "partialFailure": "the plan\'s limit"}'},
+     "could not read all of it (the plan's limit)"),
+    ({"usage": '{"status": "ok", "usedPercent": 5, "resetsAt": "2026-06-08T00:00:00Z"}'}, "a period that has ended")])
+async def test_why_the_allowance_is_not_known(client, apx, worker, lane, db, plan, said):  # noqa: F811
+    lane.allowance(REFUSED, **plan)
+    found, why = await grok.read_allowance(str(lane.bin / "grok"))
+    assert found is None and said in why and KEY not in why and "@" not in why
+    assert why.startswith("x.ai/billing: refused, -32601 Method not found [address] [hidden]; ")
+    await failed(client, worker, db, lane, "weekly number of jobs alone. What it said: " + why)
+
+
+async def test_an_answer_while_its_service_goes_on(lane, monkeypatch):  # noqa: F811
+    # The service has a session of its own and keeps Grok's output open
+    monkeypatch.setattr(grok, "ALLOWANCE_SECONDS", 20)
+    (lane.bin / "grok").write_text(
+        f"#!{sys.executable}\nimport subprocess, sys\nif sys.argv[1] == 'usage':\n"
+        "    subprocess.Popen(['sleep', '30'], start_new_session=True)\n"
+        "    print('{\"status\": \"ok\", \"usedPercent\": 0, \"partialFailure\": null}')\n")
+    started = time.monotonic()
+    assert await grok.read_allowance(str(lane.bin / "grok")) == (grok.Allowance(0), "")
+    assert time.monotonic() - started < 15
+
+
+def test_what_is_hidden_of_what_grok_said():
+    assert grok._said("no tool get_command_or_subagent_output or run-terminal-command-again") == (
+        "no tool get_command_or_subagent_output or run-terminal-command-again")
+    for secret in (KEY, "0b7c1a52-93de-4d1f-8f0e-aabbccddeeff", "x" * 24, "get_command_or_subagent_output9",
+                   "/home/someone/get_command_or_subagent", "Get_command_or_subagent_output"):
+        assert grok._said(f"for {secret}, no") == "for [hidden], no"
+
+
+async def test_an_allowance_that_takes_too_long(lane, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(grok, "ALLOWANCE_SECONDS", 0.3)
+    (lane.bin / "grok").write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    assert await grok.read_allowance(str(lane.bin / "grok")) == (
+        None, "its start: no answer in 0.3 seconds; grok usage: no answer in 0.3 seconds")
 
 
 # ── The limits during a run ───────────────────────────────────────
 
 @pytest.mark.parametrize("events,expected", [
     ([init(["read_file", "bash!"]), said()], "tools it may not have (bash?)"),
+    ([init([*grok.TOOLS, "glob"]), said()], "tools it may not have (glob)"),
     ([init(["read_file", ["bash"]]), said()], "tools it may not have (?)"),
     ([init(), used({"name": "read_file"}), said()], "used the tool ?"),
     ([init(mcp_servers=[{"name": "telegram"}]), said()], "no MCP servers"),
@@ -689,13 +772,26 @@ async def test_the_check_says_what_is_ready(lane, settings, capsys):  # noqa: F8
     lane.login()
     lane.allowance({"config": None})
     assert await grok.check(settings) is False
-    assert "Grok did not say, so no job starts" in capsys.readouterr().out
+    shown = capsys.readouterr().out
+    assert "Grok did not say, so no job starts" in shown and "(x.ai/billing: answered without a figure; " in shown
+    assert "Version:   grok 1.0.122\n" in shown and lane.calls("grok") == []
+    lane.login(soon(days=46, hours=1))
+    lane.plan(write={"hello.md": "hello\n"})
+    # Tried all the same, so that one look shows all that is wrong
+    assert await grok.check(settings, trying=True) is False
+    shown = capsys.readouterr().out
+    assert "good for 46 more days" in shown and "only its four tools" in shown
 
 
 async def test_trying_it_out(lane, settings, capsys):  # noqa: F811
     lane.plan(write={"hello.md": "hello\n"})
     assert await grok.try_out(settings) is True
-    assert "only its five tools" in capsys.readouterr().out
-    lane.plan([init(["bash"]), said()], write={"hello.md": "hello\n"})
+    assert "only its four tools" in capsys.readouterr().out
+    lane.plan([init(["bash"]), said()], write={"hello.md": "hello\n"}, notes=f"glob matched nothing {KEY}")
     assert await grok.try_out(settings) is False
-    assert "tools it may not have" in capsys.readouterr().out
+    shown = capsys.readouterr().out
+    assert "tools it may not have" in shown and "Its notes: glob matched nothing" in shown and KEY not in shown
+    started = len(lane.calls("grok"))
+    lane.login(soon(minutes=-5))
+    assert await grok.try_out(settings) is False
+    assert "not tried, as Grok's login has ended" in capsys.readouterr().out and len(lane.calls("grok")) == started

@@ -643,11 +643,13 @@ class Worker:
         program = grok.find_grok(s.grok_bin)
         if not problem:
             # Also renews a login that would end during the run
-            before = await grok.read_allowance(program, s.timeout_minutes * 60 + grok.LOGIN_SPARE_SECONDS)
+            before, why = await grok.read_allowance(program, s.timeout_minutes * 60 + grok.LOGIN_SPARE_SECONDS)
             if before is None and s.grok_reserve_percent:
+                # What Grok said goes last: where this is cut short, what to do is still there
                 problem = (f"Grok did not say how much of its allowance is used, and {s.grok_reserve_percent}% is kept "
                            "for its reviews. Run python -m src.forge_worker.grok on the build node, or set "
-                           "FORGE_GROK_RESERVE_PERCENT=0 to go by the weekly number of jobs alone")
+                           "FORGE_GROK_RESERVE_PERCENT=0 to go by the weekly number of jobs alone. "
+                           f"What it said: {why}")
             elif before and before.used >= 100 - s.grok_reserve_percent:
                 problem = (f"Grok's allowance is {before}, and the last {s.grok_reserve_percent}% is kept for its "
                            "reviews; queue the request again after that, or for Claude")
@@ -681,7 +683,7 @@ class Worker:
             finally:
                 await self.log_model_run(job, run, started, provider="xai",
                                          model=run.model or s.grok_model or "grok", routing_class=ON_A_PLAN)
-        after = await grok.read_allowance(program) if before else None
+        after = (await grok.read_allowance(program))[0] if before else None
         await self.event("forge.grok_finished", job, "ok" if run.succeeded else "error",
                          turns_used=run.turns, timed_out=run.timed_out, stopped_because=run.stopped,
                          exit_code=run.exit_code, allowance_before=before and before.used,
