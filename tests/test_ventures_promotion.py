@@ -102,7 +102,9 @@ def test_an_email_needs_a_subject_that_says_no_more_than_the_text_may():
     assert wrong == ["the material doesn't say this: best"]
 
 
-def test_the_model_never_gets_what_a_stranger_must_not_read():
+def test_the_model_never_gets_what_a_stranger_must_not_read(monkeypatch):
+    # Without the marks around the material, whose random letters may hold a 12
+    monkeypatch.setattr(promotion, "fenced", lambda text, name: text)
     asked = material(notes=["Too loud"]).question()
     assert "Gear Tales" in asked and "Too loud" in asked
     for private in ("1000", "12", "GGD", "tales.example.com"):
