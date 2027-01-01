@@ -103,10 +103,11 @@ class Card:
     def __init__(self):
         self.ollama = {"qwen3:14b": int(11e9)}
         self.other = int(1.5e9)
+        self.comfyui = 0  # what ComfyUI holds
         self.unloaded = []
 
     async def read(self):
-        free = 16 * GIB - self.other - sum(self.ollama.values())
+        free = 16 * GIB - self.other - self.comfyui - sum(self.ollama.values())
         return gpu_broker.VramReading(free_bytes=free, total_bytes=16 * GIB, loaded=dict(self.ollama))
 
     def answer(self, request: httpx.Request) -> httpx.Response:
@@ -443,6 +444,33 @@ async def test_an_old_reason_is_not_shown_once_it_is_over(maker, presence, comfy
     maker.kick()
     await done(maker)
     assert seen[0] == "ComfyUI is starting" and set(seen[1:]) == {None} and maker.why_waiting() is None
+
+
+@pytest.mark.parametrize("ends", ["made", "failed"])
+async def test_the_next_one_gets_its_turn_once_the_memory_is_back(maker, comfyui, card, ends):
+    """Also one whose size the broker doesn't know, so that it looks at no memory itself."""
+    seen, asked = [], []
+
+    async def question():
+        async with maker.broker.job("a model of unknown size", gpu_broker.INTERACTIVE, "scout", 5):
+            seen.append(card.comfyui)
+
+    async def during():
+        card.comfyui = int(9e9)
+        if ends == "failed":
+            comfyui.fail = {"status_str": "error", "messages": []}
+
+    async def answer(request):
+        if request.url.path == "/api/free":  # it takes a while to end
+            asked.append(asyncio.create_task(question()))
+            asyncio.get_running_loop().call_later(0.3, lambda: setattr(card, "comfyui", 0))
+        return await comfyui(request)
+    comfyui.during = during
+    maker.new_comfy = lambda: comfy.Comfy(transport=httpx.MockTransport(answer), poll_seconds=0.01)
+    picture, = await ask(maker)
+    await done(maker)
+    await asked[0]
+    assert seen == [0] and now(maker, picture).status == ends
 
 
 async def test_images_wait_behind_what_runs_and_say_so(maker):

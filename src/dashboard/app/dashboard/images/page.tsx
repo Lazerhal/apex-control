@@ -162,22 +162,17 @@ function Card({ image, onOpen, onAgain, onDeleted, onError }: {
 }
 
 function Large({ image, onClose }: { image: ImageItem; onClose: () => void }) {
-  const close = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    const before = document.activeElement as HTMLElement | null;
-    close.current?.focus();
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => { window.removeEventListener('keydown', onKey); before?.focus(); };
-  }, [onClose]);
+  const dialog = useRef<HTMLDialogElement>(null);
+  // The browser's own: it keeps the keyboard inside, closes on Escape and gives the focus back
+  useEffect(() => { dialog.current?.showModal(); }, []);
   return (
-    <div role="dialog" aria-modal="true" aria-label="The image, larger" onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 50, background: 'rgba(0,0,0,0.85)', padding: '20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
+    <dialog ref={dialog} aria-label="The image, larger" onClose={onClose} onClick={() => dialog.current?.close()} style={{ border: 'none', margin: 0, width: '100vw', height: '100dvh', maxWidth: 'none', maxHeight: 'none', background: 'rgba(0,0,0,0.85)', padding: '20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
       <div style={{ flex: 1, minHeight: 0, width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         <Shown image={image} small={false} />
       </div>
       <div style={{ fontSize: '12px', color: '#D1D5DB', maxWidth: '900px', maxHeight: '20vh', overflowY: 'auto', overflowWrap: 'anywhere' }}>{image.prompt}</div>
-      <button ref={close} onClick={onClose} style={{ ...smallButton, color: '#fff' }}>Close</button>
-    </div>
+      <button autoFocus onClick={() => dialog.current?.close()} style={{ ...smallButton, color: '#fff' }}>Close</button>
+    </dialog>
   );
 }
 
@@ -219,6 +214,11 @@ export default function ImagesPage() {
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load(); }, [load]);
 
+  // What finishes later, such as asking for an image, reads the list as it is filtered by then
+  const newestLoad = useRef(load);
+  useEffect(() => { newestLoad.current = load; }, [load]);
+  const refresh = useCallback(() => newestLoad.current(), []);
+
   const pending = !!list?.on && list.waiting > 0;
   useEffect(() => {
     if (!pending) return;
@@ -233,12 +233,13 @@ export default function ImagesPage() {
     setError(null);
     try {
       await apiFetch('/api/images', { method: 'POST', body: JSON.stringify(payload(form)) });
-      if (project !== 'all' && project !== form.project) setProject('all'); // else they'd be hidden
-      await load();
+      // A filter that would hide them is taken off
+      setProject(shown => (shown === 'all' || shown === form.project ? shown : 'all'));
+      await refresh();
     } catch (e) {
       console.error(e);
       setError(e instanceof ApiError ? imageError('ask for it', e.status, e.detail) : imageError('ask for it', null, null));
-      await load();
+      await refresh();
     }
     setAsking(false);
   };
@@ -323,7 +324,7 @@ export default function ImagesPage() {
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '12px' }}>
               {list.images.map(image => (
-                <Card key={image.id} image={image} onOpen={() => setLarge(image)} onAgain={() => again(image)} onDeleted={load} onError={setError} />
+                <Card key={image.id} image={image} onOpen={() => setLarge(image)} onAgain={() => again(image)} onDeleted={refresh} onError={setError} />
               ))}
             </div>
           )}
