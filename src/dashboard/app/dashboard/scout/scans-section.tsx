@@ -151,7 +151,8 @@ export function ScansSection({ project }: { project: string }) {
     setError(null);
     try {
       const going: ScansPage['going'] = await apiFetch('/api/scout/scans', { method: 'POST', body: JSON.stringify({ project: key, kind }) });
-      // From the answer, so that the page follows it even if the load below fails
+      // From the answer, so that the page follows it even if the load below fails. A load from before is too old
+      newest.current++;
       setPage(now => now && { ...now, going });
     } catch (e) {
       console.error(e);

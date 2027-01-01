@@ -33,6 +33,7 @@ test('only web addresses are linked', () => {
 test('a summary says how much, what changed and whether it is thin', () => {
   assert.equal(summary(scan({ places: [{}, {}] })), '2 places');
   assert.equal(summary(scan({ places: [{}], result: 'thin' })), '1 place, thin result');
+  assert.equal(summary(scan({ result: 'nothing' })), '0 places, nothing found');
   assert.equal(summary(scan({ kind: 'competitors', rivals: [{}] })), '1 competitor, first scan');
   assert.equal(summary(scan({ kind: 'competitors', rivals: [{}, {}], compared_with: '2026-12-02' })), '2 competitors, no changes since Dec 2, 2026');
   assert.equal(summary(scan({ kind: 'competitors', rivals: [{}, {}], changes: [{}], compared_with: '2026-12-02' })), '2 competitors, 1 change since Dec 2, 2026');

@@ -73,6 +73,7 @@ SUMMARY_LASTS = timedelta(days=100)
 PAGES_ASKED, PAGE_CHARS = 3, 5000   # for one question to a model
 MOST_SECONDS = 55 * 60  # then it is given up: a little under the job's own limit
 RETRY = timedelta(days=3)           # after a scan that failed
+JOB_RESTS = timedelta(hours=20)     # between two scans of the job
 # Projects made for people outside: only these are scanned without being asked
 FOR_AN_AUDIENCE = (ProjectType.product_tool.value, ProjectType.content_engine.value, ProjectType.saas.value)
 UNREADABLE = 20         # stored scans that may be passed over to find a good one
@@ -778,7 +779,8 @@ async def _tell(text: str) -> None:
     settings = get_settings()
     if settings.telegram_bot_token and settings.telegram_owner_chat_id:
         for piece in parts(text):
-            await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, piece)
+            if not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, piece):
+                break   # it is logged, and the whole scan is on the Scout page
 
 
 async def stop_background() -> None:
@@ -846,7 +848,13 @@ async def run_job(tools: Tools | None = None) -> str | None:
     if not get_settings().scout_scans or await apex_paused() or _running is not None:
         return SKIPPED
     async with AsyncSessionLocal() as db:
-        todo = await due(db, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        # One a day, also when the scheduler starts the job again
+        if await db.scalar(select(Event.id).where(
+                Event.kind.in_((KIND, FAILED)), Event.source == EVENT_SOURCE, Event.actor == EVENT_SOURCE,
+                Event.created_at > now - JOB_RESTS).limit(1)):
+            return SKIPPED
+        todo = await due(db, now)
     if todo is None:
         return SKIPPED
     project, kind = todo

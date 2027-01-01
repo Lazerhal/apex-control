@@ -309,9 +309,9 @@ def rule_against(text: str) -> str | None:
 
 
 def near(name: str, at: int, text: str) -> bool:
-    """Whether the name stands close to that place in the page."""
-    page, wanted = _fold(flat(text)), _fold(flat(name))
-    return wanted in page[max(0, at - NEAR):at + QUOTE_CHARS + NEAR]
+    """Whether the name stands close to that place in the page, as a word of its own: no Ace in Marketplace."""
+    page = _fold(flat(text))[max(0, at - NEAR):at + QUOTE_CHARS + NEAR]
+    return re.search(rf"(?<!\w){re.escape(_fold(flat(name)))}(?!\w)", page) is not None
 
 
 def prices(text: str) -> list[str]:

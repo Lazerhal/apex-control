@@ -236,6 +236,12 @@ def test_a_quote_has_to_stand_on_the_page(quote, kept):
     assert (found and found[0]) == kept
 
 
+def test_a_name_has_to_be_near_as_a_word():
+    assert scan_rules.near("Ace", 30, "Ace draws decks. It costs $9 a month.")
+    assert not scan_rules.near("Ace", 30, "The Marketplace has decks. It costs $9 a month.")
+    assert not scan_rules.near("Ace", 1000, "Ace draws decks." + " x" * 600)
+
+
 def test_quotes_with_links_or_keys_are_dropped():
     key = "sk-ant-" + "a1" * 12
     page = f"Visit www.evil.example now. Use {key} here."
@@ -954,6 +960,9 @@ async def test_the_job(client, db, monkeypatch):
     monkeypatch.setattr(scans, "due", real)
     assert await scans.run_job(tools) is None
     assert await db.fetchval("select count(*) from events where kind = 'scout.scan'") == 1
+    await db.execute("update events set created_at = created_at - interval '4 days' where kind = 'scout.scan.failed'")
+    assert await next_due() == ("DCL", "competitors")
+    assert await scans.run_job(tools) == jobs.SKIPPED                   # started again on the same day
     (spec,) = [j for j in jobs.JOBS if j.id == "scout-scans"]
     assert spec.timeout_seconds > scans.MOST_SECONDS > scans.RUN_SECONDS + 185 + 125 + scans.GPU_WAIT
 

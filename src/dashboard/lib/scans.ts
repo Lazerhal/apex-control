@@ -113,7 +113,7 @@ export function summary(scan: Scan): string {
   const changes = scan.kind === 'growth' ? ''
     : !scan.compared_with ? ', first scan'
       : `, ${scan.changes.length || 'no'} change${scan.changes.length === 1 ? '' : 's'} since ${day(scan.compared_with)}`;
-  return `${things}${changes}${scan.result === 'good' ? '' : ', thin result'}`;
+  return `${things}${changes}${scan.result === 'good' ? '' : scan.result === 'nothing' ? ', nothing found' : ', thin result'}`;
 }
 
 export function startError(status: number | null, detail: string | null): string {
