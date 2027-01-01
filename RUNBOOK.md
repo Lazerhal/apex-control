@@ -213,7 +213,7 @@ Put it in place of `put-it-here`, and do this again in every new window:
 
 ```sh
 export OLD=put-it-here
-git log -1 --format='%h %cd %s' ${OLD:?} && git diff --name-only ${OLD:?} HEAD -- src/db/migrations/versions
+git log -1 --format='%h %cd %s' ${OLD:?} && git diff --name-only --diff-filter=A ${OLD:?} HEAD -- src/db/migrations/versions
 ```
 
 It names the older version. If nothing follows, there was **no migration**. Each file that follows is
@@ -272,22 +272,25 @@ Take these in order, and stop at the first that works:
    doesn't mind those. Do the steps for the PC above and leave the database alone.
 
 2. **The older version fails because of the database.** Then the migration is undone, which needs the
-   new version's file, so go back to main first.
-
-   **Warning: this deletes what the migration added, with everything stored in it since.** Ask Claude
-   what that is before you run it. It also needs the kept backup from above.
+   new version's file. First ask the older version which migration was its last. This changes nothing in
+   the database:
 
    ```sh
-   cd ~/repos/apex-control && git switch main && sudo systemctl stop apex-supervisor.timer apex-supervisor.service apex-bot apex-forge-worker apex-api
-   .venv/bin/python -m alembic current
+   cd ~/repos/apex-control && git switch --detach ${OLD:?} && export LAST=$(.venv/bin/python -m alembic heads | cut -d' ' -f1); echo "${LAST:?}"
    ```
 
-   The next line undoes **one** migration. Run it exactly as many times as the check named files, and not
-   once more: another time would undo an older one, with its data.
+   It shows one code of letters and numbers. No code: stop and ask Claude.
+
+   **Warning: the next block deletes what the newer migrations added, with everything stored in it
+   since.** Ask Claude what that is before you run it. It also needs the kept backup from above. It goes
+   back to exactly that code, never further:
 
    ```sh
-   cd ~/repos/apex-control && .venv/bin/python -m alembic downgrade -1 && .venv/bin/python -m alembic current
+   cd ~/repos/apex-control && git switch main && sudo systemctl stop apex-supervisor.timer apex-supervisor.service apex-bot apex-forge-worker apex-api \
+     && .venv/bin/python -m alembic downgrade ${LAST:?} && .venv/bin/python -m alembic current && echo UNDONE
    ```
+
+   It ends with the same code and `UNDONE`.
 
    Then go back with the steps for the PC above, and `sudo systemctl start apex-supervisor.timer`.
 
@@ -529,15 +532,16 @@ cat /var/lib/apex-backup/offsite.json; echo
 ```
 
 **Fix.** If `F:` can't be read, `sudo mount -t drvfs F: /mnt/f` brings it back when it dropped out of
-WSL. Then run what failed. The first line may overwrite today's file, so don't use it while the data
+WSL. Then run both again. The backup may overwrite today's file, so don't use it while the data
 itself looks wrong:
 
 ```sh
-sudo systemctl start apex-backup
-sudo systemctl start apex-backup-offsite
+sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
 ```
 
-**It worked** when `offsite.json` says `"result": "ok"`. What the off-site messages mean is in
+**It worked** when it says `BOTH RAN` and the check above shows two things: a newest dump with the time of
+just now, and `"result": "ok"`. Look at both, because the off-site copy also takes yesterday's dump, and
+then says `ok` while the new backup failed. What the off-site messages mean is in
 [its README](infra/backup/README.md).
 
 ## Restores
@@ -586,13 +590,16 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 1. Pick the dump, and keep a copy that no later backup overwrites:
 
    ```sh
-   export DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}
+   export DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker ps --filter "name=$DB" --format '{{.Names}} {{.Status}}'
    ls -lht /mnt/f/APEX-backups/apex-*.dump | head -14
    export DUMP=/mnt/f/APEX-backups/apex-2027-01-01.dump
    mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/
    ```
 
    From Google Drive: `export DUMP=~/restore/apex-2027-01-01.dump`.
+
+   The first line has to show the database's container. If it shows nothing, the container has another
+   name: find it with `docker ps`, run `export APEX_DB_CONTAINER=` with that name, and start step 1 again.
 
 2. Stop everything that writes, and save the database as it is now. If the dump fails because the
    database is broken, go on.
@@ -648,7 +655,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
    sudo systemctl start apex-forge-worker && .venv/bin/python -m src.supervisor --dry-run
    ```
 
-**To take it back,** do step 2's first line, then this, then start as in step 6:
+**To take it back,** do step 2's first line, then this, then steps 6 and 7. Without step 7 no build runs:
 
 ```sh
 docker exec "$DB" sh -c 'psql -X -1 -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d template1 -c "ALTER DATABASE \"$POSTGRES_DB\" RENAME TO apex_restored" -c "ALTER DATABASE apex_before_restore RENAME TO \"$POSTGRES_DB\""' && echo BACK
@@ -719,8 +726,9 @@ their files are in no backup (below).
    ([details](infra/backup/README.md#if-the-pc-is-lost)).
 3. The repos from GitHub into `~/repos`. In `apex-control`: the `.env` from the backup, and
    `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`.
-4. Coolify, then start APEX's database in it. If its container has another name now, set `DB` to that.
-   Then [the database](#the-database), steps 1 and 3 to 5, with `--no-owner` added to `pg_restore`.
+4. Coolify, then start APEX's database in it. If its container has another name now, run
+   `export APEX_DB_CONTAINER=` with that name first. Then [the database](#the-database), steps 1 and
+   3 to 5, with `--no-owner` added to `pg_restore`.
 5. APEX's services and `apex-deploy`, then step 6 of the database.
 6. The stacks in `infra/`: LiteLLM first, then Langfuse, Hermes, SearXNG, Listmonk, Plausible, the site
    and the monitoring. Each README has its setup.
