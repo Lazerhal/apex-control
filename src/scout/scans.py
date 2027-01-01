@@ -69,11 +69,16 @@ RUN_SECONDS = 35 * 60   # after this nothing new is begun (one model call may ta
 SEARCH_PAUSE = 3        # seconds between two searches: SearXNG asks the big search engines
 PAGES_A_SITE = 2        # from one site, of the first searches
 FIRST_PAGES = 9         # read after the first searches
+SUMMARY_LASTS = timedelta(days=100)
 PAGES_ASKED, PAGE_CHARS = 3, 5000   # for one question to a model
+MOST_SECONDS = 55 * 60  # then it is given up: a little under the job's own limit
 RETRY = timedelta(days=3)           # after a scan that failed
 # Projects made for people outside: only these are scanned without being asked
 FOR_AN_AUDIENCE = (ProjectType.product_tool.value, ProjectType.content_engine.value, ProjectType.saas.value)
 UNREADABLE = 20         # stored scans that may be passed over to find a good one
+
+
+NOT_FILED = "Its findings could not be filed."
 
 
 class ScanError(Exception):
@@ -349,21 +354,22 @@ async def _named(run: _Run, pages: list[scan_web.Read], question: str, items: st
         for item in _items(answer, items):
             page = _page(batch, item.get("page"))
             name = page and rules.name_on(item.get("name"), page.text)
-            if not name or rules.slug(name) == rules.slug(run.name):
+            if not name or rules.same_as(name) == rules.same_as(run.name) \
+                    or run.own_host and rules.on_its_site(name, f"https://{run.own_host}"):
                 continue
             own = rules.on_its_site(name, page.url)
             claim = run.claim(item.get("quote"), page, None if own else name)
             if claim is None:
                 continue
-            first = found.setdefault(rules.slug(name), _Found(name, claim, set(), item))
-            first.hosts.add(rules.host(page.url))
+            first = found.setdefault(rules.same_as(name), _Found(name, claim, set(), item))
             if claim.whole and not first.claim.whole:
                 first.claim, first.extra = claim, item
     if asked and not answered:
         raise ScanError("no model could read the pages (" + "; ".join(dict.fromkeys(run.failures)) + ")")
     for one in found.values():
-        # Beyond those it was found on: every page read that has its name
-        one.hosts |= {rules.host(p.url) for p in pages if rules.name_on(one.name, p.text)}
+        # The sites that name it, its own apart
+        one.hosts = {rules.host(p.url) for p in pages
+                     if rules.name_on(one.name, p.text) and not rules.on_its_site(one.name, p.url)}
     return sorted(found.values(), key=lambda f: -len(f.hosts))
 
 
@@ -424,12 +430,14 @@ async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tup
     kept = {p.url for p in pages}
     rival = rival.model_copy(update={
         "url": rules.its_address(rival.name, [p.url for p in own]) or (old.url if old else None), "pages": pages,
-        "misses": old.misses + 1 if old and not whole else 0})
+        "misses": old.misses + 1 if known and not whole else 0})
 
     def still(claims) -> list[Claim]:
         """What it said last time and still says, as of today, or said on a page that couldn't be read."""
         return [c.model_copy(update={"read_on": run.today}) if c.url in whole else c for c in claims if c and (
-            rules.stands(c, whole[c.url]) if c.url in whole else c.url in kept or not whole)]
+            rules.stands(c, whole[c.url]) if c.url in whole else c.url in kept
+            # From a search engine's summary: until there is a newer one
+            or not c.whole and not own and run.today - c.read_on < SUMMARY_LASTS)]
     # Those with a price first: only PAGES_ASKED are shown to the model
     shown = sorted(own, key=lambda p: (not rules.PRICE.search(p.text), not p.whole))[:PAGES_ASKED]
     said = {}
@@ -452,11 +460,12 @@ async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tup
 def _whom(found: list[_Found], before: Scan | None) -> list[Rival]:
     """Whom to look at: those of the last scan first, since what changed can only be told of the same ones.
     One that no page names any more makes room for a new one that several sites name."""
-    named = {rules.slug(f.name): f for f in found}
+    named = {rules.same_as(f.name): f for f in found}
     chosen = []
     for r in before.rivals if before else []:
-        f = named.pop(rules.slug(r.name), None)
-        if r.misses < rules.MOST_MISSES:
+        f = named.get(rules.same_as(r.name))
+        if r.misses < rules.MOST_MISSES:    # else it starts afresh, if it is still named
+            named.pop(rules.same_as(r.name), None)
             chosen.append(Rival(name=r.name, url=r.url, named_by=len(f.hosts) if f else 0, named=f.claim if f else r.named))
     for f in named.values():    # the most named first
         if len(chosen) >= rules.MOST_RIVALS:
@@ -475,10 +484,10 @@ async def _competitors(run: _Run, before: Scan | None) -> dict:
     pages = await _first_pages(run, [f"best {words['what']} for {words['audience']}", *alternatives,
                                      f"{words['what']} pricing comparison"])
     found = await _named(run, pages, RIVALS, "rivals")
-    known = {rules.slug(r.name): r for r in before.rivals} if before else {}
+    known = {rules.same_as(r.name): r for r in before.rivals} if before else {}
     rivals, changes = [], []
     for rival in _whom(found, before):
-        old = known.get(rules.slug(rival.name))
+        old = known.get(rules.same_as(rival.name))
         if run.late():
             if old:
                 rivals.append(old)  # as it was, with its dates
@@ -490,9 +499,10 @@ async def _competitors(run: _Run, before: Scan | None) -> dict:
     everyone = [Named(name=f.name, named_by=len(f.hosts), claim=f.claim) for f in found]
     if before:
         changes = rules.newcomers(before, everyone) + changes
-    taken = {rules.slug(r.name) for r in rivals}
-    return {"rivals": rivals, "changes": changes, "compared_with": before.on if before else None,
-            "also_named": [n for n in everyone if rules.slug(n.name) not in taken][:rules.MOST_ALSO]}
+    taken = {rules.same_as(r.name) for r in rivals}
+    seen = [*(before.known if before else []), *(rules.same_as(n.name) for n in (*rivals, *everyone))]
+    return {"rivals": rivals, "changes": changes, "known": list(dict.fromkeys(reversed(seen)))[:rules.MOST_KNOWN], "compared_with": before.on if before else None,
+            "also_named": [n for n in everyone if rules.same_as(n.name) not in taken][:rules.MOST_ALSO]}
 
 
 def zone() -> ZoneInfo:
@@ -644,15 +654,20 @@ async def _do(project: Project, kind: Kind, actor: str, tools: Tools | None) -> 
     try:
         async with AsyncSessionLocal() as db:
             before = await latest(db, project.id, kind)
-        found = await scan(kind, project, before, tools or Tools.from_settings(get_settings()))
+        try:
+            async with asyncio.timeout(MOST_SECONDS):
+                found = await scan(kind, project, before, tools or Tools.from_settings(get_settings()))
+        except TimeoutError:
+            raise ScanError(f"it took longer than {MOST_SECONDS // 60} minutes") from None
         if await emit(KIND, EVENT_SOURCE, module="scout", payload=found.model_dump(mode="json"),
                       latency_ms=int((time.monotonic() - started) * 1000), **about) is None:
             raise ScanError("the scan could not be stored")
         try:
             await _keep_findings(found)
         except Exception:
+            # The scan itself is kept and good
             logger.exception("The findings of Scout's %s scan of %s", kind, project.key)
-            raise ScanError("the scan is kept, but its findings could not be filed") from None
+            found.notes.append(NOT_FILED)
         return found
     except Exception as e:
         reason = str(e) if isinstance(e, ScanError) else f"internal error ({type(e).__name__})"
@@ -776,6 +791,8 @@ async def run_job(tools: Tools | None = None) -> str | None:
         return SKIPPED
     project, kind = todo
     found = await run_one(project, kind, EVENT_SOURCE, tools)
+    if NOT_FILED in found.notes:
+        raise ScanError(f"The scan of {project.key} is kept, but its findings could not be filed")
     logger.info("Scout's %s scan of %s: %s, %d pages read", kind, project.key, found.result, found.pages_read)
     return None
 

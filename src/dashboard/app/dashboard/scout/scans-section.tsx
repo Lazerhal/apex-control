@@ -115,6 +115,7 @@ function ScanCard({ scan }: { scan: Scan }) {
 export function ScansSection({ project }: { project: string }) {
   const [page, setPage] = useState<ScansPage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null); // gone once a later load works
   const [chosen, setChosen] = useState('');
   const [starting, setStarting] = useState(false);
 
@@ -123,10 +124,12 @@ export function ScansSection({ project }: { project: string }) {
   const load = useCallback(() => {
     const id = ++newest.current;
     return apiFetch('/api/scout/scans').then((data: ScansPage) => {
-      if (id === newest.current) setPage(data);
+      if (id !== newest.current) return;
+      setPage(data);
+      setLoadError(null);
     }, (e: unknown) => {
       console.error(e);
-      if (id === newest.current) setError('Could not load the scans.');
+      if (id === newest.current) setLoadError('Could not load the scans.');
     });
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -151,7 +154,7 @@ export function ScansSection({ project }: { project: string }) {
     setStarting(false);
   };
 
-  if (!page) return error ? <p role="alert" style={{ fontSize: '13px', color: '#EF4444' }}>{error}</p> : null;
+  if (!page) return loadError ? <p role="alert" style={{ fontSize: '13px', color: '#EF4444' }}>{loadError}</p> : null;
   const ready = page.projects.filter(p => !p.why_not);
   const key = ready.some(p => p.key === chosen) ? chosen : ready.some(p => p.key === project) ? project : ready[0]?.key ?? '';
   const shown = shownScans(page, project);
@@ -173,7 +176,7 @@ export function ScansSection({ project }: { project: string }) {
           {going && <span role="status" style={small}>Looking at {going.project} now ({going.kind}). This takes some minutes.</span>}
         </div>
       )}
-      {error && <p role="alert" style={{ fontSize: '13px', color: '#EF4444' }}>{error}</p>}
+      {[error, loadError].filter(Boolean).map(m => <p key={m} role="alert" style={{ fontSize: '13px', color: '#EF4444' }}>{m}</p>)}
       {failureLines(page, project).map(line => <p key={line} style={{ fontSize: '12px', color: '#F59E0B', margin: '0 0 8px', overflowWrap: 'anywhere' }}>{line}</p>)}
       {refused.map(p => <p key={p.key} style={{ ...small, margin: '0 0 8px' }}>{p.key} can&apos;t be scanned: {p.why_not}.</p>)}
       {shown.length === 0

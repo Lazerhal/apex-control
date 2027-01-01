@@ -29,6 +29,7 @@ MOST_PLACES, MOST_RIVALS = 5, 6     # looked at closely
 ENOUGH = 3                          # fewer of them than this is a thin result
 MOST_OFFERS = 4
 MOST_ALSO = 10
+MOST_KNOWN = 300                    # names that count as seen before
 MOST_MISSES = 3                     # scans in a row that a competitor's site could not be read
 QUOTE_CHARS, NAME_CHARS, ABOUT_CHARS = 240, 60, 400
 NEAR = 600                          # characters between a name and what is said about it
@@ -111,6 +112,7 @@ class Scan(BaseModel):
     rivals: list[Rival] = []
     also_named: list[Named] = []
     changes: list[Change] = []
+    known: list[str] = []       # every competitor named in this scan or an earlier one (same_as)
     compared_with: date | None = None   # the day of the scan that changes counts from
     private: bool               # only the models on this PC read for it
     models: list[str]
@@ -156,7 +158,7 @@ def search_words(value) -> str | None:
 def names_it(words: str, name: str, key: str) -> bool:
     """Whether search words give a project away: its name, however it is spaced, or its key."""
     squashed = re.sub(r"[^a-z0-9]", "", words.lower())
-    return _letters(name) in squashed or key.lower() in re.findall(r"[a-z0-9]+", words.lower())
+    return same_as(name) in squashed or key.lower() in re.findall(r"[a-z0-9]+", words.lower())
 
 
 # ── What a page says ──────────────────────────────────────────────
@@ -170,7 +172,7 @@ PRICE = re.compile(
     r"(?:\s?(?:/|per\b|a\b)\s?(?:mo(?:nth)?|yr|year|user|seat|member|week|day)\b)?", re.IGNORECASE)
 FREE = re.compile(r"\bfree\b", re.IGNORECASE)
 FORBIDS = re.compile(
-    r"\b(?:no|not|never|don't|do not|without|zero)\b[^.!?]{0,60}\b(?:promot\w*|advertis\w*|ads?|spam\w*|solicit\w*|"
+    r"\b(?:no|not|never|don't|do not|without|zero)\b[^.!?]{0,60}\b(?:promot\w*|advertis\w*|ads?|solicit\w*|"
     r"market(?:ing)?|self[- ]?promo\w*)|\b(?:prohibited|forbidden|banned|not (?:be )?(?:allowed|permitted)|"
     r"will be (?:removed|deleted))\b", re.IGNORECASE)
 # Said of a rule that forbids, but for something
@@ -193,10 +195,14 @@ def quoted(quote, text: str) -> tuple[str, int] | None:
     """The quote in the page's own words and where it is in flat(text), or None if it isn't there.
     Words that were cut at an end are made whole."""
     wanted = _fold(flat(quote)).strip(" \"'.,;:-") if isinstance(quote, str) else ""
-    if len(wanted) < 4 or (" " not in wanted and not PRICE.search(wanted)) or LINK.search(wanted):
-        return None
     page = flat(text)
-    at = _fold(page).find(wanted)
+    if PRICE.fullmatch(wanted):     # a price alone, and not the start of a larger one
+        found = re.search(re.escape(wanted) + r"(?![.,]?\d)", _fold(page))
+        at = found.start() if found else -1
+    elif len(wanted) < 4 or (" " not in wanted and not PRICE.search(wanted)) or LINK.search(wanted):
+        return None
+    else:
+        at = _fold(page).find(wanted)
     if at < 0:
         return None
     end = at + len(wanted)
@@ -248,6 +254,10 @@ def excerpt(text: str, limit: int, about: re.Pattern | None = None) -> str:
 
 # ── Names ─────────────────────────────────────────────────────────
 
+# Endings where each customer has a name of its own in front
+HOSTED = ("substack.com", "beehiiv.com", "ghost.io", "github.io", "wordpress.com", "blogspot.com", "tumblr.com",
+          "discourse.group", "webflow.io", "wixsite.com", "myshopify.com", "vercel.app", "netlify.app")
+SECOND = ("co", "com", "net", "org", "ac", "edu", "gov")     # as in example.co.uk
 # Hosts where many places live, each under a path of its own
 SHARED = ("reddit.com", "facebook.com", "discord.com", "discord.gg", "linkedin.com", "groups.google.com", "github.com",
           "medium.com", "apps.apple.com", "play.google.com", "chromewebstore.google.com", "producthunt.com",
@@ -262,7 +272,8 @@ def slug(name: str) -> str:
     return "-".join(words)[:50] or sha1(name.encode()).hexdigest()[:12]
 
 
-def _letters(name: str) -> str:
+def same_as(name: str) -> str:
+    """What two ways to write one name have in common: DIY Cut List, DIYCutlist and diycutlist.com."""
     words = slug(name).split("-")
     return "".join(w for w in words if w not in COMMON) or "".join(words)
 
@@ -283,18 +294,20 @@ def host(url: str) -> str:
 def on_its_site(name: str, url: str) -> bool:
     """Whether the address is the named place's own, by its name: lawnstarter.com is LawnStarter's, and
     reddit.com/r/lawncare is r/lawncare's."""
-    letters, where = _letters(name), host(url)
+    letters, where = same_as(name), host(url)
     shared = next((h for h in SHARED if where == h or where.endswith(f".{h}")), None)
-    if shared and _letters(shared.split(".")[-2]) != letters:
+    if shared and same_as(shared.split(".")[-2]) != letters:
         pieces = [re.sub(r"[^a-z0-9]", "", piece) for piece in urlsplit(url).path.lower().split("/")]
         if name.lower().startswith("r/"):
             return "r" in pieces[:-1] and slug(name[2:]).replace("-", "") in pieces
         return len(letters) >= 4 and letters in pieces
     labels = where.split(".")
-    # The name in front of the ending, whatever the ending has: example.co.uk, app.example.com
-    return any(re.sub(r"[^a-z0-9]", "", label) in (letters, slug(name).replace("-", ""))
-               or (len(letters) >= 5 and re.sub(r"[^a-z0-9]", "", label).startswith(letters))
-               for label in labels[:-1] or labels)
+    # The one name someone registered: of app.example.com and example.co.uk it is example. What stands in
+    # front of it is his to choose, so example.reviews.com is the reviews' page on Example, not Example's
+    ending = 2 if any(where.endswith(f".{h}") for h in HOSTED) \
+        or len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SECOND else 1
+    label = re.sub(r"[^a-z0-9]", "", labels[-ending - 1]) if len(labels) > ending else ""
+    return label in (letters, slug(name).replace("-", "")) or (len(letters) >= 5 and label.startswith(letters))
 
 
 def its_address(name: str, urls: Iterable[str]) -> str | None:
@@ -309,11 +322,9 @@ def promotion_of(said, rules: Claim | None) -> Promotion:
     so that no one is sent where he isn't wanted."""
     if rules is None:
         return "unknown"
-    if said in ("limited", "forbidden"):
-        return said
-    if FORBIDS.search(rules.quote):
+    if FORBIDS.search(rules.quote) and said != "forbidden":
         return "limited" if BUT_FOR.search(rules.quote) else "forbidden"
-    return "allowed" if said == "allowed" else "unknown"
+    return said if said in ("allowed", "limited", "forbidden") else "unknown"
 
 
 # ── What changed ──────────────────────────────────────────────────
@@ -341,12 +352,12 @@ def changed(old: Rival, new: Rival, texts: dict[str, str]) -> list[Change]:
 
 
 def newcomers(before: Scan, named: list[Named]) -> list[Change]:
-    """Of all that is named now, looked at or not, what the last scan hadn't found."""
-    known = {slug(r.name) for r in before.rivals} | {slug(n.name) for n in before.also_named}
+    """Of all that is named now, looked at or not, what no scan had found."""
+    known = {*before.known, *(same_as(r.name) for r in (*before.rivals, *before.also_named))}
     return [Change(rival=n.name, kind="new", url=n.claim.url, since=before.on,
-                   text=f"Not in the last scan: {n.named_by} site{'s' if n.named_by != 1 else ''} "
+                   text=f"Not seen before: {n.named_by} site{'s' if n.named_by != 1 else ''} "
                         f"name{'s' if n.named_by == 1 else ''} it now.", now=n.claim.quote)
-            for n in named if slug(n.name) not in known][:MOST_RIVALS]
+            for n in named if n.named_by and same_as(n.name) not in known][:MOST_RIVALS]
 
 
 # ── How good the result is ────────────────────────────────────────
@@ -452,8 +463,8 @@ def drafts(scan: Scan) -> list[Draft]:
             found.append(Draft(
                 **common, ref=f"{SOURCE} rival {slug(c.rival)}", type="monetisation",
                 title=f"{c.rival} is a competitor Scout had not seen before"[:200],
-                rationale=f"{named_by} sites name it beside products like {scan.name}, and the scan of "
-                          f"{day(c.since)} had not found it.",
+                rationale=f"{named_by} sites name it beside products like {scan.name}, and no scan up to "
+                          f"{day(c.since)} had found it.",
                 signals=[proof(claim) for claim in claims if claim],
                 suggested_action=f"Look at {url or c.url} and see what it does that {scan.name} doesn't.",
                 expected_benefit="No surprise from a competitor"))

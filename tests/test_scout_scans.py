@@ -182,7 +182,7 @@ PAGE = "The  best tools.\n“DeckPro” draws decks — from $9.99/month.\nFence
 @pytest.mark.parametrize("quote, kept", [
     ('"DeckPro" draws decks - from $9.99/month', "DeckPro” draws decks — from $9.99/month"),
     ("raws decks", "draws decks"),                  # a word cut at its start is made whole
-    ("DeckPro draws decks for $5", None), ("decks", None), ("", None), (None, None), ("$9.99/month", "$9.99/month")])
+    ("$9.9", None), ("$9", None), ("DeckPro draws decks for $5", None), ("decks", None), ("", None), (None, None), ("$9.99/month", "$9.99/month")])
 def test_a_quote_has_to_stand_on_the_page(quote, kept):
     found = scan_rules.quoted(quote, PAGE)
     assert (found and found[0]) == kept
@@ -206,7 +206,8 @@ def test_prices():
     ("The Deck Forum", "https://deck.example/", True), ("DeckPro", "https://bestdecks.example/deckpro", False),
     ("r/lawncare", "https://www.reddit.com/r/lawncare/about", True), ("r/lawncare", "https://www.reddit.com/r/decks/", False),
     ("Reddit", "https://www.reddit.com/", True), ("Deck Builders United", "https://www.facebook.com/groups/deckbuildersunited", True),
-    ("DeckPro", "https://www.g2.com/products/fenceco/reviews", False), ("Ace", "https://acehardware.example", False)])
+    ("DeckPro", "https://deckpro.reviews.example/", False), ("DeckPro", "https://deckpro.substack.com/p/1", True),
+    ("DeckPro", "https://www.deckpro.co.uk/", True), ("DeckPro", "https://www.g2.com/products/fenceco/reviews", False), ("Ace", "https://acehardware.example", False)])
 def test_whose_site_it_is(name, url, own):
     assert scan_rules.on_its_site(name, url) is own
 
@@ -219,6 +220,8 @@ def test_promotion_is_held_against_its_words():
     assert scan_rules.promotion_of("allowed", rules("No self-promotion of any kind")) == "forbidden"
     assert scan_rules.promotion_of("allowed", rules("No self-promotion except on Fridays")) == "limited"
     assert scan_rules.promotion_of(None, rules("Promotion is not allowed")) == "forbidden"
+    assert scan_rules.promotion_of("limited", rules("No self-promotion of any kind")) == "forbidden"
+    assert scan_rules.promotion_of("limited", rules("Share it on Fridays")) == "limited"
     assert scan_rules.promotion_of("forbidden", rules("No self-promotion")) == "forbidden"
     assert scan_rules.promotion_of("whatever", rules("Submit your site here")) == "unknown"
 
@@ -549,6 +552,56 @@ async def test_no_room_or_time_left_is_no_miss(monkeypatch):
     assert third.rivals[0].price == first.rivals[0].price and third.rivals[0].offers == first.rivals[0].offers
 
 
+async def test_a_competitor_without_a_page_of_its_own_is_no_miss():
+    before = None
+    for _ in range(5):
+        before = await scans.scan(COMPETITORS, a_project(), before, make_tools(
+            Web(**rival_web()), Model("nvidia", rival_answers())))
+        before.on -= timedelta(days=30)
+        fence = before.rivals[1]
+        assert (fence.name, fence.misses, fence.named_by) == ("FenceCo", 0, 1)
+
+
+async def test_the_project_and_a_site_naming_itself_do_not_count():
+    web = Web(**rival_web())
+    web.pages["https://top.example/best"] += "<p>DeckPlans draws decks too.</p>"
+    web.found["pricing comparison"] = [("https://deckpro.example/pricing", "s")]    # its own page names it, too
+    answers = rival_answers()
+    named = answers[scans.RIVALS]
+    answers[scans.RIVALS] = lambda user: {"rivals": [*named(user)["rivals"], {
+        "name": "DeckPlans", "page": page_of(user, "top.example"), "quote": "DeckPlans draws decks too"}]}
+    found = await scans.scan(COMPETITORS, a_project(), None, make_tools(web, Model("nvidia", answers)))
+    assert [(r.name, r.named_by) for r in found.rivals] == [("DeckPro", 2), ("FenceCo", 1)]
+    assert found.also_named == [] and set(found.known) == {"deckpro", "fenceco"}
+
+
+def test_what_an_earlier_scan_named_is_not_new():
+    before = a_scan(rivals=[a_rival()], known=["deckpro", "oldie"])
+    named = [scan_rules.Named(name=n, named_by=2, claim=a_claim(f"{n} is good")) for n in ("Deck Pro", "Oldie", "Fresh")]
+    assert [c.rival for c in scan_rules.newcomers(before, named)] == ["Fresh"]
+
+
+async def test_a_scan_that_takes_too_long_is_kept_as_failed(client, db, monkeypatch):
+    await live_project(client)
+    monkeypatch.setattr(scans, "MOST_SECONDS", 0.05)
+    monkeypatch.setattr(scans, "scan", lambda *a: asyncio.sleep(5))
+    with pytest.raises(scans.ScanError, match="longer than"):
+        await scans.run_one(await the_project(), GROWTH, "tester", make_tools(Web(), Model("nvidia")))
+    assert await db.fetchval("select count(*) from events where kind = 'scout.scan.failed'") == 1
+
+
+async def test_a_scan_is_good_when_only_its_findings_fail(client, db, monkeypatch):
+    await live_project(client)
+
+    async def broken(found):
+        raise OSError("the database went away")
+    monkeypatch.setattr(scans, "_keep_findings", broken)
+    with pytest.raises(scans.ScanError, match="is kept, but"):      # the supervisor hears of it
+        await scans.run_job(make_tools(Web(**GROWTH_WEB), Model("nvidia", growth_answers())))
+    page = (await client.get("/api/scout/scans")).json()
+    assert len(page["latest"]) == 1 and page["failures"] == []
+
+
 def test_a_new_competitor_gets_a_place():
     known = [a_rival(f"Old{n}") for n in "abcdef"]
     before = a_scan(rivals=known)
@@ -720,7 +773,7 @@ async def test_the_job(client, db, monkeypatch):
     assert await scans.run_job(tools) is None
     assert await db.fetchval("select count(*) from events where kind = 'scout.scan'") == 1
     (spec,) = [j for j in jobs.JOBS if j.id == "scout-scans"]
-    assert spec.timeout_seconds > scans.RUN_SECONDS + 185 + 125 + scans.GPU_WAIT
+    assert spec.timeout_seconds > scans.MOST_SECONDS > scans.RUN_SECONDS + 185 + 125 + scans.GPU_WAIT
 
 
 # ── Telegram ──────────────────────────────────────────────────────

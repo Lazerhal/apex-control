@@ -339,7 +339,7 @@ JOBS = (
                     "is false.",
         # Away from the overnight batch (1:30) and the looks that start at 5:10
         trigger=lambda tz: CronTrigger(hour=4, minute=40, timezone=tz),
-        # It begins nothing new after 35 minutes (RUN_SECONDS), and one question takes at most 11 more
+        # It begins nothing new after 35 minutes, and is given up after 55 (MOST_SECONDS)
         run=scout_scans, timeout_seconds=3600, grace_seconds=2 * 3600, module="scout", quiet=True),
     JobSpec(
         id="reuse-check", name="Reuse registry",

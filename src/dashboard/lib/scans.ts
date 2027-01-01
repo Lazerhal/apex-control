@@ -54,6 +54,7 @@ export type Scan = {
   rivals: Rival[];
   also_named: { name: string; named_by: number; claim: Claim }[];
   changes: ScanChange[];
+  known: string[];
   compared_with: string | null;
   private: boolean;
   models: string[];
