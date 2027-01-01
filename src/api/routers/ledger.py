@@ -13,6 +13,9 @@ A change carries through to the projects' docs, which the other pages show. In t
 transaction, the docs' cost items and services that had Ledger's figure for the vendor take the
 new one (src/ledger/follow.py). Right after it, each project's monthly figures are written again
 (src/ledger/totals.py), as the hourly job does.
+
+/api/ledger/purchases is what was bought once (src/ledger/purchases.py): a list of its own, in none
+of those monthly figures.
 """
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,12 +29,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.ledger_schemas import (
     DependencyUpdate, LedgerDependencyItem, LedgerGapItem, LedgerProjectItem, LedgerProjectStatus,
     LedgerRenewalItem, LedgerResponse, LedgerTotals, LedgerVendorItem, LedgerVendorUse,
-    VendorCreate, VendorUpdate)
-from src.api.schemas import MessageResponse, TaskBoardProject
-from src.db.models import LedgerDependency, LedgerVendor, Project
+    PurchaseCreate, PurchaseItem, PurchasesResponse, PurchaseTotal, VendorCreate, VendorUpdate)
+from src.api.schemas import MessageResponse, ProjectKeyRef, TaskBoardProject
+from src.config import get_settings
+from src.db.models import LedgerDependency, LedgerPurchase, LedgerVendor, Project
 from src.db.session import get_db
 from src.events import emit
-from src.ledger import follow
+from src.ledger import follow, purchases
 from src.ledger.load import load_register
 from src.ledger.lock import ledger_lock
 from src.ledger.register import amount
@@ -306,3 +310,75 @@ async def docs_take_ledgers_figure(vendor_id: uuid.UUID, key: str,
                payload={"vendor_id": str(vendor_id), "docs_lines": changed})
     await after_edit()
     return await _vendor_item(db, vendor_id)
+
+
+# ── Things bought once ────────────────────────────────────────────
+
+def _purchase(row: LedgerPurchase, project: Project | None) -> PurchaseItem:
+    return PurchaseItem(id=row.id, project=_ref(project) if project else None,
+                        bought_on=row.bought_on, shop=row.shop, amount_usd=amount(row.amount_usd),
+                        tax_usd=amount(row.tax_usd), note=row.note, source=row.source,
+                        created_at=row.created_at)
+
+
+@router.get("/purchases", response_model=PurchasesResponse)
+async def list_purchases(days: int = Query(90, ge=1, le=36_600),
+                         project: ProjectKeyRef | None = None, shared: bool = False,
+                         most: int = Query(purchases.LISTED, ge=1, le=purchases.MOST_LISTED),
+                         db: AsyncSession = Depends(get_db)):
+    """What was bought once in the last `days` days, the newest `most` first: for one project, only
+    what belongs to none (shared), or everything. The totals count them all."""
+    # One snapshot, as above: the list and its totals agree
+    await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    project_id = (await _project(db, project)).id if project else None
+    found = await purchases.recent(db, days, project_id, shared, most)
+    return PurchasesResponse(
+        days=days, since=found.since, timezone=get_settings().apex_timezone,
+        total_usd=found.total_usd, count=found.count,
+        projects=[PurchaseTotal(project=_ref(p) if p else None, total_usd=total, count=count)
+                  for p, total, count in found.totals],
+        items=[_purchase(row, p) for row, p in found.rows])
+
+
+@router.post("/purchases", response_model=PurchaseItem, status_code=201)
+async def book_purchase(data: PurchaseCreate, db: AsyncSession = Depends(get_db)):
+    """Books one. 409 when one with the same shop, day and amount is there, unless `again`: a
+    receipt sent twice must not count twice."""
+    if data.bought_on > purchases.today():
+        raise HTTPException(status_code=422, detail="That day has not come yet")
+    await ledger_lock(db)  # so that two of the same at once can't both find none
+    project = await _project(db, data.project) if data.project else None
+    if not data.again and (there := await purchases.same(db, data.bought_on, data.shop,
+                                                         data.amount_usd)) is not None:
+        booked_for = await db.get(Project, there.project_id) if there.project_id else None
+        raise HTTPException(status_code=409, detail=(
+            f"${there.amount_usd:,.2f} at {there.shop} on {there.bought_on} is booked already, "
+            + (f"for {booked_for.key or booked_for.name}" if booked_for else "as shared")))
+    row = LedgerPurchase(project_id=project.id if project else None, bought_on=data.bought_on,
+                         shop=data.shop, amount_usd=data.amount_usd, tax_usd=data.tax_usd,
+                         note=data.note, source=data.source)
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    if project:
+        await db.refresh(project)
+    item = _purchase(row, project)
+    # Not the shop or the amount: events are shown and kept in more places than the books
+    await emit("ledger.purchase.booked", "api", module="ledger",
+               project_id=project.id if project else None, payload={"purchase_id": str(item.id)})
+    return item
+
+
+@router.delete("/purchases/{purchase_id}", response_model=MessageResponse)
+async def remove_purchase(purchase_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """Takes one out, for one booked by mistake."""
+    await ledger_lock(db)
+    row = await db.get(LedgerPurchase, purchase_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Purchase not found")
+    project_id = row.project_id
+    await db.delete(row)
+    await db.commit()
+    await emit("ledger.purchase.removed", "api", module="ledger", project_id=project_id,
+               payload={"purchase_id": str(purchase_id)})
+    return {"message": "Purchase removed"}
