@@ -3,7 +3,7 @@ set -euo pipefail
 export PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/local/bin:/usr/bin:/bin
 cd /home/lazerhal/repos/apex-control
 [ -z "$(git status --porcelain)" ] || { echo "STOP: live folder has local changes"; exit 1; }
-# The version from before a deploy, kept from just before Pull until every step is done. While it is
+# The version from before a deploy, kept from just before Pull until the services run again. While it is
 # there, the last deploy didn't finish. It sits in .git, where git status doesn't see it
 UNFINISHED=$(git rev-parse --git-path apex-deploy-unfinished)
 git fetch -q origin main
@@ -56,8 +56,9 @@ if grep -q '^src/dashboard/' <<< "$CHANGED"; then
   (cd src/dashboard && npm ci --silent && npm run build --silent)
   sudo /usr/bin/systemctl restart apex-dashboard
 fi
-rm -f "$UNFINISHED"
 sleep 6
-echo "== Status"; systemctl is-active apex-api apex-bot apex-dashboard apex-forge-worker
+echo "== Status"; systemctl is-active apex-api apex-bot apex-dashboard apex-forge-worker \
+  || { echo "STOP: not all of these run (API, bot, dashboard, worker). Once that is fixed, deploy again"; exit 1; }
+rm -f "$UNFINISHED"
 curl -sf http://127.0.0.1:8001/health && echo
 git log -1 --oneline

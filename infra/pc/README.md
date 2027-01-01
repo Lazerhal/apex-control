@@ -22,7 +22,7 @@ dump as it was. A good second run on a day still replaces the first. It deletes 
 `F:\APEX-backups` itself only: a copy in a folder inside it, such as `keep`, stays until you delete it.
 
 **`apex-deploy`** keeps the version from before in `.git/apex-deploy-unfinished` from just before Pull until
-its last step is done. When it stopped in between, run it again once the cause is fixed. It says that the
+all four services run again. When it stopped in between, run it again once the cause is fixed. It says that the
 last deploy stopped, and does every step after Pull again for all that changed since that version, with
 what was merged since. That includes the restarts, so a build that the Forge worker is doing can be cut
 off. When the database already has its changes and nothing new has a migration, it makes no new backup,

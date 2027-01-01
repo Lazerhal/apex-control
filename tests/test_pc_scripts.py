@@ -57,9 +57,18 @@ echo "mv" >> "$LOG"
 case "$MODE" in
   rename-refused) exit 1 ;;
   rename-refused-once) [ -e "$LOG.mv" ] || { touch "$LOG.mv"; exit 1; } ;;
+  rename-refused-lookalike) touch -r "${@: -2:1}" "${@: -1}"; exit 1 ;;
   rename-done-with-error) /bin/mv "$@"; exit 1 ;;
 esac
 exec /bin/mv "$@"
+'''
+FAKE_DD = r'''
+echo "dd" >> "$LOG"
+case "$MODE" in
+  flush-fails) exit 1 ;;
+  flush-fails-once) [ -e "$LOG.dd" ] || { touch "$LOG.dd"; exit 1; } ;;
+esac
+exec /usr/bin/dd "$@"
 '''
 FAKE_FIND = r'''
 [ "$MODE" != delete-fails ] || { echo "find: Cannot allocate memory" >&2; exit 1; }
@@ -73,7 +82,7 @@ class Backup:
         self.dest.mkdir(parents=True)
         self.log = tmp / "calls.log"
         self.bin = tmp / "bin"
-        for name, text in {"docker": FAKE_BACKUP_DOCKER, "mv": FAKE_MV, "find": FAKE_FIND,
+        for name, text in {"docker": FAKE_BACKUP_DOCKER, "mv": FAKE_MV, "dd": FAKE_DD, "find": FAKE_FIND,
                            "sleep": ":"}.items():
             stand_in(self.bin / name, text)
         self.script = copy_script("apex-backup.sh", tmp / "apex-backup.sh",
@@ -116,7 +125,7 @@ def test_a_good_backup_gets_the_days_name(backup, earlier):
     assert time.time() - (backup.dest / DUMP).stat().st_mtime < 60
 
 
-@pytest.mark.parametrize("mode", ["dump-fails", "cut-off", "rename-refused"])
+@pytest.mark.parametrize("mode", ["dump-fails", "cut-off", "flush-fails", "rename-refused"])
 @pytest.mark.parametrize("earlier", [False, True])
 def test_a_failed_backup_leaves_the_earlier_one_and_no_half_file(backup, mode, earlier):
     if earlier:
@@ -130,13 +139,20 @@ def test_a_failed_backup_leaves_the_earlier_one_and_no_half_file(backup, mode, e
         assert (backup.dest / DUMP).read_text() == "PGDMP earlier END"
 
 
-@pytest.mark.parametrize("mode", ["read-fails-once", "rename-refused-once", "rename-done-with-error"])
+@pytest.mark.parametrize("mode", ["flush-fails-once", "read-fails-once", "rename-refused-once", "rename-done-with-error"])
 def test_a_passing_error_of_the_windows_drive_is_no_failure(backup, mode):
     backup.add(DUMP)
     done = backup.run(mode)
     assert done.returncode == 0, done.stderr
     assert backup.names() == [DUMP]
     assert (backup.dest / DUMP).read_text() == "PGDMP new dump END"
+
+
+def test_an_earlier_dump_of_the_same_size_and_time_is_not_taken_for_the_new_one(backup):
+    backup.add(DUMP, text="PGDMP old dump END")  # as long as the new one
+    done = backup.run("rename-refused-lookalike")
+    assert done.returncode != 0 and "Backup written" not in done.stdout
+    assert (backup.dest / DUMP).read_text() == "PGDMP old dump END"
 
 
 @pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL])
@@ -370,6 +386,16 @@ def test_a_stop_before_pull_changes_nothing(deploy):
     done, calls = deploy.run()
     assert done.returncode == 0 and "stopped before" not in done.stdout
     assert after_pull(calls) == AFTER_PULL
+
+
+def test_a_service_that_does_not_come_up_leaves_the_deploy_unfinished(deploy):
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(stop_at="systemctl is-active")
+    assert done.returncode != 0 and "STOP: not all of these run" in done.stdout
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "sudo /usr/bin/systemctl restart apex-api" in calls
+    assert_up_to_date(deploy)
 
 
 def test_a_newer_pr_after_the_stop_brings_both(deploy):
