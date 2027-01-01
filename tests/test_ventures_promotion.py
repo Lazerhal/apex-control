@@ -78,11 +78,15 @@ def test_every_way_is_a_kind_of_the_cmo():
     (GOOD + " Hi [Name]", "nothing to fill in"),
     (GOOD + " Or see https://other.example.com", "no address"),
     (GOOD + " " + "x" * 400, "too long"),
+    ("x" * (400 - len(" [link]") - 2) + " [link]", "too long"),  # with the address in its place
     ("The best page for hunters: [link]", "doesn't say this: best"),
     ("It is free for hunters. [link]", "doesn't say this: free"),
     ("Hunters love it, and people say so. [link]", "doesn't say this: people say"),
     ("It has 12 stories for hunters. [link]", "not in the material: 12"),
     ("It has five stories for hunters. [link]", "not in the material: five"),
+    ("It has twenty stories for hunters. [link]", "not in the material: twenty"),
+    ("It has forty-five stories for hunters. [link]", "not in the material: forty"),
+    ("It has fifteen stories for hunters. [link]", "not in the material: fifteen"),
     ("A page for hunters in Texas. [link]", "not in the material: Texas"),
     ("GGD has stories for hunters. [link]", "not in the material: GGD"),
 ])
@@ -242,6 +246,18 @@ async def test_a_project_parked_while_the_model_wrote_gets_none(client, db):
     assert (await promotion.look(Slow())).none == {"GGD": "it isn't live any more"}
 
 
+async def test_a_pause_while_the_model_wrote_stops_the_job_but_not_a_hand_run(client, db):
+    await live(client, db)
+
+    class Pausing(Model):
+        async def complete(self, *args, **options):
+            await client.post("/api/control/pause")
+            return await super().complete(*args, **options)
+    result = await promotion.look(Pausing())
+    assert (result.stopped, result.made) == ("APEX was paused", {}) and await drafted(client) == []
+    assert (await promotion.look(Pausing(), "GGD", asked=True)).made
+
+
 async def test_two_looks_at_once_file_one(client, db):
     await live(client, db)
 
@@ -253,6 +269,33 @@ async def test_two_looks_at_once_file_one(client, db):
             return await super().complete(*args, **options)
     result = await promotion.look(Twice())
     assert "still waits" in result.none["GGD"] and len(await drafted(client)) == 1
+
+
+async def test_a_draft_decided_on_while_the_model_wrote_still_counts(client, db):
+    await live(client, db)
+
+    class Decided(Model):
+        async def complete(self, *args, **options):
+            if not self.asked:
+                self.asked.append(None)
+                (key,) = (await promotion.look(Model())).made.values()
+                await client.post(f"/api/approvals/{key}/reject")
+            return await super().complete(*args, **options)
+    result = await promotion.look(Decided())
+    (draft,) = await drafted(client)
+    assert result.none == {"GGD": f"{draft['key']} was drafted meanwhile"}
+
+
+async def test_a_draft_that_waits_counts_however_many_came_after_it(client, db):
+    await live(client, db)
+    await promotion.look(Model())
+    (first,) = await drafted(client)
+    # As many newer ones, all decided on, as the history goes back
+    await db.execute(
+        "insert into approval_requests (id, type, level, title, description, proposed_action, requested_by, status, project_id)"
+        " select gen_random_uuid(), type, level, title, description, proposed_action, requested_by, 'rejected', project_id"
+        " from approval_requests, generate_series(1, 205)")
+    assert (await promotion.look(Model(), asked=True)).none == {"GGD": f"{first['key']} still waits for you"}
 
 
 async def test_what_changed_and_what_scout_found_go_along(client, db):

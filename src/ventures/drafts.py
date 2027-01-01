@@ -35,7 +35,7 @@ MAX_SUBJECT = 200
 EXPIRES = timedelta(days=30)     # a draft about this month's news is no use next season
 READY_FOR = timedelta(days=30)   # how long an approved one stays on the page
 DONE_FOR = timedelta(days=14)    # and one that is over
-MOST = 100                       # of each
+MOST = 100                       # of those that are ready, and of those that are over
 
 State = Literal["waiting", "ready", "posted", "rejected", "failed", "ended"]
 
@@ -124,13 +124,17 @@ def describe(draft: Draft, level: str = "L2") -> str:
 
 # ── Filing and changing ───────────────────────────────────────────
 
+def _secret(draft: Draft) -> bool:
+    return any(SECRETS.search(text) for text in (draft.text, draft.subject or ""))
+
+
 async def file(db: AsyncSession, draft: Draft, project: Project | None = None,
                expires: timedelta = EXPIRES) -> ApprovalRequest:
     """Files a role's draft for Hunter's word. Commits. Austin tells him, like of any request."""
     role: Role | None = BY_ID.get(draft.role)
     if role is None or draft.kind not in role.kinds:
         raise ValueError(f"no {draft.kind} drafts by a role {draft.role}")
-    if any(SECRETS.search(text) for text in (draft.text, draft.subject or "")):
+    if _secret(draft):
         raise ValueError("something in the draft looks like a key or password")
     stored = Stored.model_validate(draft.model_dump(include=set(Draft.model_fields)))
     kind = f"{TYPE}.{draft.kind}"
@@ -162,6 +166,8 @@ async def change(db: AsyncSession, req: ApprovalRequest, project_key: str | None
         "subject": draft.subject if subject is None else subject})
     if (new.text, new.subject) == (draft.text, draft.subject):
         return draft
+    if _secret(new):
+        raise DraftRefused("Something in these words looks like a key or password, so they weren't saved")
     new.version = draft.version + 1
     if draft.version == 1:
         new.filed_text, new.filed_subject = draft.text, draft.subject
@@ -199,10 +205,10 @@ async def listed(db: AsyncSession, now: datetime | None = None
     ready = and_(ApprovalRequest.status == "approved", ApprovalRequest.outcome.is_(None))
     since = func.coalesce(ApprovalRequest.outcome_at, ApprovalRequest.responded_at)
     found = []
-    for where, order in (
-            (waiting, ApprovalRequest.number),
-            (and_(ready, since >= now - READY_FOR), since.desc()),
-            (and_(~waiting, ~ready, since >= now - DONE_FOR), since.desc())):
-        rows = (await db.execute(_query().where(where).order_by(order).limit(MOST))).all()
+    for where, order, most in (
+            (waiting, ApprovalRequest.number, None),
+            (and_(ready, since >= now - READY_FOR), since.desc(), MOST),
+            (and_(~waiting, ~ready, since >= now - DONE_FOR), since.desc(), MOST)):
+        rows = (await db.execute(_query().where(where).order_by(order).limit(most))).all()
         found += [(req, key, draft) for req, key in rows if (draft := of(req)) is not None]
     return found

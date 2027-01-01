@@ -109,7 +109,8 @@ CLAIMS = re.compile(
     r"|customers?|testimonials?|reviews?|thousands?|hundreds?|millions?|dozens?"
     r"|(?:everyone|everybody|people|users?) (?:say|says|love|loves|agree|agrees))\b", re.IGNORECASE)
 NUMBER_WORDS = re.compile(
-    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twice|half|percent)\b", re.IGNORECASE)
+    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    r"|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|billions?|twice|double|triple|half|percent)\b", re.IGNORECASE)
 # A word with a capital that doesn't open a sentence or a line is a name
 SENTENCES = re.compile(r"[.!?][\"'”’)]*\s+|\n+")
 NAME = re.compile(r"(?<![\w'])[A-Z][\w'-]+")
@@ -126,6 +127,7 @@ class Material:
     changes: list[ChangeSummary] = field(default_factory=list)
     scout: ScoutReport | None = None
     notes: list[str] = field(default_factory=list)
+    last: int | None = None  # the number of its newest draft, when this was gathered
 
     @property
     def name(self) -> str:
@@ -178,8 +180,9 @@ def _address(project: Project) -> str | None:
     return url if re.fullmatch(r"https?://[^\s<>\"]+", url) else None
 
 
-async def _filed(db: AsyncSession, project: Project | None = None) -> list[tuple[ApprovalRequest, drafts.Stored]]:
-    """The promotion drafts there were, the newest first, but for those of deleted projects."""
+async def _filed(db: AsyncSession, project: Project | None = None, *, waiting: bool = False
+                 ) -> list[tuple[ApprovalRequest, drafts.Stored]]:
+    """The promotion drafts there were, or those that wait, the newest first. None of deleted projects."""
     query = (select(ApprovalRequest).join(Project, ApprovalRequest.project_id == Project.id)
              .where(Project.deleted_at.is_(None),
                     ApprovalRequest.type.like(f"{drafts.TYPE}.%"),
@@ -187,6 +190,8 @@ async def _filed(db: AsyncSession, project: Project | None = None) -> list[tuple
              .order_by(ApprovalRequest.number.desc()).limit(200))
     if project is not None:
         query = query.where(ApprovalRequest.project_id == project.id)
+    if waiting:
+        query = query.where(ApprovalRequest.status.in_(tuple(rules.OPEN)))
     return [(req, draft) for req in await db.scalars(query) if (draft := drafts.of(req)) is not None]
 
 
@@ -198,7 +203,7 @@ def next_way(filed: list[tuple[ApprovalRequest, drafts.Stored]]) -> Way:
 
 async def waits(db: AsyncSession, project: Project) -> str | None:
     """Why no draft is filed for the project just now, whoever asks."""
-    everywhere = [req for req, _ in await _filed(db) if req.status in rules.OPEN]
+    everywhere = [req for req, _ in await _filed(db, waiting=True)]
     if mine := [req for req in everywhere if req.project_id == project.id]:
         return f"{rules.key(mine[0].number)} still waits for you"
     return f"{len(everywhere)} suggestions wait for you" if len(everywhere) >= MAX_WAITING else None
@@ -224,7 +229,7 @@ async def gather(db: AsyncSession, project: Project, now: datetime, asked: bool 
     notes = [one_line(req.response_note, NOTE_CHARS) for req, _ in filed
              if req.status == "rejected" and (req.response_note or "").strip()][:NOTES]
     return Material(project, next_way(filed), (await summaries(db, project.id, now - CHANGES_SINCE))[:CHANGES],
-                    await _scout(db, project, now), notes)
+                    await _scout(db, project, now), notes, filed[0][0].number if filed else None)
 
 
 # ── The model's words, and their checks ───────────────────────────
@@ -262,7 +267,7 @@ def problems_in(words: Words, material: Material) -> list[str]:
         wrong.append(f"write {LINK_MARK} exactly once in the text")
     if way.subject and not words.subject:
         wrong.append("the email has no subject")
-    if len(text) > way.limit:
+    if len(text.replace(LINK_MARK, _address(material.project) or "")) > way.limit:
         wrong.append(f"too long: at most {way.limit} characters")
     if len(words.subject) > 100:
         wrong.append("the subject is too long: at most 100 characters")
@@ -365,11 +370,17 @@ async def look(model, key: str | None = None, save: bool = True, asked: bool = F
             async with session_factory() as db:
                 # Until the filing commits: another run that wrote one meanwhile is seen here
                 await db.execute(select(func.pg_advisory_xact_lock(FILING_LOCK)))
+                if not asked and await approvals.is_paused(db):
+                    result.stopped = "APEX was paused"
+                    break
                 fresh = await db.get(Project, project.id)
                 if fresh is None or fresh.deleted_at is not None or fresh.stage != ProjectStage.live.value:
                     result.none[name] = "it isn't live any more"
                 elif why_not := await waits(db, fresh):
                     result.none[name] = why_not
+                elif (newest := await _filed(db, fresh)) and newest[0][0].number != material.last:
+                    # Hunter may have decided on it already: it still counts for the week and its way
+                    result.none[name] = f"{rules.key(newest[0][0].number)} was drafted meanwhile"
                 else:
                     result.made[name] = rules.key((await drafts.file(db, draft, fresh)).number)
     return result

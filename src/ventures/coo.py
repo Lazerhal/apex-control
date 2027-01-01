@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models import ChangeRequest, JobsRegistry, Project, not_parked
+from src.db.models import ChangeRequest, JobsRegistry, Project, RepoActivity, not_parked
 from src.ventures.base import Line, Role
 
 BAD_RUNS = ("failed", "missed", "interrupted")
@@ -17,6 +17,16 @@ def some(names: list[str]) -> str:
 
 def count(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else many or one + 's'}"
+
+
+async def unread(db: AsyncSession, now: datetime) -> list[str]:
+    """The projects with a repo that was never read well: nothing is known of their checks."""
+    from src.api.routers.integrations import github_status
+    rows = (await db.execute(
+        select(Project, RepoActivity).outerjoin(RepoActivity, RepoActivity.project_id == Project.id)
+        .where(Project.deleted_at.is_(None), not_parked()).order_by(Project.key, Project.name))).all()
+    found = [(p, github_status(p, row, now)) for p, row in rows]
+    return [p.key or p.name for p, gh in found if gh.state not in ("not_set", "unsupported") and gh.ok_at is None]
 
 
 async def view(db: AsyncSession) -> list[Line]:
@@ -49,9 +59,13 @@ async def view(db: AsyncSession) -> list[Line]:
              "/dashboard/forge")
     if n := report.stuck.blocked_count:
         lines.append(Line(text=f"{count(n, 'blocked task')}.", page="/dashboard/tasks"))
+    unknown = await unread(db, now)
     if not any(line.tone == "attention" for line in lines):
-        lines.insert(0, Line(text="As last read: no failing checks, machine alerts, failed jobs or failed Forge "
-                                  "requests, and no Forge pull request to review."))
+        lines.insert(0, Line(text=f"As last read: no {'' if unknown else 'failing checks, '}machine alerts, failed "
+                                  "jobs or failed Forge requests, and no Forge pull request to review."))
+    if unknown:
+        lines.append(Line(text=f"Checks unknown, GitHub wasn't read yet: {some(unknown)}.",
+                          page="/dashboard/integrations"))
     return lines
 
 
