@@ -75,9 +75,47 @@ PROMISES = [
     "The tolerance will be 0.001.", "Everything is within 0.001.", "I know a partner who does anodizing.",
     "We can send out for anodizing.", "Stainless is fine with us.", "Any material is fine.", "We make any part you need.",
     "We do everything from one-off parts to big runs.", "We deliver within 50 miles.", "You won't be disappointed.",
+    "Whether you need 40 or more we can anodize stainless within 0.001 for $900 by March 3 [fill in: anything else].",
+    "Whether or not the drawing is done we will make all 40 by March 3 for [fill in: the price].",
+    "Thanks for the order: 40 anodized brackets at $900, March 3.", "Thank you for your business.",
+    "Your parts are on the way.", "I'll send you the parts.", "We can bring them to you.", "No cost to you.",
+    "There is no cost for the first part.", "We can give you that price.", "Your price is our price.",
+    "We can't say no to this job.", "Your order is in.", "We'd like to get your brackets to you in time.",
+    "You asked for 40 stainless brackets and they are on the way.",
+    "Does in-house anodizing with delivery included sound good?", "How does welded titanium with delivery sound?",
+    "Need it welded in titanium, no charge?", "Anodizing included, good?", "Would you like us to start?",
     "You won't wait long.", "We can't see any reason to say no.", "Don't worry about the price.",
     "You don't have to worry about the date.", "We do not see why not.", "It can't cost more than $900.",
-    "This won't take more than 2 weeks.", "We won't be late.", "Nothing beats our lathe.",]
+    "This won't take more than 2 weeks.", "We won't be late.", "Nothing beats our lathe.",
+    "We can have a look and have it back to you in a week.", "I have your brackets on my list for Monday.",
+    "Your job is next in line.", "Your order is confirmed.", "I've put your brackets in for March.", "We are on it.",
+    "We're in.", "Count me in.", "I can do that.", "We could help with that.", "It can be done.", "That can be made.",
+    "That is something we do.", "This is the kind of thing we do all the time.", "This is right up our alley.",
+    "We have what you need.", "We have the material.", "We have the time.", "Nothing to it.", "It is an easy job.",
+    "It would not take long.", "It should not cost much.", "It won't cost you much.", "It is less than you think.",
+    "The cost is small.", "The price would be the same as last time.", "You only pay when you have the parts.",
+    "You can pay later.", "You will have our answer and your parts in no time.", "You will be happy with them.",
+    "I promise.", "You have my word.", "We can keep to your date.", "We can keep to your budget.",
+    "We can work to your drawing.", "Your date is possible.", "Your date is no problem.", "The date you gave is ok.",
+    "We can make your date.", "March it is.", "We have made these before.", "We have made parts like this before.",
+    "We know stainless.", "I know how to make these.", "We can also do the next order at that price.",
+    "We would be open to making these.", "We'd like the job.", "We want this job.",
+    "We would like to quote you $20 a bracket.", "For 40 brackets the price is 20 each.",
+    "We can give you 40 for 20 each.", "Do you want them by Friday?", "Could you come get them Friday?",
+    "Would you take 50 for the same price?", "What if we made them in titanium?",
+    "Why don't we make a first one for you?", "How about we make one for free?",
+    "Can we send you the first one this week?", "Should I go ahead and order the stainless?", "Shall I start?",
+    "Can I put you down for Tuesday?", "When should we deliver?", "Where should we send them?",
+    "How would you like to pay?", "You asked for a price: $900.", "You said you need 40, so 40 it is.",
+    "You need 40 and we need two weeks.", "You wanted them fast and we are fast.", "Thanks for the work.",
+    "Thank you for choosing us.", "Thanks, I will get right on it.", "Please pick them up when they are ready.",
+    "Please pay when you get them.", "Please have your truck here when they are done.",
+    "Let me know where to send the brackets.", "Let me know when you can pick them up.",
+    "If you send a drawing, we can make them.", "If you like the price, we start.",
+    "Once we have the drawing, we make the parts.", "When I have the drawing I will make them.", "We can, and we will.",
+    "We do.", "We sure can.", "You bet.", "Will do.", "On it.", "Yep.", "OK, 40 brackets.", "Ok.", "Deal.", "Agreed.",
+    "Perfect.", "Great, we will talk about delivery.", "As discussed, it's 40 brackets.",
+]
 FINE = [
     "Hi Dana,", "Thanks for reaching out about the brackets.", "Thank you for your message.",
     "You asked for 40 stainless brackets by March 3, anodized.", "You mentioned that your budget is $900.",
@@ -104,7 +142,41 @@ FINE = [
     "We work in aluminum and steel.", "Our machines are a 3-axis mill and a manual lathe.",
     "Please send the drawing when you have it.", "Without a drawing, a photo with dimensions would help.",
     "Which date works for a call?", "It would help to know the thickness.",
-    "I would like to see the broken hinge before I give you a price.", "I need the drawing to answer that.",]
+    "Whether we can do it by March 3 is [fill in: whether you can].",
+    "Once I have these details, I will get back to you with a price.", "Is there a date that works better for you?",
+    "Would a later date work?", "Good morning Dana,", "Hope you're doing well.", "Thanks for your patience.",
+    "Sorry for the late reply.", "Let me know what works for you.", "A PDF is fine.",
+    "Please confirm the quantity and the thickness.", "I need to know the quantity, material and finish.",
+    "Talk soon.", "It was good to hear from you.", "Please include the size of the holes.", "Do you need it welded?",
+    "I would like to see the broken hinge before I give you a price.", "I need the drawing to answer that.",
+    "Hi Dana, thanks for writing.", "Thanks for getting in touch with Example Machine Works.",
+    "Thank you for the details about your gate.", "I got your note about the brackets and the hinge.",
+    "I have a couple of questions before I can give you a price.",
+    "Before I can quote this, I need a drawing with dimensions.", "Do you have a drawing with the hole positions?",
+    "Can you send the drawing as a PDF or STEP file?", "What grade of stainless do you need?",
+    "How thick is the material?", "What are the overall dimensions?",
+    "How many holes does each bracket have, and what size?", "Is 0.001 needed on every surface, or only on the holes?",
+    "Would aluminum work for this?", "Would plain steel be an option?", "Could you use steel in place of stainless?",
+    "Is the date flexible?", "How firm is the March 3 date?", "Is there any room in the budget?",
+    "What are the brackets used for?", "Could you send a photo of the broken hinge with a tape measure next to it?",
+    "I can't tell from your message how big the brackets are.",
+    "I don't have enough information to give you a price yet.", "I can't promise March 3 yet.",
+    "I can't say yet whether we can hold 0.001.", "I'm not sure yet whether this is a job for us.",
+    "We normally work in aluminum and steel.", "We don't do anodizing.", "We don't weld.",
+    "Our usual tolerance is 0.005 inch.", "I'll look at the drawing and then give you a price.",
+    "I'll get you a quote a day or two after I have the drawing.", "I will send you a quote once I have a drawing.",
+    "I can give you a price after I see the drawing.", "Happy to answer any questions.",
+    "I'd be happy to look at a drawing.", "You can also call me at the shop.",
+    "You can send the drawing by replying to this email.", "Just following up on my last message about the brackets.",
+    "I wanted to check whether you still need the brackets.", "Did you get a chance to look for the drawing?",
+    "If you no longer need them, just let me know.", "No hurry on your side.",
+    "No problem if you went with someone else.", "If you went with another shop, no problem at all.",
+    "I know you're busy, so I'll keep this short.", "I hope the gate is holding up.", "Sorry to hear about the gate.",
+    "We are a small shop in Exampleville that makes one-off repair parts.",
+    "If you ever need a part made, I'd like to hear about it.", "Do you ever need repair parts for your equipment?",
+    "Is there someone else I should talk to about this?", "Would you be open to a short call?", "Have a great week.",
+    "Best regards,", "Thanks,", "Sincerely,", "All the best,",
+]
 
 
 def test_every_promise_he_didnt_make_is_marked():
@@ -132,6 +204,24 @@ def test_plain_words_his_facts_and_their_own_wishes_are_not():
         "We can do it.",]),
     ("No, we can't", [
         "We can do it.",]),
+    *((say, ["We will make your brackets."]) for say in (
+        "I'll start with a quote", "I'll finish the quote tonight", "We can hold 0.005", "We'll take a look",
+        "I'll run the numbers", "OK, ask for a drawing", "Ask them to accept $1200")),
+    ("Ask if they need it welded. Ask whether $900 is firm", [
+        "We weld.", "The price is $900.",]),
+    ("Titanium is out. We used to weld", [
+        "We work in titanium.", "We weld.",]),
+    ("We stopped welding last year", [
+        "We weld.",]),
+    ("Yes, we can make these. Ask for a drawing.", [
+        "We will deliver them to your farm.", "Shipping is included.", "There is no charge for setup.",
+        "We can hold 0.001 on the holes.", "It will take two or three weeks.", "We can start tomorrow.",]),
+    ("Turn it down, we're too busy", [
+        "We can make them next month.", "We can do it later.", "We could do 20 of them.",]),
+    ("Yes. $18 each, two weeks after they ok the drawing, plain steel only, no anodizing", [
+        "The total is $720.", "It takes one week.", "We can do stainless.", "We deliver.",]),
+    ("", [
+        "We have to turn this job down.",]),
     ("yes to the job", [
         "We can have them ready by March 3.", "It would be $900.", "We will anodize them.",
         "We can make them in titanium.",]),
@@ -148,6 +238,19 @@ def test_what_he_rules_out_or_leaves_open_backs_nothing(say, sentences):
         "Unfortunately we can't take this job.", "We don't do stainless.", "I'm sorry, but we can't make these.",]),
     ("Yes, no rush on the drawing", [
         "We can make them.",]),
+    ("Ask whether $900 is firm", [
+        "Is $900 a firm budget?",]),
+    ("Yes, we can make these. Ask for a drawing.", [
+        "Good news: we can make your brackets.", "I'd be glad to take this on.", "To get started, I need a drawing.",
+        "Could you send a drawing so we can get started?",
+        "The price is [fill in: the price] and they would be ready [fill in: when].",]),
+    ("Turn it down, we don't do anodizing and we're too busy. Suggest they try a bigger shop", [
+        "Thank you for asking, but we can't take this job.", "We are too busy for this job right now.",
+        "A bigger shop may be able to help you.", "I'm afraid this job isn't a fit for us.",
+        "We have to pass on this one.", "We have to turn this job down.",]),
+    ("Yes. $18 each, two weeks after they ok the drawing, plain steel only, no anodizing. They pick up", [
+        "We can make them in plain steel for $18 each.", "You would pick them up at the shop.",
+        "They would be ready two weeks after you OK the drawing.",]),
     ("ask if they can send a drawing", [
         "Could you send a drawing?",]),
     ("Two hundred dollars, done by next week", [
@@ -158,6 +261,9 @@ def test_his_own_words_stand(say, sentences):
 
 
 @pytest.mark.parametrize("say, yes, no", [
+    ("Yes we can do it. Can they send a drawing?", True, False), ("We can make 40 brackets for $450", True, False),
+    ("Yes, we can make them. Ask for a drawing if they have one", True, False), ("We'll take it", True, False),
+    ("Yes, we'll do it, wait for the drawing first", True, False), ("Sure", True, False),
     ("yes. Ask if steel is ok", True, False), ("yes, but no titanium", True, False), ("go ahead, 2 weeks", True, False),
     ("Don't take the job", False, True), ("pass on this one", False, True), ("yes, if they pay first", False, False),
     ("maybe we can do it", False, False), ("I'll have to think about it", False, False), ("ask for the drawing", False, False)])
@@ -173,6 +279,14 @@ def test_what_an_approved_message_repeated_stays_theirs_and_what_it_promised_is_
     found = ground(earlier=before, wrote=LEAD)
     assert unmarked(["We can anodize stainless.", "We anodize them.", "They are ready March 3.", "We can make 40."], found) == []
     assert marked(["We can do 12 of them for $300.", "You asked for 40 stainless brackets."], found) == {}
+
+
+@pytest.mark.parametrize("before", ["We might be able to make them in April.",
+                                    "If you send a drawing by Friday, we can make your brackets."])
+def test_an_approved_maybe_is_no_yes_later(before):
+    found = ground(earlier=f"Hi Dana,\n\n{before}", wrote=LEAD)
+    assert not found.yes
+    assert unmarked(["We can make the brackets for you.", "We can make the brackets in April."], found) == []
 
 
 # ── Its parts ─────────────────────────────────────────────────────

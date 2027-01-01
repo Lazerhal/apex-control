@@ -109,13 +109,14 @@ def test_an_address_is_fine_only_from_him():
 
 @pytest.mark.parametrize("say", ["", "Ask if they can send a drawing", "We can't do it, we have no time", "ask whether they're ok with steel",
                                  "Not sure we can do this, ask for the drawing", "Make sure to ask for a drawing", "Don't say yes yet",
-                                 "I'll have to check if we can do it", "Ask if we can make it in steel", "I'm not sure yet"])
+                                 "I'll have to check if we can do it", "Ask if we can make it in steel", "I'm not sure yet",
+                                 "OK, ask for the drawing"])
 def test_a_yes_is_only_his(say):
     assert not ground(say).yes
 
 
 @pytest.mark.parametrize("say", ["Yes, and ask whether they have a drawing", "yes to the job. Ask if steel is ok", "We can do it",
-                                 "OK, ask for the drawing", "I'll take the job", "go ahead, 2 weeks"])
+                                 "OK", "I'll take the job", "go ahead, 2 weeks"])
 def test_his_yes_is_heard(say):
     assert ground(say).yes
 
