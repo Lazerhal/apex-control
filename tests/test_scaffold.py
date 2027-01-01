@@ -1003,6 +1003,7 @@ async def test_a_closed_ideas_spec_can_still_be_read_in_telegram(bot, ready, db)
     reply = await send(bot, f"/build {name}")
     assert "Quotes for the shop get **lost**" in reply
     assert reply.endswith("The idea is archived, so its spec is only there to read.")
+    assert "has no approved spec" in await send(bot, f"/build {name} repo")
     await db.execute("update ideas set structured_description = null")
     assert "it is archived" in await send(bot, f"/build {name}")
 
