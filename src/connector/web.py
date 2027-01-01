@@ -144,9 +144,16 @@ async def _wrong_with(statement: str) -> str | None:
     except NoKeys:
         raise
     except ExpiredSignatureError:
-        return "its Cloudflare sign-in is over"
-    except JWTClaimsError as e:  # one of jose's own fixed sentences, without what was sent
-        return f"its Cloudflare sign-in is for something else ({e}: see APEX_CONNECTOR_WEB_AUD and _TEAM)"
+        return "its Cloudflare sign-in is over. If that is every time, this PC's clock is ahead"
+    except JWTClaimsError as e:  # jose's own fixed sentences say which claim it is
+        said = str(e)
+        if "not yet valid" in said:
+            return "its Cloudflare sign-in starts later than it is on this PC: the clock here is behind"
+        if "audience" in said:
+            return "its Cloudflare sign-in is for another application (see APEX_CONNECTOR_WEB_AUD)"
+        if "issuer" in said:
+            return "its Cloudflare sign-in is from another team (see APEX_CONNECTOR_WEB_TEAM)"
+        return unreadable
     except Exception:  # whatever is wrong with it, it is not a statement that lets anyone in
         return unreadable
     if claims.get("type") != "app":  # "org" is the team-wide sign-in
@@ -182,9 +189,10 @@ async def let_in(request: Request) -> None:
     statements = request.headers.getlist(STATEMENT)
     if not statements:
         wrong = "it had no Cloudflare sign-in. Unless that was the check, is Cloudflare Access on for it?"
-    elif len(statements) > 1 or "sec-fetch-site" in request.headers \
-            or set(request.headers.getlist("origin")) - CLAUDE:
-        wrong = "it came from a web page, or has two sign-ins"
+    elif len(statements) > 1:
+        wrong = "it had more than one Cloudflare sign-in"
+    elif "sec-fetch-site" in request.headers or set(request.headers.getlist("origin")) - CLAUDE:
+        wrong = "it came from a web page, not from Claude"
     else:
         try:
             wrong = await _wrong_with(statements[0])

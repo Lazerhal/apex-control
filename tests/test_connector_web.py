@@ -286,8 +286,11 @@ async def test_what_goes_wrong_says_nothing(door, monkeypatch):
 
 async def test_the_log_says_why_without_what_was_sent(door, caplog):
     for claims, why in (({"aud": [OTHER_AUD]}, "APEX_CONNECTOR_WEB_AUD"), (BAD["someone else"], "WEB_EMAIL"),
-                        (BAD["over"], "is over"), ({"host": None}, "APEX_CONNECTOR_WEB_HOST"), ({"kid": "k9"}, "APEX_CONNECTOR_WEB_TEAM")):
+                        (BAD["another team"], "APEX_CONNECTOR_WEB_TEAM"), (BAD["over"], "clock is ahead"),
+                        (BAD["not yet"], "the clock here is behind"), ({"host": None}, "APEX_CONNECTOR_WEB_HOST"),
+                        ({"kid": "k9"}, "APEX_CONNECTOR_WEB_TEAM")):
         caplog.clear()
+        web.REFUSALS.reset()
         if "host" in claims:
             await ask(door, Host="evil.example.com")
         else:
