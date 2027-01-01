@@ -274,7 +274,8 @@ def set_field(state: dict | None, name: str, value: str,
     if state is None:
         state = {**begin(), "status": DONE, "told": True}  # one field set: no questions follow
     if message is not None:
-        state["messages"][name] = message
+        # Applies in any case, but what he sent after it stays the newest
+        state["messages"][name] = max(message, state["messages"].get(name, 0))
     return state, _say(state, name, value)
 
 

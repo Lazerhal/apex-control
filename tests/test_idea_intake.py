@@ -369,6 +369,36 @@ async def test_an_ordinary_word_that_is_also_a_ref(asking, client, db):
     assert "Kept for Other." in await command(asking, "/idea facade money a fee")
 
 
+async def test_a_new_idea_never_changes_one_that_is_there(asking, client, db):
+    await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                     "('cafe0000-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    await command(asking, "/idea Cafe fit tracker | Records training")
+    await say(asking, "I have an idea for cafe money tips. It helps.")
+    await say(asking, "yes")
+    ideas = {i["title"]: i for i in (await client.get("/api/ideas")).json()}
+    assert set(ideas) == {"Other", "Cafe fit tracker", "cafe money tips"}
+    assert ideas["Other"]["intake"] is None
+
+
+async def test_a_short_ref_in_plain_words(asking, client, db):
+    await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                     "('3fa20000-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    assert "/idea 3fa2 money sell it\n" in (await say(asking, "idea 3fa2 money sell it"))[0]
+    await say(asking, "yes")
+    assert known(await the_idea(client))["earning"] == ("sell it", "said")
+    # No idea has that ref: a new one
+    await say(asking, "idea for 2027 reach goals")
+    await say(asking, "yes")
+    assert "2027 reach goals" in [i["title"] for i in (await client.get("/api/ideas")).json()]
+
+
+async def test_spaces_and_line_breaks_in_the_opening_change_nothing(asking, client):
+    await say(asking, "can  you log an\nidea for a quote tracker for the shop. It reads emails.")
+    await say(asking, "yes")
+    idea = await the_idea(client)
+    assert idea["raw_description"] == "a quote tracker for the shop. It reads emails."
+
+
 async def test_a_title_of_its_own_and_one_that_is_too_long(asking, client):
     await command(asking, "/idea New tool | A calculator for X")
     await command(asking, "/idea " + "word " * 40 + "| and more")
@@ -751,6 +781,23 @@ async def test_a_summary_says_when_the_spec_came_first(asking, client, db):
     assert late not in summary
 
 
+async def test_a_spec_says_when_he_said_more_while_it_was_drafted(client, told):  # noqa: F811
+    from tests.test_austin_build_weekly import FakeModel, sessions
+    for more in (True, False):
+        path = f"/api/ideas/{(await new(client))['id']}"
+        key = (await client.post(f"{path}/build")).json()["key"]
+        await client.post(f"/api/approvals/{key}/approve")
+
+        class Slow(FakeModel):
+            async def complete(self, *args, **options):
+                if more:
+                    await client.post(f"{path}/intake/field", json={"field": "earning", "value": "a fee"})
+                return await super().complete(*args, **options)
+        await idea_build.draft_specs(sessions(), Slow())
+        assert told[-1].startswith("Spec ready")
+        assert ("while it was drafted is not in it" in told[-1]) is more
+
+
 async def test_an_earlier_summary_says_nothing_about_the_next(client):
     idea = await new(client)
     path = f"/api/ideas/{idea['id']}/intake"
@@ -878,6 +925,19 @@ def test_every_field_said_leaves_nothing_to_ask():
     assert all(q["state"] == "answered" and q["answer"] == "x" for q in state["questions"])
     with pytest.raises(intake.IntakeRefused, match="every field"):
         intake.ask_again(state)
+
+
+def test_an_older_field_never_makes_a_later_answer_old():
+    state = {**intake.begin(), "status": "asking"}
+    intake.set_field(state, "problem", "newest", message=20)
+    intake.set_field(state, "problem", "sent before, handled later", message=10)
+    assert state["messages"]["problem"] == 20
+
+
+def test_an_idea_that_moved_on_is_never_offered_questions():
+    idea = {"title": "Old", "status": "archived", "raw_description": "x", "intake": None}
+    assert texts.idea_text(idea, "3fa2c1") == "Old (3fa2c1, archived)\n\nx"
+    assert "ask starts" in texts.idea_text({**idea, "status": "new"}, "3fa2c1")
 
 
 def test_words_that_another_answer_has_too_stay_his():

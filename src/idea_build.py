@@ -247,7 +247,8 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             return "paused"
         title = idea.title
         # With what Hunter answered when Austin asked about it
-        raw = idea.raw_description[:RAW_CHARS] + idea_intake.answers_text(idea)
+        answers = idea_intake.answers_text(idea)
+        raw = idea.raw_description[:RAW_CHARS] + answers
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(SYSTEM, f"Idea: {title}\n\n{raw}", task_type="idea.spec",
@@ -293,9 +294,11 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             return why
         idea.structured_description = spec[:MAX_SPEC_CHARS]
         idea.status = SPEC_READY
+        missed = ("\nWhat you said about the idea while it was drafted is not in it."
+                  if idea_intake.answers_text(idea) != answers else "")
         await approvals.record_outcome(db, req, "ok", "idea-specs")
     await _tell(f"Spec ready for the idea {ref(idea_id)}: {title[:100]}\n"
-                f"/build {ref(idea_id)} shows it.")
+                f"/build {ref(idea_id)} shows it.{missed}")
     try:
         await emit("idea.spec_ready", "api", module="core",
                    payload={"idea_id": str(idea_id), "approval": name})

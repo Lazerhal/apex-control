@@ -11,6 +11,7 @@ import re
 ANSWER_SHOWN = 400  # of one field, in a summary
 _QUESTION = re.compile(r"\AQuestion (\d{1,3}) of \d{1,3} · idea ([0-9a-f]{6})\b")
 REF = re.compile(r"[0-9a-f]{4,12}")
+REF_NO_WORD = re.compile(r"(?=.*\d)" + REF.pattern)  # with a digit: not "cafe" or "facade"
 # As idea_intake.MOVED_ON
 MOVED_ON = ("promoted", "archived", "rejected", "killed")
 ASK, STOP = "ask", "stop"
@@ -29,11 +30,11 @@ USAGE = (
     "/idea <ref> <word> <text> — set one part yourself. The words: " + ", ".join(WORDS))
 
 
-def names_an_idea(text: str) -> bool:
+def names_an_idea(text: str, ref: re.Pattern = re.compile(r"[0-9a-f]{6,12}")) -> bool:
     """Whether /idea's text reads as one about an idea that is there: a full ref, alone or with a
     word that goes after one."""
     words = text.lower().split(maxsplit=2)
-    return bool(words) and re.fullmatch(r"[0-9a-f]{6,12}", words[0]) is not None and (
+    return bool(words) and ref.fullmatch(words[0]) is not None and (
         len(words) == 1 or words[1].rstrip(":,") in (ASK, STOP, *WORDS))
 
 
@@ -103,6 +104,8 @@ def idea_text(idea: dict, ref: str) -> str:
     intake = idea.get("intake")
     text = f"{_line(idea['title'])} ({ref}, {idea['status']})\n\n{idea['raw_description'].strip()}\n\n"
     if intake is None:
+        if idea["status"] in MOVED_ON:
+            return text.rstrip()
         return text + f"I never asked about this one: /idea {ref} ask starts the questions."
     if idea["status"] in MOVED_ON:
         return text + fields_text(intake, ref, asks=False)

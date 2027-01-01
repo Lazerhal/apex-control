@@ -402,7 +402,8 @@ async def new_idea(title: str, description: str) -> str:
 
 async def known_idea(update: Update, text: str) -> str | None:
     """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
-    "facade" reads as a ref too: it is one only if an idea has it and the next word goes with a ref.
+    "facade" reads as a ref too: it is one only if an idea has it, the next word goes with a ref, and
+    there is no bar, which makes it a title.
     With a digit in it, it is no word: then a slip is said to be one, and never logged as an idea."""
     global asked_about_idea
     words = text.split(maxsplit=2)
@@ -410,7 +411,7 @@ async def known_idea(update: Update, text: str) -> str | None:
         return None
     action = words[1].lower().rstrip(":,") if len(words) > 1 else None
     is_word = not any(map(str.isdigit, words[0]))
-    if is_word and action not in (None, intake.ASK, intake.STOP, *intake.WORDS):
+    if is_word and ("|" in text or action not in (None, intake.ASK, intake.STOP, *intake.WORDS)):
         return None
     try:
         idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[0], "idea")

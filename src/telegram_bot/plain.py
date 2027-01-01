@@ -75,8 +75,9 @@ class Understood:
 
 _FILLER = re.compile(
     r"^(?:(?:hey|hi|ok(?:ay)?|so|um+|uh+|yo)\b[\s,.!]*)*(?:austin\b[\s,.:!]*)?"
-    r"(?:(?:please|pls|can you|could you|would you|will you|i want you to|i need you to|"
-    r"i'd like you to|go ahead and|let's|lets|i want to|i'd like to|i need to)\b[\s,]*)*",
+    r"(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|"
+    r"i\s+need\s+you\s+to|i'd\s+like\s+you\s+to|go\s+ahead\s+and|let's|lets|i\s+want\s+to|"
+    r"i'd\s+like\s+to|i\s+need\s+to)\b[\s,]*)*",
     re.IGNORECASE)
 _END = re.compile(r"[\s.!?,;:]+$")
 
@@ -193,7 +194,7 @@ _KEYED_CHANGES = [
     (r"forge\s+(?:in\s+|on\s+|for\s+)?" + _KEY + _SEP + r"(?P<rest>.+)", "forge"),
 ]
 _IDEA = re.compile(
-    r"(?:(?:" + _ADD + r"|i\s+have|here(?:'s| is)|got)\s+(?:a\s+|an\s+)?(?:new\s+)?idea|new\s+idea|idea)"
+    r"(?:(?:" + _ADD + r"|i\s+have|here(?:'s|\s+is)|got)\s+(?:a\s+|an\s+)?(?:new\s+)?idea|new\s+idea|idea)"
     + r"(?:\s*(?:[:,\-–—]\s*|\s+for\s+|\s+about\s+|\s+that\s+|\s+called\s+|\s+))(?P<rest>.+)",
     re.IGNORECASE | re.DOTALL)
 _SCOUT = re.compile(
@@ -488,7 +489,8 @@ def _in_own_words(text: str) -> Understood | None:
     for word: line breaks, project names and the full stops too, which the rules take out."""
     m = _IDEA.fullmatch(_FILLER.sub("", text.strip(), count=1))
     words = m.group("rest").strip(" \t\r\n,:;") if m else ""
-    if intake.names_an_idea(words):  # "idea 3fa2c1 money ...": about one that is there
+    # "idea 3fa2c1 money ...": about one that is there. known_idea in bot.py looks whether it is
+    if intake.names_an_idea(words, intake.REF_NO_WORD):
         return Understood(ASK, f"/idea {words}")
     command = idea_command(words)
     return Understood(ASK, command) if command else None
