@@ -408,9 +408,14 @@ async def test_the_friction_log_leaves_his_words_about_a_customer_out(client, mo
     ("/lead reply Hi, can you make this?", {"kind": "reply", "theirs": "Hi, can you make this?"}),
     ("/lead reply\nSay, can you make this?\nDana", {"kind": "reply", "theirs": "Say, can you make this?\nDana"}),
     ("/lead reply say yes, two weeks\nHi, can you?\nDana", {"kind": "reply", "say": "yes, two weeks", "theirs": "Hi, can you?\nDana"}),
-    ("/lead@austin_bot followup a-12 ask about the drawing", {"kind": "followup", "follows": "a-12", "say": "ask about the drawing"}),
-    ("/lead followup 12", {"kind": "followup", "follows": "12", "say": ""}),
-    ("/lead new Example Farms: we do repair parts: ask for a call", {"kind": "intro", "who": "Example Farms", "say": "we do repair parts: ask for a call"})])
+    ("/lead@austin_bot followup a-12 say ask about the drawing", {"kind": "followup", "follows": "a-12", "say": "ask about the drawing", "theirs": ""}),
+    ("/lead followup A-12 say yes\nCan you do $900?", {"kind": "followup", "follows": "A-12", "say": "yes", "theirs": "Can you do $900?"}),
+    ("/lead followup A-12 Yes, $900 by Friday works", {"kind": "followup", "follows": "A-12", "theirs": "Yes, $900 by Friday works"}),
+    ("/lead followup A-12\nsay yes, $900", {"kind": "followup", "follows": "A-12", "theirs": "say yes, $900"}),
+    ("/lead followup 12", {"kind": "followup", "follows": "12", "theirs": ""}),
+    ("/lead new Example Farms: we do repair parts: ask for a call", {"kind": "intro", "who": "Example Farms", "say": "we do repair parts: ask for a call", "theirs": ""}),
+    ("/lead new Example Farms: ask for a call\nWe pay $5 a part", {"kind": "intro", "who": "Example Farms", "say": "ask for a call",
+                                                                   "theirs": "We pay $5 a part"})])
 def test_whose_words_are_whose(text, ask):
     assert lead.parse(text) == ask
 
@@ -423,6 +428,7 @@ def test_anything_else_gets_the_usage(text):
 
 def test_a_message_that_telegram_cut_or_has_no_lead_starts_nothing():
     assert lead.parse("/lead reply " + "x" * 3_500) == lead.TOO_LONG
+    assert lead.parse("/lead reply " + "🙂" * 1_750) == lead.TOO_LONG
     assert lead.parse("/lead reply say yes") == lead.NO_MESSAGE
 
 

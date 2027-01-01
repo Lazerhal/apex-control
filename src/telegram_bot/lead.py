@@ -7,12 +7,13 @@ import re
 
 # Telegram sends a text of more than 4,096 characters as several messages, each cut at a line or a space before
 # that, and only the first is the command. So one that is nearly as long may be the first part of more
-CUT_AT = 3_500
+CUT_AT = 3_500  # as Telegram counts: an emoji is two
 
 USAGE = ("A message for the machine shop, drafted on your PC for your OK:\n"
          "/lead reply <their message> — a reply to it\n"
          "/lead reply say <your words> — what you want to say, in one line, with their message on the next lines\n"
-         "/lead followup <A-n> [your words] — a follow-up on a draft you approved\n"
+         "/lead followup <A-n> — a follow-up on a draft you approved, with \"say <your words>\" and what they wrote "
+         "since like above, if any\n"
          "/lead new <business>: <your words> — a first message to a business\n"
          "Prices, dates and what the shop can do come only from your words and the shop's facts on the "
          "Ventures page. What you send here goes through Telegram; on the Ventures page it doesn't.")
@@ -21,24 +22,32 @@ TOO_LONG = ("Telegram cuts long messages, so I may not have all of this one and 
 NO_MESSAGE = "I have your words but not theirs. Put their message on the lines under yours, in the same message."
 
 
+def _whose(text: str) -> dict:
+    """Theirs, all but what stands on the first line after "say"."""
+    if said := re.match(r"say:?[ \t]+([^\n]+)(.*)", text, re.IGNORECASE | re.DOTALL):
+        return {"say": said[1].strip(), "theirs": said[2].strip()}
+    return {"theirs": text}
+
+
 def parse(text: str) -> dict | str:
     """What POST /api/ventures/shop/drafts takes, or what to tell him instead."""
-    if len(text) >= CUT_AT:
+    if len(text.encode("utf-16-le", "surrogatepass")) // 2 >= CUT_AT:
         return TOO_LONG
     verb, same_line, rest = re.match(r"\S*\s*(\S*)([ \t]*)(.*)", text.strip(), re.DOTALL).groups()
     verb, rest = verb.lower().rstrip(":"), rest.strip()
     if verb == "reply" and rest:
         # Only right after "reply", on its line: a message of theirs can begin with "say" too
-        if same_line and (said := re.match(r"say:?[ \t]+([^\n]+)(.*)", rest, re.IGNORECASE | re.DOTALL)):
-            theirs = said[2].strip()
-            return {"kind": "reply", "say": said[1].strip(), "theirs": theirs} if theirs else NO_MESSAGE
-        return {"kind": "reply", "theirs": rest}
-    if verb == "followup" and (found := re.match(r"((?:a-?)?\d{1,9})(?!\S)(.*)", rest, re.IGNORECASE | re.DOTALL)):
-        return {"kind": "followup", "follows": found[1], "say": found[2].strip()}
+        found = _whose(rest) if same_line else {"theirs": rest}
+        return {"kind": "reply", **found} if found["theirs"] else NO_MESSAGE
+    if verb == "followup" and (found := re.match(r"((?:a-?)?\d{1,9})(?!\S)([ \t]*)(.*)", rest, re.IGNORECASE | re.DOTALL)):
+        said = found[3].strip()
+        return {"kind": "followup", "follows": found[1], **(_whose(said) if found[2] else {"theirs": said})}
     if verb == "new":
         who, colon, say = rest.partition(":")
-        if colon and who.strip() and say.strip() and "\n" not in who.strip():
-            return {"kind": "intro", "who": " ".join(who.split()), "say": say.strip()}
+        # His words end with the line. What he pastes under them is the business's
+        say, _, theirs = say.strip().partition("\n")
+        if colon and who.strip() and say and "\n" not in who.strip():
+            return {"kind": "intro", "who": " ".join(who.split()), "say": say.strip(), "theirs": theirs.strip()}
     return USAGE
 
 

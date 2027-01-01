@@ -957,9 +957,14 @@ a business. It reads no mailbox, looks up nobody and has no list. There is no qu
    /lead reply <their message>
    /lead reply say <your words, in one line>
    <their message on the next lines>
-   /lead followup A-12 <your words, if any>
-   /lead new <business>: <your words>
+   /lead followup A-12
+   /lead followup A-12 say <your words, in one line>
+   <what they wrote since, if anything>
+   /lead new <business>: <your words, in one line>
    ```
+
+   Only what stands after `say`, or after the business and its colon, on that line counts as yours. All else you
+   paste is theirs, so a price in it is never taken for one you gave.
 
 3. It comes as a request of type `outreach.reply`, `outreach.followup` or `outreach.intro`. Read it on the page or
    with `/ventures A-n`, change what you like, approve it, copy it and send it yourself.
