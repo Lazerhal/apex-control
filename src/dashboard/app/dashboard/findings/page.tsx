@@ -26,6 +26,7 @@ import {
   statusOf,
   typeOptions,
 } from '@/lib/findings';
+import DailySection from './daily-section';
 import FrictionSection from './friction-section';
 
 // The API's own maximum; the page says so when the list may be cut off
@@ -119,6 +120,8 @@ export default function FindingsPage() {
   }, []);
 
   const latestLoad = useRef(0);
+  // The loads that ended, well or not: the daily list is read again after each
+  const [loads, setLoads] = useState(0);
   const load = useCallback((): Promise<void> => {
     loadCheck();
     const id = ++latestLoad.current;
@@ -129,12 +132,14 @@ export default function FindingsPage() {
         setFindings(data);
         setLoadError(null);
         setLoading(false);
+        setLoads(n => n + 1);
       },
       (e: unknown) => {
         if (id !== latestLoad.current) return;
         console.error(e);
         setLoadError('Could not load findings.');
         setLoading(false);
+        setLoads(n => n + 1);
       },
     );
   }, [showClosed, showParked, projectKey, severity, loadCheck]);
@@ -194,6 +199,8 @@ export default function FindingsPage() {
         </div>
         <button onClick={() => load()} style={smallButton}>Refresh</button>
       </div>
+
+      <DailySection loads={loads} />
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
         <Stat label="Open" value={counts.open} />
@@ -274,7 +281,7 @@ export default function FindingsPage() {
             ) : (
               <>
                 No findings yet.<br />
-                Sentry errors, Plausible traffic and PostHog&apos;s app funnel become findings each hour once they are set up. Oracle&apos;s daily improvement engine adds more in Stage 5, from each project&apos;s metrics, costs and docs.
+                Sentry errors, Plausible traffic and PostHog&apos;s app funnel become findings each hour once they are set up. Oracle looks at everything else each morning at 6:30.
               </>
             )
           ) : filtered ? 'No findings match these filters.' : 'No findings to show.'}

@@ -87,8 +87,9 @@ def environment(settings_json: dict, key: str) -> dict[str, str]:
             **{f"OPENCODE_DISABLE_{name}": "1" for name in off}}
 
 
-def sandbox(bwrap: str, worktree: Path, program: str, *args: str) -> list[str]:
-    """The command that runs program with only the system's files and the worktree in sight."""
+def sandbox(bwrap: str, worktree: Path, program: str, *args: str, also: tuple[str, ...] = ()) -> list[str]:
+    """The command that runs program with only the system's files and the worktree in sight.
+    also: more of bubblewrap's options, for a file the program reads (the Grok lane's prompt)."""
     work = str(worktree)
     return [bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
             "--cap-drop", "ALL",
@@ -98,7 +99,7 @@ def sandbox(bwrap: str, worktree: Path, program: str, *args: str) -> list[str]:
             "--ro-bind", os.path.realpath("/etc/resolv.conf"), "/etc/resolv.conf",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", SANDBOX_HOME,
             "--bind", work, work, "--ro-bind", f"{work}/.git", f"{work}/.git",
-            "--ro-bind", program, "/opt/program", "--chdir", work, "/opt/program", *args]
+            "--ro-bind", program, "/opt/program", *also, "--chdir", work, "/opt/program", *args]
 
 
 def opencode_command(bwrap: str, opencode: str, worktree: Path) -> list[str]:

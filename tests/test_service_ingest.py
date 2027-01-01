@@ -192,6 +192,10 @@ def deployment(status, sha="927ed6bd7891112cd676d4642995cfb9a2e2c786", message="
     (["FAILED", "REMOVED"], "bad"),
     (["CRASHED", "REMOVED"], "bad"),
     (["REMOVED"], "bad"),
+    # What crashed had taken the older one's place
+    (["BUILDING", "CRASHED", "SUCCESS"], "warn"),
+    (["FAILED", "CRASHED", "SUCCESS"], "bad"),
+    (["SUCCESS", "CRASHED"], "good"),
 ])
 def test_railway_health(statuses, health):
     found = railway.summarize([deployment(s) for s in statuses], "web", "https://railway.com/x")
@@ -460,7 +464,12 @@ def test_search_console_without_data_or_scope(monkeypatch):
     monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
     found = search_console.read_sync(SITE, date(2026, 12, 24),
                                      creds=FakeCreds(google.SCOPES + google.OPTIONAL_SCOPES))
-    assert found.health == "unknown" and "no data" in found.note
+    assert found.health == "unknown" and "no data" in found.note and found.facts == []
+    # What there was the week before is kept: -100% doesn't say how much that was
+    before, window = {"clicks": 80, "impressions": 900}, (date(2026, 12, 15), date(2026, 12, 21))
+    for this in (None, {"clicks": 0, "impressions": 3, "ctr": 0, "position": 40.0}):
+        facts = search_console.summarize(SITE, this, before, [], window).facts
+        assert ("Clicks the 7 days before", "80") in [(f.label, f.value) for f in facts]
     with pytest.raises(IngestError) as e:
         search_console.read_sync(SITE, date(2026, 12, 24), creds=FakeCreds(google.SCOPES))
     assert "rerun scripts/google_auth.py" in str(e.value)
@@ -655,8 +664,13 @@ def test_ga4_with_no_visits_needs_a_look_and_asks_nothing_more(monkeypatch):
         fake = FakeGA4([answer, no_rows()])
         monkeypatch.setattr(google, "_service", lambda *a, **k: fake)
         found = ga4.read_sync(PROPERTY, creds=every_scope())
-        assert found.health == "warn" and "no visits" in found.note
+        assert found.health == "warn" and "no visits" in found.note and found.facts == []
         assert len(fake.calls) == 2
+    monkeypatch.setattr(google, "_service", lambda *a, **k: FakeGA4([no_rows(), totals(1240, 1500, 3000, 0.5)]))
+    found = ga4.read_sync(PROPERTY, creds=every_scope())
+    assert [(f.label, f.value) for f in found.facts] == [("Users the 7 days before", "1,240")]
+    near = ga4.summarize(PROPERTY, dict(zip(ga4.TOTALS, (1, 1, 1, 0.5))), dict(zip(ga4.TOTALS, (1000, 1, 1, 0.5))), [], [])
+    assert ("Users the 7 days before", "1,000") in [(f.label, f.value) for f in near.facts]
 
 
 def test_ga4_without_a_week_before_shows_no_change(monkeypatch):
