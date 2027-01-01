@@ -13,8 +13,9 @@ from src.api.routers import (approvals, change_requests, costs, docs, findings, 
 from src.api.routers import decisions, kill_score, prompt_archive, reports, reuse, search
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
-from src.api.routers import austin, friction, grok, idea_intake, weekly
+from src.api.routers import austin, friction, grok, idea_intake, images, weekly
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
+from src.images import reset_maker
 from src.scheduler.service import scheduler_running
 
 settings = get_settings()
@@ -30,6 +31,7 @@ async def lifespan(app: FastAPI):
         print("APEX_OWNER_BOT_KEY is not set: owner decisions come only from the dashboard")
     async with scheduler_running():
         yield
+        await reset_maker()  # an image being made lets go of the GPU, and is made after the restart
     print("APEX Control shutting down")
 
 app = FastAPI(
@@ -113,6 +115,7 @@ app.include_router(approvals.router, dependencies=[Depends(get_current_user_or_b
 app.include_router(approvals.control_router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(machine.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(gpu.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(images.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(weekly.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(friction.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(grok.router, dependencies=[Depends(get_current_user_or_bot)])

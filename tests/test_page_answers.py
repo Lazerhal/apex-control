@@ -29,7 +29,7 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
-/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts /api/reports
+/api/findings/check /api/findings/daily /api/friction /api/images /api/integrations /api/kill-scores /api/prompts /api/reports
 /api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
 /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
@@ -120,6 +120,7 @@ async def answers(client, db):
     # As on a PC where it runs: an error on the page would read as a broken page
     found["/api/machine/agent"].update(reachable=True, version="1.0.0", error=None, choices={
         "fan_config": ["normal", "quiet"], "rgb_profile": ["normal", "off"]})
+    found["/api/images"]["on"] = True
     found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     kept = {"made_up_at": now, "answers": found}

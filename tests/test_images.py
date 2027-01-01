@@ -1,0 +1,644 @@
+"""Image generation (src/images.py, src/comfy.py, /api/images) against a stand-in for ComfyUI. No model
+and no GPU: what the real ComfyUI does is only known once it runs on Hunter's PC."""
+import asyncio
+import json
+import logging
+import re
+import stat
+import struct
+import uuid
+import zlib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from src import comfy, gpu_broker, images
+from src.db.session import AsyncSessionLocal
+from tests.conftest import INTERNAL_KEY
+
+ROOT = Path(__file__).parent.parent
+SECRET = "a zebra nobody may hear about"
+GIB = 2**30
+
+
+def chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def png(width: int, height: int, *extra: bytes) -> bytes:
+    return (comfy.PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)) + b"".join(extra)
+            + chunk(b"IDAT", zlib.compress(b"\0" * (width + 1) * height)) + chunk(b"IEND", b""))
+
+
+class FakeComfyUI:
+    """ComfyUI's API, as far as APEX uses it."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.graphs: list[dict] = []
+        self.freed = []
+        self.up = True
+        self.hang = False             # never finishes
+        self.refuse: dict | None = None
+        self.fail: dict | None = None  # the status of a failed run
+        self.during = None            # called with each piece of work
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api")
+        self.calls.append(path)
+        if self.up is not True:
+            raise self.up("no")
+        if path == "/system_stats":
+            return httpx.Response(200, json={})
+        if path == "/prompt":
+            graph = json.loads(request.content)["prompt"]
+            self.graphs.append(graph)
+            if self.during:
+                await self.during()
+            if self.refuse:
+                return httpx.Response(400, json=self.refuse)
+            return httpx.Response(200, json={"prompt_id": str(len(self.graphs)), "number": 1})
+        if path.startswith("/history/"):
+            id_ = path.rsplit("/", 1)[1]
+            if self.hang:
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={id_: {
+                "status": self.fail or {"status_str": "success", "completed": True, "messages": []},
+                "outputs": {node: {"images": [{"filename": f"{node}_{id_}.png", "subfolder": "", "type": "temp"}]}
+                            for node in ("full", "small")}}})
+        if path == "/view":
+            assert request.url.params["type"] == "temp"
+            node, id_ = request.url.params["filename"].removesuffix(".png").split("_")
+            size = self.graphs[int(id_) - 1]["canvas" if node == "full" else "smaller"]["inputs"]
+            return httpx.Response(200, content=png(
+                size["width"], size["height"], chunk(b"tEXt", b"prompt\0" + SECRET.encode())))
+        if path in ("/interrupt", "/free"):
+            self.freed.append((path, json.loads(request.content)))
+            return httpx.Response(200)
+        raise AssertionError(path)
+
+
+class Presence:
+    def __init__(self):
+        self.holds = []
+
+    async def read(self):
+        return list(self.holds)
+
+    def game(self):
+        self.holds = [gpu_broker.Hold(level="gaming", source="morpheus",
+                                      until=datetime.now(timezone.utc) + timedelta(minutes=3))]
+
+
+class Card:
+    """16 GB, of which Ollama's model and ComfyUI take their part."""
+
+    def __init__(self):
+        self.ollama = {"qwen3:14b": int(11e9)}
+        self.other = int(1.5e9)
+        self.unloaded = []
+
+    async def read(self):
+        free = 16 * GIB - self.other - sum(self.ollama.values())
+        return gpu_broker.VramReading(free_bytes=free, total_bytes=16 * GIB, loaded=dict(self.ollama))
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert request.url.path == "/api/generate" and body["keep_alive"] == 0
+        self.unloaded.append(body["model"])
+        self.ollama.pop(body["model"], None)
+        return httpx.Response(200, json={"done": True})
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(images, "WATCH_SECONDS", 0.02)
+    monkeypatch.setattr(gpu_broker, "PRESENCE_CACHE_SECONDS", 0)
+
+
+@pytest.fixture
+def comfyui():
+    return FakeComfyUI()
+
+
+@pytest.fixture
+def presence():
+    return Presence()
+
+
+@pytest.fixture
+def card():
+    return Card()
+
+
+@pytest.fixture
+async def maker(tmp_path, quick, comfyui, presence, card):
+    async def no(): return None
+    def new():
+        return comfy.Comfy(transport=httpx.MockTransport(comfyui), poll_seconds=0.01, start_seconds=0.05,
+                           make_seconds=2)
+    made = images.Maker(
+        images.Store(tmp_path / "images"), gpu_broker.GpuBroker(presence, card, check_seconds=0.02), new,
+        card_busy=no, paused=no, transport=httpx.MockTransport(card.answer))
+    yield made
+    await made.stop()
+
+
+async def ask(maker, prompt=SECRET, count=1, shape="square", **rest):
+    return await maker.request(prompt, shape, count, "tester", **rest)
+
+
+async def done(maker):
+    await asyncio.wait_for(maker._task, 5)
+
+
+def now(maker, picture):
+    return maker.store.get(picture.id)
+
+
+# ── The work for ComfyUI ──────────────────────────────────────────
+
+def test_the_graph_hangs_together_and_uses_the_files_setup_gets():
+    graph = comfy.graph("a deer", 1216, 832, 7)
+    for node in graph.values():
+        for value in node["inputs"].values():
+            if isinstance(value, list):
+                assert value[0] in graph
+    assert graph["prompt"]["inputs"]["text"] == "a deer"
+    assert graph["sampled"]["inputs"]["seed"] == 7 and graph["sampled"]["inputs"]["steps"] == 8
+    got = {line.split()[1] for line in (ROOT / "infra/images/models.txt").read_text().splitlines()}
+    assert got == {f"diffusion_models/{comfy.DIFFUSION}", f"text_encoders/{comfy.TEXT_ENCODER}",
+                   f"vae/{comfy.VAE}"}
+
+
+def test_every_shape_is_one_the_model_takes():
+    for width, height in images.SHAPES.values():
+        assert width % 16 == height % 16 == 0 and 0.9e6 < width * height < 1.2e6
+
+
+def test_a_png_keeps_the_picture_and_loses_the_words():
+    words = chunk(b"tEXt", b"prompt\0" + SECRET.encode()), chunk(b"eXIf", b"x"), chunk(b"iTXt", b"workflow")
+    assert comfy.clean_png(png(4, 3, *words), 4, 3) == png(4, 3)
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"GIF89a", png(4, 4), png(4, 3)[:-5], png(4, 3).replace(b"IDAT", b"IDAX"),
+    comfy.PNG + chunk(b"tEXt", b"first") + png(4, 3)[8:]])
+def test_anything_else_is_no_image(data):
+    with pytest.raises(comfy.ComfyError):
+        comfy.clean_png(data, 4, 3)
+
+
+# ── The queue ─────────────────────────────────────────────────────
+
+async def test_an_image_is_made_and_kept_with_its_prompt(maker, comfyui, card, db):
+    picture, = await ask(maker, shape="wide", seed=5)
+    assert now(maker, picture).status == "waiting"
+    await done(maker)
+    kept = now(maker, picture)
+    assert (kept.status, kept.prompt, kept.seed, kept.error) == ("made", SECRET, 5, None)
+    assert maker.store.image(picture.id) == png(1344, 768)
+    assert maker.store.image(picture.id, small=True) == png(504, 288)
+    # The chat model was taken off the card first, and ComfyUI let go of it after
+    assert card.unloaded == ["qwen3:14b"]
+    assert [path for path, _ in comfyui.freed] == ["/interrupt", "/free"]
+    assert comfyui.freed[1][1] == {"unload_models": True, "free_memory": True}
+    assert maker.broker.status()["running"] == []
+    row = await db.fetchrow("select * from model_runs")
+    assert (row["task_type"], row["model"], row["status"], row["cost_usd"]) == (
+        "image.make", "z-image-turbo", "ok", 0)
+
+
+async def test_several_are_made_in_one_turn_each_with_its_own_seed(maker, comfyui):
+    asked = await ask(maker, count=3, seed=images.MAX_SEED - 1)
+    await done(maker)
+    assert [g["sampled"]["inputs"]["seed"] for g in comfyui.graphs] == [images.MAX_SEED - 1, images.MAX_SEED, 0]
+    assert comfyui.calls.count("/free") == 1
+    assert [p.id for p in maker.store.all()] == [p.id for p in reversed(asked)]
+
+
+async def test_the_prompt_is_in_its_file_alone(maker, comfyui, db, caplog):
+    caplog.set_level(logging.DEBUG)
+    await ask(maker)
+    await done(maker)
+    comfyui.fail = {"status_str": "error", "messages": [["execution_error", {
+        "node_type": "KSampler", "exception_type": "RuntimeError", "exception_message": SECRET}]]}
+    failed, = await ask(maker)
+    await done(maker)
+    assert now(maker, failed).error == "ComfyUI failed in KSampler (RuntimeError)"
+    comfyui.fail, comfyui.refuse = None, {"error": {"type": "x", "message": SECRET}, "node_errors": {"prompt": {
+        "class_type": "UNETLoader", "errors": [{"type": "value_not_in_list", "details": SECRET,
+                                                "extra_info": {"input_name": "unet_name"}}]}}}
+    refused, = await ask(maker)
+    await done(maker)
+    assert "UNETLoader: value_not_in_list unet_name" in now(maker, refused).error
+    for table in ("events", "model_runs"):
+        assert SECRET not in str([dict(r) for r in await db.fetch(f"select * from {table}")])
+    assert await db.fetchval("select count(*) from events where kind = 'image.failed'") == 2
+    assert SECRET not in caplog.text and SECRET.encode() not in maker.store.image(
+        next(p.id for p in maker.store.all() if p.status == "made"))
+
+
+async def test_files_are_for_hunters_user_only(maker):
+    picture, = await ask(maker)
+    await done(maker)
+    assert stat.S_IMODE(maker.store.folder.stat().st_mode) == 0o700
+    files = list(maker.store.folder.iterdir())
+    assert len(files) == 3 and all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in files)
+    assert maker.store.bytes_used() == sum(f.stat().st_size for f in files if f.suffix == ".png")
+
+
+async def test_too_many_waiting_are_refused(maker, presence):
+    presence.game()
+    await ask(maker, count=images.MOST_WAITING - 1)
+    with pytest.raises(images.ImageProblem, match="23 images wait already"):
+        await ask(maker, count=2)
+    with pytest.raises(images.ImageProblem, match="Say what"):
+        await ask(maker, prompt="  ")
+
+
+# ── Never in the way ──────────────────────────────────────────────
+
+async def test_nothing_starts_while_hunter_games(maker, presence, comfyui, card):
+    presence.game()
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == "waiting" and comfyui.calls == [] and card.unloaded == []
+    assert "Hunter is gaming" in maker.why_waiting()
+    presence.holds = []
+    maker.kick()  # as the images job does every minute
+    await done(maker)
+    assert now(maker, picture).status == "made" and maker.why_waiting() is None
+
+
+async def test_a_game_stops_the_image_going_now_which_is_made_later(maker, presence, comfyui, db):
+    comfyui.hang = True
+    async def game(): presence.game()
+    comfyui.during = game
+    first, second = await ask(maker, count=2)
+    await done(maker)
+    assert [now(maker, p).status for p in (first, second)] == ["waiting", "waiting"]
+    assert now(maker, first).tries == 0  # no fault of its own
+    assert len(comfyui.graphs) == 1 and [p for p, _ in comfyui.freed] == ["/interrupt", "/free"]
+    assert maker.broker.status()["running"] == []
+    assert "gaming" in await db.fetchval("select error from model_runs")
+    comfyui.hang, comfyui.during, presence.holds = False, None, []
+    maker.kick()
+    await done(maker)
+    assert [now(maker, p).status for p in (first, second)] == ["made", "made"]
+
+
+async def test_a_hold_while_comfyui_starts_stops_it_too(maker, presence, comfyui):
+    class Starting(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            presence.game()
+            await asyncio.sleep(0 if "free" in str(request.url) or "interrupt" in str(request.url) else 10)
+            return httpx.Response(200)
+    maker.new_comfy = lambda: comfy.Comfy(transport=Starting(), poll_seconds=0.01)
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == "waiting" and "gaming" in maker.held_up
+
+
+@pytest.mark.parametrize("which, why", [("_card_busy", "something else is using the GPU (80%)"),
+                                        ("_paused", "APEX is paused (/pause)")])
+async def test_a_busy_card_or_a_pause_keeps_it_waiting(maker, comfyui, card, which, why):
+    async def yes(): return why
+    setattr(maker, which, yes)
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == "waiting" and maker.why_waiting() == why
+    assert comfyui.calls == [] and card.unloaded == []
+
+
+async def test_without_the_broker_nothing_is_made(maker, comfyui):
+    maker._broker.enabled = False
+    await ask(maker)
+    await done(maker)
+    assert comfyui.calls == [] and "GPU_BROKER" in maker.why_waiting()
+
+
+async def test_too_little_memory_keeps_it_waiting(maker, card, comfyui, monkeypatch):
+    monkeypatch.setattr(images, "CLEAR_SECONDS", 0)
+    card.other = int(9e9)  # the broker itself sees that it doesn't fit, whatever Ollama gives back
+    monkeypatch.setitem(gpu_broker.WAIT_SECONDS, gpu_broker.BATCH, 0.1)
+    await ask(maker)
+    await done(maker)
+    assert comfyui.calls == [] and "GPU memory" in maker.why_waiting()
+
+
+async def test_ollama_that_keeps_its_model_keeps_it_waiting(maker, card, comfyui, monkeypatch):
+    monkeypatch.setattr(images, "CLEAR_SECONDS", 0)
+    maker.transport = httpx.MockTransport(lambda request: httpx.Response(500))
+    await ask(maker)
+    await done(maker)
+    assert comfyui.calls == [] and "GPU memory: 4.7 GB free, an image needs" in maker.why_waiting()
+
+
+async def test_a_question_goes_before_the_rest(maker, comfyui):
+    order, asked = [], None
+
+    async def question():
+        async with maker.broker.job("qwen3:14b", gpu_broker.INTERACTIVE, "scout", 5):
+            order.append("question")
+
+    async def during():
+        nonlocal asked
+        order.append("image")
+        if asked is None:
+            asked = asyncio.create_task(question())
+            await asyncio.sleep(0.05)
+    comfyui.during = during
+    pictures = await ask(maker, count=3)
+    await done(maker)
+    await asked
+    assert order == ["image", "question", "image", "image"]
+    assert {now(maker, p).status for p in pictures} == {"made"}
+
+
+async def test_images_wait_behind_what_runs_and_say_so(maker):
+    async with maker.broker.job("qwen3:14b", gpu_broker.BATCH, "night"):
+        await ask(maker)
+        await asyncio.sleep(0.1)
+        assert maker.why_waiting() == "in the GPU's queue, for qwen3:14b to finish its jobs"
+    await done(maker)
+
+
+# ── When it goes wrong ────────────────────────────────────────────
+
+@pytest.mark.parametrize("error, said", [(httpx.ConnectError, "isn't there"), (httpx.ReadError, "did not start")])
+async def test_a_service_that_does_not_start_fails_all_at_once(maker, comfyui, error, said):
+    comfyui.up = error
+    pictures = await ask(maker, count=2)
+    await done(maker)
+    assert all(now(maker, p).status == "failed" and said in now(maker, p).error for p in pictures)
+    assert maker.broker.status()["running"] == []
+
+
+async def test_one_that_fails_does_not_keep_the_rest(maker, comfyui):
+    comfyui.fail = {"status_str": "error", "messages": [["execution_error", {
+        "node_type": "VAEDecode", "exception_type": "torch.OutOfMemoryError"}]]}
+    async def later():
+        if len(comfyui.graphs) == 2:
+            comfyui.fail = None
+    comfyui.during = later
+    first, second = await ask(maker, count=2)
+    await done(maker)
+    assert now(maker, first).error == "The graphics card ran out of memory"
+    assert now(maker, second).status == "made"
+
+
+async def test_one_that_takes_too_long_is_stopped(maker, comfyui):
+    comfyui.hang = True
+    new = maker.new_comfy
+    def short():
+        made = new()
+        made.make_seconds = 0.05
+        return made
+    maker.new_comfy = short
+    picture, = await ask(maker)
+    await done(maker)
+    assert "took longer" in now(maker, picture).error and ("/interrupt", {}) in comfyui.freed
+
+
+@pytest.mark.parametrize("answer", [{}, {"1": {"status": {"status_str": "success"}, "outputs": {}}}, []])
+async def test_an_answer_of_another_shape_is_a_failure(maker, comfyui, answer):
+    async def odd(request):
+        if "/history/" in request.url.path:
+            return httpx.Response(200, json=answer)
+        return await comfyui(request)
+    maker.new_comfy = lambda: comfy.Comfy(transport=httpx.MockTransport(odd), poll_seconds=0.01, make_seconds=0.1)
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == "failed"
+
+
+async def test_what_was_going_when_apex_stopped_is_made_after_it(maker, comfyui, tmp_path):
+    comfyui.hang = True
+    picture, = await ask(maker)
+    while not comfyui.graphs:
+        await asyncio.sleep(0.01)
+    await maker.stop()
+    assert now(maker, picture).status == "making" and [p for p, _ in comfyui.freed] == ["/interrupt", "/free"]
+    assert maker.broker.status()["running"] == []
+    comfyui.hang = False
+    maker.kick()
+    await done(maker)
+    assert now(maker, picture).status == "made"
+
+
+async def test_one_apex_never_gets_through_is_given_up(maker, comfyui):
+    picture = images.Picture(id=str(uuid.uuid4()), created_at=datetime.now(timezone.utc).isoformat(), prompt="x",
+                             shape="square", seed=1, requested_by="t", status="making", tries=3)
+    maker.store.save(picture)
+    maker.kick()
+    await done(maker)
+    assert now(maker, picture).status == "failed" and comfyui.graphs == []
+
+
+async def test_a_deleted_one_is_not_made(maker, presence, comfyui):
+    presence.game()
+    gone, kept = await ask(maker, count=2)
+    await done(maker)
+    assert await maker.delete(gone.id) and not await maker.delete(gone.id)
+    presence.holds = []
+    maker.kick()
+    await done(maker)
+    assert len(comfyui.graphs) == 1 and now(maker, gone) is None and now(maker, kept).status == "made"
+
+
+async def test_deleting_the_one_being_made_stops_it_and_leaves_nothing(maker, comfyui):
+    comfyui.hang = True
+    gone, kept = await ask(maker, count=2)
+    while not comfyui.graphs:
+        await asyncio.sleep(0.01)
+    comfyui.hang = True
+    await maker.delete(gone.id)
+    while len(comfyui.graphs) < 2:
+        await asyncio.sleep(0.01)
+    comfyui.hang = False
+    await done(maker)
+    assert {f.name.split(".")[0].removesuffix("-small") for f in maker.store.folder.iterdir()} == {
+        uuid.UUID(kept.id).hex}
+
+
+async def test_a_full_disk_is_said_and_given_up_after_three_times(maker, monkeypatch):
+    def full(*args): raise OSError("no space")
+    monkeypatch.setattr(maker.store, "keep", full)
+    picture, = await ask(maker)
+    for _ in range(3):
+        await done(maker)
+        assert "OSError" in maker.why_waiting()
+        maker.kick()
+    await done(maker)
+    assert now(maker, picture).status == "failed"
+
+
+async def test_files_that_are_no_request_are_left_out(maker):
+    picture, = await ask(maker)
+    await done(maker)
+    folder = maker.store.folder
+    (folder / "notes.json").write_text("[]")
+    (folder / f"{uuid.uuid4().hex}.json").write_text("{broken")
+    (folder / f"{uuid.uuid4().hex}.json").write_text((folder / f"{uuid.UUID(picture.id).hex}.json").read_text())
+    assert [p.id for p in maker.store.all()] == [picture.id]
+
+
+def test_an_id_is_never_a_path(tmp_path):
+    with pytest.raises(ValueError):
+        images.Store(tmp_path).image("../../etc/passwd")
+
+
+# ── /api/images ───────────────────────────────────────────────────
+
+@pytest.fixture
+async def on(app, maker, monkeypatch):
+    from src.config import get_settings
+    monkeypatch.setattr(get_settings(), "image_generation", True)
+    app.dependency_overrides[images.get_maker] = lambda: maker
+    yield maker
+    del app.dependency_overrides[images.get_maker]
+
+
+async def test_ask_see_download_delete(client, on, db):
+    await client.post("/api/projects", json={"name": "Demo", "key": "DMO", "type": "saas"})
+    res = await client.post("/api/images", json={
+        "prompt": "A Deer, at dawn: fog & frost", "project": "dmo", "shape": "portrait", "count": 2})
+    assert res.status_code == 201, res.text
+    first = res.json()[0]
+    assert (first["status"], first["project"]["key"], first["width"], first["height"]) == (
+        "waiting", "DMO", 832, 1216)
+    await done(on)
+    assert (await client.get(f"/api/images/{first['id']}")).json()["status"] == "made"
+    page = (await client.get("/api/images", params={"project": "DMO", "limit": 1})).json()
+    assert (page["on"], page["total"], page["waiting"], page["why_waiting"], len(page["images"])) == (
+        True, 2, 0, None, 1)
+    assert page["stored_bytes"] > 0
+    file = await client.get(f"/api/images/{first['id']}/file")
+    assert file.content == png(832, 1216) and file.headers["content-type"] == "image/png"
+    assert re.fullmatch(r'inline; filename="a-deer-at-dawn-fog-frost-[0-9a-f]{6}\.png"',
+                        file.headers["content-disposition"])
+    assert file.headers["x-content-type-options"] == "nosniff" and "private" in file.headers["cache-control"]
+    small = await client.get(f"/api/images/{first['id']}/file", params={"small": True})
+    assert small.content == png(312, 456)
+    assert (await client.delete(f"/api/images/{first['id']}")).status_code == 200
+    for path in ("", "/file"):
+        assert (await client.get(f"/api/images/{first['id']}{path}")).status_code == 404
+    assert (await client.delete(f"/api/images/{first['id']}")).status_code == 404
+    assert await db.fetchval("select project_id is not null from model_runs limit 1")
+
+
+async def test_other_parts_use_it_with_their_key(anon, on):
+    headers = {"X-Bot-Auth": INTERNAL_KEY}
+    res = await anon.post("/api/images", json={"prompt": "A deer"}, headers=headers)
+    assert res.status_code == 201 and res.json()[0]["requested_by"] == "apex-telegram-bot"
+    assert (await anon.get("/api/images")).status_code == 401
+    assert (await anon.get(f"/api/images/{res.json()[0]['id']}/file")).status_code == 401
+    assert (await anon.post("/api/images", json={"prompt": "A deer"})).status_code == 401
+
+
+async def test_it_is_off_until_turned_on(client, app, maker, comfyui):
+    app.dependency_overrides[images.get_maker] = lambda: maker
+    try:
+        res = await client.post("/api/images", json={"prompt": "A deer"})
+        assert res.status_code == 503 and "README" in res.json()["detail"]
+        assert (await client.get("/api/images")).json()["on"] is False
+        assert await images.run_job() == "skipped" and images._maker is None
+    finally:
+        del app.dependency_overrides[images.get_maker]
+    assert comfyui.calls == []
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"prompt": ""}, {"prompt": "x" * 2001}, {"prompt": "x", "shape": "huge"}, {"prompt": "x", "count": 5},
+    {"prompt": "x", "count": 0}, {"prompt": "x", "seed": -1}, {"prompt": "x\0y"}])
+async def test_odd_requests_are_refused(client, on, body):
+    assert (await client.post("/api/images", json=body)).status_code == 422
+    assert on.store.all() == []
+
+
+async def test_blank_words_and_unknown_projects_are_refused(client, on):
+    assert (await client.post("/api/images", json={"prompt": "  "})).status_code == 409
+    assert (await client.post("/api/images", json={"prompt": "x", "project": "NOPE"})).status_code == 404
+    assert (await client.get("/api/images", params={"project": "NOPE"})).status_code == 404
+
+
+async def test_one_that_waits_has_no_file_yet(client, on, presence):
+    presence.game()
+    id_ = (await client.post("/api/images", json={"prompt": "A deer"})).json()[0]["id"]
+    assert (await client.get(f"/api/images/{id_}/file")).status_code == 404
+    await done(on)
+    page = (await client.get("/api/images")).json()
+    assert page["waiting"] == 1 and "gaming" in page["why_waiting"]
+
+
+async def test_a_deleted_projects_images_stay(client, on):
+    project = (await client.post("/api/projects", json={"name": "Demo", "key": "DMO", "type": "saas"})).json()
+    await client.post("/api/images", json={"prompt": "A deer", "project": "DMO"})
+    await done(on)
+    assert (await client.delete(f"/api/projects/{project['id']}")).status_code in (200, 204)
+    page = (await client.get("/api/images")).json()
+    assert page["total"] == 1 and page["images"][0]["project"] is None
+
+
+async def test_by_hand(client, on, comfyui, capsys):
+    assert await images.try_one("A deer", "square", client, poll_seconds=0.01) == 0
+    assert "ok: made in" in capsys.readouterr().out
+    comfyui.up = httpx.ConnectError
+    assert await images.try_one("A deer", "square", client, poll_seconds=0.01) == 1
+    assert "failed: The image service isn't there" in capsys.readouterr().out
+
+
+async def test_the_job_goes_on_with_what_waits(on, presence, monkeypatch):
+    monkeypatch.setattr(images, "_maker", on)
+    presence.game()
+    picture, = await ask(on)
+    await done(on)
+    presence.holds = []
+    assert await images.run_job() == "skipped"
+    await done(on)
+    assert now(on, picture).status == "made"
+
+
+async def test_the_real_checks_are_the_ones_used(maker, monkeypatch):
+    """What the other tests stand in for: the card's own look, and /pause."""
+    from src import night_batch
+    from src.gpu_backlog import run
+    async def busy(): return "busy"
+    async def paused(): return True
+    monkeypatch.setattr(run, "card_busy", busy)
+    monkeypatch.setattr(night_batch, "apex_paused", paused)
+    maker._card_busy = maker._paused = None
+    assert await maker._busy() == "busy" and await maker._is_paused() is True
+
+
+# ── infra/images ──────────────────────────────────────────────────
+
+def unit(name: str) -> str:
+    return (ROOT / "infra/images" / name).read_text()
+
+
+def test_the_service_is_this_pcs_alone_and_has_no_internet():
+    assert "ListenStream=127.0.0.1:8188\n" in unit("apex-images.socket")
+    assert comfy.URL == "http://127.0.0.1:8188"
+    for name in ("apex-images.service", "apex-comfyui.service"):
+        assert "PrivateNetwork=yes" in unit(name) and "DynamicUser=yes" in unit(name)
+    start = re.search(r"^ExecStart=(.*)$", unit("apex-comfyui.service"), re.M)[1]
+    for option in ("--listen 127.0.0.1", "--disable-all-custom-nodes", "--offline", "--disable-metadata"):
+        assert option in start
+    assert "--exit-idle-time=10s" in unit("apex-images.service") and "StopWhenUnneeded=yes" in unit("apex-comfyui.service")
+
+
+def test_everything_it_gets_is_at_one_version_with_its_sum():
+    lines = unit("requirements.txt").splitlines()
+    packages = [line for line in lines if line and not line.startswith(("#", " "))]
+    assert len(packages) > 90 and all(re.fullmatch(r"[\w.-]+==[\w.]+ \\", p) for p in packages)
+    for at, line in enumerate(lines):
+        if line in packages:
+            assert re.fullmatch(r"    --hash=sha256:[0-9a-f]{64}( \\)?", lines[at + 1])
+    assert all(re.fullmatch(r"[0-9a-f]{64} [\w/.]+", line) for line in unit("models.txt").splitlines())
+    setup = unit("setup.sh")
+    assert re.search(r"^COMMIT=[0-9a-f]{40}$", setup, re.M) and re.search(r"/resolve/[0-9a-f]{40}/", setup)
+    assert "--require-hashes" in setup and "--only-binary :all:" in setup

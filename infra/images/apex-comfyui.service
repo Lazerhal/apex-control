@@ -1,0 +1,38 @@
+# ComfyUI, only while images are made: apex-images.service starts it and it stops with that one.
+# No internet (PrivateNetwork), no files of Hunter's but its own folder, read only, and nothing it
+# writes outlives it (PrivateTmp). No add-on nodes, no paid nodes. Setup and updates: README.md
+[Unit]
+Description=APEX image generation (ComfyUI)
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/home/lazerhal/.local/share/apex-images/comfyui
+Environment=HOME=/tmp PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1
+ExecStartPre=/usr/bin/mkdir -p /tmp/comfy/input /tmp/comfy/output /tmp/comfy/temp /tmp/comfy/user /tmp/comfy/custom_nodes
+ExecStart=/home/lazerhal/.local/share/apex-images/venv/bin/python main.py --listen 127.0.0.1 --port 8188 --base-directory /tmp/comfy --models-directory /home/lazerhal/.local/share/apex-images/models --disable-all-custom-nodes --offline --disable-metadata --disable-auto-launch
+# Started once it takes calls, so the first one isn't refused
+ExecStartPost=/usr/bin/bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/8188) 2>/dev/null; do sleep 0.5; done'
+TimeoutStartSec=240
+TimeoutStopSec=10
+# When the PC runs out of memory, this goes before anything else of APEX's
+OOMScoreAdjust=800
+Nice=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/lazerhal/.local/share/apex-images
+# The Windows drives
+InaccessiblePaths=-/mnt
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

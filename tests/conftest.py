@@ -77,6 +77,7 @@ os.environ.update(
     TELEGRAM_BOT_TOKEN=TELEGRAM_TOKEN,
     TELEGRAM_OWNER_CHAT_ID="1",
     SCRIBE_DOCS_DIR=tempfile.mkdtemp(prefix="apex-test-docs-"),  # never the real documents
+    IMAGES_DIR=tempfile.mkdtemp(prefix="apex-test-images-"),  # never the real images
     DEBUG="false",
     ENVIRONMENT="test",
 )
@@ -145,6 +146,7 @@ def database():
         if CONTAINER:
             subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
         shutil.rmtree(os.environ["SCRIBE_DOCS_DIR"], ignore_errors=True)
+        shutil.rmtree(os.environ["IMAGES_DIR"], ignore_errors=True)
 
 
 @pytest.fixture

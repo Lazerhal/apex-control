@@ -16,6 +16,7 @@
     "/dashboard/findings": ["app/dashboard/findings/"],
     "/dashboard/forge": ["app/dashboard/forge/"],
     "/dashboard/ideas": ["app/dashboard/ideas/"],
+    "/dashboard/images": ["app/dashboard/images/"],
     "/dashboard/integrations": ["app/dashboard/integrations/"],
     "/dashboard/machine": ["app/dashboard/machine/"],
     "/dashboard/projects": ["app/dashboard/projects/page.tsx"],
