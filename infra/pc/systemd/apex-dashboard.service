@@ -1,0 +1,14 @@
+[Unit]
+Description=APEX Dashboard
+After=apex-api.service
+
+[Service]
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos/apex-control/src/dashboard
+Environment=PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/bin:/bin
+ExecStart=/home/lazerhal/.nvm/versions/node/v20.20.2/bin/npm start
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
