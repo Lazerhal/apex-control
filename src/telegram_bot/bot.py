@@ -2483,7 +2483,7 @@ def made_text(idea: dict, repo: dict) -> str:
     if project["github_repo"]:
         lines.append(f"GitHub: {project['github_repo']}")
     elif req := repo["request"]:
-        lines.append(f"GitHub: {req['key']} " + ("starts within a minute" if req["approved"]
+        lines.append(f"GitHub: {req['key']} " + ("starts within a minute, or after /resume" if req["approved"]
                                                else f"waits for your OK, /approve {req['key']}"))
     else:
         lines.append(f"GitHub: not there. /build {ref} repo github asks to put it there, private")
@@ -2497,7 +2497,8 @@ def repo_filed(filed: dict, description: str) -> str:
         return (f"{key} filed, but idea.scaffold is at L1 (suggest only) after a failure or a correction, so "
                 "APEX won't do it. /promote idea.scaffold moves it back to L3; then ask again.")
     return (f"{description}\n\n{key} filed ({filed['level']}). Approve it with /approve {key}, then "
-            f"/confirm {key} <code> within 60 seconds. It is done a minute later, and I tell you.")
+            f"/confirm {key} <code> within 60 seconds. It starts within a minute of that, or after /resume while "
+            "APEX is paused, and I tell you when it is done.")
 
 
 async def repo_step(idea: dict, rest: str) -> str:

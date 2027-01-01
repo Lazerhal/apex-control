@@ -78,7 +78,7 @@ MAX_CHECKED_FILES, MAX_CHECKED_BYTES = 5_000, 10_000_000  # before a push
 # The commit is APEX's: no name or address of Hunter's is guessed. No hooks, signing or settings of
 # his git either
 GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false",
-       "-c", "commit.gpgSign=false", "-c", "user.name=APEX", "-c", "user.email=apex@localhost")
+       "-c", "core.attributesFile=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=APEX", "-c", "user.email=apex@localhost")
 
 
 # ── What will be made ─────────────────────────────────────────────
@@ -268,12 +268,16 @@ async def _free_folder(db: AsyncSession, folder: str) -> str:
     if os.path.lexists(target):
         raise Taken(409, f"There is already something at {shown}/{folder}, and it stays as it is. "
                                 "Choose another folder: folder=...")
-    # One whose folder was moved or isn't there now still means that place
-    for path in await db.scalars(select(Project.local_path).where(
-            Project.local_path.is_not(None), Project.deleted_at.is_(None))):
-        if os.path.normpath(os.path.expanduser(path)) == os.path.normpath(target):
-            raise Taken(409, f"{shown}/{folder} is another project's folder in APEX")
+    if await _is_a_projects(db, target):
+        raise Taken(409, f"{shown}/{folder} is another project's folder in APEX")
     return folder
+
+
+async def _is_a_projects(db: AsyncSession, target: Path) -> bool:
+    """Also one whose folder was moved or isn't there now: it still means that place."""
+    return any(os.path.normpath(os.path.expanduser(path)) == os.path.normpath(target)
+               for path in await db.scalars(select(Project.local_path).where(
+                   Project.local_path.is_not(None), Project.deleted_at.is_(None))))
 
 
 async def make_plan(db: AsyncSession, idea: Idea, options: Options, guessed_type: bool | None = None) -> Plan:
@@ -491,6 +495,16 @@ async def request(db: AsyncSession, idea: Idea, plan: Plan | GitHubPlan, *, requ
     return req
 
 
+async def last_failure(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest | None:
+    """The idea's newest request that was carried out, if that failed: _end() keeps why in "said"."""
+    last = (await db.execute(
+        select(ApprovalRequest)
+        .where(ApprovalRequest.type.in_((KIND, GITHUB_KIND)), ApprovalRequest.outcome.is_not(None),
+               ApprovalRequest.proposed_action["idea_id"].astext == str(idea_id))
+        .order_by(ApprovalRequest.outcome_at.desc()).limit(1))).scalar_one_or_none()
+    return last if last is not None and last.outcome == "failed" else None
+
+
 # ── The idea-scaffolds job ────────────────────────────────────────
 
 async def _locked(db: AsyncSession, request_id: uuid.UUID) -> ApprovalRequest | None:
@@ -503,6 +517,8 @@ async def _locked(db: AsyncSession, request_id: uuid.UUID) -> ApprovalRequest | 
 async def _end(session_factory, request_id: uuid.UUID, outcome: str, text: str, counts: bool = True) -> None:
     async with session_factory() as db:
         if (req := await _locked(db, request_id)) is not None:
+            if isinstance(req.proposed_action, dict):
+                req.proposed_action = {**req.proposed_action, "said": text}  # for the Ideas page
             await approvals.record_outcome(db, req, outcome, ACTOR, counts=counts)
             await idea_build._tell(f"{rules.key(req.number)}: {text}")
 
@@ -537,8 +553,25 @@ async def _make_folder(work: Path, files: dict[str, bytes], executable: frozense
     # --force: a personal ignore list may name CLAUDE.md or docs
     await _git(work, "add", "--all", "--force")
     await _git(work, "commit", "--quiet", "--no-verify", "-m", message)
+    await _check_commit(work, files)
     commit = (await _git(work, "rev-parse", "HEAD")).strip()
     await to_the_end((work / ".git" / MARK).write_text, f"{request_id} {commit}")
+
+
+async def _check_commit(work: Path, files: dict[str, bytes]) -> None:
+    """The commit has the very bytes: a filter that git is set up with, or a template's .gitattributes, would
+    change them on the way in, and git status says nothing of it."""
+    kept = {}
+    for line in (await _git(work, "ls-tree", "-r", "-z", "HEAD")).split("\0"):
+        if line:
+            about, _, path = line.partition("\t")
+            kept[path] = about.split()[2]
+    for path, content in files.items():
+        name = kept.get(path, "")
+        made = hashlib.new("sha256" if len(name) == 64 else "sha1", b"blob %d\0" % len(content) + content)
+        if made.hexdigest() != name:
+            raise BuildRefused(409, f"git on this PC keeps {path} with other contents than you read (a filter, or "
+                                    "line endings in .gitattributes)")
 
 
 def _place(work: Path, target: Path) -> None:
@@ -560,8 +593,10 @@ async def _untouched(folder: Path, request_id: uuid.UUID) -> bool | None:
     if made_for != str(request_id):
         return None
     changed = await _git(folder, "status", "--porcelain", "--ignored")
+    # A letter other than H: git was told to look away from that file (assume-unchanged, skip-worktree)
+    flags = {line[:1] for line in (await _git(folder, "ls-files", "-v")).splitlines()}
     # The very commit: one that was amended is still the only one
-    return not changed.strip() and (await _git(folder, "rev-list", "--all")).split() == [commit]
+    return not changed.strip() and flags <= {"H"} and (await _git(folder, "rev-list", "--all")).split() == [commit]
 
 
 async def _take_away(folder: Path, root: Path, number: int) -> None:
@@ -661,6 +696,8 @@ async def _scaffold(request_id: uuid.UUID, number: int, action: dict, descriptio
         spec = idea_spec.approved(idea)
         if spec is None or spec != plan.project.spec or idea.promoted_to_project_id is not None:
             raise BuildRefused(409, CHANGED)
+        if await _is_a_projects(db, plan.target):
+            raise BuildRefused(409, f"{plan.project.local_path} became another project's folder in APEX meanwhile")
         project = _rows(db, plan, apex_id, day)
         try:
             await db.flush()

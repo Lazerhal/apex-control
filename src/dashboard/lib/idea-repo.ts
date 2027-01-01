@@ -22,6 +22,7 @@ export type IdeaRepo = {
   state: 'no_spec' | 'ready' | 'made';
   project: RepoProject | null;
   request: RepoRequest | null;
+  failed: { key: string; said: string } | null; // the last request, when it failed and no other is under way
 };
 
 export type RepoPreview = {
@@ -62,7 +63,7 @@ export function sameForm(one: RepoForm, other: RepoForm): boolean {
 // The line beside the heading: where the repo stands
 export function repoHeadline(repo: IdeaRepo): string {
   if (repo.project) return `${repo.project.key ?? repo.project.name}${repo.project.local_path ? `, in ${repo.project.local_path}` : ''}`;
-  return repo.request ? '' : 'None yet.';
+  return repo.request || repo.failed ? '' : 'None yet.';
 }
 
 // The request that isn't carried out yet, or null
@@ -73,6 +74,11 @@ export function repoRequestNote(repo: IdeaRepo): string | null {
   return request.approved
     ? `${what} starts within a minute, not while APEX is paused.`
     : `${what} waits for you: approve ${request.key} on the Approvals page, then confirm it with the code.`;
+}
+
+// Why the last request came to nothing, or null
+export function repoFailedNote(repo: IdeaRepo): string | null {
+  return repo.failed && !repo.request ? `${repo.failed.key}: ${repo.failed.said}` : null;
 }
 
 // What happens next after a request was filed

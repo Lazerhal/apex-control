@@ -800,7 +800,8 @@ To choose something yourself, ask again with it; the new request replaces the on
     /build 3fa2c1 repo key=QTR name=Quote tracker type=saas folder=quote-tracker
 
 What you read is what is made: the job works it out again and compares it with the text you approved.
-When the spec, the templates or anything else changed since, it makes nothing and says so. It never
+When the spec, the templates or anything else changed since, it makes nothing and says so, in Telegram and
+on the Ideas page. It never
 writes over a folder, a repo or a project key that is there. A try that fails takes away what it made and
 drops `idea.scaffold` to L1 like any failure (`/promote idea.scaffold` brings it back to L3); one that APEX
 was stopped in is cleared up and done again. While APEX is paused it waits. When you delete the project, the

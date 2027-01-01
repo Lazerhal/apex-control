@@ -63,6 +63,12 @@ class RepoRequest(BaseModel):
     description: str
 
 
+class RepoFailure(BaseModel):
+    """What became of the newest request that was carried out, when that failed."""
+    key: str
+    said: str
+
+
 class RepoProject(BaseModel):
     id: str
     key: Optional[str]
@@ -77,3 +83,4 @@ class IdeaRepo(BaseModel):
     state: Literal["no_spec", "ready", "made"]
     project: Optional[RepoProject]
     request: Optional[RepoRequest]
+    failed: Optional[RepoFailure]  # only while no other request is under way

@@ -88,7 +88,10 @@ def places(tmp_path, monkeypatch):
     (home / "hooks" / "pre-commit").chmod(0o755)
     (home / ".gitconfig").write_text(f"[core]\n\texcludesFile = {home}/ignore\n\thooksPath = {home}/hooks\n"
                                      "[commit]\n\tgpgSign = true\n[init]\n\tdefaultBranch = other\n"
-                                     "[push]\n\tfollowTags = true\n")
+                                     "[push]\n\tfollowTags = true\n"
+                                     f"[filter \"up\"]\n\tclean = tr a-z A-Z\n")
+    (home / ".config" / "git").mkdir(parents=True)
+    (home / ".config" / "git" / "attributes").write_text("*.md filter=up\n")
     templates = home / "repos" / "apex-project-templates"
     templates.mkdir()
     git(templates, "init", "-q", "-b", "main")
@@ -579,7 +582,26 @@ async def test_the_day_between_the_request_and_the_job_does_not_stop_it(client, 
     assert plan.files(day=date(2027, 1, 1)) != plan.files(day=date(2027, 1, 2)) and plan.contents == contents
 
 
-@pytest.mark.parametrize("taken", ["key", "folder", "spec"])
+async def test_git_keeps_the_very_files_or_nothing_is_made(client, ready, places, db):
+    """A template's own .gitattributes can have git change a file on its way into the commit."""
+    templates = places / "apex-project-templates"
+    add(templates, {"templates/product-tool/.gitattributes": "*.txt text\n"})
+    (templates / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+    kept = git(templates, "hash-object", "-w", "--no-filters", "a.txt")
+    git(templates, "update-index", "--add", "--cacheinfo", f"100644,{kept},templates/product-tool/a.txt")
+    git(templates, "commit", "-qm", "a file with other line endings than it says")
+    assert (await client.get(path(ready))).json()["failed"] is None
+    key = await make(client, ready, type="product-tool")
+    assert await outcome(db, key) == ("failed", True) and left(places) == []
+    page = (await client.get(path(ready))).json()
+    assert page["failed"]["key"] == key and "git on this PC keeps a.txt" in page["failed"]["said"]
+    assert page["request"] is None and page["state"] == "ready"
+    again = await ask(client, ready, type="saas")
+    page = (await client.get(path(ready))).json()
+    assert page["failed"] is None and page["request"]["key"] == again
+
+
+@pytest.mark.parametrize("taken", ["key", "folder", "path", "spec"])
 async def test_what_is_taken_at_the_last_moment(client, ready, places, db, told, monkeypatch, taken):
     real = scaffold._make_folder
 
@@ -589,15 +611,19 @@ async def test_what_is_taken_at_the_last_moment(client, ready, places, db, told,
             await client.post("/api/projects", json={"name": "Other", "type": "saas", "key": "QUT"})
         elif taken == "folder":
             (places / "quote-tracker").mkdir()
+        elif taken == "path":  # a project whose folder isn't there yet
+            await client.post("/api/projects", json={"name": "Other", "type": "saas", "key": "OTH",
+                                                     "local_path": "~/repos/quote-tracker/"})
         else:
             await set_spec(db, client, ready, SPEC + ".")
     monkeypatch.setattr(scaffold, "_make_folder", meanwhile)
     key = await make(client, ready)
     assert await outcome(db, key) == ("failed", True)
-    assert {"key": "key QUT was taken", "folder": "was taken meanwhile", "spec": "something changed"}[taken] in told[-1]
+    assert {"key": "key QUT was taken", "folder": "was taken meanwhile",
+            "path": "became another project's folder", "spec": "something changed"}[taken] in told[-1]
     assert left(places) == (["quote-tracker"] if taken == "folder" else [])
     assert await db.fetchval("select status from ideas") == "spec_approved"
-    assert await db.fetchval("select count(*) from projects") == (1 if taken == "key" else 0)
+    assert await db.fetchval("select count(*) from projects") == (1 if taken in ("key", "path") else 0)
     assert await db.fetchval("select count(*) from tasks") == 0
 
 
@@ -648,7 +674,7 @@ async def test_a_try_that_was_cut_off_is_cleared_up_and_done_again(client, ready
     assert await outcome(db, key) == ("ok", False)
 
 
-@pytest.mark.parametrize("changed", [False, True, "amended", None])
+@pytest.mark.parametrize("changed", [False, True, "amended", "--skip-worktree", "--assume-unchanged", None])
 async def test_cut_off_between_the_folder_and_the_database(client, ready, places, db, told, changed):
     key = await ask(client, ready)
     await confirm(client, key)
@@ -659,7 +685,10 @@ async def test_cut_off_between_the_folder_and_the_database(client, ready, places
     if changed is None:  # between the two steps of _place()
         os.rename(target, places / f".apex-scaffold-{key[2:]}-x")
         target.mkdir()
-    if changed:
+    if str(changed).startswith("--"):  # git status says nothing of what changes in it then
+        git(target, "update-index", changed, "README.md")
+        (target / "README.md").write_text("mine")
+    elif changed:
         (target / "mine.txt").write_text("mine")
     if changed == "amended":  # still one commit, and nothing beside it
         git(target, "add", "-A")
@@ -667,7 +696,8 @@ async def test_cut_off_between_the_folder_and_the_database(client, ready, places
     await scaffold.run_job(sessions())
     assert left(places) == ["quote-tracker"]
     if changed:
-        assert (target / "mine.txt").exists() and "something in it changed since" in told[-1]
+        assert "mine" in ((target / "mine.txt" if changed in (True, "amended") else target / "README.md").read_text())
+        assert "something in it changed since" in told[-1]
         assert await outcome(db, key) == ("failed", True)
     else:
         assert (target / "docs/spec.md").exists() and await outcome(db, key) == ("ok", False)
@@ -982,7 +1012,8 @@ async def test_build_repo_in_telegram(bot, client, ready, places, db):
     assert "Name: Shop quotes\nProject key: SHQ" in reply and "Folder: ~/repos/shop-quotes (" in reply
     number = await db.fetchval("select max(number) from approval_requests")
     assert reply.endswith(f"A-{number} filed (L3). Approve it with /approve A-{number}, then /confirm A-{number} "
-                          "<code> within 60 seconds. It is done a minute later, and I tell you.")
+                          "<code> within 60 seconds. It starts within a minute of that, or after /resume while "
+                          "APEX is paused, and I tell you when it is done.")
     assert "Name: Foo\nProject key: FOO" in await send(bot, f"/build {name} repo key= name=Foo")
     await send(bot, f"/build {name} repo name=Shop quotes key=shq folder=shop-quotes")
     number += 2
