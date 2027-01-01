@@ -28,6 +28,9 @@ def in_notice(req: dict) -> str:
 def approved(req: dict) -> str:
     """After /approve: where the words are."""
     after = str(req.get("description") or "").rsplit("\n", 1)[-1]  # as describe() ends it
+    # An older notice still shows the first ones
+    if req["proposed_action"]["draft"].get("version", 1) > 1:
+        after = f"These are the words as you changed them. {after}"
     return f"{after}\n/ventures {req['key']} gives you the words."
 
 

@@ -122,7 +122,11 @@ async def test_hunter_changes_the_words_and_then_approves_them(client, apx, told
     # The same words again are no new version
     assert (await client.patch(path, json={"subject": "Hello"})).json()["version"] == 3
 
-    assert (await client.post(f"/api/approvals/{ref['key']}/approve")).status_code == 200
+    # A page that still shows older words can't approve the new ones
+    res = await client.post(f"/api/approvals/{ref['key']}/approve", json={"draft_version": 2})
+    assert res.status_code == 409 and "other words by now" in res.json()["detail"]
+    assert (await one(client, ref["key"]))["state"] == "waiting"
+    assert (await client.post(f"/api/approvals/{ref['key']}/approve", json={"draft_version": 3})).status_code == 200
     found = await one(client, ref["key"])
     assert (found["state"], found["text"], found["subject"]) == ("ready", "My own words", "Hello")
     # What he approved stays as it is
@@ -286,6 +290,19 @@ async def test_the_coo_view_names_what_is_wrong(client, apx, db):
                      "1 Forge request failed and not queued again.", "1 Forge pull request waits for your review."]
 
 
+async def test_checks_that_were_never_read_are_not_called_fine(client, apx, db):
+    async def lines():
+        return [line["text"] for line in role_of(await page(client), "coo")["lines"]]
+    await db.execute("update projects set github_repo = 'lazerhal/apex-control' where key = 'APX'")
+    first, second = await lines()
+    assert first.startswith("As last read: no machine alerts") and "failing checks" not in first
+    assert second == "Checks unknown, GitHub wasn't read yet: APX."
+    await db.execute("insert into repo_activity (id, project_id, repo, ok_at, checked_at) select gen_random_uuid(), id, 'lazerhal/apex-control', "
+                     "now(), now() from projects where key = 'APX'")
+    (only,) = await lines()
+    assert only.startswith("As last read: no failing checks")
+
+
 async def test_a_role_that_cannot_be_read_costs_the_page_only_itself(client, monkeypatch):
     from src.api.routers import ventures
 
@@ -338,6 +355,7 @@ async def test_ventures_in_telegram_lists_shows_and_changes(bot, apx, client, to
 
     reply = await send(bot, f"/approve {ref}")
     assert reply.startswith(f"{ref} approved: ") and "APEX sends and posts nothing itself." in reply
+    assert "the words as you changed them" in reply
     assert f"/ventures {ref} gives you the words" in reply
     assert "Ready to copy (1)" in await send(bot, "/ventures")
     about, words = (await send(bot, f"/ventures {ref}")).split("\n---\n")
