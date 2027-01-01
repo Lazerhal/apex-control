@@ -793,6 +793,23 @@ async def test_a_scan_is_started_over_the_api(client, db, monkeypatch):
     assert (await client.get("/api/scout/scans/history?project=XX")).status_code == 404
 
 
+async def test_no_scan_gets_in_before_one_that_was_asked_for(client, db):
+    await live_project(client)
+    project = await the_project()
+    tools = make_tools(Web(**GROWTH_WEB), Model("nvidia", growth_answers()))
+    scans.start(project, GROWTH, "tester", tools=tools)
+    assert scans.running().project == "DCL"         # before its task has run at all
+    with pytest.raises(scans.Busy):
+        await scans.run_one(project, GROWTH, "tester", tools)
+    await done()
+    assert scans.running() is None
+    assert await db.fetchval("select count(*) from events where kind like 'scout.scan%'") == 1
+    # Stopped before it began: the next one isn't kept out
+    scans.start(project, GROWTH, "tester", tools=tools)
+    await scans.stop_background()
+    assert scans.running() is None
+
+
 async def next_due():
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as session:
@@ -827,6 +844,16 @@ async def test_the_job(client, db, monkeypatch):
     monkeypatch.setattr(get_settings(), "scout_scans", False)
     assert await scans.run_job(tools) == jobs.SKIPPED
     monkeypatch.setattr(get_settings(), "scout_scans", True)
+    real = scans.due
+
+    async def asked_meanwhile(db, now):
+        todo = await real(db, now)
+        scans.start(await the_project(), COMPETITORS, "tester", tools=make_tools(Web(), Model("nvidia")))
+        return todo
+    monkeypatch.setattr(scans, "due", asked_meanwhile)
+    assert await scans.run_job(tools) == jobs.SKIPPED                   # no failure: it is done the next day
+    await done()
+    monkeypatch.setattr(scans, "due", real)
     assert await scans.run_job(tools) is None
     assert await db.fetchval("select count(*) from events where kind = 'scout.scan'") == 1
     (spec,) = [j for j in jobs.JOBS if j.id == "scout-scans"]

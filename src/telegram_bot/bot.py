@@ -2876,7 +2876,7 @@ async def _scout_scan(message, kind: str, key: str) -> bool:
     import httpx
     kind = "growth" if kind == "growth" else "competitors"
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             res = await client.post(f"{API_URL}/api/scout/scans", headers=_api_headers(), timeout=30,
                                     json={"project": key, "kind": kind, "tell": True})
     except Exception as e:

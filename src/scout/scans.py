@@ -699,13 +699,25 @@ async def _do(project: Project, kind: Kind, actor: str, tools: Tools | None) -> 
 
 async def run_one(project: Project, kind: Kind, actor: str, tools: Tools | None = None) -> Scan:
     """One scan at a time in this process: they share the search engines' patience."""
+    mine = _take(project, kind)
+    try:
+        return await _do(project, kind, actor, tools)
+    finally:
+        _free(mine)
+
+
+def _take(project: Project, kind: Kind) -> Running:
     global _running
     if _running is not None:
         raise Busy(f"a scan of {_running.project} ({_running.kind}) is going")
     _running = Running(project.key, kind, datetime.now(timezone.utc))
-    try:
-        return await _do(project, kind, actor, tools)
-    finally:
+    return _running
+
+
+def _free(mine: Running) -> None:
+    """Once it is free, another scan may have taken it: that one is left alone."""
+    global _running
+    if _running is mine:
         _running = None
 
 
@@ -714,23 +726,28 @@ def start(project: Project, kind: Kind, actor: str, tell: bool = False, tools: T
     restart of APEX ends it, and it is not begun again. Raises Busy, or ScanError when it can't be scanned."""
     if why := refusal(project):
         raise ScanError(why)
-    if _running is not None or _tasks:
-        now = _running
-        raise Busy(f"a scan of {now.project} ({now.kind}) is going" if now else "a scan is going")
+    # Taken before this returns, so that no other scan gets in between
+    mine = _take(project, kind)
 
     async def go():
         try:
-            text = message(await run_one(project, kind, actor, tools))
+            text = message(await _do(project, kind, actor, tools))
         except ScanError as e:
             text = f"Scout's {kind} scan of {project.key} gave nothing: {e}."
         except Exception:
             logger.exception("Scout's %s scan of %s failed", kind, project.key)
             text = f"Scout's {kind} scan of {project.key} failed with an internal error."
+        _free(mine)
         if tell:
             await _tell(text)
     task = asyncio.get_running_loop().create_task(go())
     _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+
+    def over(_):
+        _tasks.discard(task)
+        if task.cancelled():    # perhaps before it began
+            _free(mine)
+    task.add_done_callback(over)
 
 
 async def _tell(text: str) -> None:
@@ -811,7 +828,10 @@ async def run_job(tools: Tools | None = None) -> str | None:
     if todo is None:
         return SKIPPED
     project, kind = todo
-    found = await run_one(project, kind, EVENT_SOURCE, tools)
+    try:
+        found = await run_one(project, kind, EVENT_SOURCE, tools)
+    except Busy:    # someone asked for one just now. This one is still due tomorrow
+        return SKIPPED
     if NOT_FILED in found.notes:
         raise ScanError(f"The scan of {project.key} is kept, but its findings could not be filed")
     logger.info("Scout's %s scan of %s: %s, %d pages read", kind, project.key, found.result, found.pages_read)
