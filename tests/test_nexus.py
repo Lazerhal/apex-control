@@ -37,8 +37,13 @@ BOT = {"X-Bot-Auth": INTERNAL_KEY}
     ({"kind": "approval.requested", "source": "api", "module": "core", "actor": "sentinel"}, ("sentinel", "core")),
     ({"kind": "approval.requested", "source": "api", "module": "core", "actor": "Ventures CEO"}, ("ventures", "core")),
     # A question Austin passes on to Hermes
-    ({"kind": "hermes.chat", "source": "api", "module": "austin", "target": "hermes", "actor": "apex-telegram-bot"},
+    ({"kind": "hermes.chat.completed", "source": "api", "module": "austin", "target": "hermes", "actor": "apex-telegram-bot"},
      ("austin", "hermes")),
+    ({"kind": "hermes.transcribe.completed", "source": "api", "module": "austin", "target": "hermes",
+      "actor": "apex-telegram-bot"}, ("austin", "hermes")),
+    # Another model reads the pictures, whatever the event's target says
+    ({"kind": "austin.picture.completed", "source": "api", "module": "austin", "target": "hermes",
+      "actor": "apex-telegram-bot"}, (None, "austin")),
     # A game: the Windows side holds the GPU work
     ({"kind": "gpu.hold.set", "source": "api", "module": "core", "actor": "morpheus"}, ("morpheus", "core")),
     # An approval request by "hunter" says who, not from where: Austin and the dashboard both write it
@@ -160,14 +165,30 @@ def test_core_says_when_the_scheduler_stands_still():
     assert states(facts(jobs={}), {})["core"] == ("trouble", "The scheduler has not run yet")
     assert states(facts(jobs={HEARTBEAT: ran("running", minutes=None)}), {})["core"][0] == "trouble"
     late = states(facts(jobs={HEARTBEAT: ran(minutes=40)}), {})["core"]
-    assert late == ("trouble", "The scheduler has run no jobs for 40 minutes")
+    assert late[0] == "trouble" and late[1].startswith("The scheduler has run no jobs for 40 minutes")
     assert states(facts(paused=True), {})["core"][0] == "paused"
 
 
+def ago(minutes):
+    return NOW - timedelta(minutes=minutes)
+
+
 def test_forge_says_what_it_builds():
-    assert states(facts(building=["APX-3"], queued=2), {})["forge"] == ("working", "Building APX-3, 2 requests waiting")
-    assert states(facts(queued=1), {})["forge"] == ("working", "1 request waiting")
-    assert states(facts(queued=1, paused=True), {})["forge"] == ("paused", "Paused with /pause, 1 request waiting")
+    def forge(**given):
+        return states(facts(**given), {})["forge"]
+    assert forge(building={"APX-3": ago(5)}, queued=[ago(200), ago(1)]) == ("working", "Building APX-3, 2 requests waiting")
+    assert forge(queued=[ago(1)]) == ("working", "1 request waiting")
+    assert forge(queued=[ago(200)], paused=True) == ("paused", "Paused with /pause, 1 request waiting")
+    # Stuck, by the supervisor's limits
+    assert forge(building={"APX-3": ago(95)}) == ("trouble", "APX-3 has been building for 95 minutes")
+    assert forge(queued=[ago(300), ago(1)]) == ("trouble", "2 requests waiting for 5 hours, and nothing is being built")
+
+
+def test_a_skipped_run_is_not_called_a_good_one():
+    jobs = {HEARTBEAT: ran(), "site-look": ran("skipped"), "daily-findings": ran(), "ledger-income": ran("skipped")}
+    found = states(facts(jobs=jobs), {})
+    assert found["oracle"] == ("fine", "The last run of 1 of its 2 jobs went well, the others had nothing to do")
+    assert found["ledger"] == ("quiet", "Nothing logged in the last 24 hours")
 
 
 def test_hermes_waits_while_gaming():

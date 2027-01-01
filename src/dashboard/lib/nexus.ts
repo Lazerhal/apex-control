@@ -147,6 +147,7 @@ export type LiveDeps = {
   onVisibility: (changed: () => void) => () => void;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  now?: () => number;
 };
 
 // Keeps the map current while the tab is looked at. The event stream is only the doorbell: each event
@@ -158,7 +159,9 @@ export function startLive(deps: LiveDeps): () => void {
   let stopFeed: (() => void) | null = null;
   let ring: unknown = null;
   let poll: unknown = null;
+  const now = deps.now ?? Date.now;
   let seen: Set<number> | null = null;
+  let answeredAt = 0;
   // Moves on each start and stop: an answer that comes after it is dropped
   let round = 0;
   let loading: Promise<void> | null = null;
@@ -183,6 +186,9 @@ export function startLive(deps: LiveDeps): () => void {
           throw e;
         }
         if (mine !== round) return;
+        // No answer for a while, as when the PC slept or APEX was down: what came meanwhile isn't live
+        if (now() - answeredAt > 2 * POLL_MS) seen = null;
+        answeredAt = now();
         const trips = newTrips(seen, map);
         seen = new Set(map.recent.map(t => t.seq));
         deps.onMap(map, trips);

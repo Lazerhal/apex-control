@@ -242,17 +242,24 @@ export class NexusScene {
         old.tube.geometry = this.tubeOf(old.curve, link.count);
       }
       old.link = link;
+      this.placeHead(old, to.size);
       return;
     }
     const curve = linkCurve(from.at, to.at);
     const look = () => new MeshBasicMaterial({ transparent: true, depthWrite: false });
     const tube = new Mesh(this.tubeOf(curve, link.count), look());
     const head = new Mesh(this.headShape, look());
-    const end = Math.max(0.5, 1 - (to.size + 0.3) / curve.getLength()); // just before the receiver
+    const line: Line = { link, curve, tube, head, litUntil: 0, bad: false };
+    this.placeHead(line, to.size);
+    this.linksGroup.add(tube, head);
+    this.lines.set(id, line);
+  }
+
+  // Just before the receiver, which grows with its events
+  private placeHead({ curve, head }: Line, size: number): void {
+    const end = Math.max(0.5, 1 - (size + 0.3) / curve.getLength());
     head.position.copy(curve.getPointAt(end));
     head.quaternion.setFromUnitVectors(new Vector3(0, 1, 0), curve.getTangentAt(end));
-    this.linksGroup.add(tube, head);
-    this.lines.set(id, { link, curve, tube, head, litUntil: 0, bad: false });
   }
 
   private tubeOf(curve: QuadraticBezierCurve3, count: number): TubeGeometry {

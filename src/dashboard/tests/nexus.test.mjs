@@ -93,7 +93,7 @@ describe('the words', () => {
 const tick = async () => { for (let i = 0; i < 20; i++) await null; };
 
 function live({ hidden = false, load, answer = mapOf() } = {}) {
-  const h = { hidden, sources: [], timers: new Map(), maps: [], statuses: [], errors: [], loads: 0, answer, watchers: new Set() };
+  const h = { hidden, sources: [], timers: new Map(), maps: [], statuses: [], errors: [], loads: 0, now: 1e12, answer, watchers: new Set() };
   let next = 1;
   h.stop = nexus.startLive({
     load: () => { h.loads++; return load ? load(h) : Promise.resolve(h.answer); },
@@ -109,6 +109,7 @@ function live({ hidden = false, load, answer = mapOf() } = {}) {
     onVisibility: fn => { h.watchers.add(fn); return () => h.watchers.delete(fn); },
     setTimer: (fn, ms) => { h.timers.set(next, { fn, ms }); return next++; },
     clearTimer: id => h.timers.delete(id),
+    now: () => h.now,
   });
   h.fire = ms => {
     const found = [...h.timers].find(([, t]) => t.ms === ms);
@@ -211,6 +212,18 @@ describe('startLive', () => {
     await tick();
     assert.equal(h.sources.length, 2);
     assert.deepEqual(h.maps.at(-1), []);
+  });
+
+  test('after a long silence, as when the PC slept, what came meanwhile never travels late', async () => {
+    const h = live();
+    await tick();
+    for (const [pause, seq, travels] of [[nexus.POLL_MS, 5, [5]], [3_600_000, 6, []], [1000, 7, [7]]]) {
+      h.now += pause;
+      h.answer = mapOf({ recent: [trip(seq)] });
+      h.fire(nexus.POLL_MS);
+      await tick();
+      assert.deepEqual(h.maps.at(-1), travels);
+    }
   });
 
   test('an answer that comes after the tab was hidden is dropped', async () => {
@@ -426,6 +439,15 @@ describe('the scene', () => {
     send('pointerdown', 5, 5);
     send('pointerup', 5, 5);
     assert.deepEqual(h.picked, ['core', null]);
+  });
+  test('an arrow stays outside a module that grows', () => {
+    const h = drawn();
+    h.scene.setMap(map);
+    const [line] = h.scene.lines.values();
+    const far = () => line.head.position.distanceTo(new THREE.Vector3(...nexus.SPOTS.oracle));
+    const before = far();
+    h.scene.setMap({ ...map, modules: map.modules.map(m => ({ ...m, events: 900 })) });
+    assert.ok(far() > before + 0.1);
   });
   test('a module or line that is gone leaves the map', () => {
     const h = drawn();

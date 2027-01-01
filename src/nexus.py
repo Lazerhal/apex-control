@@ -30,11 +30,11 @@ from src.db.models import (ChangeRequest, Event, GpuPresence, JobsRegistry, Mach
 from src.machine import morpheus
 from src.machine.store import RAW_DAYS
 from src.scheduler.jobs import HEARTBEAT, JOBS
+from src.supervisor import BUILDING_MAX_MINUTES, HEARTBEAT_MAX_MINUTES, QUEUED_MAX_MINUTES
 
 HOURS = 24          # how far back the map counts
 RECENT = 30         # the newest events sent along: what the page lets travel when they are new
 FRESH = timedelta(minutes=5)         # a machine reading this recent: its source is sending
-HEARTBEAT_LATE = timedelta(minutes=15)  # as the supervisor: the scheduler's own job runs every 10
 GPU_BUSY_PCT = 70   # of the card in use by anything, by its newest reading
 
 
@@ -138,7 +138,9 @@ def travel(kind: str, source: str, module: str, target: str | None = None, actor
     else:
         about = next((to for start, to in ABOUT if kind.startswith(start)), None)
         sender = wrote or _asked_by(kind, actor, dashboard_user)
-        if target == "hermes" and module == "austin":
+        # A question or a memo Austin passes on. A picture and a plain request name Hermes as their target
+        # too, but another model answers those: they stay Austin's own work
+        if target == "hermes" and kind.startswith("hermes."):
             receiver = "hermes"
         elif about:
             receiver = about
@@ -213,6 +215,11 @@ async def traffic(db: AsyncSession, now: datetime) -> Traffic:
     return out
 
 
+def _minutes(time: timedelta) -> str:
+    minutes = int(time.total_seconds() // 60)
+    return f"{minutes} minutes" if minutes < 120 else f"{minutes // 60} hours"
+
+
 def _count(number: int, one: str, many: str | None = None) -> str:
     return f"{number} {one if number == 1 else many or one + 's'}"
 
@@ -229,8 +236,8 @@ class Facts:
     now: datetime
     jobs: dict[str, Any] = field(default_factory=dict)     # id -> its row in jobs_registry
     paused: bool = False
-    building: list[str] = field(default_factory=list)      # the keys, such as APX-12
-    queued: int = 0
+    building: dict[str, datetime] = field(default_factory=dict)  # APX-12 -> since when
+    queued: list[datetime] = field(default_factory=list)   # since when each waits, oldest first
     windows_at: datetime | None = None                     # the newest reading from the Windows side
     alerts: int = 0
     hold: gpu_broker.Hold | None = None
@@ -250,16 +257,25 @@ def _own_state(module: str, facts: Facts) -> tuple[str, str] | None:
         if beat is None or not beat.last_run:
             return TROUBLE, "The scheduler has not run yet"
         late = now - beat.last_run
-        if late >= HEARTBEAT_LATE:
-            return TROUBLE, f"The scheduler has run no jobs for {int(late.total_seconds() // 60)} minutes"
+        if late >= timedelta(minutes=HEARTBEAT_MAX_MINUTES):
+            # After the PC slept it may take the heartbeat another 10 minutes to come (src/supervisor.py)
+            return TROUBLE, (f"The scheduler has run no jobs for {_minutes(late)}. Right after the PC woke up "
+                             "that passes by itself")
         if facts.paused:
             return PAUSED, "Paused with /pause: no new builds and no overnight batch"
     elif module == "nexus":
         return FINE, "Running: you are looking at it"
     elif module == "forge":
-        waiting = f"{_count(facts.queued, 'request')} waiting" if facts.queued else ""
+        waiting = f"{_count(len(facts.queued), 'request')} waiting" if facts.queued else ""
+        # Stuck by the supervisor's own limits
+        for name, since in facts.building.items():
+            if now - since >= timedelta(minutes=BUILDING_MAX_MINUTES):
+                return TROUBLE, f"{name} has been building for {_minutes(now - since)}"
+        if facts.queued and not facts.building and not facts.paused and (
+                now - facts.queued[0] >= timedelta(minutes=QUEUED_MAX_MINUTES)):
+            return TROUBLE, f"{waiting} for {_minutes(now - facts.queued[0])}, and nothing is being built"
         if facts.building:
-            return WORKING, "Building " + _names(facts.building) + (f", {waiting}" if waiting else "")
+            return WORKING, "Building " + _names(list(facts.building)) + (f", {waiting}" if waiting else "")
         if facts.paused:
             return PAUSED, "Paused with /pause" + (f", {waiting}" if waiting else "")
         if waiting:
@@ -301,7 +317,8 @@ def states(facts: Facts, events: dict[str, int]) -> dict[str, tuple[str, str]]:
         mine = jobs.get(module.id, [])
         bad = [(name, wrong) for name, row in mine if (wrong := _wrong(row))]
         running = [name for name, row in mine if row.last_result == "running"]
-        ran = [name for name, row in mine if row.last_run]
+        # A skipped run found nothing to do. It says nothing about the run before it
+        well = sum(1 for _, row in mine if row.last_result == "ok")
         own = _own_state(module.id, facts)
         count = events.get(module.id, 0)
         if bad:
@@ -312,9 +329,10 @@ def states(facts: Facts, events: dict[str, int]) -> dict[str, tuple[str, str]]:
             state = own
         elif running:
             state = WORKING, f"Running: {_names(running)}"
-        elif ran:
-            state = FINE, (f"The last run of its {len(ran)} jobs went well" if len(ran) > 1
-                           else "The last run of its job went well")
+        elif well:
+            state = FINE, ("The last run of its job went well" if len(mine) == 1 else
+                           f"The last run of its {well} jobs went well" if well == len(mine) else
+                           f"The last run of {well} of its {len(mine)} jobs went well, the others had nothing to do")
         elif count:
             state = FINE, f"{_count(count, 'event')} in the last {HOURS} hours"
         else:
@@ -352,16 +370,17 @@ async def build(db: AsyncSession) -> dict:
     facts = Facts(now=now, paused=await is_paused(db))
     facts.jobs = {row.apscheduler_id: row for row in await db.scalars(select(JobsRegistry))}
     # As the supervisor counts them: the worker leaves a deleted project's queued requests alone
-    for key, status in await db.execute(
-            select(ChangeRequest.key, ChangeRequest.status)
+    for key, status, since in await db.execute(
+            select(ChangeRequest.key, ChangeRequest.status, ChangeRequest.updated_at)
             .join(Project, Project.id == ChangeRequest.project_id)
             .where((ChangeRequest.status == "building")
                    | ((ChangeRequest.status == "queued") & Project.deleted_at.is_(None)))
             .order_by(ChangeRequest.created_at)):
         if status == "building":
-            facts.building.append(key)
+            facts.building[key] = since
         else:
-            facts.queued += 1
+            facts.queued.append(since)
+    facts.queued.sort()
     facts.windows_at = await db.scalar(
         select(MachineReading.taken_at)
         .where(MachineReading.source == "windows", MachineReading.taken_at >= now - timedelta(days=RAW_DAYS))

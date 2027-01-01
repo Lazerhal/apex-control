@@ -1868,14 +1868,14 @@ that don't say who made them, and the good runs of jobs that run many times a da
 A new part that writes events goes into `SOURCES` there, or `OUTSIDE` if it is no module; a test fails
 until it does. A new module also gets a place in `SPOTS` (`src/dashboard/lib/nexus.ts`).
 
-**States in words.** Needs a look: a job failed, missed its run or was cut off, the scheduler stands
-still, a machine alert is open, or the readings from Windows stopped within the last week. Paused: `/pause`, or Hermes while a game
+**States in words.** Needs a look: a job failed, missed its run or was cut off, the scheduler or the Forge
+queue stands still, a machine alert is open, or the readings from Windows stopped within the last week. Paused: `/pause`, or Hermes while a game
 runs. Working: a job or a build runs, or requests wait. Fine, or Quiet when nothing was logged for a day.
 
 **Live.** The page listens to the event stream (`/api/events/stream`), and asks for the map again when an
 event comes, at most twice a second, and once a minute besides. New events travel their line as a
 dot, red when they ended in an error. While the tab is hidden nothing runs, the stream included; what
-happened meanwhile is in the counts and never travels late.
+happened meanwhile, or while the PC slept, is in the counts and never travels late.
 
 **It gives way.** The map draws only when something changed, and how much it may draw follows the GPU broker:
 
