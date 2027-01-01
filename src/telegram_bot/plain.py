@@ -479,20 +479,26 @@ def idea_parts(text: str) -> tuple[str, str] | None:
 
 
 def idea_command(words: str) -> str | None:
-    """/idea with these words as they are, or None when they say too little."""
+    """/idea with these words as they are, or None when they say too little. A bar goes first when
+    the idea begins with what could be another one's ref ("2027 reach goals"): then it is a new one."""
     parts = idea_parts(words)
-    return parts and "/idea {} | {}".format(*parts)
+    if parts is None:
+        return None
+    bar = "| " if intake.REF.fullmatch(parts[0].split()[0].lower()) else ""
+    return f"/idea {bar}{parts[0]} | {parts[1]}"
 
 
 def _in_own_words(text: str) -> Understood | None:
     """The /idea for a message that tells an idea. What follows "I have an idea for" is kept word
     for word: line breaks, project names and the full stops too, which the rules take out."""
-    m = _IDEA.fullmatch(_FILLER.sub("", text.strip(), count=1))
-    words = m.group("rest").strip(" \t\r\n,:;") if m else ""
-    # "idea 3fa2c1 money ...": about one that is there. known_idea in bot.py looks whether it is
-    if intake.names_an_idea(words, intake.REF_NO_WORD):
-        return Understood(ASK, f"/idea {words}")
-    command = idea_command(words)
+    text = _FILLER.sub("", text.strip(), count=1)
+    # "idea 3fa2c1 money ...": about one that is there. known_idea in bot.py looks whether it is. Said
+    # any other way ("an idea for 2027 reach goals") it is a new one
+    about = re.fullmatch(r"idea\s+(.+)", text, re.IGNORECASE | re.DOTALL)
+    if about and intake.names_an_idea(about.group(1), intake.REF_NO_WORD):
+        return Understood(ASK, f"/idea {about.group(1)}")
+    m = _IDEA.fullmatch(text)
+    command = idea_command(m.group("rest").strip(" \t\r\n,:;")) if m else None
     return Understood(ASK, command) if command else None
 
 

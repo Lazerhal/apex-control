@@ -387,9 +387,20 @@ async def test_a_short_ref_in_plain_words(asking, client, db):
     await say(asking, "yes")
     assert known(await the_idea(client))["earning"] == ("sell it", "said")
     # No idea has that ref: a new one
-    await say(asking, "idea for 2027 reach goals")
+    await say(asking, "idea 2027 reach goals")
     await say(asking, "yes")
     assert "2027 reach goals" in [i["title"] for i in (await client.get("/api/ideas")).json()]
+
+
+@pytest.mark.parametrize("told", ["I have an idea for 2027 reach goals", "idea for 2027 reach goals",
+                                  "new idea: 2027 reach goals"])
+async def test_telling_an_idea_never_changes_one_with_such_a_ref(asking, client, db, told):  # noqa: F811
+    await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                     "('20270000-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    await say(asking, told)
+    await say(asking, "yes")
+    ideas = {i["title"]: i for i in (await client.get("/api/ideas")).json()}
+    assert set(ideas) == {"Other", "2027 reach goals"} and ideas["Other"]["intake"] is None
 
 
 async def test_spaces_and_line_breaks_in_the_opening_change_nothing(asking, client):
