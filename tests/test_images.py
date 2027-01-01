@@ -513,6 +513,23 @@ async def test_one_whose_comfyui_goes_away_is_made_again_three_times_at_most(mak
     assert status == "made" or "went away" in now(maker, picture).error
 
 
+@pytest.mark.parametrize("for_good", [False, True])
+async def test_nothing_starts_on_a_card_that_can_not_be_read(maker, card, comfyui, monkeypatch, for_good):
+    reads, real = [], card.read
+    async def read():
+        reads.append(1)
+        return gpu_broker.VramReading(None, None, None) if for_good or len(reads) < 4 else await real()
+    monkeypatch.setattr(card, "read", read)
+    monkeypatch.setattr(images, "CLEAR_SECONDS", 0 if for_good else 30)
+    picture, = await ask(maker)
+    await asyncio.wait_for(maker._task, 15)
+    if for_good:
+        assert comfyui.calls == [] and now(maker, picture).status == "waiting"
+        assert maker.why_waiting() == "the graphics card's memory can't be read (nvidia-smi)"
+    else:
+        assert card.unloaded == ["qwen3:14b"] and now(maker, picture).status == "made"
+
+
 async def test_a_card_that_can_not_be_read_for_a_moment_is_read_again(maker, card, monkeypatch):
     reads, real = [], card.read
     async def read():

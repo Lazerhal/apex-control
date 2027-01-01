@@ -505,9 +505,9 @@ class Maker:
         if paused:
             raise NotNow("APEX is paused (/pause)")
 
-    async def _make_room(self) -> int | None:
+    async def _make_room(self) -> int:
         """Takes Ollama's models off the card, which Ollama does by itself only for a model of its
-        own. Returns the memory that is free then; None when the card can't be read."""
+        own. Returns the memory that is free then. Nothing starts on a card that can't be read."""
         need = gpu_broker.MODEL_BYTES[MODEL] + gpu_broker.HEADROOM_BYTES
         deadline = time.monotonic() + CLEAR_SECONDS
         asked: set[str] = set()
@@ -517,11 +517,14 @@ class Maker:
             for name in set(reading.loaded or {}) - asked:
                 asked.add(name)
                 await self._unload(name)
-            if not reading.loaded and (reading.free_bytes is None or reading.free_bytes >= need):
-                return reading.free_bytes
+            free = reading.free_bytes
+            if not reading.loaded and free is not None and free >= need:
+                return free
             if time.monotonic() >= deadline:
-                free = f"{(reading.free_bytes or 0) / gpu_broker.GB:.1f}"
-                raise NotNow(f"GPU memory: {free} GB free, an image needs {need / gpu_broker.GB:.1f} GB")
+                if free is None:
+                    raise NotNow("the graphics card's memory can't be read (nvidia-smi)")
+                raise NotNow(f"GPU memory: {free / gpu_broker.GB:.1f} GB free, an image needs "
+                             f"{need / gpu_broker.GB:.1f} GB")
             await asyncio.sleep(1)
 
     async def _unload(self, name: str) -> None:
@@ -531,10 +534,10 @@ class Maker:
         except httpx.HTTPError as e:
             logger.warning("Ollama did not unload a model (%s)", type(e).__name__)
 
-    async def _card_free(self, before: int | None) -> None:
+    async def _card_free(self, before: int) -> None:
         """Waits until ComfyUI has given the card's memory back, before the next one gets its turn."""
         deadline = time.monotonic() + CLEAR_SECONDS
-        while before is not None:
+        while True:
             free = (await self.broker.probe.read()).free_bytes
             if free is not None and free >= before - 10**9:  # None: it can't be read just now
                 return
