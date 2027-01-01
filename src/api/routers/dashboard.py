@@ -18,9 +18,11 @@ async def get_summary(db: AsyncSession = Depends(get_db)):
     open_tasks = await db.execute(live_tasks)
     critical_tasks = await db.execute(live_tasks.where(Task.priority == "critical"))
     new_ideas = await db.execute(select(func.count(Idea.id)).where(Idea.status == "new", Idea.deleted_at.is_(None)))
+    # A finding with no status at all counts as new, as on the Findings page
     new_recs = await db.execute(
         select(func.count(Recommendation.id)).join(Project, Recommendation.project_id == Project.id)
-        .where(Project.deleted_at.is_(None), not_parked(), Recommendation.status == "new"))
+        .where(Project.deleted_at.is_(None), not_parked(),
+               (Recommendation.status == "new") | Recommendation.status.is_(None)))
     total_cost = await db.execute(select(func.sum(Project.monthly_cost_usd)).where(Project.deleted_at.is_(None)))
     total_revenue = await db.execute(select(func.sum(Project.monthly_revenue_usd)).where(Project.deleted_at.is_(None)))
     cost = float(total_cost.scalar() or 0)
