@@ -160,14 +160,17 @@ async def type_level(db: AsyncSession, kind: str, lock: bool = False,
     return (await db.execute(held(select(ActionLevel).where(ActionLevel.type == name)))).scalar_one()
 
 
-async def tell_owner(text: str) -> None:
-    """A message from Austin to Hunter. Best effort: the change it reports is already made."""
+async def tell_owner(text: str) -> bool:
+    """A message from Austin to Hunter. Best effort: the change it reports is already made. False when
+    Telegram didn't take it, so that a caller who can may try again."""
     from src.supervisor import send  # imported late: the supervisor's module is heavier
     settings = get_settings()
     if not (settings.telegram_bot_token and settings.telegram_owner_chat_id):
-        return
-    if not await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, text):
-        logger.warning("Austin could not send: %s", text.split("\n")[0])
+        return True  # there is no one to tell
+    if await send(settings.telegram_bot_token, settings.telegram_owner_chat_id, text):
+        return True
+    logger.warning("Austin could not send: %s", text.split("\n")[0])
+    return False
 
 
 async def set_level(db: AsyncSession, kind: str, level: str, actor: str, reason: str) -> ActionLevel:

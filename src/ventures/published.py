@@ -266,7 +266,8 @@ class Reader:
             raise PublishedError(f"it lists no pages of {_host(live)}")
         if ours and not any(one.at for one in ours):
             raise PublishedError("it gives no dates, so what is new can't be told")
-        new = sorted((one for one in ours if one.at and now - since <= one.at <= now + timedelta(days=1)),
+        first, last = now - since, now + timedelta(days=1)
+        new = sorted((one for one in ours if one.at and first <= one.at <= last),
                      key=lambda one: one.at, reverse=True)
         fresh = [one for one in new if one.url not in leave]
         if kind == "feed":
@@ -278,22 +279,24 @@ class Reader:
             if not trusted and len(fresh) > MOST_ASKED:
                 raise PublishedError(f"it gives {len(fresh)} pages a new date, so what is new can't be told. "
                                      "Name a feed in NEWSLETTER_PAGES")
-            items = [await self._opened(project, one, now - since, trusted)
+            items = [await self._opened(project, one, first, last, trusted)
                      for one in fresh[:MOST_OPENED if trusted else MOST_ASKED]]
-        items = [item for item in items if item is not None]
+        # By a page's own date, where it has one: an old page that was edited today is no newer for it
+        items = sorted((item for item in items if item is not None), key=lambda item: item.at, reverse=True)
         # A title that several pages share is the site's, not theirs
         titles = [item.title.casefold() for item in items]
         return [item for item in items if titles.count(item.title.casefold()) == 1]
 
-    async def _opened(self, project: Project, one: Listed, since: datetime, trusted: bool) -> Item | None:
+    async def _opened(self, project: Project, one: Listed, first: datetime, last: datetime,
+                      trusted: bool) -> Item | None:
         try:
             raw = await self._get(one.url, _host(one.url))
         except PublishedError as e:
             logger.info("A page for a newsletter could not be read: %s", e)
             return None
         title, about, at = await asyncio.to_thread(head_of, raw.decode("utf-8", errors="replace"))
-        if (at is None and not trusted) or (at is not None and at < since):
-            return None  # an older page that was changed
+        if not (trusted if at is None else first <= at <= last):
+            return None  # an older page that was changed, or one that isn't out yet
         return self._item(project, one.url, title, about, at or one.at, at is not None)
 
     @staticmethod

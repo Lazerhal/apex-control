@@ -217,6 +217,19 @@ async def test_an_old_page_that_was_changed_is_not_new():
     assert await new_on(site) == []
 
 
+async def test_a_page_that_is_not_out_yet_waits():
+    site = Site()
+    site.sitemap(("/a", 1, html("Next month", published_at=day(-30))), ("/b", 2, html("Out")), ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["Out"]
+
+
+async def test_the_newest_article_comes_before_older_ones_edited_since():
+    site = Site()
+    site.sitemap(("/a", 0.1, html("Edited today", published_at=day(9))), ("/b", 1, html("Newest", published_at=day(1))),
+                 ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["Newest", "Edited today"]
+
+
 async def test_a_title_all_pages_share_is_nobodys():
     site = Site()
     site.sitemap(("/a", 1, html("Same")), ("/b", 2, html("Same")), ("/c", 3, html("Own")), ("/d", 4, 500), ("/old", 99, None))
@@ -402,16 +415,45 @@ async def test_changes_are_told_when_a_reader_would_notice(client, db, on, monke
     result = await look(empty, Model(answer(**words, news=[])))
     assert result.none == {"GGD": "nothing that changed is something its readers would notice"}
     # News that failed its checks was told to nobody, so it may come again
-    await look(model=Model(answer(intro="This issue has badgers after dark.", news=["It is 9 times faster."])))
+    await look(model=Model(answer(intro="This issue has badgers after dark.", news=[{"change": 1, "text": "It is 9 times faster."}])))
     (draft,) = await drafted(client)
     assert "New on" not in draft["text"] and [s["label"][:2] for s in draft["sources"]][-1] == "#8"
     await client.post(f"/api/approvals/{draft['key']}/approve")
     await db.execute("update approval_requests set created_at = created_at - interval '7 days'")
-    await look(empty, Model(answer(**words, news=["- You can search the archive by titles.", "It is 9 times faster."])))
+    await look(empty, Model(answer(**words, news=[{"change": 1, "text": "It is 9 times faster."},
+                                                  {"change": 1, "text": "- You can search the archive by titles."}])))
     draft = next(d for d in await drafted(client) if d["state"] == "waiting")
     assert [s["label"].split(",")[0] for s in draft["sources"]] == ["#8"]
     assert draft["text"] == ("The archive has a search box.\n\n## New on Gear Tales\n\n"
                              "- You can search the archive by titles.")
+
+
+async def test_a_change_that_an_issue_leaves_out_can_be_in_the_next(client, db, on, monkeypatch):
+    await live(client, db)
+    from src.scribe.diff_summary import ChangeSummary
+
+    async def summaries(*_):
+        return [ChangeSummary(commit=letter * 40, number=n, title="x", merged_at=NOW, files=1, files_read=1, added=1,
+                              deleted=0, headline=headline, points=[], model="m")
+                for n, (letter, headline) in enumerate((("a", "The archive has a search box"),
+                                                        ("b", "Each story has a map")), 1)]
+    monkeypatch.setattr(newsletter, "summaries", summaries)
+    empty = Site()
+    empty.sitemap(("/old", 99, None))
+    # The second line tells of the first change: what the map has nothing of is no news about the map
+    model = Model(answer(subject="A search box", intro="The archive has a search box.", lines=[], news=[
+        {"change": 1, "text": "The archive has a search box."}, {"change": 2, "text": "It is 9 times faster."},
+        {"change": 7, "text": "There is more."}]))
+    await look(empty, model)
+    (draft,) = await drafted(client)
+    assert "map" not in draft["text"] and "Change 2 to the site" in model.asked[0][1]
+    await client.post(f"/api/approvals/{draft['key']}/approve")
+    await db.execute("update approval_requests set created_at = created_at - interval '7 days'")
+    model = Model(answer(subject="A map", intro="Each story has a map.", lines=[],
+                         news=[{"change": 1, "text": "Each story has a map."}]))
+    await look(empty, model)
+    assert "search box" not in model.asked[0][1]
+    assert "Each story has a map" in next(d for d in await drafted(client) if d["state"] == "waiting")["text"]
 
 
 @pytest.mark.parametrize("text, same", [
@@ -443,9 +485,9 @@ async def test_trouble_is_told_and_costs_only_that_look(client, db, on):
 
 async def test_one_projects_odd_words_cost_only_its_own_issue(client, db, on, monkeypatch):
     await live(client, db)
-    monkeypatch.setattr(newsletter, "together", lambda *_: ("sk-abcdefghijklmnop1234567890", False))
+    monkeypatch.setattr(newsletter, "together", lambda *_: ("sk-abcdefghijklmnop1234567890", []))
     assert (await look()).none == {"GGD": "something in the draft looks like a key or password"}
-    monkeypatch.setattr(newsletter, "together", lambda *_: ("x" * 9_000, False))
+    monkeypatch.setattr(newsletter, "together", lambda *_: ("x" * 9_000, []))
     assert (await look()).none == {"GGD": "the issue came out too long"}
 
 
@@ -542,6 +584,39 @@ async def test_trouble_is_tried_again_and_told_once(client, db, on, told):
     assert (await one(client, draft["key"]))["handed"]["problem"] is None
     # A hand-over that fails is no failed outreach: its level stays
     assert await db.fetchval("select level from action_levels where type = 'outreach'") == "L2"
+
+
+async def test_what_telegram_did_not_take_is_sent_again(client, db, on, monkeypatch):
+    draft, lm, tried, takes = await approved(client, db), FakeListmonk(), [], False
+
+    async def tell(text):
+        tried.append(text)
+        return takes
+    monkeypatch.setattr(approvals, "tell_owner", tell)
+    lm.down = 500
+    for _ in range(2):  # a trouble he hasn't heard of yet
+        await hand_over(lm)
+    assert len(tried) == 2 and "APEX keeps trying" in tried[1]
+    lm.down = None
+    assert await hand_over(lm) == 1
+    asked = len(lm.asked)
+    takes = True
+    assert await hand_over(lm) == 0 and await hand_over(lm) == 0
+    assert len(tried) == 4 and "start or schedule it yourself" in tried[3] and tried[2] == tried[3]
+    assert len(lm.campaigns) == 1 and len(lm.asked) == asked
+    assert "notice" not in await one(client, draft["key"])
+
+
+async def test_a_project_deleted_meanwhile_gets_no_campaign(client, db, on, told, monkeypatch):
+    await approved(client, db)
+    lm, picked = FakeListmonk(), newsletter._approved
+
+    async def then_deleted(session):
+        found = await picked(session)
+        await db.execute("update projects set deleted_at = now()")
+        return found
+    monkeypatch.setattr(newsletter, "_approved", then_deleted)
+    assert await hand_over(lm) == 0 and lm.campaigns == [] and told == []
 
 
 async def test_an_address_in_what_listmonk_says_goes_no_further(client, db, on, told):

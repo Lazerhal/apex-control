@@ -74,8 +74,8 @@ a sentence
 - "intro": two or three sentences that open the issue
 - "lines": for each page, its number and one sentence of at most 25 words on what a reader gets from it, \
 from its own description alone
-- "news": at most three sentences on changes that a reader of the site would notice. Leave it empty when \
-there are none: readers don't care about the code behind it."""
+- "news": for each change that a reader of the site would notice, at most three, its number and one sentence \
+on it, from that change alone. Leave it empty when there are none: readers don't care about the code behind it."""
 
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["subject", "intro", "lines", "news"],
           "properties": {
@@ -83,7 +83,9 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["subject
               "lines": {"type": "array", "items": {
                   "type": "object", "additionalProperties": False, "required": ["page", "text"],
                   "properties": {"page": {"type": "integer"}, "text": {"type": "string"}}}},
-              "news": {"type": "array", "items": {"type": "string"}}}}
+              "news": {"type": "array", "items": {
+                  "type": "object", "additionalProperties": False, "required": ["change", "text"],
+                  "properties": {"change": {"type": "integer"}, "text": {"type": "string"}}}}}}
 
 
 # ── What an issue is made of ──────────────────────────────────────
@@ -105,17 +107,20 @@ class Material:
         item = self.items[n]
         return f"Title: {item.title}" + (f"\nDescription: {item.about}" if item.about else "")
 
-    def news(self) -> str:
-        return "\n".join(f"- {one_line(text, 300)}" for c in self.changes for text in (c.headline, *c.points))
+    def change(self, n: int) -> str:
+        c = self.changes[n]
+        return "\n".join(f"- {one_line(text, 300)}" for text in (c.headline, *c.points))
 
     def known(self) -> Known:
-        """What the subject and the opening may say. Without the pages' numbers, which are only ours."""
-        return Known.of(self.site(), *(self.page(n) for n in range(len(self.items))), self.news())
+        """What the subject and the opening may say. Without the numbers of the pages and changes, which are
+        only ours."""
+        return Known.of(self.site(), *(self.page(n) for n in range(len(self.items))),
+                        *(self.change(n) for n in range(len(self.changes))))
 
     def question(self) -> str:
         pages = [f"Page {n + 1}\n{self.page(n)}" for n in range(len(self.items))]
         facts = [self.site(), *(pages or ["No new pages."]),
-                 *([f"Changed on the site:\n{self.news()}"] if self.changes else [])]
+                 *(f"Change {n + 1} to the site\n{self.change(n)}" for n in range(len(self.changes)))]
         parts = ["Write this issue.", fenced("\n\n".join(facts), "MATERIAL")]
         if self.notes:
             parts.append("Why the owner turned down earlier issues. Don't do that again:\n"
@@ -183,11 +188,16 @@ class PageLine(BaseModel):
     text: str
 
 
+class ChangeLine(BaseModel):
+    change: int
+    text: str
+
+
 class Words(BaseModel):
     subject: str
     intro: str
     lines: list[PageLine] = []
-    news: list[str] = []
+    news: list[ChangeLine] = []
 
 
 def read(answer: str) -> Words | None:
@@ -200,7 +210,8 @@ def read(answer: str) -> Words | None:
                               if part.strip())
     for line in words.lines:
         line.text = " ".join(storable(line.text).split())
-    words.news = [" ".join(storable(text).split()).removeprefix("- ") for text in words.news]
+    for line in words.news:
+        line.text = " ".join(storable(line.text).split()).removeprefix("- ")
     return words
 
 
@@ -240,28 +251,35 @@ def address(url: str) -> str:
     return re.sub(r"[(){}|\\`*]", lambda m: f"%{ord(m[0]):02X}", url)
 
 
-def together(material: Material, words: Words) -> tuple[str, bool]:
-    """The issue, in Markdown, and whether it tells of the changes. Only the opening, the lines and the
-    news are the model's. Empty when there is nothing to tell."""
-    key = material.project.key
-    lines: dict[int, str] = {}
-    for line in words.lines:
-        n = line.page - 1
-        if 0 <= n < len(material.items) and n not in lines \
-                and not problems_in(line.text, "", LINE, Known.of(material.site(), material.page(n)), key):
-            lines[n] = line.text
+def _kept(material: Material, said: list[tuple[int, str]], about: list[str], limit: int) -> dict[int, str]:
+    """The first line that passes its checks for each page or change, each held against that one alone."""
+    kept: dict[int, str] = {}
+    for number, text in said:
+        n = number - 1
+        if 0 <= n < len(about) and n not in kept \
+                and not problems_in(text, "", limit, Known.of(material.site(), about[n]), material.project.key):
+            kept[n] = text
+    return kept
+
+
+def together(material: Material, words: Words) -> tuple[str, list[str]]:
+    """The issue, in Markdown, and the commits of the changes it tells of. Only the opening, the lines and
+    the news are the model's. Empty when there is nothing to tell."""
+    lines = _kept(material, [(line.page, line.text) for line in words.lines],
+                  [material.page(n) for n in range(len(material.items))], LINE)
     parts = [plain(part) for part in words.intro.split("\n\n")]
     for n, item in enumerate(material.items):
         parts.append(f"## [{plain(item.title)}]({address(item.url)})")
         if said := lines.get(n) or one_line(item.about, LINE):
             parts.append(plain(said))
-    known = Known.of(material.site(), material.news())
-    news = [text for text in words.news if not problems_in(text, "", NEWS, known, key)][:MOST_NEWS]
-    if told := bool(material.changes and news):
-        parts += [f"## New on {plain(material.project.name)}", "\n".join(f"- {plain(text)}" for text in news)]
+    news = list(_kept(material, [(line.change, line.text) for line in words.news],
+                      [material.change(n) for n in range(len(material.changes))], NEWS).items())[:MOST_NEWS]
+    if news:
+        parts += [f"## New on {plain(material.project.name)}", "\n".join(f"- {plain(text)}" for _, text in news)]
     elif not material.items:
-        return "", False
-    return "\n\n".join(parts), told
+        return "", []
+    # Only these: a change that isn't in here can still be in the next issue
+    return "\n\n".join(parts), [material.changes[n].commit for n, _ in news]
 
 
 async def write(model, material: Material, where: str) -> drafts.Draft | str:
@@ -281,7 +299,7 @@ async def write(model, material: Material, where: str) -> drafts.Draft | str:
             + problems_in(words.intro, "the intro", INTRO, known, key)
         if wrong:
             continue
-        text, told = together(material, words)
+        text, commits = together(material, words)
         if not text:
             return "nothing that changed is something its readers would notice"
         new, more = len(material.items), material.more
@@ -291,8 +309,7 @@ async def write(model, material: Material, where: str) -> drafts.Draft | str:
             + (f" {more} older one{' has' if more == 1 else 's have'} no room here." if more else "") if new
             else "The site changed since the last issue.",
             sources=material.sources(),
-            details={"urls": [item.url for item in material.items],
-                     "commits": [c.commit for c in material.changes] if told else []})
+            details={"urls": [item.url for item in material.items], "commits": commits})
     logger.info("No newsletter for %s: %s", material.project.key, "; ".join(wrong))
     return f"nothing the local model wrote passed the checks ({'; '.join(wrong)[:200]})"
 
@@ -393,16 +410,19 @@ def _tag(req: ApprovalRequest) -> str:
     return f"apex-{req.id}"  # the request's own id, so that no other campaign is ever taken for it
 
 
-async def _approved(db: AsyncSession) -> list[ApprovalRequest]:
-    """The issues he approved that aren't in Listmonk yet, the oldest first."""
+def _his():
+    """The issues he approved that are still his to send, of projects there still are."""
     since = datetime.now(timezone.utc) - drafts.READY_FOR
-    rows = await db.scalars(
-        select(ApprovalRequest).outerjoin(Project, Project.id == ApprovalRequest.project_id)
-        .where(ApprovalRequest.type == f"{drafts.TYPE}.{NEWSLETTER}", ApprovalRequest.status == "approved",
-               ApprovalRequest.level != "L1", ApprovalRequest.outcome.is_(None),
-               ApprovalRequest.responded_at >= since, Project.deleted_at.is_(None))
-        .order_by(ApprovalRequest.number))
-    return [req for req in rows if (draft := drafts.of(req)) is not None and not _settled(draft)]
+    return (select(ApprovalRequest).outerjoin(Project, Project.id == ApprovalRequest.project_id)
+            .where(ApprovalRequest.type == f"{drafts.TYPE}.{NEWSLETTER}", ApprovalRequest.status == "approved",
+                   ApprovalRequest.level != "L1", ApprovalRequest.outcome.is_(None),
+                   ApprovalRequest.responded_at >= since, Project.deleted_at.is_(None)))
+
+
+async def _approved(db: AsyncSession) -> list[ApprovalRequest]:
+    """Those that aren't in Listmonk yet, or that he hasn't heard about, the oldest first."""
+    return [req for req in await db.scalars(_his().order_by(ApprovalRequest.number))
+            if (draft := drafts.of(req)) is not None and (draft.notice or not _settled(draft))]
 
 
 def _settled(draft: drafts.Stored) -> bool:
@@ -437,8 +457,8 @@ async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -
 
 async def hand_over(listmonk: Listmonk | None, session_factory=AsyncSessionLocal) -> int:
     """Takes each approved issue to Listmonk, exactly as he approved it. Returns how many got there. One
-    that doesn't is tried again at the next run, and he hears of it once. listmonk: None while it isn't
-    set up."""
+    that doesn't is tried again at the next run, and he hears of it once: what Telegram didn't take is sent
+    again. listmonk: None while it isn't set up."""
     there = 0
     async with session_factory() as db:
         ids = [req.id for req in await _approved(db)]
@@ -446,29 +466,43 @@ async def hand_over(listmonk: Listmonk | None, session_factory=AsyncSessionLocal
         async with session_factory() as db:
             if not await db.scalar(select(func.pg_try_advisory_xact_lock(HANDING_LOCK))):
                 return there  # another run is at it
-            req = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == id_).with_for_update())
+            # Asked again, as the ones before it took a while: he may have sent it or deleted its project
+            req = await db.scalar(_his().where(ApprovalRequest.id == id_).with_for_update(of=ApprovalRequest))
             draft = req and drafts.of(req)
-            if draft is None or req.status != "approved" or req.outcome or _settled(draft):
+            if draft is None or (_settled(draft) and not draft.notice):
                 continue
             if await approvals.is_paused(db):
                 return there
-            try:
-                if listmonk is None:
-                    raise ListmonkError("APEX has no key for it (LISTMONK_API_USER, LISTMONK_API_TOKEN)")
-                handed, message = await _put(listmonk, req, draft)
-                there += 1
-            except ListmonkError as e:
-                if draft.handed and not e.final:
-                    continue  # he knows, and the next try may find another reason for the same trouble
-                key = rules.key(req.number)
-                handed = drafts.Handed(problem=f"Not in Listmonk: {e}", given_up=e.final)
-                message = f"{key} could not be put in Listmonk: {e}. " + (
-                    "It won't take these words, so copy them from the Ventures page and put them there yourself."
-                    if e.final else "APEX keeps trying, and its words are on the Ventures page to copy.")
-            drafts.hand(req, handed)
-            await db.commit()
-        await approvals.tell_owner(message)
+            handed, message = None, draft.notice
+            if not _settled(draft):
+                try:
+                    if listmonk is None:
+                        raise ListmonkError("APEX has no key for it (LISTMONK_API_USER, LISTMONK_API_TOKEN)")
+                    handed, message = await _put(listmonk, req, draft)
+                    there += 1
+                except ListmonkError as e:
+                    # Else it was noted before, and this try may just name the same trouble another way
+                    if e.final or not draft.handed:
+                        handed = drafts.Handed(problem=f"Not in Listmonk: {e}", given_up=e.final)
+                        message = f"{rules.key(req.number)} could not be put in Listmonk: {e}. " + (
+                            "It won't take these words, so copy them from the Ventures page and put them there "
+                            "yourself." if e.final
+                            else "APEX keeps trying, and its words are on the Ventures page to copy.")
+            if handed:
+                drafts.hand(req, handed, message)
+                await db.commit()
+        if message and await approvals.tell_owner(message):
+            await _heard(id_, message, session_factory)
     return there
+
+
+async def _heard(id_, message: str, session_factory) -> None:
+    async with session_factory() as db:
+        req = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == id_).with_for_update())
+        draft = req and drafts.of(req)
+        if draft and draft.notice == message:  # a later run may have newer news for him
+            drafts.hand(req, draft.handed)
+            await db.commit()
 
 
 async def run_handover() -> str | None:

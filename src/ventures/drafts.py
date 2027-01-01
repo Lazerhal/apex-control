@@ -73,6 +73,7 @@ class Stored(Draft):
     filed_text: str | None = None
     filed_subject: str | None = None
     handed: Handed | None = None  # of a kind that APEX puts somewhere once it is approved
+    notice: str | None = None     # what Hunter is to hear about that, until Austin got it to him
 
 
 class DraftRefused(Exception):
@@ -180,10 +181,10 @@ async def change(db: AsyncSession, req: ApprovalRequest, project_key: str | None
     return new
 
 
-def hand(req: ApprovalRequest, handed: Handed) -> None:
-    """Notes where an approved draft is now. req must be locked; the caller commits. The request keeps
-    no outcome: that it went out is Hunter's to say."""
-    draft = of(req).model_copy(update={"handed": handed})
+def hand(req: ApprovalRequest, handed: Handed, notice: str | None = None) -> None:
+    """Notes where an approved draft is now, and what Hunter is still to hear about it. req must be locked;
+    the caller commits. The request keeps no outcome: that it went out is Hunter's to say."""
+    draft = of(req).model_copy(update={"handed": handed, "notice": notice})
     req.proposed_action = {**req.proposed_action, "draft": draft.model_dump(mode="json")}
 
 
