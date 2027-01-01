@@ -10,6 +10,7 @@ again and commit the file:
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,7 +32,7 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/decisions /api/findings
 /api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts /api/reports
 /api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
-/api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
+/api/ventures /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
 
@@ -85,7 +86,7 @@ async def made_up(client, db) -> dict[str, str]:
                prompt="Give me ten names for a shop that sells made-up things.",
                result="Example Goods, and nine more.", model="made-up-model", rating=4, tags=["names"])
     from src import idea_spec
-    from src.db.models import Idea
+    from src.db.models import Idea, Project
     from src.db.session import AsyncSessionLocal
     from src.findings_ingest.sources import Draft
     from src.findings_ingest.store import save
@@ -98,6 +99,15 @@ async def made_up(client, db) -> dict[str, str]:
             source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
             title="A made-up error on the checkout page", rationale="It happened 12 times.",
             signals=["12 events in 24 hours"], suggested_action="Look at the made-up stack trace.")])
+    from src.ventures import drafts
+    async with AsyncSessionLocal() as session:
+        for kind, subject, said in (
+                ("post", None, "I made a small shop for made-up things. Have a look: https://shop.example.com"),
+                ("email", "A made-up shop your readers may like", "Hi,\n\nI run Example Shop. Would you take a look?")):
+            await drafts.file(session, drafts.Draft(
+                role="cmo", kind=kind, where="A made-up place", subject=subject, text=said,
+                why="It is live.", sources=[drafts.Source(label="Its own description", text="Sells made-up things")]),
+                await session.get(Project, uuid.UUID(first["id"])))
     from src.daily_findings import run
     await run(NoModel(), None)  # Oracle's list of the day
     for minutes in range(0, 180, 10):
@@ -105,6 +115,8 @@ async def made_up(client, db) -> dict[str, str]:
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
     await db.execute("update projects set owner = 'Example Owner'")
+    # The pages are pictured as if every time in the answers had passed
+    await db.execute("update approval_requests set expires_at = null")
     return {"project": first["id"], "idea": idea["id"]}
 
 
