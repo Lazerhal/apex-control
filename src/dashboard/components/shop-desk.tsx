@@ -78,7 +78,8 @@ export function ShopDesk({ drafts, onDraft }: { drafts: VentureDraft[]; onDraft:
     );
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  // Again with each new list of drafts: one may have been asked for in Telegram or another tab
+  useEffect(() => { void load(); }, [load, drafts]);
 
   const writing = shop?.jobs.filter(job => job.problem === null).length ?? 0;
   const before = useRef(0);
@@ -121,7 +122,9 @@ export function ShopDesk({ drafts, onDraft }: { drafts: VentureDraft[]; onDraft:
       <h2 style={{ fontSize: '15px', fontWeight: '700', margin: '0 0 4px' }}>The machine shop</h2>
       <p style={{ ...muted, margin: '0 0 12px' }}>
         Ask for a message to one person or business. The model on your PC writes it from the facts below and your own
-        words. Prices, dates and what the shop can do come from nowhere else: what is missing is left for you to fill in.
+        words. Prices, dates and what the shop can do should come from nowhere else: what is missing is left for you to
+        fill in, and what looks unfounded is marked. The checks go by words and can miss something, so read every draft
+        whole before you approve it, also one with no marks.
       </p>
       {problem && <div role="alert" style={{ ...red, marginBottom: '10px' }}>{problem}</div>}
       {unread && (
