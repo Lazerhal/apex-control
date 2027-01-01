@@ -377,6 +377,15 @@ _PROMPT = re.compile(r"\b(?:passwords?|enter|type|choose|use|your|must|least|cha
                      r"|incorrect|required|missing|too|the|an?|is|are|not|no|to|for|of|or|and)\b", re.IGNORECASE)
 
 
+# password: My!Pass23 without quotes, alone on its line as in YAML and env files. Only with a sign that
+# makes it no name or number; SECRETS has most others
+_BARE = re.compile(
+    r"^[ \t]*(?:-[ \t]+|export[ \t]+)?"
+    r"(?:[\w.-]{0,60}(?:passw(?:or)?d|passphrase|pwd)|(?:[\w.-]{0,60}[_.-])?pass)[ \t]*[:=][ \t]*"
+    r"(?![$/])(?=[^\s!@#%^*~+$]*[!@#%^*~+$])(?!\S*://)[^\s()\[\]{}<>,;\"'`]{8,200}[ \t]*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE)
+
+
 def _assigned(match: re.Match) -> bool:
     """Whether name = "value" gives a secret away. grok_guard hides more than this: there a mistake costs
     nothing, and here it would keep a repo from being made. So not a sentence (but a pass phrase), a
@@ -427,7 +436,8 @@ def _key_body(text: str) -> bool:
 
 
 def looks_secret(path: str, text: str) -> bool:
-    return bool(secret_path(path) or unsafe(text) or _key_body(text) or any(map(_assigned, ASSIGNED.finditer(text)))
+    return bool(secret_path(path) or unsafe(text) or _key_body(text) or _BARE.search(text)
+                or any(map(_assigned, ASSIGNED.finditer(text)))
                 or any(not _harmless(m) for shape in (SECRETS, SECRET_SHAPES) for m in shape.finditer(text)))
 
 
