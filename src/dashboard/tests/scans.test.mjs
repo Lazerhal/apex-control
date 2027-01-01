@@ -1,7 +1,19 @@
 // Tests for lib/scans.ts: what the Scout page says of a scan.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { day, failureLines, link, promotion, proof, shownScans, startError, summary } from '../lib/scans.ts';
+import { fileURLToPath } from 'node:url';
+
+const modulePath = fileURLToPath(new URL('../lib/scans.ts', import.meta.url));
+const require = createRequire(modulePath);
+const ts = require('typescript');
+const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const compiled = { exports: {} };
+new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
+const { day, failureLines, link, promotion, proof, shownScans, startError, summary } = compiled.exports;
 
 const scan = over => ({ kind: 'growth', project: 'DCL', result: 'good', places: [], rivals: [], changes: [], compared_with: null, ...over });
 const claim = over => ({ quote: 'q', url: 'https://a.example', page: 'A', read_on: '2027-01-01', published_on: null, whole: true, ...over });
