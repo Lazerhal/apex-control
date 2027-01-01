@@ -1133,6 +1133,298 @@
     "differ": 0
    }
   },
+  "/api/costs/local-work": {
+   "on": true,
+   "hours": "1-6",
+   "days": 30,
+   "rounds": 3,
+   "last_at": null,
+   "last_done": [],
+   "last_stopped": null,
+   "last_notes": [],
+   "claude": {
+    "on": false,
+    "model": "claude-sonnet-5-6",
+    "tonight_usd": 0.0,
+    "total_usd": 0.0,
+    "night_limit_usd": 0.5,
+    "total_limit_usd": 2.0
+   },
+   "kinds": [
+    {
+     "key": "commands",
+     "name": "Austin's plain-language requests",
+     "about": "Which command a message in ordinary words is, or that it is none.",
+     "note": null,
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "changes",
+     "name": "Summaries of merged changes",
+     "about": "What a change to the code did, in plain words, naming nothing that isn't in it.",
+     "note": "Short changes only: a real one can be hundreds of lines.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "notes",
+     "name": "Sorting notes",
+     "about": "Whether a note is a bug, a task, an idea, a decision or a question.",
+     "note": "Not a job in APEX yet: planned for Hermes.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "receipts",
+     "name": "Figures out of receipts and invoices",
+     "about": "Who was paid, when, how much and whether it comes back each month, from a text.",
+     "note": "From text. A photo of a receipt is another job, for the vision model.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "research",
+     "name": "Scout's research answers",
+     "about": "An answer from the web pages found, with the right page cited.",
+     "note": "Short pages. Real research reads several long ones.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "reviews",
+     "name": "Finding the bug in a few lines",
+     "about": "Which line of a short function is wrong, or that none is.",
+     "note": "A few lines at a time. A real review reads a whole diff.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "fixes",
+     "name": "One-line code fixes",
+     "about": "The corrected line, where the wrong one is already found.",
+     "note": "The least a code job takes. Forge's builds are far larger and stay as they are; good marks here only make Forge Lite on this PC worth a trial.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    },
+    {
+     "key": "digests",
+     "name": "Reading a table of figures",
+     "about": "Totals, changes and the odd one out, for Oracle's digests.",
+     "note": "Not a job in APEX yet: Oracle works its figures out in code.",
+     "samples": 5,
+     "summary": "qwen3:14b is still being tested: 0 of 3 rounds done.",
+     "money": "",
+     "models": [
+      {
+       "model": "qwen3:14b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      },
+      {
+       "model": "gpt-oss:20b",
+       "verdict": "testing",
+       "mark": null,
+       "right": 0,
+       "rounds": 0,
+       "seconds": null
+      }
+     ],
+     "claude_mark": null,
+     "claude_right": 0,
+     "claude_answers": 0,
+     "runs_here": 0,
+     "runs_elsewhere": 0,
+     "paid_usd": 0.0,
+     "on_claude_usd": 0.0
+    }
+   ]
+  },
   "/api/costs/watchdog": {
    "days": 30,
    "since": "2026-12-01T23:08:25.683043Z",

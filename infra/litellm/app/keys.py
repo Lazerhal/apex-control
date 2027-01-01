@@ -1,5 +1,5 @@
-"""Gives APEX and Hermes their own keys: limited to the models below and to a budget, unlike the
-master key.
+"""Gives APEX, Hermes and the nightly GPU backlog their own keys: limited to the models below and to a
+budget, unlike the master key.
 
 Runs inside the litellm container, which has the keys in its environment; prints none of them.
 Running it again updates the keys' limits. After a key has changed there, it registers the new one
@@ -14,7 +14,7 @@ import urllib.request
 URL = "http://127.0.0.1:4000"
 KEYS = [
     {"env": "LITELLM_APEX_KEY", "key_alias": "apex",
-     "models": ["local", "vision", "embed", "nemotron"],
+     "models": ["local", "vision", "agent", "embed", "nemotron"],
      "allowed_routes": ["/v1/chat/completions", "/v1/embeddings", "/v1/models"],
      # All of them are free today. This stops a paid one added later from running away
      "max_budget": 5, "budget_duration": "30d"},
@@ -22,6 +22,11 @@ KEYS = [
     {"env": "LITELLM_HERMES_KEY", "key_alias": "hermes", "models": ["agent"],
      "allowed_routes": ["/v1/chat/completions", "/v1/models"],
      "max_budget": 1, "budget_duration": "30d"},
+    # The nightly GPU backlog's (src/gpu_backlog/claude.py), and the only one that opens a paid model.
+    # Its budget is for good: no duration, so it never starts again from 0. APEX's own limits are
+    # below it; this one holds if they fail. Optional: without the key there is no way to Claude
+    {"env": "LITELLM_CLAUDE_KEY", "key_alias": "claude", "models": ["claude"],
+     "allowed_routes": ["/v1/chat/completions"], "max_budget": 2, "optional": True},
 ]
 
 
@@ -40,7 +45,7 @@ def call(path: str, body: dict) -> int:
 def register(key: dict) -> str:
     """What went wrong, or nothing."""
     body = {"key": os.environ[key["env"]],
-            **{name: value for name, value in key.items() if name != "env"}}
+            **{name: value for name, value in key.items() if name not in ("env", "optional")}}
     status = call("/key/update", body)
     if status == 404:  # LiteLLM doesn't know this key: it is the first one, or a new one
         status = call("/key/delete", {"key_aliases": [key["key_alias"]]})
@@ -51,9 +56,20 @@ def register(key: dict) -> str:
 
 
 def main() -> int:
-    failures = 0
+    failures, seen = 0, {os.environ.get("LITELLM_MASTER_KEY")}
     for key in KEYS:
-        problem = register(key)
+        if key.get("optional") and not os.environ.get(key["env"]):
+            # One that was there before is not to go on opening its model. 404: there was none
+            status = call("/key/delete", {"key_aliases": [key["key_alias"]]})
+            gone = status in (200, 404)
+            print(f"{key['key_alias']}: " + ("not set up" if gone else
+                                             f"not set up, but the old key could not be removed ({status})"))
+            failures += not gone
+            continue
+        value = os.environ[key["env"]]
+        # Registered twice, a key would keep only the last one's limits
+        problem = "the same key as another one: make a new one" if value in seen else register(key)
+        seen.add(value)
         print(f"{key['key_alias']}: {problem or 'ready'}")
         failures += bool(problem)
     return int(failures > 0)

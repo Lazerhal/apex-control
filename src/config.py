@@ -216,6 +216,20 @@ class Settings(BaseSettings):
     # Semantic search (src/semantic): every hour what is new or changed is indexed with a local
     # model, once APEX's Postgres has pgvector. false: nothing is indexed and a search is refused
     semantic_search: bool = True
+    # The nightly GPU backlog (src/gpu_backlog): while nothing else wants the GPU at night, semantic
+    # search's index is brought up to date and sample jobs show how well the models on this PC do
+    # APEX's kinds of work. false: none of it
+    gpu_backlog: bool = True
+    # Its hours in APEX_TIMEZONE, as first-last (24 hours): 1-6 is from 1:00 until 6:00
+    gpu_backlog_hours: str = "1-6"
+    # Whether it also asks a paid Claude model the sample jobs, to compare with. Off until turned on.
+    # It never spends more than this many US dollars a night, and in all. Its key in LiteLLM has a
+    # budget of its own, $2 (infra/litellm/app/keys.py): past that, raise both
+    gpu_backlog_claude: bool = False
+    gpu_backlog_claude_night_usd: float = Field(0.50, ge=0, le=5, allow_inf_nan=False)
+    gpu_backlog_claude_total_usd: float = Field(2, ge=0, le=25, allow_inf_nan=False)
+    # The key to that model in LiteLLM (infra/litellm), which opens nothing else
+    litellm_claude_key: str = ""
     # The Chrome that takes pictures of web pages (src/browser.py), as a path. Empty: Oracle doesn't
     # look at the live pages (src/site_look.py)
     look_browser: str = ""
@@ -317,7 +331,7 @@ class Settings(BaseSettings):
         return value
 
     @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key",
-                     "apex_claude_otel_key")
+                     "apex_claude_otel_key", "litellm_claude_key")
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
@@ -362,6 +376,16 @@ class Settings(BaseSettings):
         if key and key in others:
             raise ValueError("APEX_CLAUDE_OTEL_KEY must be a new key of its own, not another "
                              "setting's")
+        return self
+
+    @model_validator(mode="after")
+    def litellm_claude_key_is_its_own(self):
+        """It opens the paid model and nothing else: LiteLLM would hold another key to that too."""
+        key = self.litellm_claude_key.strip()
+        others = {str(getattr(self, name)).strip() for name in type(self).model_fields
+                  if name != "litellm_claude_key"}
+        if key and key in others:
+            raise ValueError("LITELLM_CLAUDE_KEY must be a new key of its own, not another setting's")
         return self
 
     @field_validator("morpheus_url")
@@ -415,6 +439,16 @@ class Settings(BaseSettings):
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError("APEX_TIMEZONE must be an IANA time zone name, e.g. America/Chicago") from None
+        return value
+
+    @field_validator("gpu_backlog_hours")
+    @classmethod
+    def backlog_hours_are_hours(cls, value: str) -> str:
+        value = value.replace(" ", "")
+        found = re.fullmatch(r"([0-9]{1,2})-([0-9]{1,2})", value)
+        if not found or int(found[1]) > 23 or int(found[2]) > 24 \
+                or int(found[1]) == int(found[2]):
+            raise ValueError("GPU_BACKLOG_HOURS must be two different hours as first-last, e.g. 1-6")
         return value
 
     @field_validator("morning_brief_time")
@@ -641,6 +675,12 @@ class Settings(BaseSettings):
             seen.add(project_id)
             keys.add(key.upper())
         return value
+
+    @property
+    def gpu_backlog_window(self) -> tuple[int, int]:
+        """GPU_BACKLOG_HOURS: the hour it starts at, and the one it ends at."""
+        start, _, end = self.gpu_backlog_hours.partition("-")
+        return int(start), int(end)
 
     @property
     def credit_budgets(self) -> dict[str, float]:
