@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from urllib.parse import quote
 
 from src.integrations import google
-from src.service_ingest.base import TIMEOUT_SECONDS, Fact, ServiceRead, change, text
+from src.service_ingest.base import TIMEOUT_SECONDS, Fact, ServiceRead, change, text, week_before
 from src.service_ingest.google_read import google_errors, need_scope
 
 NAME = "Search Console"
@@ -43,6 +43,7 @@ def summarize(site: str, this: dict | None, before: dict | None, top: list[str],
     days = f"{window[0]:%b} {window[0].day} to {window[1]:%b} {window[1].day}"
     if this is None:
         return ServiceRead(status="no data", health="unknown", name=site, url=url,
+                           facts=week_before("Clicks", 0, before and before["clicks"]),
                            note=f"Search Console has no data for {days}.")
     clicks, shown = int(this["clicks"]), int(this["impressions"])
     facts = [
@@ -51,6 +52,7 @@ def summarize(site: str, this: dict | None, before: dict | None, top: list[str],
         Fact(label="Click rate", value=f"{this['ctr'] * 100:.1f}%"),
         Fact(label="Average position", value=f"{this['position']:.1f}"),
     ]
+    facts += week_before("Clicks", clicks, before and before["clicks"])
     if top:
         facts.append(Fact(label="Top queries", value=", ".join(top)))
     return ServiceRead(status=f"{days}", health="good", name=site, url=url, facts=facts)

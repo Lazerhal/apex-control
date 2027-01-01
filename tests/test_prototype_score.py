@@ -10,6 +10,7 @@ import pytest
 
 from src import prototype_score as score
 from src.db.session import AsyncSessionLocal
+from src.friction import ref_for
 from src.llm import GpuHeldError, ProviderError
 from src.prototype_rules import (
     BAD, GOOD, LINES, MAX_WORDS, NEW_DAYS, Facts, Problem, basis, judge, prompt, read_words, value_of,
@@ -657,6 +658,22 @@ async def test_only_findings_about_how_it_works_are_quality(db, shop, kind, coun
     assert (await cards()).builds[0].facts.problems == ([Problem("high", "Look at this")] if counts else [])
 
 
+async def test_what_the_daily_findings_repeat_counts_once(db, shop):
+    shp, issue, solved = uuid.UUID(shop["id"]), uuid.uuid4(), uuid.uuid4()
+    await db.execute("insert into known_issues (id, project_id, description, severity, type, fix_status) values "
+                     "($1, $3, 'Slow', 'high', 'bug', 'open'), ($2, $3, 'Old', 'high', 'bug', 'resolved')", issue, solved, shp)
+    for title, ref in (("Web is down", "daily down web-1"), ("Checks fail on main", "daily ci"),
+                       ("Slow", f"daily friction {ref_for('issue', (str(issue),))}"),
+                       ("GA4 counts nobody", "daily tag"), ("Crash", "sentry shop 1"),
+                       ("It asks too often", f"daily friction {ref_for('approval', ('x',))}")):
+        await db.execute("insert into recommendations (id, project_id, type, severity, title, rationale, status, "
+                         "supporting_signals) values (gen_random_uuid(), $1, 'bug-fix', 'high', $2, 'x', 'new', $3)",
+                         shp, title, ["Railway: web", f"Source: {ref} 2026-12-31"])
+    await score.save(model=Model(), now=NOW)
+    assert sorted(p.text for p in (await cards()).builds[0].facts.problems) == [
+        "Crash", "GA4 counts nobody", "It asks too often", "Slow"]
+
+
 async def test_checks_read_long_ago_are_not_known(db, shop):
     await db.execute("update projects set github_repo = 'o/shop'")
     await db.execute("insert into repo_activity (id, project_id, repo, ci_state, checked_at, ok_at, open_prs, "
@@ -697,6 +714,14 @@ async def test_income_in_another_currency_is_not_added_up(db, shop):
     await income(db, shop["id"], 1250, currency="eur")
     await read_whole(db)
     assert await earned(db, shop) == (None, "some of its income isn't in US dollars")
+
+
+async def test_income_that_was_partly_paid_back_is_not_known(db, shop):
+    await income(db, shop["id"], 1250)
+    await income(db, shop["id"], 900)
+    await read_whole(db)
+    await db.execute("update income_records set partly_refunded = net_minor = 900")
+    assert await earned(db, shop) == (None, "part of a sale was paid back, and Gumroad doesn't say how much")
 
 
 async def test_income_that_only_its_documents_name(db, shop):

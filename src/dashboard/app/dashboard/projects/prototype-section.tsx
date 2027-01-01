@@ -29,7 +29,7 @@ const field: CSSProperties = {
   background: 'var(--bg-base)', color: 'var(--text-primary)', fontSize: '12px', fontFamily: 'inherit',
 };
 
-type Change = (path: string, options: RequestInit) => Promise<boolean>;
+type Change = (line: string, method: 'PUT' | 'DELETE', body?: string) => Promise<boolean>;
 
 function Line({ line, busy, change }: { line: PrototypeLine; busy: boolean; change: Change }) {
   const [editing, setEditing] = useState(false);
@@ -43,7 +43,7 @@ function Line({ line, busy, change }: { line: PrototypeLine; busy: boolean; chan
   };
   const save = async () => {
     const body = JSON.stringify(ownValuePayload(Number(value), reason));
-    if (await change(line.id, { method: 'PUT', body })) setEditing(false);
+    if (await change(line.id, 'PUT', body)) setEditing(false);
   };
 
   return (
@@ -81,7 +81,7 @@ function Line({ line, busy, change }: { line: PrototypeLine; busy: boolean; chan
           <div style={{ display: 'flex', gap: '12px', marginTop: '4px' }}>
             <button onClick={edit} disabled={busy} style={link}>{line.value === null ? 'Set a value' : 'Change'}</button>
             {line.by === 'hunter' && (
-              <button onClick={() => change(line.id, { method: 'DELETE' })} disabled={busy} style={link}>Drop mine</button>
+              <button onClick={() => change(line.id, 'DELETE')} disabled={busy} style={link}>Drop mine</button>
             )}
           </div>
         )}
@@ -146,13 +146,13 @@ export default function PrototypeSection() {
     return () => { current = false; };
   }, []);
 
-  const change = (project: string): Change => async (line, options) => {
+  const change = (project: string): Change => async (line, method, body) => {
     if (sending.current) return false;
     sending.current = true;
     setBusy(true);
     setProblem(null);
     try {
-      setScores(await apiFetch(`/api/prototype-scores/${project}/${line}`, options));
+      setScores(await apiFetch(`/api/prototype-scores/${project}/${line}`, { method, body }));
       return true;
     } catch (e) {
       console.error(e);

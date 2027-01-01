@@ -53,7 +53,7 @@ without use; its notes stay.
    cd ~/repos/apex-control/infra/litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
    ```
 
-   It says `apex: ready` and `hermes: ready`.
+   It says `apex: ready`, `hermes: ready` and `claude: not set up` (fine: that one is optional).
 
 4. Paste both lines into `.env` in this folder (it is not committed):
 

@@ -41,12 +41,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.routers.integrations import feed_from_row, github_status
 from src.config import get_settings
+from src.daily_rules import SOURCE as DAILY
 from src.db.models import (
     DocSyncState, IncomeRecord, IncomeSource, KnownIssue, Project, ProjectExtContentEngine,
     ProjectExtProductTool, ProjectExtSaas, ProjectStage, Recommendation, RepoActivity, ReusableAsset,
     Service, ServiceRead,
 )
 from src.db.session import AsyncSessionLocal
+from src.findings_ingest.store import ref_of
+from src.friction import ref_for
 from src.ledger.load import load_register
 from src.ledger.register import MONTH_DAYS, ProjectLedger, amount, owner
 from src.ledger.sync import accounts as income_accounts
@@ -303,12 +306,12 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
         for key in [account.account] if account.products is None else account.products.values():
             if key in ids:
                 needed[ids[key]].add((account.source, account.account))
-    whole, net, other = await _reads_whole(db, now), defaultdict(int), set()
+    whole, net, other, in_part = await _reads_whole(db, now), defaultdict(int), set(), set()
     earned = set(await db.scalars(select(IncomeRecord.project_id).distinct().where(
         IncomeRecord.project_id.in_(ids.values()))))
-    for project_id, source, account, currency, minor in await db.execute(
+    for project_id, source, account, currency, minor, partly in await db.execute(
             select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account, IncomeRecord.currency,
-                   func.sum(IncomeRecord.net_minor))
+                   func.sum(IncomeRecord.net_minor), func.bool_or(IncomeRecord.partly_refunded))
             .where(IncomeRecord.project_id.in_(ids.values()),
                    IncomeRecord.occurred_at >= now - timedelta(days=MONTH_DAYS))
             .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
@@ -318,12 +321,16 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
             net[project_id] += int(minor)
         else:
             other.add(project_id)
+        if partly:
+            in_part.add(project_id)
     found = {}
     for project in projects:
         accounts = needed.get(project.id)
         written = 0.0 if project.id in earned else amount(project.monthly_revenue_usd) or 0.0
         if project.id in other:
             found[project.id] = {"income_unseen": "some of its income isn't in US dollars"}
+        elif project.id in in_part:
+            found[project.id] = {"income_unseen": "part of a sale was paid back, and Gumroad doesn't say how much"}
         elif written > 0:
             # Once Ledger has read any, the documents have Ledger's own figure
             found[project.id] = {"income_usd": written, "income_from": "From its documents, not read by Ledger",
@@ -386,19 +393,26 @@ async def _planned_income(db: AsyncSession, ids: list) -> dict[uuid.UUID, list[s
 
 
 async def _problems(db: AsyncSession, ids: list) -> dict[uuid.UUID, list[Problem]]:
+    issues = list(await db.execute(
+        select(KnownIssue.id, KnownIssue.project_id, KnownIssue.severity, KnownIssue.description)
+        .where(KnownIssue.project_id.in_(ids), KnownIssue.severity.in_(URGENT),
+               or_(KnownIssue.fix_status.is_(None), KnownIssue.fix_status.not_in(ISSUE_CLOSED)))
+        .order_by(KnownIssue.created_at.desc(), KnownIssue.id)))
+    # What the daily findings say of a part that is down, a failing check or one of these issues counts
+    # already, from where they have it themselves
+    again = (*(f"{DAILY} {rule} " for rule in ("down", "ci")),
+             *(f"{DAILY} friction {ref_for('issue', (str(issue.id),))} " for issue in issues))
     problems = defaultdict(list)
-    for project_id, severity, title in await db.execute(
-            select(Recommendation.project_id, Recommendation.severity, Recommendation.title)
+    for project_id, severity, title, signals in await db.execute(
+            select(Recommendation.project_id, Recommendation.severity, Recommendation.title,
+                   Recommendation.supporting_signals)
             .where(Recommendation.project_id.in_(ids), Recommendation.severity.in_(URGENT),
                    Recommendation.type.not_in(NOT_QUALITY),
                    or_(Recommendation.status.is_(None), Recommendation.status.not_in(CLOSED)))
             .order_by(Recommendation.created_at.desc(), Recommendation.id)):
-        problems[project_id].append(Problem(severity, one_line(title, TITLE_CHARS)))
-    for project_id, severity, said in await db.execute(
-            select(KnownIssue.project_id, KnownIssue.severity, KnownIssue.description)
-            .where(KnownIssue.project_id.in_(ids), KnownIssue.severity.in_(URGENT),
-                   or_(KnownIssue.fix_status.is_(None), KnownIssue.fix_status.not_in(ISSUE_CLOSED)))
-            .order_by(KnownIssue.created_at.desc(), KnownIssue.id)):
+        if not (ref_of(signals) or "").startswith(again):
+            problems[project_id].append(Problem(severity, one_line(title, TITLE_CHARS)))
+    for _, project_id, severity, said in issues:
         problems[project_id].append(Problem(severity, one_line(said, TITLE_CHARS)))
     return problems
 

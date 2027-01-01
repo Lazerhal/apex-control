@@ -15,6 +15,19 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
+  # Also routing class 1: reads pictures (src/vision.py), so what is in them stays on this PC. The
+  # -instruct build answers at once; the plain one thinks first
+  - model_name: vision
+    litellm_params:
+      model: ollama_chat/qwen3-vl:8b-instruct
+      api_base: http://ollama.internal:11434
+      num_ctx: 16384  # room for the largest picture src/vision.py takes (MAX_PIXELS) and the answer
+      keep_alive: 5m  # rarely used: the card is given back sooner than after local
+      timeout: 180  # the first load of the day alone can take 80 seconds (infra/ollama/README.md)
+    model_info:
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+
   # Also routing class 1, for Hermes (infra/hermes), which needs at least 64,000 tokens of context.
   # qwen3:14b stops at 40,960
   - model_name: agent
@@ -55,6 +68,21 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
 
+  # A paid model, for the nightly GPU backlog alone (src/gpu_backlog/claude.py), which is off until
+  # Hunter turns it on. Only the key LITELLM_CLAUDE_KEY opens it, and that key has a budget for good
+  # (keys.py). The prices are stated here because LiteLLM takes a model it doesn't know for free, and
+  # its budgets then don't hold. They must match src/ledger/prices.py
+  - model_name: claude
+    litellm_params:
+      model: anthropic/claude-sonnet-5-6
+      api_key: os.environ/ANTHROPIC_API_KEY
+      timeout: 120
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+    model_info:
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+
 router_settings:
   num_retries: 0
   optional_pre_call_checks: ["enforce_model_rate_limits"]
@@ -71,5 +99,8 @@ general_settings:
   database_url: os.environ/DATABASE_URL
   disable_env_credential_login: true  # no signing in to the admin page with the master key
   store_model_in_db: false
+  # APEX hangs up when something else wants the GPU (the nightly GPU backlog, a cancelled job): without
+  # this, LiteLLM lets the model finish an answer nobody waits for
+  cancel_on_disconnect: true
   store_prompts_in_spend_logs: false
   maximum_spend_logs_retention_period: "90d"
