@@ -248,9 +248,9 @@ def launched(project: Project) -> bool:
         project.stage == ProjectStage.paused.value and bool((project.live_url or "").strip()))
 
 
-def source_of(project: Project) -> str | None:
-    """The branch and the checkout that a look reads. None without a checkout."""
-    return text_of(f"{_branch(project)} in {project.local_path}") if project.local_path else None
+def source_of(project: Project) -> str:
+    """The branch and the checkout that a look reads; "main in " without a checkout."""
+    return text_of(f"{_branch(project)} in {project.local_path or ''}")
 
 
 def _remember(seen: Look, today: date):
@@ -259,8 +259,10 @@ def _remember(seen: Look, today: date):
         if not seen.refused:
             memory.first, memory.commit = seen.first, seen.commit
             memory.code, memory.tests, memory.looked, memory.source = seen.code, seen.tests, today, source
-        elif source and memory.source and source != memory.source:
-            # What another branch or checkout had says nothing about this one
+        elif memory.source and source != memory.source and (
+                project.local_path or not memory.source.startswith(source)):
+            # What another branch or checkout had says nothing about this one. Without a checkout now, what
+            # the last one had of the same branch stays
             memory.first = memory.commit = memory.code = memory.tests = memory.looked = memory.source = None
         if project.stage != ProjectStage.live.value:
             # A paused one with an address may have been live: that says nothing about when

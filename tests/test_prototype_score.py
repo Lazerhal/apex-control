@@ -477,6 +477,10 @@ async def test_what_was_read_of_another_branch_or_checkout_is_forgotten(db, shop
         await db.execute(f"update projects set {column} = $1", before)
     await score.save(model=Model(), now=NOW)
     assert len((await cards()).builds) == 1
+    # Also with the checkout gone at the same time
+    await db.execute("update projects set primary_branch = 'release', local_path = null")
+    await score.save(model=Model(), now=NOW)
+    assert (await cards()).builds == []
 
 
 async def test_a_failure_does_not_keep_the_others_from_their_turn(client, db, shop, repo, monkeypatch):
