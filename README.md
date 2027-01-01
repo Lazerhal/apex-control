@@ -133,11 +133,16 @@ reader and the same models. They only read public pages. Scout signs up, lists, 
 
 **Every claim is a quote.** The model only points at a sentence; code keeps it if it stands word for word on the
 page, near the name it is about, and stores the page and the day it was read. What can't be found again is
-dropped. A scan that found little says so (`result: thin` or `nothing`, and `notes` in words) and fills nothing in.
+dropped. Words that forbid promotion win over the model's reading, wherever they stand on the pages read, and a page is
+a competitor's own only if its address has the whole name and it speaks of the same kind of product. Two companies
+with one name in one trade can't be told apart: look at the address. A scan that found little says so (`result: thin` or `nothing`, and `notes` in words) and fills nothing in.
 
 **What leaves this PC** is the project's name and the sentences of its short description
-(`docs/project-overview.md`) that hold no number, no plan and nothing on how it is built: in the searches, and to
-Nemotron. `--about` shows that for each project, and each scan keeps what it said and searched for. The goal, the
+(`docs/project-overview.md`) that are surely fit to be public: in the searches, and to Nemotron. When in doubt, a
+sentence stays: one with a number (in words too), money, a plan, how it is built or who is behind it, a link, a list,
+what stands under a heading of its own, and a sentence that leans on one that stayed. A line break ends no sentence.
+If nothing is left, the project isn't scanned, and the page says why. `--about` shows what goes out and what stays,
+for each project, and each scan keeps what it said and searched for. The goal, the
 status note, costs, figures and code are never read for it. A local-only project (VLF, BAT) is scanned only when
 asked: its name isn't searched for, and only the model on this PC reads. A project that isn't live can't be
 scanned: what it is isn't public yet. Grok isn't used.

@@ -180,9 +180,39 @@ def test_only_public_sentences_go_out():
         "Makes deck plans for home builders. It earns $300 a month. We plan to add fences. "
         "Built with React on Supabase. 320 people visit it. Soon also an app.\nThe cut list is free."))
     assert about == "Deck Plans: Makes deck plans for home builders. The cut list is free."
-    assert len(left) == 5
+    assert left == ["It earns $300 a month.", "We plan to add fences.",
+                    "Built with React on Supabase. 320 people visit it.", "Soon also an app."]
     assert scan_rules.public_about("X", "It has 5 users.")[0] == ""
     assert scan_rules.public_about("X", None) == ("", [])
+
+
+@pytest.mark.parametrize("private", [
+    "It made\n$300 in May.", "The sync runs\n\non Supabase.", "Most sales come\r\nfrom Ohio.",      # wrapped anywhere
+    "It is used by approx. 300 people.", "Dr. Smith pays for it.", "It earns well. and grows.",        # no end of a sentence
+    "- cut lists\n- $300 a month", "It is liked by many\n- revenue: good",                            # a list is one piece
+    "## Money\n\nIt goes well.", "### Notes\nThe shed is where it runs.",                             # under another heading
+    "A hundred shops have it.", "Half of them come back.", "Seen by ½ of Ohio.", "Worth ₹ and ¥.",       # numbers and money in other ways
+    "Fences may follow.", "An app is coming.", "It doesn't do fences.", "We like it.", "Acme is a client.",
+    "Made by me.", "See deckplans.com.", "Run `make up`.", "Ask bob@deckplans.com.", "It\u200b is good.",
+    "Revenue is fine. Most of it is from Ohio.", "This part has no end",                               # what leans on it stays too
+])
+def test_in_doubt_a_sentence_stays_here(private):
+    """No piece of it may go out: not its start, and not its end."""
+    for text in (f"Draws decks. {private}", f"Draws decks.\n{private}"):
+        about, left = scan_rules.public_about("Deck Plans", text)
+        assert about in ("", "Deck Plans: Draws decks."), about
+        assert left
+
+
+def test_a_sentence_can_be_wrapped():
+    about, left = scan_rules.public_about("Deck  Plans", "Makes a deck plan and its\ncut list for people who\nbuild their own.\n\nFor wood, and for U.S. lumber sizes.")
+    assert about == "Deck Plans: Makes a deck plan and its cut list for people who build their own. For wood, and for U.S. lumber sizes."
+    assert left == []
+
+
+@pytest.mark.parametrize("name", ["Deck Plans (paused)", "Deck Plans, to be sold", "deckplans.com/admin", " "])
+def test_a_name_that_says_more_goes_nowhere(name):
+    assert scan_rules.public_about(name, "Draws decks.") == ("", ["Draws decks."])
 
 
 @pytest.mark.parametrize("said, kept", [
@@ -221,7 +251,15 @@ def test_prices():
 
 @pytest.mark.parametrize("name, url, own", [
     ("LawnStarter", "https://www.lawnstarter.com/pricing", True), ("DeckPro", "https://app.deckpro.io/", True),
-    ("The Deck Forum", "https://deck.example/", True), ("DeckPro", "https://bestdecks.example/deckpro", False),
+    ("The Deck Forum", "https://thedeckforum.example/", True), ("The Deck Forum", "https://forum.deck.example/", True),
+    ("The Deck Forum", "https://deck.example/forum/new", True), ("Deck Talk", "https://decktalk.example/rules", True),
+    # Another company's, with a name that only begins or ends alike
+    ("The Deck Forum", "https://deck.example/", False), ("Notion", "https://notionpress.example/", False), ("Planner", "https://planner5d.example/", False),
+    ("DeckPro", "https://deckprofessionals.example/", False), ("Linear app", "https://linear.example/", False), ("Linear app", "https://linear.app/", True),
+    ("DeckPro", "https://getdeckpro.example/", True), ("DeckPro.io", "https://deckpro.io/", True),
+    # On a platform only the place of a name is a name, and a review site's page on it is the reviewers'
+    ("DeckPro", "https://www.g2.com/products/deckpro/pricing", False), ("DeckPro", "https://medium.com/@someone/deckpro", False),
+    ("DeckPro", "https://www.reddit.com/r/deckpro/", False), ("DeckPro", "https://apps.apple.com/us/app/deckpro/id1", True), ("DeckPro", "https://bestdecks.example/deckpro", False),
     ("r/lawncare", "https://www.reddit.com/r/lawncare/about", True), ("r/lawncare", "https://www.reddit.com/r/decks/", False),
     ("Reddit", "https://www.reddit.com/", True), ("Deck Builders United", "https://www.facebook.com/groups/deckbuildersunited", True),
     ("DeckPro", "https://deckpro.reviews.example/", False), ("DeckPro", "https://deckpro.substack.com/p/1", True),
@@ -242,6 +280,44 @@ def test_promotion_is_held_against_its_words():
     assert scan_rules.promotion_of("limited", rules("Share it on Fridays")) == "limited"
     assert scan_rules.promotion_of("forbidden", rules("No self-promotion")) == "forbidden"
     assert scan_rules.promotion_of("whatever", rules("Submit your site here")) == "unknown"
+
+
+@pytest.mark.parametrize("quote, said", [
+    ("You cannot advertise here", "forbidden"), ("You can’t promote your own product", "forbidden"), ("Advertising isn’t welcome", "forbidden"),
+    ("You can not post ads", "forbidden"), ("Ads are not accepted", "forbidden"), ("Please refrain from self-promotion", "forbidden"),
+    ("Members only. You cannot advertise here", "forbidden"), ("Promotional posts get removed", "forbidden"),
+    ("You cannot advertise here without our permission", "limited"), ("No ads, only in the Friday thread", "limited"),
+    ("Submissions are closed", "unknown"), ("We don't list new sites", "unknown")])      # it denies something: not suggested
+def test_words_that_forbid_win(quote, said):
+    claim = Claim(quote=quote, url="https://a.example", page="", read_on=TODAY, whole=True)
+    assert {scan_rules.promotion_of(model, claim) for model in ("allowed", "limited")} == {said}
+
+
+def test_the_whole_sentence_counts_and_the_whole_page():
+    page = "Welcome to the forum.\nYou may not\nadvertise your site here. Ask anything!"
+    quote, at = scan_rules.quoted("advertise your site here", page)
+    around = scan_rules.sentence_around(at, len(quote), page)
+    assert around == "You may not advertise your site here"
+    claim = Claim(quote=quote, url="https://a.example", page="", read_on=TODAY, whole=True)
+    assert scan_rules.promotion_of("allowed", claim) == "allowed"       # why the sentence is needed
+    assert scan_rules.promotion_of("allowed", claim, around) == "forbidden"
+    assert scan_rules.rule_against(page) == around
+    for fine in ("We do not use your data for advertising purposes.", "No ads, ever.", "We never promote your posts.",
+                 "Ten percent off, no promotion codes.", "Advertise with us."):
+        assert scan_rules.rule_against(fine) is None, fine
+
+
+@pytest.mark.parametrize("page, quote", [
+    ("<p>Submit your site to Saw Weekly.</p><p>You cannot advertise here.</p>", "Submit your site to Saw Weekly"),   # passed over
+    ("<p>Dear makers: you cannot\nadvertise here at Saw Weekly.</p>", "advertise here at Saw Weekly")])            # cut in half
+async def test_no_place_is_suggested_against_its_own_words(page, quote):
+    web = Web(**{**GROWTH_WEB, "pages": {**GROWTH_WEB["pages"], "https://sawweekly.example/sponsor": page}})
+    answers = growth_answers()
+    answers[scans.PROMOTION] = lambda user: {"quote": quote, "page": 1, "promotion": "allowed"}
+    found = await scans.scan(GROWTH, a_project(), None, make_tools(web, Model("nvidia", answers)))
+    saw = next(p for p in found.places if p.name == "Saw Weekly")
+    assert saw.promotion == "forbidden" and "advertise here" in saw.rules.quote
+    assert not any("Saw Weekly" in d.title for d in scan_rules.drafts(found))
 
 
 def test_an_excerpt_has_what_is_looked_for():
@@ -596,6 +672,28 @@ async def test_a_page_that_leads_to_another_site_is_not_the_competitors(to):
     deck = second.rivals[0]
     assert (deck.misses, deck.price.quote, second.changes) == (1, "Plans from $9 a month", [])
     assert "$99" not in second.model_dump_json()
+
+
+@pytest.mark.parametrize("url, text", [
+    ("https://fencecompany.example/pricing", "<p>FenceCo draws your deck from $99 a month.</p>"),      # a longer name
+    ("https://fenceco.example/pricing", "<p>FenceCo sells insurance from $99 a month.</p>")])          # the same name, other things
+async def test_another_companys_site_is_not_the_competitors(url, text):
+    web = Web(**rival_web())
+    web.found["FenceCo deck"] = [(url, "s")]
+    web.pages[url] = text
+    found = await scans.scan(COMPETITORS, a_project(), None, make_tools(web, Model("nvidia", rival_answers())))
+    fence = next(r for r in found.rivals if r.name == "FenceCo")
+    assert (fence.url, fence.what, fence.price, fence.pages) == (None, None, None, [])
+    assert "$99" not in found.model_dump_json()
+
+
+async def test_only_one_site_is_taken_for_a_competitors_own():
+    web = Web(**rival_web())
+    web.found["DeckPro deck"] = [("https://www.facebook.com/deckpro", "DeckPro decks"), ("https://deckpro.example/pricing", "s"),
+                                 ("https://deckpro.other.example/", "s"), ("https://deckpro.io/", "DeckPro decks from $99")]
+    deck = (await scans.scan(COMPETITORS, a_project(), None, make_tools(web, Model("nvidia", rival_answers())))).rivals[0]
+    assert deck.url == "https://deckpro.example/pricing" and [p.url for p in deck.pages] == [deck.url]
+    assert not any("deckpro.io" in u or "facebook" in u for u in web.asked)
 
 
 async def test_a_pricing_page_that_moved_on_its_own_site():

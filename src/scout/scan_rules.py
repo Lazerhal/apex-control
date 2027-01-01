@@ -118,32 +118,91 @@ class Scan(BaseModel):
     models: list[str]
 
 
+_SAME = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "‑": "-", "\u00a0": " "})
+LINK = re.compile(r"https?:|\bwww\.|\S@\S+\.\w", re.IGNORECASE)
+
+
 # ── What may be said about a project ──────────────────────────────
 
-SENTENCE = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
-# A sentence with a number, or about what isn't there yet or how it is built, stays on this PC
-NOT_PUBLIC = re.compile(
-    r"\d|[$€£%]|\b(?:revenue|income|profits?|losses|costs?|budget|mrr|arr|traffic|subscribers|conversions?|"
-    r"internal(?:ly)?|private|confidential|secrets?|unannounced|unreleased|stealth|roadmap|plans? to|planned|"
-    r"going to|will|soon|upcoming|later|eventually|not yet|todo|goals?|targets?|kpis?|acquisition|investors?|"
-    r"repo(?:sitory)?|github|codebase|source code|api keys?|database|backend|postgres\w*|supabase|railway|"
-    r"vercel|hosted on|built (?:with|on|in)|deployed)\b", re.IGNORECASE)
+# Where one sentence surely ends and the next begins: a full stop and then a capital. A line break is no
+# end: the documents are wrapped, so it can stand in the middle of a sentence. What isn't surely apart is
+# one piece here, and one private word keeps the whole piece
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[\"'“‘(*_]*[A-Z])")
+SHORTENED = re.compile(
+    r"(?:^|[\s(\"'])(?:[a-z]|e\.g|i\.e|u\.s|vs|etc|approx|ca|est|inc|ltd|llc|co|corp|dr|mr|mrs|ms|st|no|nos|jr|sr|dept|fig|"
+    r"min|max|avg|incl|excl|resp|cf|al|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.$", re.IGNORECASE)
+# What goes out is public for good, so this errs on one side: a sentence with a number, money, a plan, how it is
+# built or who is behind it stays on this PC, and so does one that only may be about that
+NOT_PUBLIC_WORDS = re.compile(
+    # numbers in words
+    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|"
+    r"hundreds?|thousands?|millions?|billions?|dozens?|half|twice|double[ds]?|tripled?|percent|few|several|"
+    # money
+    r"revenues?|incomes?|earn(?:s|ed|ings?)?|profit\w*|loss(?:es)?|costs?|budgets?|mrr|arr|sales|sold|sells?|paid|pay(?:s|ing|ments?)?|"
+    r"dollars?|euros?|bucks|cents|usd|eur|pric(?:es?|ed|ing)|margins?|invoices?|fund(?:s|ed|ing)?|investors?|acquisition|debts?|"
+    r"affiliates?|commissions?|moneti\w+|sponsor\w*|subscri\w+|ads|advertis\w+|stripe|gumroad|paypal|"
+    # how it does
+    r"traffic|visit(?:s|ors?)|conver(?:ts?|sions?)|signups?|sign-ups?|churn|growth|grow(?:s|ing|n)?|metrics?|analytics|kpis?|goals?|"
+    r"targets?|strateg\w+|"
+    # not to be told
+    r"internal(?:ly)?|private(?:ly)?|confidential\w*|secret\w*|sensitive|unannounced|unreleased|stealth|nda|do not share|draft|"
+    r"only (?:we|us|for us)|password\w*|credentials?|tokens?|logins?|admin|"
+    # plans
+    r"roadmap|plans? to|the plan|our plans?|(?:there (?:are|is)|has|have) plans?|planned|planning to|going to|gonna|will|would|could|should|might|may|must|"
+    r"soon|upcoming|later|eventually|someday|one day|next|future|until|once|yet|still|currently|now|so far|not|never|todo|tbd|wip|"
+    r"in progress|coming|ideas?|consider\w*|intend\w*|hop(?:e|es|ing) to|aim(?:s|ing)? to|phases?|stages?|milestones?|launch\w*|"
+    r"beta|alpha|mvp|prototype\w*|v1|paused|abandon\w*|blocked|deadlines?|priorit\w+|"
+    # how it is built
+    r"repo(?:s|sitory|sitories)?|github|gitlab|codebase|coded?|scripts?|scripted|api|apis|databases?|backend|frontend|servers?|"
+    r"host(?:s|ed|ing)?|built|stack|framework|python|react|next\.?js|node(?:\.?js)?|typescript|javascript|django|flask|fastapi|php|"
+    r"postgres\w*|sql\w*|redis|docker|aws|azure|cloudflare|supabase|railway|vercel|netlify|openai|claude|anthropic|gpt\S*|llms?|"
+    r"deploy\w*|runs on|powered by|made with|written in|based on|relies on|integrat\w+|algorithms?|scrap(?:es?|ed|ing|ers?)|crawl\w*|"
+    r"automat\w+|pipelines?|bugs?|broken|issues?|migrat\w+|"
+    # who is behind it, and with it
+    r"i|i'm|my|me|we|we're|our|ours|(?-i:us)|owners?|founders?|partners?|clients?|customers?|suppliers?|vendors?|contracts?|"
+    r"employ\w+|competitors?|legal|lawsuit|patent\w*|trademark\w*|tax(?:es)?)\b|'ll\b|n't\b|^\W*plans? (?:for|is|are)\b", re.IGNORECASE)
+# Code, links, tables and markup are no plain sentence
+NOT_PLAIN = re.compile(r"[\d%`<>{}|\\=@#~^\[\]_]|://|\bwww\.|\b[\w-]+\.(?:com|net|org|io|dev|app|ai|co)\b", re.IGNORECASE)
+# A sentence that leans on the one before it says something of that one too
+LEANS = re.compile(r"[\"'“‘(*_]*(?:it|its|he|she|they|them|their|these|those|this|that|most|some|all|many|much|both|none|each|half|so|but|"
+                   r"and|or|because|which|then|also|only|even|same|such|there|here|however|instead|otherwise|plus)\b", re.IGNORECASE)
+
+
+def _stays(text: str) -> bool:
+    plain = unicodedata.normalize("NFKC", text).translate(_SAME)
+    return bool(NOT_PUBLIC_WORDS.search(plain) or NOT_PLAIN.search(plain)) or guard(text) != text \
+        or any(c.isnumeric() or unicodedata.category(c) in ("Sc", "Cf", "Cc", "Co") for c in plain)
+
+
+def _sentences(text: str) -> list[str]:
+    """Pieces that surely are whole sentences, each on one line."""
+    pieces: list[str] = []
+    for piece in SENTENCE_END.split(" ".join(text.split())):
+        if pieces and SHORTENED.search(pieces[-1]):
+            pieces[-1] += f" {piece}"
+        elif piece:
+            pieces.append(piece)
+    return pieces
 
 
 def public_about(name: str, description: str | None) -> tuple[str, list[str]]:
     """What is said about the project outside this PC, and the sentences that are left out of it. Only
-    its name and short description are ever looked at."""
+    its name and short description are ever looked at. When in doubt, a sentence is left out."""
     kept, left_out = [], []
-    for sentence in SENTENCE.split(" ".join((description or "").split(" ")).strip()):
-        sentence = " ".join(sentence.split())
-        if not sentence:
-            continue
-        if NOT_PUBLIC.search(sentence) or guard(sentence) != sentence \
-                or len(" ".join([*kept, sentence])) > ABOUT_CHARS:
-            left_out.append(sentence)
-        else:
-            kept.append(sentence)
-    return (f"{' '.join(name.split())}: {' '.join(kept)}" if kept else ""), left_out
+    name = " ".join(name.split())
+    # Under a heading of its own is no description any more
+    text, *more = re.split(r"(?m)^\s{0,3}#{1,6}\s", description or "", maxsplit=1)
+    stayed = False      # whether the sentence before this one did
+    for sentence in _sentences(text):
+        # One without an end was cut off somewhere, or is a heading or a list
+        stayed = _stays(sentence) or not sentence.rstrip("\"'”’)*_").endswith((".", "!", "?")) \
+            or stayed and bool(LEANS.match(sentence)) or len(" ".join([*kept, sentence])) > ABOUT_CHARS
+        (left_out if stayed else kept).append(sentence)
+    left_out += [" ".join(part.split()) for part in more if part.strip()]
+    # A name with more than a name in it ("Deck Plans (paused, to sell)") can't go out, and then nothing can
+    if not name or NOT_PUBLIC_WORDS.search(name) or guard(name) != name or LINK.search(name):
+        return "", [*kept, *left_out]
+    return (f"{name}: {' '.join(kept)}" if kept else ""), left_out
 
 
 SEARCH_WORDS = re.compile(r"[a-z][a-z'&/ -]{2,49}", re.IGNORECASE)
@@ -163,21 +222,34 @@ def names_it(words: str, name: str, key: str) -> bool:
 
 # ── What a page says ──────────────────────────────────────────────
 
-_SAME = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "‑": "-", "\u00a0": " "})
-LINK = re.compile(r"https?:|\bwww\.|\S@\S+\.\w", re.IGNORECASE)
 # 1,299.00 and 9.99, and as much of Europe writes them, 1.299,00 and 9,99
 _AMOUNT = r"(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d{1,6}(?:[.,]\d{1,2})?)(?!\d)"
 PRICE = re.compile(
     rf"(?:(?:US|CA|AU)?[$€£]\s?(?:{_AMOUNT})|(?<![\w.,])(?:{_AMOUNT})\s?(?:€|£|(?:USD|EUR|GBP)\b))"
     r"(?:\s?(?:/|per\b|a\b)\s?(?:mo(?:nth)?|yr|year|user|seat|member|week|day)\b)?", re.IGNORECASE)
 FREE = re.compile(r"\bfree\b", re.IGNORECASE)
-FORBIDS = re.compile(
-    r"\b(?:no|not|never|don't|do not|without|zero)\b[^.!?]{0,60}\b(?:promot\w*|advertis\w*|ads?|solicit\w*|"
-    r"market(?:ing)?|self[- ]?promo\w*)|\b(?:prohibited|forbidden|banned|not (?:be )?(?:allowed|permitted)|"
-    r"will be (?:removed|deleted))\b", re.IGNORECASE)
+# On promotion, for text that went through _fold. _NO before the word forbids it, _NOT also after it
+_NOT = (r"(?:\b(?:not|never|cannot|cant|dont|prohibit\w*|forbid\w*|ban|bans|banned|disallow\w*|refus\w+|reject\w*|remov\w+|delet\w+|"
+        r"declin\w+|unwelcome|illegal|against)\b|n't\b)")
+_NO = rf"(?:{_NOT}|\b(?:no|without|zero|none|nor|neither|nobody|refrain|avoid|stop|unable|closed)\b)"
+_PROMOTION = (r"\b(?:self[- ]?promo\w*|promo\w*|advertis\w*|advertorials?|ads?|solicit\w*|market(?:ing)?|commercial\w*|spam\w*|"
+              r"sponsor\w*)\b")
+DENIES = re.compile(_NO)
+FORBIDS = re.compile(rf"{_NO}[^.!?]{{0,60}}{_PROMOTION}|{_PROMOTION}[^.!?]{{0,60}}{_NOT}|"
+                     r"\b(?:prohibited|forbidden|banned|not (?:be )?(?:allowed|permitted)|will be (?:removed|deleted))\b")
 # Said of a rule that forbids, but for something
-BUT_FOR = re.compile(r"\b(?:outside|except|unless|only|without (?:\w+ ){0,2}(?:permission|approval|asking)|other than)\b",
-                     re.IGNORECASE)
+BUT_FOR = re.compile(r"\b(?:outside|except|unless|only (?:on|in|with|if|when|after|during|for|under)|"
+                     r"without (?:\w+ ){0,2}(?:permission|approval|asking)|other than)\b")
+# A rule against it wherever it stands on a page. Narrower: pages say "no ads" and "we do not use it for
+# advertising" of themselves
+_ACTS = r"(?:self[- ]?promot\w*|promot(?:e|ing)|advertis(?:e|ing)|solicit(?:ing)?)"
+_KINDS = r"(?:self[- ]?promo\w*|advertising|advertisements?|advertisers|solicit(?:ing|ation)|promotions?|promotional (?:posts?|content|links?|material))"
+RULE_AGAINST = re.compile(
+    rf"\b(?<!we )(?<!will )(?:can ?not|can't|may not|must not|mustn't|should not|shouldn't|do not|don't|never)\s(?:\w+\s){{0,2}}{_ACTS}\b|"
+    rf"\b(?:no|zero)\s(?:\w+\s){{0,2}}{_KINDS}\b(?! codes?)|"
+    rf"\b(?:do not|don't|does not|doesn't) (?:allow|permit|accept|tolerate|want)\s(?:\w+\s){{0,3}}{_KINDS}\b|"
+    rf"\b{_KINDS}\s(?:\w+\s){{0,3}}(?:is|are|will be)\s(?:\w+\s)?(?:not|never|prohibited|forbidden|banned|removed|deleted)\b|"
+    rf"\b{_KINDS}\s(?:\w+\s){{0,3}}(?:isn't|aren't)\b")
 RULES_WORDS = re.compile(
     r"promot|advertis|sponsor|submit|submission|list your|add your|rules|guidelines|spam|solicit", re.IGNORECASE)
 
@@ -218,6 +290,22 @@ def quoted(quote, text: str) -> tuple[str, int] | None:
 
 def stands(claim: Claim, text: str) -> bool:
     return quoted(claim.quote.removesuffix("…"), text) is not None
+
+
+def sentence_around(at: int, size: int, text: str) -> str:
+    """The whole sentence that a place in flat(text) is from: half of one can say the opposite."""
+    page = flat(text)
+    before, after = page[max(0, at - QUOTE_CHARS):at], page[at + size:at + size + QUOTE_CHARS]
+    return re.split(r"[.!?]\s", before)[-1] + page[at:at + size] + re.split(r"[.!?](?:\s|$)", after)[0]
+
+
+def rule_against(text: str) -> str | None:
+    """The page's own sentence against promotion, if it has one: the one a model may have passed over."""
+    found = RULE_AGAINST.search(_fold(flat(text)))
+    if found is None:
+        return None
+    said = sentence_around(found.start(), found.end() - found.start(), text).strip()
+    return said if len(said) <= QUOTE_CHARS else flat(text)[found.start():found.start() + QUOTE_CHARS - 20]
 
 
 def near(name: str, at: int, text: str) -> bool:
@@ -265,6 +353,9 @@ SHARED = ("reddit.com", "facebook.com", "discord.com", "discord.gg", "linkedin.c
 COMMON = frozenset("the a an and of for forum forums newsletter directory community group online app software tool "
                    "official weekly daily io com net org co inc llc".split())
 
+GENERIC = frozenset("best free site website websites apps tools service services platform program system maker "
+                    "generator with your home".split())
+
 
 def slug(name: str) -> str:
     plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
@@ -291,23 +382,68 @@ def host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower().removeprefix("www.")
 
 
-def on_its_site(name: str, url: str) -> bool:
-    """Whether the address is the named place's own, by its name: lawnstarter.com is LawnStarter's, and
-    reddit.com/r/lawncare is r/lawncare's."""
-    letters, where = same_as(name), host(url)
-    shared = next((h for h in SHARED if where == h or where.endswith(f".{h}")), None)
-    if shared and same_as(shared.split(".")[-2]) != letters:
-        pieces = [re.sub(r"[^a-z0-9]", "", piece) for piece in urlsplit(url).path.lower().split("/")]
-        if name.lower().startswith("r/"):
-            return "r" in pieces[:-1] and slug(name[2:]).replace("-", "") in pieces
-        return len(letters) >= 4 and letters in pieces
+# Before or after a name in an address, it is still that name's own: getdeckpro.com, deckproapp.com
+AROUND = re.compile(r"(?:get|try)?(.+?)(?:app|hq)?")
+NO_NAME = frozenset("the a an official inc llc ltd co corp".split())
+# Before the piece of a path that is a place's name: facebook.com/groups/deckbuilders
+BEFORE_NAME = frozenset("groups company showcase school c user invite channel app detail".split())
+# What stands there on a product isn't the product's own
+REVIEWS = ("g2.com", "capterra.com", "producthunt.com")
+
+
+def _labels(where: str) -> tuple[list[str], str, list[str]]:
+    """A host in three: what stands in front, the one name someone registered, and the ending. Of
+    app.example.com and example.co.uk the name is example. What stands in front of it is his to choose, so
+    example.reviews.com is the reviews' page on Example, not Example's."""
     labels = where.split(".")
-    # The one name someone registered: of app.example.com and example.co.uk it is example. What stands in
-    # front of it is his to choose, so example.reviews.com is the reviews' page on Example, not Example's
     ending = 2 if any(where.endswith(f".{h}") for h in HOSTED) \
         or len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SECOND else 1
-    label = re.sub(r"[^a-z0-9]", "", labels[-ending - 1]) if len(labels) > ending else ""
-    return label in (letters, slug(name).replace("-", "")) or (len(letters) >= 5 and label.startswith(letters))
+    return (labels[:-ending - 1], labels[-ending - 1], labels[-ending:]) if len(labels) > ending else ([], "", labels)
+
+
+def site_of(url: str) -> str:
+    """What one owner has: app.example.com and example.com are one site, example.com and example.io two."""
+    _, name, ending = _labels(host(url))
+    return ".".join([name, *ending] if name else ending)
+
+
+def its_site(urls: Iterable[str]) -> str | None:
+    """Of addresses that could all be its own by their name, the one site that is taken for it: the first,
+    and one of its own before a page on somebody's platform."""
+    sites = [site_of(url) for url in urls]
+    return next((site for site in sites if site not in SHARED), next(iter(sites), None))
+
+
+def on_its_site(name: str, url: str) -> bool:
+    """Whether the address is the named place's own, by its name: lawnstarter.com is LawnStarter's, and
+    reddit.com/r/lawncare is r/lawncare's. The whole name has to be there: notionpress.com isn't Notion's,
+    and deck.com isn't the Deck Forum's, but forum.deck.com and deck.com/forum may be."""
+    where, parts = host(url), urlsplit(url)
+    words = [w for w in slug(name).split("-") if w not in NO_NAME] or slug(name).split("-")
+    letters = "".join(words)
+    pieces = [re.sub(r"[^a-z0-9]", "", piece) for piece in parts.path.lower().split("/") if piece]
+    shared = next((h for h in SHARED if where == h or where.endswith(f".{h}")), None)
+    if shared and letters not in (shared.split(".")[-2], shared.replace(".", "")):
+        if name.lower().startswith("r/"):
+            return shared == "reddit.com" and pieces[:2] == ["r", slug(name[2:]).replace("-", "")]
+        if shared in REVIEWS or shared == "reddit.com" or len(letters) < 4:
+            return False
+        at = next((n + 1 for n, piece in enumerate(pieces[:-1]) if piece in BEFORE_NAME), 0)
+        return letters in pieces[at:at + 1]
+    front, label, ending = _labels(where)
+    label = re.sub(r"[^a-z0-9]", "", label)
+    if not label:
+        return False
+    # deckpro.io is that of DeckPro.io too, and linear.app that of the Linear app
+    rest = "".join(w for w in words if w not in COMMON or w not in (*front, *ending, *pieces))
+    own = {letters, rest, slug(name).replace("-", "")}
+    return label in own or len(letters) >= 5 and AROUND.fullmatch(label)[1] in own
+
+
+def speaks_of(what: str, texts: Iterable[str]) -> bool:
+    """Whether pages have a word of what the product is. Another company of the same name has none."""
+    words = [w[:5] for w in re.findall(r"[a-z]{4,}", what.lower()) if w not in COMMON and w not in GENERIC]
+    return not words or any(re.search(rf"\b{re.escape(w)}", text, re.IGNORECASE) for text in texts for w in words)
 
 
 def its_address(name: str, urls: Iterable[str]) -> str | None:
@@ -317,13 +453,15 @@ def its_address(name: str, urls: Iterable[str]) -> str | None:
                                      len(url)), default=None)
 
 
-def promotion_of(said, rules: Claim | None) -> Promotion:
-    """What the model made of a place's rules, held against the words it quotes: words that forbid it win,
-    so that no one is sent where he isn't wanted."""
+def promotion_of(said, rules: Claim | None, around: str = "") -> Promotion:
+    """What the model made of a place's rules, held against the words it quotes and the sentence around
+    them: words that forbid it win, so that no one is sent where he isn't wanted. Words that deny
+    something else leave it unknown, and then it is not suggested."""
     if rules is None:
         return "unknown"
-    if FORBIDS.search(rules.quote) and said != "forbidden":
-        return "limited" if BUT_FOR.search(rules.quote) else "forbidden"
+    words = _fold(flat(f"{rules.quote}. {around}"))
+    if said != "forbidden" and DENIES.search(words):
+        return "limited" if BUT_FOR.search(words) else "forbidden" if FORBIDS.search(words) else "unknown"
     return said if said in ("allowed", "limited", "forbidden") else "unknown"
 
 

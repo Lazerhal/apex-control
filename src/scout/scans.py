@@ -293,6 +293,12 @@ class _Run:
                      published_on=page.published, whole=page.whole)
 
 
+def _where(quote: str, page: scan_web.Read) -> tuple[int, int]:
+    """Where a quote that the page has is in it, and how long it is."""
+    said, at = rules.quoted(quote, page.text)
+    return at, len(said)
+
+
 def _page(pages: list[scan_web.Read], n) -> scan_web.Read | None:
     return pages[n - 1] if type(n) is int and 1 <= n <= len(pages) else None
 
@@ -398,18 +404,27 @@ async def _growth(run: _Run) -> dict:
             results = await run.search(f"{found.name} rules self-promotion advertise submit")
             read = await run.read([r for r in results if rules.on_its_site(found.name, r.url)][:2])
             own += [p for p in read if rules.on_its_site(found.name, p.url)]
-        own = list({p.url: p for p in own}.values())[-PAGES_ASKED:]
-        said, promise = {}, None
+        site = rules.its_site(p.url for p in own)
+        own = list({p.url: p for p in own if rules.site_of(p.url) == site}.values())[-PAGES_ASKED:]
+        said, promise, around = {}, None, ""
         if own and not run.late():
             said = await run.ask(PROMOTION, material(own, "", rules.RULES_WORDS)) or {}
             if page := _page(own, said.get("page")):
                 promise = run.claim(said.get("quote"), page)
+                if promise:
+                    around = rules.sentence_around(*_where(said["quote"], page), page.text)
+        promotion = rules.promotion_of(said.get("promotion"), promise, around)
+        if promotion in ("allowed", "unknown"):     # a model may pass over the sentence that matters
+            for page in own:
+                if (against := rules.rule_against(page.text)) and (found_there := run.claim(against, page)):
+                    promise, promotion = found_there, rules.promotion_of(None, found_there, against)
+                    break
         kind = found.extra.get("kind")
         places.append(Place(
             name=found.name, kind=kind if kind in rules.PLACE_KINDS else "other",
             url=rules.its_address(found.name, [p.url for p in own]), named_by=len(found.hosts), what=found.claim,
             fit=_fit(run, found.extra.get("fit"), f"{found.name} {found.claim.quote}"), rules=promise,
-            promotion=rules.promotion_of(said.get("promotion"), promise)))
+            promotion=promotion))
     return {"places": places}
 
 
@@ -426,7 +441,14 @@ async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tup
         return old, {}      # no room or time was left for it: it is as it was, and no miss
     if not any(p.whole for p in own) or (old and old.price is None):
         results = await run.search(f"{rival.name} {what} pricing") if not run.late() else []
-        own += await pages_of([r for r in results if rules.on_its_site(rival.name, r.url)][:2])
+        results = [r for r in results if rules.on_its_site(rival.name, r.url)]
+        # A name can have more than one owner: only one site is taken for it, and the same one each time
+        site = rules.site_of(old.url) if old and old.url else rules.its_site(r.url for r in results)
+        results = [r for r in results if rules.site_of(r.url) == site][:2]
+        more = [p for p in await pages_of(results) if rules.site_of(p.url) == site]
+        said = [*(f"{r.title} {r.snippet}" for r in results), *(p.text for p in more)]
+        if old and old.url or any(rules.name_on(rival.name, text) for text in said) and rules.speaks_of(what, said):
+            own += more
     own = list({p.url: p for p in own}.values())
     whole = {p.url: p.text for p in own if p.whole}
     pages = [RivalPage(url=url, prices=rules.prices(text), read_on=run.today) for url, text in whole.items()]
