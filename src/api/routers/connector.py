@@ -240,13 +240,13 @@ async def mcp(request: Request):
     request_id = None
     try:
         message = await _message(request)
-        if "method" not in message or "id" not in message:
+        if "id" not in message or ("method" not in message and message.keys() & {"result", "error"}):
             return Response(status_code=202)  # a notification, or an answer to something never asked
         if not _is_id(message["id"]):
             raise Wrong(INVALID_REQUEST, "The id must be a short string or a whole number", 400)
         request_id = message["id"]
         params = message.get("params", {})
-        if not isinstance(message["method"], str) or not isinstance(params, dict):
+        if not isinstance(message.get("method"), str) or not isinstance(params, dict):
             raise Wrong(INVALID_REQUEST, "The method must be a string and params an object", 400)
         return JSONResponse({"jsonrpc": "2.0", "id": request_id,
                              "result": await _answer(access, message["method"], params)})
