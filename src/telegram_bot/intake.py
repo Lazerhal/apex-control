@@ -94,7 +94,8 @@ def summary_text(item: dict) -> str:
     """Sent once the questions are over."""
     start = "No more questions" if item["intake"]["stopped"] else "That's all I need"
     spec = ("The build spec was drafted before the questions were over, so it may miss your later "
-            "answers.\n\n" if item["has_spec"] else "")
+            f"answers: /build {item['ref']} redo drafts it again with them.\n\n"
+            if item["has_spec"] else "")
     return (f"{start} about {_line(item['title'])} ({item['ref']}). It is saved.\n\n"
             + spec + fields_text(item["intake"], item["ref"]))
 

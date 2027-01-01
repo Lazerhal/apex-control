@@ -2222,10 +2222,15 @@ NO_REVIEW_YET = ("Oracle hasn't written a weekly review yet. The first one comes
 WEEKLY_MAX_DAYS = 31
 BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
                "/build <ref> — draft a build spec for an idea (you approve it first), or show its "
-               "spec once it's ready, e.g. /build 3fa2c1")
+               "spec once it's ready, e.g. /build 3fa2c1\n"
+               "/build <ref> approve <version> — the spec is good to build from\n"
+               "/build <ref> redo <what to change> — another draft with that changed; without a "
+               "change, a new one from the idea as it is now\n"
+               "/build <ref> v1 — an earlier version")
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
-SPEC_READY = "spec_ready"
+WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
+SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
 SCAFFOLD_LATER = ("Scaffolding a repo from the spec (L3, with a confirm code) comes with the idea "
                   "pipeline in Stage 6.")
 
@@ -2406,48 +2411,117 @@ def idea_list(ideas: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def spec_text(idea: dict, spec: dict) -> str:
+    """An idea's spec with where it stands and what Hunter can do with it."""
+    now, ref = spec["now"], spec["idea_ref"]
+    lines = [f"Build spec for {one_line(idea['title'])} ({ref}), version {now['number']}"
+             + (", in your words" if now["by"] == "hunter" else "")]
+    if now["comment"]:
+        lines.append(f"You asked for: {one_line(now['comment'])}")
+    lines += ["", now["text"].strip(), ""]
+    if spec["missing"]:
+        lines.append(f"Nothing under: {', '.join(spec['missing'])}. Fill that in on the Ideas page, "
+                     "or ask for another draft.")
+    if spec["state"] == "approved":
+        lines.append(f"You approved this version. {SCAFFOLD_LATER}")
+    elif not spec["missing"]:
+        lines.append(f"Good to build from? /build {ref} approve {now['number']}")
+    if req := spec["request"]:
+        lines.append(f"Another draft was asked for ({req['key']}): " + (
+            "it waits for the local model." if req["approved"]
+            else f"it waits for your OK, /approve {req['key']}"))
+    else:
+        lines.append(f"Something to change? /build {ref} redo <what>, or edit it on the Ideas page")
+    if spec["earlier"]:
+        lines.append("Earlier: " + ", ".join(f"/build {ref} v{one['number']}"
+                                             for one in spec["earlier"][:3]))
+    return "\n".join(lines)
+
+
+def filed_text(filed: dict, what: str, ref: str) -> str:
+    """What happens next with a spec request that was just filed."""
+    if filed["level"] == "L1":
+        return (f"{filed['key']} filed, but idea.to_spec is at L1 (suggest only) "
+                "after a failure or a correction, so APEX won't draft the spec. "
+                f"/promote idea.to_spec moves it back to L2; then ask once more:\n/build {ref}")
+    if filed["status"] == "approved":
+        return (f"{filed['key']} approved automatically ({filed['level']}): the local "
+                f"model works on it ({what}), and I tell you when it's ready.")
+    how = (f"/approve {filed['key']}, then /confirm {filed['key']} <code> within "
+           "60 seconds" if filed["level"] == "L3" else f"/approve {filed['key']}")
+    return (f"{filed['key']} filed ({filed['level']}): {what}.\nApprove it with {how}; "
+            "the local model on this PC then drafts it, and I tell you when it's ready.")
+
+
+async def spec_step(idea: dict, step: str, rest: str) -> str:
+    """/build <ref> approve, redo or v<number>: the answer for Hunter."""
+    path, ref = f"/api/ideas/{idea['id']}/spec", short_ref(idea["id"])
+    if re.fullmatch(r"v\d{1,6}", step) and not rest:
+        old = await api_json("GET", f"{path}/versions/{int(step[1:])}", "fetch that version")
+        return (f"Version {old['number']} of the spec for {one_line(idea['title'])} ({ref})\n\n"
+                f"{old['text'].strip()}\n\nThe Ideas page can bring it back.")
+    if step == "approve" and re.fullmatch(r"([vV]?\d{1,6})?", rest):
+        spec = await api_json("GET", path, "fetch the spec")
+        if spec["now"] is None:
+            raise ApiProblem(f"{one_line(idea['title'])} has no spec yet: /build {ref} asks for one.")
+        if not rest:
+            # Never a version he may not have seen
+            raise ApiProblem(f"Which version? The newest is {spec['now']['number']}, /build {ref} shows "
+                             f"it: /build {ref} approve {spec['now']['number']}")
+        number = int(rest.lstrip("vV"))
+        await api_json("POST", f"{path}/approve", "approve the spec", owner=True,
+                       check_first=f" /build {ref} shows whether it is approved.",
+                       json={"version": number})
+        return (f"Approved: version {number} of the spec for "
+                f"{one_line(idea['title'])}.\n{SCAFFOLD_LATER}")
+    if step == "redo":
+        if len(rest) > SPEC_COMMENT_MAX:
+            raise ApiProblem(f"That is {len(rest):,} characters: keep what to change to "
+                             f"{SPEC_COMMENT_MAX:,}, or edit the spec on the Ideas page.")
+        filed = await api_json("POST", f"{path}/redraft", "ask for another draft", owner=True,
+                               check_first=f" /build {ref} shows whether it was asked for already.",
+                               json={"comment": rest or None})
+        # The version is named: a newer one may have come in since he read it
+        reply = filed_text(filed, f"the spec for {one_line(idea['title'])} again, "
+                          + (f"version {filed['base']} with this changed: {one_line(rest)}" if rest
+                             else "from the idea as it is now"),
+                          f"{ref} redo" + (" <what to change>" if rest else ""))
+        if filed["reopened"]:
+            reply += (f"\nVersion {filed['base']} isn't approved any more. To keep it after all: "
+                      f"/build {ref} approve {filed['base']}")
+        return reply
+    raise ApiProblem(BUILD_USAGE)
+
+
 @owner_only
 async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The idea pipeline's first step: a build spec (idea.to_spec, L2), see src/idea_build.py."""
+    """The idea pipeline's first step: a build spec (idea.to_spec, L2) and Hunter's approval of it,
+    see src/idea_build.py and src/idea_spec.py."""
     message = update.effective_message
-    words = (message.text or "").split()
+    # What to change keeps its line breaks
+    words = (message.text or "").split(None, 3)
     try:
-        if len(words) > 2:
-            raise ApiProblem(BUILD_USAGE)
         ideas = await api_json("GET", "/api/ideas", "fetch the ideas")
         if len(words) == 1:
             reply = idea_list(ideas)
         else:
             idea = by_ref(ideas, words[1], "idea")
-            ref = short_ref(idea["id"])
-            if idea["status"] == SPEC_READY:
-                # The list leaves the spec out: it can be long
-                idea = await api_json("GET", f"/api/ideas/{idea['id']}", "fetch the idea")
-            if idea["status"] == SPEC_READY and idea.get("structured_description"):
-                reply = (f"Build spec for {one_line(idea['title'])} ({ref})\n\n"
-                         f"{idea['structured_description'].strip()}\n\n{SCAFFOLD_LATER}")
-            elif is_edit(update):
+            ref, spec = short_ref(idea["id"]), None
+            if idea["status"] in WITH_SPEC and len(words) == 2:
+                spec = await api_json("GET", f"/api/ideas/{idea['id']}/spec", "fetch the spec")
+            if spec and spec["now"]:
+                reply = spec_text(idea, spec)
+            elif is_edit(update) and not (len(words) == 3 and re.fullmatch(r"[vV]\d+", words[2])):
                 reply = NOT_ADDED_AGAIN
+            elif len(words) > 2:
+                reply = await spec_step(idea, words[2].lower(),
+                                        words[3].strip() if len(words) > 3 else "")
             else:
                 # Austin's own key, when set, files it as Hunter's own request
                 filed = await api_json("POST", f"/api/ideas/{idea['id']}/build",
                                        "ask for the spec",
                                        owner=bool(settings.apex_owner_bot_key))
-                if filed["level"] == "L1":
-                    reply = (f"{filed['key']} filed, but idea.to_spec is at L1 (suggest only) "
-                             "after a failure or a correction, so APEX won't draft the spec. "
-                             "/promote idea.to_spec moves it back to L2; then /build again.")
-                elif filed["status"] == "approved":
-                    reply = (f"{filed['key']} approved automatically ({filed['level']}): the local "
-                             f"model drafts the spec for {one_line(idea['title'])}, and I tell "
-                             "you when it's ready.")
-                else:
-                    how = (f"/approve {filed['key']}, then /confirm {filed['key']} <code> within "
-                           "60 seconds" if filed["level"] == "L3" else f"/approve {filed['key']}")
-                    reply = (f"{filed['key']} filed ({filed['level']}): draft a build spec for "
-                             f"{one_line(idea['title'])}.\nApprove it with {how}; "
-                             "the local model on this PC then drafts it, and I tell you when "
-                             "it's ready.")
+                reply = filed_text(filed, f"draft a build spec for {one_line(idea['title'])}", ref)
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):

@@ -18,11 +18,14 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
+import SpecSection from './spec-section';
 
 const STATUS_COLORS: Record<string, string> = {
   new: '#8B5CF6',
   promoted: '#10B981',
   rejected: '#6B7280',
+  spec_ready: '#F59E0B',
+  spec_approved: '#10B981',
 };
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
@@ -88,6 +91,8 @@ export default function IdeasPage() {
   const [description, setDescription] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // An open idea's spec loads by itself; this tells it that Refresh was pressed
+  const [refreshes, setRefreshes] = useState(0);
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
@@ -113,6 +118,11 @@ export default function IdeasPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // An open idea loads its spec, which changes its status: the list then shows the same
+  const showStatus = useCallback((id: string, status: string) => {
+    setIdeas(prev => prev.map(i => i.id === id && i.status !== status ? { ...i, status } : i));
+  }, []);
 
   const save = async () => {
     const form = { title, description };
@@ -142,7 +152,9 @@ export default function IdeasPage() {
     }
   };
 
-  const shown = sortIdeas(filterIdeas(ideas, { status, search }), sort);
+  // The open idea stays, also when a step in it gives it another status than the one picked below
+  const matching = filterIdeas(ideas, { status, search });
+  const shown = sortIdeas(ideas.filter(i => i.id === open || matching.includes(i)), sort);
   const counts = countIdeas(ideas);
   const titleLength = charCount(title.trim());
 
@@ -157,7 +169,7 @@ export default function IdeasPage() {
             Every idea logged from Telegram or here, newest first or by score
           </p>
         </div>
-        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button onClick={() => { setRefreshes(n => n + 1); load(); }} style={smallButton}>Refresh</button>
         <button
           onClick={() => { setAdding(a => !a); setFormError(null); }}
           // The form stays open while a save runs, so its result (or error) is never lost
@@ -216,15 +228,15 @@ export default function IdeasPage() {
       )}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip label="all" active={status === 'all'} onClick={() => setStatus('all')} />
-        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => setStatus(s)} />)}
+        <Chip label="all" active={status === 'all'} onClick={() => { setStatus('all'); setOpen(null); }} />
+        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => { setStatus(s); setOpen(null); }} />)}
       </div>
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="newest" active={sort === 'newest'} onClick={() => setSort('newest')} />
         <Chip label="highest score" active={sort === 'score'} onClick={() => setSort('score')} />
         <input
           value={search}
-          onChange={e => setSearch(e.target.value)}
+          onChange={e => { setSearch(e.target.value); setOpen(null); }}
           placeholder="Search ideas"
           aria-label="Search ideas"
           style={{ ...inputStyle, width: '220px', padding: '6px 12px', fontSize: '12px', borderRadius: '20px' }}
@@ -270,6 +282,7 @@ export default function IdeasPage() {
                         <span style={{ color: 'var(--text-muted)' }}>Recommendation: </span>{idea.recommendation}
                       </div>
                     )}
+                    <SpecSection ideaId={idea.id} refresh={refreshes} onStatus={showStatus} />
                   </div>
                 )}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>

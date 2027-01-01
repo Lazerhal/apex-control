@@ -15,15 +15,17 @@ from pathlib import Path
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import select
 
 from src.llm import ProviderError
 
 DASHBOARD = Path(__file__).parent.parent / "src" / "dashboard"
 KEPT = DASHBOARD / "page-answers.json"
 WRITE = os.environ.get("PAGE_ANSWERS") == "write"
-# What the pages read. {id} is the first project's
+# What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
-/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
+/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/spec
+/api/ideas/{id}/spec/versions/{id} /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
@@ -40,8 +42,15 @@ class NoModel:
         raise ProviderError("no model is asked for made-up answers")
 
 
-async def made_up(client, db) -> str:
-    """Two made-up projects with a little of everything. Returns the first one's id."""
+def url(path: str, ids: dict[str, str]) -> str:
+    """The path with the made-up ids in it. A spec's version is the first."""
+    return (path.replace("/ideas/{id}", f"/ideas/{ids['idea']}").replace("/versions/{id}", "/versions/1")
+            .replace("{id}", ids["project"]))
+
+
+async def made_up(client, db) -> dict[str, str]:
+    """Two made-up projects with a little of everything, and an idea with a spec. Returns the ids of the
+    first project and the idea."""
     async def post(path, **body):
         res = await client.post(path, json=body)
         assert res.status_code in (200, 201), (path, res.text)
@@ -57,7 +66,7 @@ async def made_up(client, db) -> str:
                                      (second, "Pick the first ten topics", "low")):
         await post(f"/api/projects/{project['id']}/tasks", title=title, priority=priority)
     await post(f"/api/projects/{first['id']}/notes", content="The supplier answers on Mondays.")
-    await post("/api/ideas", title="A made-up idea", raw_description="Something small that sells.")
+    idea = await post("/api/ideas", title="A made-up idea", raw_description="Something small that sells.")
     await post("/api/change-requests", project="EXS", text="Make the checkout button larger")
     await post("/api/approvals", type="newsletter.send", title="Send the made-up newsletter",
                description="To the ten people on the made-up list.", requested_by="made-up",
@@ -75,10 +84,16 @@ async def made_up(client, db) -> str:
     await post("/api/prompts", title="Name a made-up shop", kind="writing", project="EXS",
                prompt="Give me ten names for a shop that sells made-up things.",
                result="Example Goods, and nine more.", model="made-up-model", rating=4, tags=["names"])
+    from src import idea_spec
+    from src.db.models import Idea
     from src.db.session import AsyncSessionLocal
     from src.findings_ingest.sources import Draft
     from src.findings_ingest.store import save
     async with AsyncSessionLocal() as session:
+        row = (await session.execute(select(Idea))).scalar_one()
+        for said in ("A first, made-up answer.", "A better made-up answer."):
+            idea_spec.keep(row, "\n\n".join(f"## {name}\n{said}" for name in idea_spec.SECTIONS), idea_spec.MODEL)
+        await session.commit()
         await save(session, [Draft(
             source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
             title="A made-up error on the checkout page", rationale="It happened 12 times.",
@@ -90,16 +105,16 @@ async def made_up(client, db) -> str:
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
     await db.execute("update projects set owner = 'Example Owner'")
-    return first["id"]
+    return {"project": first["id"], "idea": idea["id"]}
 
 
 @pytest.fixture
 async def answers(client, db):
     if not WRITE:
         return json.loads(KEPT.read_text())
-    first, found = await made_up(client, db), {}
+    ids, found = await made_up(client, db), {}
     for path in READS:
-        res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
+        res = await client.get(url(path, ids), params=NEEDED.get(path))
         assert res.status_code == 200, (path, res.text)
         found[path] = res.json()
     # As on a PC where it runs: an error on the page would read as a broken page
@@ -129,15 +144,15 @@ def shape(answer):
 
 
 async def test_the_answers_are_what_the_api_would_give(app, answers, client, db):
-    old, first = [], None
+    old, ids = [], None
     for path, answer in answers["answers"].items():
         found = route(app, path)
         assert found is not None, f"the API has no GET {path} any more"
         if getattr(found, "response_model", None) is None:  # nothing says what it holds: ask it
             if WRITE:
                 continue  # just asked
-            first = first or await made_up(client, db)
-            res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
+            ids = ids or await made_up(client, db)
+            res = await client.get(url(path, ids), params=NEEDED.get(path))
             if shape(res.json()) != shape(answer):
                 old.append(f"{path}: has other names in it than the API gives")
             continue

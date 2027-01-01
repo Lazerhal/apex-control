@@ -577,6 +577,8 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return Understood(ASK, f"/gpu {level}")
     if name == "idea":
         return Understood(ASK, "/idea " + _idea_text(" ".join(args))) if args else None
+    if name == "build" and len(args) > 1 and args[1].lower().split()[:1] == ["approve"]:
+        return None  # a decision: only ever typed
     if name in ("scout", "build"):
         return Understood(ASK, command) if args else None
     # pause [reason], resume, shutdown, reboot, new

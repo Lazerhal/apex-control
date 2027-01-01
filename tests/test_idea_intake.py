@@ -783,7 +783,7 @@ async def test_a_summary_says_when_the_spec_came_first(asking, client, db):
     await db.execute("update ideas set status = 'spec_ready', structured_description = 'A spec'")
     await reply(asking, "stop", question)
     summary, = await asking.look()
-    assert late in summary
+    assert late in summary and f"/build {(await the_idea(client))['id'][:6]} redo" in summary
     await db.execute("update ideas set status = 'new', structured_description = null")
     await command(asking, f"/idea {(await the_idea(client))['id'][:6]} ask")
     question, = await asking.look()
@@ -807,6 +807,7 @@ async def test_a_spec_says_when_he_said_more_while_it_was_drafted(client, told):
         await idea_build.draft_specs(sessions(), Slow())
         assert told[-1].startswith("Spec ready")
         assert ("while it was drafted is not in it" in told[-1]) is more
+        assert (" redo drafts it again" in told[-1]) is more
 
 
 async def test_an_earlier_summary_says_nothing_about_the_next(client):

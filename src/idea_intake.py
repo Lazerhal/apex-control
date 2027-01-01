@@ -150,8 +150,8 @@ def view(state) -> dict | None:
 
 
 def answers_text(idea: Idea) -> str:
-    """What Hunter said when asked, for the spec the local model drafts (src/idea_build.py). Not
-    the guesses, and not what the idea's own text already says."""
+    """What Hunter said when asked, for the model that reads the idea once more. Not the guesses,
+    and not what the idea's own text already says. A spec gets it from idea_spec.answers()."""
     state = state_of(idea)
     if state is None:
         return ""
