@@ -240,7 +240,8 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
         table = TABLES[section]
         if table.prefix and row.get(table.key) and await store.has_id(section, row[table.key]):
             plan.problems.append(f"{_title(section)}: {row[table.key]} is used by a row that APEX "
-                                 "keeps out of the files. Leave the ID empty to get the next one")
+                                 "keeps out of the files, or was one's that is deleted. Leave the ID "
+                                 "empty to get the next one")
             continue
         taken.new_rows.append((section, row))
         if table.prefix and row.get(table.key):
@@ -268,8 +269,8 @@ async def plan_import(store: Store, files: dict[str, str], apex_id: str, project
 
 async def _project(session, key: str, lock: bool = False) -> Project | None:
     query = select(Project).where(Project.key == key.upper(), Project.deleted_at.is_(None))
-    # FOR UPDATE, not a sync's FOR KEY SHARE: key-share locks don't wait for each other, and a sync
-    # must not write the folder between the import's check and its commit
+    # A sync and a decision that is logged lock the row too (FOR NO KEY UPDATE) and wait for this one:
+    # neither may write between the import's check and its commit
     return await session.scalar(query.with_for_update() if lock else query)
 
 

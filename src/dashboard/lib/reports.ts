@@ -1,6 +1,6 @@
 // The Reports page's data and the pure helpers it uses (tested in tests/reports.test.mjs).
 // GET /api/reports works out the last day or week from what APEX already stores, plus each live
-// project's health. Oracle's written weekly review (Stage 5) adds its own words later.
+// project's health. GET /api/weekly/reviews gives the reviews Oracle writes every Monday.
 
 export type ReportProject = { id: string; apex_id: string; key: string | null; name: string };
 
@@ -193,6 +193,53 @@ export function ago(value: string | null, now: number = Date.now()): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} h ago`;
   return `${Math.floor(hours / 24)} d ago`;
+}
+
+// ── Oracle's weekly review (StoredReview in src/weekly_review.py) ──
+
+// A sentence of the model's has the facts it is from; one that code wrote has none
+export type ReviewSentence = { text: string; facts: string[] };
+
+export type WeeklyReview = {
+  id: string;
+  written_at: string;
+  since: string;
+  until: string;
+  headline: ReviewSentence;
+  points: ReviewSentence[]; // only ever the model's own
+  plan: ReviewSentence[];
+  numbers: { label: string; now: number; before: number | null; unit: 'count' | 'usd' }[];
+  parts: { title: string; state: 'done' | 'open' | 'info'; lines: string[]; total: number }[];
+  model: string | null; // null: plain facts, no model's words
+  note: string | null; // why there are no model's words
+  unread: string[];
+};
+
+// How many weeks the page offers
+export const REVIEWS_SHOWN = 12;
+
+// "Dec 28 – Jan 4", in the viewer's time zone (or timeZone)
+export function reviewSpan(review: Pick<WeeklyReview, 'since' | 'until'>, timeZone?: string): string {
+  const day = (value: string) =>
+    new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone });
+  return `${day(review.since)} – ${day(review.until)}`;
+}
+
+// 7, or more after a Monday without a review
+export function reviewDays(review: Pick<WeeklyReview, 'since' | 'until'>): number {
+  return Math.round((Date.parse(review.until) - Date.parse(review.since)) / 86_400_000);
+}
+
+export function numberText(value: number, unit: string): string {
+  return unit === 'usd' ? `$${value.toFixed(2)}` : String(value);
+}
+
+// Whose words the review is in, so nobody takes a model's sentence for a fact
+export function reviewSource(review: Pick<WeeklyReview, 'model' | 'note' | 'written_at'>, now?: number): string {
+  const written = `Written ${ago(review.written_at, now)}`;
+  return review.model
+    ? `${written} by the local model (${review.model}), which can be wrong: under each of its sentences is what it is from. A sentence with nothing under it is a plain fact.`
+    : `${written}, in plain facts only.${review.note ? ` ${review.note}.` : ''}`;
 }
 
 // Only http(s) links are followed from the page

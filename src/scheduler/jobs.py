@@ -74,6 +74,11 @@ async def context_packs() -> str | None:
     return None if await pack_all() else SKIPPED
 
 
+async def prompt_archive() -> None:
+    from src.scribe.prompt_archive import run_job
+    await run_job()
+
+
 async def night_batch() -> None:
     from src.night_batch import run_night_batch
     await run_night_batch()
@@ -82,6 +87,11 @@ async def night_batch() -> None:
 async def covert_batch() -> None:
     from src.night_batch import start_in_covert
     await start_in_covert()
+
+
+async def weekly_review() -> str | None:
+    from src.weekly_review import run_job
+    return await run_job()
 
 
 async def machine_readings() -> None:
@@ -119,8 +129,28 @@ async def findings_ingest() -> str | None:
     return await run_job()
 
 
+async def kill_scores() -> None:
+    from src.kill_score import run_job
+    await run_job()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
+    return await run_job()
+
+
+async def gpu_backlog() -> str | None:
+    from src.gpu_backlog.run import run_job
+    return await run_job()
+
+
+async def site_look() -> str | None:
+    from src.site_look import run_job
+    return await run_job()
+
+
+async def forge_look() -> str | None:
+    from src.forge_look import run_job
     return await run_job()
 
 
@@ -143,6 +173,16 @@ async def ledger_income() -> None:
 
 async def reuse_check() -> None:
     from src.reuse.check import run_job
+    await run_job()
+
+
+async def daily_findings() -> str | None:
+    from src.daily_findings import run_job
+    return await run_job()
+
+
+async def reuse_suggestions() -> None:
+    from src.reuse.suggest import run_job
     await run_job()
 
 
@@ -213,6 +253,13 @@ JOBS = (
         trigger=lambda tz: CronTrigger(hour=23, minute=55, timezone=tz),
         run=context_packs, timeout_seconds=45 * 60, module="scribe"),
     JobSpec(
+        id="prompt-archive", name="Prompt archive",
+        description="Archives each merged Forge request: what was asked, what the builder said it "
+                    "did (read from its PR), and which model it took. No model is asked.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # At most 15 gh calls (READ_LIMIT), 30 s each
+        run=prompt_archive, timeout_seconds=600, grace_seconds=30 * 60, module="scribe", quiet=True),
+    JobSpec(
         id="night-batch", name="Overnight batch",
         description="Local reviews of open PRs, summaries of what was merged and drafts of missing "
                     "documents, on the local model. Does nothing until NIGHT_BATCH_ENABLED is true.",
@@ -228,6 +275,15 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         # Only looks and starts: the batch itself runs as the night-batch job, in the background
         run=covert_batch, timeout_seconds=30, grace_seconds=60, quiet=True),
+    JobSpec(
+        id="weekly-review", name="Weekly review",
+        description="Oracle writes up the last seven days and a plan for the next, on the local "
+                    "model, for Telegram and the Reports page. Off when WEEKLY_REVIEW is false.",
+        # Monday, once the night's own GPU work is over and before the day's begins
+        trigger=lambda tz: CronTrigger(day_of_week="mon", hour=7, minute=15, timezone=tz),
+        # Two questions to the model, each at most 15 minutes behind other work on the GPU. A
+        # PC that was off on Monday still gets its review, up to a day and a half late
+        run=weekly_review, timeout_seconds=3600, grace_seconds=36 * 3600, module="oracle"),
     JobSpec(
         id="machine-readings", name="Machine readings",
         description="Reads the GPU, CPU, memory and disks, saves them, and starts and ends "
@@ -284,6 +340,26 @@ JOBS = (
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
     JobSpec(
+        id="daily-findings", name="Daily findings",
+        description="Looks once a day across everything APEX stores about each project, makes at most a "
+                    "few findings with their evidence, and ranks all open ones into the day's list. It "
+                    "only suggests. Off when DAILY_FINDINGS is false.",
+        # After the kill scores (6:20) and before the morning brief, which lists them
+        trigger=lambda tz: CronTrigger(hour=6, minute=30, timezone=tz),
+        # Only APEX's own tables are read; the local model is asked three times at most, each about 3
+        # minutes and as long a wait for the GPU
+        run=daily_findings, timeout_seconds=30 * 60, module="oracle", quiet=True),
+    JobSpec(
+        id="reuse-suggestions", name="Reuse suggestions",
+        description="Suggests what one project has that would help another, as findings on the Reuse "
+                    "page: at most five that wait for an answer. By plain rules; the local model only "
+                    "puts them in words. It only suggests: no project is changed.",
+        # Once a day, so that dismissing one doesn't bring the next within the hour
+        trigger=lambda tz: CronTrigger(hour=6, minute=40, timezone=tz),
+        # The rules take seconds. The model is asked for 10 minutes at most (wording.py), and an answer
+        # that was begun by then takes 4 more at most
+        run=reuse_suggestions, timeout_seconds=30 * 60, module="oracle", quiet=True),
+    JobSpec(
         id="ledger-income", name="Income",
         description="Reads income from Stripe and Gumroad (read only) for the Costs page and "
                     "/costs. Does nothing until LEDGER_STRIPE_KEYS or LEDGER_GUMROAD_TOKEN is set.",
@@ -326,6 +402,14 @@ JOBS = (
         run=findings_ingest, timeout_seconds=600, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
     JobSpec(
+        id="kill-scores", name="Kill scores",
+        description="Scores each project from its work, money, visitors and upkeep, and makes a "
+                    "finding for one that may be worth pausing, simplifying or retiring. It only "
+                    "suggests: no project is changed.",
+        # Early, so that it is there for the day. Only APEX's own tables are read
+        trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
+        run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
+    JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "
                     "search, with a local model on the GPU. Stops while the GPU is held (/gpu). "
@@ -336,6 +420,33 @@ JOBS = (
         # off keeps what it did
         run=semantic_index, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
         quiet=True),
+    JobSpec(
+        id="gpu-backlog", name="Nightly GPU backlog",
+        description="In the hours of GPU_BACKLOG_HOURS, while nothing else wants the GPU: brings the "
+                    "semantic search index up to date, and tests how well the models on this PC do "
+                    "APEX's kinds of work. Gives way to games, /gpu, /pause, the overnight batch "
+                    "and any other job. Asks Claude too only when GPU_BACKLOG_CLAUDE is true, "
+                    "within its limits. Off when GPU_BACKLOG is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=10, timezone=tz),
+        # A round starts nothing new after 8 minutes. One piece of work is at most 5 questions of 3
+        # minutes, or a full index
+        run=gpu_backlog, timeout_seconds=40 * 60, grace_seconds=10 * 60, module="ledger", quiet=True),
+    JobSpec(
+        id="site-look", name="Look at the live pages",
+        description="Takes a picture of each project's live page, has the vision model on this PC "
+                    "look at it, and makes a finding when it looks broken twice. Does nothing until "
+                    "LOOK_BROWSER is set; stops while the GPU is held (/gpu).",
+        # RUN_SECONDS in src/site_look.py, and the page it is at by then
+        trigger=lambda tz: CronTrigger(hour=5, minute=30, timezone=tz),
+        run=site_look, timeout_seconds=45 * 60, module="oracle"),
+    JobSpec(
+        id="forge-look", name="Look at Forge's pages",
+        description="Has the vision model on this PC read the pictures the Forge worker took of the "
+                    "pages a PR changes, and says on the PR what looks broken. Does nothing until "
+                    "FORGE_LOOK_BROWSER is set for the worker; waits while the GPU is held (/gpu).",
+        trigger=lambda tz: CronTrigger(minute="3-59/5", timezone=tz),
+        # MOST_PER_RUN requests in src/forge_look.py, of MOST_PAGES pictures each
+        run=forge_look, timeout_seconds=40 * 60, module="forge", quiet=True),
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "

@@ -7,16 +7,20 @@ each call's model, tokens, time and cost. It listens on `127.0.0.1:4000` only. D
 |---|---|---|
 | `local` | `qwen3:14b` in Ollama on this PC | anything, private work included |
 | `agent` | `gpt-oss:20b` in Ollama on this PC, with 64K context | Hermes (`../hermes`), private work included |
+| `vision` | `qwen3-vl:8b-instruct` in Ollama on this PC | pictures and receipts (`src/vision.py`), private work included |
 | `embed` | `qwen3-embedding:0.6b` in Ollama on this PC | vectors for APEX's semantic search (`src/semantic`), private work included |
 | `nemotron` | NVIDIA's hosted Nemotron (free tier, 30 calls a minute) | non-sensitive work only |
+| `claude` | `claude-sonnet-5-6` at Anthropic, **paid** | the nightly GPU backlog's sample jobs (`src/gpu_backlog`), once you set it up |
 
 The models are in `app/config.yaml`, and `MODELS` and `EMBEDDING_MODELS` in `src/llm.py` must match the
-ones APEX uses. There are no fallbacks between them: a question for `local` or `agent`, or a text for
-`embed`, must never end up at NVIDIA. Questions, texts and answers are not stored or logged.
+ones APEX uses (`agent` and `claude`: `src/gpu_backlog`). There are no fallbacks between them: a question
+for `local` or `agent`, a picture for `vision` or a text for `embed` must never end up at NVIDIA.
+Questions, pictures, texts and answers are not stored or logged.
 
-APEX uses its own key, which can only use `local`, `embed` and `nemotron` (chat, embeddings and the
-model list), with a budget of $5 a month. Hermes has one for `agent` alone. All four are free today.
-The master key is for setup only.
+APEX uses its own key, which can only use `local`, `vision`, `agent`, `embed` and `nemotron` (chat,
+embeddings and the model list), with a budget of $5 a month. Hermes has one for `agent` alone. All five
+are free today. `claude` has a key of its own too, with a budget of $2 for good. The master key is for
+setup only.
 
 ## Set up (once)
 
@@ -49,12 +53,58 @@ The master key is for setup only.
    cd ~/repos/apex-control/infra/litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
    ```
 
-   It says `apex: ready` and `hermes: ready`. Docker starts it again after a reboot.
+   It says `apex: ready`, `hermes: ready` and `claude: not set up` (see below). Docker starts it again
+   after a reboot.
 
 5. Give APEX its key: put the same `LITELLM_APEX_KEY=...` line in `~/repos/apex-control/.env` and
    restart the API (`sudo systemctl restart apex-api`).
 
 `LITELLM_SALT_KEY` must stay the same for as long as the database lives.
+
+## Claude, for the nightly GPU backlog (paid, optional)
+
+Until this is done there is no way from here to a paid model. What it is for, and its limits: the main
+README, Nightly GPU backlog.
+
+1. In the Claude Console (<https://platform.claude.com>), make a workspace "APEX backlog" with a spend
+   limit of a few dollars a month, and an API key in it. Save the key in Bitwarden.
+2. Make its LiteLLM key, and save that in Bitwarden too:
+
+   ```sh
+   echo "LITELLM_CLAUDE_KEY=sk-$(openssl rand -hex 32)"
+   ```
+
+3. Add both lines to `.env` in this folder (`ANTHROPIC_API_KEY=sk-ant-...` and
+   `LITELLM_CLAUDE_KEY=sk-...`):
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && nano .env
+   ```
+
+4. Start it with them and register the key. It says `claude: ready`.
+
+   ```sh
+   cd ~/repos/apex-control/infra/litellm && docker compose up -d --wait && docker compose exec litellm python /etc/litellm/keys.py
+   ```
+
+5. Add the same `LITELLM_CLAUDE_KEY=...` line and `GPU_BACKLOG_CLAUDE=true` to `~/repos/apex-control/.env`,
+   then:
+
+   ```sh
+   cd ~/repos/apex-control && nano .env && sudo systemctl restart apex-api
+   ```
+
+6. Ask it one question. It costs under a cent, and says so:
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m src.gpu_backlog check --claude
+   ```
+
+To stop: `GPU_BACKLOG_CLAUDE=false`, and restart the API. To go past $2 in all, raise both
+`GPU_BACKLOG_CLAUDE_TOTAL_USD` in APEX's `.env` and `max_budget` in `app/keys.py`, then run step 4 again.
+
+LiteLLM's prices for `claude` are written in `app/config.yaml`, since it takes a model it doesn't know for
+free and its budgets then don't hold. They must match `src/ledger/prices.py` (a test checks it).
 
 ## Check it
 

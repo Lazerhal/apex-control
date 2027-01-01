@@ -463,12 +463,13 @@ fields:
       id: {type: string, format: "D-{NNN}"}
       date: {type: date}
       title: {type: string}
-      context: {type: string, description: "Why was a decision needed?"}
+      context: {type: string, required: false, description: "Why was a decision needed?"}
       options_considered: {type: list[string], required: false}
       decision_made: {type: string}
       rationale: {type: string}
       made_by: {type: string, default: "Hunter Lazenby"}
       revisit_trigger: {type: string, required: false, description: "What would cause this decision to be reconsidered?"}
+      replaced_by: {type: string, format: "D-{NNN}", required: false, description: "The later decision that took its place. Empty while it stands"}
 ```
 
 ---

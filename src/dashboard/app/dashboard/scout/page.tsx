@@ -2,6 +2,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/findings';
+import { keepReportPath, promptError } from '@/lib/prompts';
 import {
   MAX_LIMIT,
   PAGE,
@@ -61,6 +62,32 @@ const field = {
   background: 'var(--bg-surface)', color: 'var(--text-primary)', fontSize: '13px',
 } as const;
 
+// Keeps an answer that was good in the prompt archive on the Reuse page
+function KeepAnswer({ id }: { id: string }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'kept'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const keep = async () => {
+    setState('busy');
+    setError(null);
+    try {
+      await apiFetch(keepReportPath(id), { method: 'POST' });
+      setState('kept');
+    } catch (e) {
+      console.error(e);
+      setError(e instanceof ApiError ? promptError('keep it', e.status, e.detail, 'That report is gone.') : promptError('keep it', null, null));
+      setState('idle');
+    }
+  };
+  return (
+    <div style={{ marginTop: '10px', display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+      <button style={smallButton} disabled={state !== 'idle'} onClick={keep}>
+        {state === 'kept' ? 'Kept on the Reuse page' : 'Keep as one that worked'}
+      </button>
+      {error && <span role="alert" style={{ fontSize: '12px', color: '#EF4444' }}>{error}</span>}
+    </div>
+  );
+}
+
 function Answer({ detail }: { detail: ScoutReportDetail }) {
   return (
     <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)' }}>
@@ -88,6 +115,8 @@ function Answer({ detail }: { detail: ScoutReportDetail }) {
         {detail.model} · asked by {detail.requested_by}
         {detail.fallback_reason ? ` · fell back: ${detail.fallback_reason}` : ''}
       </div>
+      {/* A private question is never archived */}
+      {!detail.sensitive && <KeepAnswer id={detail.id} />}
     </div>
   );
 }

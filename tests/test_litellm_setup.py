@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 import re
 import tempfile
 import threading
@@ -10,6 +11,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from src.ledger import prices
 
 FOLDER = Path(__file__).resolve().parent.parent / "infra" / "litellm"
 COMPOSE = yaml.safe_load((FOLDER / "docker-compose.yml").read_text())
@@ -48,6 +51,7 @@ def test_unused_parts_are_off():
         assert environment[name] == "True"
     assert environment["STORE_MODEL_IN_DB"] == "False"
     general = CONFIG["general_settings"]
+    assert general["cancel_on_disconnect"] is True  # an answer nobody waits for leaves the GPU
     assert general["disable_env_credential_login"] is True
     assert general["store_model_in_db"] is general["store_prompts_in_spend_logs"] is False
     assert CONFIG["litellm_settings"]["turn_off_message_logging"] is True
@@ -65,8 +69,8 @@ def test_private_questions_cannot_leave():
     """A question for the local model must not end up at another one."""
     models = [model["model_name"] for model in CONFIG["model_list"]]
     # Two entries with one name would share its calls
-    assert models == ["local", "agent", "embed", "nemotron"]
-    for model in CONFIG["model_list"][:3]:
+    assert models == ["local", "vision", "agent", "embed", "nemotron", "claude"]
+    for model in CONFIG["model_list"][:4]:
         assert model["litellm_params"]["api_base"] == "http://ollama.internal:11434"
     assert "fallbacks" not in json.dumps(CONFIG)
     assert CONFIG["router_settings"]["num_retries"] == 0
@@ -143,7 +147,8 @@ def test_key_is_made_once_with_limits(litellm, capsys):
     assert litellm.keys.main() == 0
     path, authorization, body = litellm.calls[-1]
     assert (path, authorization) == ("/key/generate", "Bearer sk-master")
-    assert body == {"key": "sk-apex", "key_alias": "apex", "models": ["local", "embed", "nemotron"],
+    assert body == {"key": "sk-apex", "key_alias": "apex",
+                    "models": ["local", "vision", "agent", "embed", "nemotron"],
                     "allowed_routes": ["/v1/chat/completions", "/v1/embeddings", "/v1/models"],
                     "max_budget": 5, "budget_duration": "30d"}
 
@@ -157,14 +162,56 @@ def test_key_is_made_once_with_limits(litellm, capsys):
 def test_hermes_gets_only_the_model_on_this_pc(litellm, monkeypatch, capsys):
     monkeypatch.setenv("LITELLM_HERMES_KEY", "sk-hermes")
     litellm.keys.KEYS = litellm.all_keys
-    litellm.answers = {"/key/update": 200}
+    litellm.answers = {"/key/update": 200, "/key/delete": 404}
     assert litellm.keys.main() == 0
     assert litellm.calls[1][2] == {
         "key": "sk-hermes", "key_alias": "hermes", "models": ["agent"],
         "allowed_routes": ["/v1/chat/completions", "/v1/models"],
         "max_budget": 1, "budget_duration": "30d"}
-    assert len(litellm.calls) == 2
-    assert capsys.readouterr().out == "apex: ready\nhermes: ready\n"
+    # A key it had before is taken away
+    assert [c[::2] for c in litellm.calls[2:]] == [("/key/delete", {"key_aliases": ["claude"]})]
+    assert capsys.readouterr().out == "apex: ready\nhermes: ready\nclaude: not set up\n"
+    litellm.answers["/key/delete"] = 500
+    assert litellm.keys.main() == 1
+    assert "the old key could not be removed (500)" in capsys.readouterr().out
+
+
+def test_the_paid_model_has_a_key_and_a_lasting_budget_of_its_own(litellm, monkeypatch, capsys):
+    monkeypatch.setenv("LITELLM_HERMES_KEY", "sk-hermes")
+    monkeypatch.setenv("LITELLM_CLAUDE_KEY", "sk-claude")
+    litellm.keys.KEYS = litellm.all_keys
+    litellm.answers = {"/key/update": 200}
+    assert litellm.keys.main() == 0
+    # No budget_duration: it never starts again from 0
+    assert litellm.calls[2][2] == {
+        "key": "sk-claude", "key_alias": "claude", "models": ["claude"],
+        "allowed_routes": ["/v1/chat/completions"], "max_budget": 2}
+    assert capsys.readouterr().out == "apex: ready\nhermes: ready\nclaude: ready\n"
+    # No other key opens it
+    assert [key["key_alias"] for key in litellm.all_keys if "claude" in key["models"]] == ["claude"]
+
+
+@pytest.mark.parametrize("other", ["LITELLM_APEX_KEY", "LITELLM_MASTER_KEY"])
+def test_a_key_used_twice_keeps_its_first_limits(litellm, monkeypatch, capsys, other):
+    monkeypatch.setenv("LITELLM_HERMES_KEY", "sk-hermes")
+    monkeypatch.setenv("LITELLM_CLAUDE_KEY", os.environ[other])
+    litellm.keys.KEYS = litellm.all_keys
+    litellm.answers = {"/key/update": 200}
+    assert litellm.keys.main() == 1
+    assert [call[2]["key_alias"] for call in litellm.calls] == ["apex", "hermes"]
+    assert "claude: the same key as another one" in capsys.readouterr().out
+
+
+def test_claude_is_optional_and_its_price_is_stated():
+    environment = COMPOSE["services"]["litellm"]["environment"]
+    for name in ("LITELLM_CLAUDE_KEY", "ANTHROPIC_API_KEY"):
+        assert environment[name] == "${" + name + ":-}"  # LiteLLM starts without it
+    (claude,) = [m for m in CONFIG["model_list"] if m["model_name"] == "claude"]
+    # LiteLLM takes a model it doesn't know for free, and then no budget holds
+    for where in ("litellm_params", "model_info"):
+        price = prices.price_of(claude["litellm_params"]["model"])
+        assert claude[where]["input_cost_per_token"] * 1_000_000 == pytest.approx(price.input)
+        assert claude[where]["output_cost_per_token"] * 1_000_000 == pytest.approx(price.output)
 
 
 def test_replaced_key_removes_the_old_one(litellm):
