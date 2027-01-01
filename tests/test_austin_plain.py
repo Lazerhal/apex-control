@@ -145,7 +145,9 @@ def test_everything_else_is_for_hermes(text):
 def test_only_commands_the_bot_has_are_used():
     assert understood("send me the brief", COMMANDS - {"brief"}) is None
     assert understood("weekly review") is None
-    assert understood("weekly review", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
+    assert understood("weekly summary", COMMANDS | {"weekly"}) == Understood(RUN, "/weekly")
+    for said in ("weekly review", "show me my weekly review", "send me the weekly review"):
+        assert understood(said, COMMANDS | {"weekly"}) == Understood(RUN, "/weekly review"), said
 
 
 def test_a_project_named_like_a_rule_word_keeps_the_rules():
@@ -183,6 +185,8 @@ def test_other_names_for_a_project():
     ("jot this down for APX: check the spindle", True),
     ("remind me about the coolant", True),
     ("the GGD sitemap looks odd", True),  # names a project
+    ("book a shared purchase of $19 at Example Hardware", True),
+    ("I bought a drill for $19 at Example Hardware", True),
     ("what is 2+2", False),
     ("tell me a joke", False),
     ("x" * 700, False),
@@ -213,7 +217,7 @@ def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
 
 
 @pytest.mark.parametrize("command", [
-    "/task XYZ Fix it", "/forge lite APX x", "/forge cancel APX-1", "/forge APX",
+    "/task XYZ Fix it", "/forge lite APX x", "/forge grok APX x", "/forge grok", "/forge cancel APX-1", "/forge APX",
     "/forge hide APX-1", "/forge unhide APX-1",
     "/mode turbo", "/gpu melt", "/today now", "/project", "/project XYZ", "/summary APX GGD",
     "/unknown thing", "/weekly", "task APX x", "", "/resume now", "/new please", "/idea",
@@ -222,6 +226,14 @@ def test_the_models_answer_is_checked_by_the_same_rules(command, expected):
 ])
 def test_a_model_answer_that_is_not_one_good_command_is_dropped(command):
     assert plain.check_command(command, KEYS, COMMANDS) is None
+
+
+def test_the_model_may_ask_for_the_weekly_review():
+    def checked(command):
+        return plain.check_command(command, KEYS, COMMANDS | {"weekly"})
+    assert checked("/weekly review") == checked("/weekly Review") == Understood(RUN, "/weekly review")
+    assert checked("/weekly") == Understood(RUN, "/weekly")
+    assert checked("/weekly 14") is None and checked("/weekly review now") is None
 
 
 # ── In Austin ─────────────────────────────────────────────────────
@@ -276,8 +288,8 @@ async def austin(monkeypatch, app, client):
     from src.api.routers.hermes import get_hermes
     from src.telegram_bot import bot
     real = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(**kw) if kw else real(
-        transport=httpx.ASGITransport(app=app)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(**kw) if set(kw) - {"trust_env"}
+                        else real(transport=httpx.ASGITransport(app=app)))
     monkeypatch.setattr(bot, "OWNER_ID", 1)
     monkeypatch.setattr(bot, "pending", None)
     monkeypatch.setattr(bot, "last_command_id", None)

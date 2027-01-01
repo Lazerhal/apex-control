@@ -1,8 +1,8 @@
 'use client';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import SuggestionsSection from './suggestions-section';
 import { ApiError, apiFetch } from '@/lib/api';
-import { SEVERITY_COLORS, ago } from '@/lib/findings';
+import { ago } from '@/lib/findings';
 import {
   type AssetForm,
   QUALITY_LABELS,
@@ -21,6 +21,7 @@ import {
   projectOptions,
   saveError,
 } from '@/lib/reuse';
+import PromptSection from './prompt-section';
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
@@ -117,7 +118,6 @@ function AssetEditor({ initial, saving, error, onSave, onCancel }: {
 }
 
 export default function ReusePage() {
-  const router = useRouter();
   const [data, setData] = useState<ReuseData>({ assets: [], checks: [], suggestions: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -242,25 +242,7 @@ export default function ReusePage() {
         <AssetEditor initial={emptyForm()} saving={saving} error={formError} onSave={save} onCancel={() => setEditing(null)} />
       )}
 
-      {data.suggestions.length > 0 && (
-        <div style={{ marginBottom: '24px' }}>
-          <h2 style={{ fontSize: '14px', fontWeight: '600', margin: '0 0 10px' }}>Oracle&apos;s suggestions</h2>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {data.suggestions.map(s => (
-              <div key={s.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '10px 16px', borderLeft: `3px solid ${SEVERITY_COLORS[s.severity] || '#6B7280'}` }}>
-                <div style={{ fontSize: '13px', fontWeight: '500', marginBottom: '3px' }}>{s.title}</div>
-                <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px', overflowWrap: 'anywhere' }}>{s.suggested_action || s.rationale}</div>
-                <div style={{ display: 'flex', gap: '10px', fontSize: '12px', color: 'var(--text-muted)' }}>
-                  <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>{s.project.key || s.project.apex_id}</span>
-                  <span>{s.severity}</span>
-                  <span>{ago(s.generated_at ?? s.created_at)}</span>
-                  <button onClick={() => router.push('/dashboard/findings')} style={{ background: 'none', border: 'none', padding: 0, color: 'var(--accent)', fontSize: '12px', cursor: 'pointer' }}>Mark on Findings</button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <SuggestionsSection suggestions={data.suggestions} reload={load} />
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="any type" active={type === 'all'} onClick={() => setType('all')} />
@@ -357,6 +339,8 @@ export default function ReusePage() {
           })}
         </div>
       )}
+
+      <PromptSection />
     </div>
   );
 }

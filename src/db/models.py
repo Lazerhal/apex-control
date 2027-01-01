@@ -17,10 +17,14 @@ from src.ledger.rules import KINDS as INCOME_KINDS, SOURCES as INCOME_SOURCES
 from src.ledger.rules import CLAUDE_ORIGINS, CLAUDE_TOKEN_KINDS
 from src.ledger.rules import (
     BILLING as LEDGER_BILLING, CRITICALITY as LEDGER_CRITICALITY,
-    DEPENDENCY_STATUSES as LEDGER_DEPENDENCY_STATUSES, VENDOR_CATEGORIES as LEDGER_CATEGORIES,
+    DEPENDENCY_STATUSES as LEDGER_DEPENDENCY_STATUSES,
+    PURCHASE_SOURCES as LEDGER_PURCHASE_SOURCES, VENDOR_CATEGORIES as LEDGER_CATEGORIES,
     VENDOR_SOURCES as LEDGER_SOURCES, VENDOR_STATUSES as LEDGER_STATUSES)
 from src.machine.power_rules import EVENT_KINDS as POWER_EVENT_KINDS, EVENT_SOURCES as POWER_EVENT_SOURCES, STAGES as POWER_STAGES, UPS_SOURCES
 from src.machine.sensors import SOURCES as MACHINE_SOURCES
+from src.scribe.prompt_rules import (
+    KINDS as PROMPT_KINDS, MAX_LINK as PROMPT_MAX_LINK, MAX_MODEL as PROMPT_MAX_MODEL,
+    MAX_PROVIDER as PROMPT_MAX_PROVIDER, MAX_TITLE as PROMPT_MAX_TITLE, SOURCES as PROMPT_SOURCES)
 
 
 # ── Enums ─────────────────────────────────────────────────────────
@@ -200,12 +204,14 @@ class Decision(Base):
     apex_decision_id = Column(String(10))
     date = Column(Date, nullable=False, server_default=func.current_date())
     title = Column(String(200), nullable=False)
-    context = Column(Text, nullable=False)
+    context = Column(Text)
     options_considered = Column(ARRAY(Text))
     decision_made = Column(Text, nullable=False)
     rationale = Column(Text, nullable=False)
     made_by = Column(String(100), default="Hunter Lazenby")
     revisit_trigger = Column(Text)
+    # The apex_decision_id of the project's later decision that took its place. NULL: it stands
+    replaced_by = Column(String(10))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     project = relationship("Project", back_populates="decisions")
@@ -955,6 +961,33 @@ class LedgerDependency(Base):
     )
 
 
+class LedgerPurchase(Base):
+    """One thing bought once (src/ledger/purchases.py), as Hunter booked it. A record only: it is in
+    no monthly figure, and nothing here pays."""
+    __tablename__ = "ledger_purchases"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # None: shared, or a project that was removed for good
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    bought_on = Column(Date, nullable=False)
+    shop = Column(String(100), nullable=False)
+    amount_usd = Column(Numeric(10, 2), nullable=False)  # what was paid, tax included
+    tax_usd = Column(Numeric(10, 2))  # the tax in it, when known
+    note = Column(String(500))
+    source = Column(String(10), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("amount_usd > 0", name="ck_ledger_purchases_amount"),
+        CheckConstraint("tax_usd IS NULL OR (tax_usd >= 0 AND tax_usd <= amount_usd)",
+                        name="ck_ledger_purchases_tax"),
+        CheckConstraint(f"source IN {sql_list(LEDGER_PURCHASE_SOURCES)}",
+                        name="ck_ledger_purchases_source"),
+        Index("idx_ledger_purchases_bought_on", "bought_on"),
+        Index("idx_ledger_purchases_project", "project_id"),
+    )
+
+
 class ReusableAsset(Base):
     __tablename__ = "reusable_assets"
 
@@ -970,6 +1003,60 @@ class ReusableAsset(Base):
     last_validated = Column(Date)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class PromptArchive(Base):
+    """A prompt that worked, what it gave, and which model did it (src/scribe/prompt_archive.py).
+    Its texts are stored with anything shaped like a key or token taken out."""
+    __tablename__ = "prompt_archive"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    source = Column(String(10), nullable=False)
+    source_id = Column(UUID(as_uuid=True))  # the change request or Scout report it was made from
+    source_ref = Column(String(20))  # as people name it, e.g. GGD-14
+    kind = Column(String(10), nullable=False)
+    title = Column(String(PROMPT_MAX_TITLE), nullable=False)
+    prompt = Column(Text, nullable=False)
+    result = Column(Text)
+    link = Column(String(PROMPT_MAX_LINK))  # where the result is, such as the PR
+    # The routing: which model, how it was reached and what it took. Null: not known
+    model = Column(String(PROMPT_MAX_MODEL))
+    provider = Column(String(PROMPT_MAX_PROVIDER))
+    routing_class = Column(String(10))  # as in model_runs; "plan" is a subscription
+    fallback_reason = Column(Text)
+    tries = Column(Integer)  # builds it took, for a Forge request
+    pr_commits = Column(Integer)  # 1: merged as it was built
+    input_tokens = Column(Integer)
+    output_tokens = Column(Integer)
+    cost_usd = Column(Numeric(10, 6))
+    duration_ms = Column(BigInteger)
+    # Hunter's own
+    rating = Column(Integer)
+    note = Column(Text)
+    tags = Column(ARRAY(Text), nullable=False, default=list, server_default=text("'{}'::text[]"))
+    used_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_used_at = Column(DateTime(timezone=True))
+    redacted = Column(Boolean, nullable=False, default=False, server_default="false")
+    # A Forge entry whose PR is still to be read for what the builder said it did
+    result_pending = Column(Boolean, nullable=False, default=False, server_default="false")
+    checked_at = Column(DateTime(timezone=True))  # when that was last tried
+    # Hunter wrote or emptied the result: the PR's text never takes its place
+    result_edited = Column(Boolean, nullable=False, default=False, server_default="false")
+    worked_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+    # Hunter deleted this automatic entry: its texts are gone, and the row only keeps the job from
+    # adding it again
+    dropped_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("source", "source_id", name="uq_prompt_archive_source"),
+        CheckConstraint(f"source IN {sql_list(PROMPT_SOURCES)}", name="ck_prompt_archive_source"),
+        CheckConstraint(f"kind IN {sql_list(PROMPT_KINDS)}", name="ck_prompt_archive_kind"),
+        CheckConstraint("rating BETWEEN 1 AND 5", name="ck_prompt_archive_rating"),
+        Index("idx_prompt_archive_worked", "worked_at"),
+    )
 
 
 class SemanticChunk(Base):

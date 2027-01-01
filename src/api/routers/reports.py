@@ -2,8 +2,8 @@
 
 Everything here is worked out on request from what APEX already stores: tasks, Forge change
 requests, approvals, events, model calls, Ledger income, findings, machine alerts and the GitHub
-ingestor's last read. Nothing is written. Oracle's written weekly review (Stage 5) will add its
-own words on top; until then this is the review's data.
+ingestor's last read. Nothing is written. Oracle's written weekly review (src/weekly_review.py) is
+made from the week's report.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -60,6 +60,13 @@ def _blocked_task():
 
 def _open_finding():
     return Recommendation.status.is_(None) | Recommendation.status.not_in(FINDING_CLOSED_STATUSES)
+
+
+def next_up_query():
+    """The critical and high tasks that nothing blocks, each with its project."""
+    return (select(Task, Project).join(Project, Task.project_id == Project.id)
+            .where(Project.deleted_at.is_(None), not_parked(), _open_task(), ~_blocked_task(),
+                   Task.priority.in_(("critical", "high"))))
 
 
 def _rank(column, order):
@@ -176,7 +183,12 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
     Shipped, money, activity and intake cover the period. Stuck and next up are how things
     stand now. Lists are capped at LIST_LIMIT; the *_count fields count them whole."""
     until = datetime.now(timezone.utc)
-    since = until - PERIODS[period]
+    return await report_of(db, period, until - PERIODS[period], until)
+
+
+async def report_of(db: AsyncSession, period: str, since: datetime, until: datetime) -> ReportResponse:
+    """The report from since up to until, which is now. The first query of its transaction. Oracle's
+    weekly review asks for a little more than a week when the one before it was written late."""
     in_period = lambda column: and_(column >= since, column <= until)  # noqa: E731
     # Every query below reads one snapshot, so each list agrees with its count
     await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
@@ -275,9 +287,7 @@ async def get_report(period: str = Query("day", pattern="^(day|week)$"),
 
     # Next up: the most urgent open tasks that are not blocked
     next_up = [_task(t, p) for t, p in (await db.execute(
-        select(Task, Project).join(Project, Task.project_id == Project.id)
-        .where(live, _open_task(), ~_blocked_task(), Task.priority.in_(("critical", "high")))
-        .order_by(_rank(Task.priority, PRIORITY_ORDER), Task.created_at, Task.id)
+        next_up_query().order_by(_rank(Task.priority, PRIORITY_ORDER), Task.created_at, Task.id)
         .limit(NEXT_UP_LIMIT))).all()]
 
     # Money: model calls and Ledger income in the period

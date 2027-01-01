@@ -47,3 +47,13 @@ async def test_deleted_projects_leave_task_and_recommendation_counts(client, pro
     body = (await client.get("/api/dashboard/summary")).json()
     assert body["tasks"] == {"open": 1, "critical": 1}
     assert body["recommendations"] == {"new": 1}
+
+
+async def test_null_status_recommendations_count_as_new(client, project, db):
+    for title, status in (("named", "new"), ("unset", None), ("accepted", "accepted")):
+        await db.execute("""
+            insert into recommendations (id, project_id, type, severity, title, rationale, status)
+            values (gen_random_uuid(), $1::text::uuid, 'x', 'low', $2, 'r', $3)""",
+                         project["id"], title, status)
+    body = (await client.get("/api/dashboard/summary")).json()
+    assert body["recommendations"] == {"new": 2}
