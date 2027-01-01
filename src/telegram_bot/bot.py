@@ -1980,6 +1980,7 @@ BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
+SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
 SCAFFOLD_LATER = ("Scaffolding a repo from the spec (L3, with a confirm code) comes with the idea "
                   "pipeline in Stage 6.")
 
@@ -2223,14 +2224,21 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
         return (f"Approved: version {number} of the spec for "
                 f"{one_line(idea['title'])}.\n{SCAFFOLD_LATER}")
     if step == "redo":
+        if len(rest) > SPEC_COMMENT_MAX:
+            raise ApiProblem(f"That is {len(rest):,} characters: keep what to change to "
+                             f"{SPEC_COMMENT_MAX:,}, or edit the spec on the Ideas page.")
         filed = await api_json("POST", f"{path}/redraft", "ask for another draft", owner=True,
                                check_first=f" /build {ref} shows whether it was asked for already.",
                                json={"comment": rest or None})
         # The version is named: a newer one may have come in since he read it
-        return filed_text(filed, f"the spec for {one_line(idea['title'])} again, "
+        reply = filed_text(filed, f"the spec for {one_line(idea['title'])} again, "
                           + (f"version {filed['base']} with this changed: {one_line(rest)}" if rest
                              else "from the idea as it is now"),
                           f"{ref} redo" + (" <what to change>" if rest else ""))
+        if filed["reopened"]:
+            reply += (f"\nVersion {filed['base']} isn't approved any more. To keep it after all: "
+                      f"/build {ref} approve {filed['base']}")
+        return reply
     raise ApiProblem(BUILD_USAGE)
 
 
@@ -2252,7 +2260,7 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 spec = await api_json("GET", f"/api/ideas/{idea['id']}/spec", "fetch the spec")
             if spec and spec["now"]:
                 reply = spec_text(idea, spec)
-            elif is_edit(update):
+            elif is_edit(update) and not (len(words) == 3 and re.fullmatch(r"[vV]\d+", words[2])):
                 reply = NOT_ADDED_AGAIN
             elif len(words) > 2:
                 reply = await spec_step(idea, words[2].lower(),

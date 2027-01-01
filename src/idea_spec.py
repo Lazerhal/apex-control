@@ -113,7 +113,9 @@ def sections(text: str) -> dict[str, str]:
 def unwrapped(text: str) -> str:
     """The spec on its own when a model put all of it in a code block, with or without a sentence
     around it. A code block within a spec is left alone."""
-    lines = text.splitlines()
+    lines = text.strip().splitlines()
+    if len(lines) > 2 and (lines[0].strip(), lines[-1].strip()) == ("<<<", ">>>"):
+        return "\n".join(lines[1:-1]).strip()  # the marks that prompt() puts around a spec
     for first, line in enumerate(lines):
         if _heading(line) is not None:
             break  # the spec has begun, and not in a block

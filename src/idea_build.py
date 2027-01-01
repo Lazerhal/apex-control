@@ -125,8 +125,10 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
                                 f"({len(now.text):,} characters, it can do {MAX_REDRAFT_CHARS:,}). "
                                 "Change it on the Ideas page")
     # At L1 it is only a suggestion: APEX drafts nothing, so what he approved stands, and so does a
-    # request from before that can still be drafted
-    drafts = (await approvals.type_level(db, KIND)).level != "L1"
+    # request from before that can still be drafted. Held, in create()'s order, so that the level can't
+    # drop between here and the filing
+    await approvals.control_state(db, share=True)
+    drafts = (await approvals.type_level(db, KIND, share=True)).level != "L1"
     if drafts:
         idea_spec.reopen(idea)
     what = (f"with this change:\n\n{comment}\n\nThe rest stays as it is." if comment
@@ -146,11 +148,12 @@ async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
     # One that the job is just now ending is left to it: it holds the request and waits for the idea
     asked = (await db.execute(
         select(ApprovalRequest)
-        .where(ApprovalRequest.type == KIND, ApprovalRequest.level != "L1",
+        .where(ApprovalRequest.type == KIND,
                ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id),
                ApprovalRequest.proposed_action["base"].astext.is_not(None),
                ApprovalRequest.status.in_(tuple(rules.OPEN))
-               | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
+               | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
+                  & (ApprovalRequest.level != "L1")))  # an approved L1 is only marked as seen
         .with_for_update(skip_locked=True))).scalars().all()
     for req in asked:
         req.response_note = req.response_note or "Not needed any more: the spec was changed or approved since"

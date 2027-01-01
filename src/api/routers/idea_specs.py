@@ -125,10 +125,12 @@ async def redraft_spec(idea_id: uuid.UUID, data: SpecRedraft, who: str = Depends
     """Asks for another draft (idea.to_spec, at its level): with a comment the spec there is with that
     changed, without one a new one from the idea as it is now."""
     idea = await _idea(db, idea_id, lock=True)
+    was_approved = idea_spec.approval(idea) is not None
     try:
         req = await idea_build.request_redraft(db, idea, data.comment, requested_by="hunter",
                                                base=data.base)
     except (idea_build.BuildRefused, approvals.Refused) as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return SpecRedraftFiled(key=approval_rules.key(req.number), level=req.level, status=req.status,
-                            idea_ref=idea_build.ref(idea_id), base=req.proposed_action["base"])
+                            idea_ref=idea_build.ref(idea_id), base=req.proposed_action["base"],
+                            reopened=was_approved and idea_spec.approval(idea) is None)

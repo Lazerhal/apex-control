@@ -45,6 +45,7 @@ class SpecRedraft(RequestModel):
 
 class SpecRedraftFiled(IdeaBuildFiled):
     base: int  # the version that is changed, or that the new one comes after
+    reopened: bool  # it was approved, and waits for Hunter's approval again
 
 
 class SpecVersion(BaseModel):

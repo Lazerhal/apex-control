@@ -103,6 +103,7 @@ INNER = SPEC.replace("- One page", "```sh\nmake\n```\n- One page")
     (f"Here is the spec:\n\n```markdown\n{SPEC}\n```\n\nTell me what to change.", SPEC),
     (f"```\n{INNER}\n```", INNER), (f"Sure!\n~~~md\n{INNER}\n~~~", INNER),
     # Blocks within a spec are part of it, whatever stands between them
+    (f"<<<\n{SPEC}\n>>>", SPEC),
     (INNER.replace("It is hard.", "```\na\n```").replace("1. Ask the shop", "```\nb\n```"), None),
     ("```\nnot a spec\n```", None), (f"```\nan example\n```\n{SPEC}", None), (SPEC, None)])
 def test_a_spec_in_a_code_block_comes_out_of_it(answer, kept):
@@ -291,7 +292,8 @@ async def test_another_draft_changes_what_he_asks_and_waits_for_him(client, idea
     filed = await client.post(path(idea, "/redraft"), json={"comment": " Only quotes, no invoices "})
     assert (filed.status_code, filed.json()["level"], filed.json()["status"]) == (201, "L2", "pending")
     view = (await client.get(path(idea))).json()
-    # Asking for something else takes the approval back at once
+    # Asking for something else takes the approval back at once, and says so
+    assert (filed.json()["reopened"], filed.json()["base"]) == (True, 1)
     assert view["state"] == "ready" and await approved_spec(idea) is None
     assert view["request"] == {"key": filed.json()["key"], "level": "L2", "approved": False,
                                "comment": "Only quotes, no invoices"}
@@ -409,8 +411,11 @@ async def test_an_ask_at_l1_takes_nothing_back(client, idea, spec, db):
     await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.to_spec', 'L1', 0) "
                      "on conflict (type) do update set level = 'L1'")
     res = await client.post(path(idea, "/redraft"), json={"comment": "smaller"})
-    assert (res.status_code, res.json()["level"]) == (201, "L1")
+    assert (res.status_code, res.json()["level"], res.json()["reopened"]) == (201, "L1", False)
     assert await approved_spec(idea) == (1, SPEC)
+    # It ends with his own change like any other
+    await client.put(path(idea), json={"text": SMALLER, "base": 1})
+    assert await db.fetchval("select status from approval_requests order by number desc limit 1") == "cancelled"
 
 
 async def test_at_l1_a_request_that_can_still_be_drafted_stays(client, idea, spec, db):
@@ -477,6 +482,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert f"Earlier: /build {r} v1" in reply
     old = await send(bot, f"/build {r} V1")
     assert old.startswith("Version 1 of the spec for Quote tracker") and SPEC in old
+    assert await send(bot, f"/build {r} v1", edited=True) == old  # reading is fine in an edit too
     # Without a number nothing is approved: a newer version may have come in
     reply = await send(bot, f"/build {r} approve")
     assert "The newest is 2" in reply and f"/build {r} approve 2" in reply
@@ -488,6 +494,12 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert await approved_spec(idea) == (2, SMALLER)
     reply = await send(bot, f"/build {r}")
     assert "You approved this version." in reply and "approve 2" not in reply
+    assert "That is 2,001 characters" in await send(bot, f"/build {r} redo {'x' * 2_001}")
+    reply = await send(bot, f"/build {r} redo smaller")
+    assert f"Version 2 isn't approved any more. To keep it after all: /build {r} approve 2" in reply
+    assert "any more" not in await send(bot, f"/build {r} redo smaller still")
+    from src.telegram_bot import bot as module
+    assert module.SPEC_COMMENT_MAX == idea_spec.MAX_COMMENT_CHARS
     for wrong in ("maybe", "approve it now", "v1 please", "v"):
         assert (await send(bot, f"/build {r} {wrong}")).startswith("Usage:"), wrong
 
