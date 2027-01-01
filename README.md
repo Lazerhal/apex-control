@@ -723,8 +723,36 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   `/build ref` then shows the spec. While the GPU is held (`/gpu`) it waits. A spec the model
   gives none for (an error, a timeout, an empty answer) is tried again in the next rounds, 12 tries
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
-  whose idea was deleted or moved on meanwhile. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
+  whose idea was deleted or moved on meanwhile. What you do with the spec then is under "An idea's
+  build spec", below. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
   pipeline in Stage 6.
+
+### An idea's build spec
+
+Once `/build ref` has drafted a spec, it waits for you, in Telegram and on the Ideas page (open the
+idea, then Read the spec):
+
+- **Approve it:** `/build ref approve 2`, with the version you read, or Approve this version. The
+  idea is then `spec_approved`, and that is what the scaffold step starts from. Nothing else happens.
+- **Have it changed:** `/build ref redo <what to change>`, or Ask for another draft. That files an
+  `idea.to_spec` request like the first one (L2, so `/approve` it); the local model then writes the
+  spec again with that change and leaves the rest. Without a change it starts over from the idea as it
+  is now, for when you have told Austin more about it. Asking again replaces a request that still
+  waits for your OK.
+- **Change it yourself:** Edit, on the Ideas page.
+
+Every draft and every edit is a new version, and it always takes your approval back. The ten before
+it are kept: `/build ref v1` shows one, and the Ideas page can bring it back. When you edit or approve
+the spec while another draft is asked for, that request ends, so a draft never replaces your own word.
+
+A spec has seven sections (`SECTIONS` in `src/idea_spec.py`). A draft that leaves one empty is tried
+again, three times in all; then it is kept, and the empty ones are named. It can't be approved until
+something stands there ("None" will do).
+
+The local model works from the idea and, where they are there, from what you answered when Austin asked
+about it and from its score's explanation; never from another model's guesses. Everything is on the
+idea: the newest text in `structured_description`, the rest in `clarification_state` under `spec`. The
+page uses `/api/ideas/{id}/spec` (`src/api/routers/idea_specs.py`); only you can change or approve.
 
 ### /friction: Oracle's friction log
 

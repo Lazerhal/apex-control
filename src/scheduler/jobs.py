@@ -445,7 +445,8 @@ JOBS = (
     JobSpec(
         id="idea-specs", name="Idea specs",
         description="Drafts the build spec of each idea Hunter approved with /build "
-                    "(idea.to_spec), on the local model. Waits while APEX is paused.",
+                    "(idea.to_spec), or drafts it again with what he wants changed, on the local "
+                    "model. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
         # Two specs a round, each a few minutes on the local model at most (llm deadline 185 s,
         # plus a minute's wait for the GPU)
