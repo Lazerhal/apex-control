@@ -209,10 +209,12 @@ async def let_in(request: Request) -> None:
 async def _answer(request: Request) -> Response:
     await let_in(request)
     if request.scope["path"] not in PATHS:  # request.url would read "/mcp%3Fx" as "/mcp"
+        _log_refusal("it asked for a page that isn't there. Claude needs the address with nothing after the name")
         raise HTTPException(404, "Not Found")
-    if request.method != "POST":  # no streams to GET, no sessions to DELETE
+    if request.method != "POST":  # no streams to GET, no sessions to DELETE. Clients try, so no log line
         raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST"})
     if wait := REQUESTS.retry_after("any"):
+        _log_refusal(f"there were more than {REQUESTS.limit} in a minute")
         raise HTTPException(429, "Too many requests to the connector", headers={"Retry-After": str(wait)})
     REQUESTS.record_failure("any")
     try:

@@ -222,7 +222,7 @@ async def test_only_the_reading_tools(door, apx, db):
     assert [t["name"] for t in res.json()["result"]["tools"]] == list(reading.TOOLS)
     for name in proposals.TOOLS:
         res = await ask(door, "tools/call", {"name": name, "arguments": {"project": "APX", "text": "x"}})
-        assert res.json()["error"]["message"] == "There is no such tool with this key"
+        assert res.json()["error"]["message"] == "There is no such tool here"
     assert await db.fetchval("select count(*) from approval_requests") == 0
 
 
@@ -250,9 +250,17 @@ async def test_apex_itself_takes_no_such_statement(client, app, on):
                                  headers={**signed(), **bearer(READ_KEY)})).status_code == 404
 
 
-async def test_too_many_requests(door, monkeypatch):
+async def test_too_many_requests(door, monkeypatch, caplog):
     monkeypatch.setattr(web.REQUESTS, "limit", 2)
     assert [(await ask(door)).status_code for _ in range(3)] == [200, 200, 429]
+    assert "more than 2 in a minute" in caplog.text
+
+
+async def test_the_log_names_a_wrong_page_but_not_a_get(door, caplog):
+    await door.get("/", headers=signed())
+    assert "refused" not in caplog.text
+    await door.post("/hidden", headers=signed(), json=PING)
+    assert "a page that isn't there" in caplog.text and "hidden" not in caplog.text
 
 
 async def test_refusals_don_t_use_up_his_requests_or_the_log(door, monkeypatch, caplog):

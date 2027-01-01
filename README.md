@@ -1028,8 +1028,9 @@ Setting it up, once. Access comes first, so the address is never on the internet
    "What is open on APX in APEX?".
 
 If Claude doesn't connect, APEX's log says why it refused a sign-in: `sudo journalctl -u apex-api --since
-'10 min ago' | grep 'Claude connector'`. With no line there, the request never came: look at the tunnel's route,
-and at Security, Settings, AI bots for `lazerhal.dev`, since blocking AI bots also blocks Claude's connector.
+'10 min ago' | grep 'Claude connector'`. Only a GET is refused without a line, since Claude tries one by
+itself. With no line there, the request most likely never came: look at the tunnel's route, and at Security,
+Settings, AI bots for `lazerhal.dev`, since blocking AI bots also blocks Claude's connector.
 If Claude finds no sign-in, try `https://claude.lazerhal.dev/mcp`, which is the same door.
 
 **To switch it off:** take the tunnel's route away in Cloudflare, or take the four `APEX_CONNECTOR_WEB_`

@@ -203,7 +203,7 @@ async def _run(tool: Tool, access: str, arguments) -> tuple[str, str, bool]:
 async def _call(access: str, params: dict, actor: str) -> dict:
     tool = TOOLS[access].get(params["name"]) if isinstance(params.get("name"), str) else None
     if tool is None:
-        raise Wrong(INVALID_PARAMS, "There is no such tool with this key")
+        raise Wrong(INVALID_PARAMS, "There is no such tool here")
     arguments = params.get("arguments") or {}
     began = time.monotonic()
     answer, went, failed = await _run(tool, access, arguments)
