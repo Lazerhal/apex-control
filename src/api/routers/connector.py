@@ -5,7 +5,8 @@ tools that read, APEX_CONNECTOR_PROPOSE_KEY those that propose. Neither opens th
 neither is a key anywhere else in APEX. Without keys there is no connector.
 
 It answers this PC only. A request that came through the Cloudflare tunnel is answered as if there
-were nothing here, whatever key it has.
+were nothing here, whatever key it has. Claude on the web has a door of its own, src/connector/web.py,
+which takes no key and uses only handle() below, for the tools that read.
 
 MCP as the 2025-11-25 and 2025-06-18 revisions have it, without sessions or streams: each POST is
 answered by itself, with one JSON object. Newer clients fall back to that.
@@ -199,7 +200,7 @@ async def _run(tool: Tool, access: str, arguments) -> tuple[str, str, bool]:
         return f"APEX could not do that just now ({type(e).__name__}).", type(e).__name__, True
 
 
-async def _call(access: str, params: dict) -> dict:
+async def _call(access: str, params: dict, actor: str) -> dict:
     tool = TOOLS[access].get(params["name"]) if isinstance(params.get("name"), str) else None
     if tool is None:
         raise Wrong(INVALID_PARAMS, "There is no such tool with this key")
@@ -212,12 +213,12 @@ async def _call(access: str, params: dict) -> dict:
     except Exception:
         project_id = None
     await emit("connector.call", "connector", target=tool.name, project_id=project_id,
-               actor=f"claude:{access}", status="error" if failed else "ok",
+               actor=actor, status="error" if failed else "ok",
                latency_ms=int((time.monotonic() - began) * 1000), payload={"went": went})
     return {"content": [{"type": "text", "text": answer}], "isError": went != "ok"}
 
 
-async def _answer(access: str, method: str, params: dict) -> dict:
+async def _answer(access: str, method: str, params: dict, actor: str) -> dict:
     if method == "initialize":
         asked = params.get("protocolVersion")
         return {"protocolVersion": asked if asked in VERSIONS else VERSIONS[0],
@@ -229,14 +230,13 @@ async def _answer(access: str, method: str, params: dict) -> dict:
     if method == "tools/list":
         return {"tools": [_listed(tool, access) for tool in TOOLS[access].values()]}
     if method == "tools/call":
-        return await _call(access, params)
+        return await _call(access, params, actor)
     raise Wrong(NO_METHOD, "Method not found")
 
 
-@router.post("/mcp", include_in_schema=False)
-async def mcp(request: Request):
-    access = _access(request)
-    _count(access)
+async def handle(request: Request, access: str, actor: str) -> Response:
+    """Answers one message with the tools of `access`. Who may ask is settled before this. actor: who
+    the log says it was."""
     request_id = None
     try:
         message = await _message(request)
@@ -249,9 +249,16 @@ async def mcp(request: Request):
         if not isinstance(message["method"], str) or not isinstance(params, dict):
             raise Wrong(INVALID_REQUEST, "The method must be a string and params an object", 400)
         return JSONResponse({"jsonrpc": "2.0", "id": request_id,
-                             "result": await _answer(access, message["method"], params)})
+                             "result": await _answer(access, message["method"], params, actor)})
     except Wrong as wrong:
         return _error(wrong, request_id)
+
+
+@router.post("/mcp", include_in_schema=False)
+async def mcp(request: Request):
+    access = _access(request)
+    _count(access)
+    return await handle(request, access, f"claude:{access}")
 
 
 @router.api_route("/mcp", methods=["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"],
