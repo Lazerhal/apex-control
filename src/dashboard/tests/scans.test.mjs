@@ -38,5 +38,5 @@ test('failures and refusals have words', () => {
   assert.deepEqual(failureLines(page, 'GGD'), []);
   assert.equal(startError(409, 'Scout does one scan at a time'), 'Scout does one scan at a time');
   assert.match(startError(null, null), /Could not reach APEX/);
-  assert.equal(promotion({ promotion: 'odd' }).label, 'no rules found');
+  assert.equal(promotion({ promotion: 'odd' }).label, 'no clear rules found');
 });

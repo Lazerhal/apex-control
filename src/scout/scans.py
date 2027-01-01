@@ -207,6 +207,7 @@ class _Run:
     reader: scan_web.Reader
     about: str
     name: str
+    key: str
     own_host: str
     private: bool
     project_id: uuid.UUID | None
@@ -215,7 +216,6 @@ class _Run:
     searches: list[str] = field(default_factory=list)
     failed: int = 0
     failures: list[str] = field(default_factory=list)   # why, for a scan that ends with nothing
-    wanted: int = 0         # pages it tried to read
     stopped: bool = False
     used: list[str] = field(default_factory=list)
     down: dict = field(default_factory=lambda: defaultdict(int))
@@ -273,7 +273,6 @@ class _Run:
         for result in results:
             if self.late():
                 break
-            self.wanted += result.url not in self.reader.seen
             if page := await self.reader.read(result):
                 pages.append(page)
         return pages
@@ -299,6 +298,9 @@ def _items(found: dict | None, name: str) -> list[dict]:
 async def _words(run: _Run) -> dict[str, str]:
     found = await run.ask(WORDS, f"Description: {run.about}") or {}
     words = {name: rules.search_words(found.get(name)) for name in ("what", "audience", "topic")}
+    if run.private:     # they go into the searches, and its name must not
+        words = {name: None if said and rules.names_it(said, run.name, run.key) else said
+                 for name, said in words.items()}
     if not words["what"] or not words["audience"]:
         raise ScanError("no model gave words to search with" + (
             f" ({'; '.join(run.failures)})" if run.failures else ""))
@@ -402,44 +404,68 @@ async def _growth(run: _Run) -> dict:
     return {"places": places}
 
 
-async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> dict[str, str]:
-    """Fills in what a competitor says on its own pages. Returns the text of those read whole."""
-    own: list[scan_web.Read] = []
-    if old and old.pages:
-        # The same pages as last time, so that what differs is a change
-        own = await run.read([SearchResult(p.url, old.name, "") for p in old.pages])
+async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tuple[Rival, dict[str, str]]:
+    """The competitor with what it says on its own pages, and the text of those read whole now."""
+    known = {p.url: p for p in old.pages} if old else {}
+    # The same pages as last time, so that what differs is a change
+    own = await run.read([SearchResult(url, rival.name, "") for url in known])
+    if known and not any(url in run.reader.tried for url in known):
+        return old, {}      # no room or time was left for it: it is as it was, and no miss
     if not any(p.whole for p in own) or (old and old.price is None):
-        results = await run.search(f"{rival.name} {what} pricing")
+        results = await run.search(f"{rival.name} {what} pricing") if not run.late() else []
         own += await run.read([r for r in results if rules.on_its_site(rival.name, r.url)][:2])
     own = list({p.url: p for p in own}.values())
     whole = {p.url: p.text for p in own if p.whole}
-    rival.url = rules.its_address(rival.name, [p.url for p in own]) or (old.url if old else None)
-    if old and not whole:
-        # Nothing new is known: what was, with its own dates
-        rival.what, rival.price, rival.offers, rival.pages = old.what, old.price, old.offers, old.pages
-        rival.misses = old.misses + 1
-        return {}
-    rival.pages = [RivalPage(url=p.url, prices=rules.prices(p.text)) for p in own if p.whole]
-    if not own or run.late():
-        return whole
-    said = await run.ask(RIVAL, material(own[:PAGES_ASKED], "", rules.PRICE)) or {}
-
-    def claim(item) -> Claim | None:
-        page = _page(own[:PAGES_ASKED], item.get("page")) if isinstance(item, dict) else None
-        return page and run.claim(item.get("quote"), page)
+    pages = [RivalPage(url=url, prices=rules.prices(text), read_on=run.today) for url, text in whole.items()]
+    # A page that couldn't be read this time keeps what it said, with its date, for some scans
+    pages += [p.model_copy(update={"misses": p.misses + 1}) for p in known.values()
+              if p.url not in whole and p.misses + 1 < rules.MOST_MISSES]
+    pages = sorted(pages, key=lambda p: not p.prices)[:PAGES_ASKED]
+    kept = {p.url for p in pages}
+    rival = rival.model_copy(update={
+        "url": rules.its_address(rival.name, [p.url for p in own]) or (old.url if old else None), "pages": pages,
+        "misses": old.misses + 1 if old and not whole else 0})
 
     def still(claims) -> list[Claim]:
-        """What it said last time and still says, as of today."""
-        return [c.model_copy(update={"read_on": run.today}) for c in claims
-                if c and c.url in whole and rules.stands(c, whole[c.url])]
-    rival.what = claim(said.get("what")) or next(iter(still([old and old.what])), None)
+        """What it said last time and still says, as of today, or said on a page that couldn't be read."""
+        return [c.model_copy(update={"read_on": run.today}) if c.url in whole else c for c in claims if c and (
+            rules.stands(c, whole[c.url]) if c.url in whole else c.url in kept or not whole)]
+    # Those with a price first: only PAGES_ASKED are shown to the model
+    shown = sorted(own, key=lambda p: (not rules.PRICE.search(p.text), not p.whole))[:PAGES_ASKED]
+    said = {}
+    if shown and not run.late():
+        said = await run.ask(RIVAL, material(shown, "", rules.PRICE)) or {}
+
+    def claim(item) -> Claim | None:
+        page = _page(shown, item.get("page")) if isinstance(item, dict) else None
+        return page and run.claim(item.get("quote"), page)
     price = claim(said.get("price"))
     if price and not (rules.PRICE.search(price.quote) or rules.FREE.search(price.quote)):
         price = None
-    rival.price = price or next(iter(still([old and old.price])), None)
     offers = still(old.offers if old else []) + [c for item in _items(said, "offers") if (c := claim(item))]
+    rival.what = claim(said.get("what")) or next(iter(still([old and old.what])), None)
+    rival.price = price or next(iter(still([old and old.price])), None)
     rival.offers = list({c.quote.lower(): c for c in offers}.values())[:rules.MOST_OFFERS]
-    return whole
+    return rival, whole
+
+
+def _whom(found: list[_Found], before: Scan | None) -> list[Rival]:
+    """Whom to look at: those of the last scan first, since what changed can only be told of the same ones.
+    One that no page names any more makes room for a new one that several sites name."""
+    named = {rules.slug(f.name): f for f in found}
+    chosen = []
+    for r in before.rivals if before else []:
+        f = named.pop(rules.slug(r.name), None)
+        if r.misses < rules.MOST_MISSES:
+            chosen.append(Rival(name=r.name, url=r.url, named_by=len(f.hosts) if f else 0, named=f.claim if f else r.named))
+    for f in named.values():    # the most named first
+        if len(chosen) >= rules.MOST_RIVALS:
+            unnamed = [r for r in chosen if not r.named_by]
+            if len(f.hosts) < 2 or not unnamed:
+                break
+            chosen.remove(unnamed[-1])
+        chosen.append(Rival(name=f.name, url=None, named_by=len(f.hosts), named=f.claim))
+    return chosen
 
 
 async def _competitors(run: _Run, before: Scan | None) -> dict:
@@ -449,32 +475,24 @@ async def _competitors(run: _Run, before: Scan | None) -> dict:
     pages = await _first_pages(run, [f"best {words['what']} for {words['audience']}", *alternatives,
                                      f"{words['what']} pricing comparison"])
     found = await _named(run, pages, RIVALS, "rivals")
-    named = {rules.slug(f.name): f for f in found}
     known = {rules.slug(r.name): r for r in before.rivals} if before else {}
-    # Those of the last scan first: what changed can only be told of the same ones. One whose site
-    # couldn't be read for MOST_MISSES scans gives its place up
-    chosen = [r for r in known.values() if r.misses < rules.MOST_MISSES]
-    rivals = [Rival(name=r.name, url=r.url, named_by=len(f.hosts) if (f := named.get(rules.slug(r.name))) else 0,
-                    named=f.claim if f else r.named) for r in chosen]
-    for f in found:
-        if len(rivals) < rules.MOST_RIVALS and rules.slug(f.name) not in {rules.slug(r.name) for r in rivals}:
-            rivals.append(Rival(name=f.name, url=None, named_by=len(f.hosts), named=f.claim))
-    taken, changes, looked_at = {rules.slug(r.name) for r in rivals}, [], []
-    for rival in rivals:
+    rivals, changes = [], []
+    for rival in _whom(found, before):
         old = known.get(rules.slug(rival.name))
         if run.late():
             if old:
-                looked_at.append(old)   # as it was, with its old dates
+                rivals.append(old)  # as it was, with its dates
             continue
-        texts = await _look_at(run, rival, old, words["what"])
-        looked_at.append(rival)
+        rival, texts = await _look_at(run, rival, old, words["what"])
+        rivals.append(rival)
         if old:
-            changes += rules.changed(old, rival, texts, before.on)
+            changes += rules.changed(old, rival, texts)
+    everyone = [Named(name=f.name, named_by=len(f.hosts), claim=f.claim) for f in found]
     if before:
-        changes = rules.newcomers(before, looked_at) + changes
-    return {"rivals": looked_at, "changes": changes, "compared_with": before.on if before else None,
-            "also_named": [Named(name=f.name, claim=f.claim) for f in found
-                           if rules.slug(f.name) not in taken][:rules.MOST_ALSO]}
+        changes = rules.newcomers(before, everyone) + changes
+    taken = {rules.slug(r.name) for r in rivals}
+    return {"rivals": rivals, "changes": changes, "compared_with": before.on if before else None,
+            "also_named": [n for n in everyone if rules.slug(n.name) not in taken][:rules.MOST_ALSO]}
 
 
 def zone() -> ZoneInfo:
@@ -490,10 +508,10 @@ async def scan(kind: Kind, project: Project, before: Scan | None, tools: Tools) 
     async with scan_web.client(tools.transport) as client:
         options = {"resolver": tools.resolver} if tools.resolver else {}
         run = _Run(tools, scan_web.Reader(client, sleep=tools.sleep, clock=tools.clock, **options), about,
-                   project.name, rules.host(_live_url(project) or ""), private, project.id,
+                   project.name, project.key, rules.host(_live_url(project) or ""), private, project.id,
                    datetime.now(zone()).date(), tools.clock())
         found = await (_growth(run) if kind == GROWTH else _competitors(run, before))
-    result, notes = rules.judged(kind, found.get("places", []), found.get("rivals", []), run.wanted,
+    result, notes = rules.judged(kind, found.get("places", []), found.get("rivals", []), len(run.reader.tried),
                                  run.reader.read_whole, len(run.reader.forbidden), run.failed, run.stopped)
     return Scan(kind=kind, project=project.key, name=project.name, on=run.today, result=result, notes=notes,
                 about=about, searches=run.searches, pages_read=run.reader.read_whole, private=private,
@@ -702,7 +720,7 @@ def message(found: Scan) -> str:
     when = rules.day(found.on)
     lines = [f"Scout, {'places for' if found.kind == GROWTH else 'competitors of'} {found.name} ({when})"]
     said = {"allowed": "promotion looks allowed", "limited": "promotion has limits",
-            "forbidden": "no promotion", "unknown": "no rules found"}
+            "forbidden": "no promotion", "unknown": "no clear rules found"}
     for p in found.places:
         lines += ["", f"{p.name} ({p.kind}): {said[p.promotion]}", f'"{(p.rules or p.what).quote}"',
                   p.url or p.what.url]

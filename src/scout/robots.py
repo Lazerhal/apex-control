@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
 AGENT = "apex-scout"    # as in web.HEADERS, without its version
-MAX_RULES = 5_000
+MAX_CHARS = 512 * 1024   # as much as RFC 9309 asks a reader to take
+MAX_RULES = 2_000
 MAX_LINE = 2_000
 
 
@@ -64,13 +65,15 @@ ANYTHING = Rules()
 
 
 def parse(text: str, agent: str = AGENT) -> Rules:
-    """The rules for this agent: those of every group that names it, else those for everyone."""
-    groups: dict[str, list[tuple[bool, str]]] = {}
-    delays: dict[str, float] = {}
-    names: list[str] = []
+    """The rules for this agent: those of every group that names it, else those for everyone. Groups for
+    others are passed over, so a file that names many costs nothing."""
+    groups: dict[str, list[tuple[bool, str]]] = {"*": [], agent: []}
+    delays = dict.fromkeys(groups, 0.0)
+    named = False           # a group for this agent alone
+    current: set[str] = set()
     open_names = False      # user-agent lines that follow each other share one group
     count = 0
-    for line in text.lstrip("\ufeff").splitlines():
+    for line in text[:MAX_CHARS].lstrip("\ufeff").splitlines():
         field, colon, value = line[:MAX_LINE].split("#", 1)[0].partition(":")
         field, value = field.strip().lower(), value.strip()
         if not colon:
@@ -78,19 +81,24 @@ def parse(text: str, agent: str = AGENT) -> Rules:
         if field == "user-agent":
             # "APEX-Scout/1.0" in a file means the same as its name alone
             name = value.split("/", 1)[0].strip().lower()
-            names = [*names, name] if open_names else [name]
+            if not open_names:
+                current = set()
             open_names = True
-            groups.setdefault(name, [])
+            if name in groups:
+                current.add(name)
+                named = named or name == agent
         elif field in ("allow", "disallow"):
             open_names = False
-            if value and count < MAX_RULES:     # an empty rule says nothing
+            if value and current and count < MAX_RULES:     # an empty rule says nothing
                 count += 1
-                for name in names:
+                for name in current:
                     groups[name].append((field == "allow", _normal(value)))
         elif field == "crawl-delay":
             open_names = False
             if re.fullmatch(r"\d{1,6}(?:\.\d{1,3})?", value):
-                for name in names:
-                    delays[name] = max(delays.get(name, 0), float(value))
-    mine = agent if agent in groups else "*"
-    return Rules(tuple(groups.get(mine, ())), delays.get(mine, 0))
+                for name in current:
+                    delays[name] = max(delays[name], float(value))
+    if count >= MAX_RULES:
+        return NOTHING      # more than is read here: what the rest says isn't known
+    mine = agent if named else "*"
+    return Rules(tuple(groups[mine]), delays[mine])

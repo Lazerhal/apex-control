@@ -32,8 +32,8 @@ export type Rival = {
   what: Claim | null;
   price: Claim | null;
   offers: Claim[];
-  pages: { url: string; prices: string[] }[];
-  misses: number; // scans in a row its site could not be read
+  pages: { url: string; prices: string[]; read_on: string; misses: number }[];
+  misses: number; // scans in a row that none of its pages could be read
 };
 
 export type ScanChange = { rival: string; kind: string; text: string; url: string; before: string | null; now: string | null; since: string };
@@ -52,7 +52,7 @@ export type Scan = {
   pages_read: number;
   places: Place[];
   rivals: Rival[];
-  also_named: { name: string; claim: Claim }[];
+  also_named: { name: string; named_by: number; claim: Claim }[];
   changes: ScanChange[];
   compared_with: string | null;
   private: boolean;
@@ -74,7 +74,7 @@ const PROMOTION = {
   allowed: { label: 'promotion looks allowed', color: '#10B981' },
   limited: { label: 'promotion has limits', color: '#F59E0B' },
   forbidden: { label: 'no promotion', color: '#EF4444' },
-  unknown: { label: 'no rules found', color: '#6B7280' },
+  unknown: { label: 'no clear rules found', color: '#6B7280' },
 } as const;
 
 export function promotion(place: Pick<Place, 'promotion'>): { label: string; color: string } {

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -51,6 +52,11 @@ def test_robots_delay_and_odd_files():
     # A file made to be slow isn't
     evil = robots.parse("User-agent: *\nDisallow: /" + "*a" * 900 + "$")
     assert evil.allow("https://x.example/" + "a" * 1500 + "b")
+    started = time.monotonic()
+    names = robots.parse("".join(f"User-agent: a{n}\n" for n in range(100_000)) + "Disallow: /x\n" * 10_000)
+    assert names.rules == () and time.monotonic() - started < 2
+    # More rules than are read: what the rest says isn't known, so nothing is read
+    assert robots.parse("User-agent: *\n" + "Allow: /\n" * 3000).allow("https://x.example/a") is False
 
 
 # ── The reader ────────────────────────────────────────────────────
@@ -192,6 +198,7 @@ def test_quotes_with_links_or_keys_are_dropped():
 def test_prices():
     assert scan_rules.prices("Free, $9 / mo or US$1,299.00 a year, 12 € per month, 15 USD, $9/mo; call 555 1234, v2.0") == [
         "$9/mo", "US$1,299.00 a year", "12 € per month", "15 USD"]
+    assert scan_rules.prices("9,99 € oder €9,49, 1.299,00 €; $9, $29") == ["9,99 €", "€9,49", "1.299,00 €", "$9", "$29"]
 
 
 @pytest.mark.parametrize("name, url, own", [
@@ -209,9 +216,11 @@ def test_promotion_is_held_against_its_words():
         return Claim(quote=quote, url="https://a.example", page="", read_on=TODAY, whole=True)
     assert scan_rules.promotion_of("allowed", None) == "unknown"
     assert scan_rules.promotion_of("allowed", rules("Submit your site here")) == "allowed"
-    assert scan_rules.promotion_of("allowed", rules("No self-promotion of any kind")) == "limited"
+    assert scan_rules.promotion_of("allowed", rules("No self-promotion of any kind")) == "forbidden"
+    assert scan_rules.promotion_of("allowed", rules("No self-promotion except on Fridays")) == "limited"
+    assert scan_rules.promotion_of(None, rules("Promotion is not allowed")) == "forbidden"
     assert scan_rules.promotion_of("forbidden", rules("No self-promotion")) == "forbidden"
-    assert scan_rules.promotion_of("whatever", rules("Submit your site here")) == "limited"
+    assert scan_rules.promotion_of("whatever", rules("Submit your site here")) == "unknown"
 
 
 def test_an_excerpt_has_what_is_looked_for():
@@ -227,10 +236,10 @@ def a_claim(quote, url="https://deckpro.example/pricing", on=TODAY, whole=True):
     return Claim(quote=quote, url=url, page="DeckPro", read_on=on, whole=whole)
 
 
-def a_rival(name="DeckPro", prices=("$9",), offers=(), **more):
+def a_rival(name="DeckPro", prices=("$9",), offers=(), on=TODAY, **more):
     url = f"https://{name.lower()}.example/pricing"
     return Rival(name=name, url=url, named_by=2, named=a_claim(f"{name} is good"),
-                 offers=[a_claim(o, url) for o in offers], pages=[RivalPage(url=url, prices=list(prices))], **more)
+                 offers=[a_claim(o, url) for o in offers], pages=[RivalPage(url=url, prices=list(prices), read_on=on)], **more)
 
 
 def a_scan(kind=COMPETITORS, on=TODAY, **more):
@@ -240,15 +249,16 @@ def a_scan(kind=COMPETITORS, on=TODAY, **more):
 
 def test_changes_are_what_the_same_page_says_otherwise():
     url, since = "https://deckpro.example/pricing", TODAY - timedelta(days=30)
-    old = a_rival(prices=["$9", "$29"], offers=["Free plan for one deck", "Export to PDF"])
+    old = a_rival(prices=["$9", "$29"], offers=["Free plan for one deck", "Export to PDF"], on=since)
     new = a_rival(prices=["$29", "$12"])
-    found = scan_rules.changed(old, new, {url: "Export to PDF from $12 or $29"}, since)
+    found = scan_rules.changed(old, new, {url: "Export to PDF from $12 or $29"})
     assert [(c.kind, c.before, c.now) for c in found] == [
         ("price", "$9, $29", "$29, $12"), ("offer", "Free plan for one deck", None)]
     assert all(c.url == url for c in found) and found[0].since == since
     # The order of the prices is no change, and a page that wasn't read says nothing
-    assert scan_rules.changed(a_rival(prices=["$9", "$29"]), a_rival(prices=["$29", "$9"]), {}, since) == []
-    assert scan_rules.changed(old, Rival(name="DeckPro", url=None, named_by=0, named=old.named), {}, since) == []
+    assert scan_rules.changed(a_rival(prices=["$9", "$29"]), a_rival(prices=["$29", "$9"]), {url: "$29 $9"}) == []
+    assert scan_rules.changed(old, Rival(name="DeckPro", url=None, named_by=0, named=old.named), {}) == []
+    assert scan_rules.changed(old, new, {}) == []
 
 
 def test_drafts_of_a_growth_scan():
@@ -264,13 +274,23 @@ def test_drafts_of_a_growth_scan():
 
 
 def test_drafts_of_a_competitor_scan():
-    since = TODAY - timedelta(days=30)
-    before = a_scan(on=since, rivals=[a_rival()])
-    rivals = [a_rival(prices=["$12"]), a_rival("FenceCo"), a_rival("Lonely").model_copy(update={"named_by": 1})]
-    changes = scan_rules.newcomers(before, rivals) + scan_rules.changed(before.rivals[0], rivals[0], {}, since)
-    drafts = scan_rules.drafts(a_scan(rivals=rivals, changes=changes, compared_with=since))
+    since, other = TODAY - timedelta(days=30), "https://deckpro.example/teams"
+    before = a_scan(on=since, rivals=[a_rival(on=since).model_copy(update={"pages": [
+        RivalPage(url="https://deckpro.example/pricing", prices=["$9"], read_on=since - timedelta(days=30)),
+        RivalPage(url=other, prices=["$90"], read_on=since)]})])
+    now = before.rivals[0].model_copy(update={"pages": [
+        RivalPage(url="https://deckpro.example/pricing", prices=["$12"], read_on=TODAY),
+        RivalPage(url=other, prices=["$99"], read_on=TODAY)]})
+    named = [scan_rules.Named(name=n, named_by=by, claim=a_claim(f"{n} is good"))
+             for n, by in (("DeckPro", 3), ("FenceCo", 2), ("Lonely", 1))]
+    changes = scan_rules.newcomers(before, named) + scan_rules.changed(
+        before.rivals[0], now, {p.url: "text" for p in now.pages})
+    drafts = scan_rules.drafts(a_scan(rivals=[now], also_named=named[1:], changes=changes, compared_with=since))
     assert [d.ref.rsplit(" ", 1)[0] for d in drafts] == ["scout price deckpro", "scout rival"]
-    assert drafts[0].family == "scout price deckpro " and "$9" in drafts[0].signals[0]
+    # One finding for both pages, each with the day its old price was really read
+    assert drafts[0].family == "scout price deckpro " and len(drafts[0].signals) == 4
+    assert "$9 (" in drafts[0].signals[0] and "Nov 2, 2026" in drafts[0].signals[0]
+    assert "2 sites name it" in drafts[1].rationale     # named, though there was no room to look at it
     assert scan_rules.drafts(before) == []      # a first scan changes nothing
 
 
@@ -359,7 +379,7 @@ async def test_a_growth_scan():
     assert talk.fit == "People there build decks." and saw.fit is None  # a number from nowhere
     assert reddit.what.whole is False and reddit.rules is None
     assert found.result == "good" and found.notes == [
-        "No rules on promotion found for r/decks: read them there first."]
+        "No clear rules on promotion found for r/decks: read them there first."]
     # Nothing at home, nothing of its own site, and nothing robots.txt forbids was read
     assert sorted(set(web.read)) == ["https://decktalk.example/rules", "https://lists.example/where",
                                      "https://sawweekly.example/sponsor"]
@@ -392,6 +412,16 @@ async def test_the_local_model_answers_when_nvidia_cannot():
     assert found.models == ["local-model"] and len(found.places) == 3
     assert len(nvidia.asked) == 2   # twice in a row, then it is left alone
     assert "nemotron" in local.asked[0][2]["fallback_reason"]
+
+
+async def test_a_local_only_projects_name_is_not_searched_for_by_another_way():
+    local = Model("local", {**rival_answers(), scans.WORDS: {**WORDS, "what": "deck plans tool"}})
+    web = Web(**rival_web())
+    with pytest.raises(scans.ScanError, match="no model gave words"):
+        await scans.scan(COMPETITORS, a_project(key="VLF"), None, make_tools(web, Model("nvidia"), local))
+    assert web.searched == []
+    assert scan_rules.names_it("best VLF tool", "VoltForge", "VLF") and scan_rules.names_it("volt forge", "VoltForge", "VLF")
+    assert not scan_rules.names_it("electrical calculator", "VoltForge", "VLF")
 
 
 @pytest.mark.parametrize("web, model, why", [
@@ -473,13 +503,61 @@ async def test_a_competitor_scan_and_the_next_one():
 async def test_a_competitor_whose_site_is_down_keeps_its_old_claims():
     first = await scans.scan(COMPETITORS, a_project(), None, make_tools(Web(**rival_web()), Model("nvidia", rival_answers())))
     old = first.rivals[0].price.read_on - timedelta(days=30)
-    first.rivals[0].price.read_on, first.on = old, old
+    first.rivals[0].price.read_on = first.rivals[0].pages[0].read_on = first.on = old
     web = Web(**rival_web())
     web.pages["https://deckpro.example/pricing"] = httpx.Response(503)
     second = await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))
     deck = second.rivals[0]
     assert (deck.misses, deck.price.read_on, second.changes) == (1, old, [])
     assert any("could not be read this time" in note for note in second.notes)
+    # It is back a month later, dearer: the old price has the day it was read, not the day it wasn't
+    second.on = old + timedelta(days=15)
+    third = await scans.scan(COMPETITORS, a_project(), second, make_tools(Web(**rival_web("$12")), Model("nvidia", rival_answers())))
+    assert [(c.kind, c.since) for c in third.changes] == [("price", old)] and third.rivals[0].misses == 0
+
+
+def two_pages():
+    web = Web(**rival_web())
+    web.found["DeckPro deck"] = [("https://deckpro.example/", "s"), ("https://deckpro.example/pricing", "s")]
+    web.pages["https://deckpro.example/"] = "<p>Share a link to your deck.</p>"
+    return web
+
+
+async def test_one_page_that_is_down_keeps_its_price():
+    first = await scans.scan(COMPETITORS, a_project(), None, make_tools(two_pages(), Model("nvidia", rival_answers())))
+    assert len(first.rivals[0].pages) == 2
+    first = Scan.model_validate_json(first.model_dump_json().replace(str(first.on), "2026-12-01"))
+    web = two_pages()
+    web.pages["https://deckpro.example/pricing"] = httpx.Response(503)
+    second = await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))
+    deck = second.rivals[0]
+    assert (deck.misses, deck.price.quote, deck.price.read_on) == (0, "Plans from $9 a month", date(2026, 12, 1))
+    assert {p.url: p.misses for p in deck.pages} == {"https://deckpro.example/": 0, "https://deckpro.example/pricing": 1}
+
+
+async def test_no_room_or_time_left_is_no_miss(monkeypatch):
+    first = await scans.scan(COMPETITORS, a_project(), None, make_tools(Web(**rival_web()), Model("nvidia", rival_answers())))
+    monkeypatch.setattr(scan_web, "MOST_PAGES", 2)      # the first searches use them up
+    second = await scans.scan(COMPETITORS, a_project(), first, make_tools(Web(**rival_web("$12")), Model("nvidia", rival_answers())))
+    assert second.rivals[0] == first.rivals[0] and second.changes == []
+    # Out of time once its page was read: what still stands there is kept
+    monkeypatch.undo()
+    tools = make_tools(Web(**rival_web()), Model("nvidia", rival_answers()))
+    real = scans._Run.late
+    monkeypatch.setattr(scans._Run, "late", lambda self: real(self) or "https://deckpro.example/pricing" in self.reader.seen)
+    third = await scans.scan(COMPETITORS, a_project(), first, tools)
+    assert third.rivals[0].price == first.rivals[0].price and third.rivals[0].offers == first.rivals[0].offers
+
+
+def test_a_new_competitor_gets_a_place():
+    known = [a_rival(f"Old{n}") for n in "abcdef"]
+    before = a_scan(rivals=known)
+    found = [scans._Found(n, a_claim(f"{n} is good"), {f"h{k}" for k in range(by)}, {}) for n, by in (
+        ("Fresh", 3), ("Olda", 1), ("Oldb", 1), ("Rare", 1))]
+    chosen = [r.name for r in scans._whom(found, before)]
+    assert chosen == ["Olda", "Oldb", "Oldc", "Oldd", "Olde", "Fresh"]
+    assert [c.rival for c in scan_rules.newcomers(before, [
+        scan_rules.Named(name=f.name, named_by=len(f.hosts), claim=f.claim) for f in found])] == ["Fresh", "Rare"]
 
 
 async def test_a_page_cannot_tell_scout_what_to_do():
@@ -682,7 +760,7 @@ def test_the_message_says_what_changed_and_what_is_thin():
     since = TODAY - timedelta(days=30)
     rivals = [a_rival(prices=["$12"], price=a_claim("Plans from $12"))]
     text = scans.message(a_scan(rivals=rivals, compared_with=since, result="thin", notes=["Only 1 competitor found."],
-                                changes=scan_rules.changed(a_rival(), rivals[0], {}, since)))
+                                changes=scan_rules.changed(a_rival(), rivals[0], {"https://deckpro.example/pricing": "$12"})))
     assert 'DeckPro: "Plans from $12"' in text and "Since Dec 2, 2026:" in text
     assert "The prices on its page were $9 and are now $12." in text and "A thin result:\n- Only 1" in text
     assert "The first scan" in scans.message(a_scan())

@@ -117,7 +117,7 @@ async def made_up(client, db) -> dict[str, str]:
                 name="Example Rival", url="https://rival.example.com", named_by=2, named=claim("Example Rival sells too"),
                 price=claim("Plans from $9 a month", "https://rival.example.com/pricing"),
                 offers=[claim("Free delivery on made-up things", "https://rival.example.com/pricing")],
-                pages=[RivalPage(url="https://rival.example.com/pricing", prices=["$9 a month"])])], **made)):
+                pages=[RivalPage(url="https://rival.example.com/pricing", prices=["$9 a month"], read_on=today)])], **made)):
         await emit(scans.KIND, scans.EVENT_SOURCE, module="scout", target=f"EXS {scan.kind}",
                    project_id=first["id"], payload=scan.model_dump(mode="json"))
     from src.daily_findings import run

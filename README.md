@@ -129,7 +129,7 @@ reader and the same models. They only read public pages. Scout signs up, lists, 
   of it, why it may fit (the model's reading, and marked so) and what the place itself says about promotion.
 - **Competitors:** up to six, with what they say they are, offer and ask. The next scan reads the same pages
   again, and code compares them: other prices, a sentence that is gone, a competitor that wasn't named before.
-  One whose site can't be read keeps what it said, with its old date, for three scans.
+  A page that can't be read keeps what it said, with its old date, for two scans.
 
 **Every claim is a quote.** The model only points at a sentence; code keeps it if it stands word for word on the
 page, near the name it is about, and stores the page and the day it was read. What can't be found again is
@@ -142,7 +142,7 @@ status note, costs, figures and code are never read for it. A local-only project
 asked: its name isn't searched for, and only the model on this PC reads. A project that isn't live can't be
 scanned: what it is isn't public yet. Grok isn't used.
 
-**Few requests.** At most 10 searches, and 24 pages one after the other, with each site's `robots.txt` asked first
+**Few requests.** At most 10 searches, and 30 pages one after the other, with each site's `robots.txt` asked first
 (`src/scout/robots.py`, RFC 9309, its `Crawl-delay` too, and at least 2 seconds between two reads of a site). A
 site that refuses its `robots.txt`, or asks for more than 30 seconds between reads, is left alone; then what the
 search engine shows of the page is used, and the claim says so.

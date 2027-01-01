@@ -18,7 +18,7 @@ from src.scout.web import (
 
 logger = logging.getLogger(__name__)
 
-MOST_PAGES = 24         # in one scan, robots.txt files apart
+MOST_PAGES = 30         # in one scan, robots.txt files apart
 PAUSE_SECONDS = 2       # between two requests to one site, unless it asks for more
 MOST_DELAY = 30         # a site that asks for more than this is left alone
 # A page is longer than this only when it is no page to read: what is past it is not looked at
@@ -50,7 +50,8 @@ class Reader:
         self.rules: dict[str, robots.Rules] = {}
         self.asked: dict[str, float] = {}   # when each site was last asked for anything
         self.seen: dict[str, Read] = {}     # what was read, so that no page is read twice
-        self.tried = self.read_whole = 0
+        self.read_whole = 0
+        self.tried: set[str] = set()        # pages it asked for. Others it had no room for
         self.forbidden: set[str] = set()    # pages robots.txt keeps Scout from
 
     async def _wait(self, of: str, seconds: float) -> None:
@@ -71,7 +72,7 @@ class Reader:
             except Exception as e:  # no answer: nothing is known, so nothing is read
                 logger.info("A robots.txt could not be read: %s", type(e).__name__)
                 text = None
-            self.rules[of] = robots.NOTHING if text is None else robots.parse(text)
+            self.rules[of] = robots.NOTHING if text is None else await asyncio.to_thread(robots.parse, text)
         rules = self.rules[of]
         if rules.delay > MOST_DELAY or not rules.allow(url):
             self.forbidden.add(url)
@@ -84,8 +85,8 @@ class Reader:
         if result.url in self.seen:
             return self.seen[result.url]
         text = None
-        if self.tried < MOST_PAGES:
-            self.tried += 1
+        if len(self.tried) < MOST_PAGES and result.url not in self.tried:
+            self.tried.add(result.url)
             try:
                 # The waits come on top of the page's own time: PAGE_TIMEOUT bounds each answer
                 async with asyncio.timeout(PAGE_DEADLINE_SECONDS + 4 * MOST_DELAY):

@@ -7,6 +7,7 @@ by comparing what the same pages say, never by asking a model.
 """
 import re
 import unicodedata
+from collections import defaultdict
 from collections.abc import Iterable
 from datetime import date
 from hashlib import sha1
@@ -59,9 +60,11 @@ class Place(BaseModel):
 
 
 class RivalPage(BaseModel):
-    """A page of a competitor's own that was read whole, and every price on it."""
+    """A page of a competitor's own that was read whole, and every price on it that day."""
     url: str
     prices: list[str]
+    read_on: date
+    misses: int = 0             # scans in a row it could not be read since
 
 
 class Rival(BaseModel):
@@ -73,12 +76,13 @@ class Rival(BaseModel):
     price: Claim | None = None
     offers: list[Claim] = []
     pages: list[RivalPage] = []
-    misses: int = 0             # scans in a row its site couldn't be read: its claims keep their old dates
+    misses: int = 0             # scans in a row that none of its pages could be read: its claims keep their dates
 
 
 class Named(BaseModel):
     """A competitor that was named, but not looked at."""
     name: str
+    named_by: int = 1
     claim: Claim
 
 
@@ -149,19 +153,29 @@ def search_words(value) -> str | None:
     return words if SEARCH_WORDS.fullmatch(words) and len(words.split()) <= 6 else None
 
 
+def names_it(words: str, name: str, key: str) -> bool:
+    """Whether search words give a project away: its name, however it is spaced, or its key."""
+    squashed = re.sub(r"[^a-z0-9]", "", words.lower())
+    return _letters(name) in squashed or key.lower() in re.findall(r"[a-z0-9]+", words.lower())
+
+
 # ── What a page says ──────────────────────────────────────────────
 
 _SAME = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "‑": "-", "\u00a0": " "})
 LINK = re.compile(r"https?:|\bwww\.|\S@\S+\.\w", re.IGNORECASE)
-_AMOUNT = r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{1,6}(?:\.\d{1,2})?"
+# 1,299.00 and 9.99, and as much of Europe writes them, 1.299,00 and 9,99
+_AMOUNT = r"(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d{1,6}(?:[.,]\d{1,2})?)(?!\d)"
 PRICE = re.compile(
-    rf"(?:(?:US|CA|AU)?[$€£]\s?(?:{_AMOUNT})|(?<![\w.])(?:{_AMOUNT})\s?(?:€|£|(?:USD|EUR|GBP)\b))"
+    rf"(?:(?:US|CA|AU)?[$€£]\s?(?:{_AMOUNT})|(?<![\w.,])(?:{_AMOUNT})\s?(?:€|£|(?:USD|EUR|GBP)\b))"
     r"(?:\s?(?:/|per\b|a\b)\s?(?:mo(?:nth)?|yr|year|user|seat|member|week|day)\b)?", re.IGNORECASE)
 FREE = re.compile(r"\bfree\b", re.IGNORECASE)
 FORBIDS = re.compile(
     r"\b(?:no|not|never|don't|do not|without|zero)\b[^.!?]{0,60}\b(?:promot\w*|advertis\w*|ads?|spam\w*|solicit\w*|"
     r"market(?:ing)?|self[- ]?promo\w*)|\b(?:prohibited|forbidden|banned|not (?:be )?(?:allowed|permitted)|"
     r"will be (?:removed|deleted))\b", re.IGNORECASE)
+# Said of a rule that forbids, but for something
+BUT_FOR = re.compile(r"\b(?:outside|except|unless|only|without (?:\w+ ){0,2}(?:permission|approval|asking)|other than)\b",
+                     re.IGNORECASE)
 RULES_WORDS = re.compile(
     r"promot|advertis|sponsor|submit|submission|list your|add your|rules|guidelines|spam|solicit", re.IGNORECASE)
 
@@ -291,12 +305,15 @@ def its_address(name: str, urls: Iterable[str]) -> str | None:
 
 
 def promotion_of(said, rules: Claim | None) -> Promotion:
-    """What the model made of a place's rules, held against the words it quotes."""
+    """What the model made of a place's rules, held against the words it quotes: words that forbid it win,
+    so that no one is sent where he isn't wanted."""
     if rules is None:
         return "unknown"
-    if said not in ("allowed", "limited", "forbidden"):
-        return "limited"
-    return "limited" if said == "allowed" and FORBIDS.search(rules.quote) else said
+    if said in ("limited", "forbidden"):
+        return said
+    if FORBIDS.search(rules.quote):
+        return "limited" if BUT_FOR.search(rules.quote) else "forbidden"
+    return "allowed" if said == "allowed" else "unknown"
 
 
 # ── What changed ──────────────────────────────────────────────────
@@ -306,14 +323,14 @@ def _listed(amounts: list[str]) -> str:
         if amounts else "no price"
 
 
-def changed(old: Rival, new: Rival, texts: dict[str, str], since: date) -> list[Change]:
+def changed(old: Rival, new: Rival, texts: dict[str, str]) -> list[Change]:
     """What the same pages of a competitor say otherwise than in the last scan. texts: its pages that were
     read whole now. A page that wasn't read both times says nothing about a change."""
-    found, now = [], {page.url: page.prices for page in new.pages}
+    found, now = [], {page.url: page.prices for page in new.pages if page.url in texts}
     for page in old.pages:
         if page.url in now and set(page.prices) != set(now[page.url]):
             found.append(Change(
-                rival=new.name, kind="price", url=page.url, since=since,
+                rival=new.name, kind="price", url=page.url, since=page.read_on,
                 text=f"The prices on its page were {_listed(page.prices)} and are now {_listed(now[page.url])}.",
                 before=_listed(page.prices), now=_listed(now[page.url])))
     for claim in [c for c in (old.what, *old.offers) if c is not None]:
@@ -323,12 +340,13 @@ def changed(old: Rival, new: Rival, texts: dict[str, str], since: date) -> list[
     return found[:4]
 
 
-def newcomers(before: Scan, rivals: list[Rival]) -> list[Change]:
+def newcomers(before: Scan, named: list[Named]) -> list[Change]:
+    """Of all that is named now, looked at or not, what the last scan hadn't found."""
     known = {slug(r.name) for r in before.rivals} | {slug(n.name) for n in before.also_named}
-    return [Change(rival=r.name, kind="new", url=r.named.url, since=before.on,
-                   text=f"Not in the last scan: {r.named_by} site{'s' if r.named_by != 1 else ''} "
-                        f"name{'s' if r.named_by == 1 else ''} it now.", now=r.named.quote)
-            for r in rivals if slug(r.name) not in known]
+    return [Change(rival=n.name, kind="new", url=n.claim.url, since=before.on,
+                   text=f"Not in the last scan: {n.named_by} site{'s' if n.named_by != 1 else ''} "
+                        f"name{'s' if n.named_by == 1 else ''} it now.", now=n.claim.quote)
+            for n in named if slug(n.name) not in known][:MOST_RIVALS]
 
 
 # ── How good the result is ────────────────────────────────────────
@@ -361,7 +379,7 @@ def judged(kind: Kind, places: list[Place], rivals: list[Rival], tried: int, who
         notes.append("It ran out of time and stopped early.")
     if kind == GROWTH:
         if unknown := [p.name for p in places if p.promotion == "unknown"]:
-            notes.append(f"No rules on promotion found for {names(unknown)}: read them there first.")
+            notes.append(f"No clear rules on promotion found for {names(unknown)}: read them there first.")
     else:
         if unknown := [r.name for r in rivals if r.misses == 0 and r.price is None]:
             notes.append(f"No price found for {names(unknown)}.")
@@ -406,26 +424,37 @@ def drafts(scan: Scan) -> list[Draft]:
             suggested_action=f"Open {p.url}, read its rules, and decide whether to list or mention "
                              f"{scan.name} there yourself. Scout contacts nobody.",
             expected_benefit="People it is made for may find it") for p in fits]
-    found, by_name = [], {r.name: r for r in scan.rivals}
+    found = []
+    dearer = defaultdict(list)
     for c in scan.changes:
         if c.kind == "price":
-            family = f"{SOURCE} price {slug(c.rival)} "
-            found.append(Draft(
-                **common, family=family, ref=family + sha1(f"{c.url} {c.now}".encode()).hexdigest()[:12],
-                type="monetisation", title=f"{c.rival} changed the prices on its page"[:200],
-                rationale=f"{c.text} {c.rival} is a competitor of {scan.name}.",
-                signals=[f"Before: {c.before} ({c.url}, read {day(c.since)})",
-                         f"Now: {c.now} ({c.url}, read {day(scan.on)})"],
-                suggested_action=f"Look at {c.url} and see whether it changes anything for {scan.name}.",
-                expected_benefit="A price set with the market in view"))
-        elif c.kind == "new" and (rival := by_name.get(c.rival)) and rival.named_by > 1:
+            dearer[c.rival].append(c)
+    for name, changes in dearer.items():    # one for each competitor, however many of its pages changed
+        family = f"{SOURCE} price {slug(name)} "
+        now = " ".join(f"{c.url} {c.now}" for c in changes)
+        found.append(Draft(
+            **common, family=family, ref=family + sha1(now.encode()).hexdigest()[:12],
+            type="monetisation", title=f"{name} changed the prices on its page"[:200],
+            rationale=f"{' '.join(c.text for c in changes)} {name} is a competitor of {scan.name}.",
+            signals=[line for c in changes for line in (
+                f"Before: {c.before} ({c.url}, read {day(c.since)})",
+                f"Now: {c.now} ({c.url}, read {day(scan.on)})")],
+            suggested_action=f"Look at {changes[0].url} and see whether it changes anything for {scan.name}.",
+            expected_benefit="A price set with the market in view"))
+    rivals = {r.name: r for r in scan.rivals}
+    for c in scan.changes:
+        if c.kind != "new":
+            continue
+        rival = rivals.get(c.rival)
+        named_by, claims, url = (rival.named_by, (rival.named, rival.what, rival.price), rival.url) if rival else \
+            next(((n.named_by, (n.claim,), None) for n in scan.also_named if n.name == c.rival), (0, (), None))
+        if named_by > 1:
             found.append(Draft(
                 **common, ref=f"{SOURCE} rival {slug(c.rival)}", type="monetisation",
                 title=f"{c.rival} is a competitor Scout had not seen before"[:200],
-                rationale=f"{rival.named_by} sites name it beside products like {scan.name}, and the scan of "
+                rationale=f"{named_by} sites name it beside products like {scan.name}, and the scan of "
                           f"{day(c.since)} had not found it.",
-                signals=[proof(claim) for claim in (rival.named, rival.what, rival.price) if claim],
-                suggested_action=f"Look at {rival.url or rival.named.url} and see what it does that "
-                                 f"{scan.name} doesn't.",
+                signals=[proof(claim) for claim in claims if claim],
+                suggested_action=f"Look at {url or c.url} and see what it does that {scan.name} doesn't.",
                 expected_benefit="No surprise from a competitor"))
-    return sorted(found, key=lambda d: d.type != "monetisation" or " rival " in d.ref)
+    return found
