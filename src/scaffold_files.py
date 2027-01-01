@@ -40,9 +40,9 @@ GOAL_CHARS = 600
 TITLE_CHARS = 200         # of a task, which its column would let be 300
 TASKS = 10
 
-# Words of Austin's commands that stand where a project key may (/forge hide), and the names of the
-# other Forge builders
-RESERVED_KEYS = frozenset({"HIDE", "GROK", "LITE"})
+# Words of Austin's commands that stand where a project key may (/forge hide, /recommend today), and the
+# names of the other Forge builders
+RESERVED_KEYS = frozenset({"HIDE", "TODAY", "GROK", "LITE"})
 
 # What each type is, in a few words, and words in a spec that speak for it. The first that has two of
 # them is the guess, in this order; none: product-tool
@@ -398,22 +398,36 @@ def _assigned(match: re.Match) -> bool:
 # What a value is in code that only names a secret: a call, an attribute, or words with a number
 _CODE = re.compile(r"[a-z_][a-z0-9_]{0,30}(?:\.(?:[a-z_][a-z0-9_]{0,30}|[A-Za-z_]{1,40}))+|[a-z]+(?:[-_](?:[a-z]+|\d{1,3}))+")
 _LOGIN = re.compile(r"(?:[a-z][a-z0-9+]*://)?([^\s:/@]*):([^\s:/@]*)@?")
+_NO_PASSWORDS = ("password", "pass", "changeme", "postgres")  # what an example has in its place
 _LOCAL_HOST = re.compile(r"@?(?:(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|example\.(?:com|org|net))"
                          r"(?![\w-]|\.\w)|[a-z]+(?=[:/]))")
 
 
 def _harmless(match: re.Match) -> bool:
     """A match of SECRETS or SECRET_SHAPES that is no secret after all: the login of a database on the
-    same PC, or code that gets a value from somewhere."""
+    same PC whose password is none, or code that gets a value from somewhere."""
     found, after = match[0], match.string[match.end():match.end() + 40]
     if login := _LOGIN.fullmatch(found):
-        return login[1] == login[2] and bool(_LOCAL_HOST.match(after))
-    value = re.split(r"[:=]", found, maxsplit=1)[-1].strip(" \t'\"")
+        return login[2].casefold() in (login[1].casefold(), *_NO_PASSWORDS) and bool(_LOCAL_HOST.match(after))
+    name, _, value = re.sub("=", ":", found, count=1).partition(":")
+    value = value.strip(" \t'\"")
+    if "." not in value and after[:1] not in ("(", "[") and re.search(r"passw(?:or)?d|pwd", name.casefold()):
+        return False  # blue-horse-42 names nothing when it is a password
     return bool(re.match(r"[\w-]*[ \t'\"]*[:=]", found)) and (after[:1] in ("(", "[") or bool(_CODE.fullmatch(value)))
 
 
+# What a private key is without its first line: three lines or more of Base64 as wide as a PEM file's. Not
+# of hashes (hex alone), nor of what is public
+_KEY_BODY = re.compile(r"(?:^[ \t]*[A-Za-z0-9+/]{64}[ \t]*\r?\n){3}", re.MULTILINE)
+_PUBLIC = re.compile(r"-----BEGIN ((?:TRUSTED )?CERTIFICATE|(?:RSA )?PUBLIC KEY)-----[\sA-Za-z0-9+/=]*-----END \1-----")
+
+
+def _key_body(text: str) -> bool:
+    return any(re.search(r"[g-zG-Z+/]", m[0]) for m in _KEY_BODY.finditer(_PUBLIC.sub("", text)))
+
+
 def looks_secret(path: str, text: str) -> bool:
-    return bool(secret_path(path) or unsafe(text) or any(map(_assigned, ASSIGNED.finditer(text)))
+    return bool(secret_path(path) or unsafe(text) or _key_body(text) or any(map(_assigned, ASSIGNED.finditer(text)))
                 or any(not _harmless(m) for shape in (SECRETS, SECRET_SHAPES) for m in shape.finditer(text)))
 
 

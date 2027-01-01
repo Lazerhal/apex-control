@@ -219,10 +219,12 @@ def _name(given: str | None, idea: Idea) -> str:
 
 
 async def _key(db: AsyncSession, given: str | None, name: str) -> str:
+    """The key he chose, or a free one from the name (from "New project" if it has no letters for one)."""
     keys = (await db.execute(select(Project.key, Project.deleted_at).where(Project.key.is_not(None)))).all()
     if given is None:
         # Not the key of a deleted project either: its old change requests and documents carry it
-        found = starter.default_key(name, {key for key, _ in keys})
+        taken = {key for key, _ in keys}
+        found = starter.default_key(name, taken) or starter.default_key("New project", taken)
         if found is None:
             raise BuildRefused(422, "No project key can be made from the name. Choose one: key=ABC")
         return found
@@ -235,10 +237,25 @@ async def _key(db: AsyncSession, given: str | None, name: str) -> str:
     return given
 
 
-async def _folder(db: AsyncSession, given: str | None, name: str) -> str:
-    folder = given if given is not None else starter.default_folder(name)
-    if folder is None:
-        raise BuildRefused(422, "No folder can be made from the name. Choose one: folder=my-project")
+async def _folder(db: AsyncSession, given: str | None, name: str, idea_ref: str) -> str:
+    """The folder he chose, or the first free one of the name: quote-tracker, quote-tracker-2."""
+    if given is not None:
+        return await _free_folder(db, given)
+    folder = starter.default_folder(name) or f"project-{idea_ref}"
+    for number in range(1, 10):
+        end = f"-{number}" if number > 1 else ""
+        try:
+            return await _free_folder(db, folder[:starter.FOLDER_CHARS - len(end)].rstrip("-") + end)
+        except Taken as e:
+            taken = e
+    raise taken
+
+
+class Taken(BuildRefused):
+    """Another folder or project is there already."""
+
+
+async def _free_folder(db: AsyncSession, folder: str) -> str:
     if not re.fullmatch(starter.FOLDER_PATTERN, folder) or len(folder) > starter.FOLDER_CHARS:
         raise BuildRefused(422, "A folder is lower-case letters, digits and single dashes, at most "
                                 f"{starter.FOLDER_CHARS} characters, such as quote-tracker")
@@ -247,13 +264,13 @@ async def _folder(db: AsyncSession, given: str | None, name: str) -> str:
         raise BuildRefused(409, f"{shown} isn't a folder on this PC (SCAFFOLD_DIR)")
     target = root / folder
     if os.path.lexists(target):
-        raise BuildRefused(409, f"There is already something at {shown}/{folder}, and it stays as it is. "
+        raise Taken(409, f"There is already something at {shown}/{folder}, and it stays as it is. "
                                 "Choose another folder: folder=...")
     # One whose folder was moved or isn't there now still means that place
     for path in await db.scalars(select(Project.local_path).where(
             Project.local_path.is_not(None), Project.deleted_at.is_(None))):
         if os.path.normpath(os.path.expanduser(path)) == os.path.normpath(target):
-            raise BuildRefused(409, f"{shown}/{folder} is another project's folder in APEX")
+            raise Taken(409, f"{shown}/{folder} is another project's folder in APEX")
     return folder
 
 
@@ -270,7 +287,7 @@ async def make_plan(db: AsyncSession, idea: Idea, options: Options, guessed_type
     if kind not in types:
         raise BuildRefused(422, f"There is no template for that type. There is: {', '.join(sorted(types))}")
     name = _name(options.name, idea)
-    where = await _folder(db, options.folder, name)
+    where = await _folder(db, options.folder, name, name_ref)
     approved_at = given.get("at") if given else None
     plan = Plan(
         idea_id=idea.id, title=starter.default_name(idea.title),
@@ -441,13 +458,18 @@ async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest 
 
 
 async def request(db: AsyncSession, idea: Idea, plan: Plan | GitHubPlan, *, requested_by: str) -> ApprovalRequest:
-    """Files the request for a plan. One for the idea that still waits for Hunter gives way to it. idea
-    must be locked."""
+    """Files the request for a plan. One for the idea that still waits for Hunter gives way to it, but not
+    to a mere suggestion (L1, after a failure): the one that waits can still be carried out. idea must be
+    locked."""
+    # Held, in create()'s order, so that the level can't drop between here and the filing
+    await approvals.control_state(db, share=True)
+    suggestion = (await approvals.type_level(db, KIND, share=True)).level == "L1"
     # Locked before anything is decided: a /confirm at the same moment is over by now, or waits
     waiting = (await db.execute(
         select(ApprovalRequest)
         .where(ApprovalRequest.type.in_((KIND, GITHUB_KIND)), ApprovalRequest.status.in_(tuple(rules.OPEN)),
-               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id))
+               ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id),
+               *([ApprovalRequest.level == "L1"] if suggestion else []))
         .with_for_update())).scalars().all()
     under_way = await open_request(db, idea.id)
     if under_way is not None and under_way.status == "approved":

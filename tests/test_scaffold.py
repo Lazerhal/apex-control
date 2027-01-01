@@ -271,6 +271,9 @@ def files_raw(template):
     ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"x://shop:shop@localhost.shop.net/a"}, "s holds"),
     ({"s.py": b"db_password = 'correct horse battery staple'"}, "s.py holds"),
     ({"s.py": b"password = 'purple monkey'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword2024'"}, "s.py holds"),
+    ({"c.yml": b"password: hunter-secret-42"}, "c.yml holds"), ({"c": b"DB_PASSWORD=blue-horse-42"}, "c holds"),
+    ({"k.txt": b"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n" * 3}, "k.txt holds"),
+    ({"s": b"x://shop:password@db.example.net/a"}, "s holds"),
     ({"s.py": b"db_password: 'password!'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword!23'"}, "s.py holds"),
     ({"s.py": b"password = 'SuperSecretPassword'"}, "s.py holds"), ({"s.json": b'{"db_password": "MyStrongPassword"}'}, "s.json holds"), ({"README.md": b"password = 'MyPassword2024'"}, "README.md holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
 def test_files_that_may_not_be_there(template, why):
@@ -279,6 +282,8 @@ def test_files_that_may_not_be_there(template, why):
     harmless = b"access_token = oauth2_client.fetch_token()\ntoken = settings.oauth2_token\n<li data-key=\"section-1-heading\">"
     harmless += b"\nurl: postgres://postgres:postgres@localhost:5432/app\nPOSTGRES_PASSWORD: 'postgres'\n"
     harmless += b"passwordHint = 'eight or more letters'\npassword: 'At least 8 characters'\n"
+    harmless += b"DATABASE_URL=postgresql://user:password@localhost:5432/db\n" + b"0a" * 32 + b"\n" + b"1b" * 32 + b"\n"
+    harmless += b"2c" * 32 + b"\npassword = get_secret2('x')\npassword: config.db2.password\n"
     harmless += b"password: 'newPassword'\npassword = 'password'\npassword_key = 'my_password'\n"
     harmless += b"password: 'Current value'\npassword_label = 'new-password'\nPASSWORD_URL = '/new/password?a=b'\n"
     harmless += b'DB_PASSWORD: "${DB_PASSWORD:?set it in infra/.env}"\n'
@@ -324,7 +329,7 @@ async def test_asking_again_replaces_the_request(client, ready, db):
 
 @pytest.mark.parametrize("options, status, why", [
     ({"key": "apx"}, 409, "APX is taken"), ({"key": "A1"}, 422, "two to five letters"),
-    ({"key": "GROK"}, 422, "a word in Austin's commands"), ({"type": "infrastructure"}, 422, "no template for that type"),
+    ({"key": "today"}, 422, "a word in Austin's commands"), ({"type": "infrastructure"}, 422, "no template for that type"),
     ({"folder": "../x"}, 422, "lower-case letters"), ({"folder": ".git"}, 422, "lower-case letters"),
     ({"folder": "a--b"}, 422, "lower-case letters"), ({"folder": "x" * 41}, 422, "lower-case letters"),
     ({"folder": "apex-project-templates"}, 409, "already something at ~/repos/apex-project-templates"),
@@ -426,8 +431,8 @@ async def test_a_deleted_projects_idea_can_become_one_again(client, ready, place
     await make(client, ready)
     await client.delete(f"/api/projects/{await db.fetchval('select id from projects')}")
     assert (await client.get(path(ready))).json()["state"] == "ready"
-    assert "already something at ~/repos/quote-tracker" in await refused(client, ready, 409)
-    await make(client, ready, name="Better", folder="better")
+    assert "already something at ~/repos/quote-tracker" in await refused(client, ready, 409, folder="quote-tracker")
+    await make(client, ready, name="Better")
     assert left(places) == ["better", "quote-tracker"]
     assert await db.fetchval("select name from projects where deleted_at is null") == "Better"
 
@@ -510,6 +515,33 @@ async def test_an_update_of_apex_that_changes_a_files_text_stops_it(client, read
         await scaffold.run_job(sessions())
     assert await outcome(db, key) == ("failed", True) and "something changed since" in told[-1]
     assert left(places) == []
+
+
+async def test_a_suggested_folder_is_a_free_one(client, ready, places, db):
+    """The page has no field for another one before it has shown something."""
+    (places / "quote-tracker").mkdir()
+    await db.execute("update projects set local_path = null")
+    assert (await client.post(path(ready, "/preview"), json={})).json()["folder"] == "quote-tracker-2"
+    (places / "quote-tracker-2").mkdir()
+    assert (await client.post(path(ready, "/preview"), json={})).json()["folder"] == "quote-tracker-3"
+    assert "already something" in await refused(client, ready, 409, folder="quote-tracker")
+    await db.execute("update ideas set title = '見積もり'")
+    shown = (await client.post(path(ready, "/preview"), json={})).json()
+    assert (shown["name"], shown["folder"], shown["key"]) == ("見積もり", f"project-{ref(ready['id'])}", "NEP")
+    await make(client, ready)
+    assert (places / f"project-{ref(ready['id'])}" / "docs/spec.md").exists()
+
+
+async def test_a_suggestion_does_not_replace_a_request_that_can_be_done(client, ready, places, db):
+    first = await ask(client, ready)
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.scaffold', 'L1', 0) "
+                     "on conflict (type) do update set level = 'L1'")
+    second, third = await ask(client, ready), await ask(client, ready)
+    status = {f"A-{row['number']}": row["status"] for row in await db.fetch("select number, status from approval_requests")}
+    assert status == {first: "pending", second: "cancelled", third: "pending"}
+    await confirm(client, first)
+    await scaffold.run_job(sessions())
+    assert left(places) == ["quote-tracker"]
 
 
 async def test_asking_for_what_was_shown(client, ready, places, db):

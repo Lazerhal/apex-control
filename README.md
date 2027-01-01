@@ -774,7 +774,8 @@ When the spec, the templates or anything else changed since, it makes nothing an
 writes over a folder, a repo or a project key that is there. A try that fails takes away what it made and
 drops `idea.scaffold` to L1 like any failure (`/promote idea.scaffold` brings it back to L3); one that APEX
 was stopped in is cleared up and done again. While APEX is paused it waits. When you delete the project, the
-idea goes back to its approved spec and can become one again; the folder stays, so choose another.
+idea goes back to its approved spec and can become one again; the folder stays, and the next one
+is called `quote-tracker-2`.
 
 **GitHub** is a step of its own, for when you want it: `/build ref repo github` (or Put it on GitHub on the
 Ideas page) files a request (`idea.scaffold.github`, L3 too) for a new repo of the same name under
