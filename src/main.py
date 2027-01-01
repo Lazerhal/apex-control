@@ -13,7 +13,7 @@ from src.api.routers import (approvals, change_requests, costs, docs, findings, 
 from src.api.routers import decisions, kill_score, prompt_archive, reports, reuse, search
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
-from src.api.routers import austin, friction, grok, idea_intake, weekly
+from src.api.routers import austin, connector, friction, grok, idea_intake, weekly
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -77,6 +77,8 @@ app.add_middleware(
 app.include_router(auth_router.router)
 # Claude Code's metrics: its own key (APEX_CLAUDE_OTEL_KEY), checked by the route itself
 app.include_router(claude_tokens.otel_router)
+# Claude sessions on this PC: its own two keys (APEX_CONNECTOR_*_KEY), checked by the route itself
+app.include_router(connector.router)
 
 # Protected routes — require valid session token
 app.include_router(projects.router, dependencies=[Depends(get_current_user_or_bot)])

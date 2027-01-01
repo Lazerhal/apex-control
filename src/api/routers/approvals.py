@@ -119,6 +119,11 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
     if data.type == IDEA_SPEC or data.type.startswith(IDEA_SPEC + "."):
         raise HTTPException(status_code=422, detail=f"{IDEA_SPEC} is filed with /build "
                                                     "(POST /api/ideas/{id}/build)")
+    # So are a Claude session's proposals: the connector files them, and its job does what they say
+    from src.connector.proposals import PREFIX as CONNECTOR
+    if data.type == CONNECTOR or data.type.startswith(CONNECTOR + "."):
+        raise HTTPException(status_code=422, detail=f"{data.type} is filed only through the Claude "
+                                                    "connector")
     # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
     # file one that way; anyone else's waits for an OK
     automatic = user.get("type") == "bot"
