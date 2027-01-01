@@ -7,8 +7,10 @@ import {
   KIND_LABELS, day, failureLines, link, promotion, proof, shownScans, startError, summary,
 } from '@/lib/scans';
 
-// While a scan is going, how often the page looks for it
+// How often the page looks for news while a scan is going, and while it knows of none: Telegram and
+// the daily job start scans too
 const POLL_MS = 15_000;
+const IDLE_MS = 60_000;
 
 const button = {
   padding: '6px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)',
@@ -135,17 +137,22 @@ export function ScansSection({ project }: { project: string }) {
   useEffect(() => { load(); }, [load]);
 
   const going = page?.going ?? null;
+  const every = going ? POLL_MS : IDLE_MS;
   useEffect(() => {
-    if (!going) return;
-    const timer = setInterval(load, POLL_MS);
-    return () => clearInterval(timer);
-  }, [going, load]);
+    // A tab in the background asks nothing, and catches up when it is looked at
+    const look = () => { if (!document.hidden) load(); };
+    const timer = setInterval(look, every);
+    document.addEventListener('visibilitychange', look);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', look); };
+  }, [every, load]);
 
   const start = async (kind: ScanKind) => {
     setStarting(true);
     setError(null);
     try {
-      await apiFetch('/api/scout/scans', { method: 'POST', body: JSON.stringify({ project: key, kind }) });
+      const going: ScansPage['going'] = await apiFetch('/api/scout/scans', { method: 'POST', body: JSON.stringify({ project: key, kind }) });
+      // From the answer, so that the page follows it even if the load below fails
+      setPage(now => now && { ...now, going });
     } catch (e) {
       console.error(e);
       setError(startError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));

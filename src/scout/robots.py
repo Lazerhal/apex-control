@@ -6,7 +6,7 @@ a tie, and * and $ mean what they do to the search engines.
 """
 import re
 from dataclasses import dataclass
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 AGENT = "apex-scout"    # as in web.HEADERS, without its version
 MAX_CHARS = 512 * 1024   # as much as RFC 9309 asks a reader to take
@@ -15,9 +15,12 @@ MAX_LINE = 2_000
 
 
 def _normal(path: str) -> str:
-    """One way to write a path: everything but the plain characters as %XX, in capitals."""
-    text = quote(path, safe="/%?&=#:;,+@!$'()*~[]-._")
-    return re.sub(r"%[0-9a-fA-F]{2}", lambda m: m[0].upper(), text)
+    """One way to write a path: plain characters as they are (%70 is p), all others as %XX in capitals.
+    Those with a meaning of their own stay as the site wrote them: %2F is no slash."""
+    def one(found: re.Match) -> str:
+        char = unquote(found[0], "latin-1")
+        return char if char.isascii() and (char.isalnum() or char in "-._~") else found[0].upper()
+    return re.sub(r"%[0-9a-fA-F]{2}", one, quote(path, safe="/%?&=#:;,+@!$'()*~[]-._"))
 
 
 def _fits(rule: str, path: str) -> bool:

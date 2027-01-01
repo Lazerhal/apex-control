@@ -41,7 +41,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.browser import public_page
@@ -278,7 +278,9 @@ class _Run:
         for result in results:
             if self.late():
                 break
-            if page := await self.reader.read(result):
+            page = await self.reader.read(result)
+            # An address can lead to another: what holds for the results holds for where it led
+            if page and page not in pages and public_page(page.url) and not self.is_own(page.url):
                 pages.append(page)
         return pages
 
@@ -394,7 +396,8 @@ async def _growth(run: _Run) -> dict:
         own = [p for p in pages if rules.on_its_site(found.name, p.url)]
         if not run.late():
             results = await run.search(f"{found.name} rules self-promotion advertise submit")
-            own += await run.read([r for r in results if rules.on_its_site(found.name, r.url)][:2])
+            read = await run.read([r for r in results if rules.on_its_site(found.name, r.url)][:2])
+            own += [p for p in read if rules.on_its_site(found.name, p.url)]
         own = list({p.url: p for p in own}.values())[-PAGES_ASKED:]
         said, promise = {}, None
         if own and not run.late():
@@ -412,25 +415,31 @@ async def _growth(run: _Run) -> dict:
 
 async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tuple[Rival, dict[str, str]]:
     """The competitor with what it says on its own pages, and the text of those read whole now."""
+    async def pages_of(results: list[SearchResult]) -> list[scan_web.Read]:
+        """Those that are still its own where they lead: a page that was sold or given up isn't."""
+        return [p for p in await run.read(results) if rules.on_its_site(rival.name, p.url)]
     known = {p.url: p for p in old.pages} if old else {}
     # The same pages as last time, so that what differs is a change
-    own = await run.read([SearchResult(url, rival.name, "") for url in known])
-    if known and not any(url in run.reader.tried for url in known):
+    own = await pages_of([SearchResult(url, rival.name, "") for url in known])
+    missed = {url for url in known if url in run.reader.tried}
+    if known and not own and not missed:
         return old, {}      # no room or time was left for it: it is as it was, and no miss
     if not any(p.whole for p in own) or (old and old.price is None):
         results = await run.search(f"{rival.name} {what} pricing") if not run.late() else []
-        own += await run.read([r for r in results if rules.on_its_site(rival.name, r.url)][:2])
+        own += await pages_of([r for r in results if rules.on_its_site(rival.name, r.url)][:2])
     own = list({p.url: p for p in own}.values())
     whole = {p.url: p.text for p in own if p.whole}
     pages = [RivalPage(url=url, prices=rules.prices(text), read_on=run.today) for url, text in whole.items()]
-    # A page that couldn't be read this time keeps what it said, with its date, for some scans
-    pages += [p.model_copy(update={"misses": p.misses + 1}) for p in known.values()
-              if p.url not in whole and p.misses + 1 < rules.MOST_MISSES]
+    # A page that couldn't be read this time keeps what it said, with its date, for some scans. One that
+    # there was no room or time for is as it was
+    missed -= set(whole)
+    pages += [p.model_copy(update={"misses": p.misses + (p.url in missed)}) for p in known.values()
+              if p.url not in whole and p.misses + (p.url in missed) < rules.MOST_MISSES]
     pages = sorted(pages, key=lambda p: not p.prices)[:PAGES_ASKED]
     kept = {p.url for p in pages}
     rival = rival.model_copy(update={
         "url": rules.its_address(rival.name, [p.url for p in own]) or (old.url if old else None), "pages": pages,
-        "misses": old.misses + 1 if known and not whole else 0})
+        "misses": old.misses + (missed == set(known)) if known and not whole else 0})
 
     def still(claims) -> list[Claim]:
         """What it said last time and still says, as of today, or said on a page that couldn't be read."""
@@ -647,6 +656,16 @@ def running() -> Running | None:
     return _running
 
 
+async def _note(event_id: uuid.UUID, found: Scan) -> None:
+    """Puts the scan's notes into the one that is stored, so that the Scout page has them too."""
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(update(Event).where(Event.id == event_id).values(payload=found.model_dump(mode="json")))
+            await db.commit()
+    except Exception:
+        logger.exception("A note on the scan of event %s was not kept", event_id)
+
+
 async def _do(project: Project, kind: Kind, actor: str, tools: Tools | None) -> Scan:
     """Scans, keeps it and files its findings. A failure is kept as an event, and raised."""
     started = time.monotonic()
@@ -659,8 +678,9 @@ async def _do(project: Project, kind: Kind, actor: str, tools: Tools | None) -> 
                 found = await scan(kind, project, before, tools or Tools.from_settings(get_settings()))
         except TimeoutError:
             raise ScanError(f"it took longer than {MOST_SECONDS // 60} minutes") from None
-        if await emit(KIND, EVENT_SOURCE, module="scout", payload=found.model_dump(mode="json"),
-                      latency_ms=int((time.monotonic() - started) * 1000), **about) is None:
+        event = await emit(KIND, EVENT_SOURCE, module="scout", payload=found.model_dump(mode="json"),
+                           latency_ms=int((time.monotonic() - started) * 1000), **about)
+        if event is None:
             raise ScanError("the scan could not be stored")
         try:
             await _keep_findings(found)
@@ -668,6 +688,7 @@ async def _do(project: Project, kind: Kind, actor: str, tools: Tools | None) -> 
             # The scan itself is kept and good
             logger.exception("The findings of Scout's %s scan of %s", kind, project.key)
             found.notes.append(NOT_FILED)
+            await _note(event.id, found)
         return found
     except Exception as e:
         reason = str(e) if isinstance(e, ScanError) else f"internal error ({type(e).__name__})"

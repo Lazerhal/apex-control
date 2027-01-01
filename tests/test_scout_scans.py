@@ -37,6 +37,11 @@ ABOUT = "Makes a deck plan and its cut list for people who build their own deck.
     ("User-agent: *\nAllow: /\n\nUser-agent: apex-scout\nDisallow: /", "/a", False),
     ("User-agent: other\nUser-agent: *\nDisallow: /a", "/a", False),    # two names, one group
     ("User-agent: *\nDisallow: /caf%C3%A9", "/café", False),
+    ("User-agent: *\nDisallow: /private", "/%70rivate/x", False),       # %70 is a plain p, on either side
+    ("User-agent: *\nDisallow: /%70rivate%2d1", "/private-1", False),
+    ("User-agent: *\nDisallow: /a/b", "/a%2fb", True),                  # an escaped slash is no slash
+    ("User-agent: *\nDisallow: /a%2fb", "/a%2Fb", False),
+    ("User-agent: *\nDisallow: /a%2570", "/a%70", True),                # decoded once only
     ("# all of it\nuser-agent : *\ndisallow : /a # private", "/a", False),
     ("User-agent: other\nDisallow: /", "/a", True),
     ("User-agent: *\nDisallow: /", "/robots.txt", True),
@@ -134,6 +139,19 @@ async def test_a_redirect_is_held_against_the_other_sites_rules():
     reader, _ = make_reader(web)
     assert await reader.read(SearchResult("https://a.example/go", "T", "")) is None
     assert web.read == ["https://a.example/go"]
+
+
+async def test_a_page_is_named_by_where_it_was_found():
+    def to(url):
+        return httpx.Response(301, headers={"location": url})
+    web = Web(pages={"https://a.example/old": to("https://b.example/new"), "https://b.example/new": "<p>Hello there</p>",
+                     "http://a.example/p": to("https://www.a.example/p/"), "https://www.a.example/p/": "<p>The same</p>"})
+    reader, _ = make_reader(web)
+    moved = await reader.read(SearchResult("https://a.example/old", "A's own title", "s", "2026-01-01"))
+    assert moved == scan_web.Read("https://b.example/new", "", "Hello there", True)
+    assert await reader.read(SearchResult("https://b.example/new", "B", "")) is moved    # not read twice
+    # https, www. and a slash at the end make no other page: it keeps the address the last scan knows
+    assert (await reader.read(SearchResult("http://a.example/p", "P", ""))).url == "http://a.example/p"
 
 
 async def test_it_waits_between_two_reads_of_a_site():
@@ -552,6 +570,44 @@ async def test_no_room_or_time_left_is_no_miss(monkeypatch):
     assert third.rivals[0].price == first.rivals[0].price and third.rivals[0].offers == first.rivals[0].offers
 
 
+async def test_a_page_there_was_no_room_for_is_as_it_was(monkeypatch):
+    first = await scans.scan(COMPETITORS, a_project(), None, make_tools(two_pages(), Model("nvidia", rival_answers())))
+    first = Scan.model_validate_json(first.model_dump_json().replace(str(first.on), "2026-12-01"))
+    before = {p.url: p for p in first.rivals[0].pages}
+    monkeypatch.setattr(scan_web, "MOST_PAGES", 3)      # two for the first searches, one for its two pages
+    for _ in range(4):
+        web = two_pages()
+        last = await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))
+        unread = [p for p in last.rivals[0].pages if p.url not in web.read]
+        assert unread == [before[p.url] for p in unread] and len(unread) == 1
+        first = last.model_copy(update={"on": first.on})
+    assert len(last.rivals[0].pages) == 2 and last.rivals[0].offers and last.rivals[0].misses == 0
+
+
+@pytest.mark.parametrize("to", ["https://parked.example/", "https://deckplans.example/", "http://192.168.1.1/"])
+async def test_a_page_that_leads_to_another_site_is_not_the_competitors(to):
+    """Sold, parked or given up: what stands there isn't what the competitor says."""
+    first = await scans.scan(COMPETITORS, a_project(), None, make_tools(Web(**rival_web()), Model("nvidia", rival_answers())))
+    web = Web(**rival_web())
+    web.pages["https://deckpro.example/pricing"] = httpx.Response(302, headers={"location": to})
+    web.pages[to] = "<h1>DeckPro designs your deck</h1><p>Plans from $99 a month.</p>"
+    second = await scans.scan(COMPETITORS, a_project(live_url="https://deckplans.example"), first,
+                              make_tools(web, Model("nvidia", rival_answers())))
+    deck = second.rivals[0]
+    assert (deck.misses, deck.price.quote, second.changes) == (1, "Plans from $9 a month", [])
+    assert "$99" not in second.model_dump_json()
+
+
+async def test_a_pricing_page_that_moved_on_its_own_site():
+    first = await scans.scan(COMPETITORS, a_project(), None, make_tools(Web(**rival_web()), Model("nvidia", rival_answers())))
+    web = Web(**rival_web("$12"))
+    web.pages["https://deckpro.example/plans"] = web.pages["https://deckpro.example/pricing"]
+    web.pages["https://deckpro.example/pricing"] = httpx.Response(301, headers={"location": "/plans"})
+    deck = (await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))).rivals[0]
+    assert (deck.price.quote, deck.price.url, deck.misses) == ("Plans from $12 a month", "https://deckpro.example/plans", 0)
+    assert {p.url: p.misses for p in deck.pages} == {"https://deckpro.example/plans": 0, "https://deckpro.example/pricing": 1}
+
+
 async def test_a_competitor_without_a_page_of_its_own_is_no_miss():
     before = None
     for _ in range(5):
@@ -600,6 +656,7 @@ async def test_a_scan_is_good_when_only_its_findings_fail(client, db, monkeypatc
         await scans.run_job(make_tools(Web(**GROWTH_WEB), Model("nvidia", growth_answers())))
     page = (await client.get("/api/scout/scans")).json()
     assert len(page["latest"]) == 1 and page["failures"] == []
+    assert page["latest"][0]["notes"][-1] == scans.NOT_FILED    # and so does whoever reads it on the page
 
 
 def test_a_new_competitor_gets_a_place():
