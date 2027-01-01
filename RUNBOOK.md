@@ -728,19 +728,23 @@ at <https://coolify.io/docs/core/backup-and-recovery/instance-restore>. In this 
 
 ### The whole PC is lost
 
-In this order, with Claude. The services and `apex-deploy` in step 5 have to be written again, because
-their files are in no backup (below).
+In this order, with Claude.
 
-1. Windows, WSL with Ubuntu and systemd, mirrored networking, the NVIDIA driver, Docker, Ollama, rclone.
+1. Windows, WSL with Ubuntu and systemd, mirrored networking, the NVIDIA driver, Docker, Ollama, rclone,
+   and Node with nvm.
 2. The backup key from Bitwarden into `/etc/apex-backup/rclone.conf`, then
    [get the files](#get-the-files) from Google Drive
    ([details](infra/backup/README.md#if-the-pc-is-lost)).
 3. The repos from GitHub into `~/repos`. In `apex-control`: the `.env` from the backup, and
-   `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`.
+   `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`, then
+   `cd src/dashboard && npm ci && npm run build`.
 4. Coolify, then start APEX's database in it. If its container has another name now, run
    `export APEX_DB_CONTAINER=` with that name first. Then [the database](#the-database), steps 1 and
    3 to 5, with `--no-owner` added to `pg_restore`.
-5. APEX's services and `apex-deploy`, then step 6 of the database.
+5. APEX's scripts and services: copy them from `infra/pc/` to where [its README](infra/pc/README.md) says,
+   and change what is different on this PC. Write the heartbeat's script and the sudo rules again (the same
+   README says what they do). After `sudo systemctl daemon-reload`, do step 6 of the database, then
+   `sudo systemctl enable --now` for the services and timers.
 6. The stacks in `infra/`: LiteLLM first, then Langfuse, Hermes, SearXNG, Listmonk, Plausible, the site
    and the monitoring. Each README has its setup.
 7. The tunnel ([a new token](README.md#rotating-the-cloudflare-tunnel-token)). Its addresses are kept at
@@ -752,7 +756,7 @@ their files are in no backup (below).
 
 | What | If it is lost |
 | --- | --- |
-| `apex-deploy`, the nightly backup's own script, the heartbeat, and the systemd files of `apex-api`, `apex-bot`, `apex-dashboard`, `apex-forge` and `apex-rc` | **Written again by hand.** They are only on the PC, not in this repo |
+| The heartbeat's script (it holds a key), and the sudo rules for `apex-deploy` | Written again by hand: [infra/pc](infra/pc/README.md) says what they do |
 | `~/.config/apex` (the Forge worker's settings, the Google login, the worker's GitHub login) | Made again: the README's setup steps and section 9 |
 | The `.env` of LiteLLM, Langfuse, Hermes, SearXNG and the monitoring | From Bitwarden, if every key was saved there |
 | Uptime Kuma, Beszel and Dozzle: what they watch, and their history | Set up again by hand |

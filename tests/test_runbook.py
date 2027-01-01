@@ -17,8 +17,8 @@ CODE = "\n".join([body for _, body in BLOCKS]
                  + re.findall(r"`([^`\n]+)`", re.sub(r"^ *```.*?^ *```", "", TEXT,
                                                      flags=re.MULTILINE | re.DOTALL)))
 
-# Named in the runbook and not made by this repo: only on the PC, or rclone's two remotes
-ONLY_ON_THE_PC = {"apex-deploy", "apex-backup", "apex-control", "apex-local", "apex-offsite"}
+# Named in the runbook, but no service or script: this repo, and rclone's two remotes
+NOT_A_SCRIPT = {"apex-control", "apex-local", "apex-offsite"}
 # From PR #152, which is still open. Once it is merged, infra/ has them: take this out then
 NOT_MERGED_YET = {"apex-images", "apex-comfyui"}
 
@@ -52,7 +52,7 @@ def test_every_service_and_script_exists():
     files = {path.name.split(".")[0] for path in (ROOT / "infra").rglob("apex-*")}
     named = set(re.findall(r"(?<![\w./~-])apex-[a-z]+(?:-[a-z]+)*", CODE))
     assert {"apex-api", "apex-rc", "apex-supervisor", "apex-restore-test"} <= named
-    assert named - units - files - ONLY_ON_THE_PC - NOT_MERGED_YET == set()
+    assert named - units - files - NOT_A_SCRIPT - NOT_MERGED_YET == set()
 
 
 def test_every_module_script_and_folder_exists():
