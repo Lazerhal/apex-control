@@ -319,6 +319,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         title, comment = idea.title, action.get("comment")
         system, user = idea_spec.prompt(idea, comment)
         before = idea.structured_description if comment else None
+        answers = idea_spec.answers(idea)
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(system, user, task_type="idea.spec", sensitive=True, whole=True)
@@ -368,11 +369,14 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             await _end(db, req, "failed", f"{name}: no spec kept, {why}.", counts=False)
             return why
         number = idea_spec.keep(idea, spec[:MAX_SPEC_CHARS], idea_spec.MODEL, comment).number
+        missed = idea_spec.answers(idea) != answers
         await approvals.record_outcome(db, req, "ok", "idea-specs")
     await _tell(f"Spec ready for the idea {ref(idea_id)}{f', version {number}' if number > 1 else ''}: "
                 f"{title[:100]}\n"
                 + (f"Nothing under {idea_spec.listed(absent)}: the local model left that out.\n"
                    if absent else "")
+                + (f"What you said about the idea while it was drafted is not in it: /build {ref(idea_id)} "
+                   "redo drafts it again with that.\n" if missed else "")
                 + f"/build {ref(idea_id)} shows it, to approve or change.")
     try:
         await emit("idea.spec_ready", "api", module="core",
