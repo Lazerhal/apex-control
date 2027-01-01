@@ -10,6 +10,7 @@ those (problems_in):
   never in a sentence that promises something
 - a yes to the job needs his yes
 - a name in the middle of a sentence has to be in what he gave
+- a web or email address has to be in Hunter's words: theirs could lead anywhere
 
 What fails is asked for once more. What still fails is put between marks, [check: ...], and the model
 itself leaves what it isn't told as [fill in: ...]. So he always gets a draft, and what rests on
@@ -27,7 +28,7 @@ from src.idea_build import storable
 from src.scribe.diff_summary import LINK, Known, fenced
 from src.scribe.validate import SECRETS
 from src.ventures import drafts
-from src.ventures.promotion import NAME, NOT_NAMES
+from src.ventures.promotion import ADDRESS, NAME, NOT_NAMES
 from src.ventures.shop import LABELS, ROLE, Ask, Facts
 
 TASK = "ventures.shop"     # in model_runs
@@ -141,6 +142,8 @@ OWN_NO = re.compile(r"\b(?:can'?t|cannot|can not|won'?t|unable|decline|not (?:su
                     r"|have to (?:check|look|see|think))\b", re.IGNORECASE)
 # What he wants to ask them or find out is no yes: "ask if we can", "check whether that works"
 _TO_ASK = re.compile(r"\b(?:ask|check|see|know|find out|wonder)\w*(?: \w+)? (?:if|whether|what|how)\b[^.,;\n]*", re.IGNORECASE)
+# A file they sent along is no address: bracket.pdf
+_FILE = re.compile(r"\.(?:pdf|ste?p|stl|dxf|dwg|ige?s|sldprt|f3d|3mf|jpe?g|png|docx?|xlsx?)\Z", re.IGNORECASE)
 # Words with a capital that are no names
 PLAIN_CAPITALS = NOT_NAMES | frozenset("CNC CAD CAM PDF STEP DXF DWG RFQ PO OK FYI PS Hey Dear".split()) | {"I"}
 
@@ -216,11 +219,17 @@ def states(sentence: str, theirs: Said) -> bool:
 def wrong_in(sentence: str, ground: Ground) -> list[str]:
     """What in the sentence rests on nothing Hunter said, in words the model can use to do better."""
     text = drafts.MARK.sub(" ", sentence.replace("’", "'"))
+    addresses = [a for found in ADDRESS.findall(text) if (a := found.rstrip(".,;:!?)\"'”’"))
+                 and not ground.own.known.has(a) and not (_FILE.search(a) and ground.theirs.known.has(a))]
+    unknown_link = LINK.search(text) and not ADDRESS.search(text)
+    text = LINK.sub(" ", ADDRESS.sub(" ", text))  # what is in one is no number or name of its own
     asked = _ASKS.sub(" ", text)
     promises = bool(PROMISE.search(asked))
     to_them = bool(_TO_THEM.search(text))
     said, own, theirs = Said.of(text), ground.own, ground.theirs
     wrong = []
+    if addresses or unknown_link:
+        wrong.append("write no web or email address that the owner didn't give" + (f": {', '.join(addresses)}" if addresses else ""))
 
     def unbacked(mine: frozenset, known: frozenset, other: frozenset, as_theirs: bool) -> list:
         """Those not in Hunter's words, but for what is repeated as the other side's."""
@@ -317,8 +326,6 @@ def unusable(words: Words | None) -> str | None:
     said = f"{words.subject}\n{words.text}"
     if SECRETS.search(said):
         return "something in it looks like a key or password"
-    if LINK.search(said):
-        return "write no web address"
     if len(words.text) > drafts.MAX_TEXT - 2 * MAX_CHARS:
         return f"far too long: at most {MAX_CHARS} characters"
     return None

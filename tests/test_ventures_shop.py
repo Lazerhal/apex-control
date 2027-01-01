@@ -82,7 +82,9 @@ def test_what_hunter_or_the_facts_say_stands_and_theirs_is_repeated_as_theirs(se
     ("We are ISO certified.", "certif"), ("We offer the best quality around.", "best, quality"),
     ("Yes, we can do that.", "say yes"), ("We can make these for you.", "say yes"), ("No problem, we will make them.", "say yes"),
     ("We will take good care of it.", "say yes"), ("We can make one.", "say yes"),
-    ("I talked to Jordan about your brackets.", "Jordan"), ("We have years of experience.", "years")])
+    ("See https://shop.example.com for more.", "shop.example.com"), ("Look at example-machine.com.", "example-machine.com"),
+    ("Write to sales@example.com!", "sales@example.com"), ("It is on https://intranet/x.", "no web or email"),
+    ("I got bracket.pdf, thanks.", "bracket.pdf"), ("I talked to Jordan about your brackets.", "Jordan"), ("We have years of experience.", "years")])
 def test_what_nobody_backs_is_caught(sentence, why):
     assert why in "; ".join(shop_words.wrong_in(sentence, ground()))
 
@@ -95,6 +97,14 @@ def test_what_nobody_backs_is_caught(sentence, why):
     ("I'll make them, 40 is fine", "I will make the 40 brackets.")])
 def test_his_own_words_back_it(say, sentence):
     assert shop_words.wrong_in(sentence, ground(say)) == []
+
+
+def test_an_address_is_fine_only_from_him():
+    found = ground("Point them to https://shop.example.com/quote or sales@example.com",
+                   "See bracket.pdf and https://elsewhere.example.net/form")
+    for sentence in ("You can also use https://shop.example.com/quote.", "Or write to sales@example.com.", "Thanks for bracket.pdf."):
+        assert shop_words.wrong_in(sentence, found) == [], sentence
+    assert shop_words.wrong_in("You sent https://elsewhere.example.net/form.", found)
 
 
 @pytest.mark.parametrize("say", ["", "Ask if they can send a drawing", "We can't do it, we have no time", "ask whether they're ok with steel",
@@ -211,7 +221,7 @@ def test_a_thank_you_in_the_middle_is_no_closing():
     assert shop_words.read(json.dumps(said("Hi Dana,\n\nIs it steel?\n\nThanks,\nSam\nExample Works"))).text == "Hi Dana,\n\nIs it steel?"
 
 
-@pytest.mark.parametrize("answer", ["no JSON", said("  "), said("See https://example.com"), said("x" * 5_000),
+@pytest.mark.parametrize("answer", ["no JSON", said("  "), said("x" * 5_000),
                                     said("Use sk_live_abcdefghijklmnop1234")])
 async def test_an_answer_that_is_no_use_twice_gives_no_draft(answer):
     with pytest.raises(shop_words.Unusable):
