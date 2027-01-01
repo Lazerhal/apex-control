@@ -32,6 +32,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
+- `src/nexus.py` — Nexus's map: every module, its state, and the traffic between them, for the Map page
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -1850,6 +1851,44 @@ mains it ends at the agent's refusal (APEX starts the containers again and stays
 after). The full test is a real one: the UPS unplugged from the wall, with `UPS_SHUTDOWN=true` and
 a short `UPS_CANCEL_MINUTES`. The drill refuses to start during a real outage, and the job takes
 no round while it runs.
+
+## The Nexus map
+
+The Map page (`/dashboard/map`) shows every module of APEX in 3D and the traffic between them, with the
+same in a list under it. Height says what a module is for: on top how you steer APEX (Austin, the
+dashboard), in the middle Core and what does the work, below what watches the sites and runs the PC.
+
+**Traffic is events, and nothing else.** `GET /api/nexus` (`src/nexus.py`) reads the last 24 hours of the
+`events` table. Each event names the part that wrote it (`source`), the module it belongs to and, for some,
+who asked (`actor`); `travel()` turns those into "from this module to that one". An event that names
+only one end is that module's own work and draws no line. So two things are left out on purpose: requests
+that don't say who made them, and the good runs of jobs that run many times a day, which write no event
+(the list still says when a module's jobs last ran). A payload never leaves the API.
+
+A new part that writes events goes into `SOURCES` there, or `OUTSIDE` if it is no module; a test fails
+until it does. A new module also gets a place in `SPOTS` (`src/dashboard/lib/nexus.ts`).
+
+**States in words.** Needs a look: a job failed, missed its run or was cut off, the scheduler stands
+still, a machine alert is open, or the readings from Windows stopped within the last week. Paused: `/pause`, or Hermes while a game
+runs. Working: a job or a build runs, or requests wait. Fine, or Quiet when nothing was logged for a day.
+
+**Live.** The page listens to the event stream (`/api/events/stream`), and asks for the map again when an
+event comes, at most twice a second, and once a minute besides. New events travel their line as a
+dot, red when they ended in an error. While the tab is hidden nothing runs, the stream included; what
+happened meanwhile is in the counts and never travels late.
+
+**It gives way.** The map draws only when something changed, and how much it may draw follows the GPU broker:
+
+| On the PC | The map |
+| --- | --- |
+| A `gaming` hold (`/gpu gaming`, or Morpheus sees a game), or a shutdown after a power loss | No 3D: the list. "Show 3D anyway" draws it standing still, for another device |
+| An `in_use` hold, a model at work, Quiet Build or Covert mode, or the card over 70% busy | 3D, standing still: a line lights up when an event passes |
+| Anything else | 3D, with events that travel |
+
+A device that asks for less motion gets the list first. One that can't run 3D, or only on its
+processor, gets the list. The 3D comes from three.js (MIT), about 140 KB, loaded only on this page.
+
+There is nothing to set up.
 
 ## GitHub ingestor and the Integrations page
 

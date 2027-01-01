@@ -4,6 +4,7 @@ import { api } from '@/lib/api';
 
 const NAV = [
   { href: '/dashboard', label: 'Portfolio', icon: '◈' },
+  { href: '/dashboard/map', label: 'Map', icon: '✶' },
   { href: '/dashboard/projects', label: 'Projects', icon: '⬡' },
   { href: '/dashboard/tasks', label: 'Tasks', icon: '◻' },
   { href: '/dashboard/ideas', label: 'Ideas', icon: '◇' },

@@ -14,6 +14,7 @@ from src.api.routers import decisions, kill_score, prompt_archive, reports, reus
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
 from src.api.routers import austin, friction, grok, idea_intake, weekly
+from src.api.routers import nexus
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -116,6 +117,7 @@ app.include_router(gpu.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(weekly.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(friction.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(grok.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(nexus.router, dependencies=[Depends(get_current_user_or_bot)])
 # The two routes the Windows agent's own key opens too: its readings and its GPU hold
 app.include_router(machine.agent_router, dependencies=[Depends(get_current_user_bot_or_morpheus)])
 app.include_router(gpu.agent_router, dependencies=[Depends(get_current_user_bot_or_morpheus)])
