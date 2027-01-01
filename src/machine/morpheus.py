@@ -25,6 +25,7 @@ once, within CARRY_OUT_WITHIN of its approval, and its outcome counts like any o
 drops the type back a level. When the agent can't be reached the request waits for the next
 round, and fails once CARRY_OUT_WITHIN has passed.
 """
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -35,7 +36,7 @@ import httpx
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import approval_rules as rules
+from src import approval_rules as rules, outside_check
 from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
 from src.machine.modes import EXTRA_ACTIONS, MODES, Mode, is_set_up
@@ -531,6 +532,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             if step["action"] in POWER_ACTIONS:
                 note = f"{name}: " + power_summary(step["action"], answer.get("in_seconds"),
                                                    repeated=answer.get("repeated") is True)
+            if step["action"] == "shutdown":
+                # So the check outside the PC doesn't take it for a failure
+                await outside_check.announce_shutdown(answer.get("in_seconds"))
             done.append(step)
         outcome = "ok"
         if skipped:
@@ -549,6 +553,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             "or cancelled."))
     except AgentUnsure as e:
         logger.warning("%s: %s", name, e)
+        if req.type == SHUTDOWN_KIND:
+            # It may be on its way. If the PC stays up, the next signal after the notice says so
+            await outside_check.announce_shutdown()
         return await _record(db, request_id, "failed", counts=False, note=(
             f"{name} ({req.title}): Morpheus couldn't say that it was done ({e}), so it may or "
             "may not have happened, and it won't be tried again. Check the PC, and file it "
@@ -632,7 +639,6 @@ def main() -> None:
         python -m src.machine.morpheus ask display_timeout 15
     """
     import argparse
-    import asyncio
     import sys
     parser = argparse.ArgumentParser(prog="python -m src.machine.morpheus")
     sub = parser.add_subparsers(dest="command", required=True)

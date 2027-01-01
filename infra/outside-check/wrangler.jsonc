@@ -1,0 +1,22 @@
+// The outside check on Cloudflare (README.md). No address, key or token belongs in this file: the
+// repo is public. `python -m src.outside_check setup` puts them where they belong.
+{
+  "name": "apex-outside-check",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false,
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "WATCH", "class_name": "Watch" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Watch"] }],
+  "vars": {
+    // A page that goes through the tunnel with no sign-in before it. Behind Cloudflare Access,
+    // Cloudflare itself answers, also when the tunnel is down
+    "PUBLIC_PAGE": "https://lazerhal.dev/",
+    "TIME_ZONE": "America/Chicago",
+    // Messages arrive without a sound from the first hour until the second
+    "QUIET_FROM": "22",
+    "QUIET_UNTIL": "7"
+  }
+}
