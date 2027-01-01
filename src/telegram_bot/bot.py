@@ -1983,6 +1983,7 @@ BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
+CLOSED = ("promoted", "archived", "rejected", "killed")  # their spec is only there to read
 SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
 REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=", re.IGNORECASE)
 
@@ -2174,6 +2175,9 @@ def spec_text(idea: dict, spec: dict) -> str:
     if now["comment"]:
         lines.append(f"You asked for: {one_line(now['comment'])}")
     lines += ["", now["text"].strip(), ""]
+    if spec["closed"]:
+        lines.append(f"The idea is {spec['idea_status']}, so its spec is only there to read.")
+        return "\n".join(lines)
     if spec["missing"]:
         lines.append(f"Nothing under: {', '.join(spec['missing'])}. Fill that in on the Ideas page, "
                      "or ask for another draft.")
@@ -2320,13 +2324,15 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             idea = by_ref(ideas, words[1], "idea")
             ref, spec = short_ref(idea["id"]), None
-            if idea["status"] in WITH_SPEC and len(words) == 2:
+            if idea["status"] in (*WITH_SPEC, *CLOSED) and len(words) == 2:
                 spec = await api_json("GET", f"/api/ideas/{idea['id']}/spec", "fetch the spec")
-            if spec and spec["now"]:
-                reply = spec_text(idea, spec)
-            elif idea["status"] == "promoted" and len(words) == 2:
+            if spec and idea["status"] == "promoted":
                 reply = made_text(idea, await api_json("GET", f"/api/ideas/{idea['id']}/repo",
                                                        "fetch its repo"))
+                if spec["now"]:
+                    reply += f"\nIts spec: /build {ref} v{spec['now']['number']}"
+            elif spec and spec["now"]:
+                reply = spec_text(idea, spec)
             elif is_edit(update) and not (len(words) == 3 and re.fullmatch(r"[vV]\d+", words[2])):
                 reply = NOT_ADDED_AGAIN
             elif len(words) > 2:

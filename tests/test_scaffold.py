@@ -987,6 +987,18 @@ async def test_build_repo_in_telegram(bot, client, ready, places, db):
     await scaffold.run_job(sessions())
     reply = await send(bot, f"/build {name}")
     assert "is a project: SHQ, Shop quotes\nFolder: ~/repos/shop-quotes\nGitHub: not there. " in reply
+    assert reply.endswith(f"\nIts spec: /build {name} v1")
+    assert "Quotes for the shop get **lost**" in await send(bot, f"/build {name} v1")
+
+
+async def test_a_closed_ideas_spec_can_still_be_read_in_telegram(bot, ready, db):
+    name = ref(ready["id"])
+    await db.execute("update ideas set status = 'archived'")
+    reply = await send(bot, f"/build {name}")
+    assert "Quotes for the shop get **lost**" in reply
+    assert reply.endswith("The idea is archived, so its spec is only there to read.")
+    await db.execute("update ideas set structured_description = null")
+    assert "it is archived" in await send(bot, f"/build {name}")
 
 
 async def test_filed_but_the_request_can_not_be_read(bot, client, ready, db, monkeypatch):
