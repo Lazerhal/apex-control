@@ -21,9 +21,9 @@ from src.llm import ProviderError
 DASHBOARD = Path(__file__).parent.parent / "src" / "dashboard"
 KEPT = DASHBOARD / "page-answers.json"
 WRITE = os.environ.get("PAGE_ANSWERS") == "write"
-# What the pages read. {id} is the first project's
+# What the pages read. {id} is the first project's, or the idea's under /api/ideas
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
-/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/events
+/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/score /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
@@ -40,8 +40,8 @@ class NoModel:
         raise ProviderError("no model is asked for made-up answers")
 
 
-async def made_up(client, db) -> str:
-    """Two made-up projects with a little of everything. Returns the first one's id."""
+async def made_up(client, db) -> dict[str, str]:
+    """Two made-up projects with a little of everything. Returns the ids the paths in READS need."""
     async def post(path, **body):
         res = await client.post(path, json=body)
         assert res.status_code in (200, 201), (path, res.text)
@@ -57,7 +57,7 @@ async def made_up(client, db) -> str:
                                      (second, "Pick the first ten topics", "low")):
         await post(f"/api/projects/{project['id']}/tasks", title=title, priority=priority)
     await post(f"/api/projects/{first['id']}/notes", content="The supplier answers on Mondays.")
-    await post("/api/ideas", title="A made-up idea", raw_description="Something small that sells.")
+    idea = await post("/api/ideas", title="A made-up idea", raw_description="Something small that sells.")
     await post("/api/change-requests", project="EXS", text="Make the checkout button larger")
     await post("/api/approvals", type="newsletter.send", title="Send the made-up newsletter",
                description="To the ten people on the made-up list.", requested_by="made-up",
@@ -90,16 +90,20 @@ async def made_up(client, db) -> str:
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
     await db.execute("update projects set owner = 'Example Owner'")
-    return first["id"]
+    return {"projects": first["id"], "ideas": idea["id"]}
+
+
+def filled(path: str, ids: dict[str, str]) -> str:
+    return re.sub(r"(?<=^/api/)(\w+)/\{id\}", lambda m: f"{m[1]}/{ids[m[1]]}", path)
 
 
 @pytest.fixture
 async def answers(client, db):
     if not WRITE:
         return json.loads(KEPT.read_text())
-    first, found = await made_up(client, db), {}
+    ids, found = await made_up(client, db), {}
     for path in READS:
-        res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
+        res = await client.get(filled(path, ids), params=NEEDED.get(path))
         assert res.status_code == 200, (path, res.text)
         found[path] = res.json()
     # As on a PC where it runs: an error on the page would read as a broken page
@@ -129,15 +133,15 @@ def shape(answer):
 
 
 async def test_the_answers_are_what_the_api_would_give(app, answers, client, db):
-    old, first = [], None
+    old, ids = [], None
     for path, answer in answers["answers"].items():
         found = route(app, path)
         assert found is not None, f"the API has no GET {path} any more"
         if getattr(found, "response_model", None) is None:  # nothing says what it holds: ask it
             if WRITE:
                 continue  # just asked
-            first = first or await made_up(client, db)
-            res = await client.get(path.replace("{id}", first), params=NEEDED.get(path))
+            ids = ids or await made_up(client, db)
+            res = await client.get(filled(path, ids), params=NEEDED.get(path))
             if shape(res.json()) != shape(answer):
                 old.append(f"{path}: has other names in it than the API gives")
             continue

@@ -26,7 +26,7 @@ const field: CSSProperties = {
   background: 'var(--bg-base)', color: 'var(--text-primary)', fontSize: '12px', fontFamily: 'inherit',
 };
 
-type Change = (path: string, options: RequestInit) => Promise<boolean>;
+type Change = (method: string, path: string, body?: string) => Promise<boolean>;
 
 function Factor({ factor, busy, decided, change }: { factor: IdeaFactor; busy: boolean; decided: boolean; change: Change }) {
   const [editing, setEditing] = useState(false);
@@ -40,7 +40,7 @@ function Factor({ factor, busy, decided, change }: { factor: IdeaFactor; busy: b
   };
   const save = async () => {
     const body = JSON.stringify(ownValuePayload(Number(value), reason));
-    if (await change(`/${factor.id}`, { method: 'PUT', body })) setEditing(false);
+    if (await change('PUT', `/${factor.id}`, body)) setEditing(false);
   };
 
   return (
@@ -82,7 +82,7 @@ function Factor({ factor, busy, decided, change }: { factor: IdeaFactor; busy: b
           <div style={{ display: 'flex', gap: '12px', marginTop: '4px' }}>
             <button onClick={edit} disabled={busy} style={link}>{factor.value === null ? 'Set a value' : 'Change'}</button>
             {factor.by === 'hunter' && (
-              <button onClick={() => change(`/${factor.id}`, { method: 'DELETE' })} disabled={busy} style={link}>Drop mine</button>
+              <button onClick={() => change('DELETE', `/${factor.id}`)} disabled={busy} style={link}>Drop mine</button>
             )}
           </div>
         )}
@@ -132,16 +132,16 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
     return () => clearInterval(timer);
   }, [score?.waiting]);
 
-  const change: Change = async (path, options) => {
+  const change: Change = async (method, path, body) => {
     changes.current++;
     setBusy(true);
     setProblem(null);
     try {
-      const body: IdeaScore = await apiFetch(`/api/ideas/${ideaId}/score${path}`, options);
+      const changed: IdeaScore = await apiFetch(`/api/ideas/${ideaId}/score${path}`, { method, body });
       changes.current++; // a load that began meanwhile may not know of the change
-      setScore(body);
+      setScore(changed);
       setFailed(false);
-      onScore(ideaId, body);
+      onScore(ideaId, changed);
       return true;
     } catch (e) {
       console.error(e);
@@ -172,7 +172,7 @@ export default function ScoreSection({ ideaId, refresh, onScore }: {
         )}
         <span style={{ flex: 1 }} />
         <button onClick={() => setOpen(!open)} aria-expanded={open} style={link}>{open ? 'Hide the factors' : 'The ten factors'}</button>
-        {!score.decided && <button onClick={() => change('', { method: 'POST' })} disabled={busy || score.asked} style={{ ...link, opacity: busy || score.asked ? 0.5 : 1 }}>Score again</button>}
+        {!score.decided && <button onClick={() => change('POST', '')} disabled={busy || score.asked} style={{ ...link, opacity: busy || score.asked ? 0.5 : 1 }}>Score again</button>}
       </div>
       <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', overflowWrap: 'anywhere' }}>{scoreHeadline(score)}</div>
       {score.next_step && <div style={{ fontSize: '12px', marginTop: '4px' }}><span style={{ color: 'var(--text-muted)' }}>Next: </span>{score.next_step}</div>}
