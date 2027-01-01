@@ -20,14 +20,14 @@ from src.images import Maker, Picture, get_maker
 router = APIRouter(prefix="/api/images", tags=["images"])
 
 
-async def _items(db: AsyncSession, pictures: list[Picture]) -> list[ImageItem]:
+async def _items(db: AsyncSession, maker: Maker, pictures: list[Picture]) -> list[ImageItem]:
     """With their projects. A deleted project's images stay, without the project."""
     ids = {uuid.UUID(p.project_id) for p in pictures if p.project_id}
     projects = {str(p.id): TaskBoardProject.model_validate(p) for p in (await db.scalars(
         select(Project).where(Project.id.in_(ids), Project.deleted_at.is_(None)))).all()} if ids else {}
     return [ImageItem(
         id=p.id, created_at=p.created_at, project=projects.get(p.project_id), prompt=p.prompt,
-        shape=p.shape, width=p.size[0], height=p.size[1], seed=p.seed, status=p.status, error=p.error,
+        shape=p.shape, width=p.size[0], height=p.size[1], seed=p.seed, status=maker.status_of(p), error=p.error,
         made_at=p.made_at, seconds=p.seconds, model=p.model, requested_by=p.requested_by)
         for p in pictures]
 
@@ -57,7 +57,7 @@ async def list_images(project: ProjectKeyRef | None = None, limit: int = Query(2
     return ImageList(on=get_settings().image_generation, waiting=waiting,
                      why_waiting=maker.why_waiting() if waiting else None, total=len(found),
                      stored_bytes=await asyncio.to_thread(maker.store.bytes_used),
-                     images=await _items(db, found[:limit]))
+                     images=await _items(db, maker, found[:limit]))
 
 
 @router.post("", response_model=list[ImageItem], status_code=status.HTTP_201_CREATED)
@@ -74,13 +74,13 @@ async def ask_for_images(data: ImageRequest, db: AsyncSession = Depends(get_db),
                                     project_id, data.seed)
     except images.ImageProblem as e:
         raise HTTPException(status_code=409, detail=str(e)) from None
-    return await _items(db, asked)
+    return await _items(db, maker, asked)
 
 
 @router.get("/{image_id}", response_model=ImageItem)
 async def get_image(image_id: uuid.UUID, db: AsyncSession = Depends(get_db),
                     maker: Maker = Depends(get_maker)):
-    return (await _items(db, [await _get(maker, image_id)]))[0]
+    return (await _items(db, maker, [await _get(maker, image_id)]))[0]
 
 
 @router.get("/{image_id}/file", response_class=Response,
@@ -95,7 +95,8 @@ async def get_file(image_id: uuid.UUID, small: bool = False, maker: Maker = Depe
     words = "-".join(re.findall(r"[a-z0-9]+", picture.prompt.lower())[:6])[:60] or "image"
     return Response(data, media_type="image/png", headers={
         "Content-Disposition": f'inline; filename="{words}-{image_id.hex[:6]}.png"',
-        "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+        # Kept nowhere: one that was deleted is gone, and it takes a sign-in each time
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.delete("/{image_id}", response_model=MessageResponse)

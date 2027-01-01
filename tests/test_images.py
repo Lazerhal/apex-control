@@ -283,7 +283,7 @@ async def test_a_game_stops_the_image_going_now_which_is_made_later(maker, prese
     assert now(maker, first).tries == 0  # no fault of its own
     assert len(comfyui.graphs) == 1 and [p for p, _ in comfyui.freed] == ["/interrupt", "/free"]
     assert maker.broker.status()["running"] == []
-    assert "gaming" in await db.fetchval("select error from model_runs")
+    assert await db.fetchval("select count(*) from model_runs") == 0  # nothing failed
     comfyui.hang, comfyui.during, presence.holds = False, None, []
     maker.kick()
     await done(maker)
@@ -347,15 +347,94 @@ async def test_a_question_goes_before_the_rest(maker, comfyui):
     async def during():
         nonlocal asked
         order.append("image")
-        if asked is None:
+        if len(order) == 2:  # the model is loaded by then: this one is let finish
             asked = asyncio.create_task(question())
             await asyncio.sleep(0.05)
     comfyui.during = during
     pictures = await ask(maker, count=3)
     await done(maker)
     await asked
-    assert order == ["image", "question", "image", "image"]
+    assert order == ["image", "image", "question", "image"]
     assert {now(maker, p).status for p in pictures} == {"made"}
+
+
+async def test_a_question_stops_the_start_and_the_loading(maker, comfyui):
+    """Either can take minutes, and a question waits at most one."""
+    order, questions, new = [], [], maker.new_comfy
+
+    async def question(name):
+        async with maker.broker.job("qwen3:14b", gpu_broker.INTERACTIVE, name, 5):
+            order.append(name)
+
+    class Slow(httpx.AsyncBaseTransport):
+        """The first ComfyUI never starts and the second never ends its first image."""
+        async def handle_async_request(self, request):
+            path = request.url.path
+            if len(questions) == 0 and path == "/api/system_stats":
+                questions.append(asyncio.create_task(question("while it starts")))
+                await asyncio.sleep(10)
+            if len(questions) == 1 and "/history/" in path:
+                questions.append(asyncio.create_task(question("while it loads")))
+                await asyncio.sleep(10)
+            return await comfyui(request)
+    maker.new_comfy = lambda: comfy.Comfy(transport=Slow(), poll_seconds=0.01)
+    picture, = await ask(maker)
+    await done(maker)
+    await asyncio.gather(*questions)
+    assert order == ["while it starts", "while it loads"]
+    assert now(maker, picture).status == "made" and now(maker, picture).tries == 1
+
+
+@pytest.mark.parametrize("what", ["pause", "game", "unseen game"])
+async def test_what_comes_between_two_quick_images_stops_the_rest(maker, comfyui, presence, monkeypatch, what):
+    monkeypatch.setattr(images, "WATCH_SECONDS", 60)  # they are made faster than it looks
+    came = False
+    async def paused(): return came and what == "pause"
+    async def busy(): return "something else is using the GPU (90%)" if came and what == "unseen game" else None
+    maker._paused, maker._card_busy = paused, busy
+    async def during():
+        nonlocal came
+        came = True
+        if what == "game":
+            presence.game()
+    comfyui.during = during
+    await ask(maker, count=3)
+    await done(maker)
+    assert len(comfyui.graphs) == 1 and [p.status for p in maker.store.all()] == ["waiting", "waiting", "made"]
+    assert maker.why_waiting()
+
+
+async def test_one_asked_for_as_the_queue_ends_is_made_too(maker, comfyui, monkeypatch):
+    second = None
+    real = maker._next
+    async def next_():
+        nonlocal second
+        found = await real()
+        if found is None and second is None:  # the folder was read, and only then this one came
+            second, = await ask(maker)
+        return found
+    monkeypatch.setattr(maker, "_next", next_)
+    await ask(maker)
+    await done(maker)
+    assert now(maker, second).status == "made"
+
+
+async def test_an_old_reason_is_not_shown_once_it_is_over(maker, presence, comfyui):
+    presence.game()
+    await ask(maker)
+    await done(maker)
+    presence.holds = []
+    seen = []
+    async def during(): seen.append(maker.why_waiting())
+    async def busy(): return None
+    async def start(request):
+        seen.append(maker.why_waiting())
+        return await comfyui(request)
+    comfyui.during = during
+    maker.new_comfy = lambda: comfy.Comfy(transport=httpx.MockTransport(start), poll_seconds=0.01)
+    maker.kick()
+    await done(maker)
+    assert seen[0] == "ComfyUI is starting" and seen[2] is None and maker.why_waiting() is None
 
 
 async def test_images_wait_behind_what_runs_and_say_so(maker):
@@ -421,7 +500,8 @@ async def test_what_was_going_when_apex_stopped_is_made_after_it(maker, comfyui,
     while not comfyui.graphs:
         await asyncio.sleep(0.01)
     await maker.stop()
-    assert now(maker, picture).status == "making" and [p for p, _ in comfyui.freed] == ["/interrupt", "/free"]
+    assert now(maker, picture).status == "making" and maker.status_of(picture) == "waiting"
+    assert [p for p, _ in comfyui.freed] == ["/interrupt", "/free"]
     assert maker.broker.status()["running"] == []
     comfyui.hang = False
     maker.kick()
@@ -482,6 +562,10 @@ async def test_files_that_are_no_request_are_left_out(maker):
     folder = maker.store.folder
     (folder / "notes.json").write_text("[]")
     (folder / f"{uuid.uuid4().hex}.json").write_text("{broken")
+    good = json.loads((folder / f"{uuid.UUID(picture.id).hex}.json").read_text())
+    for wrong in ({"id": 5}, {"project_id": "shop"}, {"prompt": None}, {"created_at": 5}, {"shape": []}):
+        other = str(uuid.uuid4())
+        (folder / f"{uuid.UUID(other).hex}.json").write_text(json.dumps({**good, "id": other, **wrong}))
     (folder / f"{uuid.uuid4().hex}.json").write_text((folder / f"{uuid.UUID(picture.id).hex}.json").read_text())
     assert [p.id for p in maker.store.all()] == [picture.id]
 
@@ -520,7 +604,7 @@ async def test_ask_see_download_delete(client, on, db):
     assert file.content == png(832, 1216) and file.headers["content-type"] == "image/png"
     assert re.fullmatch(r'inline; filename="a-deer-at-dawn-fog-frost-[0-9a-f]{6}\.png"',
                         file.headers["content-disposition"])
-    assert file.headers["x-content-type-options"] == "nosniff" and "private" in file.headers["cache-control"]
+    assert file.headers["x-content-type-options"] == "nosniff" and file.headers["cache-control"] == "no-store"
     small = await client.get(f"/api/images/{first['id']}/file", params={"small": True})
     assert small.content == png(312, 456)
     assert (await client.delete(f"/api/images/{first['id']}")).status_code == 200

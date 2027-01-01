@@ -2176,7 +2176,7 @@ until `IMAGE_GENERATION=true`.
 **It gives way.** Images wait in a queue of their own and run as batch work on the GPU broker:
 
 - Your own questions go first. One that you ask while images are made waits for the image going now (seconds),
-  not for the rest.
+  not for the rest. Starting ComfyUI and reading the model from disk take longer, and a question stops those.
 - Nothing is made while you game, while any `/gpu` hold is on, while APEX is paused, or while another program
   keeps the card busy (20% or more). A game that starts stops the image going now within seconds, and that image
   is made again later. The page says what the queue waits for, and APEX looks again every minute.

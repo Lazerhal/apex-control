@@ -7,7 +7,8 @@ Nothing is posted anywhere, and neither the prompt nor the image leaves the PC: 
 It takes turns with everything else on the card (src/gpu_broker.py), as a batch job:
 
 - Hunter's own questions go first. One that comes while images are made waits for the image going now,
-  not for the rest.
+  which takes seconds, and not for the rest. One that comes while ComfyUI starts or reads the model from
+  disk stops that.
 - It never runs while Hunter games or any other hold is on the GPU, nor while a program that set no hold
   keeps the card busy. An image that is going when a hold comes is stopped within seconds and made
   again later. It doesn't run while APEX is paused (/pause) either.
@@ -66,6 +67,7 @@ MOST_IN_A_TURN = 8      # images before the other batch work gets a turn
 MOST_TRIES = 3          # of an image that APEX stopped in the middle of, before it counts as failed
 CLEAR_SECONDS = 30      # for the card's memory to come free, before and after a turn
 STOP_SECONDS = 12       # how long the API's own stop waits for a turn to end
+PAUSED = "APEX is paused (/pause)"
 OFF = "Making images is off. How to set it up is in the README, Image generation"
 
 
@@ -77,12 +79,12 @@ class NotNow(Exception):
     """The GPU isn't to be had: what waits goes on waiting. The message says why."""
 
 
-class _Stop(Exception):
-    """The image going now is to stop: a hold came (held says which), or it was deleted."""
+class _GiveWay(Exception):
+    """Hunter asks something: this turn ends, and the next one waits behind it."""
 
-    def __init__(self, held: str | None = None):
-        super().__init__(held or "deleted")
-        self.held = held
+
+class _Deleted(Exception):
+    """The image going now was deleted."""
 
 
 # ── What is kept ──────────────────────────────────────────────────
@@ -144,8 +146,12 @@ class Store:
                     or uuid.UUID(picture.id).hex != path.stem:
                 raise ValueError("not a request")
             datetime.fromisoformat(picture.created_at)
+            if picture.project_id is not None:
+                uuid.UUID(picture.project_id)
+            if not isinstance(picture.prompt, str) or not isinstance(picture.tries, int):
+                raise TypeError("not a request")
             return picture
-        except (ValueError, TypeError) as e:  # a file someone else put there, or edited
+        except (ValueError, TypeError, AttributeError) as e:  # a file someone else put there, or edited
             logger.warning("An image's request can't be read and is left out (%s)", type(e).__name__)
             return None
 
@@ -190,6 +196,10 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _project(picture: Picture) -> uuid.UUID | None:
+    return uuid.UUID(picture.project_id) if picture.project_id else None
+
+
 # ── Making them ───────────────────────────────────────────────────
 
 class Maker:
@@ -207,6 +217,7 @@ class Maker:
         # Held while a request's file is read and then changed, so that a delete is never undone
         self.changing = asyncio.Lock()
         self._task: asyncio.Task | None = None
+        self._asked = False  # something was asked for since the queue was last looked at
 
     @property
     def broker(self) -> gpu_broker.GpuBroker:
@@ -242,6 +253,7 @@ class Maker:
 
     def kick(self) -> None:
         """Starts on what waits, unless that is going on already."""
+        self._asked = True
         if self._task is None or self._task.done():
             self._task = asyncio.get_running_loop().create_task(self._work())
 
@@ -258,12 +270,15 @@ class Maker:
         ticket = next((t for t in self.broker.status()["waiting"] if t["name"] == TASK), None)
         return f"in the GPU's queue, for {ticket['waiting_for']}" if ticket else self.held_up
 
+    def status_of(self, picture: Picture) -> str:
+        """One that is "making" and isn't waits: APEX stopped in the middle of it."""
+        return WAITING if picture.status == MAKING and picture.id != self.making else picture.status
+
     # The work
 
     def _queue(self, pictures: list[Picture]) -> list[Picture]:
-        """What is to be made, the oldest first. One that is "making" and isn't: APEX stopped."""
-        return [p for p in reversed(pictures)
-                if p.status == WAITING or (p.status == MAKING and p.id != self.making)]
+        """What is to be made, the oldest first."""
+        return [p for p in reversed(pictures) if self.status_of(p) == WAITING]
 
     async def _next(self) -> Picture | None:
         queue = self._queue(await asyncio.to_thread(self.store.all))
@@ -281,9 +296,11 @@ class Maker:
 
     async def _work(self) -> None:
         try:
-            while await self._next():
-                await self._turn()
-                self.held_up = None
+            while self._asked:
+                self._asked = False
+                while await self._next():
+                    with contextlib.suppress(_GiveWay):
+                        await self._turn()
         except (NotNow, gpu_broker.GpuUnavailable) as e:
             self.held_up = str(e)  # the images job looks again within a minute
         except Exception as e:
@@ -299,27 +316,30 @@ class Maker:
             raise NotNow("the GPU broker is off (GPU_BROKER), and without it images could run into a "
                          "game or a question")
         if await self._is_paused():
-            raise NotNow("APEX is paused (/pause)")
+            raise NotNow(PAUSED)
         async with broker.job(MODEL, gpu_broker.BATCH, TASK, stop_on_hold=True):
             # Nothing else of APEX runs on the card now: whatever keeps it busy is someone else's
             if busy := await self._busy():
                 raise NotNow(busy)
+            self.held_up = "ComfyUI is starting"
             free = await self._make_room()
-            async with self.new_comfy() as maker:
-                try:
-                    if await self._start(maker):
-                        await self._images(maker)
-                finally:
-                    # Also when this is cancelled: the card is let go of in any case
-                    await asyncio.shield(maker.stop())
-            await self._card_free(free)
+            try:
+                async with self.new_comfy() as maker:
+                    try:
+                        if await self._start(maker):
+                            await self._images(maker)
+                    finally:
+                        # Also when this is cancelled: the card is let go of in any case
+                        await asyncio.shield(maker.stop())
+            finally:
+                if not asyncio.current_task().cancelling():  # the API stops: it doesn't wait for this
+                    await self._card_free(free)
+            self.held_up = None
 
     async def _start(self, maker: comfy.Comfy) -> bool:
         try:
-            await self._while_allowed(maker.start(), None)
+            await self._while_allowed(maker.start(), None, gives_way=True)
             return True
-        except _Stop as e:
-            raise NotNow(e.held) from None
         except comfy.NotRunning as e:
             # It would fail the same way every minute, each time taking the chat model off the card
             for picture in self._queue(await asyncio.to_thread(self.store.all)):
@@ -327,14 +347,16 @@ class Maker:
             return False
 
     async def _images(self, maker: comfy.Comfy) -> None:
-        for _ in range(MOST_IN_A_TURN):
+        for number in range(MOST_IN_A_TURN):
+            # Before every image, not only while it is made: one can be done before the first look
+            await self._may_go_on(gives_way=True)
+            if number and (busy := await self._busy()):  # a game that set no hold
+                raise NotNow(busy)
             picture = await self._next()
-            if picture is None or not await self._one(maker, picture):
+            if picture is None or not await self._one(maker, picture, first=number == 0):
                 return
-            if any(job["kind"] == gpu_broker.INTERACTIVE for job in self.broker.status()["waiting"]):
-                return  # Hunter asks something: the rest waits behind it
 
-    async def _one(self, maker: comfy.Comfy, picture: Picture) -> bool:
+    async def _one(self, maker: comfy.Comfy, picture: Picture, first: bool) -> bool:
         """Makes one image. Returns whether the turn can go on."""
         if picture.tries >= MOST_TRIES:
             await self._failed(picture, "APEX stopped each time while it made this one")
@@ -342,69 +364,75 @@ class Maker:
         if not await self._change(picture, status=MAKING, tries=picture.tries + 1):
             return True
         self.making = picture.id
-        run = ModelRun(task_type=TASK, model=MODEL, provider="local", routing_class="1",
-                       data_sensitivity="high", cost_usd=Decimal(0), status="failed", error="cut off",
-                       project_id=uuid.UUID(picture.project_id) if picture.project_id else None)
         started = time.monotonic()
         try:
+            # The first reads the model from disk, which can take minutes: a question doesn't wait for
+            # that. The others take seconds
             images = await self._while_allowed(
-                maker.make(picture.prompt, *picture.size, picture.seed), picture)
+                maker.make(picture.prompt, *picture.size, picture.seed), picture, gives_way=first)
             seconds = round(time.monotonic() - started, 1)
             async with self.changing:
                 if await asyncio.to_thread(self.store.get, picture.id) is None:
-                    run.error = "deleted"
                     return True
                 picture.status, picture.error, picture.seconds = MADE, None, seconds
                 picture.made_at = _now().isoformat()
                 await asyncio.to_thread(self.store.keep, picture, images[comfy.FULL], images[comfy.SMALL])
-            run.status, run.error = "ok", None
-            await emit("image.made", "api", module="core", target=picture.id, project_id=run.project_id,
-                       latency_ms=int(seconds * 1000), payload={"shape": picture.shape},
-                       session_factory=self.sessions)
+            await self._log(picture, started, None)
+            await emit("image.made", "api", module="core", target=picture.id,
+                       project_id=_project(picture), latency_ms=int(seconds * 1000),
+                       payload={"shape": picture.shape}, session_factory=self.sessions)
             return True
-        except _Stop as e:
-            run.error = e.held[:200] if e.held else "deleted"
-            if e.held:  # no fault of the image's
-                await self._change(picture, status=WAITING, tries=0)
-                raise NotNow(e.held) from None
+        except (NotNow, _GiveWay):  # no fault of the image's, and no failed run
+            await self._change(picture, status=WAITING, tries=0)
+            raise
+        except _Deleted:
             return False  # ComfyUI still works on it: a new turn for the rest
         except comfy.ComfyError as e:
-            run.error = str(e)[:200]
+            await self._log(picture, started, str(e))
             await self._failed(picture, str(e))
             return False
         finally:
             self.making = None
-            run.duration_ms = int((time.monotonic() - started) * 1000)
-            await log_run(run, self.sessions)
+
+    async def _log(self, picture: Picture, started: float, error: str | None) -> None:
+        await log_run(ModelRun(
+            task_type=TASK, model=MODEL, provider="local", routing_class="1", data_sensitivity="high",
+            cost_usd=Decimal(0), status="failed" if error else "ok", error=error and error[:200],
+            project_id=_project(picture), duration_ms=int((time.monotonic() - started) * 1000)),
+            self.sessions)
 
     async def _failed(self, picture: Picture, why: str) -> None:
         if await self._change(picture, status=FAILED, error=why):
             await emit("image.failed", "api", module="core", target=picture.id, status="error",
-                       project_id=uuid.UUID(picture.project_id) if picture.project_id else None,
+                       project_id=_project(picture),
                        payload={"error": why[:500]}, session_factory=self.sessions)
 
-    async def _while_allowed(self, work, picture: Picture | None):
-        """The result of work (a coroutine), which is stopped where it is once a hold comes or the
-        image is deleted: then _Stop is raised."""
-        task, watch = asyncio.ensure_future(work), asyncio.ensure_future(self._until_stopped(picture))
-        try:
-            await asyncio.wait({task, watch}, return_when=asyncio.FIRST_COMPLETED)
-            if task.done():
-                return task.result()
-            raise _Stop(watch.result())
-        finally:
-            for going in (task, watch):
-                going.cancel()
-            await asyncio.gather(task, watch, return_exceptions=True)
+    async def _may_go_on(self, gives_way: bool) -> None:
+        """Raises what this turn has to stop for, if anything."""
+        if held := await self.broker.batch_held():
+            raise NotNow(held)
+        if await self._is_paused():
+            raise NotNow(PAUSED)
+        if gives_way and any(job["kind"] == gpu_broker.INTERACTIVE for job in self.broker.status()["waiting"]):
+            raise _GiveWay
 
-    async def _until_stopped(self, picture: Picture | None) -> str | None:
-        """Returns the hold that came, or None once the image was deleted."""
-        while True:
-            await asyncio.sleep(WATCH_SECONDS)
-            if held := await self.broker.batch_held():
-                return held
-            if picture and await asyncio.to_thread(self.store.get, picture.id) is None:
-                return None
+    async def _while_allowed(self, work, picture: Picture | None, gives_way: bool):
+        """The result of work (a coroutine), which is stopped where it is for a hold, a pause, or a
+        question when it gives way to one, and when its image is deleted."""
+        async def watch():
+            while True:
+                await self._may_go_on(gives_way)
+                if picture and await asyncio.to_thread(self.store.get, picture.id) is None:
+                    raise _Deleted
+                await asyncio.sleep(WATCH_SECONDS)
+        task, watching = asyncio.ensure_future(work), asyncio.ensure_future(watch())
+        try:
+            done, _ = await asyncio.wait({task, watching}, return_when=asyncio.FIRST_COMPLETED)
+            return (task if task in done else watching).result()
+        finally:
+            for going in (task, watching):
+                going.cancel()
+            await asyncio.gather(task, watching, return_exceptions=True)
 
     # The card
 
@@ -427,6 +455,7 @@ class Maker:
         deadline = time.monotonic() + CLEAR_SECONDS
         asked: set[str] = set()
         while True:
+            await self._may_go_on(gives_way=True)
             reading = await self.broker.probe.read()
             for name in set(reading.loaded or {}) - asked:
                 asked.add(name)
