@@ -271,13 +271,15 @@ def files_raw(template):
     ({"s": b"x://shop:shop@db.example.net/a"}, "s holds"), ({"s": b"x://shop:shop@localhost.shop.net/a"}, "s holds"),
     ({"s.py": b"db_password = 'correct horse battery staple'"}, "s.py holds"),
     ({"s.py": b"password = 'purple monkey'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword2024'"}, "s.py holds"),
-    ({"s.py": b"db_password: 'password!'"}, "s.py holds"), ({"README.md": b"password = 'MyPassword2024'"}, "README.md holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
+    ({"s.py": b"db_password: 'password!'"}, "s.py holds"), ({"s.py": b"password = 'MyPassword!23'"}, "s.py holds"),
+    ({"s.py": b"password = 'SuperSecretPassword'"}, "s.py holds"), ({"s.json": b'{"db_password": "MyStrongPassword"}'}, "s.json holds"), ({"README.md": b"password = 'MyPassword2024'"}, "README.md holds"), ({"s": b"API_TOKEN=MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7"}, "s holds")])
 def test_files_that_may_not_be_there(template, why):
     with pytest.raises(starter.NotSafe, match=why):
         files_raw(template)
     harmless = b"access_token = oauth2_client.fetch_token()\ntoken = settings.oauth2_token\n<li data-key=\"section-1-heading\">"
     harmless += b"\nurl: postgres://postgres:postgres@localhost:5432/app\nPOSTGRES_PASSWORD: 'postgres'\n"
     harmless += b"passwordHint = 'eight or more letters'\npassword: 'At least 8 characters'\n"
+    harmless += b"password: 'newPassword'\npassword = 'password'\npassword_key = 'my_password'\n"
     harmless += b"password: 'Current value'\npassword_label = 'new-password'\nPASSWORD_URL = '/new/password?a=b'\n"
     harmless += b'DB_PASSWORD: "${DB_PASSWORD:?set it in infra/.env}"\n'
     harmless += b"password = 'Enter it here'\nHEADER_TOKEN = 'X-Api-Token'\npassword_url = '/reset-password'\n"

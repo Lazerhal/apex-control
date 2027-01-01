@@ -373,6 +373,8 @@ def starter_files(project: Project, apex_id: str, day: date) -> dict[str, bytes]
 # passwordHint and the like are never one
 _PASSWORD_NAME = re.compile(r"[\w.-]*(?:passw(?:or)?d|pwd)(?![\w.-])")
 _PHRASE = re.compile(r"[\w'-]+(?:\s+[\w'-]+){2,}|[a-z][\w'-]*\s+[\w'-]+")
+# mypassword, SuperSecretPassword: with letters only it could be a field's name, but not with these words
+_WEAK = re.compile(r"(?:my|our|super|top|very|secret|strong|welcome|hello|qwerty|password|[-_])+", re.IGNORECASE)
 _PROMPT = re.compile(r"\b(?:passwords?|enter|type|choose|use|your|must|least|characters?|please|forg[eo]t|wrong|invalid"
                      r"|incorrect|required|missing|too|the|an?|is|are|not|no|to|for|of|or|and)\b", re.IGNORECASE)
 
@@ -387,8 +389,11 @@ def _assigned(match: re.Match) -> bool:
         return bool(_PASSWORD_NAME.match(name) and _PHRASE.fullmatch(value.strip()) and not _PROMPT.search(value))
     if PLACEHOLDER.search(value) or value.casefold() == "postgres":
         return False
-    if "password" in value.casefold() and (re.match(r"/|https?://", value) or not re.search(r"[\d!@#$%^*+~]", value)):
-        return False
+    if "password" in value.casefold():
+        if _WEAK.fullmatch(value) and not re.fullmatch(r"[-_]*password[-_]*", value, re.IGNORECASE):
+            return bool(_PASSWORD_NAME.match(name))
+        if re.match(r"/|https?://", value) or not re.search(r"[\d!@#$%^*+~]", value):
+            return False
     return bool(re.search(r"pass|pwd", name) or re.search(r"\d", value))
 
 
