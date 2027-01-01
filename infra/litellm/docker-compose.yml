@@ -30,6 +30,9 @@ services:
       LITELLM_APEX_KEY: "${LITELLM_APEX_KEY:?set it in infra/litellm/.env}"
       LITELLM_HERMES_KEY: "${LITELLM_HERMES_KEY:?set it in infra/litellm/.env}"
       NVIDIA_API_KEY: "${NVIDIA_API_KEY:?set it in infra/litellm/.env}"
+      # Optional: only for the nightly GPU backlog's questions to Claude (README: Claude)
+      LITELLM_CLAUDE_KEY: "${LITELLM_CLAUDE_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       # What APEX doesn't use stays off: most of LiteLLM's past security holes were there
       DISABLE_ADMIN_UI: "True"
       NO_DOCS: "True"

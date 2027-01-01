@@ -139,6 +139,11 @@ async def semantic_index() -> str | None:
     return await run_job()
 
 
+async def gpu_backlog() -> str | None:
+    from src.gpu_backlog.run import run_job
+    return await run_job()
+
+
 async def site_look() -> str | None:
     from src.site_look import run_job
     return await run_job()
@@ -410,6 +415,17 @@ JOBS = (
         # off keeps what it did
         run=semantic_index, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
         quiet=True),
+    JobSpec(
+        id="gpu-backlog", name="Nightly GPU backlog",
+        description="In the hours of GPU_BACKLOG_HOURS, while nothing else wants the GPU: brings the "
+                    "semantic search index up to date, and tests how well the models on this PC do "
+                    "APEX's kinds of work. Gives way to games, /gpu, /pause, the overnight batch "
+                    "and any other job. Asks Claude too only when GPU_BACKLOG_CLAUDE is true, "
+                    "within its limits. Off when GPU_BACKLOG is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=10, timezone=tz),
+        # A round starts nothing new after 8 minutes. One piece of work is at most 5 questions of 3
+        # minutes, or a full index
+        run=gpu_backlog, timeout_seconds=40 * 60, grace_seconds=10 * 60, module="ledger", quiet=True),
     JobSpec(
         id="site-look", name="Look at the live pages",
         description="Takes a picture of each project's live page, has the vision model on this PC "

@@ -9,6 +9,8 @@ import httpx
 import pytest
 import yaml
 
+from src.gpu_backlog.bench import LocalModel
+from src.gpu_backlog.claude import ClaudeModel
 from src.llm import EMBEDDING_MODELS, MODELS, EmbeddingModel, ProviderError, RoutedModel
 from tests.conftest import ROOT
 
@@ -240,8 +242,10 @@ def test_models_match_the_router():
     config = yaml.safe_load((ROOT / "infra/litellm/app/config.yaml").read_text())
     routed = {entry["model_name"]: entry["litellm_params"] for entry in config["model_list"]}
     prices = {entry["model_name"]: entry["model_info"] for entry in config["model_list"]}
-    ours = {**MODELS, **EMBEDDING_MODELS}
-    assert routed.keys() - {"agent"} == ours.keys()  # agent is Hermes's, APEX's key can't use it
+    # agent is Hermes's, and claude is paid: only the nightly GPU backlog asks them
+    assert not {"agent", "claude"} & MODELS.keys()
+    ours = {**MODELS, **EMBEDDING_MODELS, **LocalModel.models, **ClaudeModel.models}
+    assert routed.keys() == ours.keys()
     assert all(spec.on_this_pc for spec in EMBEDDING_MODELS.values())
     for name, spec in ours.items():
         assert spec.free == (prices[name]["input_cost_per_token"] == 0
