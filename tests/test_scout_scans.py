@@ -693,7 +693,7 @@ async def test_only_one_site_is_taken_for_a_competitors_own():
                                  ("https://deckpro.other.example/", "s"), ("https://deckpro.io/", "DeckPro decks from $99")]
     deck = (await scans.scan(COMPETITORS, a_project(), None, make_tools(web, Model("nvidia", rival_answers())))).rivals[0]
     assert deck.url == "https://deckpro.example/pricing" and [p.url for p in deck.pages] == [deck.url]
-    assert not any("deckpro.io" in u or "facebook" in u for u in web.asked)
+    assert {scan_rules.host(u) for u in web.asked} == {"top.example", "rank.example", "deckpro.example"}
 
 
 async def test_a_pricing_page_that_moved_on_its_own_site():
