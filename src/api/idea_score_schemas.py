@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from src import idea_rules as rules
 from src.api.schemas import RequestModel
 
-FactorId = Literal[tuple(rules.BY_ID)]
+FactorId = Literal[*rules.BY_ID]
 
 
 class OwnValue(RequestModel):
@@ -40,7 +40,7 @@ class IdeaScore(BaseModel):
     # none: not looked at yet
     state: Literal["none", "scored", "too-little"]
     total: Optional[int]
-    recommendation: Optional[Literal[rules.RECOMMENDATIONS]]
+    recommendation: Optional[Literal[*rules.RECOMMENDATIONS]]
     # Where the total would land with the lowest and highest values for what isn't known
     low: Optional[int]
     high: Optional[int]
