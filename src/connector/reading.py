@@ -8,12 +8,13 @@ environment variables; paths and addresses on this PC; mail, calendar and receip
 notes; events; approval requests other than how many wait.
 """
 import json
+import re
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field
-from sqlalchemy import String, case, cast, func, select
+from sqlalchemy import String, Text, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules
@@ -34,8 +35,18 @@ LONG_TEXT = 20_000    # one field of a single thing
 ANSWER = 40_000       # a whole list: Claude Code writes an answer over 50,000 characters to a file
 NOT_OPEN_TASKS = ("done", "cancelled")
 URGENCY = ("critical", "high", "medium", "low")
-# Findings about money. A kill score is one too: it counts what a project earns and costs
-MONEY_FINDINGS = ("cost-reduction", "monetisation", "kill-score")
+# Who made a finding, as the start of its reference (Draft.ref): only these are given. So not those of
+# the friction log (they quote approval requests, alerts and what Hunter told Austin), none about reuse
+# (they quote other projects, also one that is left out), and none about costs, income or kill scores
+FINDINGS_FROM = ("sentry ", "plausible ", "posthog ", "scribe docs ", "oracle look <", "oracle answer <",
+                 *(f"daily {rule} " for rule in ("down", "ci", "tag", "traffic", "search", "tasks")))
+# A folder or file of this PC's users, in Linux, Windows or Windows seen from Linux. ~/repos stays: it
+# says where a project is without saying whose PC this is
+LOCAL_PATH = re.compile(r"(?i)(?<![\w/.:-])(?:file://)?(?:/(?:home|root|mnt/[a-z])(?=[/\s'\"`),;]|$)[^\s'\"`),;]*"
+                        r"|[a-z]:\\[^\s'\"`),;]*)")
+PATH_SHOWN = "[a path on this PC]"
+# A line of a handoff APEX wrote itself that quotes one of the project's notes (src/scribe/handoff.py)
+NOTE_LINE = re.compile(r"(?m)^[ \t>]*- Note: .*\n?")
 
 # Scribe's documents, each with the sections, fields and (of a table) columns it gives
 DOCUMENTS: dict[str, dict[str, dict[str, tuple[str, ...]]]] = {
@@ -90,7 +101,7 @@ class Paged(Arguments):
 def shown(value: Any, limit: int = TEXT) -> Any:
     """The value as JSON can hold it, every text in it cleaned and at most this long."""
     if isinstance(value, str):
-        return safe_or_left_out(value, limit)[0]
+        return safe_or_left_out(LOCAL_PATH.sub(PATH_SHOWN, value), limit)[0]
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, Decimal):
@@ -165,8 +176,15 @@ async def get_project(db: AsyncSession, args: OneProject) -> dict:
         "decisions_that_stand": standing,
         "last_handoff": handoff and {
             "date": shown(handoff.session_date), "by": shown(handoff.session_tool),
-            "done": shown(handoff.what_was_done), "remains": shown(handoff.what_remains),
-            "blocked": shown(handoff.what_is_blocked), "next": shown(handoff.next_model_should)}}
+            "done": shown(without_notes(handoff.what_was_done)),
+            "remains": shown(without_notes(handoff.what_remains)),
+            "blocked": shown(without_notes(handoff.what_is_blocked)),
+            "next": shown(without_notes(handoff.next_model_should))}}
+
+
+def without_notes(text: str | None) -> str | None:
+    """A handoff's text without the notes quoted in it: notes stay inside."""
+    return text and NOTE_LINE.sub("", text)
 
 
 # ── Documents ─────────────────────────────────────────────────────
@@ -192,6 +210,8 @@ async def _documents(db: AsyncSession, project: Project) -> dict[str, dict]:
                     value = [{column: row.get(column) for column in columns
                               if not is_missing(row.get(column))}
                              for row in value if isinstance(row, dict)]
+                if section == "handoff" and isinstance(value, str):
+                    value = without_notes(value)
                 values[field] = value
             if values:
                 found[document][section] = values
@@ -240,7 +260,9 @@ class Findings(Paged):
 
 
 def _open_findings(closed: bool = False):
-    conditions = [Recommendation.type.not_in(MONEY_FINDINGS)]
+    signals = "\n" + func.array_to_string(Recommendation.supporting_signals, "\n", type_=Text)
+    conditions = [or_(*(signals.contains(f"\n{REF_PREFIX}{made_by}", autoescape=True)
+                        for made_by in FINDINGS_FROM))]
     if not closed:
         conditions.append(func.coalesce(Recommendation.status, "new").not_in(FINDING_CLOSED_STATUSES))
     return conditions
@@ -357,8 +379,9 @@ TOOLS = {tool.name: tool for tool in (
     Tool("list_tasks", "List tasks",
          "Open tasks of one project or of all, the most urgent first.", Tasks, list_tasks),
     Tool("list_findings", "List findings",
-         "What APEX found worth a look (errors, traffic, documents behind the code), the most severe "
-         "first, with its evidence. Findings about money are left out.", Findings, list_findings),
+         "What APEX found worth a look (errors, builds, traffic, documents behind the code), the most "
+         "severe first, with its evidence. Those about money, reuse or friction are left out.",
+         Findings, list_findings),
     Tool("list_decisions", "List decisions",
          "What was decided and why, the newest first. Look here before you reopen a question: a "
          "decision that stands isn't reopened without a new reason.", Decisions, list_decisions),

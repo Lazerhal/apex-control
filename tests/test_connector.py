@@ -145,6 +145,7 @@ async def test_without_keys_there_is_nothing_here(pc, monkeypatch):
     for key in (READ_KEY, PROPOSE_KEY, ""):
         res = await ask(pc, "ping", key=key)
         assert (res.status_code, res.json()) == (404, {"detail": "Not Found"})
+        assert (await pc.get(URL, headers=bearer(key))).status_code == 404
 
 
 @pytest.mark.parametrize("headers", [
@@ -157,6 +158,9 @@ async def test_only_this_pc_is_answered(pc, headers):
     """Not the tunnel, not a web page, even with the right key. As if nothing were here."""
     res = await ask(pc, "ping", **headers)
     assert (res.status_code, res.json()) == (404, {"detail": "Not Found"})
+    for method in ("GET", "PUT", "PATCH", "DELETE"):
+        res = await pc.request(method, URL, headers={**bearer(READ_KEY), **headers})
+        assert (res.status_code, res.json()) == (404, {"detail": "Not Found"})
 
 
 async def test_not_from_another_machine(app):
@@ -227,6 +231,7 @@ async def test_other_ways_to_ask(pc):
     assert (await ask(pc, "resources/list")).json()["error"]["code"] == -32601
     for method in ("GET", "DELETE"):
         assert (await pc.request(method, URL, headers=bearer(READ_KEY))).status_code == 405
+        assert (await pc.request(method, URL)).status_code == 401
     res = await pc.post(URL, headers={**bearer(READ_KEY), "Content-Type": "text/plain"}, content=b"{}")
     assert res.status_code == 415
     res = await pc.post(URL, headers={**bearer(READ_KEY), "Content-Type": "application/json"},
@@ -338,6 +343,13 @@ async def test_a_project_without_a_key_goes_by_its_apex_id(pc, project):
     assert (await read(pc, "get_project", project=project["apex_id"]))["name"] == "demo"
 
 
+async def finding(db, project, kind, title, made_by, step=None):
+    await db.execute("""insert into recommendations (id, project_id, type, severity, title, rationale,
+                        supporting_signals, suggested_action)
+                        values (gen_random_uuid(), $1, $2, 'high', $3, 'Because', $4, $5)""",
+                     uuid.UUID(project), kind, title, ["42 errors", *([f"Source: {made_by}"] if made_by else [])], step)
+
+
 @pytest.fixture
 async def full(client, db, apx):
     """APX with something in every place that is left out."""
@@ -355,11 +367,12 @@ async def full(client, db, apx):
                         values (gen_random_uuid(), $1, 'HIDDEN_NAME', 'hidden purpose', 'hidden place')""", pid)
     await db.execute("""insert into known_issues (id, project_id, description, severity, type)
                         values (gen_random_uuid(), $1, 'It is slow', 'low', 'performance')""", pid)
-    for kind, title in (("cost-reduction", "hidden money"), ("monetisation", "hidden money too"),
-                        ("kill-score", "hidden score"), ("bug-fix", "It broke")):
-        await db.execute("""insert into recommendations (id, project_id, type, severity, title, rationale,
-                            supporting_signals) values (gen_random_uuid(), $1, $2, 'high', $3, 'Because',
-                            array['42 errors', 'Source: sentry hidden-ref'])""", pid, kind, title)
+    for kind, title, made_by in (
+            ("cost-reduction", "hidden money", "daily renewal x"), ("cost-reduction", "hidden", "ledger x"),
+            ("monetisation", "hidden money too", "daily earns x"), ("kill-score", "hidden", "oracle kill-score x"),
+            ("bug-fix", "hidden A-41: approval", "daily friction x"), ("ux-improvement", "hidden", ""),
+            ("bug-fix", "It broke", "sentry hidden-ref")):
+        await finding(db, apx, kind, title, made_by)
     await client.post(f"/api/projects/{apx}/notes", json={"content": "hidden note"})
     await client.post(f"/api/projects/{apx}/tasks", json={"title": "A task"})
     return apx
@@ -384,6 +397,69 @@ async def test_what_is_left_out_is_in_no_answer(pc, full):
     assert finding["title"] == "It broke" and finding["evidence"] == ["42 errors"]
     assert said[6]["open_findings"] == 1
     assert said[7]["sections"]["project-summary"]["short_description"] == "Runs things"
+
+
+async def test_findings_by_who_made_them(pc, apx, db):
+    """As each part of APEX names its findings; one that nobody signed stays inside."""
+    from src.daily_rules import RULES, Candidate
+    from src.ledger import watchdog
+    from src.reuse import suggest
+    from src.scribe import freshness
+    from src.site_look import SERVER, Page
+    daily = {rule: Candidate(rule, "bug-fix", "low", "t", "w", "s", []).family for rule in RULES}
+    given = {rule for rule, family in daily.items() if family.startswith(reading.FINDINGS_FROM)}
+    assert set(RULES) - given == {"friction", "earns", "renewal", "registry"}
+    assert not any(f.startswith(reading.FINDINGS_FROM) for f in (suggest.FAMILY, f"{watchdog.SOURCE} x "))
+    site = Page("APX", "https://x.example")
+    for made_by in (freshness.FAMILY, site.ref(SERVER), site.ref("picture"), "plausible x", "posthog 1"):
+        assert made_by.startswith(reading.FINDINGS_FROM)
+        await finding(db, apx, "bug-fix", made_by, made_by)
+    await finding(db, apx, "bug-fix", "quotes it", "")
+    await db.execute("update recommendations set supporting_signals = array['see Source: sentry 1'] "
+                     "where title = 'quotes it'")
+    found = {f["title"] for f in (await read(pc, "list_findings"))["findings"]}
+    assert len(found) == 5 and "quotes it" not in found
+
+
+async def test_notes_quoted_in_a_handoff_stay_inside(pc, client, apx, db):
+    """The nightly handoff names the day's notes, and the next one may quote the last."""
+    from src.db.session import AsyncSessionLocal
+    from src.db.models import Project
+    from src.scribe import handoff
+    await client.post(f"/api/projects/{apx}/notes", json={"content": "hidden note\nmore of it"})
+    await client.post("/api/decisions", json={"project_id": apx, "title": "Kept", "decision_made": "Yes",
+                                              "rationale": "Because"})
+    async with AsyncSessionLocal() as session:
+        project = await session.get(Project, uuid.UUID(apx))
+        (_, _, lines), _ = await handoff.what_happened(session, project, datetime.now(timezone.utc) - timedelta(1), [])
+        written = handoff.listed(lines)
+    assert "- Note: hidden note" in written and "Kept" in written
+    await client.post(f"/api/projects/{apx}/handoffs", json={
+        "what_was_done": written, "what_remains": f"Before that:\n> {written}", "next_model_should": "Go on"})
+    answers = [await read(pc, "get_project", project="APX"),
+               await read(pc, "read_document", project="APX", document="handoff")]
+    assert "hidden" not in json.dumps(answers)
+    assert "Kept" in answers[0]["last_handoff"]["done"] and "Kept" in json.dumps(answers[1])
+
+
+@pytest.mark.parametrize("path, left", [
+    ("/home/someone/.local/state/apex/docs/APX", ""), ("/home/someone", ""), ("/mnt/c/Users/someone/x.txt", ""),
+    ("C:\\Users\\someone\\x.txt", ""), ("/root/.ssh/id", ""), ("file:///home/someone/a", ""),
+    ("`/home/someone/a`", "``"), ("(/home/someone/a).", "()."),
+    ("~/repos/apex-control", None), ("https://example.com/home/page", None), ("/api/home/x", None),
+    ("/homepage", None), ("src/home/x.py", None), ("http://x.example/mnt/c/y", None)])
+def test_paths_on_this_pc_are_hidden(path, left):
+    said = reading.shown(f"Look in {path} now")
+    assert said == f"Look in {path} now" if left is None else "someone" not in said and ".ssh" not in said
+    if left is not None:
+        assert said.replace(reading.PATH_SHOWN, "") == f"Look in {left} now"
+
+
+async def test_a_findings_step_shows_no_path(pc, apx, db):
+    await finding(db, apx, "doc-fix", "Docs are behind", "scribe docs 1",
+                  "Bring docs/costs.md up to date in /home/someone/.local/state/apex/docs/APX")
+    (found,) = (await read(pc, "list_findings"))["findings"]
+    assert found["suggested"] == "Bring docs/costs.md up to date in [a path on this PC]"
 
 
 def test_documents_name_only_what_the_schema_has():
@@ -412,8 +488,7 @@ async def test_projects_left_out_do_not_exist_here(pc, client, apx, vlf, db, mon
     await client.post(f"/api/projects/{vlf}/tasks", json={"title": "hidden task"})
     await client.post("/api/decisions", json={"project_id": vlf, "title": "hidden", "decision_made": "x",
                                               "rationale": "y"})
-    await db.execute("""insert into recommendations (id, project_id, type, severity, title, rationale)
-                        values (gen_random_uuid(), $1, 'bug-fix', 'high', 'hidden', 'x')""", uuid.UUID(vlf))
+    await finding(db, vlf, "bug-fix", "hidden", "sentry x")
     await client.post("/api/change-requests", json={"project": "VLF", "text": "hidden change"})
     idea = (await client.post("/api/ideas", json={"title": "hidden idea", "raw_description": "x"})).json()
     await db.execute("update ideas set promoted_to_project_id = $1", uuid.UUID(vlf))
@@ -426,6 +501,10 @@ async def test_projects_left_out_do_not_exist_here(pc, client, apx, vlf, db, mon
         assert await refused(pc, tool, project="VLF", **more) == missing
     assert "no idea" in await refused(pc, "get_idea", idea=idea["id"].replace("-", ""))
     assert await refused(pc, "propose_note", PROPOSE_KEY, project="VLF", text="x") == missing
+    await propose(pc, "propose_note", project="APX", text="x")
+    assert len((await propose(pc, "my_proposals"))["proposals"]) == 1
+    setting(monkeypatch, "apex_connector_leave_out", "APX")
+    assert (await propose(pc, "my_proposals"))["proposals"] == []
     setting(monkeypatch, "apex_connector_leave_out", "")
     assert len((await read(pc, "list_projects"))["projects"]) == 2
 
@@ -632,11 +711,15 @@ async def test_after_hunters_correction_it_only_suggests(pc, client, apx, db, to
                               json={"outcome": "corrected"})).status_code == 200
     filed = await propose(pc, "propose_note", project="APX", text="y")
     assert "only suggests" in filed["next"]
+    said = (await client.get(f"/api/approvals/{filed['proposal']}")).json()["description"]
+    assert "Approve it" not in said and "makes nothing" in said and "/promote connector.note" in said
     await approve(client, filed["proposal"])
     await proposals.do_approved()
     assert await counts(db) == [1, 0, 0]
     mine = (await propose(pc, "my_proposals"))["proposals"]
     assert [p["state"] for p in mine] == ["seen by Hunter, who does it himself", "done, then corrected by Hunter"]
+    assert (await client.post("/api/approvals/levels/connector.note/promote")).json()["level"] == "L2"
+    assert "until he approves" in (await propose(pc, "propose_note", project="APX", text="z"))["next"]
 
 
 @pytest.mark.parametrize("kind", ["connector", "connector.change", "connector.note.more"])
@@ -670,6 +753,9 @@ async def test_proposals_are_limited(pc, client, apx, db, monkeypatch):
     (f"Use {FAKE_KEY}", "key, token or password"), ("-----BEGIN RSA PRIVATE KEY-----\nabc", "key, token"),
     ("   \n ", "blank"), ("", "text: "), ("x" * 4_001, "text: "),
     ("good\u202edab", "invisible"), ("a\u200bb", "invisible"), ("a\U000e0041b", "invisible"),
+    ("Fix it" + "".join(chr(0xe0100 + n) for n in range(30)), "invisible"), ("\u3164", "invisible"),
+    ("a\u2800b", "invisible"), ("a\u200d\u200db", "invisible"), ("é\u200d\u200cé", "invisible"),
+    ("a\u200d b", "invisible"), ("✅\ufe0f\ufe0f", "invisible"), ("é\ufe0e", "invisible"),
     ("a\x1b[2Kb", "invisible"), ("a\x00b", "null character")])
 async def test_texts_that_are_not_taken(pc, apx, db, text, said):
     answer = await refused(pc, "propose_note", PROPOSE_KEY, project="APX", text=text)
@@ -678,7 +764,7 @@ async def test_texts_that_are_not_taken(pc, apx, db, text, said):
 
 
 async def test_ordinary_texts_are_kept_as_they_are(pc, client, apx, db):
-    text = "Zwei Zeilen:\r\n\t- naïve ✅ 👩‍💻 “quotes” → می‌خواهم\n```py\ntoken = get()\n```"
+    text = "Zwei Zeilen:\r\n\t- naïve ✅ 👩‍💻 ❤️‍🔥 1️⃣ ⚠️ 👁️‍🗨️ 🇩🇪 “quotes” → می‌خواهم\n```py\ntoken = get()\n```"
     await approve(client, (await propose(pc, "propose_note", project="APX", text=text))["proposal"])
     await proposals.do_approved()
     assert await db.fetchval("select content from notes") == text.replace("\r\n", "\n")

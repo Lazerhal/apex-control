@@ -251,3 +251,12 @@ async def mcp(request: Request):
                              "result": await _answer(access, message["method"], params)})
     except Wrong as wrong:
         return _error(wrong, request_id)
+
+
+@router.api_route("/mcp", methods=["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                  include_in_schema=False)
+async def nothing_else(request: Request):
+    """Only a session with a key learns that there is something here: there are no streams to GET and
+    no sessions to DELETE."""
+    _access(request)
+    raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST"})

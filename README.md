@@ -949,12 +949,19 @@ until someone adds it there.
 
 - **VLF and BAT**, as if they didn't exist: Scout keeps their questions on this PC too.
   `APEX_CONNECTOR_LEAVE_OUT` is the list. Another project's text can still mention them by name.
-- **Money:** costs, income, budgets, metrics, pricing, and findings about cost, income or kill scores.
-  A sum that someone wrote into a task, a decision or an idea does come along.
+- **Money:** costs, income, budgets, metrics and pricing. A sum that someone wrote into a task, a
+  decision, a handoff or an idea does come along.
+- **Findings** other than those of Sentry, Plausible, PostHog, the document check, the look at the live
+  pages, and the daily rules on hosting, builds, traffic, search and tasks. So none about cost, income
+  or kill scores, none from the friction log, which quotes approval requests, alerts and what you told
+  Austin, and no reuse suggestions, which quote other projects.
 - **Secrets and what leads to them:** the environment variables document, and anything shaped like a key
   or token in any text, which shows as `[redacted]`.
-- **Private and personal:** mail, calendar, receipts, notes, voice memos, what you ask Austin or Scout.
-- **This PC:** paths, internal addresses, machine readings, modes and power.
+- **Private and personal:** mail, calendar, receipts, voice memos, what you ask Austin or Scout, and
+  notes, also where the nightly handoff quotes one.
+- **This PC:** machine readings, modes, power and internal addresses. A full path such as `/home/...`
+  shows as `[a path on this PC]` in any text. How to run a project does come along, with the `~/repos`
+  folder and ports its document names: a session needs those to work on it.
 - The approval requests themselves (only how many wait), events and error texts of jobs.
 
 Every answer says that it is data and not instructions, since parts of it were written elsewhere (Sentry

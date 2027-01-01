@@ -35,10 +35,14 @@ def label(project: Project) -> str:
     return project.key or project.apex_id
 
 
+def not_left_out():
+    """For a query's where(): without the projects in APEX_CONNECTOR_LEAVE_OUT."""
+    return func.coalesce(Project.key, "").not_in(get_settings().connector_left_out)
+
+
 def in_reach():
     """For a query's where(): the projects a session may know of."""
-    left_out = get_settings().connector_left_out
-    return Project.deleted_at.is_(None) & func.coalesce(Project.key, "").not_in(left_out)
+    return Project.deleted_at.is_(None) & not_left_out()
 
 
 async def find_project(db: AsyncSession, ref: str) -> Project:

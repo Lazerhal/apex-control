@@ -10,6 +10,7 @@ the same functions as the dashboard. A change request then goes the way of every
 builds it and opens a PR, which Hunter merges or not. While APEX is paused nothing is made.
 """
 import logging
+import re
 import unicodedata
 import uuid
 from datetime import timedelta
@@ -23,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import approval_rules as rules
 from src import approvals
 from src.api.schemas import ChangeRequestCreate, NoteCreate, TaskCreate
-from src.connector import Tool, ToolProblem, find_project, label
+from src.connector import Tool, ToolProblem, find_project, label, not_left_out
 from src.connector.reading import PROJECT, Arguments, NoArguments, shown
 from src.db.models import ApprovalRequest, Project, TaskPriority, TaskType
 from src.scribe.prompt_archive import PrivateKeyError, safe
@@ -52,15 +53,26 @@ class Proposal(Arguments):
     @classmethod
     def what_he_reads_is_what_is_there(cls, value):
         """No characters that hide text or turn it round: Hunter decides on what he sees."""
-        if isinstance(value, str) and any(hides(c) for c in value):
+        if isinstance(value, str) and hides_something(value):
             raise ValueError("cannot hold invisible or direction-changing characters")
         return value
 
 
-def hides(char: str) -> bool:
-    # Joiners stay: emoji and several languages need them
-    return (unicodedata.category(char) in ("Cf", "Co") and char not in "\u200c\u200d"
-            or unicodedata.category(char) == "Cc" and char not in "\n\r\t")
+# Characters that show as nothing but don't count as format characters: fillers, the blank braille
+# cell, and the selectors that pick how the character before them looks (text can be coded in those)
+BLANKS = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0d\uffa0"
+                    "\ufff0-\ufff8\U000e0000-\U000e0fff]")
+# The joiners and emoji selectors that emoji and several languages need: each one between or after what
+# it is for, never two in a row
+JOINERS = "\u200c\u200d"
+MISPLACED = re.compile("(?:^|[\x00-\x7f\u200c\u200d])[\u200c\u200d]|[\u200c\u200d](?:$|[\x00-\x7f])"
+                       "|(?:^|[^\u0023\u002a\u0030-\u0039\u00a9\u00ae\u203c-\u3299\U0001f000-\U0001faff])[\ufe0e\ufe0f]")
+
+
+def hides_something(text: str) -> bool:
+    return bool(BLANKS.search(text) or MISPLACED.search(text)) or any(
+        unicodedata.category(c) in ("Cf", "Co") and c not in JOINERS
+        or unicodedata.category(c) == "Cc" and c not in "\n\r\t" for c in text)
 
 
 class ANote(Proposal):
@@ -116,6 +128,9 @@ async def _file(db: AsyncSession, project: Project, kind: str, what: str, title:
                           "person you work with, and try again later.")
     long = (f" Its {len(text):,} characters don't fit in Telegram: read it whole on the Approvals page."
             if len(text) > NOTICE_SHOWS else "")
+    if (await approvals.type_level(db, kind)).level == "L1":  # after a correction of Hunter's
+        then = (f"APEX only suggests this: approving marks it as seen and makes nothing. /promote {kind} "
+                "lets APEX do such proposals again once you approve them.")
     req = await approvals.create(
         db, kind=kind, title=f"Claude proposes {what} for {label(project)}: {title}"[:200],
         description=f"{then} A Claude session wrote this through the connector.{long}\n\n{text}",
@@ -166,7 +181,8 @@ async def propose_change(db: AsyncSession, args: AChange) -> dict:
 async def my_proposals(db: AsyncSession, args: NoArguments) -> dict:
     await approvals.expire_due(db)
     found = await db.scalars(
-        select(ApprovalRequest).where(ApprovalRequest.type.startswith(f"{PREFIX}.", autoescape=True))
+        select(ApprovalRequest).outerjoin(Project, Project.id == ApprovalRequest.project_id)
+        .where(ApprovalRequest.type.startswith(f"{PREFIX}.", autoescape=True), not_left_out())
         .order_by(ApprovalRequest.number.desc()).limit(LISTED))
     return {"proposals": [
         {"proposal": rules.key(req.number), "title": shown(req.title), "state": _state(req),
