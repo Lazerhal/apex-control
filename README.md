@@ -970,11 +970,13 @@ a business. It reads no mailbox, looks up nobody and has no list. There is no qu
    with `/ventures A-n`, change what you like, approve it, copy it and send it yourself.
 
 **Where a promise may come from.** A price, a date, a tolerance, another number, a process or material the shop
-works with and a yes to the job are taken only from the facts and from your own words (`src/ventures/shop_words.py`).
-From the other side's message they may only be repeated as theirs ("you asked for 40 by March 3"). The model writes
-`[fill in: ...]` where it lacks something. Code checks each sentence, has the model try once more, and puts
-what still rests on nothing between `[check: ...]`. The page counts these places. The checks go by words, so they
-can miss a wrong sentence and mark a right one: read the whole draft before you approve it.
+works with, and a yes or no to the job are taken only from the facts and from your own words. What you rule out ("no
+titanium", "don't take the job") backs nothing. What the other side wrote may only be repeated as theirs ("you asked
+for 40 by March 3"), also in later follow-ups. The model writes `[fill in: ...]` where it lacks something. Code then
+checks each sentence (`src/ventures/shop_checks.py`) and has the model try once more. What it still can't trace to you
+goes between `[check: ...]`: it marks whatever it can't tell, so a harmless line gets a mark now and then. The page
+counts these places. The checks go by words, and two true facts can still be joined into one that isn't ("we weld" and
+"we use titanium"), so read the whole draft before you approve it.
 
 **Who gets to see it.** Only the `local` model on this PC gets these words, never Grok, Nemotron or Claude. The
 role is `private`: the request's title and description, Austin's notice, `/api/approvals`, events and logs say only

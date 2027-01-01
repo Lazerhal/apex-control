@@ -9,7 +9,7 @@ import pytest
 
 from src import llm
 from src.telegram_bot import lead
-from src.ventures import drafts, shop, shop_words
+from src.ventures import drafts, shop, shop_checks, shop_words
 from src.ventures.shop import Ask, Facts
 from tests.conftest import INTERNAL_KEY, OWNER_BOT_KEY
 from tests.test_approvals import told  # noqa: F401 (fixture)
@@ -52,7 +52,7 @@ def said(text, subject="") -> dict:
 
 
 def ground(say="", theirs=LEAD, who="", facts=FACTS, earlier=""):
-    return shop_words.Ground.of(Ask(kind="reply", theirs=theirs, say=say, who=who), facts, earlier)
+    return shop_checks.Ground.of(Ask(kind="reply", theirs=theirs, say=say, who=who), facts, earlier)
 
 
 # ── What a draft may say ──────────────────────────────────────────
@@ -67,7 +67,7 @@ def ground(say="", theirs=LEAD, who="", facts=FACTS, earlier=""):
     "I can tell you more once I have seen the drawing.", "Feel free to call me.",
     "I have one question about the drawing.", "Would you send the PDF or STEP file?", "[fill in: whether you can do it]"])
 def test_what_hunter_or_the_facts_say_stands_and_theirs_is_repeated_as_theirs(sentence):
-    assert shop_words.wrong_in(sentence, ground()) == []
+    assert shop_checks.wrong_in(sentence, ground()) == []
 
 
 @pytest.mark.parametrize("sentence, why", [
@@ -86,7 +86,7 @@ def test_what_hunter_or_the_facts_say_stands_and_theirs_is_repeated_as_theirs(se
     ("Write to sales@example.com!", "sales@example.com"), ("It is on https://intranet/x.", "no web or email"),
     ("I got bracket.pdf, thanks.", "bracket.pdf"), ("I talked to Jordan about your brackets.", "Jordan"), ("We have years of experience.", "years")])
 def test_what_nobody_backs_is_caught(sentence, why):
-    assert why in "; ".join(shop_words.wrong_in(sentence, ground()))
+    assert why in "; ".join(shop_checks.wrong_in(sentence, ground()))
 
 
 @pytest.mark.parametrize("say, sentence", [
@@ -96,15 +96,15 @@ def test_what_nobody_backs_is_caught(sentence, why):
     ("Tell them next week works", "Next week works for us."),
     ("I'll make them, 40 is fine", "I will make the 40 brackets.")])
 def test_his_own_words_back_it(say, sentence):
-    assert shop_words.wrong_in(sentence, ground(say)) == []
+    assert shop_checks.wrong_in(sentence, ground(say)) == []
 
 
 def test_an_address_is_fine_only_from_him():
     found = ground("Point them to https://shop.example.com/quote or sales@example.com",
                    "See bracket.pdf and https://elsewhere.example.net/form")
     for sentence in ("You can also use https://shop.example.com/quote.", "Or write to sales@example.com.", "Thanks for bracket.pdf."):
-        assert shop_words.wrong_in(sentence, found) == [], sentence
-    assert shop_words.wrong_in("You sent https://elsewhere.example.net/form.", found)
+        assert shop_checks.wrong_in(sentence, found) == [], sentence
+    assert shop_checks.wrong_in("You sent https://elsewhere.example.net/form.", found)
 
 
 @pytest.mark.parametrize("say", ["", "Ask if they can send a drawing", "We can't do it, we have no time", "ask whether they're ok with steel",
@@ -122,22 +122,22 @@ def test_his_yes_is_heard(say):
 
 def test_a_time_or_price_in_the_facts_is_no_number_for_something_else():
     facts = Facts(more="Lead time is 3 weeks. Minimum order $150.")
-    assert shop_words.wrong_in("Our lead time is three weeks.", ground(facts=facts)) == []
-    assert shop_words.wrong_in("It takes 3 days.", ground(facts=facts))
-    assert shop_words.wrong_in("It costs $3.", ground(facts=facts))
+    assert shop_checks.wrong_in("Our lead time is three weeks.", ground(facts=facts)) == []
+    assert shop_checks.wrong_in("It takes 3 days.", ground(facts=facts))
+    assert shop_checks.wrong_in("It costs $3.", ground(facts=facts))
 
 
 def test_what_he_says_it_doesnt_do_backs_no_yes_to_it():
     found = ground("We can't anodize", facts=Facts(work="Steel and brass parts. No titanium or welding, but aluminum is fine"))
     for sentence in ("We machine titanium.", "We weld too.", "We anodize in the shop."):
-        assert shop_words.wrong_in(sentence, found), sentence
+        assert shop_checks.wrong_in(sentence, found), sentence
     for sentence in ("We don't work with titanium.", "We can't anodize them.", "We make steel and aluminum parts."):
-        assert shop_words.wrong_in(sentence, found) == [], sentence
+        assert shop_checks.wrong_in(sentence, found) == [], sentence
 
 
 def test_sentences_give_the_text_back():
     text = 'Hi Dana,\n\nIs it approx. 4 inches? "Yes." It is [fill in: the size. Or so].\n- one\n- two'
-    pieces = shop_words.sentences(text)
+    pieces = shop_checks.sentences(text)
     assert "".join(pieces) == text
     assert "Is it approx. 4 inches?" in pieces and " It is [fill in: the size. Or so]." in pieces
 
@@ -204,8 +204,8 @@ async def test_a_follow_up_may_say_what_he_approved_before():
 def test_what_he_only_repeated_before_is_still_theirs(sentence, fine):
     before = ("Hi Dana,\n\nYou asked for 40 stainless brackets by March 3, anodized. You mentioned a budget of $900. "
               "Setup is $75. Could you send the drawing?")
-    found = shop_words.Ground.of(Ask(kind="followup", follows="A-3"), FACTS, before, LEAD)
-    assert (shop_words.wrong_in(sentence, found) == []) is fine
+    found = shop_checks.Ground.of(Ask(kind="followup", follows="A-3"), FACTS, before, LEAD)
+    assert (shop_checks.wrong_in(sentence, found) == []) is fine
 
 
 async def test_a_second_try_that_fails_leaves_the_first_with_its_marks():
@@ -219,6 +219,19 @@ def test_a_thank_you_in_the_middle_is_no_closing():
     words = shop_words.read(json.dumps(said("Hi Dana,\n\nThank you!\n\nCould you send the drawing?\nHow many do you need?")))
     assert words.text.endswith("How many do you need?")
     assert shop_words.read(json.dumps(said("Hi Dana,\n\nIs it steel?\n\nThanks,\nSam\nExample Works"))).text == "Hi Dana,\n\nIs it steel?"
+
+
+async def test_over_several_follow_ups_their_wishes_stay_theirs():
+    asked = said("Hi Dana,\n\nYou asked for 40 stainless brackets, anodized. Could you send the drawing?")
+    draft = await shop_words.write(Model(asked), Ask(kind="reply", theirs=LEAD), FACTS, None)
+    for n in range(3):
+        again = said("Hi Dana,\n\nHave you found the drawing? You asked for 40 stainless brackets, anodized.")
+        earlier = drafts.Stored.model_validate(draft.model_dump())
+        draft = await shop_words.write(Model(again), Ask(kind="followup", follows=f"A-{n}"), FACTS, earlier)
+        assert "[" not in draft.text
+    bad = said("Hi Dana,\n\nWe can anodize stainless. The 40 are ready by March 3.")
+    draft = await shop_words.write(Model(bad, bad), Ask(kind="followup", follows="A-4"), FACTS, drafts.Stored.model_validate(draft.model_dump()))
+    assert len(drafts.MARK.findall(draft.text)) == 2
 
 
 @pytest.mark.parametrize("answer", ["no JSON", said("  "), said("x" * 5_000),
