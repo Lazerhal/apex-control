@@ -76,6 +76,26 @@ describe('what the page says', () => {
   });
 });
 
+describe('the list, before it is read again', () => {
+  const item = (id, key, status = 'waiting') => ({ id, status, project: key ? { id: 'p', apex_id: 'X', key, name: 'n' } : null });
+  const before = list({ waiting: 1, total: 2, images: [item('b', 'GGD'), item('a', 'GGD', 'made')] });
+  test('has what was asked for, the newest first and once', () => {
+    const after = images.withAsked(before, [item('c', 'GGD'), item('d', 'GGD'), item('b', 'GGD')], 'GGD');
+    assert.deepEqual(after.images.map(i => i.id), ['d', 'c', 'b', 'a']);
+    assert.equal(after.total, 4);
+  });
+  test('counts what its filter hides as waiting, and does not show it', () => {
+    const after = images.withAsked(before, [item('c', null)], 'GGD');
+    assert.deepEqual([after.waiting, after.total, after.images.length], [2, 2, 2]);
+    assert.equal(images.withAsked(before, [item('c', null)], 'all').images[0].id, 'c');
+  });
+  test('loses what was deleted', () => {
+    assert.deepEqual(images.withoutDeleted(before, 'b'), { ...before, waiting: 0, total: 1, images: [before.images[1]] });
+    assert.equal(images.withoutDeleted(before, 'a').waiting, 1);
+    assert.equal(images.withoutDeleted(before, 'gone'), before);
+  });
+});
+
 test('a download is named as the API names it, and never by anything that could be a path', () => {
   assert.equal(images.fileName('inline; filename="a-deer-3fa2c1.png"', 'x'), 'a-deer-3fa2c1.png');
   assert.equal(images.fileName('inline; filename="../../a.png"', '3fa2c1d4'), 'image-3fa2c1.png');

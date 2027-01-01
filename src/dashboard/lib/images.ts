@@ -75,6 +75,23 @@ export function formOf(image: Pick<ImageItem, 'prompt' | 'project' | 'shape'>): 
   return { prompt: image.prompt, project: image.project?.key ?? '', shape: image.shape, count: 1 };
 }
 
+// The list with what the API just said was asked for, or was deleted: it holds whether or not the next
+// load works. filter: what the list is filtered by, "all" or a project's key
+export function withAsked(list: ImageList, asked: ImageItem[], filter: string): ImageList {
+  const known = new Set(list.images.map(i => i.id));
+  const added = asked.filter(i => !known.has(i.id) && (filter === 'all' || i.project?.key === filter)).reverse();
+  return { ...list, waiting: list.waiting + asked.length, total: list.total + added.length, images: [...added, ...list.images] };
+}
+
+export function withoutDeleted(list: ImageList, id: string): ImageList {
+  const gone = list.images.find(i => i.id === id);
+  if (!gone) return list;
+  return {
+    ...list, waiting: Math.max(0, list.waiting - (isPending(gone) ? 1 : 0)), total: Math.max(0, list.total - 1),
+    images: list.images.filter(i => i.id !== id),
+  };
+}
+
 export function isPending(image: Pick<ImageItem, 'status'>): boolean {
   return image.status === 'waiting' || image.status === 'making';
 }

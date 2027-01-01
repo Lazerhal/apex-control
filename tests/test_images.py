@@ -545,6 +545,24 @@ async def test_what_was_going_when_apex_stopped_is_made_after_it(maker, comfyui,
     assert now(maker, picture).status == "made"
 
 
+async def test_the_scheduler_stops_before_the_queue(app, monkeypatch):
+    """Its images job would start the queue again."""
+    import contextlib
+    from src import main
+    order = []
+
+    @contextlib.asynccontextmanager
+    async def scheduler():
+        yield
+        order.append("scheduler")
+    async def reset(): order.append("images")
+    monkeypatch.setattr(main, "scheduler_running", scheduler)
+    monkeypatch.setattr(main, "reset_maker", reset)
+    async with main.lifespan(app):
+        pass
+    assert order == ["scheduler", "images"]
+
+
 async def test_one_apex_never_gets_through_is_given_up(maker, comfyui):
     picture = images.Picture(id=str(uuid.uuid4()), created_at=datetime.now(timezone.utc).isoformat(), prompt="x",
                              shape="square", seed=1, requested_by="t", status="making", tries=3)

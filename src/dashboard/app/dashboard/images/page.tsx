@@ -23,6 +23,8 @@ import {
   payload,
   projectLabel,
   queueLine,
+  withAsked,
+  withoutDeleted,
 } from '@/lib/images';
 
 const POLL_MS = 4_000; // while an image waits or is being made
@@ -177,7 +179,8 @@ function Large({ image, onClose }: { image: ImageItem; onClose: () => void }) {
 }
 
 export default function ImagesPage() {
-  const [list, setList] = useState<ImageList | null>(null);
+  // With the filter it was read for: another project's images are never shown under this one's name
+  const [loaded, setLoaded] = useState<{ list: ImageList; filter: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [limit, setLimit] = useState(PAGE);
@@ -202,7 +205,7 @@ export default function ImagesPage() {
     try {
       const data: ImageList = await apiFetch(`/api/images${imagesQuery({ project, limit })}`);
       if (id !== latestLoad.current) return;
-      setList(data);
+      setLoaded({ list: data, filter: project });
       setLoadError(null);
     } catch (e) {
       if (id !== latestLoad.current) return;
@@ -219,6 +222,7 @@ export default function ImagesPage() {
   useEffect(() => { newestLoad.current = load; }, [load]);
   const refresh = useCallback(() => newestLoad.current(), []);
 
+  const list = loaded?.list ?? null;
   const pending = !!list?.on && list.waiting > 0;
   useEffect(() => {
     if (!pending) return;
@@ -232,7 +236,8 @@ export default function ImagesPage() {
     setAsking(true);
     setError(null);
     try {
-      await apiFetch('/api/images', { method: 'POST', body: JSON.stringify(payload(form)) });
+      const asked: ImageItem[] = await apiFetch('/api/images', { method: 'POST', body: JSON.stringify(payload(form)) });
+      setLoaded(was => was && { ...was, list: withAsked(was.list, asked, was.filter) });
       // A filter that would hide them is taken off
       setProject(shown => (shown === 'all' || shown === form.project ? shown : 'all'));
       await refresh();
@@ -242,6 +247,11 @@ export default function ImagesPage() {
       await refresh();
     }
     setAsking(false);
+  };
+
+  const deleted = (id: string) => {
+    setLoaded(was => was && { ...was, list: withoutDeleted(was.list, id) });
+    refresh();
   };
 
   const again = (image: ImageItem) => {
@@ -313,22 +323,24 @@ export default function ImagesPage() {
               <option value="all">All projects</option>
               {projects.map(p => <option key={p.key} value={p.key}>{p.key}</option>)}
             </select>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+            <span style={{ fontSize: '12px', color: 'var(--text-muted)', visibility: loaded?.filter === project ? undefined : 'hidden' }}>
               {list.total === 1 ? '1 image' : `${list.total} images`}{list.stored_bytes > 0 ? `, ${megabytes(list.stored_bytes)} on disk in all` : ''}
             </span>
           </div>
-          {list.images.length === 0 ? (
+          {loaded?.filter !== project ? (
+            !loadError && <div style={{ color: 'var(--text-muted)', fontSize: '13px' }}>Loading...</div>
+          ) : list.images.length === 0 ? (
             <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
               {project === 'all' ? 'No images yet.' : 'No images for this project.'}
             </div>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '12px' }}>
               {list.images.map(image => (
-                <Card key={image.id} image={image} onOpen={() => setLarge(image)} onAgain={() => again(image)} onDeleted={refresh} onError={setError} />
+                <Card key={image.id} image={image} onOpen={() => setLarge(image)} onAgain={() => again(image)} onDeleted={() => deleted(image.id)} onError={setError} />
               ))}
             </div>
           )}
-          {list.total > limit && limit < MAX_LIMIT && (
+          {loaded?.filter === project && list.total > limit && limit < MAX_LIMIT && (
             <div style={{ textAlign: 'center', marginTop: '16px' }}>
               <button style={smallButton} onClick={() => setLimit(l => Math.min(l + PAGE, MAX_LIMIT))}>Show more</button>
             </div>

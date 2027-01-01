@@ -31,7 +31,9 @@ async def lifespan(app: FastAPI):
         print("APEX_OWNER_BOT_KEY is not set: owner decisions come only from the dashboard")
     async with scheduler_running():
         yield
-        await reset_maker()  # an image being made lets go of the GPU, and is made after the restart
+    # After the scheduler, whose images job would start it again. An image being made lets go of the
+    # GPU, and is made after the restart
+    await reset_maker()
     print("APEX Control shutting down")
 
 app = FastAPI(

@@ -55,6 +55,8 @@ It needs Python 3.12, an NVIDIA driver of version 580 or newer (`nvidia-smi` sho
    nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits --loop-ms=500 | awk 'NR==1{b=$1} $1>m{m=$1} {printf "\rbefore %d MiB, most %d MiB ", b, m; fflush()}'
    ```
 
+The service runs as a user of its own, so `ls -l /dev/dxg` must show `crw-rw-rw-`, as WSL makes it.
+
 When it doesn't work: `journalctl -u apex-comfyui -n 50` says why, and `bash infra/images/setup.sh --check`
 whether all its files are there and right. After several failed starts systemd may have closed the address:
 `sudo systemctl restart apex-images.socket` opens it again.
