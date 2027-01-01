@@ -1030,8 +1030,8 @@ If Claude doesn't connect, APEX's log says why it refused a sign-in: `sudo journ
 and at Security, Settings, AI bots for `lazerhal.dev`, since blocking AI bots also blocks Claude's connector.
 If Claude finds no sign-in, try `https://claude.lazerhal.dev/mcp`, which is the same door.
 
-**To switch it off:** in Claude, disconnect it. In Cloudflare, take the route away. Here, take the four
-`APEX_CONNECTOR_WEB_` lines out of `.env` and restart `apex-api`. Any one of the three closes it.
+**To switch it off:** take the tunnel's route away in Cloudflare, or take the four `APEX_CONNECTOR_WEB_`
+lines out of `.env` and restart `apex-api`. Either one closes it. Then remove the connector in Claude.
 
 What it gives goes to Anthropic's servers, as what Claude Code reads does. A call is the same
 `connector.call` event, by `claude:web`, and it may make 120 requests a minute.
