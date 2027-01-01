@@ -187,6 +187,8 @@ def test_a_project_that_is_not_made_to_earn():
     # Until Hunter says otherwise
     mine = judge(facts(type="governed-system"), {"monetization": {"value": 1}})
     assert mine.line("monetization").counts and mine.score == 82
+    assert mine.line("monetization").reason == (
+        "APEX would leave it out: a governed-system project isn't made to earn")
 
 
 def test_what_is_not_known_is_said_and_not_guessed():
@@ -632,6 +634,7 @@ async def test_the_services_its_documents_name_count_too(db, shop):
     # Cancelled: not needed any more, also when the documents still name it
     ([("Sentry", "cancelled", True), ("Stripe", "active", True)], ["Sentry Team"], ["stripe"]),
     ([("Sentry", "cancelled", False)], ["Sentry", "Resend"], ["resend"]),
+    ([("Sentry", "cancelled", True)], ["Sentry"], []),
     ([("Stripe", "cancelling", True), ("Neon", "paused", True)], [], ["neon", "stripe"]),
     # The vendor that fits a name best has it, whether or not this project uses that one
     ([("Google", "active", True), ("Google Analytics", "active", False)], ["Google Analytics 4"],

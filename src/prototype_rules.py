@@ -342,7 +342,11 @@ class Scored:
     @property
     def reason(self) -> str:
         """What APEX makes of it, in one line."""
-        return self.left_out or ". ".join(check.said for check in self.checks)
+        if self.left_out and self.own is not None:
+            return f"APEX would leave it out: {self.left_out}"
+        if self.left_out:
+            return f"Left out: {self.left_out}"
+        return ". ".join(check.said for check in self.checks)
 
     @property
     def steady(self) -> str:
@@ -485,7 +489,7 @@ def judge(facts: Facts, own: dict | None = None) -> Card:
     for line in LINES:
         mine = (own or {}).get(line.id)
         mine = mine if isinstance(mine, dict) else {}
-        left_out = (f"Left out: {'an' if facts.type[0] in 'aeiou' else 'a'} {facts.type} project isn't made "
+        left_out = (f"{'an' if facts.type[0] in 'aeiou' else 'a'} {facts.type} project isn't made "
                     "to earn" if line.id == MONETIZATION and facts.type in NOT_TO_EARN else None)
         checks = [] if left_out else CHECKS[line.id](facts)
         lines.append(Scored(line, checks, left_out, _worth(checks), value_of(mine.get("value")),

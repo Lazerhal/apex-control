@@ -353,15 +353,16 @@ def _money(ledger: ProjectLedger | None, documented: list[str], every_vendor: di
     (documented) that aren't one of the vendors. every_vendor: the status of all of Ledger's vendors by
     name, for a documented name is the vendor's that fits it best, whichever project uses that one. What
     was cancelled there isn't needed any more, also when the documents still name it."""
-    vendors = [line.vendor.name for line in ledger.dependencies
-               if line.dependency.status == "in-use" and line.vendor.status != "cancelled"] if ledger else []
+    used = [line.vendor for line in ledger.dependencies if line.dependency.status == "in-use"] if ledger else []
+    vendors = [vendor.name for vendor in used if vendor.status != "cancelled"]
     services = {name.strip().casefold(): one_line(name, 60) for name in documented
                 if (vendor := owner(name, every_vendor)) not in vendors
                 and every_vendor.get(vendor) != "cancelled"}
     services |= {name.strip().casefold(): one_line(name, 60) for name in vendors}
     known = ledger is not None and ledger.recorded and not ledger.unknown
     return {"cost_usd": round(ledger.total_usd, 2) if known else None,
-            "services": sorted(services.values(), key=str.casefold) or None}
+            # None: nothing is recorded. With all of it cancelled it needs none, and that is known
+            "services": sorted(services.values(), key=str.casefold) if services or used or documented else None}
 
 
 def _is_free(row: dict) -> bool:
