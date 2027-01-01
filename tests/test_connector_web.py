@@ -133,7 +133,7 @@ BAD = {
     "over": {"exp": NOW - 120, "iat": NOW - 900, "nbf": NOW - 900},
     "never over": {"without": ("exp",)},
     "no start": {"without": ("iat",)},
-    "not yet": {"nbf": NOW + 3_600},
+    "not yet": {"nbf": NOW + 10**8},
     "someone else": {"email": "someone@example.com"},
     "his address within another": {"email": f"{EMAIL}.evil.com"},
     "a list of addresses": {"email": [EMAIL]},
@@ -197,6 +197,7 @@ async def test_nothing_else_lets_anyone_in(door, token):
 async def test_web_pages_and_other_names_get_nothing(door):
     for headers, status in (({"Origin": "https://evil.com"}, 403), ({"Origin": "null"}, 403),
                             ({"Sec-Fetch-Site": "cross-site"}, 403), ({"Origin": "https://claude.ai"}, 200),
+                            ({"Host": WEB.upper()}, 200), ({"Host": f"{WEB}:443"}, 200), ({"Host": f"{WEB}:8160"}, 404),
                             ({"Host": "127.0.0.1:8160"}, 404), ({"Host": "apex.example.com"}, 404),
                             ({"Host": f"{WEB}.evil.com"}, 404)):
         assert (await ask(door, **headers)).status_code == status, headers

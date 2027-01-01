@@ -67,7 +67,7 @@ def default_gateway(route_file: str = "/proc/net/route", iface: str = WSL_NIC):
 CONNECTOR_WEB_SETTINGS = (
     ("apex_connector_web_host", r"(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+", "claude.example.com"),
     ("apex_connector_web_team", r"[a-z0-9-]{1,63}\.cloudflareaccess\.com", "your-team.cloudflareaccess.com"),
-    ("apex_connector_web_aud", r"[0-9a-f]{64}", "the AUD tag, 64 letters and digits"),
+    ("apex_connector_web_aud", r"[0-9a-fA-F]{64}", "the AUD tag, 64 letters and digits"),
     ("apex_connector_web_email", r"[^@\s,;*]+@[^@\s,;*]+\.[^@\s,;*]+", "you@example.com, one address"),
 )
 
@@ -435,7 +435,9 @@ class Settings(BaseSettings):
     @classmethod
     def connector_web_setting_is_plain(cls, value: str, info) -> str:
         """A wrong one is no error here: it keeps the web out (connector_web_problems), not APEX down."""
-        value = value.strip().lower()
+        value = value.strip()
+        if info.field_name != "apex_connector_web_aud":  # that one is compared as Cloudflare wrote it
+            value = value.lower()
         if info.field_name in ("apex_connector_web_host", "apex_connector_web_team"):
             value = value.removeprefix("https://").rstrip("/")
         return value

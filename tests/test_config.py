@@ -158,7 +158,7 @@ def test_what_the_connector_needs_for_the_web():
     settings = Settings(**good)
     assert settings.connector_web_problems == []
     assert [getattr(settings, name) for name in good] == [
-        "claude.example.com", "my-team.cloudflareaccess.com", "a1" * 32, "me@example.com"]
+        "claude.example.com", "my-team.cloudflareaccess.com", "A1" * 32, "me@example.com"]
     for name, wrong in (("host", "localhost"), ("host", "claude.example.com/mcp"), ("host", "claude.example.com:8160"),
                         ("host", "*.example.com"), ("team", "my-team"), ("team", "evil.com"),
                         ("team", "evil.com/x.cloudflareaccess.com"), ("team", "a.b.cloudflareaccess.com"),

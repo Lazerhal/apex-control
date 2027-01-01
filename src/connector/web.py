@@ -183,7 +183,8 @@ async def let_in(request: Request) -> None:
     settings = get_settings()
     if settings.connector_web_problems or not _from_this_pc(request):
         raise HTTPException(404, "Not Found")
-    if request.headers.getlist("host") != [settings.apex_connector_web_host]:
+    hosts = [host.lower().removesuffix(":443") for host in request.headers.getlist("host")]
+    if hosts != [settings.apex_connector_web_host]:
         _log_refusal("it asked for another address than the one in APEX_CONNECTOR_WEB_HOST")
         raise HTTPException(404, "Not Found")
     statements = request.headers.getlist(STATEMENT)
