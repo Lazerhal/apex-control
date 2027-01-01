@@ -1,0 +1,453 @@
+"""infra/pc: the nightly backup and the deploy script, which run on the PC only.
+
+Copies of them run here for real, with only their fixed paths changed. git is the real one; docker,
+sudo, systemctl, npm, curl and the live folder's Python programs are stand-ins."""
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.test_backup_offsite import DAY, OFFSITE, Box
+
+FOLDER = Path(__file__).resolve().parent.parent / "infra" / "pc"
+DUMP = f"apex-{DAY}.dump"
+
+
+def stand_in(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/bash\n" + text)
+    path.chmod(0o755)
+
+
+def copy_script(name: str, target: Path, changes: dict[str, str]) -> Path:
+    text = (FOLDER / name).read_text()
+    for old, new in changes.items():
+        assert old in text, old  # else the copy would work on the real path
+        text = text.replace(old, new)
+    target.write_text(text)
+    return target
+
+
+# ── apex-backup.sh ────────────────────────────────────────────────
+
+FAKE_BACKUP_DOCKER = r'''
+echo "docker $*" >> "$LOG"
+case "$*" in
+  *pg_isready*) exit 0 ;;
+  *pg_dump*)
+    printf 'PGDMP new dump '
+    case "$MODE" in
+      dump-fails) exit 1 ;;
+      hangs) echo started > "$LOG.started"; exec /bin/sleep 60 ;;
+      cut-off) exit 0 ;;   # as when the last part is lost without an error
+    esac
+    printf 'END' ;;
+  *"pg_restore -f /dev/null")
+    if [ "$MODE" = read-fails-once ] && [ ! -e "$LOG.read" ]; then touch "$LOG.read"; exit 1; fi
+    [[ $(cat) == PGDMP*END ]] ;;
+  *) exit 99 ;;
+esac
+'''
+# What a Windows drive does now and then
+FAKE_MV = r'''
+echo "mv" >> "$LOG"
+case "$MODE" in
+  rename-refused) exit 1 ;;
+  rename-refused-once) [ -e "$LOG.mv" ] || { touch "$LOG.mv"; exit 1; } ;;
+  rename-done-with-error) /bin/mv "$@"; exit 1 ;;
+esac
+exec /bin/mv "$@"
+'''
+FAKE_FIND = r'''
+[ "$MODE" != delete-fails ] || { echo "find: Cannot allocate memory" >&2; exit 1; }
+exec /usr/bin/find "$@"
+'''
+
+
+class Backup:
+    def __init__(self, tmp: Path):
+        self.dest = tmp / "F" / "APEX-backups"
+        self.dest.mkdir(parents=True)
+        self.log = tmp / "calls.log"
+        self.bin = tmp / "bin"
+        for name, text in {"docker": FAKE_BACKUP_DOCKER, "mv": FAKE_MV, "find": FAKE_FIND,
+                           "sleep": ":"}.items():
+            stand_in(self.bin / name, text)
+        self.script = copy_script("apex-backup.sh", tmp / "apex-backup.sh",
+                                  {"/mnt/f/APEX-backups": str(self.dest)})
+
+    def env(self, mode: str) -> dict:
+        return {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                "LOG": str(self.log), "MODE": mode}
+
+    def run(self, mode="") -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(self.script)], env=self.env(mode), capture_output=True,
+                              text=True, timeout=60)
+
+    def add(self, name: str, days_old: float = 0, text="PGDMP earlier END") -> Path:
+        path = self.dest / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+        then = time.time() - days_old * 86400
+        os.utime(path, (then, then))
+        return path
+
+    def names(self) -> list[str]:
+        return sorted(str(p.relative_to(self.dest)) for p in self.dest.rglob("*") if p.is_file())
+
+
+@pytest.fixture
+def backup(tmp_path):
+    return Backup(tmp_path)
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_a_good_backup_gets_the_days_name(backup, earlier):
+    if earlier:
+        backup.add(DUMP)
+    done = backup.run()
+    assert done.returncode == 0, done.stderr
+    assert f"Backup written: {backup.dest}/{DUMP}" in done.stdout
+    assert backup.names() == [DUMP]
+    assert (backup.dest / DUMP).read_text() == "PGDMP new dump END"
+    assert time.time() - (backup.dest / DUMP).stat().st_mtime < 60
+
+
+@pytest.mark.parametrize("mode", ["dump-fails", "cut-off", "rename-refused"])
+@pytest.mark.parametrize("earlier", [False, True])
+def test_a_failed_backup_leaves_the_earlier_one_and_no_half_file(backup, mode, earlier):
+    if earlier:
+        backup.add(DUMP)
+    old = backup.add("apex-2020-01-01.dump", days_old=30)
+    done = backup.run(mode)
+    assert done.returncode != 0
+    assert "Backup written" not in done.stdout
+    assert backup.names() == sorted([old.name] + [DUMP] * earlier)  # and nothing old was deleted
+    if earlier:
+        assert (backup.dest / DUMP).read_text() == "PGDMP earlier END"
+
+
+@pytest.mark.parametrize("mode", ["read-fails-once", "rename-refused-once", "rename-done-with-error"])
+def test_a_passing_error_of_the_windows_drive_is_no_failure(backup, mode):
+    backup.add(DUMP)
+    done = backup.run(mode)
+    assert done.returncode == 0, done.stderr
+    assert backup.names() == [DUMP]
+    assert (backup.dest / DUMP).read_text() == "PGDMP new dump END"
+
+
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL])
+def test_a_backup_that_is_stopped(backup, how):
+    backup.add(DUMP)
+    running = subprocess.Popen(["bash", str(backup.script)], env=backup.env("hangs"),
+                               start_new_session=True)
+    started = Path(f"{backup.log}.started")
+    for _ in range(200):
+        if started.exists():
+            break
+        time.sleep(0.05)
+    os.killpg(running.pid, how)
+    assert running.wait(timeout=10) != 0
+    assert (backup.dest / DUMP).read_text() == "PGDMP earlier END"
+    left = [name for name in backup.names() if name != DUMP]
+    if how == signal.SIGTERM:
+        assert left == []
+        return
+    # A power cut: the half file stays, under a name that nothing takes for a backup, for a day
+    assert len(left) == 1 and left[0].startswith(f"{DUMP}.partial.")
+    assert backup.run().returncode == 0
+    assert left[0] in backup.names()
+    backup.add(left[0], days_old=2.1)
+    assert backup.run().returncode == 0
+    assert backup.names() == [DUMP]
+
+
+def test_old_backups_go_but_copies_set_aside_stay(backup):
+    backup.add("apex-2020-01-01.dump", days_old=16)
+    backup.add("apex-2020-01-02.dump", days_old=13)
+    backup.add("other.dump", days_old=99)
+    backup.add("keep/apex-2020-01-01.dump", days_old=99)
+    backup.add("coolify/apex-2020-01-01.dump", days_old=99)
+    assert backup.run().returncode == 0
+    assert backup.names() == sorted([DUMP, "apex-2020-01-02.dump", "other.dump",
+                                     "keep/apex-2020-01-01.dump", "coolify/apex-2020-01-01.dump"])
+
+
+def test_old_backups_that_cant_be_deleted_only_give_a_warning(backup):
+    old = backup.add("apex-2020-01-01.dump", days_old=16)
+    done = backup.run("delete-fails")
+    assert done.returncode == 0
+    assert "old backups were not deleted" in done.stderr
+    assert backup.names() == sorted([DUMP, old.name])
+
+
+def test_the_offsite_copy_never_takes_an_unfinished_dump(tmp_path):
+    box = Box(tmp_path)
+    half = box.backups / f"{DUMP}.partial.123"
+    half.write_text("PGDMP half")
+    later = time.time() + 60  # newer than the good one
+    os.utime(half, (later, later))
+    done = box.run(OFFSITE)
+    assert done.returncode == 0, done.stderr
+    sent = [p.name for p in (box.drive / DAY).iterdir()]
+    assert DUMP in sent and half.name not in sent
+
+
+# ── apex-deploy ───────────────────────────────────────────────────
+
+MIGRATION = "src/db/migrations/newest"
+# Each stand-in writes down what it was asked, then fails if STOP_AT is part of that
+NOTE = r'''
+line="$(basename "$0") $*"
+echo "$line" >> "$LOG"
+[ -z "$STOP_AT" ] || [[ "$line" != *"$STOP_AT"* ]] || { echo "stand-in: $line failed" >&2; exit 1; }
+'''
+DEPLOY_STAND_INS = {
+    # The backup holds the database's version at that moment
+    "sudo": NOTE + '[[ "$*" != *"start apex-backup"* ]] || cp "$STATE/database" "$STATE/backup"',
+    "systemctl": NOTE + 'case "$1" in show) echo success ;; *) echo active ;; esac',
+    "npm": NOTE, "curl": NOTE, "sleep": ":",
+}
+FAKE_ALEMBIC = NOTE + r'''
+newest=$(cat src/db/migrations/newest)
+case "$1" in
+  current) now=$(cat "$STATE/database"); [ "$now" = "$newest" ] && echo "$now (head)" || echo "$now" ;;
+  upgrade) echo "$newest" > "$STATE/database" ;;
+esac
+'''
+# What the sudo rules on the PC allow (they aren't in the repo)
+SUDO_ALLOWED = {f"sudo /usr/bin/systemctl {what}" for what in (
+    "start apex-backup.service", "restart apex-api", "restart apex-bot", "restart apex-dashboard",
+    "restart apex-forge-worker")}
+AFTER_PULL = ["pip install -q -r requirements.txt", "alembic upgrade head", "python -c",
+              "sudo /usr/bin/systemctl restart apex-api", "sudo /usr/bin/systemctl restart apex-bot",
+              "sudo /usr/bin/systemctl restart apex-forge-worker", "npm ci", "npm run build",
+              "sudo /usr/bin/systemctl restart apex-dashboard"]
+EVERYTHING = {"requirements.txt": "b", MIGRATION: "rev2", "src/main.py": "b",
+              "src/forge_worker/worker.py": "b", "src/dashboard/page.tsx": "b"}
+
+
+class Deploy:
+    """GitHub's main (a bare repo), someone's clone that changes it, and the live folder."""
+
+    def __init__(self, tmp: Path):
+        self.work, self.live, self.state = tmp / "work", tmp / "live", tmp / "state"
+        self.log = tmp / "calls.log"
+        self.bin = tmp / "bin"
+        self.state.mkdir()
+        for name, text in DEPLOY_STAND_INS.items():
+            stand_in(self.bin / name, text)
+        self.git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git")
+        self.git(tmp, "clone", "-q", "origin.git", "work")
+        self.git(self.work, "switch", "-q", "-C", "main")
+        self.merge({**{name: "a" for name in EVERYTHING}, MIGRATION: "rev1",
+                    ".gitignore": ".venv/\n.env\n"})
+        self.git(tmp, "clone", "-q", "-b", "main", "origin.git", "live")
+        (self.live / ".env").write_text("X=1\n")
+        stand_in(self.live / ".venv/bin/alembic", FAKE_ALEMBIC)
+        stand_in(self.live / ".venv/bin/pip", NOTE)
+        stand_in(self.live / ".venv/bin/python", NOTE)
+        self.database = "rev1"
+        self.env_copies = tmp / "F" / "env"
+        script = (FOLDER / "apex-deploy").read_text()
+        self.script = copy_script("apex-deploy", tmp / "apex-deploy", {
+            next(line for line in script.splitlines() if line.startswith("export PATH=")): "",
+            "/home/lazerhal/repos/apex-control": str(self.live),
+            "/mnt/f/APEX-backups": str(tmp / "F")})
+
+    def env(self, stop_at="") -> dict:
+        who = {f"GIT_{role}_{part}": "t@example.com" for role in ("AUTHOR", "COMMITTER")
+               for part in ("NAME", "EMAIL")}
+        return {**os.environ, **who, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                "LOG": str(self.log), "STATE": str(self.state), "STOP_AT": stop_at}
+
+    def git(self, folder: Path, *args) -> str:
+        return subprocess.run(["git", *args], cwd=folder, env=self.env(), check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def merge(self, files: dict[str, str]):
+        """A PR lands on main."""
+        for name, text in files.items():
+            path = self.work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git(self.work, "add", "-A")
+        self.git(self.work, "commit", "-q", "-m", "a PR")
+        self.git(self.work, "push", "-q", "origin", "main")
+
+    def run(self, stop_at="") -> tuple[subprocess.CompletedProcess, list[str]]:
+        """The deploy, and what it asked of the stand-ins."""
+        self.log.write_text("")
+        done = subprocess.run(["bash", str(self.script)], env=self.env(stop_at),
+                              capture_output=True, text=True, timeout=60)
+        calls = self.log.read_text().splitlines()
+        assert {c for c in calls if c.startswith("sudo ")} <= SUDO_ALLOWED
+        return done, calls
+
+    @property
+    def database(self):
+        return (self.state / "database").read_text().strip()
+
+    @database.setter
+    def database(self, version):
+        (self.state / "database").write_text(version)
+
+    @property
+    def backup(self):
+        return (self.state / "backup").read_text().strip()
+
+    def is_newest(self) -> bool:
+        return self.git(self.live, "rev-parse", "HEAD") == self.git(self.work, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def deploy(tmp_path):
+    return Deploy(tmp_path)
+
+
+def after_pull(calls: list[str]) -> list[str]:
+    return [step for step in AFTER_PULL if any(c.startswith(step) for c in calls)]
+
+
+def assert_up_to_date(deploy):
+    done, calls = deploy.run()
+    assert done.returncode == 0 and done.stdout.startswith("Already up to date.")
+    assert calls == ["alembic upgrade head"]
+
+
+def test_a_deploy_of_everything(deploy):
+    deploy.merge(EVERYTHING)
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "stopped before" not in done.stdout
+    assert calls[0] == "sudo /usr/bin/systemctl start apex-backup.service"
+    assert after_pull(calls) == AFTER_PULL
+    assert deploy.is_newest() and deploy.database == "rev2" and deploy.backup == "rev1"
+    assert len(list(deploy.env_copies.iterdir())) == 1
+    assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("files, steps", [
+    ({"src/dashboard/page.tsx": "b"}, {"npm ci", "npm run build", "sudo /usr/bin/systemctl restart apex-dashboard"}),
+    ({"README.md": "b"}, {"sudo /usr/bin/systemctl restart apex-api", "sudo /usr/bin/systemctl restart apex-bot"}),
+])
+def test_a_deploy_does_only_what_the_change_needs(deploy, files, steps):
+    deploy.merge(files)
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert set(after_pull(calls)) == steps | {"alembic upgrade head", "python -c"}
+
+
+@pytest.mark.parametrize("step", AFTER_PULL)
+def test_the_next_run_finishes_a_deploy_that_stopped(deploy, step):
+    deploy.merge(EVERYTHING)
+    done, calls = deploy.run(stop_at=step)
+    assert done.returncode != 0
+    assert after_pull(calls) == AFTER_PULL[:AFTER_PULL.index(step) + 1]  # nothing after the stop
+
+    done, calls = deploy.run(stop_at=step)  # not fixed yet: it stops there again
+    assert done.returncode != 0
+    assert "The last deploy stopped before it was done" in done.stdout
+
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "The last deploy stopped before it was done" in done.stdout
+    assert "Already up to date" not in done.stdout
+    assert after_pull(calls) == AFTER_PULL
+    assert deploy.is_newest() and deploy.database == "rev2"
+    assert deploy.backup == "rev1"  # the day's backup is still the one from before the migration
+    assert_up_to_date(deploy)
+
+
+def test_a_stop_before_pull_changes_nothing(deploy):
+    deploy.merge(EVERYTHING)
+    done, calls = deploy.run(stop_at="start apex-backup")
+    assert done.returncode != 0 and after_pull(calls) == [] and not deploy.is_newest()
+    done, calls = deploy.run()
+    assert done.returncode == 0 and "stopped before" not in done.stdout
+    assert after_pull(calls) == AFTER_PULL
+
+
+def test_a_newer_pr_after_the_stop_brings_both(deploy):
+    """The worker changed in the first PR only, and a new one doesn't make that forgotten."""
+    deploy.merge({"src/forge_worker/worker.py": "b"})
+    assert deploy.run(stop_at="alembic upgrade")[0].returncode != 0
+    deploy.merge({"src/dashboard/page.tsx": "b", MIGRATION: "rev2"})
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "sudo /usr/bin/systemctl start apex-backup.service" in calls  # new code, new backup
+    assert after_pull(calls) == AFTER_PULL[1:]  # all but pip
+    assert deploy.is_newest() and deploy.database == "rev2" and deploy.backup == "rev1"
+    assert_up_to_date(deploy)
+
+
+def test_a_fix_without_a_migration_keeps_the_backup_from_before(deploy):
+    deploy.merge(EVERYTHING)
+    assert deploy.run(stop_at="npm run build")[0].returncode != 0
+    deploy.merge({"src/dashboard/page.tsx": "fixed"})
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "sudo /usr/bin/systemctl start apex-backup.service" not in calls
+    assert after_pull(calls) == AFTER_PULL and deploy.is_newest()
+    assert deploy.database == "rev2" and deploy.backup == "rev1"
+
+
+def test_a_revert_after_a_stop_restarts_what_ran_the_bad_version(deploy):
+    """Nothing differs from before the stopped deploy, but its services already run the new code."""
+    deploy.merge({name: text for name, text in EVERYTHING.items() if name != MIGRATION})
+    assert deploy.run(stop_at="npm run build")[0].returncode != 0
+    deploy.merge({name: "a" for name in EVERYTHING if name != MIGRATION})
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert after_pull(calls) == AFTER_PULL and deploy.is_newest()
+    assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("older", [0, 1])
+def test_going_back_by_hand_after_a_stop(deploy, older):
+    """The runbook's way back: the old version, its services restarted. A later deploy counts from
+    there (or from a version further back), also for what the stopped one had already restarted."""
+    versions = [deploy.git(deploy.live, "rev-parse", "HEAD")]
+    deploy.merge({"src/forge_worker/worker.py": "b"})
+    assert deploy.run()[0].returncode == 0
+    versions.insert(0, deploy.git(deploy.live, "rev-parse", "HEAD"))
+    deploy.merge({"src/main.py": "b", "src/dashboard/page.tsx": "b"})
+    assert deploy.run(stop_at="npm run build")[0].returncode != 0
+    deploy.git(deploy.live, "switch", "-q", "--detach", versions[older])
+    deploy.merge({"src/dashboard/page.tsx": "c"})
+    assert deploy.run(stop_at="alembic upgrade")[0].returncode != 0  # and it stops once more
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert {"sudo /usr/bin/systemctl restart apex-api", "npm run build"} <= set(after_pull(calls))
+    worker = "sudo /usr/bin/systemctl restart apex-forge-worker"
+    assert (worker in calls) == (older == 1)
+
+
+@pytest.mark.parametrize("text", ["", "not a version\n"])
+def test_a_damaged_note_runs_every_step(deploy, text):
+    deploy.merge({"src/dashboard/page.tsx": "b"})
+    assert deploy.run(stop_at="npm ci")[0].returncode != 0
+    note = deploy.live / ".git" / "apex-deploy-unfinished"
+    assert note.exists()
+    note.write_text(text)
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert after_pull(calls) == AFTER_PULL
+    assert not note.exists()
+
+
+def test_local_changes_still_stop_it(deploy):
+    deploy.merge(EVERYTHING)
+    (deploy.live / "src/main.py").write_text("changed by hand")
+    done, calls = deploy.run()
+    assert done.returncode == 1 and "live folder has local changes" in done.stdout and calls == []
+
+
+@pytest.mark.parametrize("name", ["apex-backup.sh", "apex-deploy"])
+def test_the_scripts_are_valid_and_executable(name):
+    assert os.access(FOLDER / name, os.X_OK)
+    assert subprocess.run(["bash", "-n", str(FOLDER / name)]).returncode == 0

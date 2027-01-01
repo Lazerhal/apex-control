@@ -3,25 +3,46 @@ set -euo pipefail
 export PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/local/bin:/usr/bin:/bin
 cd /home/lazerhal/repos/apex-control
 [ -z "$(git status --porcelain)" ] || { echo "STOP: live folder has local changes"; exit 1; }
+# The version from before a deploy, kept from just before Pull until every step is done. While it is
+# there, the last deploy didn't finish. It sits in .git, where git status doesn't see it
+UNFINISHED=$(git rev-parse --git-path apex-deploy-unfinished)
 git fetch -q origin main
-if git diff --quiet HEAD origin/main; then
+TARGET=$(git rev-parse origin/main)
+if [ -e "$UNFINISHED" ]; then
+  # Or the version here now, when someone went back further by hand. Empty when the note is damaged
+  FROM=$(git merge-base "$(cat "$UNFINISHED")" HEAD 2> /dev/null) || FROM=""
+  echo "The last deploy stopped before it was done. Finishing it now: every step after Pull runs again."
+elif git diff --quiet HEAD "$TARGET"; then
   echo "Already up to date."
   echo "== Migrate (check)"; .venv/bin/alembic upgrade head
   exit 0
+else
+  FROM=$(git rev-parse HEAD)
 fi
-CHANGED=$(git diff --name-only HEAD origin/main)
-echo "== Backup"
-sudo /usr/bin/systemctl start apex-backup.service
-[ "$(systemctl show apex-backup.service -p Result --value)" = success ] || { echo "STOP: backup failed"; exit 1; }
+# A second backup on a day replaces the first. So when the stopped deploy already changed the database
+# and nothing here changes it further, its backup stays: it is the one from before that change
+if [ -e "$UNFINISHED" ] && git diff --quiet HEAD "$TARGET" -- src/db/migrations \
+    && grep -q '(head)' <<< "$(.venv/bin/alembic current 2> /dev/null)"; then
+  echo "== Backup: kept the last one, the database needs no more changes"
+else
+  echo "== Backup"
+  sudo /usr/bin/systemctl start apex-backup.service
+  [ "$(systemctl show apex-backup.service -p Result --value)" = success ] || { echo "STOP: backup failed"; exit 1; }
+fi
 echo "== Save .env copy"
 mkdir -p /mnt/f/APEX-backups/env
 cp .env "/mnt/f/APEX-backups/env/apex-env-$(date +%F-%H%M)"
 find /mnt/f/APEX-backups/env -type f -mtime +30 -delete
-echo "== Pull"; git pull -q --ff-only origin main
+echo "$FROM" > "$UNFINISHED"
+echo "== Pull"; git merge -q --ff-only "$TARGET"
+# Every file touched since then, also one that was changed and changed back: a stopped deploy may have
+# restarted something with it. All files when the note was damaged
+if [ -n "$FROM" ]; then CHANGED=$(git log -m --first-parent --name-only --format= "$FROM..HEAD")
+else CHANGED=$(git ls-files); fi
 if grep -q '^requirements' <<< "$CHANGED"; then echo "== pip"; .venv/bin/pip install -q -r requirements.txt; fi
 echo "== Migrate"; .venv/bin/alembic upgrade head
 .venv/bin/python -c "from src.config import get_settings; get_settings()" || { echo "STOP: settings invalid"; exit 1; }
-if grep -qv '^src/dashboard/' <<< "$CHANGED"; then
+if grep -qvE '^(src/dashboard/|$)' <<< "$CHANGED"; then
   echo "== Restart API + bot"
   sudo /usr/bin/systemctl restart apex-api
   sudo /usr/bin/systemctl restart apex-bot
@@ -35,6 +56,7 @@ if grep -q '^src/dashboard/' <<< "$CHANGED"; then
   (cd src/dashboard && npm ci --silent && npm run build --silent)
   sudo /usr/bin/systemctl restart apex-dashboard
 fi
+rm -f "$UNFINISHED"
 sleep 6
 echo "== Status"; systemctl is-active apex-api apex-bot apex-dashboard apex-forge-worker
 curl -sf http://127.0.0.1:8001/health && echo
