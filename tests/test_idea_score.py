@@ -5,8 +5,8 @@ import uuid
 
 import pytest
 
+from src import approvals, idea_score
 from src import idea_rules as rules
-from src import idea_score
 from tests.test_approvals import told  # noqa: F401 (fixture)
 from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
 from tests.test_projects import NOWHERE
@@ -485,6 +485,42 @@ async def test_many_ideas_without_a_score_make_one_message(client, db, told):
     assert text.startswith("No score for 7 ideas:") and "… and 2 more" in text
     await run(FakeModel("never asked"))
     assert len(told) == 1
+
+
+async def test_a_message_that_was_not_sent_is_tried_again(client, idea, told, monkeypatch):
+    async def fails(text):
+        return False
+    with monkeypatch.context() as m:
+        m.setattr(approvals, "tell_owner", fails)
+        for _ in range(idea_score.MAX_TRIES):
+            await run(FakeModel("no JSON here"))
+    await run(FakeModel("never asked"))
+    await run(FakeModel("never asked"))
+    assert len(told) == 1
+
+
+async def test_a_changed_idea_that_is_stuck_again_is_told_again(client, idea, db, told):
+    async def gives_up() -> None:
+        for _ in range(idea_score.MAX_TRIES):
+            await run(FakeModel("no JSON here"))
+    await gives_up()
+    assert len(told) == 1
+    await db.execute("update ideas set raw_description = raw_description || ' It also sends reminders.'")
+    await gives_up()
+    assert len(told) == 1  # once a day at most
+    await db.execute("""update ideas set score_breakdown = jsonb_set(score_breakdown, '{told_at}',
+        '"2026-01-01T00:00:00+00:00"')""")
+    await run(FakeModel("never asked"))
+    await run(FakeModel("never asked"))
+    assert len(told) == 2
+
+
+async def test_a_cut_list_of_projects_says_so(client, db, monkeypatch):
+    monkeypatch.setattr(idea_score, "AROUND_CHARS", 20)
+    await client.post("/api/projects", json={"name": "A project with a long name", "key": "LNG", "type": "saas",
+                                             "stage": "live"})
+    async with sessions()() as session:
+        assert (await idea_score.around(session)).endswith("\n(the list goes on)")
 
 
 async def test_scoring_does_not_count_as_a_change_of_the_idea(client, idea, db):

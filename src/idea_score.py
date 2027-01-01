@@ -156,7 +156,8 @@ async def around(db: AsyncSession) -> str:
                      + ":")
         lines += [f"{a.name}" + (f" (in {keys[a.source_project_id]})" if a.source_project_id in keys else "")
                   + f": {' '.join(a.description.split())[:120]}" for a in assets]
-    return "\n".join(lines)[:AROUND_CHARS]
+    text = "\n".join(lines)
+    return text if len(text) <= AROUND_CHARS else text[:AROUND_CHARS] + "\n(the list goes on)"
 
 
 def prompt(m: Material, others: str) -> str:
@@ -256,7 +257,8 @@ def looked_at(idea: Idea) -> bool:
 
 
 # No tries behind it
-FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None, "told_at": None}
+FRESH = {"tries": 0, "misses": 0, "missed_at": None, "tried": None, "problem": None, "told_at": None,
+         "told_of": None}
 
 
 def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, **changes) -> rules.Judged:
@@ -268,7 +270,7 @@ def keep(idea: Idea, *, suggested: dict | None = None, own: dict | None = None, 
     result = rules.judge(suggested, own)
     idea.score_breakdown = {
         **{name: old.get(name) for name in ("basis", "scored_at", "asked", "tries", "misses", "missed_at",
-                                             "tried", "problem", "told_at")},
+                                             "tried", "problem", "told_at", "told_of")},
         **changes,
         "rules": rules.RULES, "state": result.state, "range": [result.low, result.high],
         "suggested": suggested, "own": own,
@@ -408,31 +410,38 @@ async def score_one(idea_id: uuid.UUID, session_factory, model, automatic: bool 
 
 
 async def _tell_stuck(session_factory) -> None:
-    """Austin says which ideas stay without a score, once for each, and once a day at most: when the
-    model is down that is one message, not one for every idea."""
+    """Austin says which ideas stay without a score, once for each text an idea has, and once a day at
+    most: when the model is down that is one message, not one for every idea. One that could not be
+    sent is tried again in the next round."""
     async with session_factory() as db:
         ideas = await _ideas(db)
         if any((since := _since(idea, "told_at")) is not None and since < TELL_EVERY for idea in ideas):
             return
-        untold = [idea.id for idea in ideas if stuck(idea) and _since(idea, "told_at") is None]
-        lines = []
-        for idea_id in untold:
-            idea = await locked(db, idea_id)
-            if idea is not None and stuck(idea):
-                keep(idea, told_at=approvals.now().isoformat())
+        untold, lines = {}, []
+        for idea in ideas:
+            # Tries count for the text as it is now, so a changed idea that is stuck again is news
+            if stuck(idea) and idea.score_breakdown.get("told_of") != idea.score_breakdown["tried"]:
+                untold[idea.id] = idea.score_breakdown["tried"]
                 again = ("not tried again by itself" if _count(idea, "tries") >= MAX_TRIES
                          else "tried again once a day")
                 lines.append(f"{ref(idea.id)} {idea.title}: {idea.score_breakdown['problem']} ({again})")
-            await db.commit()
     if not lines:
         return
     more = [f"… and {len(lines) - TOLD_SHOWN} more"] if len(lines) > TOLD_SHOWN else []
     text = "\n".join([f"No score for {len(lines)} idea{'' if len(lines) == 1 else 's'}:",
                       *lines[:TOLD_SHOWN], *more, "Score again on the Ideas page tries at once."])
     try:
-        await approvals.tell_owner(text)
+        if not await approvals.tell_owner(text):
+            return
     except Exception:
         logger.exception("Austin could not be told which ideas have no score")
+        return
+    async with session_factory() as db:
+        for idea_id, basis in untold.items():
+            idea = await locked(db, idea_id)
+            if idea is not None and (idea.score_breakdown or {}).get("tried") == basis:
+                keep(idea, told_at=approvals.now().isoformat(), told_of=basis)
+            await db.commit()
 
 
 async def score_ideas(session_factory=None, model=None) -> None:
