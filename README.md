@@ -8,6 +8,8 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 
 **See [apex-core](https://github.com/Lazerhal/apex-core) for shared schemas and tooling.**
 
+**Something is down?** [RUNBOOK.md](RUNBOOK.md): restarts, outages, going back a version, restores.
+
 ## Services
 - `src/api/` — FastAPI REST API
 - `src/worker/` — Background job workers
@@ -1623,7 +1625,8 @@ The nightly database dump goes to `F:\APEX-backups` at 3:00. After it, `apex-bac
 Coolify's database and config files and the Listmonk and Plausible stacks (their databases,
 Listmonk's pictures, Plausible's visits, their `.env`) to F:, and sends an encrypted copy of the
 dump, those archives and the newest `.env` copy to Google Drive. `sudo apex-restore-test` proves a day restores.
-Setup, the key and recovery: [infra/backup/README.md](infra/backup/README.md).
+Setup, the key and recovery: [infra/backup/README.md](infra/backup/README.md). Restoring step by step,
+and what is in no backup: [RUNBOOK.md](RUNBOOK.md#restores).
 
 ## Supervisor
 
