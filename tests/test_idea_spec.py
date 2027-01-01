@@ -271,6 +271,8 @@ async def test_a_text_on_an_idea_with_another_status_is_no_spec(client, idea, db
     await db.execute("update ideas set structured_description = 'By hand'")
     view = (await client.get(path(idea))).json()
     assert (view["state"], view["now"], view["missing"], view["closed"]) == ("none", None, [], False)
+    res = await client.get(path(idea, "/versions/1"))
+    assert res.status_code == 404 and "no spec yet" in res.json()["detail"]
     await ok(client, (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"])
     await idea_build.draft_specs(sessions(), FakeModel())
     assert (await client.get(path(idea))).json()["now"]["number"] == 2
@@ -489,7 +491,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert "isn't the newest" in await send(bot, f"/build {r} approve 1")
     assert "Edited messages" in await send(bot, f"/build {r} approve 2", edited=True)
     assert await approved_spec(idea) is None
-    reply = await send(bot, f"/build {r} approve 2")
+    reply = await send(bot, f"/build {r} approve V2")
     assert reply.startswith("Approved: version 2 of the spec for Quote tracker.") and "Stage 6" in reply
     assert await approved_spec(idea) == (2, SMALLER)
     reply = await send(bot, f"/build {r}")

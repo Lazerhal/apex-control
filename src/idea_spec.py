@@ -199,11 +199,6 @@ def earlier(idea: Idea) -> list[Version]:
     return [_version(one, one["text"]) for one in reversed(_state(idea)["earlier"])]
 
 
-def version(idea: Idea, number: int) -> Version | None:
-    now = current(idea)
-    return next((one for one in ([now] if now else []) + earlier(idea) if one.number == number), None)
-
-
 def approval(idea: Idea) -> dict | None:
     """Who approved the current version and when, or None while it isn't approved."""
     now, given = current(idea), _state(idea)["approved"]

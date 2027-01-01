@@ -223,7 +223,8 @@ class RoutedModel(_Routed):
         """The model's answer. fallback_reason: why an earlier model gave none, if one was asked.
         gpu_wait: for this call, how long it may wait for its turn on the GPU. picture: one to ask
         about, as a data: URL; always taken as private. schema: a JSON schema the answer follows.
-        whole: an answer that the token limit cut off is an error, where part of one is no use."""
+        whole: an answer that the token limit cut off, or may have, is an error: for where part of
+        one is no use."""
         if picture is not None and self.spec.on_this_pc and not self.spec.sees:
             raise ValueError(f"{self.name} can't read a picture")
         question = user if picture is None else [
@@ -240,8 +241,10 @@ class RoutedModel(_Routed):
                 answer = body["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):
                 raise ProviderError("the reply held no answer") from None
-            if whole and body["choices"][0].get("finish_reason") == "length":
-                raise ProviderError("the answer was cut off at the token limit")
+            # The tokens are counted too: LiteLLM can say "stop" for an answer Ollama cut off
+            if whole and (body["choices"][0].get("finish_reason") != "stop"
+                          or (run.output_tokens or 0) >= self.max_tokens):
+                raise ProviderError("the answer was cut off at the token limit, or may have been")
             return _clean(answer, shaped=schema is not None)
         # A picture is private whatever the caller says: _logged refuses a model outside this PC
         return await self._logged(ask, task_type=task_type,

@@ -151,6 +151,25 @@ async def test_an_answer_cut_at_the_token_limit_is_an_error_only_when_it_must_be
         "ok", "failed", "ok"]
 
 
+@pytest.mark.parametrize("reason, tokens, cut", [
+    ("stop", 99, False), ("stop", None, False),
+    ("stop", 100, True),  # "stop" all the same, though it used up every token it had
+    ("length", 99, True), (None, 99, True), ("content_filter", 5, True)])
+async def test_an_answer_counts_as_whole_only_when_the_model_stopped_by_itself(db, reason, tokens, cut):
+    def answer() -> RoutedModel:
+        llm = model(httpx.Response(200, json={
+            "choices": [{"message": {"content": "Text"}, "finish_reason": reason}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": tokens}}))
+        llm.max_tokens = 100
+        return llm
+    assert await ask(answer()) == "Text"
+    if cut:
+        with pytest.raises(ProviderError, match="cut off at the token limit"):
+            await ask(answer(), whole=True)
+    else:
+        assert await ask(answer(), whole=True) == "Text"
+
+
 async def test_a_call_that_is_cut_off_is_no_success(db):
     asked = asyncio.Event()
 
