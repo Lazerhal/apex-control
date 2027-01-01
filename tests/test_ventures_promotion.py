@@ -77,6 +77,12 @@ def test_every_way_is_a_kind_of_the_cmo():
     (GOOD + " [link]", "exactly once"),
     (GOOD + " Hi [Name]", "nothing to fill in"),
     (GOOD + " Or see https://other.example.com", "no address"),
+    (GOOD + " Or see geartales.com", "no address yourself: geartales.com"),
+    (GOOD + " Or see gear-tales.co.uk.", "no address yourself: gear-tales.co.uk"),
+    (GOOD + " Or see geartales.io/daily", "no address yourself: geartales.io/daily"),
+    (GOOD + " Write to hello@geartales.com!", "no address yourself: hello@geartales.com"),
+    (GOOD + " Follow @geartales", "no address yourself: @geartales"),
+    (GOOD + " It is for stories, e.g. of hunters... and more.", None),
     (GOOD + " " + "x" * 400, "too long"),
     ("x" * (400 - len(" [link]") - 2) + " [link]", "too long"),  # with the address in its place
     ("The best page for hunters: [link]", "doesn't say this: best"),
@@ -102,7 +108,9 @@ def test_an_email_needs_a_subject_that_says_no_more_than_the_text_may():
     assert wrong == ["the material doesn't say this: best"]
 
 
-def test_the_model_never_gets_what_a_stranger_must_not_read():
+def test_the_model_never_gets_what_a_stranger_must_not_read(monkeypatch):
+    # Without the marks around the material, whose random letters may hold a 12
+    monkeypatch.setattr(promotion, "fenced", lambda text, name: text)
     asked = material(notes=["Too loud"]).question()
     assert "Gear Tales" in asked and "Too loud" in asked
     for private in ("1000", "12", "GGD", "tales.example.com"):
@@ -174,6 +182,7 @@ async def test_only_so_many_wait_at_once(client, db):
 
 
 @pytest.mark.parametrize("changes, reason", [
+    ({"live_url": "https://tales.example.com/?token=" + "a1B2" * 6}, "no live address"),
     ({"live_url": None}, "no live address"), ({"live_url": "javascript:alert(1)"}, "no live address"),
     ({"short_description": "  "}, "description is empty")])
 async def test_a_project_that_says_too_little_gets_none(client, db, changes, reason):
@@ -201,6 +210,21 @@ async def test_a_held_gpu_ends_the_look(client, db):
     model = Model(error=llm.GpuHeldError("the GPU is held"))
     result = await promotion.look(model)
     assert (result.stopped, len(model.asked), result.none) == ("the GPU is held", 1, {})
+
+
+async def test_with_many_projects_each_gets_its_turn(client, db):
+    keys = ["GG" + letter for letter in "ABCDEF"]
+    for key in keys:
+        await live(client, db, key=key)
+    await live(client, db, key="AAA", live_url="https://tales.example.com/?token=" + "a1B2" * 6)  # stops nobody
+    made = []
+    for _ in range(3):
+        made.append(list((await promotion.look(Model())).made))
+        for draft in await drafted(client):
+            if draft["state"] == "waiting":
+                await client.post(f"/api/approvals/{draft['key']}/reject")
+        await week_later(db)
+    assert made == [keys[:4], [*keys[4:], *keys[:2]], keys[2:]]
 
 
 async def test_an_answer_that_is_cut_off_costs_the_others_nothing(client, db):
@@ -309,7 +333,7 @@ async def test_what_changed_and_what_scout_found_go_along(client, db):
     await emit(diff_summary.KIND, diff_summary.SOURCE, project_id=uuid.UUID(made["id"]),
                payload=summary.model_dump(mode="json"))
     for question, sensitive in (("How could it grow?", True), ("Who is the audience of Gear Tales?", False),
-                                ("Which database?", False)):
+                                *[("Which database?", False)] * 25):  # however many others came after it
         await db.execute(
             "insert into scout_reports (id, question, project_id, sensitive, provider_used, model, answer, requested_by)"
             " values ($1, $2, $3, $4, 'local', 'm', $5, 'x')", uuid.uuid4(), question, uuid.UUID(made["id"]),
@@ -337,7 +361,7 @@ async def test_the_job_says_how_it_went_on_the_page(client, db, monkeypatch):
 
     async def lines():
         return [line["text"] for line in role_of(await page(client), "cmo")["lines"]]
-    assert await lines() == [f"GGD: {key} drafted at the last look.", "DCL: nothing new, it has no live address."]
+    assert await lines() == [f"GGD: {key} drafted at the last look.", "DCL: nothing new, it has no live address that can go in a draft."]
     await client.post(f"/api/approvals/{key}/reject")
     await week_later(db)
     await promotion.run_job(Model(error=llm.GpuHeldError("the GPU is held")))
