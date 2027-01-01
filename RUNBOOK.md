@@ -22,7 +22,7 @@ dashboard.
 | Austin answers, the dashboard doesn't open | The tunnel (Cloudflare error 1033) or the dashboard (error 502) | [1](#1-the-dashboard-wont-open) |
 | `/help` gets no answer, the dashboard works | Austin himself | [2](#2-austin-is-silent) |
 | Neither answers | The PC is off or frozen, WSL stopped, or the internet is out | [5](#5-the-pc-froze-or-lost-power) |
-| `/help` works, `/status` says it could not reach the APEX API | The API or the database | [3](#3-the-database-or-the-api-is-down) |
+| `/help` works, `/status` says "Could not reach APEX API" or "Error fetching status" | The API or the database | [3](#3-the-database-or-the-api-is-down) |
 | It broke right after a deploy | The deploy | [4](#4-a-deploy-went-wrong) |
 | It broke right after you changed `.env` | A typo in `.env` | [4](#a-bad-env) |
 | Every address fails: the dashboard, the status page, the newsletter pages | The tunnel | [6](#6-the-tunnel-is-down) |
@@ -66,7 +66,9 @@ docker ps -a --format 'table {{.Names}}\t{{.Status}}'
 
 Sentinel helps by itself: every 20 minutes the supervisor restarts a stuck API or dashboard, and the
 API, Austin, the dashboard or the Forge worker when they gave up. Each at most once in 6 hours, and
-Austin says so. So after a small hiccup, waiting 25 minutes is a fair first step on the phone.
+Austin says so. So after a small hiccup, waiting 25 minutes is a fair first step on the phone. It
+doesn't help while the database is down, while APEX is paused, or after one of its restarts failed (then
+Austin gives you the line to run).
 
 ### The services
 
@@ -197,29 +199,35 @@ image: the data could go with it. The way back is a [restore](#restores).
 `apex-deploy` makes a backup, saves a copy of `.env`, gets the new code, changes the database
 (a "migration", only when the PR has one), and restarts.
 
-**First, keep the backup it made.** Files are named by the day, so another deploy or backup today
-could overwrite it:
+**First, find the version from before.** This only reads:
 
 ```sh
-mkdir -p /mnt/f/APEX-backups/keep && cp -n "$(ls -t /mnt/f/APEX-backups/apex-*.dump | head -1)" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump; ls -lh /mnt/f/APEX-backups/keep
+cd ~/repos/apex-control && git reflog --date=format:'%b %d %H:%M' -8
 ```
 
-**Check** what was live before, and whether the database was changed:
+The newest line that says `pull` (or `merge`) is this deploy, with its time. The line **under** it starts
+with the version from before. One exception: when that line says `checkout`, you went back a version
+earlier. Then take the newest line that says `checkout: moving from main to`.
 
-```sh
-cd ~/repos/apex-control && git reflog --date=format:'%b %d %H:%M' -6
-```
-
-The newest line that says `pull` (or `merge`) is this deploy, and the line **under** it starts with the version
-from before. Put that in place of `OLD`:
+Put it in place of `put-it-here`, and do this again in every new window:
 
 ```sh
 export OLD=put-it-here
-git log -1 --format='%h %cd %s' $OLD; git diff --name-only $OLD HEAD -- src/db/migrations/versions
+git log -1 --format='%h %cd %s' ${OLD:?} && git diff --name-only ${OLD:?} HEAD -- src/db/migrations/versions
 ```
 
 It names the older version. If nothing follows, there was **no migration**. Each file that follows is
 one migration.
+
+**Then keep the backup from before.** `apex-deploy` made it just before the deploy, but files are named by
+the day, so another deploy or backup that day could overwrite it. In the list, take the newest one that is
+**older than the deploy**:
+
+```sh
+ls -lt --time-style='+%b %d %H:%M' /mnt/f/APEX-backups/apex-*.dump | head -14
+export GOOD=/mnt/f/APEX-backups/apex-2027-01-01.dump
+mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump; ls -lh /mnt/f/APEX-backups/keep
+```
 
 If it is the deploy itself that stopped with an error, and APEX still works: leave it, don't restart
 anything, and give Claude the last lines. The old version is still running, and a migration that
@@ -233,12 +241,13 @@ stopped halfway has undone itself.
 **On the PC, now:**
 
 ```sh
-cd ~/repos/apex-control && git switch --detach $OLD && .venv/bin/python -m pip install -q -r requirements.txt
-cd ~/repos/apex-control/src/dashboard && npm ci && npm run build
-sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker
+cd ~/repos/apex-control && git switch --detach ${OLD:?} && .venv/bin/python -m pip install -q -r requirements.txt \
+  && cd src/dashboard && npm ci && npm run build \
+  && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker && echo WENT BACK
 ```
 
-If `git switch` says that local changes would be overwritten, stop and ask Claude.
+Without `WENT BACK` at the end, a step failed and nothing was restarted: stop and ask Claude. That is
+also so when it says that local changes would be overwritten.
 
 **It worked** when the [check of everything](#one-command-that-checks-everything) says all is well.
 
@@ -271,11 +280,16 @@ Take these in order, and stop at the first that works:
    ```sh
    cd ~/repos/apex-control && git switch main && sudo systemctl stop apex-supervisor.timer apex-supervisor.service apex-bot apex-forge-worker apex-api
    .venv/bin/python -m alembic current
-   .venv/bin/python -m alembic downgrade -1
    ```
 
-   Run the last line once for each migration file that the check named. Then go back with the steps
-   for the PC above, and `sudo systemctl start apex-supervisor.timer`.
+   The next line undoes **one** migration. Run it exactly as many times as the check named files, and not
+   once more: another time would undo an older one, with its data.
+
+   ```sh
+   cd ~/repos/apex-control && .venv/bin/python -m alembic downgrade -1 && .venv/bin/python -m alembic current
+   ```
+
+   Then go back with the steps for the PC above, and `sudo systemctl start apex-supervisor.timer`.
 
 3. **The migration damaged what was there.** Restore the kept backup
    ([the database](#the-database)), with the older version in place. Everything since the deploy is
@@ -300,11 +314,13 @@ diff <(grep -oE '^[A-Za-z0-9_]+=' ~/repos/apex-control/.env | sort) <(grep -oE '
 ```
 
 **Warning: this replaces your `.env`,** so keys added since that copy are gone from it. The one you
-have now is kept as `.env.broken` (git ignores it): delete that once all works.
+have now is kept beside it as `.env.broken-` and the time (git ignores it): delete that once all works.
 
 ```sh
-cd ~/repos/apex-control && cp -p .env .env.broken && cat "$COPY" > .env && sudo systemctl restart apex-api apex-bot
+cd ~/repos/apex-control && test -s "$COPY" && cp -p .env .env.broken-$(date +%H%M%S) && cat "$COPY" > .env && sudo systemctl restart apex-api apex-bot && echo PUT BACK
 ```
+
+Without `PUT BACK`, look at `ls -lA .env*`: nothing is replaced unless `$COPY` names a real file.
 
 ## 5. The PC froze or lost power
 
@@ -618,11 +634,11 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 6. Bring it up to the version of the code, then start:
 
    ```sh
-   cd ~/repos/apex-control && .venv/bin/python -m alembic upgrade head && .venv/bin/python -m alembic current
-   sudo systemctl start apex-api apex-bot apex-supervisor.timer
+   cd ~/repos/apex-control && .venv/bin/python -m alembic upgrade head && .venv/bin/python -m alembic current \
+     && sudo systemctl start apex-api apex-bot apex-supervisor.timer && echo STARTED
    ```
 
-   It ends with `(head)`. `Can't locate revision` means that the backup is newer than the code: ask
+   It ends with `(head)` and `STARTED`. `Can't locate revision` means that the backup is newer than the code: ask
    Claude.
 
 7. Before you start the worker, send `/forge status` and `/approvals`. What was finished after the
@@ -694,21 +710,23 @@ at <https://coolify.io/docs/core/backup-and-recovery/instance-restore>. In this 
 
 ### The whole PC is lost
 
-In this order, with Claude. Steps 1 and 4 have to be worked out again, because their files are in no
-backup (below).
+In this order, with Claude. The services and `apex-deploy` in step 5 have to be written again, because
+their files are in no backup (below).
 
 1. Windows, WSL with Ubuntu and systemd, mirrored networking, the NVIDIA driver, Docker, Ollama, rclone.
 2. The backup key from Bitwarden into `/etc/apex-backup/rclone.conf`, then
    [get the files](#get-the-files) from Google Drive
    ([details](infra/backup/README.md#if-the-pc-is-lost)).
-3. Coolify, then start APEX's database in it, then [the database](#the-database). On an empty one add
-   `--no-owner` to `pg_restore` in step 3.
-4. The repos from GitHub, APEX's `.env` from the backup, the services and `apex-deploy`.
-5. The stacks in `infra/`: LiteLLM first, then Langfuse, Hermes, SearXNG, Listmonk, Plausible, the site
+3. The repos from GitHub into `~/repos`. In `apex-control`: the `.env` from the backup, and
+   `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`.
+4. Coolify, then start APEX's database in it. If its container has another name now, set `DB` to that.
+   Then [the database](#the-database), steps 1 and 3 to 5, with `--no-owner` added to `pg_restore`.
+5. APEX's services and `apex-deploy`, then step 6 of the database.
+6. The stacks in `infra/`: LiteLLM first, then Langfuse, Hermes, SearXNG, Listmonk, Plausible, the site
    and the monitoring. Each README has its setup.
-6. The tunnel ([a new token](README.md#rotating-the-cloudflare-tunnel-token)). Its addresses are kept at
+7. The tunnel ([a new token](README.md#rotating-the-cloudflare-tunnel-token)). Its addresses are kept at
    Cloudflare.
-7. The logins under [9](#9-a-key-or-a-login-ran-out), the local models (`ollama pull`), and
+8. The logins under [9](#9-a-key-or-a-login-ran-out), the local models (`ollama pull`), and
    [Morpheus](windows/morpheus_agent/README.md) on Windows.
 
 ## What is in no backup
@@ -737,7 +755,7 @@ None of these touches live data, except the restart in the last one.
 | --- | --- | --- |
 | **The off-site backup reads back:** `sudo apex-restore-test` ends with `PASSED` | 5 minutes | Monthly |
 | **The restore steps work here:** steps 1, 3 and 4 of [the database](#the-database), with APEX running. Then delete the copy with the line in step 4 | 10 minutes | Once now, then twice a year |
-| **You can find the version before:** the two checks at the top of [4](#4-a-deploy-went-wrong), which only read | 2 minutes | Once |
+| **You can find the version before:** the first two blocks of [4](#4-a-deploy-went-wrong), which only read | 2 minutes | Once |
 | **It comes back by itself:** `/reboot` from the phone while you are home. Then the check of everything | 15 minutes | Twice a year |
 
 ## Not tried yet
