@@ -20,7 +20,7 @@ from src.events import emit
 
 router = APIRouter(prefix="/api/prototype-scores", tags=["prototype-scores"])
 
-LineId = Literal[tuple(rules.BY_ID)]
+LineId = Literal[*rules.BY_ID]
 
 
 class OwnValue(RequestModel):
@@ -50,7 +50,7 @@ class PrototypeScore(BaseModel):
     started: date  # its first commit
     days: int  # since then
     looked: Optional[date]  # when its code was last looked at
-    result: Literal[rules.RESULTS]
+    result: Literal[*rules.RESULTS]
     score: Optional[int]  # None: too little to go on
     # Where the score would land with the lowest and highest values for what isn't known
     low: int
