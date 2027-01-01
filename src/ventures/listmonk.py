@@ -31,7 +31,7 @@ class ListmonkError(Exception):
 
     def __init__(self, message: str, final: bool = False):
         super().__init__(message)
-        self.final = final  # the same again would be refused again
+        self.final = final  # it said no to this campaign: only its settings or other words change that
 
 
 @dataclass(frozen=True)

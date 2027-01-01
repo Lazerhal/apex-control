@@ -56,6 +56,7 @@ MOST_ITEMS, MOST_CHANGES, MOST_NEWS = 7, 5, 3
 SUBJECT, INTRO, LINE, NEWS = 80, 700, 250, 250    # characters
 FILING_LOCK = 7_301_953                           # one filing at a time: the job and a hand run
 HANDING_LOCK = 7_301_954                          # one hand-over at a time
+REFUSED_FOR = timedelta(hours=1)                  # after Listmonk said no to a campaign
 IN_LISTMONK = "In Listmonk, as a draft campaign"
 
 SYSTEM = """You write the newsletter of a small website for its owner. You get what the site published and \
@@ -422,11 +423,13 @@ def _his():
 async def _approved(db: AsyncSession) -> list[ApprovalRequest]:
     """Those that aren't in Listmonk yet, or that he hasn't heard about, the oldest first."""
     return [req for req in await db.scalars(_his().order_by(ApprovalRequest.number))
-            if (draft := drafts.of(req)) is not None and (draft.notice or not _settled(draft))]
+            if (draft := drafts.of(req)) is not None and (draft.notice or _due(draft))]
 
 
-def _settled(draft: drafts.Stored) -> bool:
-    return draft.handed is not None and (draft.handed.url is not None or draft.handed.given_up)
+def _due(draft: drafts.Stored) -> bool:
+    """It isn't in Listmonk yet, and can be tried."""
+    return not (draft.handed and draft.handed.url) \
+        and (draft.try_after is None or draft.try_after <= datetime.now(timezone.utc))
 
 
 async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -> tuple[drafts.Handed, str]:
@@ -469,27 +472,30 @@ async def hand_over(listmonk: Listmonk | None, session_factory=AsyncSessionLocal
             # Asked again, as the ones before it took a while: he may have sent it or deleted its project
             req = await db.scalar(_his().where(ApprovalRequest.id == id_).with_for_update(of=ApprovalRequest))
             draft = req and drafts.of(req)
-            if draft is None or (_settled(draft) and not draft.notice):
+            if draft is None or not (draft.notice or _due(draft)):
                 continue
             if await approvals.is_paused(db):
                 return there
-            handed, message = None, draft.notice
-            if not _settled(draft):
+            handed, message, later = draft.handed, draft.notice, None
+            if due := _due(draft):
                 try:
                     if listmonk is None:
                         raise ListmonkError("APEX has no key for it (LISTMONK_API_USER, LISTMONK_API_TOKEN)")
                     handed, message = await _put(listmonk, req, draft)
                     there += 1
                 except ListmonkError as e:
-                    # Else it was noted before, and this try may just name the same trouble another way
-                    if e.final or not draft.handed:
-                        handed = drafts.Handed(problem=f"Not in Listmonk: {e}", given_up=e.final)
+                    # He hears of it once, as another try may just name the same trouble another way. And once
+                    # more when Listmonk answers but refuses it, which doesn't pass by itself
+                    refused = draft.try_after is not None
+                    later = datetime.now(timezone.utc) + REFUSED_FOR if e.final else draft.try_after
+                    if not draft.handed or (e.final and not refused):
+                        handed = drafts.Handed(problem=f"Not in Listmonk: {e}")
                         message = f"{rules.key(req.number)} could not be put in Listmonk: {e}. " + (
-                            "It won't take these words, so copy them from the Ventures page and put them there "
-                            "yourself." if e.final
-                            else "APEX keeps trying, and its words are on the Ventures page to copy.")
-            if handed:
-                drafts.hand(req, handed, message)
+                            "If that is one of its settings, set it right there: APEX tries again every hour. If it "
+                            "is the words, copy them from the Ventures page and put them there yourself."
+                            if e.final else "APEX keeps trying, and its words are on the Ventures page to copy.")
+            if due:
+                drafts.hand(req, handed, message, later)
                 await db.commit()
         if message and await approvals.tell_owner(message):
             await _heard(id_, message, session_factory)
@@ -501,7 +507,7 @@ async def _heard(id_, message: str, session_factory) -> None:
         req = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == id_).with_for_update())
         draft = req and drafts.of(req)
         if draft and draft.notice == message:  # a later run may have newer news for him
-            drafts.hand(req, draft.handed)
+            drafts.hand(req, draft.handed, try_after=draft.try_after)
             await db.commit()
 
 

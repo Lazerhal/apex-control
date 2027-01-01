@@ -161,7 +161,7 @@ async def test_a_sitemaps_new_pages_come_with_their_own_titles():
     assert [(i.title, i.about, i.url) for i in items] == [
         ("Badgers after dark", "When badgers leave the sett", f"{SITE}/badger"),
         ("Perch under ice", "Small jigs for cold water", f"{SITE}/perch")]
-    assert "/old" not in site.asked and "/" not in site.asked
+    assert "/" not in site.asked
     assert [i.title for i in await new_on(two_guides(), leave=frozenset({f"{SITE}/badger"}))] == ["Perch under ice"]
 
 
@@ -191,7 +191,7 @@ async def test_only_pages_of_the_site_itself_count():
         + f"<url><loc>{SITE}/old</loc><lastmod>{day(99)}</lastmod></url></urlset>"
     site.pages["/e"] = html("Mine")
     assert [i.url for i in await new_on(site)] == ["https://www.tales.example.com/e"]
-    assert site.asked == ["/sitemap.xml", "/e"]
+    assert site.asked == ["/sitemap.xml", "/e", "/old"]
 
 
 async def test_an_index_leads_to_its_newest_sitemaps():
@@ -219,7 +219,7 @@ async def test_an_old_page_that_was_changed_is_not_new():
 
 async def test_a_page_that_is_not_out_yet_waits():
     site = Site()
-    site.sitemap(("/a", 1, html("Next month", published_at=day(-30))), ("/b", 2, html("Out")), ("/old", 99, None))
+    site.sitemap(("/a", 1, html("Next month", published_at=day(-30))), ("/b", 2, html("Out", published_at=day(2))), ("/old", 99, None))
     assert [i.title for i in await new_on(site)] == ["Out"]
 
 
@@ -238,8 +238,50 @@ async def test_a_title_all_pages_share_is_nobodys():
 
 async def test_a_page_without_a_date_of_its_own_may_be_an_older_one():
     site = Site()
-    site.sitemap(("/a", 1, html("Edited")), ("/b", 2, html("New", published_at=day(2))), ("/old", 99, None))
-    assert [(i.title, i.dated) for i in await new_on(site)] == [("Edited", False), ("New", True)]
+    site.sitemap(("/a", 1, html("Edited")), ("/old", 99, html("Old")))
+    assert [(i.title, i.dated) for i in await new_on(site)] == [("Edited", False)]
+
+
+@pytest.mark.parametrize("published_at", [2, 90])
+async def test_where_articles_have_a_date_a_page_without_one_is_none(published_at):
+    site = Site()
+    site.sitemap(("/jane", 1, html("About Jane")), ("/b", 2, html("An article", published_at=day(published_at))),
+                 ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == (["An article"] if published_at == 2 else [])
+
+
+async def test_articles_that_were_told_still_say_that_the_site_has_dates():
+    site = Site()
+    site.sitemap(("/jane", 1, html("About Jane")), ("/b", 2, html("Told", published_at=day(2))), ("/old", 99, None))
+    assert await new_on(site, leave=frozenset({f"{SITE}/b"})) == []
+
+
+async def test_lists_of_articles_are_no_articles():
+    site = Site()
+    site.sitemap(("/perch", 1, html("Perch under ice")), ("/category/fish", 1, html("Fish")), ("/authors/jane/", 1, html("Jane")),
+                 ("/blog/page/2", 1, html("More")), ("/tag/ice", 1, html("Ice")), ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["Perch under ice"]
+
+
+async def test_most_pages_dated_at_an_update_are_not_believed():
+    # One page keeps its own old date, so it is not every page
+    site = Site()
+    pages = [(f"/p{n}", 1, html(f"Page {chr(97 + n)}")) for n in range(published.MOST_A_DAY + 1)]
+    site.sitemap(*pages, ("/old", 99, None))
+    with pytest.raises(published.PublishedError, match="Name a feed"):
+        await new_on(site)
+    site.sitemap(*pages, ("/new", 1, html("New", published_at=day(3))), ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["New"]
+
+
+async def test_two_articles_may_share_a_title():
+    site = Site()
+    site.sitemap(("/a", 1, html("Field notes", "Ice on the lake")), ("/b", 2, html("Field notes", "Tracks in the snow")),
+                 ("/old", 99, None))
+    assert [i.about for i in await new_on(site)] == ["Ice on the lake", "Tracks in the snow"]
+    site.pages["/feed.xml"] = "<rss><channel>" + "".join(
+        f"<item><title>Field notes</title><link>{SITE}/{n}</link><pubDate>{day(n)}</pubDate></item>" for n in (1, 2)) + "</channel></rss>"
+    assert [i.url for i in await new_on(site, source=f"{SITE}/feed.xml")] == [f"{SITE}/1", f"{SITE}/2"]
 
 
 async def test_a_large_sitemap_that_stamps_every_page_needs_a_feed():
@@ -494,7 +536,7 @@ async def test_one_projects_odd_words_cost_only_its_own_issue(client, db, on, mo
 async def test_pages_without_room_are_counted(client, db, on):
     await live(client, db)
     site = Site()
-    site.sitemap(*((f"/p{n}", 1 + n / 10, html(f"Story {chr(97 + n)}")) for n in range(9)), ("/old", 99, None))
+    site.sitemap(*((f"/p{n}", 1 + n, html(f"Story {chr(97 + n)}")) for n in range(9)), ("/old", 99, None))
     await look(site, Model(answer(subject="Stories", intro="There are stories.")))
     (draft,) = await drafted(client)
     assert draft["why"] == "7 pages are new or changed since the last issue. 2 older ones have no room here."
@@ -554,7 +596,7 @@ async def test_an_approved_issue_becomes_a_draft_campaign_and_no_more(client, db
     assert {(method, path) for method, path in lm.asked if method != "GET"} == {("POST", "/api/campaigns")}
     found = await one(client, draft["key"])
     assert found["state"] == "ready"  # that it went out is his to say
-    assert found["handed"] == {"words": newsletter.IN_LISTMONK, "problem": None, "given_up": False,
+    assert found["handed"] == {"words": newsletter.IN_LISTMONK, "problem": None,
                                "url": "https://lists-admin.lazerhal.dev/admin/campaigns/40"}
     assert len(told) == 1 and "start or schedule it yourself" in told[0]
     # Once is enough
@@ -648,14 +690,28 @@ async def test_other_drafts_stay_his_to_copy(client, db, on, told):
     assert (await one(client, f"A-{req.number}"))["handed"] is None
 
 
-async def test_words_listmonk_refuses_are_not_sent_again(client, db, on, told):
+async def test_what_listmonk_refuses_is_tried_again_each_hour(client, db, on, told):
     draft = await approved(client, db)
     lm = FakeListmonk()
-    lm.refuses = True
+    lm.down = 502
     await hand_over(lm)
+    lm.down, lm.refuses = None, True
+    assert await hand_over(lm) == 0  # it may be a setting of Listmonk's, which only Hunter can put right
+    assert len(told) == 2 and "APEX tries again every hour" in told[1]
     asked = len(lm.asked)
-    assert await hand_over(lm) == 0 and len(lm.asked) == asked and len(told) == 1 and "won't take these words" in told[0]
-    assert (await one(client, draft["key"]))["handed"]["given_up"] is True
+    assert await hand_over(lm) == 0 and len(lm.asked) == asked
+
+    async def an_hour():
+        await db.execute("update approval_requests set proposed_action = jsonb_set(proposed_action, '{draft,try_after}', "
+                         "to_jsonb(now() - interval '1 minute'))")
+    await an_hour()
+    assert await hand_over(lm) == 0 and len(lm.asked) > asked and len(told) == 2
+    asked = len(lm.asked)
+    assert await hand_over(lm) == 0 and len(lm.asked) == asked
+    lm.refuses = False
+    await an_hour()
+    assert await hand_over(lm) == 1 and len(lm.campaigns) == 1 and "start or schedule it yourself" in told[2]
+    assert "400" not in str(await one(client, draft["key"]))
 
 
 async def test_an_issue_approved_when_the_key_is_gone_says_so(client, db, on, told, monkeypatch):

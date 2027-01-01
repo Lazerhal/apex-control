@@ -5,7 +5,8 @@ there.
 
 The list comes from the site's feed (RSS or Atom) or its sitemap: the address in NEWSLETTER_PAGES, or
 sitemap.xml under the project's Live URL. A feed says what each page is about. For a sitemap the
-newest pages are opened, and their title and description are read from the page's head.
+newest pages are opened, and their title and description are read from the page's head. Its dates only
+say when a page changed, so what a page says about its own publishing always goes first.
 
 Only pages of the project's own site count. Everything is fetched through browser.only_out, so no
 address, redirect or DNS answer leads into this PC or the home network. What a page says is text for a
@@ -15,6 +16,7 @@ import asyncio
 import logging
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -41,7 +43,10 @@ MOST_SITEMAPS = 3        # of an index, the newest
 MOST_UNDATED = 12        # when it doesn't say which are the newest
 MOST_OPENED = 15         # pages of a sitemap, in one look
 MOST_TRUSTED = 30        # pages a sitemap may call new before its dates mean nothing
+MOST_A_DAY = 3           # of one day, before that looks like an update of the site
 MOST_ASKED = 60          # pages that are asked for their own date then
+MOST_TRIED = 3           # other pages, to see whether the site dates its articles
+LISTS = re.compile(r"/(?:category|categories|tags?|authors?|page)(?:/|$)", re.IGNORECASE)  # of articles
 ONE_SECONDS = 20         # for one address, redirects and all
 TITLE, ABOUT, URL = 200, 400, 400
 HEADERS = {"User-Agent": "APEX-Ventures/1.0", "Accept-Encoding": "identity"}
@@ -273,31 +278,44 @@ class Reader:
         if kind == "feed":
             items = [self._item(project, one.url, one.title, one.about, one.at, one.dated) for one in fresh]
         else:
-            # Some sites stamp every page with the day of the last build. Then only a page's own date says
-            # when it was published
-            trusted = len(new) <= MOST_TRUSTED and len(new) < len(ours)
-            if not trusted and len(fresh) > MOST_ASKED:
-                raise PublishedError(f"it gives {len(fresh)} pages a new date, so what is new can't be told. "
+            # Some sites stamp their pages with the day of the last build, all of them or most. Then only a
+            # page's own date says when it was published
+            days = Counter(one.at.date() for one in new if not LISTS.search(urlsplit(one.url).path))
+            trusted = len(new) <= MOST_TRUSTED and len(new) < len(ours) and max(days.values(), default=0) <= MOST_A_DAY
+            unclear = PublishedError(f"it gives {len(fresh)} pages a new date, so what is new can't be told. "
                                      "Name a feed in NEWSLETTER_PAGES")
-            items = [await self._opened(project, one, first, last, trusted)
-                     for one in fresh[:MOST_OPENED if trusted else MOST_ASKED]]
+            if not trusted and len(fresh) > MOST_ASKED:
+                raise unclear
+            heads = [(one, head) for one in fresh[:MOST_OPENED if trusted else MOST_ASKED]
+                     if (head := await self._head(one.url))]
+            dated = any(at for _, (_, _, at) in heads)
+            if heads and not dated and not trusted:
+                raise unclear
+            if heads and not dated:
+                known = {one.url for one in fresh}
+                others = sorted((one for one in ours if one.at and one.url not in known),
+                                key=lambda one: one.at, reverse=True)
+                for one in others[:MOST_TRIED]:
+                    dated = dated or bool((head := await self._head(one.url)) and head[2])
+            # Where articles have a date, a page without one is no article: an author's, a category's
+            items = [self._item(project, one.url, title, about, at or one.at, at is not None)
+                     for one, (title, about, at) in heads
+                     if (first <= at <= last if at else not dated and not LISTS.search(urlsplit(one.url).path))]
         # By a page's own date, where it has one: an old page that was edited today is no newer for it
         items = sorted((item for item in items if item is not None), key=lambda item: item.at, reverse=True)
-        # A title that several pages share is the site's, not theirs
-        titles = [item.title.casefold() for item in items]
-        return [item for item in items if titles.count(item.title.casefold()) == 1]
+        if kind == "feed":
+            return items
+        # What several pages say alike is the site's, not theirs. Two articles may share a title alone
+        said = Counter((item.title.casefold(), item.about.casefold()) for item in items)
+        return [item for item in items if said[item.title.casefold(), item.about.casefold()] == 1]
 
-    async def _opened(self, project: Project, one: Listed, first: datetime, last: datetime,
-                      trusted: bool) -> Item | None:
+    async def _head(self, url: str) -> tuple[str, str, datetime | None] | None:
         try:
-            raw = await self._get(one.url, _host(one.url))
+            raw = await self._get(url, _host(url))
         except PublishedError as e:
             logger.info("A page for a newsletter could not be read: %s", e)
             return None
-        title, about, at = await asyncio.to_thread(head_of, raw.decode("utf-8", errors="replace"))
-        if not (trusted if at is None else first <= at <= last):
-            return None  # an older page that was changed, or one that isn't out yet
-        return self._item(project, one.url, title, about, at or one.at, at is not None)
+        return await asyncio.to_thread(head_of, raw.decode("utf-8", errors="replace"))
 
     @staticmethod
     def _item(project: Project, url: str, title: str | None, about: str, at: datetime, dated: bool) -> Item | None:

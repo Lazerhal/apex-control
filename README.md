@@ -957,15 +957,17 @@ nothing new. It is off until you set it up (below).
 - **Where the pages come from:** `sitemap.xml` under the project's Live URL, or the feed (RSS, Atom) or sitemap
   in `NEWSLETTER_PAGES`. A feed is best. A sitemap has to give dates (`lastmod`), and those are when a page
   changed: a page that doesn't say itself when it was published is listed as "New or changed" under the draft,
-  so you can see whether it is an older one. When a sitemap dates every page as new, only pages that say when
-  they were published count, and past 60 of them it has to be a feed.
+  so you can see whether it is an older one. Where the site's articles do say it, only pages that do count, so a
+  category or an author's page stays out. The same goes when a sitemap gives more than three pages the same new
+  day, as a site does that dates its pages at every update. If none of them says it then, or there are over 60, it
+  has to be a feed.
 - **Who writes:** code puts in the titles and addresses. The `local` model on this PC writes the subject, the
   opening and a line for each page, and each is checked like a promotion draft, against that page alone. A line
   that fails gives way to the page's own description. Read an issue before you approve it all the same.
 - **Once you approve it,** the `ventures-handover` job puts it in Listmonk within five minutes, word for word, as a
   draft campaign for that project's list, and Austin sends you the link. **Starting or scheduling it is yours,
-  in Listmonk.** When Listmonk can't take it, Austin says why once and APEX keeps trying, unless it is the words that
-  Listmonk refuses; they are on the Ventures page to copy meanwhile. "I've sent it" takes it off the list.
+  in Listmonk.** When Listmonk can't take it, Austin says why once and APEX keeps trying, every hour when
+  Listmonk refuses it for its words or a setting; the words are on the Ventures page to copy meanwhile. "I've sent it" takes it off the list.
 - **APEX can't send one.** Its key in Listmonk has no right to start a campaign (`campaigns:send`), and APEX refuses
   to use a key that has it, or one that can read subscribers. It reads a list's name, never who is on it, so no
   subscriber's address reaches a model, a log or an event. The key goes only to Listmonk's port on this PC.

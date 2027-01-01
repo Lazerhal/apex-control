@@ -63,8 +63,7 @@ class Handed(BaseModel):
     """Where APEX put an approved draft. It is still Hunter's to send from there."""
     words: str | None = None      # "In Listmonk, as a draft campaign". None: it isn't there yet
     url: str | None = None        # where he finds it, made by code
-    problem: str | None = None    # why it isn't there. It is tried again, unless
-    given_up: bool = False        # the same again would be refused again
+    problem: str | None = None    # why it isn't there. It is tried again
 
 
 class Stored(Draft):
@@ -74,6 +73,7 @@ class Stored(Draft):
     filed_subject: str | None = None
     handed: Handed | None = None  # of a kind that APEX puts somewhere once it is approved
     notice: str | None = None     # what Hunter is to hear about that, until Austin got it to him
+    try_after: datetime | None = None  # it was refused, and isn't tried again before this
 
 
 class DraftRefused(Exception):
@@ -181,10 +181,11 @@ async def change(db: AsyncSession, req: ApprovalRequest, project_key: str | None
     return new
 
 
-def hand(req: ApprovalRequest, handed: Handed, notice: str | None = None) -> None:
+def hand(req: ApprovalRequest, handed: Handed, notice: str | None = None,
+         try_after: datetime | None = None) -> None:
     """Notes where an approved draft is now, and what Hunter is still to hear about it. req must be locked;
     the caller commits. The request keeps no outcome: that it went out is Hunter's to say."""
-    draft = of(req).model_copy(update={"handed": handed, "notice": notice})
+    draft = of(req).model_copy(update={"handed": handed, "notice": notice, "try_after": try_after})
     req.proposed_action = {**req.proposed_action, "draft": draft.model_dump(mode="json")}
 
 
