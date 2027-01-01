@@ -42,12 +42,19 @@ def _fields(version: idea_spec.Version) -> dict:
             "by": idea_spec.HUNTER if version.by == idea_spec.HUNTER else idea_spec.MODEL}
 
 
+def _now(idea: Idea) -> idea_spec.Version | None:
+    """The newest version. A text on an idea that has no spec by its status is none yet, as every
+    step here has it."""
+    return idea_spec.current(idea) if idea.status in idea_build.NO_NEW_SPEC else None
+
+
 async def _view(db: AsyncSession, idea: Idea) -> IdeaSpec:
     closed = idea.status in idea_build.NO_NEW_SPEC - idea_spec.WITH_SPEC
-    # A text on an idea with another status is no spec yet, as every step here has it
-    now = idea_spec.current(idea) if closed or idea.status in idea_spec.WITH_SPEC else None
+    now = _now(idea)
     given = idea_spec.approval(idea)
     req = None if closed else await idea_build.open_request(db, idea.id)
+    if req and idea_build.gone(idea, req.proposed_action or {}):
+        req = None  # left over: no draft would come of it
     return IdeaSpec(
         idea_ref=idea_build.ref(idea.id), idea_status=idea.status or "new",
         state="none" if now is None else "approved" if given else "ready", closed=closed,
@@ -68,15 +75,13 @@ async def get_spec(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 @router.get("/versions/{number}", response_model=SpecVersionText)
 async def get_version(idea_id: uuid.UUID, number: int, db: AsyncSession = Depends(get_db)):
     idea = await _idea(db, idea_id)
-    version = idea_spec.version(idea, number)
-    if version is None:
-        kept = [one.number for one in reversed(idea_spec.earlier(idea))]
-        if now := idea_spec.current(idea):
-            kept.append(now.number)
+    now = _now(idea)
+    kept = {one.number: one for one in [*reversed(idea_spec.earlier(idea)), *([now] if now else [])]}
+    if number not in kept:
         raise HTTPException(status_code=404, detail=(
             f"No version {number} of the spec for {idea_build.ref(idea_id)}. "
             + (f"Kept: {', '.join(map(str, kept))}" if kept else "It has no spec yet")))
-    return SpecVersionText(text=version.text, **_fields(version))
+    return SpecVersionText(text=kept[number].text, **_fields(kept[number]))
 
 
 async def _change(db: AsyncSession, idea_id: uuid.UUID, change) -> IdeaSpec:

@@ -2270,7 +2270,7 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
         old = await api_json("GET", f"{path}/versions/{int(step[1:])}", "fetch that version")
         return (f"Version {old['number']} of the spec for {one_line(idea['title'])} ({ref})\n\n"
                 f"{old['text'].strip()}\n\nThe Ideas page can bring it back.")
-    if step == "approve" and re.fullmatch(r"(v?\d{1,6})?", rest):
+    if step == "approve" and re.fullmatch(r"([vV]?\d{1,6})?", rest):
         spec = await api_json("GET", path, "fetch the spec")
         if spec["now"] is None:
             raise ApiProblem(f"{one_line(idea['title'])} has no spec yet: /build {ref} asks for one.")
@@ -2278,7 +2278,7 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
             # Never a version he may not have seen
             raise ApiProblem(f"Which version? The newest is {spec['now']['number']}, /build {ref} shows "
                              f"it: /build {ref} approve {spec['now']['number']}")
-        number = int(rest.lstrip("v"))
+        number = int(rest.lstrip("vV"))
         await api_json("POST", f"{path}/approve", "approve the spec", owner=True,
                        check_first=f" /build {ref} shows whether it is approved.",
                        json={"version": number})

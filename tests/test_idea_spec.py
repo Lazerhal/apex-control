@@ -271,6 +271,8 @@ async def test_a_text_on_an_idea_with_another_status_is_no_spec(client, idea, db
     await db.execute("update ideas set structured_description = 'By hand'")
     view = (await client.get(path(idea))).json()
     assert (view["state"], view["now"], view["missing"], view["closed"]) == ("none", None, [], False)
+    res = await client.get(path(idea, "/versions/1"))
+    assert res.status_code == 404 and "no spec yet" in res.json()["detail"]
     await ok(client, (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"])
     await idea_build.draft_specs(sessions(), FakeModel())
     assert (await client.get(path(idea))).json()["now"]["number"] == 2
@@ -381,6 +383,22 @@ async def test_a_redraft_that_waits_for_his_ok_ends_with_his_own_change(client, 
     assert res.json()["request"]["comment"] == "x"
 
 
+async def test_a_request_held_during_his_change_is_left_out_and_ends_with_the_next(client, idea, spec, db):
+    """E.g. by the sweep of confirmations past their window: his change doesn't wait for it."""
+    filed = (await client.post(path(idea, "/redraft"), json={"comment": "x"})).json()
+    async with db.transaction():
+        await db.execute("select 1 from approval_requests where status = 'pending' for update")
+        view = (await client.put(path(idea), json={"text": SMALLER, "base": 1})).json()
+        assert (view["now"]["number"], view["request"]) == (2, None)
+    status = "select status from approval_requests where number = $1"
+    number = int(filed["key"].split("-")[1])
+    assert await db.fetchval(status, number) == "pending"
+    assert (await client.get(path(idea))).json()["request"] is None
+    again = await client.post(path(idea, "/redraft"), json={"comment": "y"})
+    assert again.status_code == 201 and await db.fetchval(status, number) == "cancelled"
+    assert (await client.get(path(idea))).json()["request"]["comment"] == "y"
+
+
 @pytest.mark.parametrize("base, state", [(1, "you approved version 1 meanwhile"),
                                          (3, "version 1 of its spec came in meanwhile")])
 async def test_the_job_checks_the_version_itself_too(client, idea, spec, db, told, base, state):
@@ -489,7 +507,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert "isn't the newest" in await send(bot, f"/build {r} approve 1")
     assert "Edited messages" in await send(bot, f"/build {r} approve 2", edited=True)
     assert await approved_spec(idea) is None
-    reply = await send(bot, f"/build {r} approve 2")
+    reply = await send(bot, f"/build {r} approve V2")
     assert reply.startswith("Approved: version 2 of the spec for Quote tracker.") and " repo shows what would be made" in reply
     assert await approved_spec(idea) == (2, SMALLER)
     reply = await send(bot, f"/build {r}")
