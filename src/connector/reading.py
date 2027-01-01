@@ -42,15 +42,28 @@ FINDINGS_FROM = ("sentry ", "plausible ", "posthog ", "scribe docs ", "oracle lo
                  *(f"daily {rule} " for rule in ("down", "ci", "tag", "traffic", "search", "tasks")))
 # A folder or file of this PC's users, in Linux, Windows or Windows seen from Linux. ~/repos stays: it
 # says where a project is without saying whose PC this is
+_POSIX = r"""/(?:home|root|mnt/[a-z])(?=[/\s'"`),;>]|$)"""
+_DRIVE = r"[a-z]:[\\/](?!/)"                                  # C:\..., C:/...
+_WSL = r"[\\/]{2}wsl(?:\$|\.localhost)[\\/]"
+# At the start of a word, or in a link: file:///home/..., file:///C:/..., vscode://file/home/...
+_START = (rf"(?:\b[a-z][a-z0-9+.-]{{0,20}}://(?:file/?)?(?:{_POSIX}|/?{_DRIVE}|(?=wsl)wsl(?:\$|\.localhost)/)"
+          rf"|(?:(?<![\w/.])|(?<=\s-[IL]))(?:{_POSIX}|/?{_DRIVE}|{_WSL}))")
+# A name on the way may have spaces in it. After a slash that is a guess, so it may take along a few words
+# that stand between two paths; better that than to show whose folder it is
+_FOLDER = r"""(?:(?:(?<=\\)[ ])?[^\s/'"`),;:<>|]+(?:(?<![.!?])[ ][^\s/'"`),;:<>|]+){0,4}/)"""
+_WINDOWS_FOLDER = r"""(?:[^\\/:*?"<>|\r\n]{1,100}\\)"""
+# The last name ends at a space, unless what follows reads like the rest of it: words up to a file's
+# ending ("tax return.pdf") or words with a capital ("Private Folder")
+_LAST = (r"""(?:(?![^\s'"`),;]*\.)[^\s'"`),;]+(?:"""
+         r"""(?:[ ][^\s\\/'"`),;:]{1,60}){1,4}?(?<=\.[a-z][a-z0-9])[a-z0-9]{0,3}(?![\w.])"""
+         r"""|(?:[ ](?-i:[A-Z0-9])[\w&-]{0,40}){1,5}(?![\w/]))|[^\s'"`),;]*)""")
 LOCAL_PATH = re.compile(
-    r"""(?ix)
-    (?: \b[a-z][a-z0-9+.-]{0,20}://(?:file)?(?=/(?:home|root|mnt)/)      # file:///home/..., vscode://file/home/...
-      | (?<![\w/.]) | (?<=\s-[IL]) )
-    (?: /(?:home|root|mnt/[a-z])(?=[/\s'"`),;]|$)
-      | [a-z]:[\\/](?!/)                                                 # C:\..., C:/...
-      | [\\/]{2}wsl(?:\$|\.localhost)[\\/] )
-    (?: [\\/]?Users[\\/][^\\/\r\n'"`]{1,60}(?=[\\/]) )?                  # a user's name may have a space in it
-    [^\s'"`),;]*""")
+    rf"(?im)(?:{_START}[\\/]?(?:{_WINDOWS_FOLDER}|{_FOLDER})*{_LAST})")
+# One that fills a pair of quotes or brackets goes as far as they do
+ENCLOSED_PATH = re.compile(
+    rf"""(?im)(?P<open>["'`(<\[])(?={_START})(?:(?<=")[^"\r\n]{{1,300}}(?=")|(?<=')[^'\r\n]{{1,300}}(?=')"""
+    rf"""|(?<=`)[^`\r\n]{{1,300}}(?=`)|(?<=\()[^()\r\n]{{1,300}}(?=\))|(?<=<)[^<>\r\n]{{1,300}}(?=>)"""
+    rf"""|(?<=\[)[^\[\]\r\n]{{1,300}}(?=\]))""")
 PATH_SHOWN = "[a path on this PC]"
 # An address on the network at home or on Tailscale. Not 127.0.0.1, which says nothing
 HOME_ADDRESS = re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
@@ -105,6 +118,9 @@ class Paged(Arguments):
     limit: int = Field(default=20, ge=1, le=50, description="How many at most")
     offset: int = Field(default=0, ge=0, le=100_000,
                         description="Where to go on: next_offset of the answer before")
+    whole_texts: bool = Field(default=False, description=(
+        "Long texts whole, up to 20,000 characters each. Otherwise one that is too long for a list ends in "
+        "an ellipsis. To read just one entry, ask with limit 1 and its place in the list as offset"))
 
 
 # ── Making an answer ──────────────────────────────────────────────
@@ -112,7 +128,8 @@ class Paged(Arguments):
 def shown(value: Any, limit: int = TEXT) -> Any:
     """The value as JSON can hold it, every text in it cleaned and at most this long."""
     if isinstance(value, str):
-        value = HOME_ADDRESS.sub(ADDRESS_SHOWN, LOCAL_PATH.sub(PATH_SHOWN, value))
+        value = LOCAL_PATH.sub(PATH_SHOWN, ENCLOSED_PATH.sub(rf"\g<open>{PATH_SHOWN}", value))
+        value = HOME_ADDRESS.sub(ADDRESS_SHOWN, value)
         return safe_or_left_out(value, limit)[0]
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
@@ -130,7 +147,8 @@ def page(name: str, rows: list[dict], args: Paged) -> dict:
     for are given when they would make the answer too long."""
     given, size = [], 0
     for row in rows[:args.limit]:
-        row = {field: shown(value) for field, value in row.items() if value not in (None, "", [])}
+        row = {field: shown(value, LONG_TEXT if args.whole_texts else TEXT)
+               for field, value in row.items() if value not in (None, "", [])}
         size += len(json.dumps(row, ensure_ascii=False))
         if given and size > ANSWER:
             break
@@ -336,7 +354,7 @@ async def list_ideas(db: AsyncSession, args: Paged) -> dict:
     rows = list(await db.scalars(_ideas().order_by(Idea.created_at.desc(), Idea.id)
                                  .limit(args.limit + 1).offset(args.offset)))
     return page("ideas", [
-        {"idea": i.id.hex[:6], "title": i.title, "text": shown(i.raw_description, 500),
+        {"idea": i.id.hex[:6], "title": i.title, "text": shown(i.raw_description, LONG_TEXT if args.whole_texts else 500),
          "status": i.status, "score": i.score_total, "recommendation": i.recommendation,
          "has_spec": bool(i.structured_description), "added": i.created_at} for i in rows], args)
 
