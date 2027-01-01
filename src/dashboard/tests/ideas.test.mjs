@@ -146,6 +146,16 @@ describe('filterIdeas', () => {
     assert.deepEqual(ideas.filterIdeas(list, { status: 'all', search: 'cnc' }).map(i => i.id), ['idea-02']);
     assert.deepEqual(ideas.filterIdeas(list, { status: 'all', search: 'build it' }).map(i => i.id), ['idea-03']);
   });
+  test('finds ideas that hold every search word, in any order', () => {
+    const mixed = [
+      idea(1, { title: 'Quote tracker', raw_description: 'For CNC shops' }),
+      idea(2, { title: 'CNC quote tool' }),
+      idea(3, { title: 'Quote helper' }),
+    ];
+    assert.deepEqual(ideas.filterIdeas(mixed, { status: 'all', search: 'cnc quote' }).map(i => i.id), ['idea-01', 'idea-02']);
+    assert.deepEqual(ideas.filterIdeas(mixed, { status: 'all', search: 'quote cnc' }).map(i => i.id), ['idea-01', 'idea-02']);
+    assert.deepEqual(ideas.filterIdeas(mixed, { status: 'all', search: 'quote shops' }).map(i => i.id), ['idea-01']);
+  });
   test('combines status and search', () => {
     assert.deepEqual(ideas.filterIdeas(list, { status: 'new', search: 'cnc' }), []);
   });
