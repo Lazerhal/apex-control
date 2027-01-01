@@ -30,6 +30,7 @@ from src.db.models import Project
 from src.idea_build import storable
 from src.scout.web import html_to_text
 from src.scribe.handoff import one_line
+from src.scribe.validate import SECRETS
 from src.service_ingest.targets import pairs
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ MOST_BYTES = 3 * 1024 * 1024
 MOST_SITEMAPS = 3        # of an index, the newest
 MOST_OPENED = 15         # pages of a sitemap, in one look
 MOST_TRUSTED = 30        # pages a sitemap may call new before its dates mean nothing
+MOST_ASKED = 60          # pages that are asked for their own date then
 ONE_SECONDS = 20         # for one address, redirects and all
 TITLE, ABOUT, URL = 200, 400, 400
 HEADERS = {"User-Agent": "APEX-Ventures/1.0", "Accept-Encoding": "identity"}
@@ -54,6 +56,7 @@ class Item:
     url: str
     about: str           # the page's own description, or ""
     at: datetime
+    dated: bool = True   # False: at is when it last changed. It may be an older page
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,7 @@ class Listed:
     at: datetime | None
     title: str | None = None
     about: str = ""
+    dated: bool = False  # at is when it was published, not when it changed
 
 
 # ── Dates and addresses ───────────────────────────────────────────
@@ -80,14 +84,21 @@ def when(text: str | None) -> datetime | None:
 
 
 def _host(url: str) -> str:
-    return (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    try:
+        return (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def site_of(project: Project) -> str | None:
+    """The project's Live URL, when it is one on the internet."""
+    live = (project.live_url or "").strip()
+    return browser.public_page(live if "://" in live else f"https://{live}") if live else None
 
 
 def source_of(project: Project, settings) -> str | None:
     """Where to read what the project published, or None when it has no site."""
-    live = (project.live_url or "").strip()
-    live = browser.public_page(live if "://" in live else f"https://{live}") if live else None
-    if live is None:
+    if (live := site_of(project)) is None:
         return None
     named = {key.upper(): url for key, url in pairs(settings.newsletter_pages)}
     return named.get((project.key or "").upper()) or urljoin(live, "/sitemap.xml")
@@ -134,9 +145,10 @@ def parse(raw: bytes) -> tuple[str, list[Listed]]:
             url, title = _link(entry), _text(entry, "title")
             if url and title:
                 about = _text(entry, "description", "summary") or ""
+                born = when(_text(entry, "pubdate", "published", "date"))
                 # A feed's texts are HTML, the title too when it holds a mark-up of its own
-                found.append(Listed(url, when(_text(entry, "pubdate", "published", "date", "updated")),
-                                    html_to_text(title), html_to_text(about)))
+                found.append(Listed(url, born or when(_text(entry, "updated")), html_to_text(title),
+                                    html_to_text(about), born is not None))
         elif kind != "feed" and _name(entry) in ("url", "sitemap") and (url := _text(entry, "loc")):
             found.append(Listed(url, when(_text(entry, "lastmod"))))
     return kind, found
@@ -214,8 +226,8 @@ class Reader:
         if kind != "index":
             return kind, found
         oldest = datetime.min.replace(tzinfo=timezone.utc)
-        newest = sorted((one for one in found if _host(one.url) == _host(source)
-                         and browser.public_page(one.url)), key=lambda one: one.at or oldest, reverse=True)
+        newest = sorted((one for one in found if browser.public_page(one.url)
+                         and _host(one.url) == _host(source)), key=lambda one: one.at or oldest, reverse=True)
         pages = []
         for one in newest[:MOST_SITEMAPS]:
             kind, more = await asyncio.to_thread(parse, await self._get(one.url))
@@ -226,27 +238,34 @@ class Reader:
                         since: timedelta = LOOKS_BACK) -> list[Item]:
         """The site's new pages, the newest first. leave: addresses that aren't wanted again."""
         kind, listed = await self._listed(source)
-        home = (project.live_url or "").strip().split("://")[-1].rstrip("/").lower()
+        live = site_of(project) or ""
+        home = live.split("://")[-1].rstrip("/").lower()
         ours, seen = [], set()
         for one in listed:
             url = browser.public_page(one.url, most=URL)
-            if url is None or url in seen or _host(url) != _host(source) \
+            if url is None or url in seen or _host(url) != _host(live) \
                     or url.split("://")[-1].rstrip("/").lower() == home or not urlsplit(url).path.strip("/"):
                 continue
             seen.add(url)
             ours.append(one)
+        if listed and not ours:
+            raise PublishedError(f"it lists no pages of {_host(live)}")
         if ours and not any(one.at for one in ours):
             raise PublishedError("it gives no dates, so what is new can't be told")
         new = sorted((one for one in ours if one.at and now - since <= one.at <= now + timedelta(days=1)),
                      key=lambda one: one.at, reverse=True)
         fresh = [one for one in new if one.url not in leave]
         if kind == "feed":
-            items = [self._item(project, one.url, one.title, one.about, one.at) for one in fresh]
+            items = [self._item(project, one.url, one.title, one.about, one.at, one.dated) for one in fresh]
         else:
             # Some sites stamp every page with the day of the last build. Then only a page's own date says
             # when it was published
             trusted = len(new) <= MOST_TRUSTED and len(new) < len(ours)
-            items = [await self._opened(project, one, now - since, trusted) for one in fresh[:MOST_OPENED]]
+            if not trusted and len(fresh) > MOST_ASKED:
+                raise PublishedError(f"it gives {len(fresh)} pages a new date, so what is new can't be told. "
+                                     "Name a feed in NEWSLETTER_PAGES")
+            items = [await self._opened(project, one, now - since, trusted)
+                     for one in fresh[:MOST_OPENED if trusted else MOST_ASKED]]
         items = [item for item in items if item is not None]
         # A title that several pages share is the site's, not theirs
         titles = [item.title.casefold() for item in items]
@@ -261,12 +280,14 @@ class Reader:
         title, about, at = await asyncio.to_thread(head_of, raw.decode("utf-8", errors="replace"))
         if (at is None and not trusted) or (at is not None and at < since):
             return None  # an older page that was changed
-        return self._item(project, one.url, title, about, at or one.at)
+        return self._item(project, one.url, title, about, at or one.at, at is not None)
 
     @staticmethod
-    def _item(project: Project, url: str, title: str | None, about: str, at: datetime) -> Item | None:
+    def _item(project: Project, url: str, title: str | None, about: str, at: datetime, dated: bool) -> Item | None:
+        if SECRETS.search(f"{title} {about} {url}"):
+            return None  # whatever it is, it is not sent to a list of readers
         title = one_line(without_site(one_line(storable(title or ""), 1_000), project.name), TITLE)
-        return Item(title, url, one_line(storable(about), ABOUT), at) if title else None
+        return Item(title, url, one_line(storable(about), ABOUT), at, dated) if title else None
 
 
 def make_client(proxy: str) -> httpx.AsyncClient:

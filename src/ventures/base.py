@@ -37,8 +37,9 @@ class Role:
     # The same for a kind of draft that has another end
     after_kind: Mapping[str, str] = field(default_factory=dict)
 
-    def what_follows(self, kind: str) -> str:
-        return self.after_kind.get(kind, self.after)
+    def what_follows(self, kind: str, level: str) -> str:
+        # At L1 APEX carries nothing out, so his approval only makes the words his to copy
+        return READY_TO_COPY if level == "L1" else self.after_kind.get(kind, self.after)
 
     def takes(self, kind: str) -> bool:
         """Whether a request of this type is shown under the role."""

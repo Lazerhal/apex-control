@@ -109,7 +109,7 @@ def _title(draft: Draft, project: str | None) -> str:
     return one_line(f"{what}: {draft.subject or draft.text}", 200)
 
 
-def describe(draft: Draft) -> str:
+def describe(draft: Draft, level: str = "L2") -> str:
     """The request's description. The words themselves come first: they are what Hunter approves."""
     lines = [draft.text, ""]
     if draft.subject:
@@ -119,7 +119,7 @@ def describe(draft: Draft) -> str:
         lines.append(f"Why: {draft.why}")
     if draft.sources:
         lines.append("From: " + "; ".join(s.label for s in draft.sources))
-    return "\n".join([*lines, BY_ID[draft.role].what_follows(draft.kind)])
+    return "\n".join([*lines, BY_ID[draft.role].what_follows(draft.kind, level)])
 
 
 # ── Filing and changing ───────────────────────────────────────────
@@ -133,9 +133,11 @@ async def file(db: AsyncSession, draft: Draft, project: Project | None = None,
     if any(SECRETS.search(text) for text in (draft.text, draft.subject or "")):
         raise ValueError("something in the draft looks like a key or password")
     stored = Stored.model_validate(draft.model_dump(include=set(Draft.model_fields)))
+    kind = f"{TYPE}.{draft.kind}"
+    level = (await approvals.type_level(db, kind)).level  # L1 after a failure: then APEX carries nothing out
     return await approvals.create(
-        db, kind=f"{TYPE}.{draft.kind}", title=_title(draft, project and (project.key or project.name)),
-        description=describe(draft), requested_by=f"Ventures {role.name}",
+        db, kind=kind, title=_title(draft, project and (project.key or project.name)),
+        description=describe(draft, level), requested_by=f"Ventures {role.name}",
         proposed_action={"draft": stored.model_dump(mode="json")}, project_id=project and project.id,
         expires_in_minutes=int(expires.total_seconds() // 60),
         # Never more automatic than this, whatever the stored level says
@@ -164,7 +166,7 @@ async def change(db: AsyncSession, req: ApprovalRequest, project_key: str | None
     if draft.version == 1:
         new.filed_text, new.filed_subject = draft.text, draft.subject
     req.proposed_action = {**req.proposed_action, "draft": new.model_dump(mode="json")}
-    req.title, req.description = _title(new, project_key), describe(new)
+    req.title, req.description = _title(new, project_key), describe(new, req.level)
     await db.commit()
     await db.refresh(req)
     await approvals.approval_event("approval.draft_changed", req, actor, version=new.version)

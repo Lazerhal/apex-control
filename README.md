@@ -955,8 +955,10 @@ nothing new. It is off until you set it up (below).
   it has on the site and a line about it, then what changed on the site if a reader would notice. Pages and
   changes of an issue you approved aren't told again.
 - **Where the pages come from:** `sitemap.xml` under the project's Live URL, or the feed (RSS, Atom) or sitemap
-  in `NEWSLETTER_PAGES`. A sitemap has to give dates (`lastmod`). When it gives every page the same new ones, only
-  pages that say themselves when they were published count.
+  in `NEWSLETTER_PAGES`. A feed is best. A sitemap has to give dates (`lastmod`), and those are when a page
+  changed: a page that doesn't say itself when it was published is listed as "New or changed" under the draft,
+  so you can see whether it is an older one. When a sitemap dates every page as new, only pages that say when
+  they were published count, and past 60 of them it has to be a feed.
 - **Who writes:** code puts in the titles and addresses. The `local` model on this PC writes the subject, the
   opening and a line for each page, and each is checked like a promotion draft, against that page alone. A line
   that fails gives way to the page's own description. Read an issue before you approve it all the same.

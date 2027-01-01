@@ -121,10 +121,13 @@ class Material:
         return "\n\n".join(parts)
 
     def sources(self) -> list[drafts.Source]:
-        return [*(drafts.Source(label=f"Published {item.at:%b} {item.at.day}", text=item.title, url=item.url)
-                  for item in self.items),
-                *(drafts.Source(label=f"{c.label}, merged {c.merged_at:%b} {c.merged_at.day}", text=c.headline)
-                  for c in self.changes)]
+        """What Hunter can check it by. A page that doesn't say when it was published may be an older one."""
+        return [drafts.Source(label=f"{'Published' if item.dated else 'New or changed'} {item.at:%b} {item.at.day}",
+                              text=item.title, url=item.url) for item in self.items]
+
+    def changed(self) -> list[drafts.Source]:
+        return [drafts.Source(label=f"{c.label}, merged {c.merged_at:%b} {c.merged_at.day}", text=c.headline)
+                for c in self.changes]
 
 
 async def _filed(db: AsyncSession, project: Project) -> list[tuple[ApprovalRequest, drafts.Stored]]:
@@ -224,7 +227,8 @@ SPECIAL = re.compile(r"([\\`*_\[\]<>~|])|&(?=#?\w+;)")
 
 def plain(text: str) -> str:
     """The text so that it reads the same in the email, and is never mark-up, a tag or a template."""
-    text = SPECIAL.sub(lambda m: "\\" + m[0], text.replace("{{", "{ {").replace("}}", "} }"))
+    text = re.sub(r"([{}])(?=\1)", r"\1 ", text)  # {{ }}: a template
+    text = SPECIAL.sub(lambda m: "\\" + m[0], text)
     text = re.sub(r"^(?=[#+=-])", r"\\", text)            # a heading, a list, a line
     return re.sub(r"^(\d+)([.)])(?=\s|$)", r"\1\\\2", text)  # a numbered list
 
@@ -234,8 +238,9 @@ def address(url: str) -> str:
     return re.sub(r"[(){}|\\`*]", lambda m: f"%{ord(m[0]):02X}", url)
 
 
-def together(material: Material, words: Words) -> str:
-    """The issue, in Markdown. Only the opening, the lines and the news are the model's."""
+def together(material: Material, words: Words) -> tuple[str, bool]:
+    """The issue, in Markdown, and whether it tells of the changes. Only the opening, the lines and the
+    news are the model's. Empty when there is nothing to tell."""
     key = material.project.key
     lines: dict[int, str] = {}
     for line in words.lines:
@@ -250,11 +255,11 @@ def together(material: Material, words: Words) -> str:
             parts.append(plain(said))
     known = Known.of(material.site(), material.news())
     news = [text for text in words.news if not problems_in(text, "", NEWS, known, key)][:MOST_NEWS]
-    if material.changes and news:
+    if told := bool(material.changes and news):
         parts += [f"## New on {plain(material.project.name)}", "\n".join(f"- {plain(text)}" for text in news)]
     elif not material.items:
-        return ""  # then there is nothing to tell
-    return "\n\n".join(parts)
+        return "", False
+    return "\n\n".join(parts), told
 
 
 async def write(model, material: Material, where: str) -> drafts.Draft | str:
@@ -274,16 +279,17 @@ async def write(model, material: Material, where: str) -> drafts.Draft | str:
             + problems_in(words.intro, "the intro", INTRO, known, key)
         if wrong:
             continue
-        if not (text := together(material, words)):
+        text, told = together(material, words)
+        if not text:
             return "nothing that changed is something its readers would notice"
         new = len(material.items)
         return drafts.Draft(
             role=ROLE, kind=NEWSLETTER, where=where, subject=words.subject, text=text,
-            why=f"{new} new page{'' if new == 1 else 's'} since the last issue." if new
+            why=f"{new} page{' is' if new == 1 else 's are'} new or changed since the last issue." if new
             else "The site changed since the last issue.",
-            sources=material.sources(),
+            sources=material.sources() + (material.changed() if told else []),
             details={"urls": [item.url for item in material.items],
-                     "commits": [c.commit for c in material.changes]})
+                     "commits": [c.commit for c in material.changes] if told else []})
     logger.info("No newsletter for %s: %s", material.project.key, "; ".join(wrong))
     return f"nothing the local model wrote passed the checks ({'; '.join(wrong)[:200]})"
 
@@ -316,6 +322,9 @@ async def look(model, reader: published.Reader, listmonk: Listmonk, key: str | N
         except ListmonkError as e:
             result.none[name] = str(e)
             continue
+        except ValidationError:  # longer than a draft may be
+            result.none[name] = "the issue came out too long"
+            continue
         except (llm.GpuHeldError, llm.GpuBusyError) as e:
             result.stopped = str(e) or "the GPU was busy"
             break
@@ -343,7 +352,10 @@ async def look(model, reader: published.Reader, listmonk: Listmonk, key: str | N
                 elif why_not := await waits(db, fresh):
                     result.none[name] = why_not
                 else:
-                    result.made[name] = rules.key((await drafts.file(db, draft, fresh)).number)
+                    try:
+                        result.made[name] = rules.key((await drafts.file(db, draft, fresh)).number)
+                    except ValueError as e:  # one project's words must not cost the others theirs
+                        result.none[name] = str(e)
     return result
 
 
@@ -393,14 +405,20 @@ async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -
         raise ListmonkError("the draft doesn't say which list it is for")
     key = rules.key(req.number)
     # An earlier try may have got there without its answer coming back
-    campaign = await listmonk.find(_tag(req)) or await listmonk.draft(
-        name=f"APEX {key}: {draft.subject}"[:200], subject=draft.subject, markdown=draft.text,
-        mailing_list=number, tag=_tag(req))
+    if (campaign := await listmonk.find(_tag(req))) is None:
+        await listmonk.mailing_list(number)  # Listmonk leaves out a list the key may not use, and says nothing
+        campaign = await listmonk.draft(
+            name=f"APEX {key}: {draft.subject}"[:200], subject=draft.subject, markdown=draft.text,
+            mailing_list=number, tag=_tag(req))
     url = page_of(campaign.id)
     if not campaign.only_a_draft:
         return (drafts.Handed(words="In Listmonk", url=url, problem=f"It is {campaign.status} there, not a draft"),
                 f"{key}: its campaign in Listmonk is {campaign.status}, not a draft. APEX didn't start it. "
                 f"Look at it: {url}")
+    if campaign.lists != (number,):
+        return (drafts.Handed(words=IN_LISTMONK, url=url, problem="Its list there is not the one it was drafted for"),
+                f"{key} is in Listmonk as a draft campaign, but not for the list it was drafted for. Set its list "
+                f"before you start it: {url}")
     return (drafts.Handed(words=IN_LISTMONK, url=url),
             f"{key}, “{draft.subject}”, is in Listmonk as a draft campaign. Look it over there, then "
             f"start or schedule it yourself: {url}")

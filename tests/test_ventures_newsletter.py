@@ -65,6 +65,7 @@ class FakeListmonk:
     def __init__(self, rights=GOOD_KEY, role=7, kind="api"):
         self.rights, self.role, self.kind = rights, role, kind
         self.campaigns, self.asked, self.down, self.status = [], [], None, "draft"
+        self.list_gone = self.leaves_out = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.asked.append((request.method, request.url.path))
@@ -77,7 +78,7 @@ class FakeListmonk:
         if path == "/api/profile":
             data = {"id": 3, "username": "apex", "type": self.kind,
                     "user_role": {"id": self.role, "name": "APEX", "permissions": self.rights}, "list_role": None}
-        elif path == "/api/lists/3":
+        elif path == "/api/lists/3" and not self.list_gone:
             data = {"id": 3, "name": "Gear Tales weekly", "status": "active", "subscriber_count": 12}
         elif path == "/api/campaigns" and request.method == "GET":
             found = [c for c in self.campaigns if request.url.params["tag"] in c["tags"]]
@@ -85,7 +86,7 @@ class FakeListmonk:
         elif path == "/api/campaigns" and request.method == "POST":
             sent = json.loads(request.content)
             self.campaigns.append({**sent, "id": 40 + len(self.campaigns), "status": self.status, "send_at": None,
-                                   "lists": [{"id": n, "name": "Gear Tales weekly"} for n in sent["lists"]]})
+                                   "lists": [{"id": n, "name": "Gear Tales weekly"} for n in sent["lists"] if not self.leaves_out]})
             data = self.campaigns[-1]
         return httpx.Response(200, json={"data": data}) if data else httpx.Response(403, json={"message": "no"})
 
@@ -218,6 +219,47 @@ async def test_a_title_all_pages_share_is_nobodys():
     assert [i.title for i in await new_on(site)] == ["Own"]
 
 
+async def test_a_page_without_a_date_of_its_own_may_be_an_older_one():
+    site = Site()
+    site.sitemap(("/a", 1, html("Edited")), ("/b", 2, html("New", published_at=day(2))), ("/old", 99, None))
+    assert [(i.title, i.dated) for i in await new_on(site)] == [("Edited", False), ("New", True)]
+
+
+async def test_a_large_sitemap_that_stamps_every_page_needs_a_feed():
+    site = Site()
+    pages = [(f"/p{n}", 1, html(f"Page {n}", published_at=day(2 if n == 50 else 90))) for n in range(published.MOST_ASKED)]
+    site.sitemap(*pages)
+    assert [i.title for i in await new_on(site)] == ["Page 50"]  # wherever it stands
+    site.sitemap(*pages, ("/more", 1, html("More")))
+    with pytest.raises(published.PublishedError, match="Name a feed"):
+        await new_on(site)
+
+
+async def test_a_feed_elsewhere_is_fine_when_its_pages_are_the_sites():
+    site = Site()
+    feed = "<rss><channel>" + "".join(f"<item><title>{t}</title><link>{u}</link><pubDate>{day(1)}</pubDate></item>"
+                                      for t, u in (("Mine", f"{SITE}/a"), ("Theirs", "https://feeds.example.net/b"))) + "</channel></rss>"
+    site.pages["/ggd.xml"] = feed
+    assert [i.title for i in await new_on(site, source="https://feeds.example.net/ggd.xml")] == ["Mine"]
+    site.pages["/ggd.xml"] = feed.replace(SITE, "https://other.example.com")
+    with pytest.raises(published.PublishedError, match="no pages of tales.example.com"):
+        await new_on(site, source="https://feeds.example.net/ggd.xml")
+
+
+async def test_odd_addresses_cost_only_themselves():
+    site = two_guides()
+    site.pages["/posts.xml"] = site.pages.pop("/sitemap.xml").replace("</urlset>", "<url><loc>https://[bad/x</loc></url></urlset>")
+    site.pages["/sitemap.xml"] = (f"<sitemapindex><sitemap><loc>https://[site]/posts.xml</loc></sitemap><sitemap><loc>{SITE}/posts.xml"
+                                  "</loc></sitemap></sitemapindex>")
+    assert len(await new_on(site)) == 2
+
+
+async def test_a_page_with_something_like_a_key_is_left_out():
+    site = Site()
+    site.sitemap(("/a", 1, html("Setting up", "Use sk-abcdefghijklmnop1234567890")), ("/b", 2, html("Fine")), ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["Fine"]
+
+
 @pytest.mark.parametrize("said, problem", [
     (404, "it answers 404"), ("<html></html>", "no feed or sitemap"), ("not xml", "no feed or sitemap"),
     ('<!DOCTYPE x [<!ENTITY a "aaaa">]><urlset><url><loc>&a;</loc></url></urlset>', "no feed or sitemap"),
@@ -325,8 +367,15 @@ async def test_changes_are_told_when_a_reader_would_notice(client, db, on, monke
     words = {"subject": "A search box for the archive", "intro": "The archive has a search box.", "lines": []}
     result = await look(empty, Model(answer(**words, news=[])))
     assert result.none == {"GGD": "nothing that changed is something its readers would notice"}
-    await look(empty, Model(answer(**words, news=["- You can search the archive by titles.", "It is 9 times faster."])))
+    # News that failed its checks was told to nobody, so it may come again
+    await look(model=Model(answer(intro="This issue has badgers after dark.", news=["It is 9 times faster."])))
     (draft,) = await drafted(client)
+    assert "New on" not in draft["text"] and len(draft["sources"]) == 2
+    await client.post(f"/api/approvals/{draft['key']}/approve")
+    await db.execute("update approval_requests set created_at = created_at - interval '7 days'")
+    await look(empty, Model(answer(**words, news=["- You can search the archive by titles.", "It is 9 times faster."])))
+    draft = next(d for d in await drafted(client) if d["state"] == "waiting")
+    assert [s["label"].split(",")[0] for s in draft["sources"]] == ["#8"]
     assert draft["text"] == ("The archive has a search box.\n\n## New on Gear Tales\n\n"
                              "- You can search the archive by titles.")
 
@@ -334,7 +383,7 @@ async def test_changes_are_told_when_a_reader_would_notice(client, db, on, monke
 @pytest.mark.parametrize("text, same", [
     ("1. Rods & reels", "1\\. Rods & reels"), ("# Top", "\\# Top"), ("- a", "\\- a"),
     ("<script>x</script>", "\\<script\\>x\\</script\\>"), ("[a](b) *c* _d_", "\\[a\\](b) \\*c\\* \\_d\\_"),
-    ("{{ .Subscriber.Email }}", "{ { .Subscriber.Email } }"), ("R&amp;D", "R\\&amp;D"), ("3.5 kg", "3.5 kg")])
+    ("{{ .Subscriber.Email }}", "{ { .Subscriber.Email } }"), ("{{{ a }}}} {b}", "{ { { a } } } } {b}"), ("R&amp;D", "R\\&amp;D"), ("3.5 kg", "3.5 kg")])
 def test_a_sites_words_are_never_mark_up(text, same):
     assert newsletter.plain(text) == same
 
@@ -354,6 +403,14 @@ async def test_trouble_is_told_and_costs_only_that_look(client, db, on):
     assert (await look(model=Model(error=llm.GpuHeldError("the GPU is held")))).stopped == "the GPU is held"
     assert "gave no answer" in (await look(model=Model(error=llm.ProviderError("slow")))).none["GGD"]
     assert await drafted(client) == []
+
+
+async def test_one_projects_odd_words_cost_only_its_own_issue(client, db, on, monkeypatch):
+    await live(client, db)
+    monkeypatch.setattr(newsletter, "together", lambda *_: ("sk-abcdefghijklmnop1234567890", False))
+    assert (await look()).none == {"GGD": "something in the draft looks like a key or password"}
+    monkeypatch.setattr(newsletter, "together", lambda *_: ("x" * 9_000, False))
+    assert (await look()).none == {"GGD": "the issue came out too long"}
 
 
 async def test_only_live_projects_with_a_list(client, db, on):
@@ -460,6 +517,28 @@ async def test_a_campaign_that_is_no_draft_is_reported(client, db, on, told):
     assert (await one(client, draft["key"]))["handed"]["problem"] == "It is running there, not a draft"
 
 
+async def test_a_campaign_without_its_list_is_never_called_ready(client, db, on, told):
+    draft = await approved(client, db)
+    lm = FakeListmonk()
+    lm.list_gone = True  # since it was drafted
+    assert await hand_over(lm) == 0 and lm.campaigns == []
+    assert "could not be put in Listmonk" in told[0]
+    lm.list_gone, lm.leaves_out = False, True
+    await hand_over(lm)
+    assert "not for the list it was drafted for" in told[1]
+    assert (await one(client, draft["key"]))["handed"]["problem"].startswith("Its list there is not")
+
+
+async def test_at_l1_it_is_only_his_to_copy_and_says_so(client, db, on, told):
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('outreach', 'L1', 0)")
+    await live(client, db)
+    await look()
+    (draft,) = await drafted(client)
+    assert draft["level"] == "L1" and "ready for you to copy" in draft["after"] and "Listmonk" not in draft["after"]
+    req = (await client.get(f"/api/approvals/{draft['key']}")).json()
+    assert req["description"].endswith("APEX sends and posts nothing itself.")
+
+
 @pytest.mark.parametrize("lm, problem", [
     (FakeListmonk([*GOOD_KEY, "campaigns:send"]), "may do too much.*campaigns:send"),
     (FakeListmonk([*GOOD_KEY, "subscribers:get"]), "may do too much.*subscribers:get"),
@@ -526,7 +605,7 @@ def test_austin_says_where_it_is():
 
 
 def test_what_follows_an_approval_is_said_for_each_kind():
-    assert "Listmonk" in CMO.what_follows("newsletter") and "copy" in CMO.what_follows("post")
+    assert "Listmonk" in CMO.what_follows("newsletter", "L2") and "copy" in CMO.what_follows("post", "L2")
     assert approvals.rules.table_level("outreach.newsletter") == "L2"
 
 

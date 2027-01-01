@@ -187,7 +187,7 @@ function DraftCard({ draft, busy, onStep }: {
       {draft.handed && (
         <div style={{ fontSize: '12px', marginTop: '4px', overflowWrap: 'anywhere', color: draft.handed.problem ? '#F59E0B' : '#10B981' }}>
           {draft.handed.url && <><a href={draft.handed.url} target="_blank" rel="noopener noreferrer" style={{ color: 'inherit' }}>{draft.handed.words}</a>. </>}
-          {draft.handed.problem ? `${draft.handed.problem}.` : 'Look it over there, then start or schedule it yourself.'}
+          {draft.handed.problem ? `${draft.handed.problem}.` : draft.state === 'ready' ? 'Look it over there, then start or schedule it yourself.' : null}
         </div>
       )}
       {draft.response_note && <div style={{ ...muted, marginTop: '4px', overflowWrap: 'anywhere' }}>You said: {draft.response_note}</div>}
