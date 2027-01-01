@@ -66,11 +66,11 @@ async def get_ventures(request: Request, db: AsyncSession = Depends(get_db),
                        user: dict = Depends(get_current_user_or_bot)):
     await approvals.expire_due(db)
     found = [_draft(*one) for one in await drafts.listed(db)]
-    shown = {d.id for d in found}
     waiting = [(req, key) for req, key in (await db.execute(
         select(ApprovalRequest, Project.key).outerjoin(Project, Project.id == ApprovalRequest.project_id)
         .where(ApprovalRequest.status.in_(tuple(rules.OPEN))).order_by(ApprovalRequest.number))).all()
-        if req.id not in shown]
+        # A draft that isn't listed is a deleted project's: no use any more
+        if drafts.of(req) is None]
     roles = []
     for role in ROLES:
         lines, unread = await _lines(role)

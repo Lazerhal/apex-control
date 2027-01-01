@@ -205,7 +205,7 @@ function DraftCard({ draft, busy, onStep }: {
             </form>
           ) : (
             <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-              <button disabled={busy} onClick={() => void onStep(draft, 'approve')} style={good}>Approve</button>
+              <button disabled={busy} onClick={() => void onStep(draft, 'approve', { draft_version: draft.version })} style={good}>Approve</button>
               <button disabled={busy} onClick={() => setEdit(editOf(draft))} style={button}>Edit</button>
               <button disabled={busy} onClick={() => setReason('')} style={danger}>Turn down</button>
               <span style={muted}>{draft.after}</span>

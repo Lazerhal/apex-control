@@ -234,8 +234,17 @@ async def approve_approval(ref: SafeText, request: Request,
                            db: AsyncSession = Depends(get_db),
                            user: dict = Depends(get_current_user_or_bot)):
     actor, channel = owner(request, user)
-    note = data.note if data else None
-    return await _decide(db, ref, lambda req: approvals.approve(db, req, actor, channel, note))
+    data = data or ApprovalDecision()
+
+    async def step(req: ApprovalRequest) -> str | None:
+        # A page that is a little old still shows a draft's words from before they were changed
+        if data.draft_version is not None and req.status == "pending":
+            draft = drafts.of(req)
+            if draft is not None and draft.version != data.draft_version:
+                raise approvals.Refused(409, f"{rules.key(req.number)} has other words by now. Read them "
+                                             "before you approve it")
+        return await approvals.approve(db, req, actor, channel, data.note)
+    return await _decide(db, ref, step)
 
 
 @router.post("/{ref}/confirm", response_model=ApprovalResponse)
