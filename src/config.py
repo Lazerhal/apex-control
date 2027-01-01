@@ -302,6 +302,20 @@ class Settings(BaseSettings):
     # Ventures' promotion suggestions (src/ventures/promotion.py): the local model drafts how a live
     # project could be promoted, one a week each at most, for Hunter's OK. Nothing is sent. false: none
     ventures_promotion: bool = True
+    # Ventures' newsletters (src/ventures/newsletter.py): issues drafted from what a project published,
+    # and once Hunter approves one, a draft campaign in Listmonk, never a sent one. Off until the API
+    # user's name and token and a list are set. That user may only see and prepare campaigns: a key that
+    # could start one is refused (src/ventures/listmonk.py). The URL is infra/listmonk's admin port on
+    # this PC; the page is where Hunter opens it
+    listmonk_url: str = "http://127.0.0.1:8151"
+    listmonk_page: str = "https://lists-admin.lazerhal.dev"
+    listmonk_api_user: str = ""
+    listmonk_api_token: str = ""
+    # Each project's list, as KEY=number of the list in Listmonk ("GGD=3")
+    newsletter_lists: str = ""
+    # Where to read what a project published, as KEY=address of its feed or sitemap. Without one it is
+    # sitemap.xml under the project's Live URL
+    newsletter_pages: str = ""
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True
@@ -655,6 +669,62 @@ class Settings(BaseSettings):
                 raise ValueError(f"PLAUSIBLE_SITES has {site} twice")
             seen.add(site.lower())
         return value
+
+    @field_validator("listmonk_url")
+    @classmethod
+    def listmonk_is_on_this_pc(cls, value: str) -> str:
+        """APEX's key for Listmonk never leaves this PC: only its own port is an address for it."""
+        value = value.strip().rstrip("/")
+        if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):[0-9]{2,5}", value):
+            raise ValueError("LISTMONK_URL must be Listmonk's admin port on this PC, e.g. "
+                             "http://127.0.0.1:8151")
+        return value
+
+    @field_validator("listmonk_page")
+    @classmethod
+    def listmonk_page_is_an_address(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{2,5})?", value):
+            raise ValueError("LISTMONK_PAGE must be the address you open Listmonk at, with no path, e.g. "
+                             "https://lists-admin.example.com")
+        return value
+
+    @field_validator("listmonk_api_user", "listmonk_api_token")
+    @classmethod
+    def listmonk_key_is_one_word(cls, value: str, info) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_.\-]{3,200}", value):
+            raise ValueError(f"{info.field_name.upper()} must be one word, as Listmonk gives it")
+        return value
+
+    @field_validator("newsletter_lists")
+    @classmethod
+    def newsletter_lists_are_numbers(cls, value: str) -> str:
+        keys, lists = set(), set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            key, _, number = (part.strip() for part in pair.partition("="))
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) or not re.fullmatch(r"[1-9][0-9]{0,8}", number):
+                raise ValueError("NEWSLETTER_LISTS must be KEY=number pairs, comma separated, e.g. GGD=3")
+            if key in keys or number in lists:  # one list for two projects would get both's issues
+                raise ValueError(f"NEWSLETTER_LISTS has {key if key in keys else number} twice")
+            keys.add(key)
+            lists.add(number)
+        return value.strip()
+
+    @field_validator("newsletter_pages")
+    @classmethod
+    def newsletter_pages_are_addresses(cls, value: str) -> str:
+        keys = set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            key, _, url = (part.strip() for part in pair.partition("="))
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{2,5})?(?:/[^\s<>\"\\]*)?", url):
+                raise ValueError("NEWSLETTER_PAGES must be KEY=address pairs, comma separated, e.g. "
+                                 "GGD=https://example.com/feed.xml")
+            if key in keys:
+                raise ValueError(f"NEWSLETTER_PAGES has {key} twice")
+            keys.add(key)
+        return value.strip()
 
     @field_validator("posthog_projects")
     @classmethod

@@ -51,6 +51,11 @@ test('a draft has a name, with its project when it has one', () => {
   assert.equal(lib.draftName(draft({ project_key: null })), 'CMO: Social post');
 });
 
+test('he sends a newsletter and posts the rest', () => {
+  assert.equal(lib.postedLabel(draft({ kind: 'newsletter' })), 'I’ve sent it');
+  assert.equal(lib.postedLabel(draft()), 'I’ve posted it');
+});
+
 test('the words and the subject are copied apart', () => {
   const email = draft({ subject: 'Hello', text: 'Hi,\n\nHave a look' });
   assert.equal(lib.copyValue(email, 'subject'), 'Hello');

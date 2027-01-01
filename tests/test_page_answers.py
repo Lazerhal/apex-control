@@ -99,6 +99,7 @@ async def made_up(client, db) -> dict[str, str]:
             source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
             title="A made-up error on the checkout page", rationale="It happened 12 times.",
             signals=["12 events in 24 hours"], suggested_action="Look at the made-up stack trace.")])
+    from src import approvals
     from src.ventures import drafts
     async with AsyncSessionLocal() as session:
         for kind, subject, said in (
@@ -108,6 +109,16 @@ async def made_up(client, db) -> dict[str, str]:
                 role="cmo", kind=kind, where="A made-up place", subject=subject, text=said,
                 why="It is live.", sources=[drafts.Source(label="Its own description", text="Sells made-up things")]),
                 await session.get(Project, uuid.UUID(first["id"])))
+        # One he approved that is in Listmonk as a draft
+        issue = await drafts.file(session, drafts.Draft(
+            role="cmo", kind="newsletter", where="Listmonk, for the list “Example Shop news”", subject="Two new made-up things",
+            text="Two things are new.\n\n## [A made-up lamp](https://shop.example.com/lamp)\n\nIt lights a made-up room.",
+            sources=[drafts.Source(label="Published Jan 1", text="A made-up lamp", url="https://shop.example.com/lamp")]),
+            await session.get(Project, uuid.UUID(first["id"])))
+        await approvals.approve(session, issue, "made-up", "dashboard")
+        drafts.hand(issue, drafts.Handed(words="In Listmonk, as a draft campaign",
+                                         url="https://lists.example.com/admin/campaigns/1"))
+        await session.commit()
     from src.daily_findings import run
     await run(NoModel(), None)  # Oracle's list of the day
     for minutes in range(0, 180, 10):

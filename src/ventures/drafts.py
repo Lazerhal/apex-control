@@ -59,11 +59,19 @@ class Draft(BaseModel):
     details: dict = {}
 
 
+class Handed(BaseModel):
+    """Where APEX put an approved draft. It is still Hunter's to send from there."""
+    words: str | None = None      # "In Listmonk, as a draft campaign". None: it isn't there yet
+    url: str | None = None        # where he finds it, made by code
+    problem: str | None = None    # why it isn't there. It is tried again
+
+
 class Stored(Draft):
     version: int = 1              # goes up with each change of Hunter's
     # The words as they were filed, once he changed them
     filed_text: str | None = None
     filed_subject: str | None = None
+    handed: Handed | None = None  # of a kind that APEX puts somewhere once it is approved
 
 
 class DraftRefused(Exception):
@@ -111,7 +119,7 @@ def describe(draft: Draft) -> str:
         lines.append(f"Why: {draft.why}")
     if draft.sources:
         lines.append("From: " + "; ".join(s.label for s in draft.sources))
-    return "\n".join([*lines, BY_ID[draft.role].after])
+    return "\n".join([*lines, BY_ID[draft.role].what_follows(draft.kind)])
 
 
 # ── Filing and changing ───────────────────────────────────────────
@@ -161,6 +169,13 @@ async def change(db: AsyncSession, req: ApprovalRequest, project_key: str | None
     await db.refresh(req)
     await approvals.approval_event("approval.draft_changed", req, actor, version=new.version)
     return new
+
+
+def hand(req: ApprovalRequest, handed: Handed) -> None:
+    """Notes where an approved draft is now. req must be locked; the caller commits. The request keeps
+    no outcome: that it went out is Hunter's to say."""
+    draft = of(req).model_copy(update={"handed": handed})
+    req.proposed_action = {**req.proposed_action, "draft": draft.model_dump(mode="json")}
 
 
 # ── Listing ───────────────────────────────────────────────────────

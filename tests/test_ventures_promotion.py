@@ -60,7 +60,7 @@ def material(way=0, **changes) -> promotion.Material:
 # ── The ways ──────────────────────────────────────────────────────
 
 def test_every_way_is_a_kind_of_the_cmo():
-    assert {way.kind for way in promotion.WAYS} == set(CMO.kinds)
+    assert {way.kind for way in promotion.WAYS} == set(CMO.kinds) - {"newsletter"}  # newsletter.py's own
     assert all(way.limit <= drafts.MAX_TEXT for way in promotion.WAYS)
 
 
@@ -293,7 +293,8 @@ async def test_the_job_says_how_it_went_on_the_page(client, db, monkeypatch):
     key = (await drafted(client))[0]["key"]
 
     async def lines():
-        return [line["text"] for line in role_of(await page(client), "cmo")["lines"]]
+        # Without newsletter.py's own, which are off here
+        return [line["text"] for line in role_of(await page(client), "cmo")["lines"]][:-1]
     assert await lines() == [f"GGD: {key} drafted at the last look.", "DCL: nothing new, it has no live address."]
     await client.post(f"/api/approvals/{key}/reject")
     await week_later(db)

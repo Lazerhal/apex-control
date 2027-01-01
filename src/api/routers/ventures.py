@@ -29,9 +29,9 @@ def _draft(req: ApprovalRequest, project_key: str | None, draft: drafts.Stored) 
     return VentureDraft(
         id=req.id, key=rules.key(req.number), state=drafts.state(req), status=req.status, level=req.level,
         role=role.id, role_name=role.name, kind_name=drafts.kind_name(draft), project_key=project_key,
-        after=role.after, created_at=req.created_at, expires_at=req.expires_at,
+        after=role.what_follows(draft.kind), created_at=req.created_at, expires_at=req.expires_at,
         responded_at=req.responded_at, response_note=req.response_note,
-        **draft.model_dump(include={"kind", "where", "subject", "text", "why", "sources", "version",
+        **draft.model_dump(include={"kind", "where", "subject", "text", "why", "sources", "version", "handed",
                                     "filed_text", "filed_subject"}))
 
 

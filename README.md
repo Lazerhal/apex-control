@@ -892,14 +892,14 @@ suggestion.
 The business side of APEX (`src/ventures/`, the Ventures page, `/ventures` in Telegram): roles that say
 what they see and prepare drafts for people outside, such as a post or an email. **Nothing here sends or
 posts anything.** A draft waits for your yes, and one you approve is marked approved and ready for you to
-copy.
+copy. An approved newsletter also goes into Listmonk, as a draft campaign that only you can start.
 
 | Role | Behind it | What it shows | What it drafts |
 | --- | --- | --- | --- |
 | CEO | Oracle | what waits on Oracle's list of the day, and the last weekly review | |
 | CFO | Ledger | costs a month, income of the last 30 days, what renews within 14 days | |
 | COO | Sentinel and Forge | failing checks, machine alerts, jobs that went wrong, Forge requests that failed or wait for your review | |
-| CMO | the local model, Scout | how the last look for promotion went | how a live project could be promoted |
+| CMO | the local model, Scout | how the last looks for promotion and newsletters went | how a live project could be promoted, and newsletter issues |
 
 Each role also shows the approval requests that belong with it (`oracle` and `idea` with the CEO, `ledger`
 and `money` with the CFO, and so on). They are decided on the Approvals page as always.
@@ -939,6 +939,65 @@ link is the project's own. It is asked once more when that fails, and then there
 stop the usual slips, not every wrong word (a made-up name that opens a sentence gets through), so read a draft before you approve it. Where it says "a forum
 or group", finding one that allows such posts is yours.
 
+Social posts stay yours to paste, for example into Metricool: its API needs the paid Advanced plan. Postiz,
+the open-source scheduler, isn't here either. Its license (AGPL-3.0) is no obstacle, but it runs six
+containers (two Postgres, Redis, Temporal and Elasticsearch beside itself) that take over 2 GB of memory
+while idle, and it needs a developer app of your own at each network before it can post there.
+
+### Newsletters
+
+For a live project with a list in Listmonk, the `ventures-newsletter` job (`src/ventures/newsletter.py`)
+looks every morning at 9:30 at what its site published and what was merged lately, and has the local model
+draft an issue. Each project gets one a week at most, none while its last one waits, and none when there is
+nothing new. It is off until you set it up (below).
+
+- **What is in it:** an opening, then up to seven pages of the last 14 days, each with the title and address
+  it has on the site and a line about it, then what changed on the site if a reader would notice. Pages and
+  changes of an issue you approved aren't told again.
+- **Where the pages come from:** `sitemap.xml` under the project's Live URL, or the feed (RSS, Atom) or sitemap
+  in `NEWSLETTER_PAGES`. A sitemap has to give dates (`lastmod`). When it gives every page the same new ones, only
+  pages that say themselves when they were published count.
+- **Who writes:** code puts in the titles and addresses. The `local` model on this PC writes the subject, the
+  opening and a line for each page, and each is checked like a promotion draft, against that page alone. A line
+  that fails gives way to the page's own description. Read an issue before you approve it all the same.
+- **Once you approve it,** the `ventures-handover` job puts it in Listmonk within five minutes, word for word, as a
+  draft campaign for that project's list, and Austin sends you the link. **Starting or scheduling it is yours,
+  in Listmonk.** When Listmonk can't take it, Austin says why once and APEX keeps trying; the words are on the
+  Ventures page to copy meanwhile. "I've sent it" takes it off the list.
+- **APEX can't send one.** Its key in Listmonk has no right to start a campaign (`campaigns:send`), and APEX refuses
+  to use a key that has it, or one that can read subscribers. It reads a list's name, never who is on it, so no
+  subscriber's address reaches a model, a log or an event. The key goes only to Listmonk's port on this PC.
+
+Set up, once:
+
+1. In <https://lists-admin.lazerhal.dev/admin>, **Users**, **User roles**, **New user role**: name `APEX drafts`, and
+   tick only `campaigns:get` and `campaigns:manage`. Save.
+2. **Users**, **List roles**, **New list role**: name `APEX lists`, add the project's list, leave **View** ticked and untick
+   **Manage**. Save.
+3. **Users**, **New user**: type **API**, username `apex`, user role `APEX drafts`, list role `APEX lists`. Save, and
+   copy the token into Bitwarden: Listmonk shows it once.
+4. **Lists**: open the project's list. Its number is the `ID` at the top.
+5. In `.env` of the live folder (see `.env.example`), then restart `apex-api`:
+
+   ```sh
+   LISTMONK_API_USER=apex
+   LISTMONK_API_TOKEN=the token from step 3
+   NEWSLETTER_LISTS=GGD=the number from step 4
+   ```
+
+6. Check the key, what the site gives, and what the model makes of it. None of these saves anything:
+
+   ```sh
+   .venv/bin/python -m src.ventures.listmonk
+   .venv/bin/python -m src.ventures.published GGD
+   .venv/bin/python -m src.ventures.newsletter GGD
+   ```
+
+   The last one with `--save` files it for your OK.
+
+Every campaign goes out with Listmonk's default sender and template. Before a second project's list is used,
+look at the sender of its first draft in Listmonk: it has to be that project's own address.
+
 ### Adding a role, or a kind of draft
 
 1. Write `src/ventures/<id>.py` with a `Role` (`src/ventures/base.py` says what each field is): `kinds` are the
@@ -953,7 +1012,9 @@ or group", finding one that allows such posts is yours.
 A part that is to act on an approved draft takes requests with `status = 'approved'`, a level other than L1 and
 no `outcome`, sends exactly `drafts.of(req).text`, and reports the outcome (`approvals.record_outcome`). A
 failure drops `outreach` to L1 for good, as it is one of the types that never move up. It also sets the
-role's `after`, the line that says what an approval does. Nothing does this yet.
+role's `after`, or `after_kind` for one kind: the line that says what an approval does. One that only puts the
+words somewhere for Hunter to send from there, like newsletters, notes that with `drafts.hand` instead and
+leaves the outcome to him. Then a failure is only tried again.
 
 ## Model router
 
@@ -1684,8 +1745,9 @@ texts. To see what the next run would add, without saving anything:
 sign-up forms with double opt-in, campaigns and unsubscribes. Its public side (sign-up and
 unsubscribe pages, tracking links) is <https://lists.lazerhal.dev>; its admin pages are only at
 <https://lists-admin.lazerhal.dev>, behind Cloudflare Access. Listmonk itself can't reach the
-internet, apart from the one mail server it sends through. APEX doesn't read or send through it
-yet. Setup, sending and upgrades are in its README; every campaign is Hunter's to send.
+internet, apart from the one mail server it sends through. APEX puts newsletters you approved there as
+draft campaigns (README: Newsletters) and can't send them. Setup, sending and upgrades are in its README;
+every campaign is Hunter's to send.
 
 ## Backups
 

@@ -204,7 +204,7 @@ async def waits(db: AsyncSession, project: Project) -> str | None:
     return f"{len(everywhere)} suggestions wait for you" if len(everywhere) >= MAX_WAITING else None
 
 
-def _day(at: datetime) -> date:
+def day_of(at: datetime) -> date:
     return at.astimezone(ZoneInfo(get_settings().apex_timezone)).date()
 
 
@@ -219,7 +219,7 @@ async def gather(db: AsyncSession, project: Project, now: datetime, asked: bool 
         return why
     filed = await _filed(db, project)
     # In whole days: the last one was filed some minutes after the look began
-    if filed and not asked and _day(now) - _day(filed[0][0].created_at) < EVERY:
+    if filed and not asked and day_of(now) - day_of(filed[0][0].created_at) < EVERY:
         return "it had one in the last 7 days"
     notes = [one_line(req.response_note, NOTE_CHARS) for req, _ in filed
              if req.status == "rejected" and (req.response_note or "").strip()][:NOTES]
@@ -232,6 +232,25 @@ async def gather(db: AsyncSession, project: Project, now: datetime, asked: bool 
 class Words(BaseModel):
     subject: str = ""
     text: str
+
+
+def unfounded(said: str, known: Known, key: str | None = None) -> list[str]:
+    """What the words say that the material doesn't. key: the project's, which means nothing outside."""
+    wrong = []
+    if claims := [c for c in dict.fromkeys(CLAIMS.findall(said)) if not known.has(c)]:
+        wrong.append(f"the material doesn't say this: {', '.join(claims)}")
+    names = unknown_names(said, known)
+    names += [word for word in NUMBER_WORDS.findall(said) if not known.has(word)]
+    for sentence in SENTENCES.split(said.replace("’", "'")):
+        # Its first word has a capital either way, so a made-up name there isn't caught
+        _, _, rest = sentence.strip(" \"“'-*").partition(" ")
+        names += [name for word in NAME.findall(rest)
+                  if (name := word.removesuffix("'s")) not in NOT_NAMES and not known.has(name)]
+    if key and re.search(rf"\b{re.escape(key)}\b", said) and not known.has(key):
+        names.append(key)
+    if names := list(dict.fromkeys(names)):
+        wrong.append(f"not in the material: {', '.join(names[:6])}")
+    return wrong
 
 
 def problems_in(words: Words, material: Material) -> list[str]:
@@ -254,21 +273,7 @@ def problems_in(words: Words, material: Material) -> list[str]:
         wrong.append("something in it looks like a key or password")
     if "[" in said:
         wrong.append("leave nothing to fill in")
-    if claims := [c for c in dict.fromkeys(CLAIMS.findall(said)) if not known.has(c)]:
-        wrong.append(f"the material doesn't say this: {', '.join(claims)}")
-    names = unknown_names(said, known)
-    names += [word for word in NUMBER_WORDS.findall(said) if not known.has(word)]
-    for sentence in SENTENCES.split(said.replace("’", "'")):
-        # Its first word has a capital either way, so a made-up name there isn't caught
-        _, _, rest = sentence.strip(" \"“'-*").partition(" ")
-        names += [name for word in NAME.findall(rest)
-                  if (name := word.removesuffix("'s")) not in NOT_NAMES and not known.has(name)]
-    key = material.project.key
-    if key and re.search(rf"\b{re.escape(key)}\b", said) and not known.has(key):
-        names.append(key)
-    if names := list(dict.fromkeys(names)):
-        wrong.append(f"not in the material: {', '.join(names[:6])}")
-    return wrong
+    return wrong + unfounded(said, known, material.project.key)
 
 
 def read(answer: str) -> Words | None:

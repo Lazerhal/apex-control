@@ -34,6 +34,11 @@ class Role:
     view: Callable[[AsyncSession], Awaitable[list[Line]]] | None = None
     # What happens once Hunter approves one of its drafts, in words he reads before he does
     after: str = READY_TO_COPY
+    # The same for a kind of draft that has another end
+    after_kind: Mapping[str, str] = field(default_factory=dict)
+
+    def what_follows(self, kind: str) -> str:
+        return self.after_kind.get(kind, self.after)
 
     def takes(self, kind: str) -> bool:
         """Whether a request of this type is shown under the role."""

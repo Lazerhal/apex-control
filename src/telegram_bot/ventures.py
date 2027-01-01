@@ -60,6 +60,9 @@ def one(draft: dict) -> tuple[str, str]:
     if draft["why"]:
         lines.append(f"Why: {draft['why']}")
     lines += [f"From {s['label']}" + (f": {s['text']}" if s["text"] else "") for s in draft["sources"]]
+    if handed := draft["handed"]:
+        lines.append(" ".join(filter(None, [handed["words"] and f"{handed['words']}:", handed["url"],
+                                            handed["problem"]])))
     if draft["version"] > 1:
         lines.append("You changed its words.")
     if draft["subject"]:
