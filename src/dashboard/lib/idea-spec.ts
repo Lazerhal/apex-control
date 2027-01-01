@@ -67,7 +67,7 @@ export function filedNote(filed: SpecFiled): string {
     : `${filed.key} is filed. Approve it on the Approvals page and the local model starts.`;
 }
 
-// Who wrote a version and what for, e.g. "version 2, the local model: make it smaller"
+// Who wrote a version and what for, e.g. Version 2, by the local model, after “make it smaller”
 export function versionLine(version: SpecVersion): string {
   const by = version.by === 'hunter' ? 'in your words' : 'by the local model';
   return `Version ${version.number}, ${by}${version.comment ? `, after “${version.comment}”` : ''}`;
@@ -83,6 +83,7 @@ export function specFormError(text: string): string | null {
 
 // The message for a change that failed, from the API's status code (null: it never got an answer)
 export function specError(status: number | null, detail: string | null = null): string {
+  if (status === null) return 'No answer came back, so it may have worked. Refresh to see before you try again.';
   if (status === 403) return 'Only you can change or approve a spec, and this login isn’t the owner’s.';
   if (status === 409 && detail) return detail;
   if (status === 404) return 'It is gone. Refresh the page.';

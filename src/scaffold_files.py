@@ -161,17 +161,15 @@ def _without_code(lines: list[str]) -> tuple[list[str], list[str]]:
     none: only its edge goes."""
     kept, code, at = [], [], 0
     while at < len(lines):
-        if not (edge := re.match(r"(\s*)(`{3,}(?!.*`)|~{3,})", lines[at])):
-            kept.append(lines[at])
-            at += 1
-            continue
-        end = next((n for n in range(at + 1, len(lines))
-                    if re.fullmatch(rf"\s*{edge[2][0]}{{{len(edge[2])},}}\s*", lines[n])), None)
-        if not edge[1] or end is None:
-            kept.append("")
-        if end is not None:
+        line, end = lines[at], at
+        if not (opened := idea_spec._FENCE.match(line)):
+            kept.append(line)
+        else:
+            end = max(idea_spec._block_end(lines, at, opened["fence"]), at)
             code += [*lines[at + 1:end], ""]
-        at = (at if end is None else end) + 1
+            if end == at or not line[0].isspace():
+                kept.append("")
+        at = end + 1
     return kept, code
 
 

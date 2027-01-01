@@ -61,6 +61,8 @@ class SpecRefused(Exception):
 
 def _heading(line: str) -> str | None:
     """The section a line is the heading of, if it is one of SECTIONS."""
+    if re.match(r" {4}| {0,3}\t", line):
+        return None  # an indented code block
     line = line.strip()
     name = line.lstrip("#")
     if name == line or not name[:1].isspace():
@@ -69,17 +71,64 @@ def _heading(line: str) -> str | None:
     return _BY_NAME.get(name.casefold())
 
 
+_LIST = r"(?:[-*+]|\d+[.)])"
+# A code block's first line, also on a list line. After backticks no more of them: ```make``` on one
+# line is no block
+_FENCE = re.compile(rf"\s*(?:{_LIST}\s+)*(?P<fence>`{{3,}}(?=[^`]*$)|~{{3,}})(?P<info>.*)$")
+
+
+def _closes(line: str, fence: str) -> bool:
+    line = line.strip()
+    return len(line) >= len(fence) and not line.strip(fence[0])
+
+
+def _block_end(lines: list[str], first: int, fence: str) -> int:
+    """The last line of the code block that opens on line `first`, or -1 when it is never closed: then
+    it is no block, or it would swallow the rest of the spec."""
+    for n in range(first + 1, len(lines)):
+        if _closes(lines[n], fence):
+            return n
+        if (again := _FENCE.match(lines[n])) and again["info"].strip() and again["fence"].startswith(fence):
+            return -1  # the next block begins already
+    return -1
+
+
 def sections(text: str) -> dict[str, str]:
     """What stands under each of SECTIONS that the text has. Any other heading is part of the
-    section it stands in."""
+    section it stands in, and so is one in an example (a code block)."""
     found: dict[str, list[str]] = {}
-    here = None
-    for line in text.splitlines():
-        if (name := _heading(line)) is not None:
-            here = found.setdefault(name, [])
-        elif here is not None:
+    here, lines, block_ends = None, text.splitlines(), -1
+    for n, line in enumerate(lines):
+        if n > block_ends:
+            if opened := _FENCE.match(line):
+                block_ends = _block_end(lines, n, opened["fence"])
+            elif (name := _heading(line)) is not None:
+                here = found.setdefault(name, [])
+                continue
+        if here is not None:
             here.append(line)
-    return {name: "\n".join(lines).strip() for name, lines in found.items()}
+    return {name: "\n".join(kept).strip() for name, kept in found.items()}
+
+
+def unwrapped(text: str) -> str:
+    """The spec on its own when a model put all of it in a code block, with or without a sentence
+    around it. A code block within a spec is left alone."""
+    lines = text.strip().splitlines()
+    if len(lines) > 2 and (lines[0].strip(), lines[-1].strip()) == ("<<<", ">>>"):
+        return "\n".join(lines[1:-1]).strip()  # the marks that prompt() puts around a spec
+    for first, line in enumerate(lines):
+        if _heading(line) is not None:
+            break  # the spec has begun, and not in a block
+        opened = _FENCE.match(line)
+        if opened is None or opened["info"].strip().casefold() not in ("", "md", "markdown"):
+            continue
+        # The last one that closes it: the spec may hold code blocks of its own
+        last = next((m for m in range(len(lines) - 1, first, -1) if _closes(lines[m], opened["fence"])), None)
+        if last is None or any(_heading(after) is not None for after in lines[last + 1:]):
+            break
+        inside = "\n".join(lines[first + 1:last]).strip()
+        return inside if looks_like_spec(inside) else text
+    return text
 
 
 def looks_like_spec(text: str) -> bool:
@@ -92,7 +141,7 @@ def _says_something(body: str) -> bool:
         line = line.strip()
         if re.match(r"#+\s", line):
             continue
-        line = re.sub(r"^(?:[-*+]|\d+[.)])\s", "", line)
+        line = re.sub(rf"^(?:{_LIST}(?:\s+|$))+", "", line)
         if " ".join(re.findall(r"[^\W_]+", line.casefold())) not in _FILLER:
             return True
     return False

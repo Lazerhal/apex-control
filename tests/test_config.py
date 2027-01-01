@@ -103,6 +103,18 @@ def test_owner_bot_key_must_not_reuse_another_key(tmp_path, other):
     assert env["APEX_OWNER_BOT_KEY"] not in run.stdout + run.stderr
 
 
+def test_the_paid_models_key_is_its_own_and_fit_for_a_header():
+    from src.config import Settings
+    key = "sk-" + "c" * 40
+    assert Settings(litellm_claude_key=f" {key} ").litellm_claude_key == key
+    assert Settings(litellm_claude_key="").litellm_claude_key == ""
+    with pytest.raises(ValueError, match="LITELLM_CLAUDE_KEY must be a new key of its own"):
+        Settings(litellm_claude_key=key, litellm_apex_key=key)
+    for bad in (" " * 40, "sk-short", key + "\n" + key):
+        with pytest.raises(ValueError, match="LITELLM_CLAUDE_KEY must"):
+            Settings(litellm_claude_key=bad)
+
+
 @pytest.mark.parametrize("variable", ["APEX_INTERNAL_KEY", "APEX_OWNER_BOT_KEY"])
 def test_a_key_with_a_control_character_stops_startup(tmp_path, variable):
     key = "k" * 20 + "\x01" + "k" * 20

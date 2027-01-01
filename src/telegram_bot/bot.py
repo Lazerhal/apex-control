@@ -56,6 +56,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Plain words work too (\"what's on my calendar\", \"add a task to APX: ...\"), and so do "
         "voice memos, turned into words on your PC. I run what only reads; anything that changes "
         "something I show you first, and do it when you type yes.\n\n"
+        "Send me a screenshot or a photo and I say what it shows, read on your PC. Write a question "
+        "under it, or \"receipt\" to have its figures read and checked.\n\n"
         "Commands:\n"
         "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
@@ -63,16 +65,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/project <KEY> — one project and its unfinished tasks\n"
         "/task <KEY> <title> — add a task (without a title: the unfinished tasks)\n"
         "/note <KEY> <text> — add a note (without a text: the last notes)\n"
+        "/decide <KEY> <what> because <why> — log a decision (without a text: the ones that stand)\n"
         "/summary <KEY> — last handoff, documents score and open tasks\n"
         "/missing <KEY> — what the project's documents still lack\n"
         "/idea <title> | <description> — log an idea\n"
         "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
         "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
+        "/weekly review — the last weekly review Oracle wrote\n"
         "/weekly [days] — what happened in the last 7 days\n"
         "/friction [KEY] — what keeps getting in the way; /friction <KEY> <text> logs something\n"
         "/costs — costs and income, last 30 days\n"
+        "/bought <KEY> <amount> <shop> — book something bought once (without an amount: the last ones)\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
+        "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only); /forge grok shows how it goes\n"
         "/forge status — the last 5 change requests\n"
         "/forge cancel <KEY-n> — cancel a queued or building request\n"
         "/forge hide <KEY-n> — take a finished request out of the lists (/forge unhide brings it back)\n"
@@ -349,6 +355,16 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (KeyError, TypeError, ValueError):
             logger.exception("Could not read the Claude Code tokens")
             reply += "\n\nClaude Code tokens: could not read the APEX API's answer."
+        try:
+            bought = await api_json("GET", f"/api/ledger/purchases?days={COSTS_DAYS}",
+                                    "read what was bought")
+            if bought["count"]:
+                reply += "\n\n" + bought_total(bought)
+        except ApiProblem as e:
+            reply += f"\n\nBought once: {e}"
+        except (KeyError, TypeError, ValueError):
+            logger.exception("Could not read the purchases")
+            reply += "\n\nBought once: could not read the APEX API's answer."
     # Many projects can make it longer than one Telegram message
     for piece in split_message(reply):
         await update.effective_message.reply_text(piece)
@@ -386,11 +402,15 @@ FORGE_USAGE = (
     "/forge <KEY> <request> — queue a change request, e.g. /forge APX Add a health check\n"
     "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude: docs, tests and "
     "small fixes on public repos\n"
+    "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only)\n"
+    "/forge grok — how the Grok trial is going\n"
     "/forge status — the last 5 change requests\n"
     "/forge cancel <KEY-n> — cancel a queued or building request, e.g. /forge cancel APX-12\n"
     "/forge hide <KEY-n> — take a finished request out of the lists and counts; nothing is "
     "deleted, and /forge unhide <KEY-n> brings it back"
 )
+# /forge lite and /forge grok: the model that builds, and its name in the reply
+FORGE_LANES = {"lite": ("nemotron", "Forge Lite"), "grok": ("grok", "Grok")}
 CR_KEY_PATTERN = PROJECT_KEY_PATTERN.strip("^$") + r"-\d{1,9}"  # APX-12
 # Status changes Hunter hears about, and how often the bot looks for them
 FORGE_NOTIFY = frozenset({"building", "review", "failed"})
@@ -428,8 +448,11 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await forge_cancel(update, parts[2].strip() if len(parts) == 3 else "")
     if len(parts) >= 2 and parts[1].lower() in ("hide", "unhide"):
         return await forge_hide(update, parts[1].lower(), parts[2].strip() if len(parts) == 3 else "")
-    lite = len(parts) >= 2 and parts[1].lower() == "lite"
-    if lite:
+    if len(parts) == 2 and parts[1].lower() == "grok":
+        return await forge_grok_trial(update)
+    # lite and grok name who builds it instead of Claude
+    lane = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in FORGE_LANES else None
+    if lane:
         parts = [parts[0], *(parts[2].split(maxsplit=1) if len(parts) == 3 else [])]
     if len(parts) < 3 or not parts[2].strip():
         await message.reply_text(FORGE_USAGE)
@@ -442,13 +465,13 @@ async def cmd_forge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with httpx.AsyncClient() as client:
             res = await client.post(f"{API_URL}/api/change-requests", headers=_api_headers(),
                                     json={"project": key, "text": request,
-                                          **({"model": "nemotron"} if lite else {})}, timeout=10)
+                                          **({"model": FORGE_LANES[lane][0]} if lane else {})}, timeout=10)
     except Exception as e:
         logger.error("Forge request error: %s", type(e).__name__)
         await message.reply_text("Could not reach the APEX API.")
         return
     if res.status_code == 201:
-        await message.reply_text(f"{res.json()['key']} queued" + (" for Forge Lite" if lite else ""))
+        await message.reply_text(f"{res.json()['key']} queued" + (f" for {FORGE_LANES[lane][1]}" if lane else ""))
     elif res.status_code == 404:
         await message.reply_text(f"Unknown project key {key}.\n\n{FORGE_USAGE}")
     else:
@@ -505,6 +528,47 @@ async def forge_cancel(update: Update, argument: str):
         await message.reply_text(f"Could not cancel {key}: {_detail(res)}".strip())
     else:
         await message.reply_text(f"Could not cancel {key} ({res.status_code}): {_detail(res)}".strip())
+
+
+def grok_trial_text(trial: dict) -> str:
+    if not trial["jobs"]:
+        return "No Grok jobs yet. Queue one with /forge grok APX <request>."
+    by_itself = trial["merged"] - trial["merged_with_help"] - trial["merged_unknown"]
+    lines = [f"Grok trial: {trial['finished']} of {trial['jobs']} jobs finished",
+             f"Merged as Grok wrote it: {by_itself}",
+             f"Merged after a fix or a second try: {trial['merged_with_help']}",
+             f"Failed: {trial['failed']}, closed unmerged: {trial['closed']}"]
+    if trial["merged_unknown"]:
+        lines.append(f"Merged, could not check who fixed what: {trial['merged_unknown']}")
+    lines.append(f"Waiting: {trial['waiting']}, in review: {trial['in_review']}")
+    if trial["not_started"]:
+        lines.append(f"Failed before Grok started, not counted: {trial['not_started']}")
+    if trial["cut_off"]:
+        lines.append(f"Cut off by a restart of the worker, not counted: {trial['cut_off']}")
+    if trial["judged"]:
+        lines.append(f"Rescued: {trial['rescued']} of {trial['judged']} (the trial stops above about 3 in 10)")
+    used = trial["allowance_used"]
+    lines.append(f"Allowance used: {'Grok did not say' if used is None else f'about {used:g}% of a period'}, "
+                 f"{trial['input_tokens'] + trial['output_tokens']:,} tokens in {trial['runs']} runs")
+    if trial["over_limit"]:
+        lines.append("\nMore than 3 in 10 needed rescuing. The plan is to stop here and move it to after v1, if you agree.")
+    return "\n".join(lines)
+
+
+async def forge_grok_trial(update: Update):
+    """/forge grok: how the trial of the Grok lane is going."""
+    import httpx
+    message = update.effective_message
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.get(f"{API_URL}/api/change-requests/grok-trial", headers=_api_headers(),
+                                   timeout=10)
+        text = (grok_trial_text(res.json()) if res.status_code == 200
+                else f"Could not fetch the Grok trial ({res.status_code}).")
+    except Exception as e:
+        logger.error("Forge Grok trial error: %s", type(e).__name__)
+        text = "Could not reach the APEX API."
+    await message.reply_text(text)
 
 
 async def forge_hide(update: Update, word: str, argument: str):
@@ -1721,6 +1785,100 @@ async def cmd_task(project: dict, text: str) -> str:
     return f"{task['apex_task_id']} added to {project['name']}: {one_line(task['title'])}"
 
 
+# ── /decide: the decision journal ─────────────────────────────────
+
+DECIDE_USAGE = ("Usage:\n/decide <KEY> <what> because <why> — log a decision, e.g. /decide APX Backups go to "
+                "Google Drive because it is free up to 15 GB\n"
+                "/decide <KEY> <what> because <why> | <what would reopen it> — the same, and when to "
+                "look at it again\n"
+                "/decide <KEY> <what> | <why> | <what would reopen it> — in parts. The last one may be "
+                "left out, but not when the word because is in the first\n"
+                "/decide <KEY> instead of D-12: <what> because <why> — it takes D-12's place\n"
+                "/decide <KEY> — the decisions that stand\n"
+                "/decide <KEY> D-12 — one, with its reasons\n"
+                "/decide <KEY> ? <words> — find some, replaced ones too")
+DECIDE_WHY = ("Not logged: say why too, so it isn't opened again later. For example:\n"
+              "/decide {key} {what} because ...")
+DECISIONS_SHOWN = 10
+DECISION_REF = re.compile(r"D-?\d{1,7}", re.IGNORECASE)
+INSTEAD_OF = re.compile(r"(?:instead\s+of|replac(?:e|es|ing))\s+(D-?\d{1,7})(?:\s+with\s+|\s*[:,]\s*|\s+)(.+)",
+                        re.IGNORECASE | re.DOTALL)
+BECAUSE = re.compile(r"[\s,;]+because\s+", re.IGNORECASE)
+
+
+def decision_day(decision: dict) -> str:
+    day = date.fromisoformat(decision["date"])
+    return f"{day.strftime('%b')} {day.day}, {day.year}"
+
+
+def decision_text(decision: dict) -> str:
+    """One decision with all there is to it."""
+    made = f" by {decision['made_by']}" if decision["made_by"] else ""
+    lines = [f"{decision['ref'] or 'D-?'} on {decision['project']['name']}, {decision_day(decision)}{made}"]
+    if decision["replaced_by"]:
+        lines.append(f"No longer stands: {decision['replaced_by']} took its place.")
+    if decision["replaces"]:
+        lines.append(f"Took the place of {', '.join(decision['replaces'])}.")
+    lines += ["", decision["decision_made"], "", f"Why: {decision['rationale']}"]
+    lines += [f"{label}: {text}" for label, text in (
+        ("What it was about", decision["context"]),
+        ("Also considered", "; ".join(decision["options_considered"])),
+        ("Reopen if", decision["revisit_trigger"])) if text]
+    return "\n".join(lines)
+
+
+def decision_list(found: dict, title: str) -> list[str]:
+    shown = found["decisions"]
+    lines = [f"{title} ({found['total']}):"]
+    for decision in shown:
+        gone = f" (replaced by {decision['replaced_by']})" if decision["replaced_by"] else ""
+        lines.append(f"{decision['ref'] or 'D-?'} {one_line(decision['title'], 120)}{gone}")
+    if found["total"] > len(shown):
+        lines.append(f"… and {found['total'] - len(shown)} more, on the Decisions page")
+    return lines
+
+
+@project_command(DECIDE_USAGE, adds=True)
+async def cmd_decide(project: dict, text: str) -> str:
+    chosen = {"project_id": project["id"]}
+    if not text or text.startswith("?"):
+        words = text.removeprefix("?").strip()
+        found = await api_json(
+            "GET", "/api/decisions", "fetch the decisions",
+            params={**chosen, "limit": DECISIONS_SHOWN, **({"q": words} if words else {"standing": True})})
+        if not found["decisions"]:
+            return (f"No decision on {project['name']} has all of those words." if words
+                    else f"No decisions are logged for {project['name']} yet.\n\n{DECIDE_USAGE}")
+        title = "Decisions with those words" if words else "Decisions that stand"
+        return "\n".join([project["name"], *decision_list(found, title), "",
+                          f"/decide {project['key']} {found['decisions'][0]['ref'] or 'D-n'} says why."])
+    if DECISION_REF.fullmatch(text):
+        return decision_text(await api_json("GET", f"/api/decisions/{text}", "find the decision",
+                                            params=chosen))
+    old = None
+    if instead := INSTEAD_OF.fullmatch(text):
+        old, text = instead[1], instead[2]
+    parts = text.split("|", 2)
+    if len(parts) < 3:  # what because why, or what because why | what would reopen it
+        parts = [*BECAUSE.split(parts[0], maxsplit=1), *parts[1:]]
+    what, why, reopen = [*(part.strip() for part in parts), "", ""][:3]
+    if not what:
+        return DECIDE_USAGE
+    if not why:
+        return DECIDE_WHY.format(key=project["key"], what=one_line(what, 200))
+    made = await api_json("POST", "/api/decisions", "log the decision", json={
+        **chosen, "decision_made": what, "rationale": why, "revisit_trigger": reopen or None,
+        "instead_of": old})
+    # With what it took for the reason, so that a wrong reading is seen at once
+    lines = [f"{made['ref']} logged for {project['name']}: {one_line(made['title'], 200)}",
+             f"Why: {one_line(made['rationale'], 200)}"]
+    if made["revisit_trigger"]:
+        lines.append(f"Reopen if: {one_line(made['revisit_trigger'], 200)}")
+    if made["replaces"]:
+        lines.append(f"It takes the place of {', '.join(made['replaces'])}.")
+    return "\n".join(lines)
+
+
 # ── /missing and /summary ─────────────────────────────────────────
 
 MISSING_USAGE = ("Usage:\n/missing <KEY> — what a project's documents still lack, and their score, "
@@ -1794,6 +1952,7 @@ async def cmd_summary(project: dict, text: str) -> str:
 # ── /recommend, /weekly and /build ────────────────────────────────
 
 RECOMMEND_USAGE = ("Usage:\n/recommend — the open findings of every live project, most severe first\n"
+                   "/recommend today — Oracle's list of the day, with the evidence\n"
                    "/recommend <KEY> — one project's open findings, e.g. /recommend GGD\n"
                    "/recommend <ref> <status> — mark a finding: reviewed, accepted, in-progress, "
                    "done, rejected or new, e.g. /recommend 3fa2c1 accepted")
@@ -1801,10 +1960,15 @@ FINDING_STATUSES = ("new", "reviewed", "accepted", "rejected", "in-progress", "d
 FINDINGS_SHOWN = 10
 FINDINGS_SEARCHED = 500  # the API's most in one answer
 NO_FINDINGS_YET = ("Findings come from Sentry errors, Plausible traffic and PostHog's app funnel "
-                   "each hour, once they are set up; Oracle's daily findings engine adds more in "
-                   "Stage 5.")
+                   "each hour, once they are set up, and from Oracle's look at everything else each "
+                   "morning (/recommend today).")
+NO_DAILY_LIST = ("Oracle hasn't made a daily list yet: it does every morning at 6:30 (unless "
+                 "DAILY_FINDINGS is false).")
 WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
-                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14")
+                "/weekly <days> — the same for 1 to 31 days, e.g. /weekly 14\n"
+                "/weekly review — the last review Oracle wrote (every Monday at 7:15)")
+NO_REVIEW_YET = ("Oracle hasn't written a weekly review yet. The first one comes on Monday at 7:15. "
+                 "/weekly counts the last 7 days.")
 WEEKLY_MAX_DAYS = 31
 BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
                "/build <ref> — draft a build spec for an idea (you approve it first), or show its "
@@ -1819,6 +1983,7 @@ BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
+SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
 REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=", re.IGNORECASE)
 
 
@@ -1874,6 +2039,11 @@ async def cmd_recommend(update: Update, context: ContextTypes.DEFAULT_TYPE):
             findings = await api_json("GET", "/api/findings", "fetch the findings",
                                       params={"limit": FINDINGS_SEARCHED})
             reply = "\n".join(finding_lines(findings, "Open findings"))
+        elif len(words) == 2 and words[1].lower() == "today":
+            daily = await api_json("GET", "/api/findings/daily", "fetch the daily findings")
+            reply = daily["message"] if daily else NO_DAILY_LIST
+            if daily and not daily["on"]:
+                reply = f"The daily look is off (DAILY_FINDINGS=false). This was the last list.\n\n{reply}"
         elif len(words) == 2:
             key = words[1].upper()
             if not re.fullmatch(PROJECT_KEY_PATTERN, key):
@@ -1961,14 +2131,18 @@ def weekly_reply(week: dict) -> str:
 async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     words = (message.text or "").split()
-    if len(words) > 2 or (len(words) == 2 and not (
+    written = len(words) == 2 and words[1].lower() == "review"
+    if len(words) > 2 or (len(words) == 2 and not written and not (
             re.fullmatch(r"[0-9]{1,2}", words[1]) and 1 <= int(words[1]) <= WEEKLY_MAX_DAYS)):
         await message.reply_text(WEEKLY_USAGE)
         return
-    days = int(words[1]) if len(words) == 2 else 7
     try:
-        reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week",
-                                            params={"days": days}))
+        if written:
+            found = await api_json("GET", "/api/weekly/reviews", "fetch the weekly review")
+            reply = found[0]["message"] if found else NO_REVIEW_YET
+        else:
+            reply = weekly_reply(await api_json("GET", "/api/weekly", "fetch the week", params={
+                "days": int(words[1]) if len(words) == 2 else 7}))
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):
@@ -2024,7 +2198,7 @@ def filed_text(filed: dict, what: str, ref: str) -> str:
     if filed["level"] == "L1":
         return (f"{filed['key']} filed, but idea.to_spec is at L1 (suggest only) "
                 "after a failure or a correction, so APEX won't draft the spec. "
-                f"/promote idea.to_spec moves it back to L2; then /build {ref} again.")
+                f"/promote idea.to_spec moves it back to L2; then ask once more:\n/build {ref}")
     if filed["status"] == "approved":
         return (f"{filed['key']} approved automatically ({filed['level']}): the local "
                 f"model works on it ({what}), and I tell you when it's ready.")
@@ -2104,20 +2278,30 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
             # Never a version he may not have seen
             raise ApiProblem(f"Which version? The newest is {spec['now']['number']}, /build {ref} shows "
                              f"it: /build {ref} approve {spec['now']['number']}")
-        spec = await api_json("POST", f"{path}/approve", "approve the spec", owner=True,
-                              check_first=f" /build {ref} shows whether it is approved.",
-                              json={"version": int(rest.lstrip("v"))})
-        return (f"Approved: version {spec['now']['number']} of the spec for "
+        number = int(rest.lstrip("v"))
+        await api_json("POST", f"{path}/approve", "approve the spec", owner=True,
+                       check_first=f" /build {ref} shows whether it is approved.",
+                       json={"version": number})
+        return (f"Approved: version {number} of the spec for "
                 f"{one_line(idea['title'])}.\n{repo_next(ref)}")
     if step == "repo":
         return await repo_step(idea, rest)
     if step == "redo":
+        if len(rest) > SPEC_COMMENT_MAX:
+            raise ApiProblem(f"That is {len(rest):,} characters: keep what to change to "
+                             f"{SPEC_COMMENT_MAX:,}, or edit the spec on the Ideas page.")
         filed = await api_json("POST", f"{path}/redraft", "ask for another draft", owner=True,
+                               check_first=f" /build {ref} shows whether it was asked for already.",
                                json={"comment": rest or None})
-        return filed_text(filed, f"the spec for {one_line(idea['title'])} again, "
-                          + (f"with this changed: {one_line(rest)}" if rest
+        # The version is named: a newer one may have come in since he read it
+        reply = filed_text(filed, f"the spec for {one_line(idea['title'])} again, "
+                          + (f"version {filed['base']} with this changed: {one_line(rest)}" if rest
                              else "from the idea as it is now"),
                           f"{ref} redo" + (" <what to change>" if rest else ""))
+        if filed["reopened"]:
+            reply += (f"\nVersion {filed['base']} isn't approved any more. To keep it after all: "
+                      f"/build {ref} approve {filed['base']}")
+        return reply
     raise ApiProblem(BUILD_USAGE)
 
 
@@ -2143,7 +2327,7 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif idea["status"] == "promoted" and len(words) == 2:
                 reply = made_text(idea, await api_json("GET", f"/api/ideas/{idea['id']}/repo",
                                                        "fetch its repo"))
-            elif is_edit(update):
+            elif is_edit(update) and not (len(words) == 3 and re.fullmatch(r"[vV]\d+", words[2])):
                 reply = NOT_ADDED_AGAIN
             elif len(words) > 2:
                 reply = await spec_step(idea, words[2].lower(),
@@ -2154,6 +2338,144 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                        "ask for the spec",
                                        owner=bool(settings.apex_owner_bot_key))
                 reply = filed_text(filed, f"draft a build spec for {one_line(idea['title'])}", ref)
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
+# ── /bought ───────────────────────────────────────────────────────
+# Things bought once, in Ledger (src/ledger/purchases.py). It only records: nothing is paid
+
+BOUGHT_USAGE = (
+    "Usage:\n/bought <KEY> <amount> <shop or thing> — book something bought once, e.g. "
+    "/bought APX 22.19 Example Hardware\n"
+    "Add the day and the tax at the end if you want: , 2026-12-03, tax 1.69\n"
+    "/bought shared <amount> <shop> — for no project\n"
+    "/bought <KEY> — what was bought for it in the last 90 days; /bought — for all of them")
+BOUGHT_DAYS, BOUGHT_SHOWN = 90, 15
+# Never a project: a key is two to five letters (PROJECT_KEY_PATTERN in src/forge_rules.py)
+SHARED = "SHARED"
+SHOP_CHARS = 100   # as in PurchaseCreate, src/api/ledger_schemas.py
+BOUGHT_AMOUNT = re.compile(r"\$?(\d{1,3}(?:,\d{3})+|\d{1,8})(\.\d{1,2})?")
+# What can stand after the shop, each once, in any order
+BOUGHT_ENDS = {
+    "again": re.compile(r"\s*,\s*(again)$", re.IGNORECASE),
+    "tax_usd": re.compile(r"\s*,\s*tax\s+(\S+)$", re.IGNORECASE),
+    "bought_on": re.compile(r"\s*,\s*(\d{4}-\d{1,2}-\d{1,2})$"),
+}
+# A day written any other way at the end: asked for again, rather than kept in the shop's name
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+BOUGHT_OTHER_DAY = re.compile(
+    r",\s*(?:on\s+)?(\d{1,4}[/.]\d{1,2}(?:[/.]\d{1,4})?|\d{1,2}-\d{1,2}(?:-\d{1,4})?|today|yesterday"
+    rf"|{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s*\d{{4}})?|\d{{1,2}}\s+{_MONTH}(?:\s+\d{{4}})?)$",
+    re.IGNORECASE)
+MOST_BOUGHT, OLDEST_BOUGHT = 99_999_999.99, date(2000, 1, 1)  # as in PurchaseCreate
+
+
+def bought_amount(word: str) -> str | None:
+    """12.5, $12.50 or 1,200 as a plain number, or None."""
+    found = BOUGHT_AMOUNT.fullmatch(word)
+    return found and found[1].replace(",", "") + (found[2] or "")
+
+
+def bought_parts(text: str) -> dict:
+    """The fields in "22.19 Example Hardware, 2026-12-03, tax 1.69"."""
+    first, _, shop = " ".join(text.split()).partition(" ")
+    amount = bought_amount(first)
+    if amount is None or not 0 < float(amount) <= MOST_BOUGHT:
+        raise ApiProblem(f"I can't read {one_line(first, 30)} as an amount, so I booked nothing.\n"
+                         + BOUGHT_USAGE)
+    ends: dict[str, str] = {}
+    while found := next(((name, m) for name, end in BOUGHT_ENDS.items()
+                         if name not in ends and (m := end.search(shop))), None):
+        ends[found[0]], shop = found[1][1], shop[:found[1].start()]
+    if other := BOUGHT_OTHER_DAY.search(shop):
+        raise ApiProblem(f"Write the day like 2026-12-03, not {one_line(other[1], 30)}. I booked "
+                         "nothing.")
+    fields = {"amount_usd": amount, "shop": shop.strip(" ,"), "again": "again" in ends}
+    if not fields["shop"]:
+        raise ApiProblem("Say what or where after the amount. I booked nothing.\n" + BOUGHT_USAGE)
+    if len(fields["shop"]) > SHOP_CHARS:
+        raise ApiProblem(f"Keep the shop to {SHOP_CHARS} characters. I booked nothing.")
+    if "tax_usd" in ends:
+        fields["tax_usd"] = bought_amount(ends["tax_usd"])
+        if fields["tax_usd"] is None:
+            raise ApiProblem(f"I can't read {one_line(ends['tax_usd'], 30)} as the tax, so I booked "
+                             "nothing.")
+        if float(fields["tax_usd"]) > float(amount):
+            raise ApiProblem("The tax is more than the amount, so I booked nothing. The amount is what "
+                             "was paid, tax included.")
+    try:
+        day = (datetime.strptime(ends["bought_on"], "%Y-%m-%d").date() if "bought_on" in ends
+               else datetime.now(local_zone()).date())
+    except ValueError:
+        raise ApiProblem(f"There is no day {ends['bought_on']}, so I booked nothing.") from None
+    if day < OLDEST_BOUGHT:
+        raise ApiProblem(f"{ends['bought_on']} is too long ago, so I booked nothing.")
+    return {**fields, "bought_on": day.isoformat()}
+
+
+def bought_for(project: dict | None) -> str:
+    return "shared" if project is None else project["key"] or project["apex_id"]
+
+
+def bought_total(body: dict) -> str:
+    """Bought once, last 30 days: $41.19 in 2 purchases (APX $22.19, shared $19.00)"""
+    each = ", ".join(f"{bought_for(row['project'])} {dollars(row['total_usd'])}"
+                     for row in body["projects"])
+    things = "1 purchase" if body["count"] == 1 else f"{body['count']} purchases"
+    return (f"Bought once, last {body['days']} days: {dollars(body['total_usd'])} in {things} "
+            f"({each}). In no monthly figure above.")
+
+
+def bought_line(item: dict) -> str:
+    day = date.fromisoformat(item["bought_on"])
+    tax = f" (tax {dollars(item['tax_usd'])})" if item["tax_usd"] is not None else ""
+    return (f"{day.strftime('%b')} {day.day}, {day.year}: {dollars(item['amount_usd'])}{tax}, "
+            f"{one_line(item['shop'])}")
+
+
+def bought_reply(body: dict, name: str) -> str:
+    if not body["count"]:
+        return f"{name}: nothing bought once in the last {body['days']} days.\n{BOUGHT_USAGE}"
+    lines = [f"{name}, bought once in the last {body['days']} days: {dollars(body['total_usd'])}"]
+    lines += [f"{bought_line(item)}, {bought_for(item['project'])}"
+              for item in body["items"][:BOUGHT_SHOWN]]
+    if body["count"] > BOUGHT_SHOWN:
+        lines.append(f"… and {body['count'] - BOUGHT_SHOWN} more, on the Costs page")
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_bought(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Things bought once: book one, or the last ones."""
+    message = update.effective_message
+    parts = (message.text or "").split(maxsplit=2)
+    path = "/api/ledger/purchases"
+    try:
+        key = parts[1].upper() if len(parts) > 1 else None
+        if key and key != SHARED and not re.fullmatch(PROJECT_KEY_PATTERN, key):
+            raise ApiProblem(BOUGHT_USAGE)
+        project = await find_project(key) if key and key != SHARED else None
+        if len(parts) == 3:
+            if is_edit(update):
+                raise ApiProblem(NOT_ADDED_AGAIN)
+            fields = {**bought_parts(parts[2]), "project": project and key, "source": "telegram"}
+            try:
+                item = await api_json("POST", path, "book it", json=fields,
+                                      check_first=" Check /bought before sending it again.")
+            except ApiProblem as e:
+                raise ApiProblem(f"{e}\nIf this is another one, send the line again with , again at "
+                                 "the end." if "(409)" in str(e) else str(e)) from None
+            reply = (f"Booked for {bought_for(item['project'])}: {bought_line(item)}\n"
+                     "Booked by mistake? Remove it on the Costs page.")
+        else:
+            which = {"project": key} if project else {"shared": "true"} if key else {}
+            body = await api_json("GET", path, "read what was bought",
+                                  params={"days": BOUGHT_DAYS, **which})
+            reply = bought_reply(body, project["name"] if project else "Shared" if key
+                                 else "Every project")
     except ApiProblem as e:
         reply = str(e)
     for piece in split_message(reply):
@@ -2521,6 +2843,9 @@ class Pending:
         self.asked_for = asked_for
         self.needs_key = needs_key
         self.asked_on = asked_on  # Telegram's time for the question, when it gave one
+        # An offer (to keep a receipt), not part of a request: a message sent before it is not a
+        # try at an answer
+        self.unasked = False
 
 
 def _too_late(update: Update, waiting: Pending) -> bool:
@@ -2603,6 +2928,8 @@ async def answer_key(update: Update, text: str, waiting: Pending) -> bool:
     if not _sent_after(update, waiting):
         # Sent before the question: never its answer, and not run either (it may be the key)
         pending = waiting
+        if waiting.unasked:  # a message of its own: handled as one, and the offer stays open
+            return False
         await update.effective_message.reply_text(EARLY_KEY_REPLY)
         return True
     if _too_late(update, waiting):
@@ -2634,7 +2961,7 @@ async def ask_first(message, command: str, needs_key: bool = False, question: st
     asked = None
     # Shown whole, in as many pieces as Telegram needs; an answer counts after the last one
     for piece in split_message(question or PENDING_REPLY.format(command=command)):
-        asked = await message.reply_text(piece)
+        asked = await message.reply_text(piece, disable_web_page_preview=True)
     asked_in = getattr(asked, "message_id", None)
     if not isinstance(asked_in, int):
         asked_in = getattr(message, "message_id", None)
@@ -2780,6 +3107,213 @@ async def transcribe_memo(message, memo) -> str | None:
                                  f"{_detail(res)}")
         return None
     return str(res.json().get("text") or "").strip()
+
+
+# ── Pictures and receipts ─────────────────────────────────────────
+# A photo, or a JPEG or PNG sent as a file, is read by the vision model on this PC (POST
+# /api/austin/picture) and Austin says what it shows. What was written under it is a question about
+# it, or "receipt". Nothing read from a picture is ever run, sent to Hermes or taken as a yes. A
+# receipt can be booked in Ledger (/bought), or kept as a note when a figure is missing or doesn't
+# add up, through the same two typed answers as any request that lacks its project: which
+# project, then yes.
+
+PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in src/vision.py)
+# The API's worst case: two questions, each with its wait for the GPU and its own time limit
+# (GPU_WAIT_SECONDS in src/vision.py, the deadline of "vision" in src/llm.py)
+PICTURE_TIMEOUT_SECONDS = 640
+PICTURE_CONNECT_SECONDS = 5  # an API that is not running is known within this
+# The whole download: Telegram's own limit is for each piece, and the next picture waits for this one
+PICTURE_DOWNLOAD_SECONDS = 120
+CAPTION_CHARS = 1024  # as MAX_CAPTION in src/vision.py
+RECEIPT_ITEMS_SHOWN = 15
+BOOK_RECEIPT = ("Nothing is booked yet. To book it in Ledger, in US dollars, send the project's key and "
+                "I'll show you the line first. Or send no.\n\nFor no project, send this:\n"
+                "/bought shared {line}")
+# Most receipts show only a $, which other countries use too
+WHICH_DOLLARS = "It doesn't say in which currency: book it only if it is in US dollars.\n\n"
+# A receipt that can't be booked as it was read
+KEEP_RECEIPT = ("Nothing is booked: Ledger takes only a receipt in US dollars with its shop, date and "
+                "total read and nothing to check. You can book it yourself with /bought. To keep it as "
+                "a note, send the project's key and I'll show you the note first. Or send no.")
+KEEP_ONE_AT_A_TIME = "Nothing is booked. To book or keep one of these receipts, send that one on its own."
+KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about "
+              "this receipt now. To book or keep it, send it again after that.")
+picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
+# What was written under each of the newest albums. Telegram puts that on one of its pictures only,
+# the first or the last, so each waits until no other picture of its album has come for this long
+ALBUM_SECONDS = 1.5
+ALBUMS_KEPT = 20
+album_captions: dict[str, str] = {}
+album_seen: dict[str, float] = {}  # when the last picture of an album came in
+
+
+def picture_reply(body: dict) -> str:
+    """What the picture shows, as the API read it, for a picture that was not read as a receipt."""
+    lines = [body["answer"] or "I can't say what this shows."]
+    if body["text"]:
+        lines.append("The words in it:\n" + body["text"])
+    return "\n\n".join(lines)
+
+
+def receipt_money(receipt: dict, value: float) -> str:
+    """12.50 USD, or 12.50 when the receipt doesn't say in what."""
+    return f"{value:,.2f} {receipt['currency']}".rstrip()
+
+
+def receipt_day(receipt: dict) -> str | None:
+    day = receipt["day"] and date.fromisoformat(receipt["day"])
+    return f"{day.strftime('%b')} {day.day}, {day.year}" if day else None
+
+
+def receipt_reply(receipt: dict) -> str:
+    lines = ["Receipt: " + ", ".join(filter(None, (receipt["shop"] or "shop not read",
+                                                   receipt_day(receipt))))]
+    items = receipt["items"]
+    lines += [f"- {one_line(item['name']) or 'item'}: "
+              + ("not read" if item["amount"] is None else f"{item['amount']:,.2f}")
+              for item in items[:RECEIPT_ITEMS_SHOWN]]
+    if receipt["item_count"] > RECEIPT_ITEMS_SHOWN:
+        lines.append(f"- and {receipt['item_count'] - RECEIPT_ITEMS_SHOWN} more")
+    lines += [f"{name.capitalize()}: {receipt[name]:,.2f}" for name in ("subtotal", "tax", "tip")
+              if receipt[name] is not None]
+    lines.append("Total: " + ("not read" if receipt["total"] is None
+                              else receipt_money(receipt, receipt["total"])))
+    if receipt["problems"]:
+        lines.append("\nCheck the receipt itself: " + "; ".join(receipt["problems"]) + ".")
+    return "\n".join(lines)
+
+
+def receipt_note(receipt: dict) -> str:
+    """The receipt as one line for a note, without the braces that ask_first's {key} uses."""
+    parts = [receipt["shop"] or "shop not read", receipt["day"] or "date not read"]
+    if receipt["total"] is not None:
+        parts.append(f"total {receipt_money(receipt, receipt['total'])}")
+    if receipt["tax"] is not None:
+        parts.append(f"tax {receipt_money(receipt, receipt['tax'])}")
+    read = "read from a photo" + (", with figures to check" if receipt["problems"] else "")
+    return re.sub(r"[{}]", "", f"Receipt: {', '.join(parts)} ({read})")
+
+
+def receipt_booking(receipt: dict) -> str | None:
+    """The receipt as what goes after /bought KEY, or None when it can't be booked as read: a part is
+    missing, a figure is to be checked, or it is in another currency than US dollars. The shop goes in
+    without the braces that ask_first's {key} uses, and without commas: a shop read as "X, again" or
+    "X, tax 9" must not fill in a field."""
+    shop = one_line(re.sub(r"[{}]", "", receipt["shop"]).replace(",", " "), SHOP_CHARS)
+    total, tax = receipt["total"], receipt["tax"]
+    if (receipt["problems"] or not shop or not total or not 0 < total <= MOST_BOUGHT
+            or not receipt["day"] or receipt["currency"] not in ("", "USD")
+            # Ledger takes no day to come; the reading itself allows one, for a shop further east
+            or date.fromisoformat(receipt["day"]) > datetime.now(local_zone()).date()
+            or tax is not None and not 0 <= tax <= total):  # one of the two was misread
+        return None
+    return f"${total:,.2f} {shop}, {receipt['day']}" + ("" if tax is None else f", tax {tax:,.2f}")
+
+
+async def album_caption(album: str, caption: str) -> str:
+    """What was written under the album, once all of its pictures are in."""
+    now = _monotonic()
+    album_seen.pop(album, None)  # last again: the one longest without a picture is first
+    album_seen[album] = now
+    if caption:
+        album_captions[album] = caption
+    while len(album_seen) > ALBUMS_KEPT:
+        idle = next(iter(album_seen))
+        if now - album_seen[idle] <= ALBUM_SECONDS:  # its pictures still wait for its words
+            break
+        del album_seen[idle]
+        album_captions.pop(idle, None)
+    while (left := album_seen.get(album, 0) + ALBUM_SECONDS - _monotonic()) > 0:
+        await asyncio.sleep(left)
+    return album_captions.get(album, caption)
+
+
+@owner_only
+async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A photo or a picture sent as a file: what it shows, or what a receipt says."""
+    global pending
+    message = update.effective_message
+    caption, album = message.caption or "", getattr(message, "media_group_id", None)
+    if album:
+        caption = await album_caption(album, caption)
+    # Telegram sends a photo in several sizes: the largest is the easiest to read
+    sizes = message.photo or ()
+    picture = max(sizes, key=lambda p: p.width * p.height) if sizes else message.document
+    if picture is None:
+        return
+    if (picture.file_size or 0) > PICTURE_MAX_BYTES:
+        await message.reply_text("That picture is over 20 MB, more than I can fetch from Telegram. "
+                                 "Send it as a photo instead of a file.")
+        return
+    typing = asyncio.create_task(show_typing(update.effective_chat))
+    try:
+        async with picture_turn:
+            if album:  # its words may have come in while this one waited for its turn
+                caption = album_captions.get(album, caption)
+            body = await read_picture(message, picture, caption)
+    finally:
+        typing.cancel()
+    if body is None:
+        return
+    async with hermes_turn:
+        # A picture is a new message: whatever waited for a yes before it is dropped. A question
+        # about something sent after it, while it was being read, stays open
+        if pending is not None and (pending.asked_for or pending.asked_in) < message.message_id:
+            pending = None
+        receipt = body["receipt"]
+        # No previews: Telegram would open an address that is only written in the picture
+        for piece in split_message(receipt_reply(receipt) if receipt else picture_reply(body)):
+            await message.reply_text(piece, disable_web_page_preview=True)
+        if not receipt or not (receipt["shop"] or receipt["total"] is not None):
+            return
+        if album or pending is not None:  # one question can wait at a time
+            await message.reply_text(KEEP_ONE_AT_A_TIME if album else KEEP_LATER)
+            return
+        if booking := receipt_booking(receipt):
+            command = "/bought {key} " + booking
+            question = (("" if receipt["currency"] else WHICH_DOLLARS)
+                        + BOOK_RECEIPT.format(line=booking))
+        else:
+            command, question = "/note {key} " + receipt_note(receipt), KEEP_RECEIPT
+        await ask_first(message, command, needs_key=True, question=question)
+        if pending is not None:
+            # A command sent while the picture was being read came before the question: only one
+            # sent after the question means the owner moved on
+            pending.asked_for, pending.unasked = None, True
+
+
+async def read_picture(message, picture, caption: str) -> dict | None:
+    """What the API read in the picture, or None after telling the owner what went wrong."""
+    import httpx
+    from urllib.parse import quote
+    try:
+        async with asyncio.timeout(PICTURE_DOWNLOAD_SECONDS):
+            data = bytes(await (await picture.get_file()).download_as_bytearray())
+    except Exception as e:  # a timeout too
+        logger.error("Could not download a picture (%s)", type(e).__name__)
+        await message.reply_text("Could not download the picture from Telegram. Try again.")
+        return None
+    try:
+        # trust_env: a picture must not go through a proxy that the environment names
+        async with httpx.AsyncClient(trust_env=False) as client:
+            res = await client.post(f"{API_URL}/api/austin/picture", content=data,
+                                    headers={**_api_headers(),
+                                             "X-Picture-Caption": quote(caption[:CAPTION_CHARS]),
+                                             "Content-Type": "application/octet-stream"},
+                                    timeout=httpx.Timeout(PICTURE_TIMEOUT_SECONDS,
+                                                          connect=PICTURE_CONNECT_SECONDS))
+    except Exception as e:
+        logger.error("Picture request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return None
+    if res.status_code >= 400:
+        await message.reply_text(_detail(res) or f"Could not read the picture ({res.status_code}).")
+        return None
+    try:
+        return res.json()
+    except ValueError:
+        await message.reply_text("Could not read the APEX API's answer about the picture.")
+        return None
 
 
 @owner_only
@@ -3133,6 +3667,20 @@ async def brief_attention_lines(now: datetime) -> list[str]:
     return ["Needs attention:", *(lines or ["Nothing that APEX can see"])]
 
 
+async def brief_findings_lines(now: datetime) -> list[str]:
+    """What Oracle's daily look named this morning. Nothing before its first list, or when it is off."""
+    async def read():
+        daily = await api_json("GET", "/api/findings/daily", "fetch the daily findings")
+        if not daily or not daily["on"]:
+            return []
+        if daily["day"] != now.date().isoformat():
+            made = date.fromisoformat(daily["day"])
+            return [f"Oracle's findings: today's aren't there yet, the last are of {made:%b} {made.day}: "
+                    "/recommend today"]
+        return daily["brief"]
+    return await _brief_part("daily findings", read)
+
+
 FORGE_ENDED = ("merged", "failed", "rejected", "cancelled")
 FORGE_PAGE = 100  # the API's list gives at most 500; one status rarely has this many
 
@@ -3197,8 +3745,10 @@ async def brief_pr_lines(now: datetime) -> list[str]:
 async def morning_brief_text(now: datetime) -> str:
     title = f"Good morning. {now.strftime('%A, %B')} {now.day}"
     automatic = await brief_automatic_lines(now)
+    findings = await brief_findings_lines(now)
     return "\n".join([title, "", *await brief_google_lines(now),
                       "", *await brief_attention_lines(now),
+                      *(["", *findings] if findings else []),
                       *(["", *automatic] if automatic else []),
                       "", *await brief_forge_lines(now), "", *await brief_pr_lines(now),
                       "", *await brief_apex_lines()])
@@ -3311,10 +3861,12 @@ COMMANDS = {
     "status": (cmd_status, True),
     "projects": (cmd_projects, True),
     "costs": (cmd_costs, True),
+    "bought": (cmd_bought, True),
     "idea": (cmd_idea, True),
     "project": (cmd_project, True),
     "note": (cmd_note, True),
     "task": (cmd_task, True),
+    "decide": (cmd_decide, True),
     "missing": (cmd_missing, True),
     "summary": (cmd_summary, True),
     "recommend": (cmd_recommend, True),
@@ -3477,6 +4029,8 @@ def build_app() -> Application:
                                    block=False))
     app.add_handler(MessageHandler(filters.VOICE & filters.UpdateType.MESSAGE,
                                    voice_message, block=False))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE)
+                                   & filters.UpdateType.MESSAGE, picture_message, block=False))
     return app
 
 

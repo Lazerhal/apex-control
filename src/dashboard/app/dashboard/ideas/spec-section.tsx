@@ -76,11 +76,17 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
         setSpec(loaded);
         setFailed(false);
         if (loaded.request) setNotice(null); // the request's own line says it from here on
+        // The idea was closed and opened again while this text was being saved: it is in
+        const kept = unsaved.get(ideaId);
+        if (kept && loaded.now && loaded.now.number > kept.base && kept.text.trim() === loaded.now.text) {
+          unsaved.delete(ideaId);
+          keepDraft(null);
+        }
         onStatus(ideaId, loaded.idea_status);
       },
       (e: unknown) => {
         console.error(e);
-        if (newest) setFailed(true);
+        if (newest && changes.current === before) setFailed(true);
       },
     );
     return () => { newest = false; };
@@ -117,6 +123,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
     const saved: IdeaSpec = await apiFetch(`/api/ideas/${ideaId}/spec${path}`, { method, body: JSON.stringify(data) });
     changes.current++; // a load that began meanwhile may not know of the change
     setSpec(saved);
+    setFailed(false);
     onStatus(ideaId, saved.idea_status);
   });
 
@@ -137,7 +144,11 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       setProblem(wrong);
       return;
     }
-    if (await change('', 'PUT', { text: draft.text.trim(), base: savesOver })) setDraft(null);
+    if (await change('', 'PUT', { text: draft.text.trim(), base: savesOver })) {
+      // Closed and opened again meanwhile, he may have typed on: that isn't saved yet, so it stays
+      if (unsaved.get(ideaId) === draft) unsaved.delete(ideaId);
+      keepDraft(null);
+    }
   };
 
   const redraft = async () => {

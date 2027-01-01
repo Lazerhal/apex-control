@@ -46,7 +46,7 @@ SPEC_TOKENS = 4_000
 # How long one draft may wait for its turn on the GPU in a round, and how often it is tried
 GPU_WAIT_SECONDS = 60
 MAX_TRIES = 12
-# After as many tries a draft with a section missing is kept all the same, and Austin names it
+# After as many drafts with a section missing the last is kept all the same, and Austin names it
 COMPLETE_TRIES = 3
 # Rounds a request may get no turn on the GPU (other work holds it) before it ends: a day of rounds
 MAX_BUSY_ROUNDS = 288
@@ -125,8 +125,10 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
                                 f"({len(now.text):,} characters, it can do {MAX_REDRAFT_CHARS:,}). "
                                 "Change it on the Ideas page")
     # At L1 it is only a suggestion: APEX drafts nothing, so what he approved stands, and so does a
-    # request from before that can still be drafted
-    drafts = (await approvals.type_level(db, KIND)).level != "L1"
+    # request from before that can still be drafted. Held, in create()'s order, so that the level can't
+    # drop between here and the filing
+    await approvals.control_state(db, share=True)
+    drafts = (await approvals.type_level(db, KIND, share=True)).level != "L1"
     if drafts:
         idea_spec.reopen(idea)
     what = (f"with this change:\n\n{comment}\n\nThe rest stays as it is." if comment
@@ -146,11 +148,12 @@ async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
     # One that the job is just now ending is left to it: it holds the request and waits for the idea
     asked = (await db.execute(
         select(ApprovalRequest)
-        .where(ApprovalRequest.type == KIND, ApprovalRequest.level != "L1",
+        .where(ApprovalRequest.type == KIND,
                ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id),
                ApprovalRequest.proposed_action["base"].astext.is_not(None),
                ApprovalRequest.status.in_(tuple(rules.OPEN))
-               | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)))
+               | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
+                  & (ApprovalRequest.level != "L1")))  # an approved L1 is only marked as seen
         .with_for_update(skip_locked=True))).scalars().all()
     for req in asked:
         req.response_note = req.response_note or "Not needed any more: the spec was changed or approved since"
@@ -318,7 +321,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(system, user, task_type="idea.spec", sensitive=True, whole=True)
-        spec = storable(answer or "")
+        spec = idea_spec.unwrapped(storable(answer or ""))
         problem = (None if looks_like_spec(spec) and spec != before else
                    "the model gave an empty answer" if not spec else
                    "the model changed nothing" if spec == before else
@@ -343,11 +346,14 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             # Paused while the model worked: nothing is kept, and it is drafted again after /resume
             await db.rollback()
             return "paused"
-        if problem or (absent and _count(req, "tries") + 1 < COMPLETE_TRIES):
-            tries = _count(req, "tries") + 1
+        tries = _count(req, "tries") + 1
+        # Counted apart: a try that gave no draft at all (a timeout) says nothing about what's missing
+        incomplete = _count(req, "incomplete") + bool(absent)
+        if problem or (absent and incomplete < COMPLETE_TRIES and tries < MAX_TRIES):
             problem = problem or f"nothing under {idea_spec.listed(absent)}"
             if tries < MAX_TRIES:
-                req.proposed_action = {**(req.proposed_action or {}), "tries": tries}
+                req.proposed_action = {**(req.proposed_action or {}), "tries": tries,
+                                       "incomplete": incomplete}
                 await db.commit()
                 logger.info("%s: no spec yet (%s), try %s of %s", name, problem, tries, MAX_TRIES)
                 return "later"

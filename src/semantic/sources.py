@@ -84,7 +84,9 @@ SOURCES: dict[str, Source] = {
                    _join(n.content))),
     "decision": Source(
         lambda: select(Decision),
-        lambda d: (d.project_id, d.title, _join(d.decision_made, d.rationale, d.context))),
+        lambda d: (d.project_id, d.title,
+                   _join(d.replaced_by and f"No longer stands: {d.replaced_by} took its place.",
+                         d.decision_made, d.rationale, d.context))),
     "issue": Source(
         lambda: select(KnownIssue),
         lambda k: (k.project_id, k.description[:TITLE_CHARS].strip().split("\n", 1)[0],

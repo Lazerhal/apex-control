@@ -4,7 +4,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src import idea_spec
-from src.api.schemas import RequestModel
+from src.api.schemas import IdeaBuildFiled, RequestModel
 
 
 def _trimmed(value: str) -> str:
@@ -41,6 +41,11 @@ class SpecRedraft(RequestModel):
     @classmethod
     def trimmed(cls, value):
         return value if value is None else _trimmed(value)
+
+
+class SpecRedraftFiled(IdeaBuildFiled):
+    base: int  # the version that is changed, or that the new one comes after
+    reopened: bool  # it was approved, and waits for Hunter's approval again
 
 
 class SpecVersion(BaseModel):

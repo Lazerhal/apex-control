@@ -56,12 +56,12 @@ def test_a_section_counts_when_something_stands_under_it():
 
 
 @pytest.mark.parametrize("body", ["", "- TBD\n- TBD", "1. TBD", "_TBD_", "### Data", "### Data\n- to be decided",
-                                  "**N/A**", "...\n\n---"])
+                                  "**N/A**", "...\n\n---", "1. 2. 3.", "1.\n2.\n3.", "- \n-", "- 1. TBD"])
 def test_placeholders_alone_say_nothing(body):
     assert idea_spec.missing(SPEC.replace("- One page", body)) == ["Technical approach"]
 
 
-@pytest.mark.parametrize("body", ["None", "- TBD\n- Postgres", "### Data\nOne table", "3 pages", "Pas décidé"])
+@pytest.mark.parametrize("body", ["None", "- TBD\n- Postgres", "### Data\nOne table", "3 pages", "Pas décidé", "1. 2 pages", "- 3"])
 def test_anything_else_does(body):
     assert idea_spec.missing(SPEC.replace("- One page", body)) == []
 
@@ -75,6 +75,47 @@ def test_a_heading_may_be_written_in_other_ways(heading):
 def test_other_headings_belong_to_the_section_they_stand_in():
     text = SPEC.replace("- One page", "### Data\n- a table\n#hashtag")
     assert idea_spec.sections(text)["Technical approach"] == "### Data\n- a table\n#hashtag"
+
+
+@pytest.mark.parametrize("block", ["```sh\n# Problem\nmake it\n```", "~~~~\n## Open questions\n~~~\n~~~~",
+                                   "    # Problem\n    make it", "```\n## Problem\n``` \n",
+                                   "- ```sh\n  # Problem\n  ```", "1. ~~~\n   ## Problem\n   ~~~"])
+def test_a_heading_in_an_example_is_no_section(block):
+    text = SPEC.replace("- One page", f"{block}\n- One page")
+    found = idea_spec.sections(text)
+    assert found["Technical approach"].endswith("- One page") and found["Problem"] == "It is hard."
+    # Nor does one stand in for the section itself
+    assert idea_spec.missing(text.replace("## Problem\nIt is hard.\n", "")) == ["Problem"]
+
+
+@pytest.mark.parametrize("line", ["```make test```", "- ```make test```", "```sh", "- ```sh\n  make", "~~~"])
+def test_what_is_no_code_block_swallows_nothing(line):
+    """A command on one line, or a block that is never closed."""
+    assert idea_spec.missing(SPEC.replace("- Quotes", f"- Quotes\n{line}")) == []
+    assert idea_spec.missing(SPEC.replace("- Quotes", f"- Quotes\n{line}\n").replace(
+        "1. Ask the shop", "1. Ask\n- ```sh\n  make\n  ```")) == []
+
+
+INNER = SPEC.replace("- One page", "```sh\nmake\n```\n- One page")
+
+
+@pytest.mark.parametrize("answer, kept", [
+    (f"Here is the spec:\n\n```markdown\n{SPEC}\n```\n\nTell me what to change.", SPEC),
+    (f"```\n{INNER}\n```", INNER), (f"Sure!\n~~~md\n{INNER}\n~~~", INNER),
+    # Blocks within a spec are part of it, whatever stands between them
+    (f"<<<\n{SPEC}\n>>>", SPEC),
+    (INNER.replace("It is hard.", "```\na\n```").replace("1. Ask the shop", "```\nb\n```"), None),
+    ("```\nnot a spec\n```", None), (f"```\nan example\n```\n{SPEC}", None), (SPEC, None)])
+def test_a_spec_in_a_code_block_comes_out_of_it(answer, kept):
+    assert idea_spec.unwrapped(answer) == (kept or answer)
+
+
+async def test_a_draft_in_a_code_fence_is_kept_without_it(client, idea, db, told):
+    key = (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"]
+    await ok(client, key)
+    await idea_build.draft_specs(sessions(), FakeModel(answer=f"```markdown\n{SPEC}\n```"))
+    assert await db.fetchval("select structured_description from ideas") == SPEC
+    assert idea_spec.unwrapped("```\na\n```\nb\n") == "```\na\n```\nb\n"
 
 
 async def test_a_draft_with_an_empty_section_is_tried_again_then_kept_and_named(
@@ -94,6 +135,21 @@ async def test_a_draft_with_an_empty_section_is_tried_again_then_kept_and_named(
     res = await client.post(path(idea, "/approve"), json={"version": 1})
     assert res.status_code == 409 and "nothing under Technical approach" in res.json()["detail"]
     assert await approved_spec(idea) is None
+
+
+async def test_a_timeout_is_no_incomplete_draft(client, idea, db, told, monkeypatch):
+    key = (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"]
+    await ok(client, key)
+    lacking = SPEC.replace("- One page", "")
+    for _ in range(idea_build.COMPLETE_TRIES):
+        await idea_build.draft_specs(sessions(), FakeModel(fail="local timed out"))
+    await idea_build.draft_specs(sessions(), FakeModel(answer=lacking))
+    assert await db.fetchval("select status from ideas") == "new"
+    # On the very last try what there is is kept, rather than nothing
+    monkeypatch.setattr(idea_build, "MAX_TRIES", idea_build.COMPLETE_TRIES + 2)
+    await idea_build.draft_specs(sessions(), FakeModel(answer=lacking))
+    view = (await client.get(path(idea))).json()
+    assert (view["state"], view["missing"]) == ("ready", ["Technical approach"])
 
 
 # ── What the model reads ──────────────────────────────────────────
@@ -210,6 +266,17 @@ async def test_an_idea_without_a_spec_or_one_that_moved_on_takes_no_change(clien
     assert (await client.get(path(idea))).status_code == 404
 
 
+async def test_a_text_on_an_idea_with_another_status_is_no_spec(client, idea, db, told):
+    """Every step refuses it, so nothing offers one but a first draft; that keeps the text."""
+    await db.execute("update ideas set structured_description = 'By hand'")
+    view = (await client.get(path(idea))).json()
+    assert (view["state"], view["now"], view["missing"], view["closed"]) == ("none", None, [], False)
+    await ok(client, (await client.post(f"/api/ideas/{idea['id']}/build")).json()["key"])
+    await idea_build.draft_specs(sessions(), FakeModel())
+    assert (await client.get(path(idea))).json()["now"]["number"] == 2
+    assert (await client.get(path(idea, "/versions/1"))).json()["text"] == "By hand"
+
+
 async def test_a_spec_from_before_versions_is_version_1(client, idea, db):
     await db.execute("update ideas set status = 'spec_ready', structured_description = $1, "
                      "clarification_state = '{\"spec\": {\"now\": 7, \"earlier\": [3]}}'", SPEC)
@@ -225,7 +292,8 @@ async def test_another_draft_changes_what_he_asks_and_waits_for_him(client, idea
     filed = await client.post(path(idea, "/redraft"), json={"comment": " Only quotes, no invoices "})
     assert (filed.status_code, filed.json()["level"], filed.json()["status"]) == (201, "L2", "pending")
     view = (await client.get(path(idea))).json()
-    # Asking for something else takes the approval back at once
+    # Asking for something else takes the approval back at once, and says so
+    assert (filed.json()["reopened"], filed.json()["base"]) == (True, 1)
     assert view["state"] == "ready" and await approved_spec(idea) is None
     assert view["request"] == {"key": filed.json()["key"], "level": "L2", "approved": False,
                                "comment": "Only quotes, no invoices"}
@@ -343,8 +411,11 @@ async def test_an_ask_at_l1_takes_nothing_back(client, idea, spec, db):
     await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.to_spec', 'L1', 0) "
                      "on conflict (type) do update set level = 'L1'")
     res = await client.post(path(idea, "/redraft"), json={"comment": "smaller"})
-    assert (res.status_code, res.json()["level"]) == (201, "L1")
+    assert (res.status_code, res.json()["level"], res.json()["reopened"]) == (201, "L1", False)
     assert await approved_spec(idea) == (1, SPEC)
+    # It ends with his own change like any other
+    await client.put(path(idea), json={"text": SMALLER, "base": 1})
+    assert await db.fetchval("select status from approval_requests order by number desc limit 1") == "cancelled"
 
 
 async def test_at_l1_a_request_that_can_still_be_drafted_stays(client, idea, spec, db):
@@ -397,7 +468,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert reply.startswith(f"Build spec for Quote tracker ({r}), version 1\n") and SPEC in reply
     assert f"/build {r} approve 1" in reply and f"/build {r} redo <what>" in reply
     reply = await send(bot, f"/build {r} redo Only quotes.\nNo invoices.")
-    assert " filed (L2): the spec for Quote tracker again, with this changed: Only quotes." in reply
+    assert " filed (L2): the spec for Quote tracker again, version 1 with this changed: Only quotes." in reply
     key = reply.split()[0]
     asked = await db.fetchval("select proposed_action->>'comment' from approval_requests "
                               "order by number desc limit 1")
@@ -411,6 +482,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert f"Earlier: /build {r} v1" in reply
     old = await send(bot, f"/build {r} V1")
     assert old.startswith("Version 1 of the spec for Quote tracker") and SPEC in old
+    assert await send(bot, f"/build {r} v1", edited=True) == old  # reading is fine in an edit too
     # Without a number nothing is approved: a newer version may have come in
     reply = await send(bot, f"/build {r} approve")
     assert "The newest is 2" in reply and f"/build {r} approve 2" in reply
@@ -422,6 +494,12 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert await approved_spec(idea) == (2, SMALLER)
     reply = await send(bot, f"/build {r}")
     assert "You approved this version." in reply and "approve 2" not in reply
+    assert "That is 2,001 characters" in await send(bot, f"/build {r} redo {'x' * 2_001}")
+    reply = await send(bot, f"/build {r} redo smaller")
+    assert f"Version 2 isn't approved any more. To keep it after all: /build {r} approve 2" in reply
+    assert "any more" not in await send(bot, f"/build {r} redo smaller still")
+    from src.telegram_bot import bot as module
+    assert module.SPEC_COMMENT_MAX == idea_spec.MAX_COMMENT_CHARS
     for wrong in ("maybe", "approve it now", "v1 please", "v"):
         assert (await send(bot, f"/build {r} {wrong}")).startswith("Usage:"), wrong
 
