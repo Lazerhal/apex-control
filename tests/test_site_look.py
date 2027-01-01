@@ -181,11 +181,9 @@ async def test_only_ipv4_since_ipv6_at_home_looks_like_the_internet(monkeypatch)
                  "odd.example.com": ["93.184.215.14", "fd00::1"]}[host]]
     monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
     assert await browser.addresses("both.example.com") == ["93.184.215.14"]
-    for host in ("six.example.com", "2606:4700::1111"):
-        with pytest.raises(OSError):
+    for host in ("six.example.com", "2606:4700::1111", "odd.example.com"):
+        with pytest.raises(browser.BrowserError):  # not looked at, which is not "does not answer"
             await browser.addresses(host)
-    with pytest.raises(browser.BrowserError):
-        await browser.addresses("odd.example.com")
 
 
 # ── What the model says about a page ──────────────────────────────

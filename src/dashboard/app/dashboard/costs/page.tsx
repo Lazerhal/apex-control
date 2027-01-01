@@ -5,6 +5,7 @@ import ClaudeTokensSection from './claude-tokens-section';
 import CreditWatchdogSection from './credit-watchdog-section';
 import LedgerSection from './ledger-section';
 import LocalWorkSection from './local-work-section';
+import PurchasesSection from './purchases-section';
 import {
   type Costs,
   type ItemKind,
@@ -441,6 +442,10 @@ export default function CostsPage() {
 
       <Section title={`Claude Code tokens, last ${shownDays} days`} note="Every Claude Code run on the build node (Forge, the worker, Remote Control, Duet and your own sessions), from its session logs and its live metrics. Token counts only, never the prompts or code.">
         <ClaudeTokensSection days={shownDays} refresh={data.since} />
+      </Section>
+
+      <Section title="Bought once" note="A tool, a part, a domain paid for years: booked here, with /bought, or from a receipt sent to Austin. In none of the monthly figures, and booking one pays nothing.">
+        <PurchasesSection projects={data.projects.flatMap(r => r.project.key ?? []).sort()} refresh={data.since} />
       </Section>
 
       <Section title="Shared costs" note="Costs that belong to no one project.">

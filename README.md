@@ -447,9 +447,9 @@ A message that is not a command but reads as one is handled as that command
 project can be named by its key, its name ("gear game daily"), or its key spelled out ("A P X").
 
 - **Only reads** (`/status`, `/projects`, `/project`, `/summary`, `/missing`, `/task KEY`,
-  `/note KEY`, `/costs`, `/today`, `/inbox`, `/approvals`, `/brief`, `/gpu`, `/mode`, `/ups`,
+  `/note KEY`, `/costs`, `/bought KEY`, `/today`, `/inbox`, `/approvals`, `/brief`, `/gpu`, `/mode`, `/ups`,
   `/forge status`): Austin says which command (`→ /today`) and runs it.
-- **Changes something** (`/task`, `/note`, `/idea`, `/forge`, `/scout`, `/mode <mode>`, `/gpu
+- **Changes something** (`/task`, `/note`, `/bought`, `/idea`, `/forge`, `/scout`, `/mode <mode>`, `/gpu
   gaming|using|clear`, `/pause`, `/resume`, `/shutdown`, `/reboot`, `/new`): Austin shows the
   command and does it only when you type `yes` (or `no` to drop it) within 5 minutes. Any other
   message drops it. The command then runs through its own handler, exactly as if you had typed
@@ -515,11 +515,14 @@ picture shows and which words are in it. What you write under it decides what is
   reading: when the items don't come to the subtotal or total, the total isn't the subtotal, tax and
   tip, or the date is odd, Austin says what to look at on the receipt itself.
 
-Nothing is booked from a receipt: Ledger has no place for a single purchase yet. Austin offers to
-keep it as a project's note: send the project's key, look at the note it shows, then type `yes`.
-Pictures are read one at a time. In an album, what you write under it counts for every picture, and a
-receipt is only read: send it on its own to keep it. Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken
-as a yes.
+Nothing is booked by itself. When a receipt in US dollars was read with its shop, date and total, and
+nothing to check, Austin offers to book it in Ledger (Things bought once): send the project's key,
+look at the `/bought` line it shows, then type `yes`. One that shows only a `$` is offered too, with a
+line that says to book it only if that means US dollars. Any other receipt he offers to keep as a
+project's note, in the same two steps. Pictures are read one at a time. In an album, what you write
+under it counts for every picture, and a receipt is only read: send it on its own to book or keep it.
+Words in a picture are only ever shown. They are never run as a command, passed to Hermes or taken as
+a yes.
 
 The picture is read on this PC by `qwen3-vl:8b-instruct` in Ollama (`vision` in LiteLLM,
 `src/vision.py`, `POST /api/austin/picture`), and the call is refused for a model that is not on this
@@ -666,6 +669,7 @@ recommend - Open findings: /recommend or /recommend KEY; /recommend ref status m
 weekly - What happened in the last 7 days: /weekly, or /weekly days
 friction - What keeps getting in the way: /friction, or /friction KEY text to log something
 costs - Costs and income, last 30 days
+bought - Things bought once: /bought, or /bought KEY amount shop to book one
 forge - Queue a Forge change request: /forge KEY request, /forge status, /forge cancel KEY-n, or /forge hide KEY-n
 approvals - What is waiting for your yes or no
 approve - Approve a request: /approve A-n, optionally with a note
@@ -1004,6 +1008,18 @@ case) is left as it is, with its projects, and running it again adds nothing.
 ```sh
 .venv/bin/python -m src.ledger seed
 ```
+
+**Things bought once.** A tool, a part or a domain paid for years is no monthly cost, so it has a list
+of its own (`ledger_purchases`, `src/ledger/purchases.py`): the day, the shop, what was paid with its
+tax, and the project, or none (shared). Book one with `/bought` in Telegram
+(`/bought APX 22.19 Example Hardware, 2026-12-03, tax 1.69`; the day is today and the tax unknown when
+left out), from a receipt sent to Austin (Pictures and receipts), or in the Costs page's "Bought once"
+section, which also takes one out again. Booking pays nothing, and a purchase is in none of the
+monthly figures; `/costs` names the last 30 days' total apart. The same shop, day and amount is
+refused the second time, so a receipt sent twice counts once: end the line with `, again`, or press
+"It is another one", when it really was bought twice. The API is `GET` and `POST
+/api/ledger/purchases` and `DELETE /api/ledger/purchases/{id}`; its events (`ledger.purchase.booked`,
+`.removed`) carry no shop and no amount.
 
 **One figure everywhere.** The Projects page, the dashboard, the Costs page's projects table,
 the reports and Telegram show each project's monthly total and revenue from its docs (the costs
@@ -2357,18 +2373,21 @@ Public code only, checked as for Forge Lite (so APX alone; on private repos Grok
 - Forge Lite's bubblewrap sandbox: the system's programs and the request's worktree, with a read-only
   `.git`, and nothing else. So none of Claude Code's settings, hooks or MCP servers, no `.env`, and
   nothing of Grok's own `~/.grok`.
-- Five tools: read_file, grep, list_dir, search_replace and write. No shell, web, subagents or MCP.
+- Four tools: read_file, grep, search_replace and write. No shell, web, subagents or MCP.
   Grok reports its tools as it starts, and the worker stops it if there is any other or it calls one.
   So it cannot run tests: the PR says so, and the PR's checks are the first test.
-- Its login is a copy of this PC's Grok login without the part that renews it, so it ends by itself
-  (usually within hours). Only a grok.com login: never an API key, which would be paid by use.
+- Its login is a copy of this PC's Grok login without the part that renews it, so it ends by itself:
+  after hours or after weeks, as xAI set it when you signed in (the check below says how long is left).
+  So don't count on that end: what keeps the login in is that Grok has no shell or web tool, may not
+  read `/proc`, and that a change or message holding any 24 characters of it is not published. Only a
+  grok.com login: never an API key, which would be paid by use.
 - The worker refuses to commit a change to any file but docs and the ones in `CODE_FILES`
   (`src/forge_worker/grok.py`): nothing about sign-in, approvals, money, migrations, secrets, power or
   Forge. It also refuses one that holds the login or anything shaped like a key, or is over 600 lines.
 - Grok never reviews its own PR (see [Automatic Grok reviews](#automatic-grok-reviews)).
 
 Reviews come first. Before each job the worker asks Grok how much of the plan's allowance is used
-(what `/usage` shows; asking uses none of it) and starts only below 100 minus
+(what `/usage` and `grok usage` show; asking uses none of it) and starts only below 100 minus
 `FORGE_GROK_RESERVE_PERCENT` (default 50). It also starts at most `FORGE_GROK_JOBS_PER_WEEK` (default
 10) in 7 days. If Grok does not say how much is used, no job starts, unless that percent is 0: then only
 the second limit holds.
@@ -2381,8 +2400,9 @@ setup without using any allowance, in the live folder, as the user the worker ru
 ```
 
 With `--try` it also has Grok make one file in a throwaway folder in the sandbox, which shows that this
-version of Grok keeps to its five tools (a little allowance). Run that once before the first job, and
-again after a new version of Grok.
+version of Grok keeps to its four tools (a little allowance). Run that once before the first job, and
+again after a new version of Grok: a new version can bring new tools, and then no job runs until they
+are in `DENIED_TOOLS`. The check also says why Grok did not say what is used.
 
 Then set `FORGE_GROK=true` in `~/.config/apex/forge-worker.env` and restart `apex-forge-worker`. To turn
 it off, set it to `false` and restart; requests for Claude and Forge Lite don't notice.

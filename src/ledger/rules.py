@@ -76,6 +76,9 @@ CRITICALITY = ("critical", "important", "optional")
 # Who wrote a vendor's row: Hunter (the Costs page or the API), or `python -m src.ledger seed`
 VENDOR_SOURCES = ("hunter", "seed")
 
+# Where a thing bought once (src/ledger/purchases.py) was booked: Austin's /bought or the Costs page
+PURCHASE_SOURCES = ("telegram", "dashboard")
+
 # Claude Code's token use (src/ledger/claude_tokens.py). Which run a session log belongs to, by
 # its folder: the Forge worker's worktrees, interactive Forge worktrees, or anything else
 # (Hunter's own sessions, Remote Control and Duet; their entrypoint tells those apart)

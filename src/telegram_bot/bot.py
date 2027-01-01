@@ -75,6 +75,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/weekly [days] — what happened in the last 7 days\n"
         "/friction [KEY] — what keeps getting in the way; /friction <KEY> <text> logs something\n"
         "/costs — costs and income, last 30 days\n"
+        "/bought <KEY> <amount> <shop> — book something bought once (without an amount: the last ones)\n"
         "/forge <KEY> <request> — queue a Forge change request\n"
         "/forge lite <KEY> <request> — the same, built by Nemotron instead of Claude (small jobs, public repos)\n"
         "/forge grok <KEY> <request> — the same, built by Grok (a trial, APX only); /forge grok shows how it goes\n"
@@ -354,6 +355,16 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (KeyError, TypeError, ValueError):
             logger.exception("Could not read the Claude Code tokens")
             reply += "\n\nClaude Code tokens: could not read the APEX API's answer."
+        try:
+            bought = await api_json("GET", f"/api/ledger/purchases?days={COSTS_DAYS}",
+                                    "read what was bought")
+            if bought["count"]:
+                reply += "\n\n" + bought_total(bought)
+        except ApiProblem as e:
+            reply += f"\n\nBought once: {e}"
+        except (KeyError, TypeError, ValueError):
+            logger.exception("Could not read the purchases")
+            reply += "\n\nBought once: could not read the APEX API's answer."
     # Many projects can make it longer than one Telegram message
     for piece in split_message(reply):
         await update.effective_message.reply_text(piece)
@@ -2192,6 +2203,144 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 
+# ── /bought ───────────────────────────────────────────────────────
+# Things bought once, in Ledger (src/ledger/purchases.py). It only records: nothing is paid
+
+BOUGHT_USAGE = (
+    "Usage:\n/bought <KEY> <amount> <shop or thing> — book something bought once, e.g. "
+    "/bought APX 22.19 Example Hardware\n"
+    "Add the day and the tax at the end if you want: , 2026-12-03, tax 1.69\n"
+    "/bought shared <amount> <shop> — for no project\n"
+    "/bought <KEY> — what was bought for it in the last 90 days; /bought — for all of them")
+BOUGHT_DAYS, BOUGHT_SHOWN = 90, 15
+# Never a project: a key is two to five letters (PROJECT_KEY_PATTERN in src/forge_rules.py)
+SHARED = "SHARED"
+SHOP_CHARS = 100   # as in PurchaseCreate, src/api/ledger_schemas.py
+BOUGHT_AMOUNT = re.compile(r"\$?(\d{1,3}(?:,\d{3})+|\d{1,8})(\.\d{1,2})?")
+# What can stand after the shop, each once, in any order
+BOUGHT_ENDS = {
+    "again": re.compile(r"\s*,\s*(again)$", re.IGNORECASE),
+    "tax_usd": re.compile(r"\s*,\s*tax\s+(\S+)$", re.IGNORECASE),
+    "bought_on": re.compile(r"\s*,\s*(\d{4}-\d{1,2}-\d{1,2})$"),
+}
+# A day written any other way at the end: asked for again, rather than kept in the shop's name
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+BOUGHT_OTHER_DAY = re.compile(
+    r",\s*(?:on\s+)?(\d{1,4}[/.]\d{1,2}(?:[/.]\d{1,4})?|\d{1,2}-\d{1,2}(?:-\d{1,4})?|today|yesterday"
+    rf"|{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s*\d{{4}})?|\d{{1,2}}\s+{_MONTH}(?:\s+\d{{4}})?)$",
+    re.IGNORECASE)
+MOST_BOUGHT, OLDEST_BOUGHT = 99_999_999.99, date(2000, 1, 1)  # as in PurchaseCreate
+
+
+def bought_amount(word: str) -> str | None:
+    """12.5, $12.50 or 1,200 as a plain number, or None."""
+    found = BOUGHT_AMOUNT.fullmatch(word)
+    return found and found[1].replace(",", "") + (found[2] or "")
+
+
+def bought_parts(text: str) -> dict:
+    """The fields in "22.19 Example Hardware, 2026-12-03, tax 1.69"."""
+    first, _, shop = " ".join(text.split()).partition(" ")
+    amount = bought_amount(first)
+    if amount is None or not 0 < float(amount) <= MOST_BOUGHT:
+        raise ApiProblem(f"I can't read {one_line(first, 30)} as an amount, so I booked nothing.\n"
+                         + BOUGHT_USAGE)
+    ends: dict[str, str] = {}
+    while found := next(((name, m) for name, end in BOUGHT_ENDS.items()
+                         if name not in ends and (m := end.search(shop))), None):
+        ends[found[0]], shop = found[1][1], shop[:found[1].start()]
+    if other := BOUGHT_OTHER_DAY.search(shop):
+        raise ApiProblem(f"Write the day like 2026-12-03, not {one_line(other[1], 30)}. I booked "
+                         "nothing.")
+    fields = {"amount_usd": amount, "shop": shop.strip(" ,"), "again": "again" in ends}
+    if not fields["shop"]:
+        raise ApiProblem("Say what or where after the amount. I booked nothing.\n" + BOUGHT_USAGE)
+    if len(fields["shop"]) > SHOP_CHARS:
+        raise ApiProblem(f"Keep the shop to {SHOP_CHARS} characters. I booked nothing.")
+    if "tax_usd" in ends:
+        fields["tax_usd"] = bought_amount(ends["tax_usd"])
+        if fields["tax_usd"] is None:
+            raise ApiProblem(f"I can't read {one_line(ends['tax_usd'], 30)} as the tax, so I booked "
+                             "nothing.")
+        if float(fields["tax_usd"]) > float(amount):
+            raise ApiProblem("The tax is more than the amount, so I booked nothing. The amount is what "
+                             "was paid, tax included.")
+    try:
+        day = (datetime.strptime(ends["bought_on"], "%Y-%m-%d").date() if "bought_on" in ends
+               else datetime.now(local_zone()).date())
+    except ValueError:
+        raise ApiProblem(f"There is no day {ends['bought_on']}, so I booked nothing.") from None
+    if day < OLDEST_BOUGHT:
+        raise ApiProblem(f"{ends['bought_on']} is too long ago, so I booked nothing.")
+    return {**fields, "bought_on": day.isoformat()}
+
+
+def bought_for(project: dict | None) -> str:
+    return "shared" if project is None else project["key"] or project["apex_id"]
+
+
+def bought_total(body: dict) -> str:
+    """Bought once, last 30 days: $41.19 in 2 purchases (APX $22.19, shared $19.00)"""
+    each = ", ".join(f"{bought_for(row['project'])} {dollars(row['total_usd'])}"
+                     for row in body["projects"])
+    things = "1 purchase" if body["count"] == 1 else f"{body['count']} purchases"
+    return (f"Bought once, last {body['days']} days: {dollars(body['total_usd'])} in {things} "
+            f"({each}). In no monthly figure above.")
+
+
+def bought_line(item: dict) -> str:
+    day = date.fromisoformat(item["bought_on"])
+    tax = f" (tax {dollars(item['tax_usd'])})" if item["tax_usd"] is not None else ""
+    return (f"{day.strftime('%b')} {day.day}, {day.year}: {dollars(item['amount_usd'])}{tax}, "
+            f"{one_line(item['shop'])}")
+
+
+def bought_reply(body: dict, name: str) -> str:
+    if not body["count"]:
+        return f"{name}: nothing bought once in the last {body['days']} days.\n{BOUGHT_USAGE}"
+    lines = [f"{name}, bought once in the last {body['days']} days: {dollars(body['total_usd'])}"]
+    lines += [f"{bought_line(item)}, {bought_for(item['project'])}"
+              for item in body["items"][:BOUGHT_SHOWN]]
+    if body["count"] > BOUGHT_SHOWN:
+        lines.append(f"… and {body['count'] - BOUGHT_SHOWN} more, on the Costs page")
+    return "\n".join(lines)
+
+
+@owner_only
+async def cmd_bought(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Things bought once: book one, or the last ones."""
+    message = update.effective_message
+    parts = (message.text or "").split(maxsplit=2)
+    path = "/api/ledger/purchases"
+    try:
+        key = parts[1].upper() if len(parts) > 1 else None
+        if key and key != SHARED and not re.fullmatch(PROJECT_KEY_PATTERN, key):
+            raise ApiProblem(BOUGHT_USAGE)
+        project = await find_project(key) if key and key != SHARED else None
+        if len(parts) == 3:
+            if is_edit(update):
+                raise ApiProblem(NOT_ADDED_AGAIN)
+            fields = {**bought_parts(parts[2]), "project": project and key, "source": "telegram"}
+            try:
+                item = await api_json("POST", path, "book it", json=fields,
+                                      check_first=" Check /bought before sending it again.")
+            except ApiProblem as e:
+                raise ApiProblem(f"{e}\nIf this is another one, send the line again with , again at "
+                                 "the end." if "(409)" in str(e) else str(e)) from None
+            reply = (f"Booked for {bought_for(item['project'])}: {bought_line(item)}\n"
+                     "Booked by mistake? Remove it on the Costs page.")
+        else:
+            which = {"project": key} if project else {"shared": "true"} if key else {}
+            body = await api_json("GET", path, "read what was bought",
+                                  params={"days": BOUGHT_DAYS, **which})
+            reply = bought_reply(body, project["name"] if project else "Shared" if key
+                                 else "Every project")
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
 # ── /friction ─────────────────────────────────────────────────────
 
 FRICTION_USAGE = (
@@ -2823,7 +2972,8 @@ async def transcribe_memo(message, memo) -> str | None:
 # A photo, or a JPEG or PNG sent as a file, is read by the vision model on this PC (POST
 # /api/austin/picture) and Austin says what it shows. What was written under it is a question about
 # it, or "receipt". Nothing read from a picture is ever run, sent to Hermes or taken as a yes. A
-# receipt can be kept as a project's note, through the same two typed answers as any /note: which
+# receipt can be booked in Ledger (/bought), or kept as a note when a figure is missing or doesn't
+# add up, through the same two typed answers as any request that lacks its project: which
 # project, then yes.
 
 PICTURE_MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download (as in src/vision.py)
@@ -2833,14 +2983,20 @@ PICTURE_TIMEOUT_SECONDS = 640
 PICTURE_CONNECT_SECONDS = 5  # an API that is not running is known within this
 # The whole download: Telegram's own limit is for each piece, and the next picture waits for this one
 PICTURE_DOWNLOAD_SECONDS = 120
-CAPTION_CHARS = 500  # as MAX_CAPTION in src/vision.py
+CAPTION_CHARS = 1024  # as MAX_CAPTION in src/vision.py
 RECEIPT_ITEMS_SHOWN = 15
-KEEP_RECEIPT = ("Nothing is booked. To keep it as a note, send the project's key and I'll show you the "
-                "note first. Or send no.")
-KEEP_ONE_AT_A_TIME = ("Nothing is booked. To keep one of these receipts as a note, send that one on its "
-                      "own.")
-KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about a "
-              "note now. To keep this receipt as one, send it again after that.")
+BOOK_RECEIPT = ("Nothing is booked yet. To book it in Ledger, in US dollars, send the project's key and "
+                "I'll show you the line first. Or send no.\n\nFor no project, send this:\n"
+                "/bought shared {line}")
+# Most receipts show only a $, which other countries use too
+WHICH_DOLLARS = "It doesn't say in which currency: book it only if it is in US dollars.\n\n"
+# A receipt that can't be booked as it was read
+KEEP_RECEIPT = ("Nothing is booked: Ledger takes only a receipt in US dollars with its shop, date and "
+                "total read and nothing to check. You can book it yourself with /bought. To keep it as "
+                "a note, send the project's key and I'll show you the note first. Or send no.")
+KEEP_ONE_AT_A_TIME = "Nothing is booked. To book or keep one of these receipts, send that one on its own."
+KEEP_LATER = ("Nothing is booked. My question before this one is still open, so I'm not asking about "
+              "this receipt now. To book or keep it, send it again after that.")
 picture_turn = asyncio.Lock()  # one picture at a time, in the order they came in
 # What was written under each of the newest albums. Telegram puts that on one of its pictures only,
 # the first or the last, so each waits until no other picture of its album has come for this long
@@ -2897,6 +3053,22 @@ def receipt_note(receipt: dict) -> str:
     return re.sub(r"[{}]", "", f"Receipt: {', '.join(parts)} ({read})")
 
 
+def receipt_booking(receipt: dict) -> str | None:
+    """The receipt as what goes after /bought KEY, or None when it can't be booked as read: a part is
+    missing, a figure is to be checked, or it is in another currency than US dollars. The shop goes in
+    without the braces that ask_first's {key} uses, and without commas: a shop read as "X, again" or
+    "X, tax 9" must not fill in a field."""
+    shop = one_line(re.sub(r"[{}]", "", receipt["shop"]).replace(",", " "), SHOP_CHARS)
+    total, tax = receipt["total"], receipt["tax"]
+    if (receipt["problems"] or not shop or not total or not 0 < total <= MOST_BOUGHT
+            or not receipt["day"] or receipt["currency"] not in ("", "USD")
+            # Ledger takes no day to come; the reading itself allows one, for a shop further east
+            or date.fromisoformat(receipt["day"]) > datetime.now(local_zone()).date()
+            or tax is not None and not 0 <= tax <= total):  # one of the two was misread
+        return None
+    return f"${total:,.2f} {shop}, {receipt['day']}" + ("" if tax is None else f", tax {tax:,.2f}")
+
+
 async def album_caption(album: str, caption: str) -> str:
     """What was written under the album, once all of its pictures are in."""
     now = _monotonic()
@@ -2935,6 +3107,8 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     typing = asyncio.create_task(show_typing(update.effective_chat))
     try:
         async with picture_turn:
+            if album:  # its words may have come in while this one waited for its turn
+                caption = album_captions.get(album, caption)
             body = await read_picture(message, picture, caption)
     finally:
         typing.cancel()
@@ -2954,8 +3128,13 @@ async def picture_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if album or pending is not None:  # one question can wait at a time
             await message.reply_text(KEEP_ONE_AT_A_TIME if album else KEEP_LATER)
             return
-        await ask_first(message, "/note {key} " + receipt_note(receipt), needs_key=True,
-                        question=KEEP_RECEIPT)
+        if booking := receipt_booking(receipt):
+            command = "/bought {key} " + booking
+            question = (("" if receipt["currency"] else WHICH_DOLLARS)
+                        + BOOK_RECEIPT.format(line=booking))
+        else:
+            command, question = "/note {key} " + receipt_note(receipt), KEEP_RECEIPT
+        await ask_first(message, command, needs_key=True, question=question)
         if pending is not None:
             # A command sent while the picture was being read came before the question: only one
             # sent after the question means the owner moved on
@@ -3541,6 +3720,7 @@ COMMANDS = {
     "status": (cmd_status, True),
     "projects": (cmd_projects, True),
     "costs": (cmd_costs, True),
+    "bought": (cmd_bought, True),
     "idea": (cmd_idea, True),
     "project": (cmd_project, True),
     "note": (cmd_note, True),
