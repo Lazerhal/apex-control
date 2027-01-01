@@ -21,6 +21,7 @@ import {
   projectOptions,
   saveError,
 } from '@/lib/reuse';
+import PromptSection from './prompt-section';
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
@@ -338,6 +339,8 @@ export default function ReusePage() {
           })}
         </div>
       )}
+
+      <PromptSection />
     </div>
   );
 }

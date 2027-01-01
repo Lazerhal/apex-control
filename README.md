@@ -122,7 +122,8 @@ templates, workflows, configs and docs one project has and others can use. The R
 edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
 project's repo links to that file on GitHub. Above the registry the page shows Oracle's
-cross-project suggestions (below).
+cross-project suggestions (below). Under it is Scribe's [prompt archive](#prompt-archive): the texts
+of prompts that worked, not entries of the registry.
 
 The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
 
@@ -1519,6 +1520,35 @@ Until then the job does nothing. A service's PATH may not have Node: the packer 
 newest first, and `SCRIBE_NODE_BIN` names another. To move to a newer Repomix, change the version in
 `infra/repomix/package.json`, run `npm install --package-lock-only` there and then the line above,
 and run `tests/test_context_pack.py` on a PC that has it (CI skips the tests that need it).
+
+### Prompt archive
+
+`src/scribe/prompt_archive.py` keeps prompts that worked, with what each gave and which model did it.
+It is the "Prompts that worked" part of the Reuse page (table `prompt_archive`, `/api/prompts`).
+`model_runs` still holds no question or answer: only what proved good comes in here.
+
+- **By itself:** each Forge request whose PR was merged, within the hour (the `prompt-archive` job;
+  the first run takes in the older ones too). The prompt is the request, and what it gave is what
+  the builder said it did, read from the PR with the `gh` login. A PR that can't be read is tried
+  again for two weeks. The routing comes from `model_runs` and the events: the model, how many builds it
+  took, the tokens, time and cost of them all (not known when a build was stopped), and how many
+  commits the PR had at the merge (one: merged as it was built). A request hidden on the Forge page
+  is left out, until it is shown there again.
+- **By hand:** a Scout answer, with "Keep as one that worked" on the Scout page (never a private
+  question), and any other prompt, such as one from a Claude chat, with "Add prompt".
+
+An entry can be rated, tagged, given a note and copied, and the search looks through prompts and
+results. "What worked, by model" adds up the archive: for each kind of work, which models did it, how
+many of their builds were merged untouched at the first try, the average rating and the median cost. It
+counts only what worked, so it doesn't say how often a model failed. Deleting an entry deletes its texts;
+a Forge request deleted here is not added again.
+
+Everything shaped like a key, token or password is replaced with `[redacted]` before it is stored, and
+the entry says so. A text with a private key in it is not stored: the page says why, and in a Forge
+request that text is left out. No model is asked, nothing is sent anywhere, and events never hold the
+texts. To see what the next run would add, without saving anything:
+
+    .venv/bin/python -m src.scribe.prompt_archive
 
 ## Newsletter and lists (Listmonk)
 

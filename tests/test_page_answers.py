@@ -27,7 +27,7 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
-/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/reports
+/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts /api/reports
 /api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
 /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
@@ -72,6 +72,9 @@ async def made_up(client, db) -> str:
                bought_on=str((datetime.now(timezone.utc) - timedelta(days=2)).date()))
     await post("/api/reuse", name="Made-up login form", type="component",
                description="Email and password, with its errors.", used_by=["EXS"], tags=["login"])
+    await post("/api/prompts", title="Name a made-up shop", kind="writing", project="EXS",
+               prompt="Give me ten names for a shop that sells made-up things.",
+               result="Example Goods, and nine more.", model="made-up-model", rating=4, tags=["names"])
     from src.db.session import AsyncSessionLocal
     from src.findings_ingest.sources import Draft
     from src.findings_ingest.store import save
