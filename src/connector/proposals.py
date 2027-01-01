@@ -41,9 +41,8 @@ MOST_WAITING, MOST_AN_HOUR = 20, 10
 EXPIRES = timedelta(days=14)
 LISTED = 20
 LOCK_ID = 4_150_582            # filings take turns; next to the scheduler's LOCK_ID
-# Austin's notice shows this much of a description (APPROVAL_DESCRIPTION_CHARS in the bot), and a
-# proposal's own words come after two sentences
-NOTICE_SHOWS = 440
+# Austin's notice shows this much of a description (APPROVAL_DESCRIPTION_CHARS in the bot)
+NOTICE_SHOWS = 600
 
 
 class Proposal(Arguments):
@@ -61,7 +60,7 @@ class Proposal(Arguments):
 # Characters that show as nothing but don't count as format characters: fillers, the blank braille
 # cell, and the selectors that pick how the character before them looks (text can be coded in those)
 BLANKS = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0d\uffa0"
-                    "\ufff0-\ufff8\U000e0000-\U000e0fff]")
+                    "\ufff0-\ufff8\U0001d159\U000e0000-\U000e0fff]")
 # The joiners and emoji selectors that emoji and several languages need: each one between or after what
 # it is for, never two in a row
 JOINERS = "\u200c\u200d"
@@ -72,7 +71,8 @@ MISPLACED = re.compile("(?:^|[\x00-\x7f\u200c\u200d])[\u200c\u200d]|[\u200c\u200
 def hides_something(text: str) -> bool:
     return bool(BLANKS.search(text) or MISPLACED.search(text)) or any(
         unicodedata.category(c) in ("Cf", "Co") and c not in JOINERS
-        or unicodedata.category(c) == "Cc" and c not in "\n\r\t" for c in text)
+        or unicodedata.category(c) == "Cc" and c not in "\n\r\t"
+        or unicodedata.category(c) in ("Zl", "Zp", "Zs") and c not in " \u00a0\u202f\u3000" for c in text)
 
 
 class ANote(Proposal):
@@ -115,8 +115,12 @@ async def _file(db: AsyncSession, project: Project, kind: str, what: str, title:
     waiting = list(await db.scalars(select(ApprovalRequest).where(
         ours, ApprovalRequest.status.in_(tuple(rules.OPEN)))))
     action = {"project": label(project), **action}
-    for req in waiting:
-        if req.type == kind and req.project_id == project.id and req.proposed_action == action:
+    under_way = await db.scalars(select(ApprovalRequest).where(
+        ours, ApprovalRequest.status == "approved", ApprovalRequest.level != "L1",
+        ApprovalRequest.outcome.is_(None)))
+    for req in (*waiting, *under_way):
+        proposed = {name: value for name, value in req.proposed_action.items() if name != "made"}
+        if req.type == kind and req.project_id == project.id and proposed == action:
             return _filed(req)  # the same again, as after a lost answer: one request is enough
     if len(waiting) >= MOST_WAITING:
         raise ToolProblem(f"{len(waiting)} proposals already wait for Hunter. Nothing was filed: wait "
@@ -126,14 +130,15 @@ async def _file(db: AsyncSession, project: Project, kind: str, what: str, title:
     if lately >= MOST_AN_HOUR:
         raise ToolProblem(f"At most {MOST_AN_HOUR} proposals an hour. Nothing was filed: tell the "
                           "person you work with, and try again later.")
-    long = (f" Its {len(text):,} characters don't fit in Telegram: read it whole on the Approvals page."
-            if len(text) > NOTICE_SHOWS else "")
     if (await approvals.type_level(db, kind)).level == "L1":  # after a correction of Hunter's
         then = (f"APEX only suggests this: approving marks it as seen and makes nothing. /promote {kind} "
                 "lets APEX do such proposals again once you approve them.")
+    then += " A Claude session wrote this through the connector."
+    if len(then) + len(text) + 2 > NOTICE_SHOWS:
+        then += f" Its {len(text):,} characters don't fit in Telegram: read it whole on the Approvals page."
     req = await approvals.create(
         db, kind=kind, title=f"Claude proposes {what} for {label(project)}: {title}"[:200],
-        description=f"{then} A Claude session wrote this through the connector.{long}\n\n{text}",
+        description=f"{then}\n\n{text}",
         requested_by=REQUESTED_BY, proposed_action=action, project_id=project.id,
         expires_in_minutes=int(EXPIRES.total_seconds() // 60),
         # L2 whatever happens to the type's level, and never approved as it is filed
@@ -142,9 +147,10 @@ async def _file(db: AsyncSession, project: Project, kind: str, what: str, title:
 
 
 def _filed(req: ApprovalRequest) -> dict:
-    return {"proposal": rules.key(req.number), "state": "waits for Hunter",
+    return {"proposal": rules.key(req.number), "state": _state(req),
             "next": ("APEX only suggests this to him at the moment: he does it himself."
                      if req.level == "L1" else
+                     "He approved it: it is done within a minute or so." if req.status == "approved" else
                      "Nothing is changed until he approves it. my_proposals says what came of it.")}
 
 

@@ -42,9 +42,20 @@ FINDINGS_FROM = ("sentry ", "plausible ", "posthog ", "scribe docs ", "oracle lo
                  *(f"daily {rule} " for rule in ("down", "ci", "tag", "traffic", "search", "tasks")))
 # A folder or file of this PC's users, in Linux, Windows or Windows seen from Linux. ~/repos stays: it
 # says where a project is without saying whose PC this is
-LOCAL_PATH = re.compile(r"(?i)(?<![\w/.:-])(?:file://)?(?:/(?:home|root|mnt/[a-z])(?=[/\s'\"`),;]|$)[^\s'\"`),;]*"
-                        r"|[a-z]:\\[^\s'\"`),;]*)")
+LOCAL_PATH = re.compile(
+    r"""(?ix)
+    (?: \b[a-z][a-z0-9+.-]{0,20}://(?:file)?(?=/(?:home|root|mnt)/)      # file:///home/..., vscode://file/home/...
+      | (?<![\w/.]) | (?<=\s-[IL]) )
+    (?: /(?:home|root|mnt/[a-z])(?=[/\s'"`),;]|$)
+      | [a-z]:[\\/](?!/)                                                 # C:\..., C:/...
+      | [\\/]{2}wsl(?:\$|\.localhost)[\\/] )
+    (?: [\\/]?Users[\\/][^\\/\r\n'"`]{1,60}(?=[\\/]) )?                  # a user's name may have a space in it
+    [^\s'"`),;]*""")
 PATH_SHOWN = "[a path on this PC]"
+# An address on the network at home or on Tailscale. Not 127.0.0.1, which says nothing
+HOME_ADDRESS = re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
+                          r"(?:\.\d{1,3}){2}(?![\d.]*\d)")
+ADDRESS_SHOWN = "[an address at home]"
 # A line of a handoff APEX wrote itself that quotes one of the project's notes (src/scribe/handoff.py)
 NOTE_LINE = re.compile(r"(?m)^[ \t>]*- Note: .*\n?")
 
@@ -101,7 +112,8 @@ class Paged(Arguments):
 def shown(value: Any, limit: int = TEXT) -> Any:
     """The value as JSON can hold it, every text in it cleaned and at most this long."""
     if isinstance(value, str):
-        return safe_or_left_out(LOCAL_PATH.sub(PATH_SHOWN, value), limit)[0]
+        value = HOME_ADDRESS.sub(ADDRESS_SHOWN, LOCAL_PATH.sub(PATH_SHOWN, value))
+        return safe_or_left_out(value, limit)[0]
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, Decimal):

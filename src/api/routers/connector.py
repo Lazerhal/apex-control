@@ -84,8 +84,9 @@ def from_this_pc(request: Request) -> bool:
     return (_is_loopback(request.client.host if request.client else None)
             and not any(name in request.headers for name in FORWARDED)
             # A web page that makes its own name point here (DNS rebinding) still sends that name,
-            # and a browser says where a page's request comes from. Claude Code sends no Origin
-            and _is_loopback(asked_for) and "origin" not in request.headers)
+            # and a browser says that a page asks. Claude Code sends neither of these
+            and _is_loopback(asked_for) and "origin" not in request.headers
+            and "sec-fetch-site" not in request.headers)
 
 
 def _access(request: Request) -> str:

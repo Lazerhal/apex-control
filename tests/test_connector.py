@@ -153,7 +153,7 @@ async def test_without_keys_there_is_nothing_here(pc, monkeypatch):
     {"Cf-Access-Jwt-Assertion": "x"}, {"Forwarded": "for=127.0.0.1"}, {"Via": "1.1 x"},
     {"Host": "api.lazerhal.dev"}, {"Host": "evil.example:8001"}, {"Host": "127.0.0.1.evil.example"},
     {"Host": "["}, {"Host": ""}, {"Origin": "https://evil.example"}, {"Origin": "http://localhost:3000"},
-    {"Origin": "null"}])
+    {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"}])
 async def test_only_this_pc_is_answered(pc, headers):
     """Not the tunnel, not a web page, even with the right key. As if nothing were here."""
     res = await ask(pc, "ping", **headers)
@@ -446,6 +446,11 @@ async def test_notes_quoted_in_a_handoff_stay_inside(pc, client, apx, db):
     ("/home/someone/.local/state/apex/docs/APX", ""), ("/home/someone", ""), ("/mnt/c/Users/someone/x.txt", ""),
     ("C:\\Users\\someone\\x.txt", ""), ("/root/.ssh/id", ""), ("file:///home/someone/a", ""),
     ("`/home/someone/a`", "``"), ("(/home/someone/a).", "()."),
+    ("x:/home/someone/a", ""), ("PATH:/home/someone/a", "PATH:"), ("gcc -I/home/someone/inc", "gcc -I"),
+    ("vscode://file/home/someone/a", ""), ("C:/Users/someone/tax.pdf", ""), ("C:\\Users\\Some someone\\tax.pdf", ""),
+    ("/mnt/c/Users/Some someone/tax.pdf", ""), ("\\\\wsl$\\Ubuntu\\home\\someone\\x", ""),
+    ("\\\\wsl.localhost\\Ubuntu\\home\\someone", ""), ("//wsl$/Ubuntu/home/someone", ""),
+    ("http://localhost:8001/x", None), ("a://b", None), ("ratio 1:2", None),
     ("~/repos/apex-control", None), ("https://example.com/home/page", None), ("/api/home/x", None),
     ("/homepage", None), ("src/home/x.py", None), ("http://x.example/mnt/c/y", None)])
 def test_paths_on_this_pc_are_hidden(path, left):
@@ -453,6 +458,15 @@ def test_paths_on_this_pc_are_hidden(path, left):
     assert said == f"Look in {path} now" if left is None else "someone" not in said and ".ssh" not in said
     if left is not None:
         assert said.replace(reading.PATH_SHOWN, "") == f"Look in {left} now"
+
+
+@pytest.mark.parametrize("address, hidden", [
+    ("192.168.1.20", True), ("10.0.0.7", True), ("172.20.1.1", True), ("100.101.2.3", True),
+    ("127.0.0.1", False), ("8.8.8.8", False), ("172.32.1.1", False), ("100.20.1.1", False), ("110.0.0.1", False),
+    ("1.10.0.0.1", False), ("10.0.1", False), ("192.168", False)])
+def test_addresses_at_home_are_hidden(address, hidden):
+    said = reading.shown(f"See http://{address}:8123/x.")
+    assert said == f"See http://{reading.ADDRESS_SHOWN if hidden else address}:8123/x."
 
 
 async def test_a_findings_step_shows_no_path(pc, apx, db):
@@ -736,6 +750,15 @@ async def test_the_same_again_is_one_request(pc, client, apx, db):
     assert await db.fetchval("select count(*) from approval_requests") == 2
 
 
+async def test_the_same_again_while_it_is_being_done(pc, client, apx, db):
+    first = await propose(pc, "propose_task", **TASK)
+    await approve(client, first["proposal"])
+    again = await propose(pc, "propose_task", **TASK)
+    assert (again["proposal"], again["state"]) == (first["proposal"], "approved, not done yet")
+    await proposals.do_approved()
+    assert (await propose(pc, "propose_task", **TASK))["proposal"] != first["proposal"]  # done: it is a new one
+
+
 async def test_proposals_are_limited(pc, client, apx, db, monkeypatch):
     monkeypatch.setattr(proposals, "MOST_AN_HOUR", 3)
     monkeypatch.setattr(proposals, "MOST_WAITING", 4)
@@ -756,6 +779,7 @@ async def test_proposals_are_limited(pc, client, apx, db, monkeypatch):
     ("Fix it" + "".join(chr(0xe0100 + n) for n in range(30)), "invisible"), ("\u3164", "invisible"),
     ("a\u2800b", "invisible"), ("a\u200d\u200db", "invisible"), ("é\u200d\u200cé", "invisible"),
     ("a\u200d b", "invisible"), ("✅\ufe0f\ufe0f", "invisible"), ("é\ufe0e", "invisible"),
+    ("a\U0001d159b", "invisible"), ("a\u2028b", "invisible"), ("a\u200ab", "invisible"),
     ("a\x1b[2Kb", "invisible"), ("a\x00b", "null character")])
 async def test_texts_that_are_not_taken(pc, apx, db, text, said):
     answer = await refused(pc, "propose_note", PROPOSE_KEY, project="APX", text=text)
@@ -770,14 +794,22 @@ async def test_ordinary_texts_are_kept_as_they_are(pc, client, apx, db):
     assert await db.fetchval("select content from notes") == text.replace("\r\n", "\n")
 
 
-async def test_hunter_is_told_when_telegram_cuts_it_short(pc, client, apx):
+@pytest.mark.parametrize("level", ["L2", "L1"])
+async def test_hunter_is_told_when_telegram_cuts_it_short(pc, client, apx, db, monkeypatch, level):
+    """Whether the notice shows the end of the text, or says that there is more."""
     from src.telegram_bot.bot import APPROVAL_DESCRIPTION_CHARS, approval_notice
-    for length in (proposals.NOTICE_SHOWS, proposals.NOTICE_SHOWS + 1):
-        for tool, field in (("propose_note", "text"), ("propose_change", "request")):
-            filed = await propose(pc, tool, project="APX", **{field: "x" * (length - 1) + "!"})
-            notice = approval_notice((await client.get(f"/api/approvals/{filed['proposal']}")).json())
-            assert ("!" in notice.split("\n\n", 1)[1]) != ("Approvals page" in notice)
-    assert APPROVAL_DESCRIPTION_CHARS > proposals.NOTICE_SHOWS
+    monkeypatch.setattr(proposals, "MOST_AN_HOUR", 100)
+    assert APPROVAL_DESCRIPTION_CHARS == proposals.NOTICE_SHOWS
+    await propose(pc, "propose_note", project="APX", text="x")
+    await db.execute("update action_levels set level = $1", level)
+    seen = set()
+    for length in (100, 300, 380, 420, 460, 500, 599, 700):
+        filed = await propose(pc, "propose_note", project="APX", text="x" * (length - 1) + "!")
+        req = (await client.get(f"/api/approvals/{filed['proposal']}")).json()
+        whole = "!" in approval_notice(req).split("\n\n", 1)[1]
+        assert req["level"] == level and whole != ("Approvals page" in approval_notice(req)), length
+        seen.add(whole)
+    assert seen == {True, False}
 
 
 # ── Over a real connection ────────────────────────────────────────

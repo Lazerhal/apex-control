@@ -913,6 +913,7 @@ opens the other half or anything else in APEX, and no other key or sign-in opens
 
 2. Tell Claude Code, for every folder (`--scope user`). It keeps each key in `~/.claude.json`:
 
+       cd ~/repos/apex-control
        for half in read:READ propose:PROPOSE; do
          claude mcp add --transport http --scope user "apex-${half%%:*}" \
            http://127.0.0.1:8001/api/connector/mcp \
@@ -940,7 +941,8 @@ the change request for Forge, which opens a PR that only you merge. If it can't,
 
 What you read in the request is all that is done. A text too long for Telegram says so and is whole on
 the Approvals page, invisible characters and anything shaped like a key are refused, and the same
-proposal twice is one request. At most 10 an hour and 20 waiting; one you leave lapses after 14 days.
+proposal again, until the first is decided and done, is one request. At most 10 an hour and 20 waiting;
+one you leave lapses after 14 days.
 
 ### What it leaves out
 
@@ -957,10 +959,12 @@ until someone adds it there.
   Austin, and no reuse suggestions, which quote other projects.
 - **Secrets and what leads to them:** the environment variables document, and anything shaped like a key
   or token in any text, which shows as `[redacted]`.
-- **Private and personal:** mail, calendar, receipts, voice memos, what you ask Austin or Scout, and
-  notes, also where the nightly handoff quotes one.
-- **This PC:** machine readings, modes, power and internal addresses. A full path such as `/home/...`
-  shows as `[a path on this PC]` in any text. How to run a project does come along, with the `~/repos`
+- **Private and personal:** mail, calendar, receipts, what you ask Austin or Scout, and notes, also
+  where the nightly handoff quotes one. What you say in a voice memo comes along only once it is an idea
+  or a task.
+- **This PC:** machine readings, modes, power and a project's internal address. In any text, a full path
+  such as `/home/...` or `C:\...` shows as `[a path on this PC]`, and an address like `192.168.1.20` as
+  `[an address at home]`. How to run a project does come along, with the `~/repos`
   folder and ports its document names: a session needs those to work on it.
 - The approval requests themselves (only how many wait), events and error texts of jobs.
 
