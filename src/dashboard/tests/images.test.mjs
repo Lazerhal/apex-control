@@ -30,7 +30,7 @@ test('the shapes and limits match src/images.py', () => {
 describe('the paths', () => {
   test('ask for one project or all, within the API limit', () => {
     assert.equal(images.imagesQuery({ project: 'all', limit: 24 }), '?limit=24');
-    assert.equal(images.imagesQuery({ project: 'GGD', limit: 500 }), '?limit=200&project=GGD');
+    assert.equal(images.imagesQuery({ project: 'GGD', limit: 5000 }), '?limit=1000&project=GGD');
   });
   test('name the small copy or the whole image', () => {
     assert.equal(images.filePath('a', true), '/api/images/a/file?small=true');

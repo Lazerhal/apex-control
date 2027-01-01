@@ -11,9 +11,9 @@ umask 022  # the service runs as a user of its own, which must be able to read t
 COMFYUI=https://github.com/Comfy-Org/ComfyUI.git
 TAG=v0.50.0
 COMMIT=908b255d84823bcd8449ce149bdd1ef3706a6490
-# The model files' place at one fixed version of it. models.txt has their SHA-256 sums
+# The model files' place at one fixed version of it. models.txt has their SHA-256 sums, names and GB
 MODELS=https://huggingface.co/Comfy-Org/z_image_turbo/resolve/d24c4cf2a0cd98a42f23467e27e3d76ee9438b8e/split_files
-NEED_GB=25
+PACKAGES_GB=11  # unpacked, with room to unpack
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 home=${APEX_IMAGES_HOME:-$HOME/.local/share/apex-images}
@@ -38,23 +38,28 @@ if [[ ${1:-} == --check ]]; then
         && say "ok  ComfyUI $TAG" || { say "no  ComfyUI $TAG"; wrong=1; }
     packages_right && [[ $(readlink "$home/venv") == "$venv" ]] \
         && say "ok  its packages" || { say "no  its packages"; wrong=1; }
-    while read -r sum name; do
+    while read -r sum name _; do
         file_right "$sum" "$home/models/$name" && say "ok  $name" || { say "no  $name"; wrong=1; }
     done < "$here/models.txt"
     exit "$wrong"
 fi
 [[ $# == 0 ]] || die "no such option: $1 (only --check)"
-[[ $EUID != 0 ]] || die "run it without sudo"
+[[ $EUID != 0 || ${APEX_IMAGES_ALLOW_ROOT:-0} == 1 ]] || die "run it without sudo"
 [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]] || die "this is for 64-bit Linux (WSL)"
 [[ $("$python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) == 3.12 ]] \
     || die "it needs Python 3.12 ($python is not there or is another version)"
 "$python" -c 'import ensurepip' 2>/dev/null || die "first run: sudo apt install python3.12-venv"
 mkdir -p "$home/models"
 
-if ! { code_right && packages_right; }; then
-    free=$(df --output=avail -B1000000000 "$home" | tail -1)
-    (( free >= NEED_GB )) || die "it needs $NEED_GB GB free, and $home has $free GB"
-fi
+need=0
+{ code_right && packages_right; } || need=$PACKAGES_GB
+while read -r _ name gb; do
+    [[ -f $home/models/$name ]] && continue
+    there=$(stat -c %s "$home/models/$name.part" 2>/dev/null || echo 0)
+    need=$(( need + gb - there / 1000000000 ))
+done < "$here/models.txt"
+free=$(df --output=avail -B1000000000 "$home" | tail -1)
+(( free >= need )) || die "what is still to come needs $need GB free, and $home has $free GB"
 
 say "1/3 ComfyUI $TAG"
 if ! code_right; then
@@ -84,7 +89,7 @@ fi
 ln -sfn "$venv" "$home/venv"
 
 say "3/3 The image model (12.2 GB)"
-while read -r sum name; do
+while read -r sum name _; do
     target=$home/models/$name
     file_right "$sum" "$target" && { say "    $name is there"; continue; }
     mkdir -p "$(dirname "$target")"

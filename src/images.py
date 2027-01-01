@@ -67,7 +67,6 @@ MOST_IN_A_TURN = 8      # images before the other batch work gets a turn
 MOST_TRIES = 3          # of an image that APEX stopped in the middle of, before it counts as failed
 CLEAR_SECONDS = 30      # for the card's memory to come free, before and after a turn
 STOP_SECONDS = 12       # how long the API's own stop waits for a turn to end
-PAUSED = "APEX is paused (/pause)"
 OFF = "Making images is off. How to set it up is in the README, Image generation"
 
 
@@ -146,10 +145,14 @@ class Store:
                     or uuid.UUID(picture.id).hex != path.stem:
                 raise ValueError("not a request")
             datetime.fromisoformat(picture.created_at)
+            for name, kinds in (("prompt", str), ("requested_by", str), ("model", str), ("seed", int), ("tries", int),
+                                ("error", str | None), ("seconds", int | float | None)):
+                if not isinstance(getattr(picture, name), kinds):
+                    raise TypeError("not a request")
             if picture.project_id is not None:
                 uuid.UUID(picture.project_id)
-            if not isinstance(picture.prompt, str) or not isinstance(picture.tries, int):
-                raise TypeError("not a request")
+            if picture.made_at is not None:
+                datetime.fromisoformat(picture.made_at)
             return picture
         except (ValueError, TypeError, AttributeError) as e:  # a file someone else put there, or edited
             logger.warning("An image's request can't be read and is left out (%s)", type(e).__name__)
@@ -216,6 +219,7 @@ class Maker:
         self.making: str | None = None       # the image going now
         # Held while a request's file is read and then changed, so that a delete is never undone
         self.changing = asyncio.Lock()
+        self._loaded = False  # the model is read from disk: this turn has made an image
         self._task: asyncio.Task | None = None
         self._asked = False  # something was asked for since the queue was last looked at
 
@@ -315,18 +319,18 @@ class Maker:
         if not broker.enabled:
             raise NotNow("the GPU broker is off (GPU_BROKER), and without it images could run into a "
                          "game or a question")
-        if await self._is_paused():
-            raise NotNow(PAUSED)
+        await self._not_paused()
         async with broker.job(MODEL, gpu_broker.BATCH, TASK, stop_on_hold=True):
             # Nothing else of APEX runs on the card now: whatever keeps it busy is someone else's
             if busy := await self._busy():
                 raise NotNow(busy)
-            self.held_up = "ComfyUI is starting"
+            self.held_up, self._loaded = "ComfyUI is starting", False
             free = await self._make_room()
             try:
                 async with self.new_comfy() as maker:
                     try:
                         if await self._start(maker):
+                            self.held_up = None
                             await self._images(maker)
                     finally:
                         # Also when this is cancelled: the card is let go of in any case
@@ -334,13 +338,13 @@ class Maker:
             finally:
                 if not asyncio.current_task().cancelling():  # the API stops: it doesn't wait for this
                     await self._card_free(free)
-            self.held_up = None
 
     async def _start(self, maker: comfy.Comfy) -> bool:
         try:
             await self._while_allowed(maker.start(), None, gives_way=True)
             return True
         except comfy.NotRunning as e:
+            self.held_up = None
             # It would fail the same way every minute, each time taking the chat model off the card
             for picture in self._queue(await asyncio.to_thread(self.store.all)):
                 await self._failed(picture, str(e))
@@ -353,13 +357,13 @@ class Maker:
             if number and (busy := await self._busy()):  # a game that set no hold
                 raise NotNow(busy)
             picture = await self._next()
-            if picture is None or not await self._one(maker, picture, first=number == 0):
+            if picture is None or not await self._one(maker, picture):
                 return
 
-    async def _one(self, maker: comfy.Comfy, picture: Picture, first: bool) -> bool:
+    async def _one(self, maker: comfy.Comfy, picture: Picture) -> bool:
         """Makes one image. Returns whether the turn can go on."""
         if picture.tries >= MOST_TRIES:
-            await self._failed(picture, "APEX stopped each time while it made this one")
+            await self._failed(picture, f"APEX stopped or failed {MOST_TRIES} times while it made this one")
             return True
         if not await self._change(picture, status=MAKING, tries=picture.tries + 1):
             return True
@@ -369,14 +373,19 @@ class Maker:
             # The first reads the model from disk, which can take minutes: a question doesn't wait for
             # that. The others take seconds
             images = await self._while_allowed(
-                maker.make(picture.prompt, *picture.size, picture.seed), picture, gives_way=first)
+                maker.make(picture.prompt, *picture.size, picture.seed), picture,
+                gives_way=not self._loaded)
+            self._loaded = True
             seconds = round(time.monotonic() - started, 1)
             async with self.changing:
                 if await asyncio.to_thread(self.store.get, picture.id) is None:
                     return True
                 picture.status, picture.error, picture.seconds = MADE, None, seconds
                 picture.made_at = _now().isoformat()
-                await asyncio.to_thread(self.store.keep, picture, images[comfy.FULL], images[comfy.SMALL])
+                try:
+                    await asyncio.to_thread(self.store.keep, picture, images[comfy.FULL], images[comfy.SMALL])
+                except OSError as e:  # a full disk: made again, it would end the same way
+                    raise comfy.ComfyError(f"The image was made but could not be stored ({e.strerror})") from None
             await self._log(picture, started, None)
             await emit("image.made", "api", module="core", target=picture.id,
                        project_id=_project(picture), latency_ms=int(seconds * 1000),
@@ -411,8 +420,7 @@ class Maker:
         """Raises what this turn has to stop for, if anything."""
         if held := await self.broker.batch_held():
             raise NotNow(held)
-        if await self._is_paused():
-            raise NotNow(PAUSED)
+        await self._not_paused()
         if gives_way and any(job["kind"] == gpu_broker.INTERACTIVE for job in self.broker.status()["waiting"]):
             raise _GiveWay
 
@@ -442,11 +450,14 @@ class Maker:
             return await card_busy()
         return await self._card_busy()
 
-    async def _is_paused(self) -> bool:
-        if self._paused is None:
-            from src.night_batch import apex_paused
-            return await apex_paused()
-        return await self._paused()
+    async def _not_paused(self) -> None:
+        from src import night_batch
+        try:
+            paused = await (self._paused or night_batch.apex_paused)()
+        except Exception as e:  # the database is away for a moment: better not than against a pause
+            raise NotNow(f"APEX can't tell whether it is paused ({type(e).__name__})") from None
+        if paused:
+            raise NotNow("APEX is paused (/pause)")
 
     async def _make_room(self) -> int | None:
         """Takes Ollama's models off the card, which Ollama does by itself only for a model of its
@@ -492,7 +503,8 @@ class Maker:
 _maker: Maker | None = None
 
 
-def get_maker() -> Maker:
+async def get_maker() -> Maker:
+    """On the event loop (so async): two calls at once never make two."""
     global _maker
     if _maker is None:
         _maker = Maker(Store(Path(get_settings().images_dir).expanduser()))
@@ -512,7 +524,7 @@ async def run_job() -> str:
     starts the work, which goes on behind it."""
     from src.scheduler.jobs import SKIPPED
     if get_settings().image_generation:
-        get_maker().kick()
+        (await get_maker()).kick()
     return SKIPPED
 
 

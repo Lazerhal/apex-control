@@ -43,7 +43,7 @@ export const MAX_PROMPT = 2000;
 export const MOST_AT_ONCE = 4;
 
 export const PAGE = 24;
-export const MAX_LIMIT = 200; // the API's largest page
+export const MAX_LIMIT = 1000; // the API's largest page
 
 export const emptyForm: ImageForm = { prompt: '', project: '', shape: 'square', count: 1 };
 

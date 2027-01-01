@@ -47,7 +47,7 @@ async def _get(maker: Maker, image_id: uuid.UUID) -> Picture:
 
 
 @router.get("", response_model=ImageList)
-async def list_images(project: ProjectKeyRef | None = None, limit: int = Query(24, ge=1, le=200),
+async def list_images(project: ProjectKeyRef | None = None, limit: int = Query(24, ge=1, le=1000),
                       db: AsyncSession = Depends(get_db), maker: Maker = Depends(get_maker)):
     """The newest first. `project` is a live project's key."""
     project_id = await _project_id(db, project) if project else None

@@ -1,11 +1,16 @@
 """Image generation (src/images.py, src/comfy.py, /api/images) against a stand-in for ComfyUI. No model
 and no GPU: what the real ComfyUI does is only known once it runs on Hunter's PC."""
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import re
+import shutil
 import stat
 import struct
+import subprocess
+import sys
 import uuid
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -378,6 +383,9 @@ async def test_a_question_stops_the_start_and_the_loading(maker, comfyui):
                 await asyncio.sleep(10)
             return await comfyui(request)
     maker.new_comfy = lambda: comfy.Comfy(transport=Slow(), poll_seconds=0.01)
+    # One that is given up on comes first: the next is still the one that loads the model
+    maker.store.save(images.Picture(id=str(uuid.uuid4()), created_at="2026-01-01T00:00:00+00:00", prompt="x",
+                                    shape="square", seed=1, requested_by="t", status="making", tries=3))
     picture, = await ask(maker)
     await done(maker)
     await asyncio.gather(*questions)
@@ -434,7 +442,7 @@ async def test_an_old_reason_is_not_shown_once_it_is_over(maker, presence, comfy
     maker.new_comfy = lambda: comfy.Comfy(transport=httpx.MockTransport(start), poll_seconds=0.01)
     maker.kick()
     await done(maker)
-    assert seen[0] == "ComfyUI is starting" and seen[2] is None and maker.why_waiting() is None
+    assert seen[0] == "ComfyUI is starting" and set(seen[1:]) == {None} and maker.why_waiting() is None
 
 
 async def test_images_wait_behind_what_runs_and_say_so(maker):
@@ -544,16 +552,34 @@ async def test_deleting_the_one_being_made_stops_it_and_leaves_nothing(maker, co
         uuid.UUID(kept.id).hex}
 
 
-async def test_a_full_disk_is_said_and_given_up_after_three_times(maker, monkeypatch):
-    def full(*args): raise OSError("no space")
+async def test_a_full_disk_is_said(maker, comfyui, monkeypatch):
+    def full(*args): raise OSError(28, "No space left on device")
     monkeypatch.setattr(maker.store, "keep", full)
+    picture, = await ask(maker)
+    await done(maker)
+    assert "could not be stored (No space left on device)" in now(maker, picture).error
+    assert len(comfyui.graphs) == 1
+
+
+async def test_what_nobody_foresaw_is_tried_three_times(maker, comfyui):
+    async def odd(): raise RuntimeError(SECRET)
+    comfyui.during = odd
     picture, = await ask(maker)
     for _ in range(3):
         await done(maker)
-        assert "OSError" in maker.why_waiting()
+        assert maker.why_waiting() == "something failed (RuntimeError). APEX tries again"
         maker.kick()
     await done(maker)
-    assert now(maker, picture).status == "failed"
+    assert now(maker, picture).status == "failed" and len(comfyui.graphs) == 3
+
+
+async def test_a_database_that_is_away_costs_no_try(maker, comfyui):
+    async def away(): raise OSError("no database")
+    maker._paused = away
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).tries == 0 and "can't tell whether it is paused" in maker.why_waiting()
+    assert comfyui.calls == []
 
 
 async def test_files_that_are_no_request_are_left_out(maker):
@@ -563,7 +589,8 @@ async def test_files_that_are_no_request_are_left_out(maker):
     (folder / "notes.json").write_text("[]")
     (folder / f"{uuid.uuid4().hex}.json").write_text("{broken")
     good = json.loads((folder / f"{uuid.UUID(picture.id).hex}.json").read_text())
-    for wrong in ({"id": 5}, {"project_id": "shop"}, {"prompt": None}, {"created_at": 5}, {"shape": []}):
+    for wrong in ({"id": 5}, {"project_id": "shop"}, {"prompt": None}, {"created_at": 5}, {"shape": []}, {"seed": None},
+                  {"made_at": "soon"}, {"seconds": "3"}):
         other = str(uuid.uuid4())
         (folder / f"{uuid.UUID(other).hex}.json").write_text(json.dumps({**good, "id": other, **wrong}))
     (folder / f"{uuid.uuid4().hex}.json").write_text((folder / f"{uuid.UUID(picture.id).hex}.json").read_text())
@@ -670,6 +697,7 @@ async def test_a_deleted_projects_images_stay(client, on):
 async def test_by_hand(client, on, comfyui, capsys):
     assert await images.try_one("A deer", "square", client, poll_seconds=0.01) == 0
     assert "ok: made in" in capsys.readouterr().out
+    await done(on)
     comfyui.up = httpx.ConnectError
     assert await images.try_one("A deer", "square", client, poll_seconds=0.01) == 1
     assert "failed: The image service isn't there" in capsys.readouterr().out
@@ -695,7 +723,9 @@ async def test_the_real_checks_are_the_ones_used(maker, monkeypatch):
     monkeypatch.setattr(run, "card_busy", busy)
     monkeypatch.setattr(night_batch, "apex_paused", paused)
     maker._card_busy = maker._paused = None
-    assert await maker._busy() == "busy" and await maker._is_paused() is True
+    assert await maker._busy() == "busy"
+    with pytest.raises(images.NotNow, match="paused"):
+        await maker._not_paused()
 
 
 # ── infra/images ──────────────────────────────────────────────────
@@ -722,7 +752,78 @@ def test_everything_it_gets_is_at_one_version_with_its_sum():
     for at, line in enumerate(lines):
         if line in packages:
             assert re.fullmatch(r"    --hash=sha256:[0-9a-f]{64}( \\)?", lines[at + 1])
-    assert all(re.fullmatch(r"[0-9a-f]{64} [\w/.]+", line) for line in unit("models.txt").splitlines())
+    assert all(re.fullmatch(r"[0-9a-f]{64} [\w/.]+ \d+", line) for line in unit("models.txt").splitlines())
     setup = unit("setup.sh")
     assert re.search(r"^COMMIT=[0-9a-f]{40}$", setup, re.M) and re.search(r"/resolve/[0-9a-f]{40}/", setup)
     assert "--require-hashes" in setup and "--only-binary :all:" in setup
+
+
+# Stand-ins for the programs setup.sh calls: they write down what they were asked and get nothing
+FAKES = {
+    "git": """
+case "$*" in
+  "init -q "*) mkdir -p "$3" ;;
+  *"rev-parse FETCH_HEAD"*) echo "$FAKE_COMMIT" ;;
+  *"rev-parse HEAD") cat "$2/HEAD" 2>/dev/null || exit 1 ;;
+  *"checkout -q "*) echo "${@: -1}" > "$2/HEAD"; touch "$2/requirements.txt" ;;
+esac""",
+    "curl": """
+while [[ $1 != --output ]]; do shift; done
+printf '%s' "$FAKE_MODEL" > "$2" """,
+    "python3.12": """
+case "$*" in
+  *version_info*) echo 3.12 ;;
+  "-m venv "*) mkdir -p "$3/bin"; cp "$0" "$3/bin/python" ;;
+  *get_device_name*) echo "  A card" ;;
+esac""",
+}
+
+
+@pytest.fixture
+def setup(tmp_path):
+    """Runs a copy of setup.sh whose models are one small file."""
+    bin_, here, home = tmp_path / "bin", tmp_path / "infra", tmp_path / "home"
+    for folder in (bin_, here):
+        folder.mkdir()
+    for name, body in FAKES.items():
+        (bin_ / name).write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "$FAKE_LOG"\n{body}\n')
+        (bin_ / name).chmod(0o755)
+    for name in ("setup.sh", "requirements.txt"):
+        shutil.copy(ROOT / "infra/images" / name, here)
+    (here / "models.txt").write_text(f"{hashlib.sha256(b'a model').hexdigest()} vae/ae.safetensors 1\n")
+    log = tmp_path / "log"
+    commit = re.search(r"^COMMIT=(\w+)$", (here / "setup.sh").read_text(), re.M)[1]
+
+    def run(*args, **env):
+        log.write_text("")
+        done = subprocess.run(["bash", str(here / "setup.sh"), *args], capture_output=True, text=True, timeout=30, env={
+            "PATH": f"{bin_}:{os.environ['PATH']}", "HOME": str(tmp_path), "FAKE_LOG": str(log),
+            "FAKE_COMMIT": commit, "FAKE_MODEL": "a model", "APEX_IMAGES_HOME": str(home),
+            "APEX_IMAGES_PYTHON": str(bin_ / "python3.12"), "APEX_IMAGES_ALLOW_ROOT": "1", **env})
+        return done, log.read_text()
+    run.home = home
+    return run
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="setup.sh is for Linux")
+def test_setup_gets_everything_once(setup):
+    assert setup("--check")[0].returncode == 1
+    done, asked = setup()
+    assert done.returncode == 0, done.stderr
+    assert "--require-hashes" in asked and asked.count("curl ") == 1
+    assert (setup.home / "models/vae/ae.safetensors").read_text() == "a model"
+    assert (setup.home / "comfyui/HEAD").exists() and (setup.home / "venv/bin/python").exists()
+    checked, _ = setup("--check")
+    assert checked.returncode == 0 and checked.stdout.count("ok ") == 3
+    done, asked = setup()
+    assert done.returncode == 0 and "curl" not in asked and "pip install" not in asked and "fetch" not in asked
+
+
+def test_setup_refuses_another_file_or_version(setup):
+    done, _ = setup(FAKE_MODEL="something else")
+    assert done.returncode == 1 and "is not the file APEX was made for" in done.stderr
+    assert not [f for f in (setup.home / "models").rglob("*") if f.is_file()]
+    shutil.rmtree(setup.home)
+    done, asked = setup(FAKE_COMMIT="0" * 40)
+    assert done.returncode == 1 and "Nothing was installed" in done.stderr
+    assert "pip install" not in asked and not (setup.home / "comfyui").exists()
