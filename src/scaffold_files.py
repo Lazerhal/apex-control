@@ -178,7 +178,7 @@ def points(body: str, prose: bool = False) -> list[str]:
     section without a list gives its paragraphs. prose: paragraphs between the lists count too. Code
     blocks are left out, unless there is nothing else."""
     lines, code = _without_code(body.splitlines())
-    return _points(lines, prose) or _points(code, prose)
+    return _points(lines if "".join(lines).strip() else code, prose)
 
 
 def _points(lines: list[str], prose: bool) -> list[str]:

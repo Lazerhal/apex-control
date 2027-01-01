@@ -206,6 +206,8 @@ def test_points_of_a_section():
 def test_code_blocks_in_a_section():
     steps = "1. Install it\n   ```sh\n   # the server\n   - npm i\n   ```\n   and start it\n2. Try it"
     assert starter.points(steps) == ["Install it and start it", "Try it"]
+    assert starter.points("- TBD\n```\n1. Delete the database\n```") == []
+    assert starter.points("```\n1. Draw it\n2. Build it\n```") == ["Draw it", "Build it"]
     assert starter.points("Look:\n~~~~\n```\n# x\n~~~~\nThen decide.") == ["Look:", "Then decide."]
     assert starter.points("```\n1. one\n2. two\n```") == ["one", "two"]  # a model's habit: all of it in a block
     assert starter.points("- one\n```\n- two") == ["one", "two"]  # never closed
