@@ -33,6 +33,7 @@ from src.scribe.store import Store
 TEXT = 2_000          # one field in a list
 LONG_TEXT = 20_000    # one field of a single thing
 ANSWER = 40_000       # a whole list: Claude Code writes an answer over 50,000 characters to a file
+MOST_UNDER_WAY = 30
 NOT_OPEN_TASKS = ("done", "cancelled")
 URGENCY = ("critical", "high", "medium", "low")
 # Who made a finding, as the start of its reference (Draft.ref): only these are given. So not those of
@@ -385,7 +386,7 @@ async def get_status(db: AsyncSession, args: NoArguments) -> dict:
     under_way = (await db.execute(
         select(ChangeRequest, Project).join(Project, Project.id == ChangeRequest.project_id)
         .where(in_reach(), ChangeRequest.status.not_in(tuple(FINISHED)))
-        .order_by(ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(30))).all()
+        .order_by(ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(MOST_UNDER_WAY + 1))).all()
     failing = await db.scalars(select(JobsRegistry.name).where(JobsRegistry.last_result == "failed")
                                .order_by(JobsRegistry.name))
     return {
@@ -393,7 +394,8 @@ async def get_status(db: AsyncSession, args: NoArguments) -> dict:
         "change_requests_under_way": [
             {"request": cr.key, "project": label(p), "status": cr.status,
              "asks_for": shown(cr.text, 300), "pull_request": shown(cr.pr_url),
-             "asked": shown(cr.created_at)} for cr, p in under_way],
+             "asked": shown(cr.created_at)} for cr, p in under_way[:MOST_UNDER_WAY]],
+        "older_change_requests_left_out": len(under_way) > MOST_UNDER_WAY,
         "jobs_whose_last_run_failed": list(failing)}
 
 

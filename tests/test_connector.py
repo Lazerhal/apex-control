@@ -221,7 +221,7 @@ async def test_notifications_get_no_answer(pc):
     (b'{"id": 1, "method": "ping"}', -32600), (b'{"jsonrpc": "2.0", "id": null, "method": "ping"}', -32600),
     (b'{"jsonrpc": "2.0", "id": true, "method": "ping"}', -32600),
     (b'{"jsonrpc": "2.0", "id": "\\ud800", "method": "ping"}', -32600),
-    (b'{"jsonrpc": "2.0", "id": 1, "method": ["ping"]}', -32600),
+    (b'{"jsonrpc": "2.0", "id": 1, "method": ["ping"]}', -32600), (b'{"jsonrpc": "2.0", "id": 1}', -32600),
     (b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": [1]}', -32600)])
 async def test_bodies_that_make_no_sense(pc, body, code):
     res = await pc.post(URL, headers={**bearer(READ_KEY), "Content-Type": "application/json"}, content=body)
@@ -639,6 +639,16 @@ async def test_status(pc, client, apx, db):
     assert status["paused"] and status["approvals_waiting_for_hunter"] == 1
     assert status["change_requests_under_way"][0]["asks_for"] == "Fix the heading"
     assert status["jobs_whose_last_run_failed"] == ["Backup"] and "hidden" not in json.dumps(status)
+    assert status["older_change_requests_left_out"] is False
+
+
+async def test_status_says_when_it_leaves_some_out(pc, client, apx, monkeypatch):
+    monkeypatch.setattr(reading, "MOST_UNDER_WAY", 2)
+    for n in range(3):
+        await client.post("/api/change-requests", json={"project": "APX", "text": f"Change {n}"})
+    status = await read(pc, "get_status")
+    assert [r["asks_for"] for r in status["change_requests_under_way"]] == ["Change 2", "Change 1"]
+    assert status["older_change_requests_left_out"] is True
 
 
 # ── Proposing ─────────────────────────────────────────────────────
