@@ -32,7 +32,7 @@ import re
 import sys
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -199,6 +199,7 @@ class Look:
     code: int | None = None
     tests: int | None = None
     refused: str | None = None
+    source: str | None = None  # source_of the project when it was looked at
 
 
 # In a test folder, or named like a test, but none
@@ -255,15 +256,20 @@ def source_of(project: Project) -> str:
 
 def _remember(seen: Look, today: date):
     def change(project: Project, memory: Memory) -> None:
-        memory.refused, source = seen.refused, source_of(project)
-        if not seen.refused:
+        source = source_of(project)
+        if seen.source not in (None, source):
+            pass  # its branch or checkout was changed during the look: the next one reads the new one
+        elif not seen.refused:
             memory.first, memory.commit = seen.first, seen.commit
             memory.code, memory.tests, memory.looked, memory.source = seen.code, seen.tests, today, source
-        elif memory.source and source != memory.source and (
-                project.local_path or not memory.source.startswith(source)):
+            memory.refused = None
+        else:
+            memory.refused = seen.refused
             # What another branch or checkout had says nothing about this one. Without a checkout now, what
             # the last one had of the same branch stays
-            memory.first = memory.commit = memory.code = memory.tests = memory.looked = memory.source = None
+            if memory.source and source != memory.source and (
+                    project.local_path or not memory.source.startswith(source)):
+                memory.first = memory.commit = memory.code = memory.tests = memory.looked = memory.source = None
         if project.stage != ProjectStage.live.value:
             # A paused one with an address may have been live: that says nothing about when
             if not launched(project):
@@ -320,7 +326,7 @@ async def _reads_whole(db: AsyncSession, now: datetime) -> set[tuple[str, str]]:
 
 async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> dict[uuid.UUID, dict]:
     """What each project earned in the last MONTH_DAYS days, as Facts takes it."""
-    ids = {p.key: p.id for p in projects if p.key}
+    every, ids = [p.id for p in projects], {p.key: p.id for p in projects if p.key}
     needed = defaultdict(set)
     for account in income_accounts():
         for key in [account.account] if account.products is None else account.products.values():
@@ -328,11 +334,11 @@ async def _income(db: AsyncSession, projects: list[Project], now: datetime) -> d
                 needed[ids[key]].add((account.source, account.account))
     whole, net, other, in_part = await _reads_whole(db, now), defaultdict(int), set(), set()
     earned = set(await db.scalars(select(IncomeRecord.project_id).distinct().where(
-        IncomeRecord.project_id.in_(ids.values()))))
+        IncomeRecord.project_id.in_(every))))
     for project_id, source, account, currency, minor, partly in await db.execute(
             select(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account, IncomeRecord.currency,
                    func.sum(IncomeRecord.net_minor), func.bool_or(IncomeRecord.partly_refunded))
-            .where(IncomeRecord.project_id.in_(ids.values()),
+            .where(IncomeRecord.project_id.in_(every),
                    IncomeRecord.occurred_at >= now - timedelta(days=MONTH_DAYS))
             .group_by(IncomeRecord.project_id, IncomeRecord.source, IncomeRecord.account,
                       IncomeRecord.currency)):
@@ -600,7 +606,8 @@ async def _look_at_all(session_factory, key: str | None = None) -> tuple[dict[uu
     for project in projects:
         name = project.key or project.apex_id
         try:
-            looks[project.id] = await look(project, Memory.of(project.metadata_))
+            looks[project.id] = replace(await look(project, Memory.of(project.metadata_)),
+                                        source=source_of(project))
         except Exception as e:  # one project that fails doesn't keep the others from their turn
             why = f"git: {e}" if isinstance(e, GitFailed) else f"an error, {type(e).__name__}"
             logger.exception("The main branch of %s could not be looked at for its scorecard", name)

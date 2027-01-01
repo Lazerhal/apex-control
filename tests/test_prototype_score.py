@@ -483,6 +483,19 @@ async def test_what_was_read_of_another_branch_or_checkout_is_forgotten(db, shop
     assert (await cards()).builds == []
 
 
+async def test_a_look_at_what_was_changed_meanwhile_does_not_count(db, shop, monkeypatch):
+    real = score.look
+
+    async def look(project, before):
+        seen = await real(project, before)
+        await db.execute("update projects set primary_branch = 'release'")
+        return seen
+    monkeypatch.setattr(score, "look", look)
+    await score.save(model=Model(), now=NOW)
+    memory = await kept(db, shop["id"])
+    assert memory["first"] is None and memory["source"] is None and memory["waiting"] == str(TODAY)
+
+
 async def test_a_failure_does_not_keep_the_others_from_their_turn(client, db, shop, repo, monkeypatch):
     await client.post("/api/projects", json={"name": "Other", "type": "saas", "key": "OTH", "stage": "live"})
     await db.execute("update projects set local_path = $1", str(repo.folder))
@@ -765,6 +778,13 @@ async def test_income_that_ledger_read_whole(db, shop):
     assert await earned(db, shop) == (None, "Ledger hasn't read all of the last 30 days")
     await read_whole(db)
     assert await earned(db, shop) == (10.0, None)
+
+
+async def test_income_of_a_project_without_a_key_counts(db, shop):
+    await income(db, shop["id"], 1250)
+    await read_whole(db)
+    await db.execute("update projects set key = null")
+    assert await earned(db, shop) == (12.5, None)
 
 
 async def test_income_in_another_currency_is_not_added_up(db, shop):
