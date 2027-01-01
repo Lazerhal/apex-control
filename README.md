@@ -998,7 +998,7 @@ Setting it up, once. Access comes first, so the address is never on the internet
 
 1. In the Cloudflare dashboard: Zero Trust, Access controls, Applications, **Create new application**,
    **Self-hosted and private**. Public hostname: `claude` and `lazerhal.dev`, path empty. Policy: the one
-   `apex.lazerhal.dev` has, which allows only you. Create it.
+   `apex.lazerhal.dev` has (look that it allows only you). Create it.
 2. Open it again (Edit) and, under **Advanced settings**, turn on **Managed OAuth**. Allowed redirect URIs:
    `https://claude.ai/api/mcp/auth_callback`. Leave "Allow localhost clients" and "Allow loopback clients"
    off. Save.
