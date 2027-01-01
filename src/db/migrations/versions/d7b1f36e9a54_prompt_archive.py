@@ -1,7 +1,7 @@
 """prompt_archive: prompts that worked, what they gave and which model did it
 
 Revision ID: d7b1f36e9a54
-Revises: d7a1f3c58e24
+Revises: c4a7e29d5b13
 Create Date: 2026-12-30 21:00:00.000000
 
 """
@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'd7b1f36e9a54'
-down_revision: Union[str, Sequence[str], None] = 'd7a1f3c58e24'
+down_revision: Union[str, Sequence[str], None] = 'c4a7e29d5b13'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

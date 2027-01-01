@@ -17,7 +17,8 @@ from src.ledger.rules import KINDS as INCOME_KINDS, SOURCES as INCOME_SOURCES
 from src.ledger.rules import CLAUDE_ORIGINS, CLAUDE_TOKEN_KINDS
 from src.ledger.rules import (
     BILLING as LEDGER_BILLING, CRITICALITY as LEDGER_CRITICALITY,
-    DEPENDENCY_STATUSES as LEDGER_DEPENDENCY_STATUSES, VENDOR_CATEGORIES as LEDGER_CATEGORIES,
+    DEPENDENCY_STATUSES as LEDGER_DEPENDENCY_STATUSES,
+    PURCHASE_SOURCES as LEDGER_PURCHASE_SOURCES, VENDOR_CATEGORIES as LEDGER_CATEGORIES,
     VENDOR_SOURCES as LEDGER_SOURCES, VENDOR_STATUSES as LEDGER_STATUSES)
 from src.machine.power_rules import EVENT_KINDS as POWER_EVENT_KINDS, EVENT_SOURCES as POWER_EVENT_SOURCES, STAGES as POWER_STAGES, UPS_SOURCES
 from src.machine.sensors import SOURCES as MACHINE_SOURCES
@@ -957,6 +958,33 @@ class LedgerDependency(Base):
                         name="ck_ledger_dependencies_share"),
         UniqueConstraint("vendor_id", "project_id", name="uq_ledger_dependencies_vendor_project"),
         Index("idx_ledger_dependencies_project", "project_id"),
+    )
+
+
+class LedgerPurchase(Base):
+    """One thing bought once (src/ledger/purchases.py), as Hunter booked it. A record only: it is in
+    no monthly figure, and nothing here pays."""
+    __tablename__ = "ledger_purchases"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # None: shared, or a project that was removed for good
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    bought_on = Column(Date, nullable=False)
+    shop = Column(String(100), nullable=False)
+    amount_usd = Column(Numeric(10, 2), nullable=False)  # what was paid, tax included
+    tax_usd = Column(Numeric(10, 2))  # the tax in it, when known
+    note = Column(String(500))
+    source = Column(String(10), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("amount_usd > 0", name="ck_ledger_purchases_amount"),
+        CheckConstraint("tax_usd IS NULL OR (tax_usd >= 0 AND tax_usd <= amount_usd)",
+                        name="ck_ledger_purchases_tax"),
+        CheckConstraint(f"source IN {sql_list(LEDGER_PURCHASE_SOURCES)}",
+                        name="ck_ledger_purchases_source"),
+        Index("idx_ledger_purchases_bought_on", "bought_on"),
+        Index("idx_ledger_purchases_project", "project_id"),
     )
 
 

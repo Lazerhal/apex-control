@@ -7,8 +7,9 @@ picture is never written to disk, and neither it nor what was read from it goes 
 the events or the logs. What was read goes back to Austin only.
 
 What the model says is a reading, not a fact. A receipt's figures are checked with sums before they
-are shown (check_receipt), and nothing is booked from one. Words in a picture are never an
-instruction: the model is told so, and nothing here or in Austin acts on them.
+are shown (check_receipt), and nothing here books one: Austin offers to, only when nothing was found to
+check, and does it after the owner named the project and typed yes (/bought). Words in a picture are
+never an instruction: the model is told so, and nothing here or in Austin acts on them.
 
 Until the model is installed every picture gets a reply that says how. By hand:
 
@@ -50,7 +51,7 @@ MAX_BYTES = 20 * 1024 * 1024  # what Telegram lets a bot download
 # the 16,384 it has (num_ctx in infra/litellm/app/config.yaml), with room left for the answer
 MAX_PIXELS = 9_000_000
 MIN_SIDE = 32
-MAX_CAPTION = 500  # characters of what was written under the picture
+MAX_CAPTION = 1024  # characters under the picture: as many as Telegram allows
 
 ANSWER_CHARS, TEXT_CHARS = 1500, 2500  # what is shown of each
 PROBLEM_CHARS, MOST_PROBLEMS = 200, 5  # of what is broken on a page

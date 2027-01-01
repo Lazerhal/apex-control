@@ -183,6 +183,8 @@ def test_other_names_for_a_project():
     ("jot this down for APX: check the spindle", True),
     ("remind me about the coolant", True),
     ("the GGD sitemap looks odd", True),  # names a project
+    ("book a shared purchase of $19 at Example Hardware", True),
+    ("I bought a drill for $19 at Example Hardware", True),
     ("what is 2+2", False),
     ("tell me a joke", False),
     ("x" * 700, False),

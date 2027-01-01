@@ -25,10 +25,10 @@ RUN, ASK, REFUSE, UNCLEAR = "run", "ask", "refuse", "unclear"
 READ_ONLY = frozenset({"status", "projects", "today", "inbox", "costs", "approvals", "help",
                        "brief", "weekly", "recommend"})
 # Read only without an argument; with one, they change something
-READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task", "decide", "friction"})
+READ_ONLY_BARE = frozenset({"gpu", "mode", "ups", "note", "task", "decide", "friction", "bought"})
 READ_ONLY_KEYED = frozenset({"project", "summary", "missing"})  # /<name> KEY
 CHANGES = frozenset({"task", "note", "idea", "forge", "scout", "mode", "pause", "resume", "gpu",
-                     "shutdown", "reboot", "new", "build", "decide", "friction"})
+                     "shutdown", "reboot", "new", "build", "decide", "friction", "bought"})
 # Decisions on an approval request: only ever typed
 TYPED_ONLY = frozenset({"approve", "reject", "confirm", "promote"})
 # Words the rules read as part of a request, never as a project's name
@@ -47,7 +47,7 @@ RESERVED = frozenset(
        "check", "any", "all", "under", "task", "idea", "note", "mode", "says", "saying",
        "restart", "reboot", "shut", "down", "power", "pause", "resume", "search", "look", "find",
        "out", "have", "ask", "get", "me", "you", "can", "could", "would", "will", "want",
-       "need", "like", "let", "lets", "hey", "hi", "okay", "ok", "so"})
+       "need", "like", "let", "lets", "hey", "hi", "okay", "ok", "so", "book", "shared"})
 MODES = {"normal": "normal", "quiet": "quiet", "quiet build": "quiet", "covert": "covert",
          "covert sleep": "covert", "high": "high", "high performance": "high",
          "performance": "high"}
@@ -246,7 +246,7 @@ _NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 
 REQUEST_WORDS = re.compile(
     r"^(?:add|create|make|put|log|save|write|take|jot|record|note|task|idea|new|remind|switch|"
     r"change|set|turn|shut|restart|reboot|power|pause|resume|research|look\s+up|search|scout|"
-    r"forge|build)\b",
+    r"forge|build|book|bought|i\s+bought)\b",
     re.IGNORECASE)
 
 
@@ -487,7 +487,9 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
         return None
     if name in READ_ONLY_BARE and not args:
         return Understood(RUN, f"/{name}")
-    if name in ("task", "note", "decide", "friction") and len(args) == 1:  # what the project has of them
+    if name == "bought" and args[0].lower() == "shared":  # for no project
+        return Understood(ASK if len(args) == 2 else RUN, " ".join(("/bought shared", *args[1:])))
+    if name in ("task", "note", "decide", "friction", "bought") and len(args) == 1:  # what the project has of them
         return Understood(RUN, f"/{name} {key}") if (key := _key_in(args[0], keys)) else None
     if name == "forge" and args[:1] == ["status"] and len(args) == 1:
         return Understood(RUN, "/forge status")
@@ -498,7 +500,7 @@ def check_command(command: str, keys: frozenset[str], commands: frozenset[str]) 
             return Understood(RUN, f"/decide {key} {args[1]}") if (key := _key_in(args[0], keys)) else None
         if not _HAS_WHY.search(args[1]):
             return None
-    if name in ("task", "note", "forge", "decide", "friction"):
+    if name in ("task", "note", "forge", "decide", "friction", "bought"):
         if len(args) < 2 or not (key := _key_in(args[0], keys)) or args[0].lower() in (
                 "status", "cancel", "lite", "grok", "hide", "unhide"):
             return None
