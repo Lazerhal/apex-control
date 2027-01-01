@@ -162,12 +162,18 @@ def _unsigned(alg, secret=None):
     return f"{body}.{base64.urlsafe_b64encode(mac).rstrip(b'=').decode()}"
 
 
-@pytest.mark.parametrize("forged", [
-    "", "x", "a.b.c", "é", "x" * 10_000, _unsigned("none"), _unsigned("RS256"),
-    _unsigned("HS256", _public_pem(CLOUDFLARE)),  # signed with the public key as if it were a secret
-    _unsigned("HS256", json.dumps(_public(CLOUDFLARE)).encode())])
-async def test_forged_statements(door, forged):
-    res = await door.post("/mcp", json=PING, headers={"Cf-Access-Jwt-Assertion": forged.encode()})
+# Made in the test, not here: a parameter's value is in the test's name, and the shards compare names
+FORGED = {
+    "empty": lambda: "", "a letter": lambda: "x", "three parts": lambda: "a.b.c", "not ASCII": lambda: "\u00e9",
+    "too long": lambda: "x" * 10_000, "no algorithm": lambda: _unsigned("none"), "no signature": lambda: _unsigned("RS256"),
+    "the public key as a secret": lambda: _unsigned("HS256", _public_pem(CLOUDFLARE)),
+    "the public key as JSON as a secret": lambda: _unsigned("HS256", json.dumps(_public(CLOUDFLARE)).encode()),
+}
+
+
+@pytest.mark.parametrize("what", FORGED)
+async def test_forged_statements(door, what):
+    res = await door.post("/mcp", json=PING, headers={"Cf-Access-Jwt-Assertion": FORGED[what]().encode()})
     assert res.status_code == 403
 
 
