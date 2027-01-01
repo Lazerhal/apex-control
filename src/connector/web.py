@@ -51,6 +51,8 @@ AT_ONCE = asyncio.Semaphore(4)
 REFUSALS = FailureLimiter(limit=5, window=60)
 
 LEEWAY_SECONDS = 30
+# For one request, its wait for a turn and the reading of it included
+ANSWER_SECONDS = 45
 LONGEST_STATEMENT = 8_192
 
 
@@ -155,18 +157,27 @@ async def _wrong_with(statement: str) -> str | None:
     return None
 
 
-def _from_the_tunnel(request: Request) -> bool:
-    """Whether this came from a program on this PC (cloudflared), for the connector's own address."""
+def _from_this_pc(request: Request) -> bool:
+    """Whether a program on this PC asks, as cloudflared does."""
     try:
-        here = ipaddress.ip_address(request.client.host if request.client else "").is_loopback
+        return ipaddress.ip_address(request.client.host if request.client else "").is_loopback
     except ValueError:
         return False
-    return here and request.headers.getlist("host") == [get_settings().apex_connector_web_host]
+
+
+def _log_refusal(why: str) -> None:
+    if not REFUSALS.retry_after("any"):
+        REFUSALS.record_failure("any")
+        logger.warning("The Claude connector's web address refused a request: %s", why)
 
 
 async def let_in(request: Request) -> None:
     """Refuses everyone but Hunter, signed in through Cloudflare Access."""
-    if get_settings().connector_web_problems or not _from_the_tunnel(request):
+    settings = get_settings()
+    if settings.connector_web_problems or not _from_this_pc(request):
+        raise HTTPException(404, "Not Found")
+    if request.headers.getlist("host") != [settings.apex_connector_web_host]:
+        _log_refusal("it asked for another address than the one in APEX_CONNECTOR_WEB_HOST")
         raise HTTPException(404, "Not Found")
     statements = request.headers.getlist(STATEMENT)
     if not statements:
@@ -181,9 +192,7 @@ async def let_in(request: Request) -> None:
             raise HTTPException(503, "The sign-in can't be checked just now",
                                 headers={"Retry-After": "60"}) from None
     if wrong:
-        if not REFUSALS.retry_after("any"):
-            REFUSALS.record_failure("any")
-            logger.warning("The Claude connector's web address refused a request: %s", wrong)
+        _log_refusal(wrong)
         raise HTTPException(403, "Forbidden")
 
 
@@ -198,8 +207,11 @@ async def _answer(request: Request) -> Response:
     if wait := REQUESTS.retry_after("any"):
         raise HTTPException(429, "Too many requests to the connector", headers={"Retry-After": str(wait)})
     REQUESTS.record_failure("any")
-    async with AT_ONCE:
-        return await connector.handle(request, connector.READ, ACTOR)
+    try:
+        async with asyncio.timeout(ANSWER_SECONDS), AT_ONCE:
+            return await connector.handle(request, connector.READ, ACTOR)
+    except TimeoutError:
+        raise HTTPException(503, "That took too long", headers={"Retry-After": "10"}) from None
 
 
 async def app(scope, receive, send) -> None:
@@ -255,7 +267,7 @@ async def listening():
     problems = settings.connector_web_problems
     if problems:
         if any(getattr(settings, name) for name, *_ in CONNECTOR_WEB_SETTINGS):  # begun, but not done
-            print(f"The Claude connector stays closed to the web: {'; '.join(problems)}")
+            print(f"The Claude connector stays closed to the web: {'; '.join(problems)}", flush=True)
         yield
         return
     try:
@@ -275,7 +287,7 @@ async def listening():
     while not server.started and not serving.done():
         await asyncio.sleep(0.01)
     if server.started:
-        print(f"The Claude connector is open to Claude on the web, reading only: {HOST}:{PORT}")
+        print(f"The Claude connector is open to Claude on the web, reading only: {HOST}:{PORT}", flush=True)
     try:
         yield
     finally:
@@ -339,7 +351,7 @@ def _outside(answer: httpx.Response, host: str) -> tuple[bool, str]:
         return True, "from the internet, Cloudflare asks for a sign-in that Claude can do"
     if answer.status_code in (301, 302, 303, 307) and ".cloudflareaccess.com/" in answer.headers.get("location", ""):
         return False, "Cloudflare Access is there, but Managed OAuth is off, so Claude can't sign in"
-    if answer.status_code in (403, 404) and answer.headers.get("content-type", "").startswith("application/json"):
+    if answer.status_code in (403, 404) and answer.text in ('{"detail":"Forbidden"}', '{"detail":"Not Found"}'):
         return False, "the request reached APEX, which refused it: Cloudflare Access is missing in front. Take " \
                       "the tunnel's route away until it is there"
     return False, f"the public address answered {answer.status_code}, not Cloudflare's 401"

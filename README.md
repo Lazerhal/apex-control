@@ -890,7 +890,8 @@ suggestion.
 
 Claude sessions on this PC can read APEX and propose changes to it, over MCP (Model Context Protocol).
 Claude on the web can read it too, through a door of its own (below). It is off until its keys are set,
-and it has two, so that each half can be given, switched off and replaced by itself:
+and it has two, so that each half can be given, switched off and replaced by itself. The door for the web
+takes neither of them and has a switch of its own:
 
 | Key | Tools | What they do |
 | --- | --- | --- |
@@ -898,7 +899,7 @@ and it has two, so that each half can be given, switched off and replaced by its
 | `APEX_CONNECTOR_PROPOSE_KEY` | `propose_note`, `propose_task`, `propose_change`, `my_proposals` | file an approval request, and say what came of it |
 
 No tool approves, confirms, rejects, deploys, merges, changes a setting or touches the PC. Neither key
-opens the other half or anything else in APEX, and no other key or sign-in opens the connector.
+opens the other half or anything else in APEX, and no other key or sign-in opens the connector here.
 
 ### Setting it up (once)
 

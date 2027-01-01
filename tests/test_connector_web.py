@@ -257,6 +257,17 @@ async def test_refusals_don_t_use_up_his_requests_or_the_log(door, monkeypatch, 
     assert (await ask(door)).status_code == 200
 
 
+async def test_one_that_never_ends_is_ended(door, monkeypatch):
+    async def stuck(*args):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(web, "ANSWER_SECONDS", 0.1)
+    monkeypatch.setattr(web, "AT_ONCE", asyncio.Semaphore(1))
+    with monkeypatch.context() as m:
+        m.setattr(web.connector, "handle", stuck)
+        assert [r.status_code for r in await asyncio.gather(*(ask(door) for _ in range(3)))] == [503] * 3
+    assert (await ask(door)).status_code == 200
+
+
 async def test_what_goes_wrong_says_nothing(door, monkeypatch):
     async def broken(*args):
         raise RuntimeError("hidden")
@@ -269,11 +280,14 @@ async def test_what_goes_wrong_says_nothing(door, monkeypatch):
 
 async def test_the_log_says_why_without_what_was_sent(door, caplog):
     for claims, why in (({"aud": [OTHER_AUD]}, "APEX_CONNECTOR_WEB_AUD"), (BAD["someone else"], "WEB_EMAIL"),
-                        (BAD["over"], "is over"), ({"kid": "k9"}, "APEX_CONNECTOR_WEB_TEAM")):
+                        (BAD["over"], "is over"), ({"host": None}, "APEX_CONNECTOR_WEB_HOST"), ({"kid": "k9"}, "APEX_CONNECTOR_WEB_TEAM")):
         caplog.clear()
-        await door.post("/mcp", json=PING, headers=signed(**claims))
+        if "host" in claims:
+            await ask(door, Host="evil.example.com")
+        else:
+            await door.post("/mcp", json=PING, headers=signed(**claims))
         (line,) = [r.message for r in caplog.records if "refused" in r.message]
-        assert why in line and OTHER_AUD not in line and "@" not in line and "k9" not in line
+        assert why in line and "evil" not in line and OTHER_AUD not in line and "@" not in line and "k9" not in line
 
 
 async def test_keys_are_kept_and_read_again_for_a_new_one(door, cloudflare):
@@ -428,13 +442,17 @@ ASKS = (f'Bearer realm="OAuth", error="invalid_token", '
     (401, {"www-authenticate": 'Basic realm="router"'}, False, "not Cloudflare's 401"),
     (401, {"www-authenticate": ASKS.replace(WEB, "other.example.com")}, False, "not Cloudflare's 401"),
     (302, {"location": f"https://{TEAM}/cdn-cgi/access/login/x"}, False, "Managed OAuth is off"),
-    (403, {"content-type": "application/json"}, False, "Access is missing"),
-    (404, {"content-type": "application/json"}, False, "Access is missing"),
-    (403, {"content-type": "text/html"}, False, "not Cloudflare's 401"),
+    (403, {"content-type": "application/json"}, False, "not Cloudflare's 401"),
     (530, {}, False, "530")])
 def test_what_the_check_makes_of_the_public_address(status, headers, good, says):
     ok, text = web._outside(httpx.Response(status, headers=headers), WEB)
     assert ok is good and says in text
+
+
+async def test_the_check_knows_apex_s_own_answers(door):
+    """If a request without a sign-in gets as far as APEX, Access is missing."""
+    for res in (await door.post("/", json=PING), await ask(door, Host="other.example.com")):
+        assert "Access is missing" in web._outside(res, WEB)[1]
 
 
 async def test_the_check_says_what_is_missing(monkeypatch, capsys):
