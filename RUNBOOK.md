@@ -220,7 +220,7 @@ It names the older version. If nothing follows, there was **no migration**. Each
 one migration.
 
 **Then keep the backup from before.** `apex-deploy` made it just before the deploy, but files are named by
-the day, so another deploy or backup that day could overwrite it. In the list, take the newest one that is
+the day, so another deploy or backup that day overwrites it. In the list, take the newest one that is
 **older than the deploy**:
 
 ```sh
@@ -231,7 +231,8 @@ mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/
 
 If it is the deploy itself that stopped with an error, and APEX still works: leave it, don't restart
 anything, and give Claude the last lines. The old version is still running, and a migration that
-stopped halfway has undone itself.
+stopped halfway has undone itself. Running the deploy again isn't enough: the new code is already in the
+folder, so it says "Already up to date" and restarts nothing.
 
 ### Back to the version before, without a migration
 
@@ -251,13 +252,17 @@ also so when it says that local changes would be overwritten.
 
 **It worked** when the [check of everything](#one-command-that-checks-everything) says all is well.
 
-**Before the next deploy,** once the fix is merged, put the folder back on main. The deploy may build
-the dashboard only when the newest code touches it, so build it once yourself afterwards:
+**Before the next deploy,** once the fix is merged, put the folder back on main, with its packages:
 
 ```sh
-cd ~/repos/apex-control && git switch main
-# now the deploy; then:
-cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-dashboard
+cd ~/repos/apex-control && git switch main && .venv/bin/python -m pip install -q -r requirements.txt && echo READY
+```
+
+**After that deploy,** do by hand what it may skip. It builds and restarts only what the fix itself
+touches, and the rest would stay on the older version:
+
+```sh
+cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker && echo ALL NEW
 ```
 
 ### Back to the version before, when a migration already ran
@@ -532,8 +537,11 @@ cat /var/lib/apex-backup/offsite.json; echo
 ```
 
 **Fix.** If `F:` can't be read, `sudo mount -t drvfs F: /mnt/f` brings it back when it dropped out of
-WSL. Then run both again. The backup may overwrite today's file, so don't use it while the data
-itself looks wrong:
+WSL. Then run both again.
+
+**Warning: this empties today's dump and writes it again.** If it fails halfway, today's is lost. So when
+there is a good one from today, or the data itself looks wrong, copy today's first:
+`mkdir -p /mnt/f/APEX-backups/keep && cp /mnt/f/APEX-backups/apex-$(date +%F).dump /mnt/f/APEX-backups/keep/today-$(date +%H%M).dump`
 
 ```sh
 sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
@@ -541,7 +549,7 @@ sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && 
 
 **It worked** when it says `BOTH RAN` and the check above shows two things: a newest dump with the time of
 just now, and `"result": "ok"`. Look at both, because the off-site copy also takes yesterday's dump, and
-then says `ok` while the new backup failed. What the off-site messages mean is in
+then says `ok` while the new backup failed. A dump much smaller than the one before is a failed one. What the off-site messages mean is in
 [its README](infra/backup/README.md).
 
 ## Restores
@@ -593,8 +601,11 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
    export DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker ps --filter "name=$DB" --format '{{.Names}} {{.Status}}'
    ls -lht /mnt/f/APEX-backups/apex-*.dump | head -14
    export DUMP=/mnt/f/APEX-backups/apex-2027-01-01.dump
-   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/
+   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M).dump
    ```
+
+   The copy gets another name on purpose: the nightly clean-up deletes every `apex-….dump` older than 14
+   days, in `keep` too.
 
    From Google Drive: `export DUMP=~/restore/apex-2027-01-01.dump`.
 
@@ -776,9 +787,8 @@ five migrations undone one by one; and a migration that stops halfway, which lea
 was. Not tried:
 
 - **Any of it with the real backup.** The second [drill](#drills) is for that.
-- **`apex-deploy` and the nightly backup's script.** They aren't in this repo, so what is said of them
-  comes from the notes: the order of their steps, and that a second backup on a day may overwrite the
-  first.
+- **`apex-deploy` and the nightly backup's script.** What is said of them was read in the scripts, not
+  tried.
 - **The older version running on the newer database,** and the Coolify restore.
 - **Plausible's restore** ran only in part. Listmonk's ran once, live.
 - **The restarts and the Windows steps.** The names are checked against the code.
