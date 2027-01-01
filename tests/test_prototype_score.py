@@ -287,6 +287,8 @@ def test_sentences_that_can_stand():
     "Speed " + "very " * 60, "Speed " + "very " * 200,
     "Speed was <b>fine</b>.", 7, ["Speed"],
     "Speed shows comprehensive security testing.",        # words of substance that aren't in the facts
+    "Quality: no checks on its main branch pass.", "Quality: a critical problem is open.",  # turned around
+    "Quality is fine: the checks on its main branch pass and high problems are open.",
     "Speed was fine, and users love it.", "Speed was fine because the team planned it.",
 ])
 def test_sentences_about_what_went_well_that_can_not(good):

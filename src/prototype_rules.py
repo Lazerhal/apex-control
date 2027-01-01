@@ -555,11 +555,23 @@ weak weaker weakest weakness poor low slow slowly limited lack lacks lacking mis
 nothing none incomplete suffer suffers suffered but although however except despite
 """.split())
 
+# Where one statement ends and the next begins, and what turns one around
+_CLAUSE = re.compile(r"[.;:,!]\s|\b(?:and|but|while|because|since|although|so|as)\b", re.IGNORECASE)
+_NEGATED = re.compile(r"\b(?:no|not|\w+n['’]t|never|nothing|none|neither|without|lack\w*|missing)\b", re.IGNORECASE)
+
 
 def _root(word: str) -> str:
     """Without the ending that changes with the sentence: earns, earned and earning are one word."""
     word = word.casefold().replace("’", "'").removesuffix("'s")
     return re.sub(r"(?<=\w{3})(?:ing|ed|es|(?<!s)s|e)$", "", word)
+
+
+def _clauses(text: str) -> dict[bool, set[str]]:
+    """The roots of its words, by whether the clause they are in says no."""
+    found = {True: set(), False: set()}
+    for clause in _CLAUSE.split(text + " "):
+        found[bool(_NEGATED.search(clause))] |= {_root(word) for word in re.findall(_WORD, clause)}
+    return found
 
 
 def _lines_for_model(lines: list[Scored]) -> list[str]:
@@ -604,9 +616,13 @@ def _fits(sentence, about: list[Scored], others: list[Scored], banned: re.Patter
     known = {word.casefold() for word in re.findall(_WORD, facts)}
     if any(word[0].casefold() not in known for of in (banned, _COUNTED) for word in of.finditer(text)):
         return ""
-    allowed = {_root(word) for word in (*_PLAIN, *known, *(one.line.id for one in about))}
-    if any(_root(word) not in allowed for word in said if not word.isdigit()):
-        return ""
+    # Every other word is from the facts, and from one that says yes or no as its clause does: "no checks
+    # pass" isn't said by "no problem is open" and "the checks pass"
+    plain = {_root(word) for word in (*_PLAIN, *(one.line.id for one in about))}
+    there = _clauses(facts)
+    for says_no, roots in _clauses(text).items():
+        if any(root not in there[says_no] for root in roots - plain if not root.isdigit()):
+            return ""
     return text
 
 
