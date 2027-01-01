@@ -27,7 +27,7 @@ class IdeaGate(BaseModel):
     status: str
     score_total: Optional[int]
     recommendation: Optional[str]
-    stage: Literal["closed", "backlog", "idea", "spec", "repo", "github", "build", "built"]
+    stage: Literal["closed", "backlog", "idea", "asked", "spec", "repo", "github", "build", "built"]
     waits_for: Optional[Literal["you", "apex"]]  # null: nothing is going on
     now: str
     next: Optional[str]  # what to send Austin

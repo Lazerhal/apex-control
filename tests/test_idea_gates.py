@@ -145,6 +145,21 @@ async def test_the_scheduled_job_runs_both(client, db, on_github, told):
 
 # ── Where an idea stands ──────────────────────────────────────────
 
+async def test_no_other_way_files_a_first_build(client, app, on_github, db, told):
+    """What he approves is what this module wrote, and a build that nobody approved is never queued."""
+    for kind in (first_build.KIND, f"{first_build.KIND}.x"):
+        res = await client.post("/api/approvals", json={
+            "type": kind, "title": "x", "description": "harmless", "requested_by": "x",
+            "proposed_action": {"idea_id": on_github["id"]}})
+        assert res.status_code == 422 and "/api/idea-gates/{id}/start" in res.json()["detail"], res.text
+    key = await start(client, on_github)
+    await approve(client, key)
+    await db.execute("update approval_requests set decided_by = 'auto' where number = $1", int(key[2:]))
+    await first_build.run_job(sessions())
+    assert await db.fetchval("select count(*) from change_requests") == 0
+    assert "always waits for your OK" in told[-1]
+
+
 async def test_an_idea_that_is_read_or_asked_about(client, db, bot):
     one = (await client.post("/api/ideas", json={"title": "Winch", "raw_description": TEXT, "ask": True})).json()
     now = await gate(client, one)
@@ -154,6 +169,8 @@ async def test_an_idea_that_is_read_or_asked_about(client, db, bot):
             {"field": "problem", "question": "What?", "answer": None, "sent": True, "state": "open"}]}))
     now = await gate(client, one)
     assert (now["waits_for"], now["now"]) == ("you", "Austin waits for your answer to question 1 of 1 about it.")
+    reply = await send(bot, "/build")  # not among the new ones, where only a name is shown
+    assert "Waiting for you (1):" in reply and "question 1 of 1 about it.\nNext: Reply to the question" in reply
     assert f"/build {ref(one['id'])} drop lets it go" in now["next"]
     assert now["can"] == ["backlog", "drop"]
 

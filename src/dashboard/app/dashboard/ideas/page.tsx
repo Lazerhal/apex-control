@@ -44,7 +44,7 @@ function Chip({ label, active, onClick }: { label: string; active: boolean; onCl
   );
 }
 
-function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
+function Stat({ label, value, color }: { label: string; value: number | string; color?: string }) {
   return (
     <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 18px', minWidth: '110px' }}>
       <div style={{ fontSize: '22px', fontWeight: '700', fontFamily: 'var(--mono)', color: color || 'var(--text-primary)' }}>{value}</div>
@@ -101,7 +101,8 @@ export default function IdeasPage() {
   // An open idea's spec loads by itself; this tells it that Refresh was pressed
   const [refreshes, setRefreshes] = useState(0);
   // Where each idea stands, by its id. Without it the page still shows the ideas
-  const [gates, setGates] = useState<Record<string, IdeaGate>>({});
+  const [gates, setGates] = useState<Record<string, IdeaGate> | null>(null);
+  const [gatesFailed, setGatesFailed] = useState(false);
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
@@ -133,8 +134,15 @@ export default function IdeasPage() {
   useEffect(() => {
     let newest = true;
     const look = () => apiFetch('/api/idea-gates').then(
-      (data: IdeaGate[]) => { if (newest) setGates(byIdea(data)); },
-      (e: unknown) => console.error(e),
+      (data: IdeaGate[]) => {
+        if (!newest) return;
+        setGates(byIdea(data));
+        setGatesFailed(false);
+      },
+      (e: unknown) => {
+        console.error(e);
+        if (newest) setGatesFailed(true);
+      },
     );
     look();
     const timer = setInterval(look, GATES_MS);
@@ -203,7 +211,7 @@ export default function IdeasPage() {
       </div>
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
-        <Stat label="Wait for you" value={waitingForYou(gates)} color="#F59E0B" />
+        <Stat label="Wait for you" value={gates ? waitingForYou(gates) : '–'} color="#F59E0B" />
         <Stat label="New" value={counts.new} color={STATUS_COLORS.new} />
         <Stat label="Scored" value={counts.scored} color="#10B981" />
         <Stat label="Total" value={counts.total} color="var(--text-muted)" />
@@ -212,6 +220,12 @@ export default function IdeasPage() {
       {error && (
         <div role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
           {error}
+        </div>
+      )}
+
+      {gatesFailed && (
+        <div role="alert" style={{ marginBottom: '16px', fontSize: '12px', color: '#EF4444' }}>
+          Could not load where the ideas stand{gates ? ': what you see is from the last load' : ''}. The page keeps trying.
         </div>
       )}
 
@@ -277,7 +291,7 @@ export default function IdeasPage() {
           {shown.map(idea => {
             const isOpen = open === idea.id;
             const color = STATUS_COLORS[idea.status] || '#3B82F6';
-            const gate = gates[idea.id];
+            const gate = gates?.[idea.id];
             return (
               <div key={idea.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px' }}>
                 <button

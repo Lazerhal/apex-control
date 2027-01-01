@@ -28,8 +28,9 @@ from src.db.models import ApprovalRequest, ChangeRequest, Idea, Project
 from src.idea_build import BuildRefused, ref
 
 YOU, APEX = "you", "apex"
-# In the order an idea goes through them. closed: dropped, or its project is gone
-STAGES = ("closed", "backlog", "idea", "spec", "repo", "github", "build", "built")
+# In the order an idea goes through them. closed: dropped, or its project is gone. asked: Austin waits for
+# his answer about it
+STAGES = ("closed", "backlog", "idea", "asked", "spec", "repo", "github", "build", "built")
 KINDS = (idea_build.KIND, scaffold.KIND, scaffold.GITHUB_KIND, first_build.KIND)
 
 TO_BACKLOG, DROP, RESUME = "backlog", "drop", "resume"
@@ -140,8 +141,8 @@ def _new(idea: Idea, build: str, aside: tuple[str, ...]) -> Standing:
         return Standing("idea", APEX, "The local model reads it.", can=aside)
     decide = (f"{build} asks for a spec, {build} backlog keeps it for later, {build} drop lets it go")
     if asked and (number := idea_intake.open_question(asked)):
-        return Standing("idea", YOU, f"Austin waits for your answer to question {number} of "
-                                     f"{len(idea_intake.asked(asked))} about it.",
+        return Standing("asked", YOU, f"Austin waits for your answer to question {number} of "
+                                      f"{len(idea_intake.asked(asked))} about it.",
                         f"Reply to the question, or decide already: {decide}", can=aside)
     return Standing("idea", YOU, "Yours to decide.", decide, can=aside)
 

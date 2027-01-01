@@ -10,7 +10,7 @@ export type IdeaGate = {
   status: string;
   score_total: number | null;
   recommendation: string | null;
-  stage: 'closed' | 'backlog' | 'idea' | 'spec' | 'repo' | 'github' | 'build' | 'built';
+  stage: 'closed' | 'backlog' | 'idea' | 'asked' | 'spec' | 'repo' | 'github' | 'build' | 'built';
   waits_for: 'you' | 'apex' | null;
   now: string;
   next: string | null;

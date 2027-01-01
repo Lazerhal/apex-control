@@ -170,6 +170,8 @@ async def _queue(db: AsyncSession, request_id: uuid.UUID) -> str:
         return "paused"
     action, name = req.proposed_action or {}, rules.key(req.number)
     try:
+        if req.decided_by == "auto":
+            raise BuildRefused(409, "nobody approved it, and a first build always waits for your OK")
         idea = await idea_build._idea(db, action.get("idea_id"))
         if idea is None or idea.deleted_at is not None:
             raise BuildRefused(409, "the idea was deleted")
