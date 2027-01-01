@@ -374,6 +374,8 @@ async def test_a_page_line_that_says_too_much_gives_way_to_the_pages_own_words(c
     ({"intro": "Free badgers after dark."}, "doesn't say this: Free"),
     ({"intro": "Badgers after dark, by Bob Hunter."}, "not in the material: Bob, Hunter"),
     ({"intro": "See www.example.com for badgers."}, "the intro: has an address"),
+    ({"intro": "Badgers after dark, at geartales.com."}, "the intro: has an address: geartales.com"),
+    ({"subject": "Badgers, from me@geartales.com"}, "the subject: has an address: me@geartales.com"),
     ({"intro": "Hi {{ .Subscriber.Email }}, badgers."}, "the intro: has mark-up"),
     ({"intro": "<b>Badgers</b> after dark."}, "the intro: has mark-up"),
     ({"intro": "1. Badgers after dark."}, "the intro: has mark-up")])
@@ -426,7 +428,9 @@ def test_an_address_ends_where_it_ends():
 
 async def test_trouble_is_told_and_costs_only_that_look(client, db, on):
     await live(client, db)
-    assert "404" in (await look(Site())).none["GGD"]
+    on.newsletter_pages = f"GGD={SITE}/feed.xml?key=abc123"
+    assert (await look(Site())).none == {"GGD": f"what it published can't be read: {SITE}/feed.xml: it answers 404"}
+    on.newsletter_pages = ""
     lm = FakeListmonk()
     lm.down = httpx.ConnectError("no")
     model = Model()

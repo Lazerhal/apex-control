@@ -35,14 +35,14 @@ from src.db.models import ApprovalRequest, Event, Project, ProjectStage
 from src.db.session import AsyncSessionLocal
 from src.events import emit
 from src.idea_build import storable
-from src.scribe.diff_summary import LINK, ChangeSummary, Known, fenced, summaries
+from src.scribe.diff_summary import ChangeSummary, Known, fenced, summaries
 from src.scribe.handoff import one_line
 from src.scribe.validate import SECRETS
 from src.ventures import drafts, published
 from src.ventures.base import Line
 from src.ventures.listmonk import Listmonk, ListmonkError, lists_of, page_of
 from src.ventures.promotion import (
-    GPU_WAIT, MODEL, MODEL_ERRORS, NOTE_CHARS, NOTES, ROLE, Look, day_of, unfounded,
+    GPU_WAIT, MODEL, MODEL_ERRORS, NOTE_CHARS, NOTES, ROLE, Look, addresses_in, day_of, unfounded,
 )
 
 logger = logging.getLogger(__name__)
@@ -164,7 +164,8 @@ async def gather(reader: published.Reader, project: Project, now: datetime, aske
         items = await reader.published(project, source, now,
                                        leave=frozenset(url for d in used for url in d.details.get("urls", [])))
     except published.PublishedError as e:
-        return f"what it published can't be read: {source}: {e}"
+        # Without what follows the path, which may be a key
+        return f"what it published can't be read: {source.partition('?')[0]}: {e}"
     told = {commit for d in used for commit in d.details.get("commits", [])}
     changes = [c for c in changes if c.commit not in told]
     if not items and not changes:
@@ -213,8 +214,8 @@ def problems_in(said: str, what: str, limit: int, known: Known, key: str | None)
         wrong.append("is empty")
     if len(said) > limit:
         wrong.append(f"is too long: at most {limit} characters")
-    if LINK.search(said):
-        wrong.append("has an address")
+    if (addresses := addresses_in(said, known)) is not None:
+        wrong.append("has an address" + addresses)
     if MARKUP.search(said):
         wrong.append("has mark-up or brackets")
     if SECRETS.search(said):

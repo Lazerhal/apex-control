@@ -102,6 +102,8 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["subject
           "properties": {"subject": {"type": "string"}, "text": {"type": "string"}}}
 
 LINK_MARK = "[link]"
+# An address without https:// too: tales.co.uk, tales.com/daily, me@tales.com, @tales
+ADDRESS = re.compile(r"[^\s@]*@[^\s@]+|(?<![\w.-])(?:[\w-]+\.)+[^\W\d_][\w-]+(?:[/:?#]\S*)?")
 # What a stranger would take as a promise or a fact about others. Only as the material has it
 CLAIMS = re.compile(
     r"\b(?:best|leading|top[- ]rated|number one|award\w*|trusted|loved|proven|guarantee\w*|revolutionary"
@@ -161,23 +163,25 @@ class Material:
         return found
 
 
-GROWTH = re.compile(r"\b(?:grow\w*|promot\w*|audience|competitors?|marketing|traffic|reach)\b", re.IGNORECASE)
+# For Postgres, where \m and \M are the edges of a word
+GROWTH = r"\m(grow\w*|promot\w*|audience|competitors?|marketing|traffic|reach)\M"
 
 
 async def _scout(db: AsyncSession, project: Project, now: datetime) -> ScoutReport | None:
     """The newest thing Scout found on how the project could grow. Never a private one."""
-    rows = await db.scalars(
+    return await db.scalar(
         select(ScoutReport).where(ScoutReport.project_id == project.id, ScoutReport.sensitive.is_(False),
-                                  ScoutReport.created_at >= now - SCOUT_SINCE)
-        .order_by(ScoutReport.created_at.desc()).limit(20))
-    return next((r for r in rows if GROWTH.search(r.question)), None)
+                                  ScoutReport.created_at >= now - SCOUT_SINCE,
+                                  ScoutReport.question.regexp_match(GROWTH, flags="i"))
+        .order_by(ScoutReport.created_at.desc()).limit(1))
 
 
 # ── Whose turn it is ──────────────────────────────────────────────
 
 def _address(project: Project) -> str | None:
+    """Its live address, when that is one for strangers."""
     url = (project.live_url or "").strip()
-    return url if re.fullmatch(r"https?://[^\s<>\"]+", url) else None
+    return url if re.fullmatch(r"https?://[^\s<>\"]+", url) and not SECRETS.search(url) else None
 
 
 async def _filed(db: AsyncSession, project: Project | None = None, *, waiting: bool = False
@@ -217,7 +221,7 @@ async def gather(db: AsyncSession, project: Project, now: datetime, asked: bool 
     """What the model gets for the project's next draft, or why it gets none. asked: by hand, so it
     isn't too soon."""
     if _address(project) is None:
-        return "it has no live address"
+        return "it has no live address that can go in a draft"
     if not (project.short_description or "").strip():
         return "its description is empty"
     if why := await waits(db, project):
@@ -237,6 +241,12 @@ async def gather(db: AsyncSession, project: Project, now: datetime, asked: bool 
 class Words(BaseModel):
     subject: str = ""
     text: str
+
+
+def addresses_in(said: str, known: Known) -> str | None:
+    """The web and email addresses in the words that aren't in the material, as ": a, b", or None."""
+    found = [a for one in ADDRESS.findall(said) if not known.has(a := one.rstrip(".,;:!?)\"'”’"))]
+    return f": {', '.join(found[:3])}" if found else "" if LINK.search(said) else None
 
 
 def unfounded(said: str, known: Known, key: str | None = None) -> list[str]:
@@ -272,8 +282,8 @@ def problems_in(words: Words, material: Material) -> list[str]:
     if len(words.subject) > 100:
         wrong.append("the subject is too long: at most 100 characters")
     said = f"{words.subject}\n{text.replace(LINK_MARK, ' ')}"
-    if LINK.search(said):
-        wrong.append("write no address yourself")
+    if (addresses := addresses_in(said, known)) is not None:
+        wrong.append("write no address yourself" + addresses)
     if SECRETS.search(said):
         wrong.append("something in it looks like a key or password")
     if "[" in said:
@@ -340,7 +350,9 @@ async def look(model, key: str | None = None, save: bool = True, asked: bool = F
     result, now, errors = Look(), datetime.now(timezone.utc), 0
     async with session_factory() as db:
         projects = await _projects(db, key)
-    for project in projects:
+        # The one whose last draft is the longest ago first, so that each gets its turn at the few places
+        last = {p.id: filed[0][0].number if (filed := await _filed(db, p)) else 0 for p in projects}
+    for project in sorted(projects, key=lambda p: last[p.id]):
         name = project.key or project.name
         async with session_factory() as db:
             material = await gather(db, project, now, asked)
