@@ -142,9 +142,10 @@ export function stepCall(draft: Pick<VentureDraft, 'id'>, step: VentureStep): { 
   return { path: `/api/approvals/${id}/${step === 'mark as posted' ? 'outcome' : step}`, method: 'POST' };
 }
 
-// Only Hunter marks one as posted, and not at L1, where the API keeps no outcome
-export function canMarkPosted(draft: Pick<VentureDraft, 'state' | 'level'>): boolean {
-  return draft.state === 'ready' && draft.level !== 'L1';
+// Only Hunter marks one as posted, and not at L1, where the API keeps no outcome. A newsletter isn't there to
+// send before APEX tried to put it in Listmonk, and marked earlier it would never get there
+export function canMarkPosted(draft: Pick<VentureDraft, 'state' | 'level' | 'kind' | 'handed'>): boolean {
+  return draft.state === 'ready' && draft.level !== 'L1' && !(draft.kind === 'newsletter' && !draft.handed);
 }
 
 // What the button says with which he tells that it went out

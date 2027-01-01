@@ -139,7 +139,8 @@ class Listmonk:
         await self._ready()
         found = await self._ask("GET", "/api/campaigns", params={"tag": tag, "no_body": "true"})
         try:
-            return _campaign(found["results"][0]) if found["results"] else None
+            # Listmonk 6.2.0 looks for the tag itself. Should another version not, no other campaign is taken for it
+            return next((_campaign(one) for one in found["results"] if tag in one["tags"]), None)
         except (KeyError, TypeError):
             raise ListmonkError("Listmonk didn't list its campaigns") from None
 

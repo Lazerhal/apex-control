@@ -432,8 +432,9 @@ def _due(draft: drafts.Stored) -> bool:
         and (draft.try_after is None or draft.try_after <= datetime.now(timezone.utc))
 
 
-async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -> tuple[drafts.Handed, str]:
-    """Where it is now, and what Hunter hears."""
+async def _put(db: AsyncSession, listmonk: Listmonk, req: ApprovalRequest,
+               draft: drafts.Stored) -> tuple[drafts.Handed, str] | None:
+    """Where it is now, and what Hunter hears. None when APEX was paused before it got there."""
     number = draft.details.get("list")
     if not isinstance(number, int):
         raise ListmonkError("the draft doesn't say which list it is for")
@@ -441,6 +442,8 @@ async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -
     # An earlier try may have got there without its answer coming back
     if (campaign := await listmonk.find(_tag(req))) is None:
         await listmonk.mailing_list(number)  # Listmonk leaves out a list the key may not use, and says nothing
+        if await approvals.is_paused(db):  # since the run began
+            return None
         campaign = await listmonk.draft(
             name=f"APEX {key}: {draft.subject}"[:200], subject=draft.subject, markdown=draft.text,
             mailing_list=number, tag=_tag(req))
@@ -481,7 +484,9 @@ async def hand_over(listmonk: Listmonk | None, session_factory=AsyncSessionLocal
                 try:
                     if listmonk is None:
                         raise ListmonkError("APEX has no key for it (LISTMONK_API_USER, LISTMONK_API_TOKEN)")
-                    handed, message = await _put(listmonk, req, draft)
+                    if (put := await _put(db, listmonk, req, draft)) is None:
+                        return there
+                    handed, message = put
                     there += 1
                 except ListmonkError as e:
                     # He hears of it once, as another try may just name the same trouble another way. And once
@@ -536,6 +541,8 @@ async def last_look(db: AsyncSession) -> list[Line]:
         found = Look.model_validate(event.payload) if event else None
     except ValidationError:  # POST /api/events takes any payload
         found = None
+    if event and found is None:
+        return [Line(text="What the last look for newsletters found can't be read. The next is at 9:30.")]
     if found is None:
         return [Line(text="No newsletter was looked at yet. That happens every morning at 9:30.")]
     lines = [Line(text=f"{name}: newsletter {key} drafted at the last look.") for name, key in found.made.items()]

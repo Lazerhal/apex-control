@@ -89,6 +89,9 @@ describe('a step', () => {
     assert.equal(lib.canMarkPosted(draft()), false);
     assert.equal(lib.canMarkPosted(draft({ state: 'ready' })), true);
     assert.equal(lib.canMarkPosted(draft({ state: 'ready', level: 'L1' })), false);
+    const letter = { state: 'ready', kind: 'newsletter' };
+    assert.equal(lib.canMarkPosted(draft(letter)), false);
+    assert.equal(lib.canMarkPosted(draft({ ...letter, handed: { words: null, url: null, problem: 'Not there' } })), true);
   });
   test('that fails says why', () => {
     assert.match(lib.stepError('A-7', 'approve', null), /^No answer came back/);

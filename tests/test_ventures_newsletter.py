@@ -65,7 +65,7 @@ class FakeListmonk:
     def __init__(self, rights=GOOD_KEY, role=7, kind="api"):
         self.rights, self.role, self.kind = rights, role, kind
         self.campaigns, self.asked, self.down, self.status = [], [], None, "draft"
-        self.list_gone = self.leaves_out = self.refuses = False
+        self.list_gone = self.leaves_out = self.refuses = self.ignores_tags = False
         self.of_list = ["list:get"]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -83,7 +83,7 @@ class FakeListmonk:
         elif path == "/api/lists/3" and not self.list_gone:
             data = {"id": 3, "name": "Gear Tales weekly", "status": "active", "subscriber_count": 12}
         elif path == "/api/campaigns" and request.method == "GET":
-            found = [c for c in self.campaigns if request.url.params["tag"] in c["tags"]]
+            found = [c for c in self.campaigns if self.ignores_tags or request.url.params["tag"] in c["tags"]]
             data = {"results": found, "total": len(found)}
         elif path == "/api/campaigns" and self.refuses:
             return httpx.Response(400, json={"message": "no template for bob@example.com"})
@@ -626,6 +626,25 @@ async def test_trouble_is_tried_again_and_told_once(client, db, on, told):
     assert (await one(client, draft["key"]))["handed"]["problem"] is None
     # A hand-over that fails is no failed outreach: its level stays
     assert await db.fetchval("select level from action_levels where type = 'outreach'") == "L2"
+
+
+async def test_another_campaign_is_never_taken_for_the_issue(client, db, on, told):
+    await approved(client, db)
+    lm = FakeListmonk()
+    lm.campaigns.append({"id": 7, "status": "finished", "lists": [{"id": 3, "name": "x"}], "send_at": None, "tags": ["apex"]})
+    lm.ignores_tags = True
+    assert await hand_over(lm) == 1 and [c["id"] for c in lm.campaigns] == [7, 41] and "/41" in told[0]
+
+
+async def test_a_pause_while_listmonk_answers_stops_the_hand_over(client, db, on, told, monkeypatch):
+    await approved(client, db)
+    lm, asked = FakeListmonk(), listmonk.Listmonk.mailing_list
+
+    async def meanwhile(self, number):
+        await client.post("/api/control/pause")
+        return await asked(self, number)
+    monkeypatch.setattr(listmonk.Listmonk, "mailing_list", meanwhile)
+    assert await hand_over(lm) == 0 and lm.campaigns == [] and told == []
 
 
 async def test_what_telegram_did_not_take_is_sent_again(client, db, on, monkeypatch):
