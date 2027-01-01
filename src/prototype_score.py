@@ -16,7 +16,8 @@ sentences, once for each result. The score is there without them. Nothing here c
 is kept is in projects.metadata["prototype"]:
 
 - first, commit, code, tests, looked: the first commit's day, the commit looked at, its number of code
-  and test files, and the day of that look. refused: why the last look failed; the rest is from before
+  and test files, and the day of that look. source: the branch and the checkout they are from.
+  refused: why the last look failed; the rest is from before, unless it is of another branch or checkout
 - waiting, live: the last day APEX saw it before it was live, and the first day it saw it live. missed:
   true when it was live before anybody looked, so that day isn't known and never will be. The day of one
   that leaves live within TAKEN_BACK is forgotten: that was a mistake
@@ -68,6 +69,8 @@ from src.scribe.context_pack import (
 )
 from src.scribe.handoff import GitFailed, _git as git, one_line
 from src.scribe.store import zone
+from src.service_ingest.run import SOURCES
+from src.service_ingest.run import targets as service_targets
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +120,7 @@ class Memory:
     code: int | None = None
     tests: int | None = None
     looked: date | None = None
+    source: str | None = None
     refused: str | None = None
     waiting: date | None = None
     live: date | None = None
@@ -133,8 +137,8 @@ class Memory:
         words = kept["words"] if isinstance(kept.get("words"), dict) else {}
         return cls(
             _day(kept.get("first")), text_of(kept.get("commit")) or None, _number(kept.get("code")),
-            _number(kept.get("tests")), _day(kept.get("looked")), text_of(kept.get("refused")) or None,
-            _day(kept.get("waiting")), _day(kept.get("live")), kept.get("missed") is True,
+            _number(kept.get("tests")), _day(kept.get("looked")), text_of(kept.get("source")) or None,
+            text_of(kept.get("refused")) or None, _day(kept.get("waiting")), _day(kept.get("live")), kept.get("missed") is True,
             {line: {"value": value_of(mine["value"]), "reason": text_of(mine.get("reason")),
                     "at": text_of(mine.get("at"))}
              for line, mine in own.items()
@@ -145,7 +149,7 @@ class Memory:
         def day(value: date | None) -> str | None:
             return value.isoformat() if value else None
         return {"first": day(self.first), "commit": self.commit, "code": self.code, "tests": self.tests,
-                "looked": day(self.looked), "refused": self.refused, "waiting": day(self.waiting),
+                "looked": day(self.looked), "source": self.source, "refused": self.refused, "waiting": day(self.waiting),
                 "live": day(self.live), "missed": self.missed, "own": self.own, "words": self.words}
 
 
@@ -209,12 +213,16 @@ def _is_test(path: str) -> bool:
             and bool(TEST_FOLDERS & set(folders) or TEST_FILE.match(name)) and not NO_TEST.match(name))
 
 
+def _branch(project: Project) -> str:
+    return project.primary_branch or "main"
+
+
 async def look(project: Project, before: Memory) -> Look:
     """Reads a project's main branch. GitFailed when git gives no answer."""
     folder = Path(project.local_path).expanduser() if project.local_path else None
     if folder is None or not (folder / ".git").exists():
         return Look(refused="it has no checkout on this PC")
-    branch = project.primary_branch or "main"
+    branch = _branch(project)
     try:
         commit = await head(folder, branch)
     except PackRefused:
@@ -240,12 +248,20 @@ def launched(project: Project) -> bool:
         project.stage == ProjectStage.paused.value and bool((project.live_url or "").strip()))
 
 
+def source_of(project: Project) -> str | None:
+    """The branch and the checkout that a look reads. None without a checkout."""
+    return text_of(f"{_branch(project)} in {project.local_path}") if project.local_path else None
+
+
 def _remember(seen: Look, today: date):
     def change(project: Project, memory: Memory) -> None:
-        memory.refused = seen.refused
+        memory.refused, source = seen.refused, source_of(project)
         if not seen.refused:
             memory.first, memory.commit = seen.first, seen.commit
-            memory.code, memory.tests, memory.looked = seen.code, seen.tests, today
+            memory.code, memory.tests, memory.looked, memory.source = seen.code, seen.tests, today, source
+        elif source and memory.source and source != memory.source:
+            # What another branch or checkout had says nothing about this one
+            memory.first = memory.commit = memory.code = memory.tests = memory.looked = memory.source = None
         if project.stage != ProjectStage.live.value:
             # A paused one with an address may have been live: that says nothing about when
             if not launched(project):
@@ -462,14 +478,23 @@ async def _facts(db: AsyncSession, wanted: list[tuple[Project, Memory]], everyon
             .order_by(Service.name, Service.id)):
         documented[project_id].append(name)
     down, not_read = defaultdict(list), defaultdict(list)
+    # Those the settings name and that have no row were never read
+    keys = {p.key: p.id for p in projects if p.key}
+    unread = {(keys[t.project_key], t.source, t.target) for t in service_targets()
+              if t.source in HOSTS and t.project_key in keys}
     for row in await db.scalars(select(ServiceRead).where(
             ServiceRead.project_id.in_(ids), ServiceRead.source.in_(HOSTS))
             .order_by(ServiceRead.source, ServiceRead.target)):
-        # A read that failed keeps what the last good one said, however long ago that was
-        if feed_from_row(row, now).state != "ok":
-            not_read[row.project_id].append(one_line(row.name or row.source, 60))
-        elif row.health == "bad":
-            down[row.project_id].append(one_line(row.name or row.source, 60))
+        unread.discard((row.project_id, row.source, row.target))
+        feed, name = feed_from_row(row, now), one_line(row.name or row.source, 60)
+        # A read that failed keeps what the last good one said, however long ago that was. And a good read
+        # may say nothing about it, as with no deployment
+        if feed.state != "ok" or feed.health == "unknown":
+            not_read[row.project_id].append(name)
+        elif feed.health == "bad":
+            down[row.project_id].append(name)
+    for project_id, source, _ in sorted(unread, key=str):
+        not_read[project_id].append(SOURCES[source])
     gives, uses = defaultdict(list), defaultdict(list)
     for asset in await db.scalars(select(ReusableAsset).order_by(ReusableAsset.name)):
         if str(asset.id) not in gone.get(asset.source_project_id, ()):

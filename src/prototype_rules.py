@@ -110,7 +110,8 @@ class Facts:
     ci_unseen: str | None = None
     problems: list[Problem] = field(default_factory=list)
     down: list[str] = field(default_factory=list)  # hosted parts that are down
-    not_read: list[str] = field(default_factory=list)  # hosted parts that couldn't be read lately
+    # Hosted parts that APEX can't tell of whether they are up: not read lately, or their host doesn't say
+    not_read: list[str] = field(default_factory=list)
     # In 30 days, in US dollars
     income_usd: float | None = None  # None: not known
     income_unseen: str | None = None  # why it isn't
@@ -189,15 +190,15 @@ def _quality(f: Facts) -> list[Check]:
            "work through its high problems: the Findings page and its known issues have them")
     if f.not_read and not said:
         problems = Check("No critical or high problem is open in APEX, but whether what hosts it is up isn't known",
-                         None, 5, "look at its hosts on the Integrations page: APEX couldn't read them lately",
-                         tuple(f"Not read lately: {name}" for name in f.not_read[:SHOWN]))
+                         None, 5, "look at its hosts on the Integrations page: APEX can't tell whether all of it is up",
+                         tuple(f"Not known to be up: {name}" for name in f.not_read[:SHOWN]))
     else:
         problems = Check(
             " and ".join(said) if said else "No critical or high problem is open in APEX",
             max(0.0, 5 - 2.5 * (len(critical) + len(f.down)) - len(high)), 5, fix,
             tuple([f"Down: {name}" for name in f.down[:SHOWN]]
                   + [f"{p.severity.capitalize()}: {p.text}" for p in (critical + high)[:SHOWN]]
-                  + [f"Not read lately, so it may be down: {name}" for name in f.not_read[:SHOWN]]),
+                  + [f"Not known to be up: {name}" for name in f.not_read[:SHOWN]]),
             urgent=bool(critical or f.down))
     states = {PASSES: ("The checks on its main branch pass", 5),
               FAILS: ("The checks on its main branch fail", 0),
@@ -520,7 +521,8 @@ Rules:
 - {GOOD}: only from the lines under "Went well", and name one of them. null when there are none.
 - {BAD}: only from the lines under "Holds it back", and name one of them. null when there are none.
 - Use a line's name exactly as it is written there. At most 30 words a sentence.
-- Say only what the facts say. Give a number only if it is written there. No advice, no praise, no guesses."""
+- Say only what the facts say, in their own words. Give a number only if it is written there. No advice, no
+  praise, no guesses."""
 
 # A number the facts don't have, written as a word
 _COUNTED = re.compile(
@@ -532,11 +534,32 @@ _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 # What a sentence about what went well can't say, unless its facts say it
 _TROUBLE = re.compile(
     r"\b(?:not?|\w+n['’]t|never|nothing|none|without|lacks?|lacking|missing|fail\w*|broken?|weak\w*|poor\w*"
-    r"|low|slow\w*|bad\w*|down|behind|critical|but|although|however|except|despite)\b", re.IGNORECASE)
+    r"|low|slow\w*|bad\w*|incomplete|suffer\w*|down|behind|critical|but|although|however|except|despite)\b", re.IGNORECASE)
 # And one about what holds it back
 _PRAISE = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|good|great|strong\w*|well|solid|excellent|fast|quick\w*|healthy|stable"
     r"|complete|covers?|covered|high(?!\s+problem)|but|although|however|except|despite)\b", re.IGNORECASE)
+
+# What a sentence may say besides the words of its facts: what holds words together, and how it went. Any
+# other word may be something made up
+_PLAIN = frozenset("""
+a an the and or so as at by for from in into of on to with within than that this these those which
+it its it's is was were are be been being has have had having do does did done can could may might will would
+because since due after before while when where there also only just still yet even both each more less much
+very quite rather about around over under between during until then now here overall
+build builds project line lines score scores scored value values result results part
+go goes going went gone hold holds held holding back keep keeps kept keeping show shows showing mean means
+meaning make makes making made help helps helped helping hurt hurts get gets got take takes took taken taking
+time launch launched reach reached well fine good strong strongest solid best better fast quick quickly ok okay
+weak weaker weakest weakness poor low slow slowly limited lack lacks lacking miss misses missing no not without
+nothing none incomplete suffer suffers suffered but although however except despite
+""".split())
+
+
+def _root(word: str) -> str:
+    """Without the ending that changes with the sentence: earns, earned and earning are one word."""
+    word = word.casefold().replace("’", "'").removesuffix("'s")
+    return re.sub(r"(?<=\w{3})(?:ing|ed|es|(?<!s)s|e)$", "", word)
 
 
 def _lines_for_model(lines: list[Scored]) -> list[str]:
@@ -581,13 +604,17 @@ def _fits(sentence, about: list[Scored], others: list[Scored], banned: re.Patter
     known = {word.casefold() for word in re.findall(_WORD, facts)}
     if any(word[0].casefold() not in known for of in (banned, _COUNTED) for word in of.finditer(text)):
         return ""
+    allowed = {_root(word) for word in (*_PLAIN, *known, *(one.line.id for one in about))}
+    if any(_root(word) not in allowed for word in said if not word.isdigit()):
+        return ""
     return text
 
 
 def read_words(answer: str, card: Card) -> dict[str, str]:
     """The model's sentences that can stand, by GOOD and BAD. Each must be about lines that belong
-    there, with no number and no judgment that their facts don't have. The checks go by words, so they
-    stop what is made up, not everything that is misread: the page says that a model wrote it."""
+    there, with no number, no judgment and no word of substance that their facts don't have. The checks go
+    by words, so they stop what is made up, not everything that is misread: the page says that a model wrote
+    it."""
     start, end = answer.find("{"), answer.rfind("}")
     try:
         data = json.loads(answer[start:end + 1]) if 0 <= start < end else None

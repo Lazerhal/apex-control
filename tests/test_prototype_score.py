@@ -129,7 +129,7 @@ def test_quality_names_what_is_broken():
     assert one.reason.startswith("1 critical problem open and 1 high problem open and 1 hosted part down. ")
     assert one.evidence == ["Down: web", "Critical: It crashes", "High: Slow page"]
     also = line("quality", not_read=["web"], problems=[Problem("high", "Slow")])
-    assert also.value == 9 and also.evidence[-1] == "Not read lately, so it may be down: web"
+    assert also.value == 9 and also.evidence[-1] == "Not known to be up: web"
     assert "no GitHub repo is set for it" in line("quality", ci=None, ci_unseen="no GitHub repo is set for it").reason
 
 
@@ -265,6 +265,12 @@ def test_sentences_that_can_stand():
     good, bad = "Speed was fine: it was live 10 days after its first commit.", "Monetization has earned nothing in 30 days"
     assert said(good, bad) == {GOOD: good, BAD: bad + "."}
     assert said(good) == {GOOD: good}
+    for good in ("Quality is strong, with no critical or high problem open and the checks on its main branch passing.",
+                 "Speed went well, as it took just 10 days from its first commit to go live."):
+        assert said(good) == {GOOD: good}
+    for bad in ("Leverage is held back because it shares no known part with your other projects.",
+                "Monetization is weak: it earned nothing in the last 30 days and its code has no way to be paid."):
+        assert said(bad=bad) == {BAD: bad}
     fenced = "Here it is:\n```json\n" + json.dumps({GOOD: good, BAD: None}) + "\n```"
     assert read_words(fenced, judge(facts(**MIXED))) == {GOOD: good}
 
@@ -280,6 +286,8 @@ def test_sentences_that_can_stand():
     "Speed is fine, see https://example.com",
     "Speed " + "very " * 60, "Speed " + "very " * 200,
     "Speed was <b>fine</b>.", 7, ["Speed"],
+    "Speed shows comprehensive security testing.",        # words of substance that aren't in the facts
+    "Speed was fine, and users love it.", "Speed was fine because the team planned it.",
 ])
 def test_sentences_about_what_went_well_that_can_not(good):
     assert said(good) == {}
@@ -292,10 +300,11 @@ def test_sentences_about_what_holds_it_back_that_can_not(bad):
 
 
 def test_a_sentence_that_was_kept_still_stands_when_it_is_read_back():
-    longest = "Speed was fine, " + "o" * (MAX_WORDS - 17)
+    longest = "Speed was fine," + " a" * ((MAX_WORDS - 16) // 2)
+    assert len(longest) == MAX_WORDS - 1
     kept_as = said(longest)
     assert kept_as == {GOOD: longest + "."} and said(kept_as[GOOD]) == kept_as
-    assert said(longest + "o") == {}
+    assert said(longest + " a") == {}
 
 
 def test_an_answer_that_is_not_json():
@@ -451,6 +460,23 @@ async def test_what_was_read_stays_when_the_checkout_is_gone(db, shop):
     assert len((await cards()).builds) == 1
 
 
+async def test_what_was_read_of_another_branch_or_checkout_is_forgotten(db, shop, repo):
+    for column, value in (("primary_branch", "release"), ("local_path", str(repo.folder.parent / "other"))):
+        await score.save(model=Model(), now=NOW)
+        assert await score.set_own(uuid.UUID(shop["id"]), "speed", 4, "")
+        before = await db.fetchval(f"select {column} from projects")
+        await db.execute(f"update projects set {column} = $1", value)
+        await score.save(model=Model(), now=NOW)
+        memory = await kept(db, shop["id"])
+        assert (memory["first"], memory["commit"], memory["code"], memory["tests"]) == (None, None, None, None)
+        assert memory["refused"] and memory["own"]["speed"]["value"] == 4
+        found = await cards()
+        assert found.builds == [] and len(found.unsure) == 1
+        await db.execute(f"update projects set {column} = $1", before)
+    await score.save(model=Model(), now=NOW)
+    assert len((await cards()).builds) == 1
+
+
 async def test_a_failure_does_not_keep_the_others_from_their_turn(client, db, shop, repo, monkeypatch):
     await client.post("/api/projects", json={"name": "Other", "type": "saas", "key": "OTH", "stage": "live"})
     await db.execute("update projects set local_path = $1", str(repo.folder))
@@ -581,6 +607,21 @@ async def test_the_facts_come_from_what_apex_stores(client, db, shop):
         ["web"], ["Pro", "Team", "Amazon Associates"], 60)
     assert got.not_read == ["worker"]
     assert (got.cost_usd, got.services, got.income_usd, got.income_unseen) == (None, None, None, None)
+
+
+async def test_a_host_that_says_nothing_is_not_known_to_be_up(db, shop, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(score, "service_targets", lambda: [
+        SimpleNamespace(project_key=key, source=source, target=target) for key, source, target in (
+            ("SHP", "railway", "t"), ("SHP", "render", "new"), ("SHP", "ga4", "site"), ("ELSE", "render", "x"))])
+    await score.save(model=Model(), now=NOW)
+    assert sorted((await cards()).builds[0].facts.not_read) == ["Railway", "Render"]
+    await db.execute("insert into service_reads (id, project_id, source, target, name, health, checked_at, ok_at, facts) "
+                     "select gen_random_uuid(), id, 'railway', 't', 'web', 'unknown', $1, $1, '[]' from projects", NOW)
+    facts = (await cards()).builds[0].facts
+    assert sorted(facts.not_read) == ["Render", "web"] and facts.down == []
+    await db.execute("update service_reads set health = 'good'")
+    assert (await cards()).builds[0].facts.not_read == ["Render"]
 
 
 async def test_a_part_is_shared_once_and_only_with_another_project(client, db, shop):
