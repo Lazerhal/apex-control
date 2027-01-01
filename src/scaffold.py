@@ -70,6 +70,7 @@ TEMPLATES_REPO = "https://github.com/Lazerhal/apex-project-templates"
 WORK = ".apex-scaffold-"       # the start of a folder that isn't finished
 MARK = "apex-scaffold"         # in .git: the request the folder was made for, and its one commit
 GIT_TIMEOUT = 60
+NO_ID_YET = "APEX-NEW-000000-0000"  # in the files as he reads them before the project is made
 PUSH_TIMEOUT = 180
 SETTLE_TRIES = 10              # rounds in which to find out what became of a push
 MAX_TEMPLATE_FILES = 300
@@ -128,7 +129,7 @@ class Plan:
     def files(self, apex_id: str | None = None, day: date | None = None) -> dict[str, bytes]:
         """The files, each looked through for secrets, which takes a while: in a thread. Before the
         project has its ID and its day, with a stand-in for both."""
-        return starter.starter_files(self.project, apex_id or "APEX-NEW-000000-0000",
+        return starter.starter_files(self.project, apex_id or NO_ID_YET,
                                      day or datetime.now(zone()).date())
 
     def describe(self) -> str:
@@ -152,7 +153,8 @@ class Plan:
             "",
             f"docs/ and APEX.md are filled in from the spec, and what it doesn't say is marked as "
             f"missing. {starter.SPEC_FILE} is the spec word for word. The template is {project.type} "
-            f"in apex-project-templates at {project.template.version}. There is no code yet.",
+            f"in apex-project-templates at {project.template.version}. There is no code yet. "
+            f"The project gets its APEX ID when it is made: until then the files show {NO_ID_YET}.",
             "",
             f"To change something: /build {project.idea_ref} repo key=ABC name=... type=... folder=...",
         ])
