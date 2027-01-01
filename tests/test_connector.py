@@ -5,6 +5,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import asyncpg
 import httpx
 import pytest
 
@@ -577,6 +578,16 @@ async def test_ideas_and_their_specs(pc, client, db):
     assert "idea: " in await refused(pc, "get_idea", idea="%%%%%%")
 
 
+async def test_ideas_whose_references_start_alike_can_both_be_read(pc, client, db):
+    for n, title in enumerate(("one", "two")):
+        made = (await client.post("/api/ideas", json={"title": title, "raw_description": "x"})).json()
+        await db.execute("update ideas set id = $1 where id = $2",
+                         uuid.UUID(f"abcdef00-0000-4000-8000-00000000000{n}"), uuid.UUID(made["id"]))
+    said = await refused(pc, "get_idea", idea="abcdef")
+    longer = re.findall(r"[0-9a-f]{32}", said)
+    assert [(await read(pc, "get_idea", idea=ref))["title"] for ref in longer] == ["one", "two"]
+
+
 async def test_status(pc, client, apx, db):
     await client.post("/api/change-requests", json={"project": "APX", "text": "Fix the heading"})
     await client.post("/api/approvals", json={"type": "test.demo", "title": "hidden title", "description": "x",
@@ -644,6 +655,22 @@ async def test_an_approved_proposal_is_made_once(pc, client, apx, db, told):
     assert [(mine[f["proposal"]]["state"], mine[f["proposal"]]["made"]) for f in (note, task, change)] == [
         ("done", "the note"), ("done", "T-001"), ("done", "APX-1")]
     assert (mine[no["proposal"]]["state"], mine[no["proposal"]]["hunter_says"]) == ("rejected", "Too vague")
+
+
+async def test_a_change_stays_with_its_project_while_it_is_made(pc, client, apx, db, monkeypatch):
+    from src.api.routers import change_requests
+    await approve(client, (await propose(pc, "propose_change", project="APX", request="Fix it"))["proposal"])
+    real = change_requests.create_change_request
+
+    async def project_deleted_first(*args):
+        await db.execute("set lock_timeout = '200ms'")
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            await db.execute("update projects set deleted_at = now() where id = $1", uuid.UUID(apx))
+        await db.execute("reset lock_timeout")
+        return await real(*args)
+    monkeypatch.setattr(change_requests, "create_change_request", project_deleted_first)
+    await proposals.do_approved()
+    assert str(await db.fetchval("select project_id from change_requests")) == apx
 
 
 async def test_stopped_right_after_making_it_makes_it_no_second_time(pc, client, apx, db, monkeypatch):

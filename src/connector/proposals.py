@@ -248,9 +248,10 @@ async def _make(db: AsyncSession, req: ApprovalRequest) -> str:
             priority=action["priority"], type=action["type"]), db)
         return task.apex_task_id
     if req.type == CHANGE:
-        # The project by its ID, as approved: its key may have gone to another one since
+        # The project by its ID, as approved: its key may have gone to another one since. Locked, so it
+        # can't be deleted, and its key taken, before the request is made from that key
         key = await db.scalar(select(Project.key).where(
-            Project.id == req.project_id, Project.deleted_at.is_(None)))
+            Project.id == req.project_id, Project.deleted_at.is_(None)).with_for_update(key_share=True))
         if key is None:
             raise HTTPException(404, "Project not found")
         made = await create_change_request(ChangeRequestCreate(project=key, text=action["text"]), db,

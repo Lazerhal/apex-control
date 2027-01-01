@@ -343,10 +343,12 @@ async def list_ideas(db: AsyncSession, args: Paged) -> dict:
 
 async def get_idea(db: AsyncSession, args: OneIdea) -> dict:
     found = list(await db.scalars(_ideas().where(
-        _idea_ref().startswith(args.idea.lower(), autoescape=True)).limit(2)))
-    if len(found) != 1:
-        raise ToolProblem("More than one idea starts with that reference: give more of it." if found
-                          else "There is no idea with that reference. list_ideas gives them.")
+        _idea_ref().startswith(args.idea.lower(), autoescape=True)).limit(5)))
+    if not found:
+        raise ToolProblem("There is no idea with that reference. list_ideas gives them.")
+    if len(found) > 1:
+        raise ToolProblem("More than one idea starts with that reference. Ask for one of these: "
+                          + ", ".join(sorted(idea.id.hex for idea in found)))
     idea = found[0]
     return {"idea": idea.id.hex if len(args.idea) > 6 else idea.id.hex[:6], "title": shown(idea.title),
             "text": shown(idea.raw_description, LONG_TEXT), "status": idea.status,
