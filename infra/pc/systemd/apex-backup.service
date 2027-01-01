@@ -1,0 +1,7 @@
+[Unit]
+Description=APEX nightly database backup
+
+[Service]
+Type=oneshot
+User=lazerhal
+ExecStart=/home/lazerhal/apex-backup.sh
