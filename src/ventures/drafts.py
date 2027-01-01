@@ -114,7 +114,9 @@ def for_everyone(req: ApprovalRequest) -> dict:
     """The request's action as anyone signed in may read it: a private draft's words are left out."""
     if req.type not in PRIVATE_TYPES:
         return req.proposed_action
-    return {"draft": {"kind": req.type.removeprefix(f"{TYPE}."), "private": True}}
+    draft = of(req)
+    return {"draft": {"kind": req.type.removeprefix(f"{TYPE}."), "private": True,
+                      "version": draft.version if draft else 1}}
 
 
 def _title(draft: Draft, project: str | None) -> str:

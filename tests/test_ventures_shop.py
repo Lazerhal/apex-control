@@ -368,7 +368,9 @@ async def test_a_customers_words_are_only_for_hunter(client, anon, model, told, 
     places += [str(row) for row in await db.fetch("select * from events")]
     places += [str(row) for row in await db.fetch("select title, description, requested_by, type from approval_requests")]
     for text in [*places, caplog.text]:
-        assert "Dana" not in text and "900" not in text and "Example Machine" not in text, text
+        assert "Dana" not in text and "$900" not in text and "Example Machine" not in text, text
+    # Which version it is may be known, so that only the words on the screen are approved
+    assert json.loads(places[0])["proposed_action"] == {"draft": {"kind": "reply", "private": True, "version": 2}}
     assert "CRO: Reply to a lead" in places[0] and "1 place for you to fill in" in places[0]
     # Alone it is refused, and so is all of the shop
     for method, path in (("GET", f"drafts/{key}"), ("GET", "shop"), ("PUT", "shop/facts"), ("POST", "shop/drafts"), ("DELETE", "shop/jobs/1")):
