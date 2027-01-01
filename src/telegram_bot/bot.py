@@ -2407,7 +2407,8 @@ async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 GATE_SECTIONS = (  # where an idea stands (src/idea_gates.py): its heading, and how many are shown
     ("yours", "Waiting for you", 10), ("decide", "New, and yours to decide", 10),
-    ("apex", "APEX is on it", 10), ("backlog", "In the backlog", 5), ("built", "Built", 5))
+    ("apex", "APEX is on it", 10), ("backlog", "In the backlog", 5), ("built", "Built", 5),
+    ("closed", "Dropped, or their project is parked", 5))
 DECIDE = ("/build <ref> asks for a spec of one, /build <ref> backlog keeps it for later, "
           "/build <ref> drop lets it go")
 
@@ -2453,8 +2454,6 @@ def idea_list(gates: list[dict]) -> str:
         if section == "decide":
             lines.append(DECIDE)
         parts.append("\n".join(lines))
-    if closed := len(found.get("closed", ())):
-        parts.append(f"{closed} dropped or parked: see the Ideas page.")
     return "\n\n".join(parts) + "\n\n/build <ref> goes on with one, /idea <ref> shows what is known of it"
 
 

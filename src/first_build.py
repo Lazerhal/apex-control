@@ -30,7 +30,8 @@ ACTOR = "idea-scaffolds"
 TASK_DONE = ("done", "cancelled")
 # Change requests that came to nothing: another first build may follow them
 GAVE_UP = ("failed", "rejected", "cancelled")
-OVER = (ProjectStage.parked.value, ProjectStage.retired.value)  # stages in which nothing is built
+# Stages in which nothing is built
+OVER = (ProjectStage.paused.value, ProjectStage.parked.value, ProjectStage.retired.value)
 OTHERS_SHOWN = 5
 
 _TEXT = """\

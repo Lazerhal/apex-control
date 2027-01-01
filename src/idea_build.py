@@ -175,7 +175,8 @@ async def end_requests(db: AsyncSession, idea: Idea, note: str, *which) -> None:
         _cancel(req)
     for req in asked:
         if req not in cancelled:
-            await approvals.record_outcome(db, req, "failed", "idea-specs", counts=False)
+            await approvals.record_outcome(db, req, "failed", "idea-specs" if req.type == KIND else
+                                           "idea-scaffolds", counts=False)
     await db.commit()
     for req in cancelled:
         await approvals.approval_event("approval.cancelled", req, REQUESTED_BY, to="cancelled")

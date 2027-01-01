@@ -201,6 +201,23 @@ async def test_a_build_that_came_to_nothing_can_be_asked_for_again(client, on_gi
     assert (await gate(client, on_github))["now"] == "Forge has its first build, QUT-2 (queued)."
 
 
+async def test_a_pull_request_that_waits_is_not_hidden_by_a_later_request(client, on_github, db, told):
+    await approve(client, await start(client, on_github))
+    await first_build.run_job(sessions())
+    await db.execute("update change_requests set status = 'review', pr_url = 'https://github.com/x/y/pull/1'")
+    await client.post("/api/change-requests", json={"project": "QUT", "text": "More"})
+    now = await gate(client, on_github)
+    assert (now["waits_for"], now["url"]) == ("you", "https://github.com/x/y/pull/1") and "QUT-1" in now["now"]
+
+
+async def test_a_request_of_a_deleted_project_is_not_the_new_ones(client, on_github, db):
+    await start(client, on_github)
+    await db.execute("""update approval_requests set proposed_action = proposed_action || '{"project_id": "other"}'
+                        where type = 'forge.code_change.first_build'""")
+    now = await gate(client, on_github)
+    assert (now["request"], now["can"]) == (None, ["start"])
+
+
 async def test_what_waits_for_him_comes_first_and_the_furthest_of_it(client, ready, bot):
     ids = {}
     for title in ("Older", "Newer", "Later", "Gone", "Read"):
@@ -212,9 +229,9 @@ async def test_what_waits_for_him_comes_first_and_the_furthest_of_it(client, rea
     assert listed == ["Quote tracker", "Newer", "Older", "Read", "Later", "Gone"]
     reply = await send(bot, "/build")
     heads = ["Waiting for you (1):", "New, and yours to decide (2):", "APEX is on it (1):", "In the backlog (1):",
-             "1 dropped or parked: see the Ideas page."]
+             "Dropped, or their project is parked (1):"]
     assert [reply.index(head) for head in heads] == sorted(reply.index(head) for head in heads)
-    assert "Gone" not in reply
+    assert f"{ref(ids['Gone']['id'])} Gone" in reply  # its ref is what picks it up again
 
 
 async def test_a_long_list_is_cut(bot, client, db):

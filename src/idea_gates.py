@@ -157,18 +157,20 @@ def _as_project(known: Known, build: str) -> Standing:
     if merged := next((cr for cr in alive if cr.status == "merged"), None):
         return Standing("built", None, f"It is {key} now, and its first build is merged ({merged.key}).",
                         f"/forge {key} <what to change> asks for more", url=merged.pr_url)
+    if cr := next((cr for cr in alive if cr.status in ("review", "approved")), None):
+        return Standing("build", YOU, f"{cr.key} is built, and its pull request waits for you.",
+                        f"Look at it, and merge it on GitHub: {cr.pr_url}" if cr.pr_url else None, url=cr.pr_url)
     if alive:
-        cr = alive[-1]
-        if cr.status in ("review", "approved"):
-            return Standing("build", YOU, f"{cr.key} is built, and its pull request waits for you.",
-                            f"Look at it, and merge it on GitHub: {cr.pr_url}" if cr.pr_url else None, url=cr.pr_url)
-        return Standing("build", APEX, f"Forge has its first build, {cr.key} ({cr.status}).")
+        return Standing("build", APEX, f"Forge has its first build, {alive[0].key} ({alive[0].status}).")
+    # Not one that a deleted project of the same idea left behind
+    requests = {kind: req for kind, req in known.requests.items()
+                if (req.proposed_action or {}).get("project_id") == str(project.id)}
     if not project.github_repo:
-        if req := known.requests.get(scaffold.GITHUB_KIND):
+        if req := requests.get(scaffold.GITHUB_KIND):
             return _asked(req, "github", f"put {key} on GitHub", f"{key} is being put on GitHub")
         return Standing("github", YOU, f"It is {key} now, on this PC only. Forge builds from GitHub.",
                         f"{build} repo github asks to put it there, private")
-    if req := known.requests.get(first_build.KIND):
+    if req := requests.get(first_build.KIND):
         return _asked(req, "build", "have Forge build its first task", "Forge gets its first build within a minute")
     last = known.builds[-1] if known.builds else None
     return Standing("build", YOU, f"The first build, {last.key}, came to nothing ({last.status})." if last
