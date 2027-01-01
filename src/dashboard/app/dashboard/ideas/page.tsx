@@ -18,11 +18,14 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
+import { type IdeaGate, byIdea, gateColor, waitingForYou } from '@/lib/idea-gates';
+import GateSection from './gate-section';
 import RepoSection from './repo-section';
 import SpecSection from './spec-section';
 
 const STATUS_COLORS: Record<string, string> = {
   new: '#8B5CF6',
+  backlog: '#6B7280',
   promoted: '#10B981',
   rejected: '#6B7280',
   spec_ready: '#F59E0B',
@@ -49,6 +52,9 @@ function Stat({ label, value, color }: { label: string; value: number; color?: s
     </div>
   );
 }
+
+// How often the page looks again where the ideas stand
+const GATES_MS = 30_000;
 
 const inputStyle = {
   width: '100%', boxSizing: 'border-box', padding: '8px 12px', borderRadius: '7px',
@@ -94,6 +100,8 @@ export default function IdeasPage() {
   const [saving, setSaving] = useState(false);
   // An open idea's spec loads by itself; this tells it that Refresh was pressed
   const [refreshes, setRefreshes] = useState(0);
+  // Where each idea stands, by its id. Without it the page still shows the ideas
+  const [gates, setGates] = useState<Record<string, IdeaGate>>({});
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
@@ -119,6 +127,21 @@ export default function IdeasPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Again whenever an idea's status changes here, and now and then for what APEX does by itself
+  const statuses = ideas.map(i => `${i.id} ${i.status}`).join();
+  useEffect(() => {
+    let newest = true;
+    const look = () => apiFetch('/api/idea-gates').then(
+      (data: IdeaGate[]) => { if (newest) setGates(byIdea(data)); },
+      (e: unknown) => console.error(e),
+    );
+    look();
+    const timer = setInterval(look, GATES_MS);
+    return () => { newest = false; clearInterval(timer); };
+  }, [statuses, refreshes]);
+
+  const again = useCallback(() => { setRefreshes(n => n + 1); load(); }, [load]);
 
   // An open idea loads its spec, which changes its status: the list then shows the same
   const showStatus = useCallback((id: string, status: string) => {
@@ -170,7 +193,7 @@ export default function IdeasPage() {
             Every idea logged from Telegram or here, newest first or by score
           </p>
         </div>
-        <button onClick={() => { setRefreshes(n => n + 1); load(); }} style={smallButton}>Refresh</button>
+        <button onClick={again} style={smallButton}>Refresh</button>
         <button
           onClick={() => { setAdding(a => !a); setFormError(null); }}
           // The form stays open while a save runs, so its result (or error) is never lost
@@ -180,6 +203,7 @@ export default function IdeasPage() {
       </div>
 
       <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
+        <Stat label="Wait for you" value={waitingForYou(gates)} color="#F59E0B" />
         <Stat label="New" value={counts.new} color={STATUS_COLORS.new} />
         <Stat label="Scored" value={counts.scored} color="#10B981" />
         <Stat label="Total" value={counts.total} color="var(--text-muted)" />
@@ -253,6 +277,7 @@ export default function IdeasPage() {
           {shown.map(idea => {
             const isOpen = open === idea.id;
             const color = STATUS_COLORS[idea.status] || '#3B82F6';
+            const gate = gates[idea.id];
             return (
               <div key={idea.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px' }}>
                 <button
@@ -266,6 +291,9 @@ export default function IdeasPage() {
                     {!isOpen && (
                       <div style={{ fontSize: '12px', color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>{excerpt(idea.raw_description)}</div>
                     )}
+                    {!isOpen && gate && (
+                      <div style={{ fontSize: '12px', color: gateColor(gate), overflowWrap: 'anywhere', marginTop: '4px' }}>{gate.now}</div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
                     {idea.score_total !== null && (
@@ -277,6 +305,7 @@ export default function IdeasPage() {
                 {isOpen && (
                   <div style={{ marginTop: '10px' }}>
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
+                    {gate && <GateSection gate={gate} onStep={again} />}
                     {idea.intake && <Intake id={idea.id} status={idea.status} intake={idea.intake} />}
                     {idea.recommendation && (
                       <div style={{ fontSize: '12px', marginBottom: '6px' }}>

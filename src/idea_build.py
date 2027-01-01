@@ -28,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src import approvals, idea_spec
+from src import approvals, idea_aside, idea_spec
 from src.config import get_settings
 from src.db.models import ApprovalRequest, Idea
 from src.events import emit
@@ -87,11 +87,16 @@ async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest 
 async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
                        automatic: bool = True) -> ApprovalRequest:
     """Files the idea's spec request (idea.to_spec), unless it has a spec, or a request for one
-    waits or is under way. idea must be locked, so two /build at once file one request."""
-    if idea.status in NO_NEW_SPEC:
-        detail = ("its spec is ready: /build " + ref(idea.id) + " shows it"
-                  if idea.status in WITH_SPEC else f"it is {idea.status}")
-        raise BuildRefused(409, f"No spec request for {ref(idea.id)}: {detail}")
+    waits or is under way. An idea in the backlog is taken out of it. idea must be locked, so two
+    /build at once file one request."""
+    if idea.status == idea_aside.BACKLOG and idea_aside.before(idea) not in WITH_SPEC:
+        idea_aside.bring_back(idea)
+    if idea.status in NO_NEW_SPEC | idea_aside.ASIDE:
+        name = ref(idea.id)
+        detail = (f"its spec is ready: /build {name} shows it" if idea.status in WITH_SPEC
+                  else f"it is {idea.status}" + (f". /build {name} resume picks it up again"
+                                                 if idea.status in idea_aside.ASIDE else ""))
+        raise BuildRefused(409, f"No spec request for {name}: {detail}")
     return await _file(
         db, idea, title=f"Draft a build spec for the idea: {idea.title}",
         description=("APEX asks the local model on this PC (never an outside one) for a short "
@@ -113,7 +118,7 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
     now, name = idea_spec.current(idea), ref(idea.id)
     if idea.status not in WITH_SPEC or now is None:
         raise BuildRefused(409, f"No new draft for {name}: " + (
-            f"the idea is {idea.status}" if idea.status in NO_NEW_SPEC
+            f"the idea is {idea.status}" if idea.status in NO_NEW_SPEC | idea_aside.ASIDE
             else f"it has no spec yet. /build {name} asks for one"))
     if base is not None:
         try:
@@ -145,19 +150,26 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
 async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
     """Hunter changed or approved the spec himself: a draft he had asked for before that isn't wanted
     any more. idea must be locked. Commits."""
+    await end_requests(db, idea, "Not needed any more: the spec was changed or approved since",
+                       ApprovalRequest.type == KIND,
+                       ApprovalRequest.proposed_action["base"].astext.is_not(None))
+
+
+async def end_requests(db: AsyncSession, idea: Idea, note: str, *which) -> None:
+    """Ends the idea's requests among these that wait for Hunter, or are approved and not done. idea must
+    be locked. Commits."""
     # One that is held just now is left: the job that ends it waits for the idea. Should another hold
     # it, the spec's view leaves it out (gone), and the next request or step of his ends it
     asked = (await db.execute(
         select(ApprovalRequest)
-        .where(ApprovalRequest.type == KIND,
+        .where(*which,
                ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id),
-               ApprovalRequest.proposed_action["base"].astext.is_not(None),
                ApprovalRequest.status.in_(tuple(rules.OPEN))
                | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
                   & (ApprovalRequest.level != "L1")))  # an approved L1 is only marked as seen
         .with_for_update(skip_locked=True))).scalars().all()
     for req in asked:
-        req.response_note = req.response_note or "Not needed any more: the spec was changed or approved since"
+        req.response_note = req.response_note or note
     cancelled = [req for req in asked if req.status in rules.OPEN]
     for req in cancelled:
         _cancel(req)
@@ -253,7 +265,7 @@ def gone(idea: Idea | None, action: dict) -> str | None:
     if idea is None or idea.deleted_at is not None:
         return "the idea was deleted"
     if "base" not in action:
-        return f"the idea is {idea.status} now" if idea.status in NO_NEW_SPEC else None
+        return f"the idea is {idea.status} now" if idea.status in NO_NEW_SPEC | idea_aside.ASIDE else None
     now = idea_spec.current(idea)
     if idea.status not in WITH_SPEC or now is None:
         return f"the idea is {idea.status} now"

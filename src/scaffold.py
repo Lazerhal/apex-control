@@ -679,7 +679,8 @@ async def _scaffold(request_id: uuid.UUID, number: int, action: dict, descriptio
         f"{name}: {made.name} is a project now ({made.key}), in planning.\n"
         f"Repo: {made.local_path}, {len(files)} files in one commit. Start with {starter.SPEC_FILE} and "
         "docs/tasks.md.\n"
-        f"It is only on this PC. /build {made.idea_ref} repo github asks to put it on GitHub, private.")
+        f"It is only on this PC. Next: /build {made.idea_ref} repo github asks to put it on GitHub, private. "
+        "Forge needs it there to build.")
     await _event("project.created", project_id, {"apex_id": apex_id, "name": made.name})
     await _event("idea.scaffolded", project_id, {"idea_id": str(plan.idea_id), "approval": name})
     return "made"
@@ -784,6 +785,7 @@ async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, fo
     """The branch is there: APEX's side of it."""
     url = f"https://github.com/{repo}"
     async with session_factory() as db:
+        idea_id = await db.scalar(select(Idea.id).where(Idea.promoted_to_project_id == project_id))
         req = await _locked(db, request_id)
         project = await db.scalar(select(Project).where(Project.id == project_id).with_for_update())
         if project is not None:
@@ -797,7 +799,9 @@ async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, fo
         await _git(folder, "branch", "--quiet", f"--set-upstream-to=origin/{starter.BRANCH}", starter.BRANCH)
     except GitFailed:
         logger.warning("%s: main doesn't follow origin yet", repo)
-    await idea_build._tell(f"{repo} is on GitHub, private: {url}")
+    await idea_build._tell(f"{repo} is on GitHub, private: {url}" + (
+        f"\nNext: /build {ref(idea_id)} start shows what Forge would build first, and asks for your OK."
+        if idea_id else ""))
     await _event("project.published", project_id, {"repo": repo, "private": True})
     return "published"
 
