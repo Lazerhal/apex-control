@@ -1,0 +1,14 @@
+[Unit]
+Description=APEX API
+After=network-online.target
+
+[Service]
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos/apex-control
+Environment=PYTHONPATH=/home/lazerhal/repos/apex-control
+ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/uvicorn src.main:app --host 127.0.0.1 --port 8001
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
