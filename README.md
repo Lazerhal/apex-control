@@ -480,10 +480,11 @@ Send Austin a voice memo (up to 5 minutes; an audio file or a forwarded track is
 ignored; a memo whose length can't be read is refused before it is opened) and it replies with
 what it heard ("Heard: ..."), then
 handles the words like a typed message: a request as above, anything else to Hermes. A spoken
-"yes" never confirms anything: only a typed one does. The words are worked out on this PC by
+"yes" never confirms anything: only a typed one does. A memo sent as a reply to a question about an
+idea is the answer to it ("/idea" below). The words are worked out on this PC by
 faster-whisper (`POST /api/austin/transcribe`, `src/voice.py`); nothing is sent to an outside
 service, the audio goes to the worker through a pipe and is never written to disk, and the words
-are not stored (a `hermes.transcribe` row in `model_runs`, without them).
+are not stored by it (a `hermes.transcribe` row in `model_runs`, without them).
 
 faster-whisper runs in a process of its own (`src/voice_worker.py`), one per step, so a step that
 hangs is killed (fetching the model: 30 minutes; a memo: 10) and its card memory goes with it.
@@ -664,7 +665,7 @@ note - Add a note: /note KEY text, or /note KEY for the last ones
 decide - Log a decision: /decide KEY what because why, or /decide KEY for the ones that stand
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
-idea - Log an idea: /idea title | description
+idea - Log an idea: /idea your idea; /idea ref for what is known of one
 build - Ideas, a build spec for one, or its repo: /build, /build ref, or /build ref repo
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
@@ -725,6 +726,35 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
   whose idea was deleted or moved on meanwhile. What you do with the spec then is under "An idea's
   build spec", below, and the repo after that under "A repo from an approved spec".
+
+### /idea: idea intake
+
+Tell Austin an idea in your own words: `/idea ...`, "I have an idea for ..." (typed or as a voice
+memo, then `yes`), or New idea on the Ideas page. It is kept word for word, and Austin then asks
+about what it leaves out, one short question at a time (`src/idea_intake.py`).
+
+- **The fields** are the problem, who it's for, the first version, how it could earn, its limits, how
+  people find it, and why you. The local model on this PC (`local` in LiteLLM, logged as
+  `idea.intake` in `model_runs`) reads the idea and gives, for each, either your exact words or a
+  guess and a question. The code checks that such words really are in your text; anything else is
+  marked as a guess, in Telegram and on the Ideas page. Ideas never go to an outside model.
+- **Answering:** reply to the question's message in Telegram (swipe it, or right-click and Reply),
+  typed or as a voice memo. Reply `skip` or `stop` for that. Only a reply counts: any other message
+  or command goes where it always goes, also while a question is open. A second reply to the same
+  question changes your answer, and Austin says what it was.
+- At most five questions come in one go. `/idea ref` shows what is known, `/idea ref ask` goes on
+  with what is still open (also for an idea from before intake), `/idea ref stop` ends the
+  questions, and `/idea ref money <text>` sets a part yourself (`problem`, `audience`, `version`,
+  `money`, `limits`, `reach` or `fit`).
+- **Without the local model** (it is down, or the GPU is held or busy for a minute), the questions
+  are fixed ones and nothing is guessed.
+- Everything is on the idea (`ideas.clarification_state`), and a question's last line says which one
+  it is, so the questions go on after a restart and an answer works days later. Only what you send in
+  the seconds the bot itself restarts is dropped, like any message then: reply again. The bot asks
+  `GET /api/ideas/intake/due` every 15 seconds what to send next.
+- `/build ref` gives the local model your answers along with the idea. Answers you send after the spec
+  is drafted are kept but aren't in it: Austin says so, and `/build ref redo` drafts it again with them.
+  Ideas from before intake are left alone until you ask.
 
 ### An idea's build spec
 

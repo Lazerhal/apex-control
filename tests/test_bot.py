@@ -52,12 +52,14 @@ async def test_every_api_command_authenticates(monkeypatch, app, command, args):
     monkeypatch.setattr(httpx, "AsyncClient", lambda: real(
         transport=httpx.ASGITransport(app=app), event_hooks={"response": [record]}))
 
-    async def reply(text):
+    async def reply(text, **options):
         replies.append(text)
 
+    # As Telegram sends it: /idea reads the whole message
+    text = " ".join([command.replace("cmd_", "/"), *args])
     update = SimpleNamespace(effective_user=SimpleNamespace(id=1),
                              effective_chat=SimpleNamespace(id=1, type="private"),
-                             effective_message=SimpleNamespace(reply_text=reply))
+                             effective_message=SimpleNamespace(text=text, reply_text=reply))
     await getattr(bot, command)(update, SimpleNamespace(args=args))
     # /costs asks four times: the costs, the model budgets, Claude Code's tokens, what was bought
     assert len(statuses) == (4 if command == "cmd_costs" else 1), (statuses, replies)
