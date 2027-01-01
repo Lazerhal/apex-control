@@ -3,9 +3,9 @@
     .venv/bin/python -m src.ventures.listmonk   # what APEX's key may do, and the lists it is set to
 
 Starting a campaign is Hunter's click in Listmonk, and that isn't left to this code alone. Listmonk
-has a right of its own for it (campaigns:send), which APEX's key is not given, and a key whose user
-role has it, or anything else beyond MAY, is refused here before it is used. So is one that could read
-subscribers: what APEX reads of a list is its name, never who is on it.
+has a right of its own for it (campaigns:send), which APEX's key is not given, and a key that has
+it, or anything else beyond MAY, is refused here before it is used. So is one that could read
+subscribers, or change a list: what APEX reads of a list is its name, never who is on it.
 
 Listmonk is asked on this PC only (infra/listmonk's admin port). Nothing it answers is logged.
 """
@@ -28,6 +28,10 @@ ADDRESS = re.compile(r"[^\s@<>\"]+@[^\s@<>\"]+")
 
 class ListmonkError(Exception):
     """Listmonk can't be used just now. The message is for Hunter, and holds no address or key."""
+
+    def __init__(self, message: str, final: bool = False):
+        super().__init__(message)
+        self.final = final  # the same again would be refused again
 
 
 @dataclass(frozen=True)
@@ -91,7 +95,8 @@ class Listmonk:
             said = body.get("message") if isinstance(body, dict) and answer.status_code == 400 else None
             # About the campaign that was sent. Should an address ever be in it, it stays there
             said = ADDRESS.sub("(an address)", " ".join(str(said).split()))[:200] if said else ""
-            raise ListmonkError(f"Listmonk answered {answer.status_code}" + (f": {said}" if said else ""))
+            raise ListmonkError(f"Listmonk answered {answer.status_code}" + (f": {said}" if said else ""),
+                                final=method == "POST" and answer.status_code == 400)
         return body.get("data")
 
     async def rights(self) -> frozenset[str]:
@@ -100,12 +105,14 @@ class Listmonk:
             profile = await self._ask("GET", "/api/profile")
             kind, role = profile["type"], profile["user_role"]
             number, rights = role["id"], frozenset(role["permissions"] or ())
-        except (KeyError, TypeError):
+            of_lists = {right for one in ((profile.get("list_role") or {}).get("lists") or ())
+                        for right in one["permissions"]}
+        except (KeyError, TypeError, AttributeError):
             raise ListmonkError("Listmonk didn't say what APEX's key may do, so it isn't used") from None
         if kind != "api" or number == 1:  # 1: the super admin, who may do all without it being listed
             raise ListmonkError("the key in LISTMONK_API_USER is not an API user of its own with few rights, "
                                 "so it isn't used (README: Newsletters)")
-        if more := sorted(rights - MAY):
+        if more := sorted((rights - MAY) | (of_lists - {"list:get"})):
             raise ListmonkError(f"APEX's key in Listmonk may do too much, so it isn't used. Take away: "
                                 f"{', '.join(more)}")
         if less := sorted(NEEDS - rights):

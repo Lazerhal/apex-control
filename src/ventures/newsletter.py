@@ -94,6 +94,8 @@ class Material:
     items: list[published.Item]
     changes: list[ChangeSummary] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # why Hunter turned earlier ones down
+    more: int = 0                                   # new pages that had no room
+    last: int | None = None                         # the number of its newest issue, when this was gathered
 
     def site(self) -> str:
         said = one_line(self.project.short_description, 500)
@@ -123,11 +125,9 @@ class Material:
     def sources(self) -> list[drafts.Source]:
         """What Hunter can check it by. A page that doesn't say when it was published may be an older one."""
         return [drafts.Source(label=f"{'Published' if item.dated else 'New or changed'} {item.at:%b} {item.at.day}",
-                              text=item.title, url=item.url) for item in self.items]
-
-    def changed(self) -> list[drafts.Source]:
-        return [drafts.Source(label=f"{c.label}, merged {c.merged_at:%b} {c.merged_at.day}", text=c.headline)
-                for c in self.changes]
+                              text=item.title, url=item.url) for item in self.items] \
+            + [drafts.Source(label=f"{c.label}, merged {c.merged_at:%b} {c.merged_at.day}", text=c.headline)
+               for c in self.changes]
 
 
 async def _filed(db: AsyncSession, project: Project) -> list[tuple[ApprovalRequest, drafts.Stored]]:
@@ -171,7 +171,8 @@ async def gather(reader: published.Reader, project: Project, now: datetime, aske
         return "it published nothing new"
     notes = [one_line(req.response_note, NOTE_CHARS) for req, _ in filed
              if req.status == "rejected" and (req.response_note or "").strip()][:NOTES]
-    return Material(project, items[:MOST_ITEMS], changes[:MOST_CHANGES], notes)
+    return Material(project, items[:MOST_ITEMS], changes[:MOST_CHANGES], notes, max(0, len(items) - MOST_ITEMS),
+                    filed[0][0].number if filed else None)
 
 
 # ── The model's words, and their checks ───────────────────────────
@@ -282,12 +283,13 @@ async def write(model, material: Material, where: str) -> drafts.Draft | str:
         text, told = together(material, words)
         if not text:
             return "nothing that changed is something its readers would notice"
-        new = len(material.items)
+        new, more = len(material.items), material.more
         return drafts.Draft(
             role=ROLE, kind=NEWSLETTER, where=where, subject=words.subject, text=text,
-            why=f"{new} page{' is' if new == 1 else 's are'} new or changed since the last issue." if new
+            why=f"{new} page{' is' if new == 1 else 's are'} new or changed since the last issue."
+            + (f" {more} older one{' has' if more == 1 else 's have'} no room here." if more else "") if new
             else "The site changed since the last issue.",
-            sources=material.sources() + (material.changed() if told else []),
+            sources=material.sources(),
             details={"urls": [item.url for item in material.items],
                      "commits": [c.commit for c in material.changes] if told else []})
     logger.info("No newsletter for %s: %s", material.project.key, "; ".join(wrong))
@@ -346,11 +348,16 @@ async def look(model, reader: published.Reader, listmonk: Listmonk, key: str | N
             async with session_factory() as db:
                 # Until the filing commits: another run that wrote one meanwhile is seen here
                 await db.execute(select(func.pg_advisory_xact_lock(FILING_LOCK)))
+                if not asked and await approvals.is_paused(db):
+                    result.stopped = "APEX was paused"
+                    break
                 fresh = next(iter(await _projects(db, lists, project.key.upper())), None)
                 if fresh is None:
                     result.none[name] = "it isn't live any more"
                 elif why_not := await waits(db, fresh):
                     result.none[name] = why_not
+                elif (newest := await _filed(db, fresh)) and newest[0][0].number != material.last:
+                    result.none[name] = f"{rules.key(newest[0][0].number)} was drafted meanwhile"
                 else:
                     try:
                         result.made[name] = rules.key((await drafts.file(db, draft, fresh)).number)
@@ -394,8 +401,11 @@ async def _approved(db: AsyncSession) -> list[ApprovalRequest]:
                ApprovalRequest.level != "L1", ApprovalRequest.outcome.is_(None),
                ApprovalRequest.responded_at >= since, Project.deleted_at.is_(None))
         .order_by(ApprovalRequest.number))
-    return [req for req in rows if (draft := drafts.of(req)) is not None
-            and not (draft.handed and draft.handed.url)]
+    return [req for req in rows if (draft := drafts.of(req)) is not None and not _settled(draft)]
+
+
+def _settled(draft: drafts.Stored) -> bool:
+    return draft.handed is not None and (draft.handed.url is not None or draft.handed.given_up)
 
 
 async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -> tuple[drafts.Handed, str]:
@@ -424,9 +434,10 @@ async def _put(listmonk: Listmonk, req: ApprovalRequest, draft: drafts.Stored) -
             f"start or schedule it yourself: {url}")
 
 
-async def hand_over(listmonk: Listmonk, session_factory=AsyncSessionLocal) -> int:
+async def hand_over(listmonk: Listmonk | None, session_factory=AsyncSessionLocal) -> int:
     """Takes each approved issue to Listmonk, exactly as he approved it. Returns how many got there. One
-    that doesn't is tried again at the next run, and he hears of it once for each reason."""
+    that doesn't is tried again at the next run, and he hears of it once. listmonk: None while it isn't
+    set up."""
     there = 0
     async with session_factory() as db:
         ids = [req.id for req in await _approved(db)]
@@ -436,18 +447,23 @@ async def hand_over(listmonk: Listmonk, session_factory=AsyncSessionLocal) -> in
                 return there  # another run is at it
             req = await db.scalar(select(ApprovalRequest).where(ApprovalRequest.id == id_).with_for_update())
             draft = req and drafts.of(req)
-            if draft is None or req.status != "approved" or req.outcome or (draft.handed and draft.handed.url):
+            if draft is None or req.status != "approved" or req.outcome or _settled(draft):
                 continue
-            before = draft.handed and draft.handed.problem
+            if await approvals.is_paused(db):
+                return there
             try:
+                if listmonk is None:
+                    raise ListmonkError("APEX has no key for it (LISTMONK_API_USER, LISTMONK_API_TOKEN)")
                 handed, message = await _put(listmonk, req, draft)
                 there += 1
             except ListmonkError as e:
-                handed = drafts.Handed(problem=f"Not in Listmonk yet: {e}")
-                message = (f"{rules.key(req.number)} could not be put in Listmonk: {e}. APEX keeps trying, and "
-                           "its words are on the Ventures page to copy.")
-                if handed.problem == before:
-                    continue
+                if draft.handed and not e.final:
+                    continue  # he knows, and the next try may find another reason for the same trouble
+                key = rules.key(req.number)
+                handed = drafts.Handed(problem=f"Not in Listmonk: {e}", given_up=e.final)
+                message = f"{key} could not be put in Listmonk: {e}. " + (
+                    "It won't take these words, so copy them from the Ventures page and put them there yourself."
+                    if e.final else "APEX keeps trying, and its words are on the Ventures page to copy.")
             drafts.hand(req, handed)
             await db.commit()
         await approvals.tell_owner(message)
@@ -456,11 +472,13 @@ async def hand_over(listmonk: Listmonk, session_factory=AsyncSessionLocal) -> in
 
 async def run_handover() -> str | None:
     from src.scheduler.jobs import SKIPPED
-    if not lists_of(get_settings()):
-        return SKIPPED
     async with AsyncSessionLocal() as db:
         if await approvals.is_paused(db) or not await _approved(db):
             return SKIPPED
+    settings = get_settings()
+    if not (settings.listmonk_api_user and settings.listmonk_api_token):
+        await hand_over(None)  # approved when there was a key
+        return None
     async with Listmonk() as listmonk:
         await hand_over(listmonk)
     return None

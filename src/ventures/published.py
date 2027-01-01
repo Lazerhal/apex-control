@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 LOOKS_BACK = timedelta(days=14)
 MOST_BYTES = 3 * 1024 * 1024
 MOST_SITEMAPS = 3        # of an index, the newest
+MOST_UNDATED = 12        # when it doesn't say which are the newest
 MOST_OPENED = 15         # pages of a sitemap, in one look
 MOST_TRUSTED = 30        # pages a sitemap may call new before its dates mean nothing
 MOST_ASKED = 60          # pages that are asked for their own date then
@@ -205,9 +206,12 @@ class Reader:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
 
-    async def _get(self, url: str) -> bytes:
+    async def _get(self, url: str, host: str | None = None) -> bytes:
+        """What is at the address. host: where a redirect may not lead away from."""
         try:
             async with asyncio.timeout(ONE_SECONDS), self.client.stream("GET", url) as answer:
+                if host is not None and _host(str(answer.url)) != host:
+                    raise PublishedError("it leads to another site")
                 if answer.status_code != 200:
                     raise PublishedError(f"it answers {answer.status_code}")
                 body = bytearray()
@@ -225,13 +229,23 @@ class Reader:
         kind, found = await asyncio.to_thread(parse, await self._get(source))
         if kind != "index":
             return kind, found
-        oldest = datetime.min.replace(tzinfo=timezone.utc)
-        newest = sorted((one for one in found if browser.public_page(one.url)
-                         and _host(one.url) == _host(source)), key=lambda one: one.at or oldest, reverse=True)
-        pages = []
-        for one in newest[:MOST_SITEMAPS]:
-            kind, more = await asyncio.to_thread(parse, await self._get(one.url))
+        parts = [one for one in found if browser.public_page(one.url) and _host(one.url) == _host(source)]
+        if all(one.at for one in parts):
+            parts = sorted(parts, key=lambda one: one.at, reverse=True)[:MOST_SITEMAPS]
+        elif len(parts) > MOST_UNDATED:
+            raise PublishedError("its index doesn't say which of its sitemaps are new. Name one of them, or a "
+                                 "feed, in NEWSLETTER_PAGES")
+        pages, wrong = [], "it lists no sitemaps of its own site"
+        for one in parts:
+            try:
+                kind, more = await asyncio.to_thread(parse, await self._get(one.url))
+            except PublishedError as e:  # the others may have what is new
+                wrong = f"{one.url}: {e}"
+                logger.info("A sitemap could not be read: %s", e)
+                continue
             pages += more if kind == "sitemap" else []
+        if not pages:
+            raise PublishedError(wrong)
         return "sitemap", pages
 
     async def published(self, project: Project, source: str, now: datetime, leave: frozenset[str] = frozenset(),
@@ -273,7 +287,7 @@ class Reader:
 
     async def _opened(self, project: Project, one: Listed, since: datetime, trusted: bool) -> Item | None:
         try:
-            raw = await self._get(one.url)
+            raw = await self._get(one.url, _host(one.url))
         except PublishedError as e:
             logger.info("A page for a newsletter could not be read: %s", e)
             return None

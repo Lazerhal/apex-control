@@ -45,7 +45,7 @@ export type VentureDraft = {
   sources: { label: string; text: string; url: string | null }[];
   after: string;
   // Where APEX put it once it was approved (a newsletter: in Listmonk), or why it isn't there yet
-  handed: { words: string | null; url: string | null; problem: string | null } | null;
+  handed: { words: string | null; url: string | null; problem: string | null; given_up: boolean } | null;
   version: number;
   filed_text: string | null;
   filed_subject: string | null;

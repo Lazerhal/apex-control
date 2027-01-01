@@ -65,7 +65,8 @@ class FakeListmonk:
     def __init__(self, rights=GOOD_KEY, role=7, kind="api"):
         self.rights, self.role, self.kind = rights, role, kind
         self.campaigns, self.asked, self.down, self.status = [], [], None, "draft"
-        self.list_gone = self.leaves_out = False
+        self.list_gone = self.leaves_out = self.refuses = False
+        self.of_list = ["list:get"]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.asked.append((request.method, request.url.path))
@@ -77,12 +78,15 @@ class FakeListmonk:
         path, data = request.url.path, None
         if path == "/api/profile":
             data = {"id": 3, "username": "apex", "type": self.kind,
-                    "user_role": {"id": self.role, "name": "APEX", "permissions": self.rights}, "list_role": None}
+                    "user_role": {"id": self.role, "name": "APEX", "permissions": self.rights},
+                    "list_role": {"id": 9, "name": "APEX lists", "lists": [{"id": 3, "name": "x", "permissions": self.of_list}]}}
         elif path == "/api/lists/3" and not self.list_gone:
             data = {"id": 3, "name": "Gear Tales weekly", "status": "active", "subscriber_count": 12}
         elif path == "/api/campaigns" and request.method == "GET":
             found = [c for c in self.campaigns if request.url.params["tag"] in c["tags"]]
             data = {"results": found, "total": len(found)}
+        elif path == "/api/campaigns" and self.refuses:
+            return httpx.Response(400, json={"message": "no template for bob@example.com"})
         elif path == "/api/campaigns" and request.method == "POST":
             sent = json.loads(request.content)
             self.campaigns.append({**sent, "id": 40 + len(self.campaigns), "status": self.status, "send_at": None,
@@ -246,6 +250,34 @@ async def test_a_feed_elsewhere_is_fine_when_its_pages_are_the_sites():
         await new_on(site, source="https://feeds.example.net/ggd.xml")
 
 
+async def test_an_index_without_dates_is_read_whole():
+    site = two_guides()
+    site.pages["/5.xml"] = site.pages.pop("/sitemap.xml")
+    site.pages["/0.xml"] = f"<urlset><url><loc>{SITE}/older</loc><lastmod>{day(300)}</lastmod></url></urlset>"
+
+    def index(n):
+        return "<sitemapindex>" + "".join(f"<sitemap><loc>{SITE}/{i}.xml</loc></sitemap>" for i in range(n)) + "</sitemapindex>"
+    site.pages["/sitemap.xml"] = index(6)  # 1 to 4 aren't there: the others are read all the same
+    assert len(await new_on(site)) == 2
+    site.pages["/sitemap.xml"] = index(published.MOST_UNDATED + 1)
+    with pytest.raises(published.PublishedError, match="which of its sitemaps are new"):
+        await new_on(site)
+    del site.pages["/5.xml"], site.pages["/0.xml"]
+    site.pages["/sitemap.xml"] = index(1)
+    with pytest.raises(published.PublishedError, match="/0.xml: it answers 404"):
+        await new_on(site)
+
+
+async def test_a_page_that_leads_to_another_site_is_not_told():
+    site = two_guides()
+    reader = site.reader()
+    reader.client = httpx.AsyncClient(follow_redirects=True, transport=httpx.MockTransport(
+        lambda request: httpx.Response(302, headers={"location": "https://shop.example.net/deal"})
+        if request.url.path == "/badger" else httpx.Response(200, stream=httpx.ByteStream(html("Deal").encode()))
+        if request.url.host == "shop.example.net" else site(request)))
+    assert [i.title for i in await reader.published(project(), f"{SITE}/sitemap.xml", NOW)] == ["Perch under ice"]
+
+
 async def test_odd_addresses_cost_only_themselves():
     site = two_guides()
     site.pages["/posts.xml"] = site.pages.pop("/sitemap.xml").replace("</urlset>", "<url><loc>https://[bad/x</loc></url></urlset>")
@@ -303,7 +335,7 @@ async def test_an_issue_waits_with_the_sites_own_titles_and_addresses(client, db
     assert [s["url"] for s in draft["sources"]] == [f"{SITE}/badger", f"{SITE}/perch"]
     _, asked, options = model.asked[0]
     assert options["sensitive"] is True and options["task_type"] == newsletter.TASK
-    assert "1000 visitors" not in asked and "12" not in asked
+    assert "1000 visitors" not in asked and "ubscriber" not in asked
     # Nothing is made in Listmonk before he approves, and nobody on the list was looked at
     assert lm.campaigns == [] and {path for _, path in lm.asked} == {"/api/profile", "/api/lists/3"}
 
@@ -370,7 +402,7 @@ async def test_changes_are_told_when_a_reader_would_notice(client, db, on, monke
     # News that failed its checks was told to nobody, so it may come again
     await look(model=Model(answer(intro="This issue has badgers after dark.", news=["It is 9 times faster."])))
     (draft,) = await drafted(client)
-    assert "New on" not in draft["text"] and len(draft["sources"]) == 2
+    assert "New on" not in draft["text"] and [s["label"][:2] for s in draft["sources"]][-1] == "#8"
     await client.post(f"/api/approvals/{draft['key']}/approve")
     await db.execute("update approval_requests set created_at = created_at - interval '7 days'")
     await look(empty, Model(answer(**words, news=["- You can search the archive by titles.", "It is 9 times faster."])))
@@ -413,6 +445,36 @@ async def test_one_projects_odd_words_cost_only_its_own_issue(client, db, on, mo
     assert (await look()).none == {"GGD": "the issue came out too long"}
 
 
+async def test_pages_without_room_are_counted(client, db, on):
+    await live(client, db)
+    site = Site()
+    site.sitemap(*((f"/p{n}", 1 + n / 10, html(f"Story {chr(97 + n)}")) for n in range(9)), ("/old", 99, None))
+    await look(site, Model(answer(subject="Stories", intro="There are stories.")))
+    (draft,) = await drafted(client)
+    assert draft["why"] == "7 pages are new or changed since the last issue. 2 older ones have no room here."
+    assert draft["text"].count("## ") == 7
+
+
+async def test_a_pause_or_another_run_meanwhile_stops_the_filing(client, db, on, told):
+    await live(client, db)
+
+    class Slow(Model):
+        async def complete(self, *args, **options):
+            await meanwhile()
+            return await super().complete(*args, **options)
+
+    async def meanwhile():
+        await client.post("/api/control/pause")
+    assert (await look(model=Slow())).stopped == "APEX was paused" and await drafted(client) == []
+    await client.post("/api/control/resume")
+
+    async def meanwhile():
+        await look()
+        await client.post(f"/api/approvals/{(await drafted(client))[0]['key']}/reject")
+    result = await look(model=Slow())
+    assert "was drafted meanwhile" in result.none["GGD"] and len(await drafted(client)) == 1
+
+
 async def test_only_live_projects_with_a_list(client, db, on):
     await live(client, db, key="DCL")
     await live(client, db, stage="planning")
@@ -446,7 +508,7 @@ async def test_an_approved_issue_becomes_a_draft_campaign_and_no_more(client, db
     assert {(method, path) for method, path in lm.asked if method != "GET"} == {("POST", "/api/campaigns")}
     found = await one(client, draft["key"])
     assert found["state"] == "ready"  # that it went out is his to say
-    assert found["handed"] == {"words": newsletter.IN_LISTMONK, "problem": None,
+    assert found["handed"] == {"words": newsletter.IN_LISTMONK, "problem": None, "given_up": False,
                                "url": "https://lists-admin.lazerhal.dev/admin/campaigns/40"}
     assert len(told) == 1 and "start or schedule it yourself" in told[0]
     # Once is enough
@@ -466,8 +528,7 @@ async def test_a_lost_answer_never_makes_a_second_campaign(client, db, on, told)
 async def test_trouble_is_tried_again_and_told_once(client, db, on, told):
     draft = await approved(client, db)
     lm = FakeListmonk()
-    lm.down = 500
-    for _ in range(3):
+    for lm.down in (500, httpx.ConnectError("no"), 502, 500):  # one trouble, whatever it looks like
         assert await hand_over(lm) == 0
     assert len(told) == 1 and "APEX keeps trying" in told[0]
     found = await one(client, draft["key"])
@@ -482,7 +543,7 @@ async def test_trouble_is_tried_again_and_told_once(client, db, on, told):
 async def test_an_address_in_what_listmonk_says_goes_no_further(client, db, on, told):
     draft = await approved(client, db)
     lm = FakeListmonk()
-    lm.down = 400
+    lm.refuses = True
     await hand_over(lm)
     assert "no template for (an address)" in told[0] and "bob@" not in str(await one(client, draft["key"])) + told[0]
 
@@ -506,6 +567,24 @@ async def test_other_drafts_stay_his_to_copy(client, db, on, told):
     await client.post(f"/api/approvals/A-{req.number}/approve")
     assert await hand_over(FakeListmonk()) == 0
     assert (await one(client, f"A-{req.number}"))["handed"] is None
+
+
+async def test_words_listmonk_refuses_are_not_sent_again(client, db, on, told):
+    draft = await approved(client, db)
+    lm = FakeListmonk()
+    lm.refuses = True
+    await hand_over(lm)
+    asked = len(lm.asked)
+    assert await hand_over(lm) == 0 and len(lm.asked) == asked and len(told) == 1 and "won't take these words" in told[0]
+    assert (await one(client, draft["key"]))["handed"]["given_up"] is True
+
+
+async def test_an_issue_approved_when_the_key_is_gone_says_so(client, db, on, told, monkeypatch):
+    await approved(client, db)
+    monkeypatch.setattr(on, "listmonk_api_token", "")
+    for _ in range(2):
+        await newsletter.run_handover()
+    assert len(told) == 1 and "has no key for it" in told[0]
 
 
 async def test_a_campaign_that_is_no_draft_is_reported(client, db, on, told):
@@ -552,6 +631,14 @@ async def test_a_key_that_could_send_or_read_subscribers_is_never_used(on, lm, p
             with pytest.raises(listmonk.ListmonkError, match=problem):
                 await ask
     assert {path for _, path in lm.asked} == {"/api/profile"} and lm.campaigns == []
+
+
+async def test_a_key_that_may_change_its_list_is_not_used(on):
+    lm = FakeListmonk()
+    lm.of_list = ["list:get", "list:manage"]
+    async with lm.open() as opened:
+        with pytest.raises(listmonk.ListmonkError, match="Take away: list:manage"):
+            await opened.mailing_list(3)
 
 
 async def test_a_key_with_fitting_rights_is_used(on):

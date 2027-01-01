@@ -63,7 +63,8 @@ class Handed(BaseModel):
     """Where APEX put an approved draft. It is still Hunter's to send from there."""
     words: str | None = None      # "In Listmonk, as a draft campaign". None: it isn't there yet
     url: str | None = None        # where he finds it, made by code
-    problem: str | None = None    # why it isn't there. It is tried again
+    problem: str | None = None    # why it isn't there. It is tried again, unless
+    given_up: bool = False        # the same again would be refused again
 
 
 class Stored(Draft):

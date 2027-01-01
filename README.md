@@ -964,8 +964,8 @@ nothing new. It is off until you set it up (below).
   that fails gives way to the page's own description. Read an issue before you approve it all the same.
 - **Once you approve it,** the `ventures-handover` job puts it in Listmonk within five minutes, word for word, as a
   draft campaign for that project's list, and Austin sends you the link. **Starting or scheduling it is yours,
-  in Listmonk.** When Listmonk can't take it, Austin says why once and APEX keeps trying; the words are on the
-  Ventures page to copy meanwhile. "I've sent it" takes it off the list.
+  in Listmonk.** When Listmonk can't take it, Austin says why once and APEX keeps trying, unless it is the words that
+  Listmonk refuses; they are on the Ventures page to copy meanwhile. "I've sent it" takes it off the list.
 - **APEX can't send one.** Its key in Listmonk has no right to start a campaign (`campaigns:send`), and APEX refuses
   to use a key that has it, or one that can read subscribers. It reads a list's name, never who is on it, so no
   subscriber's address reaches a model, a log or an event. The key goes only to Listmonk's port on this PC.
