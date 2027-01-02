@@ -1120,7 +1120,7 @@ nothing new. It is off until you set it up (below).
 
 - **What is in it:** an opening, then up to seven pages of the last 14 days, each with the title and address
   it has on the site and a line about it, then what changed on the site if a reader would notice. Pages and
-  changes of an issue you approved aren't told again.
+  changes of an issue you approved aren't told again, nor are pages you cut from it.
 - **Where the pages come from:** `sitemap.xml` under the project's Live URL, or the feed (RSS, Atom) or sitemap
   in `NEWSLETTER_PAGES`. A feed is best. A sitemap has to give dates (`lastmod`), and those are when a page
   changed: a page that doesn't say itself when it was published is listed as "New or changed" under the draft,

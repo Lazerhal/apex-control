@@ -217,6 +217,30 @@ async def test_an_old_page_that_was_changed_is_not_new():
     assert await new_on(site) == []
 
 
+@pytest.mark.parametrize("data, title", [
+    ('{"@type": "Product", "review": [{"@type": "Review", "datePublished": "OLD"}], "mainEntityOfPage": '
+     '{"@type": ["Thing", "BlogPosting"], "datePublished": "NEW"}}', True),
+    ('{"@graph": [{"@type": "WebPage", "datePublished": "OLD"}, {"@type": "NewsArticle", "datePublished": "NEW"}]}', True),
+    ('{"@type": "Article", "datePublished": "OLD", "related": [{"@type": "Article", "datePublished": "NEW"}]}', False),
+    ('{"@type": "WebPage", "datePublished": "NEW"}', True), ('{"@type": "WebPage", "datePublished": "OLD"}', False),
+    ('{"comment": {"datePublished": "OLD"}}', True), ('{broken "datePublished": "OLD"', True)],
+    ids=["review-first", "graph", "related", "page", "old-page", "comment", "broken"])
+async def test_a_pages_own_date_is_its_articles(data, title):
+    site = Site()
+    data = data.replace("OLD", day(90)).replace("NEW", day(2))
+    site.sitemap(("/a", 1, html("Mine").replace("</head>", f'<script type="application/ld+json">{data}</script></head>')),
+                 ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == (["Mine"] if title else [])
+
+
+async def test_a_numbered_address_is_a_page_and_the_home_page_is_none():
+    site = Site()
+    site.pages["/feed.xml"] = "<rss><channel>" + "".join(
+        f"<item><title>{n}</title><link>{SITE}{path}</link><pubDate>{day(1)}</pubDate></item>"
+        for n, path in enumerate(("/?p=123", "/?utm_source=p", "/"))) + "</channel></rss>"
+    assert [i.url for i in await new_on(site, source=f"{SITE}/feed.xml")] == [f"{SITE}/?p=123"]
+
+
 async def test_a_page_that_is_not_out_yet_waits():
     site = Site()
     site.sitemap(("/a", 1, html("Next month", published_at=day(-30))), ("/b", 2, html("Out", published_at=day(2))),

@@ -13,6 +13,7 @@ address, redirect or DNS answer leads into this PC or the home network. What a p
 draft, never an instruction.
 """
 import asyncio
+import json
 import logging
 import re
 import sys
@@ -46,6 +47,7 @@ MOST_TRUSTED = 30        # pages a sitemap may call new before its dates mean no
 MOST_A_DAY = 3           # of one day, before that looks like an update of the site
 MOST_ASKED = 60          # pages that are asked for their own date then
 MOST_TRIED = 3           # other pages, to see whether the site dates its articles
+NUMBERED = re.compile(r"(?:^|&)(?:p|page_id)=\d+(?:&|$)")  # /?p=123, a page's address in a plain WordPress
 LISTS = re.compile(r"/(?:category|categories|tags?|authors?|page)(?:/|$)", re.IGNORECASE)  # of articles
 # Without a doubt: a category's own page, not an article under it. One like that may hold an article's date
 A_LIST = re.compile(r"/(?:(?:category|categories|tags?|authors?)(?:/[^/]+)?|page/\d+)/?$", re.IGNORECASE)
@@ -169,11 +171,16 @@ class _Head(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.meta: dict[str, str] = {}
         self.title, self.in_title = "", False
+        self.data: list[str] = []  # its JSON-LD
+        self.in_data = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "title" and not self.title:
             self.in_title = True
+        elif tag == "script" and (attrs.get("type") or "").strip().lower() == "application/ld+json":
+            self.in_data = True
+            self.data.append("")
         elif tag == "meta" and attrs.get("content"):
             name = (attrs.get("property") or attrs.get("name") or attrs.get("itemprop") or "").lower()
             self.meta.setdefault(name, attrs["content"])
@@ -181,13 +188,43 @@ class _Head(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "title":
             self.in_title = False
+        elif tag == "script":
+            self.in_data = False
 
     def handle_data(self, data):
         if self.in_title:
             self.title += data
+        elif self.in_data:
+            self.data[-1] += data
 
 
-PUBLISHED = re.compile(r'"datePublished"\s*:\s*"([^"]{4,40})"')  # a page's JSON-LD
+ARTICLE = re.compile(r"(?:Article|Posting|HowTo|Recipe)$")
+OTHERS = {"review", "reviews", "comment", "comments"}  # what they hold has a date of its own
+
+
+def _dated(data: list[str]) -> str | None:
+    """When the page's JSON-LD says it was published: its article, or else what comes first. Not a review
+    or a comment on the page, which may be older or newer."""
+    level, found = [], None
+    for text in data:
+        try:
+            level.append(json.loads(text, strict=False))
+        except (ValueError, RecursionError):
+            continue
+    while level:  # from the outside in: an article that is only listed on the page stands deeper
+        below = []
+        for one in level:
+            if isinstance(one, list):
+                below += one
+            elif isinstance(one, dict):
+                if isinstance(day := one.get("datePublished"), str):
+                    kinds = one.get("@type")
+                    if any(ARTICLE.search(str(kind)) for kind in (kinds if isinstance(kinds, list) else [kinds])):
+                        return day
+                    found = found or day
+                below += [value for key, value in one.items() if key not in OTHERS]
+        level = below
+    return found
 
 
 def head_of(html: str) -> tuple[str, str, datetime | None]:
@@ -195,8 +232,7 @@ def head_of(html: str) -> tuple[str, str, datetime | None]:
     head = _Head()
     head.feed(html)
     meta = head.meta
-    said = PUBLISHED.search(html)
-    day = when(meta.get("article:published_time") or meta.get("datepublished") or (said and said[1]))
+    day = when(meta.get("article:published_time") or meta.get("datepublished") or _dated(head.data))
     return meta.get("og:title") or head.title, meta.get("description") or meta.get("og:description") or "", day
 
 
@@ -265,7 +301,8 @@ class Reader:
         for one in listed:
             url = browser.public_page(one.url, most=URL)
             if url is None or url in seen or _host(url) != _host(live) \
-                    or url.split("://")[-1].rstrip("/").lower() == home or not urlsplit(url).path.strip("/"):
+                    or url.split("://")[-1].rstrip("/").lower() == home \
+                    or not (urlsplit(url).path.strip("/") or NUMBERED.search(urlsplit(url).query)):
                 continue
             seen.add(url)
             ours.append(one)
