@@ -1,6 +1,6 @@
 """Morpheus, the Windows-side agent of APEX (master plan, Stage 3: Machine and power).
 
-It runs as its own Windows service and does three things:
+It runs as its own Windows service and does four things:
 
 - Every minute it reads LibreHardwareMonitor (CPU, motherboard, fan, drive and GPU hot spot
   readings), Windows' own memory use, every power plan's sleep and hibernate timers (the
@@ -14,9 +14,11 @@ It runs as its own Windows service and does three things:
   down while it sees the PC on the UPS's battery itself, and, once turned on in its settings,
   shut the PC down or restart it on Hunter's confirmed request. Anything else is refused and
   logged. Only a caller with the key, from an allowed address (localhost by default), is heard.
+- It reads the Fan Control configs its settings list and tells APEX their curves (GET /fans). It
+  never writes one.
 
 It uses only the Python standard library, plus pywin32 for the Windows service itself, so the
 same code is tested in APEX's CI on Linux. Setup and removal: README.md in this folder.
 """
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"

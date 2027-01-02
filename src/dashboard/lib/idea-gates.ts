@@ -36,6 +36,13 @@ export function byIdea(gates: IdeaGate[]): Record<string, IdeaGate> {
   return Object.fromEntries(gates.map(gate => [gate.idea_id, gate]));
 }
 
+// The ideas with the status each has by now: a step in Telegram changes it too. The same list when none
+// changed, so that nothing is drawn or asked again for it
+export function withStatuses<T extends { id: string; status: string }>(ideas: T[], gates: Record<string, IdeaGate>): T[] {
+  const moved = (idea: T) => gates[idea.id] !== undefined && gates[idea.id].status !== idea.status;
+  return ideas.some(moved) ? ideas.map(i => moved(i) ? { ...i, status: gates[i.id].status } : i) : ideas;
+}
+
 export function waitingForYou(gates: Record<string, IdeaGate>): number {
   return Object.values(gates).filter(gate => gate.waits_for === 'you').length;
 }

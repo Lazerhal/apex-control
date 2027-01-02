@@ -126,6 +126,11 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
         if data.type == kind or data.type.startswith(kind + "."):
             raise HTTPException(status_code=422, detail=f"{kind} is filed with /build "
                                                         f"(POST /api/{path})")
+    # So is a Claude session's proposal: the connector files it, and its job does what it says
+    from src.connector.proposals import PREFIX as CONNECTOR
+    if data.type == CONNECTOR or data.type.startswith(CONNECTOR + "."):
+        raise HTTPException(status_code=422, detail=f"{data.type} is filed only through the Claude "
+                                                    "connector")
     # A Ventures draft is filed only by its role (src/ventures/drafts.py), so that the words Austin
     # shows Hunter are always the ones he approves
     if data.type.startswith("outreach.") and "draft" in data.proposed_action:

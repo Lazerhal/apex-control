@@ -46,10 +46,10 @@ const unsaved = new Map<string, Draft>();
 const shown = new Map<string, () => void>();
 
 // One idea's build spec: read it, change it, approve it, or have it drafted (again). onStatus: called
-// with the idea's status after each load, so the list above shows the same. refresh: a number that
-// changes when the page's Refresh is pressed
-export default function SpecSection({ ideaId, refresh, onStatus }: {
-  ideaId: string; refresh: number; onStatus: (id: string, status: string) => void;
+// with the idea's status after each load, so the list above shows the same. status: the idea's own, so
+// that a step in Telegram shows here too. refresh: a number that changes when the page's Refresh is pressed
+export default function SpecSection({ ideaId, status, refresh, onStatus }: {
+  ideaId: string; status: string; refresh: number; onStatus: (id: string, status: string) => void;
 }) {
   const [spec, setSpec] = useState<IdeaSpec | null>(null);
   const [failed, setFailed] = useState(false);
@@ -98,7 +98,7 @@ export default function SpecSection({ ideaId, refresh, onStatus }: {
       },
     );
     return () => { newest = false; };
-  }, [ideaId, refresh, looks, onStatus]);
+  }, [ideaId, status, refresh, looks, onStatus]);
 
   const waiting = !!spec?.request;
   useEffect(() => {
