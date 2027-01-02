@@ -11,6 +11,16 @@ async def test_create_and_list(client, project):
     assert [n["content"] for n in (await client.get(url)).json()] == ["second", "first"]
 
 
+async def test_limit(client, project):
+    url = f"/api/projects/{project['id']}/notes"
+    for content in ("first", "second", "third"):
+        await client.post(url, json={"content": content})
+    assert [n["content"] for n in (await client.get(url, params={"limit": 2})).json()] == ["third", "second"]
+    assert len((await client.get(url)).json()) == 3
+    assert (await client.get(url, params={"limit": 0})).status_code == 422
+    assert (await client.get(url, params={"limit": 501})).status_code == 422
+
+
 async def test_validation_and_not_found(client, project):
     assert (await client.post(f"/api/projects/{project['id']}/notes", json={})).status_code == 422
     res = await client.post(f"/api/projects/{NOWHERE}/notes", json={"content": "x"})
