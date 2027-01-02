@@ -968,6 +968,16 @@ async def newest(db: AsyncSession) -> ShownList | None:
     # As pick() counted them
     daily.still_open = sum(status[i] not in (*FINDING_CLOSED_STATUSES, "in-progress") and not is_quiet(now[i])
                            for i in {*daily.open} - named if i in now)
+    # Nor does it say of a removed project what it read and what it couldn't
+    labels = {True: set(), False: set()}
+    for key, apex_id, out in await db.execute(select(Project.key, Project.apex_id, Project.deleted_at)):
+        labels[out is not None].update({key, apex_id})  # a list names one without a key by its APEX ID
+    gone = labels[True] - labels[False]
+    for looked in (daily.read, daily.skipped):
+        for source in [s for s in looked if gone.intersection(s.projects)]:
+            source.projects = [label for label in source.projects if label not in gone]
+            if not source.projects:
+                looked.remove(source)
     picks = [ShownPick(**p.model_dump(), status=status[p.finding_id]) for p in daily.picks
              if p.finding_id in status]
     return ShownList(**{**daily.model_dump(), "picks": picks, "open": []}, id=event.id, written_at=event.created_at,

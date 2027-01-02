@@ -2,6 +2,7 @@
 Protocol). README: "Claude connector".
 
 - src/api/routers/connector.py: the address, the two keys, the limits and the log of calls
+- web.py: the door for Claude on the web, which has the reading tools only and takes no key
 - reading.py: the tools the read key opens. An allowlist: what a tool gives is named field by field,
   so a new column or document section stays inside until someone adds it here
 - proposals.py: the tools the propose key opens. Each files an approval request and changes nothing

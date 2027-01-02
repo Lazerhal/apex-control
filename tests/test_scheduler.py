@@ -148,6 +148,8 @@ async def test_run_too_late_for_its_grace_is_missed(start, db, use_jobs, work):
     await start()
     await until(lambda: registry_result(db, "missed"))
     await until(lambda: db.fetchval("select 1 from events where kind = 'job.missed'"))
+    await service.record("nightly", "running")
+    assert (await registry(db))["last_error"] == "missed"  # until this run has ended
     assert work.runs == 0
     assert (await registry(db))["last_run"] is None
 
@@ -366,7 +368,7 @@ async def test_job_cut_off_by_a_restart_is_marked(db, start, use_jobs, work):
     assert (await registry(db))["last_result"] == "running"
     await start()
     row = await registry(db)
-    assert (row["last_result"], row["last_run"]) == ("interrupted", None)
+    assert (row["last_result"], row["last_error"], row["last_run"]) == ("interrupted", "interrupted", None)
     assert await db.fetchval("select status from events where kind = 'job.interrupted'") == "error"
     assert work.runs == 1
 

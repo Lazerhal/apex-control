@@ -20,6 +20,7 @@ import {
   countApprovals,
   decidedBy,
   decisionError,
+  approveBody,
   decisionPath,
   filterApprovals,
   secondsLeft,
@@ -349,7 +350,7 @@ export default function ApprovalsPage() {
                   ) : (
                     <>
                       {req.status === 'pending' && (
-                        <button disabled={isBusy} onClick={() => decide(req, 'approve')}
+                        <button disabled={isBusy} onClick={() => decide(req, 'approve', approveBody(req))}
                           style={{ ...goodButton, cursor: isBusy ? 'wait' : 'pointer' }}>
                           {approveLabel(req.level)}
                         </button>

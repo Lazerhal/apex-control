@@ -114,6 +114,14 @@ async def take_turns(db: AsyncSession) -> None:
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
 
 
+async def removed_keys(db: AsyncSession) -> set[str]:
+    """The keys of projects Hunter took out of APEX, in capitals. The settings may go on naming them: that
+    is no mistake, and nothing is read for them."""
+    here = select(func.upper(Project.key)).where(Project.deleted_at.is_(None), Project.key.is_not(None))
+    return set(await db.scalars(select(func.upper(Project.key)).where(
+        Project.deleted_at.is_not(None), Project.key.is_not(None), func.upper(Project.key).not_in(here))))
+
+
 async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
                covered: list[tuple[str, str]] = (), keys_read: list[str] = (),
                made_by: str = "findings-ingest") -> dict:
@@ -208,6 +216,9 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     for key in keys_read:
         if key.upper() not in projects:
             unknown.add(key)
+    if unknown:
+        gone = await removed_keys(db)
+        unknown = {key for key in unknown if key.upper() not in gone}
     await db.commit()
 
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):

@@ -1,0 +1,11 @@
+[Unit]
+Description=APEX's sign of life to the outside check on Cloudflare (infra/outside-check)
+
+[Service]
+Type=oneshot
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos/apex-control
+Environment=PYTHONPATH=/home/lazerhal/repos/apex-control
+ExecStart=/home/lazerhal/repos/apex-control/.venv/bin/python -m src.outside_check signal
+TimeoutStartSec=120
+NoNewPrivileges=yes

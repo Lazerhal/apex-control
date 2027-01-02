@@ -116,6 +116,28 @@ describe('normal requests', () => {
     assert.deepEqual([hits[0].method, hits[0].body], ['POST', '{"title":"i"}']);
   });
 
+  test('passes an image on byte for byte, with its name', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80]);
+    respond = (response) => {
+      response.writeHead(200, { 'content-type': 'image/png', 'content-disposition': 'inline; filename="a.png"', 'cache-control': 'private, max-age=60' });
+      response.end(png);
+    };
+    const res = await call('GET', 'api/images/x/file');
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), png);
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    assert.equal(res.headers.get('content-disposition'), 'inline; filename="a.png"');
+    assert.equal(res.headers.get('cache-control'), 'private, max-age=60');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  });
+
+  test('passes no other kind of file on as what it says it is', async () => {
+    respond = (response) => {
+      response.writeHead(200, { 'content-type': 'image/svg+xml' });
+      response.end('<svg/>');
+    };
+    assert.equal((await call('GET', 'api/x')).headers.get('content-type'), 'application/json');
+  });
+
   for (const method of ['PUT', 'PATCH', 'DELETE']) {
     test(`forwards ${method}`, async () => {
       assert.equal((await call(method, 'api/projects/1')).status, 200);

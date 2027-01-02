@@ -108,7 +108,7 @@ async def emit_event(what: str, spec: JobSpec, error: str | None = None,
 async def record(job_id: str, result: str, error: str | None = None) -> None:
     """Never raises: a job counts even when it can't be written down. last_run is when the last
     run that did its work ended (not a skipped one). While a job runs, last_error still holds
-    the kind of error the run before ended with, if any."""
+    the kind of error the run before ended with, or "missed" or "interrupted", if any."""
     values = {"last_result": result}
     if result != "running":
         values["last_error"] = error
@@ -128,7 +128,7 @@ async def record(job_id: str, result: str, error: str | None = None) -> None:
 
 def _on_missed(event) -> None:
     async def tell():
-        await record(event.job_id, "missed")
+        await record(event.job_id, "missed", error="missed")  # kept while the next run is under way
         for spec in JOBS:
             if spec.id == event.job_id:
                 await emit_event("missed", spec)
@@ -171,7 +171,7 @@ async def register_jobs(specs: tuple[JobSpec, ...], timezone: ZoneInfo) -> None:
         # This process has started nothing yet, so what still runs was cut off
         interrupted = set(await session.scalars(
             update(JobsRegistry).where(JobsRegistry.last_result == "running")
-            .values(last_result="interrupted").returning(JobsRegistry.apscheduler_id)))
+            .values(last_result="interrupted", last_error="interrupted").returning(JobsRegistry.apscheduler_id)))
         await session.execute(delete(JobsRegistry).where(
             JobsRegistry.apscheduler_id.not_in([spec.id for spec in specs])))
         for spec in specs:

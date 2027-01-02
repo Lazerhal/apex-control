@@ -38,6 +38,7 @@ from src.findings_ingest.store import ref_of
 from src.machine.alerts import RULES
 from src.scheduler.jobs import JOBS
 from src.scribe.handoff import one_line
+from src.ventures.drafts import PRIVATE_TYPES
 
 KINDS = ("pain", "bug", "annoyance", "adoption")
 STATUSES = ("open", "fixed", "ignored")
@@ -316,7 +317,9 @@ async def _approval_items(db, marks, projects: dict, since) -> list[Item]:
     # Not one that Hunter asked for himself and then turned down: he changed his mind
     where = (or_(corrected, and_(ApprovalRequest.status == "rejected",
                                  ApprovalRequest.requested_by.not_in(_his_own()))),
-             ApprovalRequest.type.not_like("test.%"))
+             ApprovalRequest.type.not_like("test.%"),
+             # Turning down a Ventures draft is a matter of taste, not something in the way
+             or_(corrected, ApprovalRequest.type.not_like("outreach.%")))
     of = (ApprovalRequest.type, ApprovalRequest.project_id)
     found = await _repeats(db, "approval", of, when, where, marks, since)
     newest = {}
@@ -338,7 +341,7 @@ async def _approval_items(db, marks, projects: dict, since) -> list[Item]:
             "approval", key, "annoyance",
             title=f"APEX keeps asking for {kind}, and you turn it down or correct it",
             project=projects.get(project_id) or projects.get(APEX_KEY),
-            detail=one_line(f"A-{number}: {title}" + (f" (you said: {note})" if note else ""),
+            detail=one_line(f"A-{number}: {title}" + (f" (you said: {note})" if note and kind not in PRIVATE_TYPES else ""),
                             DETAIL_CHARS),
             status=status, came_back=back, **_counted(span)))
     return items

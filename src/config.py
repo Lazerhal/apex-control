@@ -63,6 +63,15 @@ def default_gateway(route_file: str = "/proc/net/route", iface: str = WSL_NIC):
         pass
     return None
 
+# What Claude on the web needs (src/connector/web.py): each setting, its form and an example
+CONNECTOR_WEB_SETTINGS = (
+    ("apex_connector_web_host", r"(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+", "claude.example.com"),
+    ("apex_connector_web_team", r"[a-z0-9-]{1,63}\.cloudflareaccess\.com", "your-team.cloudflareaccess.com"),
+    ("apex_connector_web_aud", r"[0-9a-fA-F]{64}", "the AUD tag, 64 letters and digits"),
+    ("apex_connector_web_email", r"[^@\s,;*]+@[^@\s,;*]+\.[^@\s,;*]+", "you@example.com, one address"),
+)
+
+
 class Settings(BaseSettings):
     database_url: str
     apex_session_secret: str
@@ -241,6 +250,11 @@ class Settings(BaseSettings):
     gpu_backlog_claude_total_usd: float = Field(2, ge=0, le=25, allow_inf_nan=False)
     # The key to that model in LiteLLM (infra/litellm), which opens nothing else
     litellm_claude_key: str = ""
+    # Image generation (src/images.py): images for the projects' sites and posts, made on this PC's GPU by
+    # ComfyUI (infra/images). Off until that is set up
+    image_generation: bool = False
+    # Where they are kept, each with its prompt and its project
+    images_dir: str = "~/.local/state/apex/images"
     # The Chrome that takes pictures of web pages (src/browser.py), as a path. Empty: Oracle doesn't
     # look at the live pages (src/site_look.py)
     look_browser: str = ""
@@ -310,6 +324,26 @@ class Settings(BaseSettings):
     # Oracle's daily look across everything APEX stores (src/daily_findings.py), at 6:30 every
     # morning: a few ranked findings with their evidence. false: none
     daily_findings: bool = True
+    # Ventures' promotion suggestions (src/ventures/promotion.py): the local model drafts how a live
+    # project could be promoted, one a week each at most, for Hunter's OK. Nothing is sent. false: none
+    ventures_promotion: bool = True
+    # Ventures' newsletters (src/ventures/newsletter.py): issues drafted from what a project published,
+    # and once Hunter approves one, a draft campaign in Listmonk, never a sent one. Off until the API
+    # user's name and token and a list are set. That user may only see and prepare campaigns: a key that
+    # could start one is refused (src/ventures/listmonk.py). The URL is infra/listmonk's admin port on
+    # this PC; the page is where Hunter opens it
+    listmonk_url: str = "http://127.0.0.1:8151"
+    listmonk_page: str = "https://lists-admin.lazerhal.dev"
+    listmonk_api_user: str = ""
+    listmonk_api_token: str = ""
+    # Each project's list, as KEY=number of the list in Listmonk ("GGD=3")
+    newsletter_lists: str = ""
+    # Where to read what a project published, as KEY=address of its feed or sitemap. Without one it is
+    # sitemap.xml under the project's Live URL
+    newsletter_pages: str = ""
+    # The machine shop's facts for Ventures' CRO role (src/ventures/shop.py), written on the Ventures
+    # page: what it makes, its machines, its area and how Hunter signs. On this PC only, never in the repo
+    ventures_shop_file: str = "~/.local/state/apex/shop.json"
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True
@@ -337,6 +371,12 @@ class Settings(BaseSettings):
     # Projects it says nothing about, by key, comma separated: at first those whose questions Scout
     # too keeps on this PC (src/scout/pipeline.py LOCAL_ONLY_KEYS)
     apex_connector_leave_out: str = "VLF,BAT"
+    # The same for Claude on the web, reading only (src/connector/web.py): the address the Cloudflare
+    # tunnel gives it, and what proves that Cloudflare Access let Hunter in there. All four or it is off
+    apex_connector_web_host: str = ""
+    apex_connector_web_team: str = ""
+    apex_connector_web_aud: str = ""
+    apex_connector_web_email: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -425,6 +465,18 @@ class Settings(BaseSettings):
         if not all(re.fullmatch(PROJECT_KEY_PATTERN, key) for key in keys):
             raise ValueError("APEX_CONNECTOR_LEAVE_OUT must be project keys, comma separated, e.g. VLF,BAT")
         return ",".join(keys)
+
+    @field_validator("apex_connector_web_host", "apex_connector_web_team", "apex_connector_web_aud",
+                     "apex_connector_web_email")
+    @classmethod
+    def connector_web_setting_is_plain(cls, value: str, info) -> str:
+        """A wrong one is no error here: it keeps the web out (connector_web_problems), not APEX down."""
+        value = value.strip()
+        if info.field_name != "apex_connector_web_aud":  # that one is compared as Cloudflare wrote it
+            value = value.lower()
+        if info.field_name in ("apex_connector_web_host", "apex_connector_web_team"):
+            value = value.removeprefix("https://").rstrip("/")
+        return value
 
     @field_validator("morpheus_url")
     @classmethod
@@ -691,6 +743,62 @@ class Settings(BaseSettings):
             seen.add(site.lower())
         return value
 
+    @field_validator("listmonk_url")
+    @classmethod
+    def listmonk_is_on_this_pc(cls, value: str) -> str:
+        """APEX's key for Listmonk never leaves this PC: only its own port is an address for it."""
+        value = value.strip().rstrip("/")
+        if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):[0-9]{2,5}", value):
+            raise ValueError("LISTMONK_URL must be Listmonk's admin port on this PC, e.g. "
+                             "http://127.0.0.1:8151")
+        return value
+
+    @field_validator("listmonk_page")
+    @classmethod
+    def listmonk_page_is_an_address(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{2,5})?", value):
+            raise ValueError("LISTMONK_PAGE must be the address you open Listmonk at, with no path, e.g. "
+                             "https://lists-admin.example.com")
+        return value
+
+    @field_validator("listmonk_api_user", "listmonk_api_token")
+    @classmethod
+    def listmonk_key_is_one_word(cls, value: str, info) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_.\-]{3,200}", value):
+            raise ValueError(f"{info.field_name.upper()} must be one word, as Listmonk gives it")
+        return value
+
+    @field_validator("newsletter_lists")
+    @classmethod
+    def newsletter_lists_are_numbers(cls, value: str) -> str:
+        keys, lists = set(), set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            key, _, number = (part.strip() for part in pair.partition("="))
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) or not re.fullmatch(r"[1-9][0-9]{0,8}", number):
+                raise ValueError("NEWSLETTER_LISTS must be KEY=number pairs, comma separated, e.g. GGD=3")
+            if key in keys or number in lists:  # one list for two projects would get both's issues
+                raise ValueError(f"NEWSLETTER_LISTS has {key if key in keys else number} twice")
+            keys.add(key)
+            lists.add(number)
+        return value.strip()
+
+    @field_validator("newsletter_pages")
+    @classmethod
+    def newsletter_pages_are_addresses(cls, value: str) -> str:
+        keys = set()
+        for pair in filter(None, (p.strip() for p in value.split(","))):
+            key, _, url = (part.strip() for part in pair.partition("="))
+            if not re.fullmatch(PROJECT_KEY_PATTERN, key) \
+                    or not re.fullmatch(r"https?://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{2,5})?(?:/[^\s<>\"\\]*)?", url):
+                raise ValueError("NEWSLETTER_PAGES must be KEY=address pairs, comma separated, e.g. "
+                                 "GGD=https://example.com/feed.xml")
+            if key in keys:
+                raise ValueError(f"NEWSLETTER_PAGES has {key} twice")
+            keys.add(key)
+        return value.strip()
+
     @field_validator("posthog_projects")
     @classmethod
     def posthog_projects_are_named(cls, value: str) -> str:
@@ -718,6 +826,19 @@ class Settings(BaseSettings):
     def connector_left_out(self) -> list[str]:
         """APEX_CONNECTOR_LEAVE_OUT as a list of project keys."""
         return [key for key in self.apex_connector_leave_out.split(",") if key]
+
+    @property
+    def connector_web_problems(self) -> list[str]:
+        """What is missing or wrong in the APEX_CONNECTOR_WEB_ settings. Anything at all: the web can't
+        reach the connector."""
+        found = []
+        for name, form, example in CONNECTOR_WEB_SETTINGS:
+            value = getattr(self, name)
+            if not value:
+                found.append(f"{name.upper()} is not set")
+            elif not re.fullmatch(form, value, re.ASCII):
+                found.append(f"{name.upper()} must look like this: {example}")
+        return found
 
     @property
     def gpu_backlog_window(self) -> tuple[int, int]:

@@ -175,6 +175,13 @@ export function decisionPath(req: Pick<Approval, 'id'>, step: Step): string {
   return `/api/approvals/${encodeURIComponent(req.id)}/${step}`;
 }
 
+// What an approve sends along. A Ventures draft's words can change while it waits, so the API gets
+// the version that was on the screen and refuses another
+export function approveBody(req: Pick<Approval, 'proposed_action'>): { draft_version: number } | undefined {
+  const draft = req.proposed_action?.draft as { version?: unknown } | null | undefined;
+  return typeof draft?.version === 'number' ? { draft_version: draft.version } : undefined;
+}
+
 // What to tell the person when a decision fails, from the API's status code and detail
 export function decisionError(key: string, step: Step, status: number | null, detail?: string | null): string {
   if (status === 403) return `Only the owner may ${step} ${key}.`;

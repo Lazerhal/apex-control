@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.ledger import claude_tokens
+from tests.test_projects import with_a_removed_projects_key
 
 OTEL_KEY = "test-claude-otel-key-0123456789-abcdefgh"
 
@@ -430,7 +431,7 @@ async def test_live_points_keep_the_project_their_key_had(client, anon, db, otel
     labels = [{"key": "apex.project", "value": {"stringValue": "VLF"}}]
     await send(anon, otel_body([otel_point("s1", "output", 8, t - 10, t)], resource=labels))
     assert (await client.delete(f"/api/projects/{old['id']}")).status_code in (200, 204)
-    await new_project(client, "Another VLF", "VLF")
+    await with_a_removed_projects_key(client, db, "VLF", name="Another VLF")
     body = await report(client)
     [row] = body["projects"]
     assert row["project"]["id"] == old["id"] and row["project"]["deleted"] is True

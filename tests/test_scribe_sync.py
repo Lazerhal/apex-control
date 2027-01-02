@@ -12,6 +12,7 @@ from src.db.models import Project
 from src.scribe import sync
 from src.scribe import store
 from src.scribe.store import too_big, zone
+from tests.test_projects import with_a_removed_projects_key
 
 MISSING = "*Missing*"
 
@@ -536,8 +537,7 @@ async def test_the_files_of_a_deleted_project_with_the_same_key_are_put_aside(do
     await docs.sync()
     docs.edit("docs/tasks.md", MISSING, "None")
     await client.delete(docs.url)
-    made = (await client.post("/api/projects", json={
-        "name": "Another", "type": "idea", "key": "APX"})).json()
+    made = await with_a_removed_projects_key(client, db, "APX", name="Another", type="idea")
     other = Docs(client, db, made, base / "APX")
     assert (await other.sync())["sync_status"] == "in_sync"
     assert "Another" in other.read("docs/project-overview.md")
@@ -550,8 +550,7 @@ async def test_a_folder_stays_its_project_s_without_the_overview(docs, client, d
         docs.write("docs/handoff.md", handoff(datetime.now(zone()).date()))
         (docs.folder / "docs/project-overview.md").unlink()
         await client.delete(docs.url)
-        made = (await client.post("/api/projects", json={
-            "name": "Another", "type": "idea", "key": "APX"})).json()
+        made = await with_a_removed_projects_key(client, db, "APX", name="Another", type="idea")
         other = Docs(client, db, made, base / "APX")
         assert (await other.sync())["sync_status"] == "in_sync"
         assert await docs.rows("handoffs") == []

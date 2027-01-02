@@ -89,6 +89,11 @@ async def covert_batch() -> None:
     await start_in_covert()
 
 
+async def images() -> str:
+    from src.images import run_job
+    return await run_job()
+
+
 async def weekly_review() -> str | None:
     from src.weekly_review import run_job
     return await run_job()
@@ -139,6 +144,21 @@ async def kill_scores() -> None:
     await run_job()
 
 
+async def ventures_promotion() -> str | None:
+    from src.ventures.promotion import run_job
+    return await run_job()
+
+
+async def ventures_newsletter() -> str | None:
+    from src.ventures.newsletter import run_job
+    return await run_job()
+
+
+async def ventures_handover() -> str | None:
+    from src.ventures.newsletter import run_handover
+    return await run_handover()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -175,6 +195,11 @@ async def idea_scaffolds() -> None:
         await scaffold.run_job()
     finally:  # one that keeps failing doesn't keep the other from running
         await first_build.run_job()
+
+
+async def project_removals() -> None:
+    from src.project_removal import run_job
+    await run_job()
 
 
 async def connector_proposals() -> None:
@@ -466,6 +491,29 @@ JOBS = (
         trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
         run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
     JobSpec(
+        id="ventures-promotion", name="Promotion suggestions",
+        description="Has the local model draft how a live project could be promoted, one draft a week "
+                    "for each at most. A draft waits for Hunter's OK (outreach, L2) and nothing is sent. "
+                    "Waits for another day while APEX is paused or the GPU is held; off when "
+                    "VENTURES_PROMOTION is false.",
+        trigger=lambda tz: CronTrigger(hour=9, minute=0, timezone=tz),
+        # Two answers a project at most, each 185 s (src/llm.py) after its turn on the GPU
+        run=ventures_promotion, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
+    JobSpec(
+        id="ventures-newsletter", name="Newsletter drafts",
+        description="Has the local model draft a newsletter issue from what a live project published, one a "
+                    "week at most for each with a list in Listmonk. A draft waits for Hunter's OK (outreach, "
+                    "L2). Waits for another day while APEX is paused or the GPU is held; off until "
+                    "NEWSLETTER_LISTS and Listmonk's key are set.",
+        trigger=lambda tz: CronTrigger(hour=9, minute=30, timezone=tz),
+        run=ventures_newsletter, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
+    JobSpec(
+        id="ventures-handover", name="Approved newsletters into Listmonk",
+        description="Puts each newsletter issue that Hunter approved in Listmonk as a draft campaign, and tells "
+                    "him. It never starts or schedules one. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        run=ventures_handover, timeout_seconds=300, grace_seconds=300, quiet=True),
+    JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "
                     "search, with a local model on the GPU. Stops while the GPU is held (/gpu). "
@@ -487,6 +535,13 @@ JOBS = (
         # A round starts nothing new after 8 minutes. One piece of work is at most 5 questions of 3
         # minutes, or a full index
         run=gpu_backlog, timeout_seconds=40 * 60, grace_seconds=10 * 60, module="ledger", quiet=True),
+    JobSpec(
+        id="images", name="Image generation",
+        description="Goes on with the images that wait, after a hold on the GPU or a restart. Does "
+                    "nothing until IMAGE_GENERATION is true.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # Only starts the work, which goes on in the background
+        run=images, timeout_seconds=30, grace_seconds=60, quiet=True),
     JobSpec(
         id="site-look", name="Look at the live pages",
         description="Takes a picture of each project's live page, has the vision model on this PC "
@@ -526,6 +581,13 @@ JOBS = (
                     "Forge a project's first build once he approved it. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="project-removals", name="Project removals",
+        description="Takes a project out of APEX once Hunter approved and confirmed it "
+                    "(/project KEY remove). Its data, folder and repo stay. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # Only APEX's own tables
+        run=project_removals, timeout_seconds=60, grace_seconds=10 * 60, quiet=True),
     JobSpec(
         id="connector-proposals", name="Claude's proposals",
         description="Makes the notes, tasks and change requests that Claude sessions proposed through "
