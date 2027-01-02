@@ -826,13 +826,26 @@ In this order, with Claude.
    - Install the ones that live elsewhere: the [supervisor](README.md#supervisor), with
      [Sentinel](README.md#sentinel-restarts); the [Forge worker](README.md#forge-worker), without starting it;
      [Ollama's socket](infra/litellm/README.md); and the
-     [off-site backup](infra/backup/README.md#setup-once-at-the-pc-in-wsl), without its step 3, which makes
-     a new key. The old backups need the key from Bitwarden.
+     [off-site backup](infra/backup/README.md#setup-once-at-the-pc-in-wsl), with the block below in place of
+     its steps 3 and 4. Step 3 would make a new key, and the old backups need the one from Bitwarden.
    - `sudo systemctl daemon-reload`, then step 6 of the database.
    - `sudo systemctl enable apex-api apex-bot`, and `sudo systemctl enable --now` for `apex-dashboard`,
      `apex-forge`, `apex-rc`, `apex-backup.timer` and `apex-heartbeat.timer`.
    - Step 7 of the database: first cancel what was already finished. Only then
      `sudo systemctl enable --now apex-forge-worker`.
+
+   The note in Bitwarden holds the key for Google Drive only. This uses the same key for the archives on
+   `F:`, without showing it:
+
+   ```sh
+   sudo bash -c 'F=/etc/apex-backup/rclone.conf; mkdir -p /mnt/f/APEX-backups/coolify
+     grep -q "^\[apex-local\]" $F || { S=$(grep -A6 "^\[apex-offsite\]" $F | sed -e "s/^\[apex-offsite\]/[apex-local]/" -e "s#^remote = .*#remote = /mnt/f/APEX-backups/coolify#")
+     printf "\n%s\n" "$S" >> $F; }'
+   sudo rclone --config /etc/apex-backup/rclone.conf listremotes --long
+   ```
+
+   It lists `gdrive`, `apex-offsite` and `apex-local`, the last two as `crypt`. The off-site backup works
+   when its steps 5 and 6 are done, after a first backup.
 6. The stacks in `infra/`: LiteLLM first, then Langfuse, Hermes, SearXNG, Listmonk, Plausible, the site
    and the monitoring. Each README has its setup.
 7. The tunnel ([a new token](README.md#rotating-the-cloudflare-tunnel-token)). Its addresses are kept at
