@@ -2,9 +2,9 @@
 import { nameOf, projectColor, reading, STATES, WAITING_COLOR, type NexusMap } from '@/lib/nexus';
 
 // The live numbers at the sides of the full-screen map, for a TV or a spare monitor. Sizes are in em: the
-// page sets the text's size by the screen's height
+// page sets the text's size by the screen's height. What doesn't fit scrolls, the projects first
 const heading = { fontSize: '1em', fontWeight: 600, color: 'var(--text-secondary)', margin: '0 0 0.5em' } as const;
-const side = { position: 'absolute', top: '2em', bottom: '4.5em', display: 'flex', flexDirection: 'column', gap: '2.4em', overflow: 'hidden' } as const;
+const side = { position: 'absolute', top: '2em', bottom: '4.5em', display: 'flex', flexDirection: 'column', gap: '2.4em', overflowY: 'auto' } as const;
 export const WALL_EDGE = 32; // pixels from the numbers to the edge of the screen
 const NAMED = 5; // requests named one by one
 
@@ -80,7 +80,7 @@ export default function NexusWall({ map, loadedAt, width }: { map: NexusMap; loa
           </section>
         )}
         {map.projects.length > 0 && (
-          <section style={{ minHeight: 0, overflow: 'hidden' }}>
+          <section style={{ flex: '0 1 auto', minHeight: '9em', overflowY: 'auto' }}>
             <h2 style={heading}>Projects</h2>
             {map.projects.map(p => (
               <div key={p.id} style={{ display: 'flex', gap: '0.7em', marginBottom: '0.5em' }}>
@@ -94,7 +94,7 @@ export default function NexusWall({ map, loadedAt, width }: { map: NexusMap; loa
             {map.projects_left_out > 0 && <div style={{ color: 'var(--text-secondary)' }}>and {map.projects_left_out} more</div>}
           </section>
         )}
-        <section style={{ marginTop: 'auto' }}>
+        <section style={{ marginTop: 'auto', flexShrink: 0 }}>
           <h2 style={heading}>This PC</h2>
           <Meter what="Graphics card" pct={n.gpu_pct} celsius={n.gpu_c} />
           <Meter what="Processor" pct={n.cpu_pct} />

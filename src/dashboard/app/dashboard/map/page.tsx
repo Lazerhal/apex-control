@@ -176,13 +176,14 @@ export default function MapPage() {
   const draw = map && drawing(map.pace, { lessMotion, problem }, allowed, still);
   const status = LIVE[live];
   const sides = full && wide ? Math.round(Math.min(400, Math.max(210, screen * 0.18))) : 0;
+  const aside = sides && sides + WALL_EDGE;
   const mine = map && selected ? [...moduleRows(map), ...projectRows(map)].find(row => row.id === selected) : undefined;
 
   const controls = map && draw && (
     <>
       {draw.offer && <button style={button} onClick={() => setAllowed(was => ({ ...was, [draw.offer as string]: true }))}>Show 3D anyway</button>}
-      {/* In full screen there is no list to pick from with the keyboard, or with a finger on a small map */}
-      {full && (
+      {/* Beside the full-screen map there is no list to pick from with the keyboard, or with a finger on a small map */}
+      {full && draw.show && (
         <select aria-label="Go to a module or project" value={selected ?? ''} onChange={e => setSelected(e.target.value || null)} style={{ ...button, background: '#05080F', maxWidth: '100%' }}>
           <option value="">Go to</option>
           <optgroup label="Modules">{map.modules.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</optgroup>
@@ -194,8 +195,14 @@ export default function MapPage() {
       {full ? <button ref={leave} style={button} onClick={() => setFullNow(false)}>Leave full screen</button> : <button style={button} onClick={openFull}>Full screen</button>}
     </>
   );
+  const lists = map && (
+    <>
+      <List title="Modules" rows={moduleRows(map)} map={map} loadedAt={loadedAt} selected={selected} onSelect={pick} />
+      {map.projects.length > 0 && <List title="Projects" rows={projectRows(map)} map={map} loadedAt={loadedAt} selected={selected} onSelect={pick} />}
+    </>
+  );
   const view = map && draw?.show && (
-    <NexusView map={map} trips={trips} moving={draw.moving} selected={selected} full={full} aside={sides && sides + WALL_EDGE} onSelect={pick} onProblem={setProblem} />
+    <NexusView map={map} trips={trips} moving={draw.moving} selected={selected} full={full} aside={aside} onSelect={pick} onProblem={setProblem} />
   );
 
   return (
@@ -222,12 +229,14 @@ export default function MapPage() {
             {view}
             {full ? (
               <>
-                {!draw.show && <p role="status" style={{ position: 'absolute', inset: 0, margin: 'auto', height: 'fit-content', padding: '0 2em', textAlign: 'center', fontSize: '1.4em' }}>{draw.note}</p>}
-                {sides > 0 ? <NexusWall map={map} loadedAt={loadedAt} width={sides} /> : (
-                  <p style={{ position: 'absolute', top: 0, left: 0, right: 0, margin: 0, padding: '14px 16px', textAlign: 'center', color: map.numbers.waiting ? WAITING_COLOR : 'var(--text-secondary)' }}>{headline(map)}</p>
-                )}
-                <div style={{ position: 'absolute', bottom: '1.2em', left: sides, right: sides, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.9em', pointerEvents: 'none' }}>
-                  {mine && (
+                {sides > 0 && <NexusWall map={map} loadedAt={loadedAt} width={sides} />}
+                <div style={{ position: 'absolute', top: '1.2em', bottom: '1.2em', left: aside, right: aside, padding: '0 16px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.9em', pointerEvents: 'none' }}>
+                  {!sides && <p style={{ margin: 0, textAlign: 'center', color: map.numbers.waiting ? WAITING_COLOR : 'var(--text-secondary)' }}>{headline(map)}</p>}
+                  {/* The map shows through, and where there is none the lists take its place */}
+                  <div style={{ flex: 1, minHeight: 0, width: '100%', ...(!draw.show && { overflowY: 'auto', pointerEvents: 'auto' }) }}>
+                    {!draw.show && <><p role="status" style={{ margin: '0 0 1em', textAlign: 'center', fontSize: '1.2em' }}>{draw.note}</p>{lists}</>}
+                  </div>
+                  {draw.show && mine && (
                     <div role="status" style={{ textAlign: 'center', padding: '0 1em', textShadow: '0 0 6px #05080F, 0 0 12px #05080F' }}>
                       <b style={{ fontWeight: 600, color: mine.color }}>{mine.name}</b>: {mine.words}
                       <span style={{ display: 'block', color: 'var(--text-secondary)' }}>{linkWords(mine.id, map).join('. ') || 'No traffic'}</span>
@@ -250,8 +259,7 @@ export default function MapPage() {
 
           {!full && (
             <>
-              <List title="Modules" rows={moduleRows(map)} map={map} loadedAt={loadedAt} selected={selected} onSelect={pick} />
-              {map.projects.length > 0 && <List title="Projects" rows={projectRows(map)} map={map} loadedAt={loadedAt} selected={selected} onSelect={pick} />}
+              {lists}
               <p style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.6, maxWidth: '85ch', margin: '12px 0 0' }}>
                 Traffic is counted from what APEX wrote down in the last {map.hours} hours. Not everything says who asked for it, and jobs that run many times a day only write down a failure, so a module can be busier than its lines show. A line has 24 dots at most, and the ball in the middle holds the day’s events, 600 at most.
                 {map.projects_left_out > 0 && ` ${map.projects_left_out} ${map.projects_left_out === 1 ? 'project' : 'projects'} that changed the longest ago ${map.projects_left_out === 1 ? 'is' : 'are'} left out.`}

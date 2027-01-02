@@ -75,7 +75,7 @@ const scatter = (n: number) => {
 
 // How far back the camera stands so that everything stays in the picture however the map is turned, with
 // room for the names. width: what the numbers at the sides leave free
-export function cameraDistance(spots: readonly Spot[], width: number, height: number): number {
+export function cameraDistance(spots: readonly Spot[], width: number, height: number, tilt = START.tilt): number {
   const wide = Math.max(0.2, width / 2 - Math.min(52, width * 0.12)) / (height / 2);
   const above = 1 - Math.min(0.12, 30 / height);
   const below = 1 - Math.min(0.3, 62 / height);
@@ -83,8 +83,8 @@ export function cameraDistance(spots: readonly Spot[], width: number, height: nu
     const y = fromZero - HOME.y;
     for (let a = 0; a < Math.PI * 2; a += Math.PI / 12) {
       const near = x * Math.sin(a) + z * Math.cos(a);
-      const depth = (far - near * Math.cos(START.tilt) - y * Math.sin(START.tilt)) * HALF;
-      const up = y * Math.cos(START.tilt) - near * Math.sin(START.tilt);
+      const depth = (far - near * Math.cos(tilt) - y * Math.sin(tilt)) * HALF;
+      const up = y * Math.cos(tilt) - near * Math.sin(tilt);
       if (depth <= 0.5 || Math.abs(x * Math.cos(a) - z * Math.sin(a)) > depth * wide || up + 0.6 > depth * above || up - 0.6 < -depth * below) return false;
     }
     return true;
@@ -573,6 +573,7 @@ export class NexusScene {
       this.goal.turn = this.goal.tilt = null; // your hand wins
       this.view.turn -= dx * 0.006;
       this.view.tilt = Math.min(TILT.max, Math.max(TILT.min, this.view.tilt + dy * 0.005));
+      if (!this.selected) this.goal.far = this.wholeFar();
       this.ask();
     });
     const end = (e: Event) => {
@@ -623,9 +624,9 @@ export class NexusScene {
     const { goal } = this;
     if (!node) {
       goal.to.copy(HOME);
-      goal.far = this.allFar;
       goal.turn = null;
       goal.tilt = START.tilt;
+      goal.far = this.wholeFar();
       return;
     }
     goal.to.copy(node.at);
@@ -637,6 +638,12 @@ export class NexusScene {
       const way = Math.atan2(node.at.x, node.at.z) + 0.35 - this.view.turn;
       goal.turn = this.view.turn + Math.atan2(Math.sin(way), Math.cos(way));
     }
+  }
+
+  // All of the map, as far as it is tilted or soon will be
+  private wholeFar(): number {
+    const spots = [...this.nodes.values()].map(({ at }): Spot => [at.x, at.y, at.z]);
+    return cameraDistance(spots, this.freeWidth(), this.box.clientHeight, this.goal.tilt ?? this.view.tilt);
   }
 
   // Farther back in a narrow picture, so that all of it still fits the width
@@ -666,17 +673,12 @@ export class NexusScene {
 
   // ── Drawing ──
 
-  private allFar = 20;
-
   private fit(): void {
     const { clientWidth: width, clientHeight: height } = this.box;
     if (!width || !height) return;
-    const spots = [...this.nodes.values()].map(({ at }): Spot => [at.x, at.y, at.z]);
-    const first = this.view.far === 0;
-    this.allFar = cameraDistance(spots, this.freeWidth(), height);
     const picked = this.selected ? this.nodes.get(this.selected) : undefined;
-    this.goal.far = picked ? this.nearFar(picked) : this.allFar;
-    if (first) this.view.far = this.allFar;
+    this.goal.far = picked ? this.nearFar(picked) : this.wholeFar();
+    if (this.view.far === 0) this.view.far = this.goal.far;
   }
 
   private resize(): void {

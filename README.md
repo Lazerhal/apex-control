@@ -1907,7 +1907,8 @@ being built or waiting for your OK first, then those that changed last.
 
 **Full screen** is made for a TV or a spare monitor: the map in the middle, and at the sides what waits for
 your OK, the work now, the events, the projects and the PC's readings. `/dashboard/map?full=1` opens it at
-once, for a bookmark. Requests show their number (A-31) and never their title, as it hangs in a room.
+once, for a bookmark. While 3D is off, the lists take the map's place. Requests show their number (A-31) and
+never their title, as it hangs in a room.
 
 **Traffic is events, and nothing else.** `GET /api/nexus` (`src/nexus.py`) reads the last 24 hours of the
 `events` table. Each event names the part that wrote it (`source`), the module it belongs to and, for some,

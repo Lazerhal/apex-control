@@ -479,6 +479,27 @@ describe('the scene', () => {
     assert.ok(h.scene.view.turn > turned);
     assert.deepEqual(h.picked, []);
   });
+  test('tilted by hand, nothing leaves the picture either', () => {
+    const projects = Array.from({ length: 12 }, (_, i) => project(`P${i}`, { color: i }));
+    for (const pull of [-400, 400]) {
+      const h = still(mapOf({ modules: Object.keys(nexus.SPOTS).map(id => mod(id)), projects }));
+      Object.assign(h.box, { clientWidth: 3840, clientHeight: 2160 });
+      h.resize();
+      h.run();
+      const before = h.scene.view.far;
+      send(h, 'pointerdown', 500, 280);
+      send(h, 'pointermove', 500, 280 + pull);
+      h.run();
+      for (const [id, node] of h.scene.nodes) {
+        const at = node.at.clone().project(h.scene.camera);
+        assert.ok(Math.abs(at.x) < 1 && Math.abs(at.y) < 1, `${id} pulled by ${pull}`);
+      }
+      h.scene.select('core');
+      h.scene.select(null);
+      h.run();
+      assert.equal(h.scene.view.far, before);
+    }
+  });
   test('a line has a dot for each late event, in its project\'s color, and more while work runs', () => {
     const h = still(withShop([
       link('core', 'oracle', 9, 0, { lately: { '': 2, 'project:EXS': 1 } }),
@@ -625,7 +646,7 @@ describe('the scene', () => {
     assert.deepEqual(h.picked, [null]);
     h.scene.select(null); // what the page answers
     h.run();
-    assert.equal(h.scene.view.far, h.scene.allFar);
+    assert.equal(h.scene.view.far, h.scene.wholeFar());
     assert.equal(h.scene.nodes.get('core').dim, 1);
   });
   test('told to stand still, a line lights up and dims again: a frame each', () => {
