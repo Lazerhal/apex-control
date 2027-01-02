@@ -60,7 +60,7 @@ def pipe():
     heard, listeners = [], []
 
     def serve(packets, wait=0.0):
-        listener = multiprocessing.connection.Listener(tempfile.mktemp(prefix="fan-pipe-"), "AF_UNIX")
+        listener = multiprocessing.connection.Listener(f"{tempfile.mkdtemp(prefix='fan-pipe-')}/pipe", "AF_UNIX")
         listeners.append(listener)
 
         def run():
