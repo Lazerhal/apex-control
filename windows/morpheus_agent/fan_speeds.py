@@ -42,6 +42,7 @@ TIMEOUT = 5            # seconds for the whole read
 MAX_BYTES = 4 * 1024 * 1024
 MAX_SENSORS = 2000
 MAX_FANS = 40          # more than a PC has
+GONE_ROUNDS = 5  # rounds without a fan, after which a new one with its label takes over its name
 RPM = 2                # SensorMessageType: Unsupported, Control, RPM, Temperature, ...
 MAX_RPM = 20000        # no PC fan or pump turns faster
 # The sensors Fan Control has from LibreHardwareMonitor (/lpc/..., /gpu-nvidia/...) and the graphics
@@ -272,6 +273,8 @@ class Names:
     def __init__(self, path: Path | None):
         self.path = path
         self._names: dict[str, str] | None = None
+        self._missed: dict[str, int] = {}  # rounds in a row without this fan
+        self.problem: str | None = None  # of the last give()
 
     def all(self) -> dict[str, str]:
         if self._names is None:
@@ -295,36 +298,42 @@ class Names:
                               "named anew")
         return names
 
-    def give(self, labels: dict[str, str], taken: set[str]) -> dict[str, str]:
+    def give(self, labels: dict[str, str], taken: set[str], there: set[str] | None = None) -> dict[str, str]:
         """The names of these fans: the ones they have, and a new one from its label for each that has
-        none. taken: names other sensors have."""
-        names = self.all()
-        new = [ident for ident in labels if ident not in names]
-        for ident in new:
+        none. taken: names other sensors have. there: every fan Fan Control has now, also one left out
+        of labels. A fan without a name yet is left out; problem says why when that is worth saying."""
+        there = set(labels) if there is None else there
+        names, self.problem = self.all(), None
+        self._missed = {i: self._missed.get(i, 0) + 1 for i in names if i not in there}
+        given = dict(names)
+        # A name one of the board's fans came to have is that one's now: two fans never share one
+        for ident in [i for i in labels if i not in names or names[i] in taken]:
             base = slug(labels[ident]) or "fan"
             name, n = f"fan.{base}.rpm", 1
             while True:
-                owner = next((i for i, other in names.items() if other == name), None)
-                if name not in taken and (owner is None or owner not in labels):
+                owner = next((i for i, other in given.items() if other == name and i != ident), None)
+                if name not in taken and (owner is None or owner not in there):
                     break
                 n += 1
                 name = f"fan.{base}_{n}.rpm"
+            if owner is not None and self._missed.get(owner, 0) < GONE_ROUNDS:
+                continue  # its owner may only be late, as while Fan Control starts: wait and see
             # A fan that was called so and is gone: the same one on another USB port, most likely,
             # which gives it a new id. Its history goes on
-            names.pop(owner, None)
-            names[ident] = name
-        if new:
-            self._save(names)
-            self._names = names
-        return {ident: names[ident] for ident in labels}
+            given.pop(owner, None)
+            given[ident] = name
+        if given != names:
+            try:
+                self._save(given)
+                self._names = names = given
+            except OSError as e:
+                self.problem = (f"{self.path} can't be written ({type(e).__name__}), so a new fan from Fan "
+                                "Control has no lasting name yet and is left out")
+        return {ident: names[ident] for ident in labels if ident in names and names[ident] not in taken}
 
     def _save(self, names: dict[str, str]) -> None:
         if self.path is None:
             return
         part = self.path.with_suffix(".part")
-        try:
-            part.write_text(json.dumps(names, indent=1), encoding="utf-8")
-            os.replace(part, self.path)
-        except OSError as e:
-            raise SpeedsError(f"{self.path} can't be written ({type(e).__name__}), so the fans from Fan "
-                              "Control have no lasting names yet") from None
+        part.write_text(json.dumps(names, indent=1), encoding="utf-8")
+        os.replace(part, self.path)

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models import MachineAlert, MachineReadingHourly
+from src.db.models import MachineAlert, MachineReading, MachineReadingHourly
 from src.machine import fan_check, fan_curves, morpheus, store
 from src.machine.fan_check import PARTS, STEADY, Minute
 from src.machine.fan_curves import CPU, GPU, HOTSPOT, Fan, Profile
@@ -172,14 +172,18 @@ _unused: tuple[datetime, set[str]] | None = None
 
 async def unused_plugs(db: AsyncSession, now: datetime) -> set[str]:
     """The fan plugs with nothing on them: no turning in all the hours that are kept (store.HOURLY_DAYS),
-    at least UNUSED_AFTER of them. So a fan that stops is never taken for one. Looked up once an hour."""
+    at least UNUSED_AFTER of them, nor since. So a fan that stops is never taken for one. The hours are
+    looked up once an hour."""
     global _unused
     if _unused is None or not timedelta(0) <= now - _unused[0] < timedelta(hours=1):
         hourly = MachineReadingHourly
         found = await db.scalars(select(hourly.sensor).where(hourly.sensor.like("fan.%.rpm")).group_by(hourly.sensor)
                                  .having(func.max(hourly.max_value) <= STOPPED, func.count() >= UNUSED_AFTER))
         _unused = (now, set(found))
-    return _unused[1]
+    # The newest hours aren't summed up yet, or came after that look
+    raw = MachineReading
+    return _unused[1] - set(await db.scalars(select(raw.sensor).where(
+        raw.sensor.in_(_unused[1]), raw.taken_at >= now - timedelta(hours=3), raw.value > STOPPED).distinct()))
 
 
 async def silent(db: AsyncSession, fans: set[str], now: datetime, runs: bool | None) -> dict[str, float | None]:
@@ -200,14 +204,16 @@ async def silent(db: AsyncSession, fans: set[str], now: datetime, runs: bool | N
         windows = found["windows"] = await quiet((await store.last_seen(db)).get("windows"))
         found["cpu"] = None if windows != 0 else await quiet(await store.sensor_last_seen(db, CPU))
         given = await store.sensor_last_seen(db, SPEEDS, 1)
+        # Closed, Fan Control gives none, and that is said on its own: the minutes count from its start,
+        # and one fan may have its speed a moment before the next
+        closed = await store.sensor_last_seen(db, RUNNING, 0)
         for fan in fans:
             at = await store.sensor_last_seen(db, fan)
             # It went silent when Fan Control's speeds did, so it is one of those
             among = at and given and now - given > timedelta(minutes=FRESH) and abs(at - given) <= timedelta(minutes=FRESH)
-            found[f"fan.{part_of(fan)}"] = None if windows != 0 or among else await quiet(at)
+            found[f"fan.{part_of(fan)}"] = None if windows != 0 or among else \
+                await quiet(max(at, closed) if at and closed and runs else at)
         if given:
-            # Closed, it gives none, and that is said on its own: the minutes count from its start
-            closed = await store.sensor_last_seen(db, RUNNING, 0)
             found["fan_speeds"] = await quiet(max(given, closed or given)) if windows == 0 and runs else None
     return found
 

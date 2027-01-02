@@ -49,7 +49,8 @@ DRIVE_TEMPS = ("temperature", "composite temperature", "temperature 1", "composi
 NVIDIA = ("gpu-nvidia", "nvidiagpu", "nvidia")
 
 _NUMBER = re.compile(r"^\s*(-?\d+(?:[.,]\d+)?)\s*(.*?)\s*$")
-_SERIAL = re.compile(r"\s*\([0-9A-Za-z]{8,}\)")
+# In brackets, with a digit in it: 8 or more of a hex number, or 12 or more of any kind. "(Waterpump)" isn't one
+_SERIAL = re.compile(r"\s*\((?=[A-Za-z]*\d)(?:[0-9A-Fa-f]{8,}|[0-9A-Za-z]{12,})\)")
 MAX_BYTES = 4 * 1024 * 1024
 
 

@@ -164,10 +164,47 @@ def test_a_name_stays_whatever_the_fan_is_called_later(tmp_path):
     assert first == {"x/1": "fan.top_rear.rpm", "x/2": "fan.top_rear_2.rpm", "x/3": "fan.cpu_fan_2.rpm"}
     again = fan_speeds.Names(path)
     assert again.give({"x/2": "Side", "x/1": "Front"}, set()) == {k: first[k] for k in ("x/2", "x/1")}
-    # On another USB port: the same fans under new ids
+    # On another USB port: the same fans under new ids, once the old ones are gone for good
+    for _ in range(fan_speeds.GONE_ROUNDS - 1):
+        assert again.give({"y/1": "Top rear", "y/2": "Top rear"}, set()) == {}
     assert list(again.give({"y/1": "Top rear", "y/2": "Top rear"}, set()).values()) == list(first.values())[:2]
     assert fan_speeds.Names(path).all() == {"x/3": "fan.cpu_fan_2.rpm", "y/1": "fan.top_rear.rpm",
                                             "y/2": "fan.top_rear_2.rpm"}
+
+
+def test_fans_of_one_label_don_t_swap_names_while_fan_control_starts():
+    names = fan_speeds.Names(None)
+    assert names.give({"a/1": "Fan 1"}, set()) == {"a/1": "fan.fan_1.rpm"}
+    assert names.give({"b/1": "Fan 1"}, set()) == {}  # the first hub comes a moment later
+    both = {"a/1": "fan.fan_1.rpm", "b/1": "fan.fan_1_2.rpm"}
+    assert names.give({"b/1": "Fan 1", "a/1": "Fan 1"}, set()) == both
+    # One left out of the readings is no fan that is gone
+    for _ in range(fan_speeds.GONE_ROUNDS + 1):
+        assert names.give({"c/1": "Fan 1"}, set(), {"a/1", "b/1", "c/1"}) == {"c/1": "fan.fan_1_3.rpm"}
+
+
+def test_a_name_the_board_comes_to_have_is_the_board_s():
+    names = fan_speeds.Names(None)
+    assert names.give({"x/1": "Pump"}, set()) == {"x/1": "fan.pump.rpm"}
+    assert names.give({"x/1": "Pump"}, {"fan.pump.rpm"}) == names.all() == {"x/1": "fan.pump_2.rpm"}
+
+
+def test_a_file_that_can_t_be_written_costs_only_the_new_fan(tmp_path, monkeypatch):
+    names = fan_speeds.Names(tmp_path / "fans.json")
+    names.give({"x/1": "Top"}, set())
+    monkeypatch.setattr(fan_speeds.os, "replace", lambda *_: (_ for _ in ()).throw(PermissionError()))
+    assert names.give({"x/1": "Top", "x/2": "Rear"}, set()) == {"x/1": "fan.top.rpm"}
+    assert "can't be written (PermissionError)" in names.problem
+    monkeypatch.undo()
+    assert len(names.give({"x/1": "Top", "x/2": "Rear"}, set())) == 2 and names.problem is None
+
+
+@pytest.mark.parametrize("name, plain", [
+    ("Hub (0123456789ABCDEF) 1", "Hub 1"), ("Hub (AB12CD34)", "Hub"), ("Hub (XY12ZW34QR56)", "Hub"),
+    ("Cooler (Waterpump)", "Cooler (Waterpump)"), ("Front (Bottomfan)", "Front (Bottomfan)"),
+    ("Rear (Slot12)", "Rear (Slot12)"), ("Top (facade)", "Top (facade)")])
+def test_only_serials_are_cut_from_a_name(name, plain):
+    assert lhm.plain_name(name) == plain
 
 
 @pytest.mark.parametrize("text", ["{nope", "[]", '{"a": "cpu.temp_c"}', '{"a": []}',
@@ -236,6 +273,19 @@ def test_a_new_fan_waits_for_the_board_s_names(make):
     assert set(fans_of(make(tree=silent))) == {"fan_control.running", "fan_control.speeds"}
     make().readings()
     assert fans_of(make(tree=silent))["fan.top.rpm"] == 904  # one it knows comes without the board's
+
+
+def test_a_fan_is_ignored_by_any_of_its_names_also_later(make):
+    make().readings()
+    assert "fan.top.rpm" not in fans_of(make(ignore_fans=["Top"]))
+    assert "fan.top.rpm" not in fans_of(make(ignore_fans=[f"{NAME} 1: RX120"]))
+
+
+def test_a_problem_with_the_names_is_said(make, monkeypatch):
+    agent = make()
+    monkeypatch.setattr(fan_speeds.Names, "_save", lambda *_: (_ for _ in ()).throw(OSError()))
+    readings, problems = agent.readings()
+    assert "can't be written" in problems[0] and dict(readings)["fan_control.running"] == 1
 
 
 def test_ignored_fans(make):

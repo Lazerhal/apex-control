@@ -151,6 +151,7 @@ def test_a_flat_curve_is_a_speed_set_by_hand():
     pump, case = p.fans
     assert (pump.curve, p.speed(pump, {}), p.least(pump)) == (None, 75, 75)
     assert p.speed(case, {"cpu.temp_c": 40}) == 70 and p.speed(case, {"cpu.temp_c": 88}) == 100
+    assert p.best(p.curves["CPU"], 40) == 70  # it never runs slower, whatever that curve asks
 
 
 def test_sensors_newer_files_give_only_an_id():

@@ -148,9 +148,19 @@ class Profile:
         with the fan's own Offset and Minimum. None where the curve doesn't say, or reaches its fans
         only through a mix that isn't the highest of its parts: then they can run slower."""
         base = curve.at_least(at)
-        speeds = [min(100.0, max(f.minimum, base + f.offset, 0.0)) for f in self.on(curve.name)
+        speeds = [min(100.0, max(f.minimum, max(base, self.flat_part(f.curve)) + f.offset, 0.0))
+                  for f in self.on(curve.name)
                   if self.reaches(f.curve, curve.name) and not PUMP.search(f.name)] if base is not None else []
         return max(speeds) if speeds else None
+
+    def flat_part(self, name: str | None, depth: int = 0) -> float:
+        """The highest flat curve in a mix that takes the highest: it never asks for less. 0 without one."""
+        curve = self.curves.get(name or "")
+        if curve is None or depth > 5:
+            return 0.0
+        if curve.kind == "flat":
+            return curve.points[0][1]
+        return max((self.flat_part(part, depth + 1) for part in curve.of), default=0.0) if curve.takes_max else 0.0
 
     def reaches(self, name: str | None, curve: str, depth: int = 0) -> bool:
         """Whether what this curve asks for is the least that name asks for: it is the curve, or the

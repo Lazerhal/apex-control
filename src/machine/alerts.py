@@ -139,7 +139,7 @@ RULES = (
          clears="✅ The GPU's temperature comes in again"),
     Rule("silent_fan", "watch.silent.fan.*.for_min", "No fan speed: {}", over=0, clear=0, minutes=1,
          starts="🔇 The speed of the {part} hasn't come in for {value}. Check it in "
-                "LibreHardwareMonitor ({sensor})",
+                "LibreHardwareMonitor, or in Fan Control for a fan only that one shows ({sensor})",
          clears="✅ The speed of the {part} comes in again"),
     Rule("silent_fan_speeds", "watch.silent.fan_speeds.for_min", "No speeds from Fan Control", over=0, clear=0,
          minutes=1,

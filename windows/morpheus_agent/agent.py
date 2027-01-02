@@ -88,6 +88,8 @@ class Agent:
                 speeds: list[tuple[str, float]] = []
                 try:
                     speeds = self._speeds({name for name, _ in found}, board_read)
+                    if self._fan_names.problem:
+                        problems.append(self._fan_names.problem)
                 except fan_speeds.SpeedsError as e:
                     problems.append(str(e))
                 found += [(SPEEDS_SENSOR, float(bool(speeds)))] + speeds
@@ -129,17 +131,16 @@ class Agent:
         ignore = {f.lower() for f in self.cfg.ignore_fans}
         fans = fan_speeds.fans(self.read_speeds())
         named = self._fan_names.all()
-        nicknames = fan_control.nicknames(self.cfg.fan_configs) if fans.keys() - named.keys() else {}
+        nicknames = fan_control.nicknames(self.cfg.fan_configs) if ignore or fans.keys() - named.keys() else {}
         labels = {}
         for ident, fan in fans.items():
-            own = lhm.plain_name(fan["name"])
-            labels[ident] = next((name for name in nicknames.get(ident, ()) if name != own), own)
-        labels = {ident: label for ident, label in labels.items() if label
-                  and not {label.lower(), fans[ident]["name"].lower()} & ignore
-                  and (board_read or ident in named)}
-        names = self._fan_names.give(labels, taken)
-        return [(names[ident], fans[ident]["rpm"]) for ident in labels
-                if fans[ident]["rpm"] is not None and names[ident] not in taken]
+            own, cards = lhm.plain_name(fan["name"]), nicknames.get(ident, ())
+            label = next((name for name in cards if name != own), own)
+            if label and not {name.lower() for name in (fan["name"], own, *cards)} & ignore \
+                    and (board_read or ident in named):
+                labels[ident] = label
+        names = self._fan_names.give(labels, taken, set(fans))
+        return [(name, fans[ident]["rpm"]) for ident, name in names.items() if fans[ident]["rpm"] is not None]
 
     def fans(self) -> dict:
         """What the listed Fan Control configs hold (GET /fans). Reads files only."""

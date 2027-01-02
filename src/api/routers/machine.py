@@ -53,8 +53,7 @@ async def machine_now(db: AsyncSession = Depends(get_db)):
             connected=source in seen and moment - seen[source] <= CONNECTED_WITHIN)
             for source in SOURCES],
         alerts=list(open_alerts),
-        # One that turns now has a fan on it, whatever the hours before say
-        unused_fans=[r.sensor for r in latest if r.sensor in unused and r.value <= fan_watch.STOPPED])
+        unused_fans=[r.sensor for r in latest if r.sensor in unused])
 
 
 @router.get("/history", response_model=MachineHistoryResponse)

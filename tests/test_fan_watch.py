@@ -225,6 +225,18 @@ async def test_closed_fan_control_is_said_as_that_and_it_has_time_to_start(sessi
     assert got["watch.fan_control.closed"] == got["watch.silent.fan_speeds.for_min"] == 0
 
 
+async def test_a_fan_whose_speed_comes_a_moment_later_isn_t_silent(session, db, agent):
+    """Open again after half an hour closed: one fan gives its speed already, the other not yet."""
+    await turned(db, TOP)
+    await ran(db, 60, 61)
+    await sent_by_fan_control(db, 60, 31, 1)
+    await sent_by_fan_control(db, 30, 3, None)
+    await sent_by_fan_control(db, 2, 0, 1)
+    await db.execute("delete from machine_readings where sensor = $1 and taken_at > $2", TOP, NOW - timedelta(minutes=20))
+    got = await watched(session)
+    assert got["watch.silent.fan.top.for_min"] == got["watch.silent.fan_speeds.for_min"] == 0
+
+
 async def test_one_of_its_fans_going_silent_is_said_of_that_one(session, db, agent):
     await turned(db, TOP)
     await ran(db, 60, 61)
@@ -250,6 +262,10 @@ async def test_plugs_with_nothing_on_them(client, db):
         await db.execute("insert into machine_readings (source, sensor, value) values ('windows', $1, $2)", sensor, float(value))
     body = (await client.get("/api/machine/now")).json()
     assert body["unused_fans"] == ["fan.empty.rpm"] and len(body["sensors"]) == 5
+    # It turned for a while since, and stands still again: no empty plug
+    await db.execute("insert into machine_readings (taken_at, source, sensor, value) "
+                     "values (now() - interval '20 minutes', 'windows', 'fan.empty.rpm', 700)")
+    assert (await client.get("/api/machine/now")).json()["unused_fans"] == []
 
 
 async def test_after_a_gap_the_minutes_count_again(session, db, agent):
