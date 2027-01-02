@@ -36,6 +36,7 @@ const smallButton = {
 const field = {
   padding: '8px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)',
   background: 'var(--bg-surface)', color: 'var(--text-primary)', fontSize: '13px', fontFamily: 'inherit',
+  maxWidth: '100%', // a long project name is cut on a phone, not the page made wider
 } as const;
 
 function Notice({ tone, children }: { tone: 'error' | 'info'; children: ReactNode }) {
@@ -125,7 +126,7 @@ function Card({ image, onOpen, onAgain, onDeleted, onError }: {
 
   return (
     <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-      <div style={{ aspectRatio: '1', background: 'var(--bg-base)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: made ? 0 : '16px', textAlign: 'center' }}>
+      <div style={{ aspectRatio: '1', minHeight: 0, background: 'var(--bg-base)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: made ? 0 : '16px', textAlign: 'center' }}>
         {made ? (
           <button onClick={onOpen} aria-label="Show it larger" style={{ border: 'none', padding: 0, background: 'none', width: '100%', height: '100%', cursor: 'zoom-in' }}>
             <Shown image={image} small />
