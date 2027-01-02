@@ -18,7 +18,7 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
-import { type IdeaGate, byIdea, gateColor, waitingForYou } from '@/lib/idea-gates';
+import { type IdeaGate, byIdea, gateColor, waitingForYou, withStatuses } from '@/lib/idea-gates';
 import GateSection from './gate-section';
 import { type IdeaScore, scoreOrder } from '@/lib/idea-score';
 import RepoSection from './repo-section';
@@ -144,7 +144,9 @@ export default function IdeasPage() {
       return apiFetch('/api/idea-gates').then(
         (data: IdeaGate[]) => {
           if (ticket !== newest) return;
-          setGates(byIdea(data));
+          const now = byIdea(data);
+          setGates(now);
+          setIdeas(prev => withStatuses(prev, now));
           setGatesFailed(false);
         },
         (e: unknown) => {
