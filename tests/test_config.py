@@ -132,3 +132,26 @@ def test_outer_spaces_are_dropped_from_the_owner_key():
 def test_a_key_of_only_spaces_stops_startup_instead_of_turning_it_off(tmp_path, variable):
     run = start(tmp_path, **{variable: " " * 40})
     assert run.returncode != 0 and f"{variable} must be at least 32" in run.stderr
+
+
+@pytest.mark.parametrize("name", ["apex_connector_read_key", "apex_connector_propose_key"])
+def test_the_connectors_keys_are_their_own(name):
+    from src.config import Settings
+    key = "c" * 40
+    assert getattr(Settings(**{name: f" {key} "}), name) == key
+    assert Settings().apex_connector_read_key == Settings().apex_connector_propose_key == ""
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        Settings(**{name: "short"})
+    other = {"apex_connector_read_key", "apex_connector_propose_key"} - {name}
+    for taken in (*other, "telegram_bot_token", "apex_internal_key", "apex_owner_bot_key", "apex_claude_otel_key"):
+        with pytest.raises(ValueError, match="must be a new key of its own"):
+            Settings(**{name: key, taken: key})
+
+
+def test_projects_the_connector_leaves_out():
+    from src.config import Settings
+    assert Settings().connector_left_out == ["VLF", "BAT"]
+    assert Settings(apex_connector_leave_out=" vlf , ,DCL").connector_left_out == ["VLF", "DCL"]
+    assert Settings(apex_connector_leave_out="").connector_left_out == []
+    with pytest.raises(ValueError, match="APEX_CONNECTOR_LEAVE_OUT must be project keys"):
+        Settings(apex_connector_leave_out="VLF;BAT")

@@ -4,11 +4,13 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from src import friction
 from src.api import friction_schemas
+from src.config import get_settings
 from src.telegram_bot.plain import ASK, RUN, Understood, check_command, understand
 from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
 
@@ -42,7 +44,11 @@ async def mark(client, ref, status):
 
 async def fail(db, kind="job.failed", target="service-ingest", times=1, days_ago=0.0, project=None,
                status="error", **payload):
-    """times errors, a minute apart, the last one days_ago."""
+    """times errors, a minute apart, the last one days_ago. Less far apart just after midnight: the log
+    counts days, and the errors of one call are all of one day."""
+    now = datetime.now(ZoneInfo(get_settings().apex_timezone))
+    today = (now - now.replace(hour=0, minute=0, second=0, microsecond=0)).total_seconds()
+    apart = min(60, today / (times + 1))
     for n in range(times):
         await db.execute(
             """insert into events (id, kind, source, module, target, project_id, status, payload,
@@ -50,7 +56,7 @@ async def fail(db, kind="job.failed", target="service-ingest", times=1, days_ago
                values ($1, $2, 'scheduler', 'core', $3, $4, $5, $6,
                        now() - make_interval(secs => $7))""",
             uuid.uuid4(), kind, target, uuid.UUID(project["id"]) if project else None, status,
-            json.dumps(payload), days_ago * 86400 + (times - n) * 60)
+            json.dumps(payload), days_ago * 86400 + (times - n) * apart)
 
 
 async def finding(db, project, title, type="bug-fix", status="new", signals=(), severity="medium"):

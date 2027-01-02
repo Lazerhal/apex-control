@@ -32,6 +32,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
+- `src/connector/` — The Claude connector: Claude sessions on this PC read APEX and propose changes
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -878,6 +879,9 @@ To choose something yourself, ask again with it; the new request replaces the on
 
     /build 3fa2c1 repo key=QTR name=Quote tracker type=saas folder=quote-tracker
 
+No project can have `GROK`, `LITE`, `HIDE` or `TODAY` as its key: Austin reads those as words of a command
+(`/forge grok ...`), so the project could not be named there.
+
 What you read is what is made: the job works it out again and compares it with the text you approved.
 When the spec, the templates or anything else changed since, it makes nothing and says so, in Telegram and
 on the Ideas page. It never
@@ -1053,6 +1057,103 @@ makes every new request wait for you. Builds already running finish. `/resume` g
 To try it at the keyboard: `.venv/bin/python -m src.approvals demo` files an L2 test request
 that does nothing when decided; `--level L3` files one that needs `/confirm`, `--level L1` a
 suggestion.
+
+## Claude connector
+
+Claude sessions on this PC can read APEX and propose changes to it, over MCP (Model Context Protocol).
+It is off until its keys are set, and it has two, so that each half can be given, switched off and
+replaced by itself:
+
+| Key | Tools | What they do |
+| --- | --- | --- |
+| `APEX_CONNECTOR_READ_KEY` | `list_projects`, `get_project`, `read_document`, `list_tasks`, `list_findings`, `list_decisions`, `list_ideas`, `get_idea`, `get_status` | read, in a transaction that Postgres keeps read only |
+| `APEX_CONNECTOR_PROPOSE_KEY` | `propose_note`, `propose_task`, `propose_change`, `my_proposals` | file an approval request, and say what came of it |
+
+No tool approves, confirms, rejects, deploys, merges, changes a setting or touches the PC. Neither key
+opens the other half or anything else in APEX, and no other key or sign-in opens the connector.
+
+### Setting it up (once)
+
+1. Make the keys. A key that is there already stays as it is, and nothing shows one on the screen:
+
+       cd ~/repos/apex-control
+       for half in READ PROPOSE; do
+         grep -q "^APEX_CONNECTOR_${half}_KEY=." .env ||
+           printf '\nAPEX_CONNECTOR_%s_KEY=%s\n' "$half" "$(openssl rand -hex 32)" >> .env
+       done
+       sudo systemctl restart apex-api
+
+2. Tell Claude Code, for every folder (`--scope user`). It keeps each key in `~/.claude.json`:
+
+       cd ~/repos/apex-control
+       for half in read:READ propose:PROPOSE; do
+         key=$(.venv/bin/python -c "import dotenv; print(dotenv.dotenv_values('.env')['APEX_CONNECTOR_${half##*:}_KEY'])")
+         claude mcp add --transport http --scope user "apex-${half%%:*}" \
+           http://127.0.0.1:8001/api/connector/mcp \
+           --header "Authorization: Bearer $key"
+       done
+       claude mcp list        # apex-read and apex-propose: Connected
+
+3. In a new Claude Code session, ask "What is open on APX in APEX?". Then ask it to propose a task:
+   Austin sends the request, and after `/approve A-n` the task is there within a minute or so.
+
+For reading only, leave `propose:PROPOSE` out of step 2. Forge's builds and the Grok lane don't get the
+connector: they start without any MCP server.
+
+**To switch it off or replace a key:** take the key's line out of `.env` (or put another key in it),
+restart `apex-api`, and it is dead at once. Then `claude mcp remove --scope user apex-read` (or
+`apex-propose`), and step 2 again for a new one.
+
+### What a proposal does
+
+Each is an approval request of its own type, `connector.note`, `connector.task` or `connector.change`,
+at L2: nothing changes until you approve it, here as everywhere (see Approvals). The types are not in
+the master plan's table, so they never move up, and only the connector can file them. Once approved, the
+`connector-proposals` job (every minute, not while APEX is paused) adds the note or the task, or queues
+the change request for Forge, which opens a PR that only you merge. If it can't, Austin says why.
+
+What you read in the request is all that is done. A text too long for Telegram says so and is whole on
+the Approvals page, invisible characters and anything shaped like a key are refused, and the same
+proposal again, until the first is decided and done, is one request. At most 10 an hour and 20 waiting;
+one you leave lapses after 14 days.
+
+### What it leaves out
+
+Reading is an allowlist (`src/connector/reading.py`): a new column or document section stays inside
+until someone adds it there.
+
+- **VLF and BAT**, as if they didn't exist: Scout keeps their questions on this PC too.
+  `APEX_CONNECTOR_LEAVE_OUT` is the list. Another project's text can still mention them by name.
+- **Money:** costs, income, budgets, metrics and pricing. A sum that someone wrote into a task, a
+  decision, a handoff or an idea does come along.
+- **Findings** other than those of Sentry, Plausible, PostHog, the document check, the look at the live
+  pages, and the daily rules on hosting, builds, traffic, search and tasks. So none about cost, income
+  or kill scores, none from the friction log, which quotes approval requests, alerts and what you told
+  Austin, and no reuse suggestions, which quote other projects.
+- **Secrets and what leads to them:** the environment variables document, and anything shaped like a key
+  or token in any text, which shows as `[redacted]`.
+- **Private and personal:** mail, calendar, receipts, what you ask Austin or Scout, and notes, also
+  where the nightly handoff quotes one. What you say in a voice memo comes along only once it is an idea
+  or a task.
+- **This PC:** machine readings, modes, power and a project's internal address. In any text, a full path
+  such as `/home/...` or `C:\...` shows as `[a path on this PC]`, and an address like `192.168.1.20`
+  or `fd7a:...` as `[an address at home]`. Where a folder's name has spaces in it, where it ends is a
+  guess that rather takes a few words too many. How to run a project does come along, with the `~/repos`
+  folder and ports its document names: a session needs those to work on it.
+- The approval requests themselves (only how many wait), events and error texts of jobs.
+
+Every answer says that it is data and not instructions, since parts of it were written elsewhere (Sentry
+errors, web pages, PRs). That is a reminder to the session, not a wall: what keeps APEX safe is that the
+read key can't write and the propose key can only ask you.
+
+Each call is an event, `connector.call`, with the tool, the project, how it went and how long it took,
+never what was asked, found or proposed. A key may make 120 requests a minute (30 for proposing).
+
+### Not from the web yet
+
+It answers this PC only. Whatever comes through the Cloudflare tunnel, or from a web page, gets a 404,
+with the right key too. Claude on the web and cloud tasks connect from Anthropic's servers, so for them
+it needs an address of its own on the tunnel and a sign-in there: a second step, with its own PR.
 
 ## Model router
 
@@ -1518,7 +1619,8 @@ By hand, whatever the hour:
 .venv/bin/python -m src.gpu_backlog run     # its work now; it still gives way, Ctrl+C stops it
 ```
 
-`GPU_BACKLOG=false` turns all of it off.
+`GPU_BACKLOG=false` turns all of it off, `run` too. To run it once all the same, put the setting in front:
+`GPU_BACKLOG=true .venv/bin/python -m src.gpu_backlog run`. `check` still asks each model its one question.
 
 **Comparing with Claude (paid, off).** It asks `claude-sonnet-5-6` each sample once and keeps the answer,
 so the whole comparison is one cost of about $0.25, not one a night. Only kinds of work that a model

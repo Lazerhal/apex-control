@@ -11,7 +11,9 @@ import re
 ANSWER_SHOWN = 400  # of one field, in a summary
 _QUESTION = re.compile(r"\AQuestion (\d{1,3}) of \d{1,3} · idea ([0-9a-f]{6})\b")
 REF = re.compile(r"[0-9a-f]{4,12}")
-REF_NO_WORD = re.compile(r"(?=.*\d)" + REF.pattern)  # with a digit: not "cafe" or "facade"
+# In plain words: with a digit, or as long as the refs Austin shows. So not "cafe", and "facade" only
+# because known_idea in bot.py takes it for a word when no idea has it
+REF_SAID = re.compile(r"(?=.*\d|.{6})" + REF.pattern)
 # As idea_intake.MOVED_ON
 MOVED_ON = ("promoted", "archived", "rejected", "killed")
 ASK, STOP = "ask", "stop"
