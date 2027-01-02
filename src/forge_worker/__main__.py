@@ -20,7 +20,7 @@ EXIT_BAD_SETUP = 78
 async def main() -> int:
     settings = WorkerSettings()
     url = settings.database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    engine = create_async_engine(url, pool_pre_ping=True, pool_size=3, max_overflow=2)
+    engine = create_async_engine(url, hide_parameters=True, pool_pre_ping=True, pool_size=3, max_overflow=2)
     worker = Worker(settings, engine)
     # Before any request is claimed: an unusable Claude Code would fail every one of them
     if problem := (await worker.claude_problem() or await worker.git_identity_problem()
