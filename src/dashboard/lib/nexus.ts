@@ -166,6 +166,16 @@ export function onlyThis(part: HTMLElement): () => void {
   return () => off.forEach(other => { other.inert = false; });
 }
 
+// Asks the browser for the whole screen. It answers a moment later: if the map no longer covers the page by
+// then, the browser leaves it again. Without an answer (an iPhone, a refusal) the map still fills the window
+export async function wholeScreen(page: Pick<Document, 'exitFullscreen'> & { documentElement: Pick<Element, 'requestFullscreen'> },
+  covering: () => boolean): Promise<void> {
+  try {
+    await page.documentElement.requestFullscreen();
+    if (!covering()) await page.exitFullscreen();
+  } catch { /* the page works without it */ }
+}
+
 // ── The list ──────────────────────────────────────────────────────
 
 export const isProject = (id: string): boolean => id.startsWith('project:');
