@@ -26,7 +26,7 @@ WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 # What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/spec
-/api/ideas/{id}/spec/versions/{id} /api/events
+/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
