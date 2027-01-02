@@ -109,7 +109,7 @@ async def test_each_key_opens_its_half_only(pc, apx):
         res = await ask(pc, "tools/list", key=key)
         assert [t["name"] for t in res.json()["result"]["tools"]] == list(tools)
         res = await ask(pc, "tools/call", {"name": other, "arguments": {"project": "APX", "text": "x"}}, key)
-        assert res.json()["error"] == {"code": -32602, "message": "There is no such tool with this key"}
+        assert res.json()["error"] == {"code": -32602, "message": "There is no such tool here"}
 
 
 @pytest.mark.parametrize("key", [INTERNAL_KEY, OWNER_BOT_KEY, MORPHEUS_KEY, "", "wrong", "é"])

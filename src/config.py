@@ -63,6 +63,15 @@ def default_gateway(route_file: str = "/proc/net/route", iface: str = WSL_NIC):
         pass
     return None
 
+# What Claude on the web needs (src/connector/web.py): each setting, its form and an example
+CONNECTOR_WEB_SETTINGS = (
+    ("apex_connector_web_host", r"(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+", "claude.example.com"),
+    ("apex_connector_web_team", r"[a-z0-9-]{1,63}\.cloudflareaccess\.com", "your-team.cloudflareaccess.com"),
+    ("apex_connector_web_aud", r"[0-9a-fA-F]{64}", "the AUD tag, 64 letters and digits"),
+    ("apex_connector_web_email", r"[^@\s,;*]+@[^@\s,;*]+\.[^@\s,;*]+", "you@example.com, one address"),
+)
+
+
 class Settings(BaseSettings):
     database_url: str
     apex_session_secret: str
@@ -340,6 +349,12 @@ class Settings(BaseSettings):
     # Projects it says nothing about, by key, comma separated: at first those whose questions Scout
     # too keeps on this PC (src/scout/pipeline.py LOCAL_ONLY_KEYS)
     apex_connector_leave_out: str = "VLF,BAT"
+    # The same for Claude on the web, reading only (src/connector/web.py): the address the Cloudflare
+    # tunnel gives it, and what proves that Cloudflare Access let Hunter in there. All four or it is off
+    apex_connector_web_host: str = ""
+    apex_connector_web_team: str = ""
+    apex_connector_web_aud: str = ""
+    apex_connector_web_email: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -428,6 +443,18 @@ class Settings(BaseSettings):
         if not all(re.fullmatch(PROJECT_KEY_PATTERN, key) for key in keys):
             raise ValueError("APEX_CONNECTOR_LEAVE_OUT must be project keys, comma separated, e.g. VLF,BAT")
         return ",".join(keys)
+
+    @field_validator("apex_connector_web_host", "apex_connector_web_team", "apex_connector_web_aud",
+                     "apex_connector_web_email")
+    @classmethod
+    def connector_web_setting_is_plain(cls, value: str, info) -> str:
+        """A wrong one is no error here: it keeps the web out (connector_web_problems), not APEX down."""
+        value = value.strip()
+        if info.field_name != "apex_connector_web_aud":  # that one is compared as Cloudflare wrote it
+            value = value.lower()
+        if info.field_name in ("apex_connector_web_host", "apex_connector_web_team"):
+            value = value.removeprefix("https://").rstrip("/")
+        return value
 
     @field_validator("morpheus_url")
     @classmethod
@@ -721,6 +748,19 @@ class Settings(BaseSettings):
     def connector_left_out(self) -> list[str]:
         """APEX_CONNECTOR_LEAVE_OUT as a list of project keys."""
         return [key for key in self.apex_connector_leave_out.split(",") if key]
+
+    @property
+    def connector_web_problems(self) -> list[str]:
+        """What is missing or wrong in the APEX_CONNECTOR_WEB_ settings. Anything at all: the web can't
+        reach the connector."""
+        found = []
+        for name, form, example in CONNECTOR_WEB_SETTINGS:
+            value = getattr(self, name)
+            if not value:
+                found.append(f"{name.upper()} is not set")
+            elif not re.fullmatch(form, value, re.ASCII):
+                found.append(f"{name.upper()} must look like this: {example}")
+        return found
 
     @property
     def gpu_backlog_window(self) -> tuple[int, int]:
