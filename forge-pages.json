@@ -18,6 +18,7 @@
     "/dashboard/ideas": ["app/dashboard/ideas/"],
     "/dashboard/integrations": ["app/dashboard/integrations/"],
     "/dashboard/machine": ["app/dashboard/machine/"],
+    "/dashboard/map": ["app/dashboard/map/"],
     "/dashboard/projects": ["app/dashboard/projects/page.tsx"],
     "/dashboard/projects/example": ["app/dashboard/projects/[id]/"],
     "/dashboard/reports": ["app/dashboard/reports/"],

@@ -32,7 +32,7 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/decisions /api/findings
 /api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts
 /api/prototype-scores /api/reports
-/api/reuse /api/scout/reports /api/scout/scans /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
+/api/reuse /api/scout/reports /api/scout/scans /api/nexus /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
 /api/ventures /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/machine/fans
 /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
@@ -138,6 +138,8 @@ async def made_up(client, db) -> dict[str, str]:
         for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
+    await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_run, last_result) values "
+                     "(gen_random_uuid(), 'heartbeat', 'Scheduler heartbeat', now(), 'ok')")
     await fans(db)
     await db.execute("update projects set owner = 'Example Owner'")
     # The pages are pictured as if every time in the answers had passed
