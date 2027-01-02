@@ -546,6 +546,15 @@ describe('the scene', () => {
     assert.equal(dots.length, 24);
     assert.equal(new Set(dots.map(d => d.color.getHexString())).size, 13);
   });
+  test('a project with few of the day\'s many events still has a speck in the ball', () => {
+    const specks = day => {
+      const tints = still(withShop([], { numbers: { day } })).scene.specks.geometry.getAttribute('color');
+      const green = new THREE.Color(nexus.projectColor(1));
+      return Array.from({ length: tints.count }, (_, i) => tints.getX(i)).filter(red => Math.abs(red - green.r) < 1e-6).length;
+    };
+    assert.equal(specks(90_000), 1); // 30 of them: less than one in 600
+    assert.equal(specks(70), 30);
+  });
   test('a dot keeps its place when another comes', () => {
     const offsets = count => still(mapOf({ links: [link('core', 'oracle', 9, 0, { lately: { '': count } })] })).scene.lines.get('core>oracle').dots.map(d => d.offset);
     assert.deepEqual(offsets(3).slice(0, 2), offsets(2));
