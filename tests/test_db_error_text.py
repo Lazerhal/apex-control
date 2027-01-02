@@ -35,13 +35,17 @@ REFUSED = {
     "json": ("select cast(cast(:words as text) as json)", {"words": WORDS}, "invalid input syntax for type json"),
     "date": ("select cast(cast(:words as text) as date)", {"words": WORDS}, "invalid input syntax for type date"),
     "tsquery": ("select to_tsquery('simple', :words)", {"words": WORDS}, "syntax error in tsquery (SQLSTATE 42601)"),
+    "a value as a name": ("select set_config(:words, 'x', false)", {"words": WORDS},
+                          "unrecognized configuration parameter (SQLSTATE 42704)"),
     "raised": ("do $$ begin raise exception 'no %', (select words from kept_words where id = 1); end $$", {},
                "message withheld (SQLSTATE P0001)"),
 }
 # These never reach the server: asyncpg refuses the value, and quotes it
 NOT_SENT = {
-    "argument": ("select cast(:words as int)", {"words": WORDS}, "invalid input for query argument $1"),
-    "uuid": ("select cast(:words as uuid)", {"words": WORDS}, "invalid input for query argument $1"),
+    "argument": ("select cast(:words as int)", {"words": WORDS}, "invalid input for query argument $1 (value withheld)"),
+    "uuid": ("select cast(:words as uuid)", {"words": WORDS}, "invalid input for query argument $1 (value withheld)"),
+    "date by asyncpg": ("select cast(:words as date)", {"words": WORDS},
+                        "$1 ('str' object has no attribute 'toordinal')"),
     "uuid in a list": ("select cast(:words as uuid[])", {"words": [WORDS]}, "query argument $1"),
 }
 
@@ -104,6 +108,16 @@ async def test_a_value_its_type_refuses_is_left_out(client):
             await connection.execute(kind, {"kind": WORDS})
     assert "Zebra" not in everything(failed.value)
     assert "LookupError" in str(failed.value)
+
+
+async def test_a_row_without_all_its_values_does_not_show_the_others(client):
+    """SQLAlchemy's own error, which lists the rows it was given."""
+    engine = create_async_engine(ASYNC_URL, poolclass=NullPool)
+    async with engine.connect() as connection:
+        with pytest.raises(StatementError) as failed:
+            await connection.execute(text("select :words, :other"), [{"words": WORDS, "other": "a"}, {"words": WORDS}])
+    assert "Zebra" not in everything(failed.value)
+    assert "required for bind parameter 'other'" in str(failed.value)
 
 
 async def test_an_idea_the_database_refuses_stays_out_of_the_error(client):
