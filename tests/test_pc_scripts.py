@@ -229,18 +229,31 @@ echo "$line" >> "$LOG"
 DEPLOY_STAND_INS = {
     # The backup holds the database's version at that moment
     "sudo": NOTE + '[[ "$*" != *"start apex-backup"* ]] || cp "$STATE/database" "$F/' + DUMP + '"',
+    # CRASHING gets a new ID (so it was started again) each of the first CRASHES times it is asked for;
+    # ONCE gets one a single time, the fourth time.
     # Like the real one, is-active is content when any one of the units it is asked about runs
     "systemctl": NOTE + r'''
-[ "$1" != show ] || { echo success; exit; }
-shift; code=3
+case "$*" in
+  "show apex-backup.service -p Result --value") echo success; exit ;;
+  "show $CRASHING -p InvocationID --value")
+    asked=$(grep -cxF "systemctl $*" "$LOG")
+    echo "run-$((asked < CRASHES ? asked : CRASHES))"; exit ;;
+  "show $ONCE -p InvocationID --value")
+    [ "$(grep -cxF "systemctl $*" "$LOG")" -lt 4 ] && echo run-1 || echo run-2; exit ;;
+  "show "*" -p InvocationID --value") echo run-1; exit ;;
+  "is-active "*) ;;
+  *) exit 99 ;;
+esac
+shift; say=echo; [ "$1" != -q ] || { say=:; shift; }
+code=3
 for unit in "$@"; do
   if [[ " $DOWN " == *" $unit "* ]]; then now=activating; else now=active; code=0; fi
-  echo "$now"
+  $say "$now"
 done
 exit $code''',
     # The API answers after API_TRIES failed tries
     "curl": NOTE + '[ "$(grep -c "^curl" "$LOG")" -gt "$API_TRIES" ] && echo \'{"status":"ok"}\'',
-    "npm": NOTE, "date": FAKE_DATE, "sleep": ":",
+    "npm": NOTE, "date": FAKE_DATE, "sleep": 'echo "$1" >> "$STATE/slept"',
     "ls": '[ -z "$F_ERROR" ] || { echo "ls: Cannot allocate memory" >&2; exit 2; }; exec /bin/ls "$@"',
     "find": '[ -z "$F_ERROR" ] || { echo "find: Cannot allocate memory" >&2; exit 1; }; exec /usr/bin/find "$@"',
 }
@@ -248,6 +261,7 @@ FAKE_ALEMBIC = NOTE + r'''
 newest=$(cat src/db/migrations/newest)
 case "$1" in
   upgrade) echo "$newest" > "$STATE/database" ;;
+  current) at=$(cat "$STATE/database"); [ "$at" != "$newest" ] || at="$at (head)"; echo "$at" ;;
 esac
 '''
 # What the sudo rules on the PC allow (they aren't in the repo)
@@ -260,6 +274,7 @@ AFTER_PULL = ["pip install -q -r requirements.txt", "alembic upgrade head", "pyt
               "sudo /usr/bin/systemctl restart apex-dashboard"]
 EVERYTHING = {"requirements.txt": "b", MIGRATION: "rev2", "src/main.py": "b",
               "src/forge_worker/worker.py": "b", "src/dashboard/page.tsx": "b"}
+UNITS = ("apex-api", "apex-bot", "apex-dashboard", "apex-forge-worker")
 
 
 class Deploy:
@@ -286,13 +301,15 @@ class Deploy:
         stand_in(self.live / ".venv/bin/python", NOTE)
         self.database = "rev1"
         self.env_copies = self.f / "env"
+        self.done_note = self.live / ".git" / "apex-deploy-done"
+        self.done_note.write_text(self.git(self.live, "rev-parse", "HEAD") + "\n")
         script = (FOLDER / "apex-deploy").read_text()
         self.script = copy_script("apex-deploy", tmp / "apex-deploy", {
             next(line for line in script.splitlines() if line.startswith("export PATH=")): "",
             "/home/lazerhal/repos/apex-control": str(self.live),
             "/mnt/f/APEX-backups": str(self.f)})
 
-    def env(self, stop_at="", down="", api_tries=0, f_error="") -> dict:
+    def env(self, stop_at="", down="", api_tries=0, f_error="", crashing="", crashes=99, once="") -> dict:
         who = {f"GIT_{role}_{part}": "t@example.com" for role in ("AUTHOR", "COMMITTER")
                for part in ("NAME", "EMAIL")}
         # Without any GIT_ setting from outside (a git hook sets GIT_DIR): git would use that repo
@@ -300,7 +317,8 @@ class Deploy:
         return {**outside, **who, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                 "LOG": str(self.log), "STATE": str(self.state), "STOP_AT": stop_at,
-                "F": str(self.f), "DOWN": down, "API_TRIES": str(api_tries), "F_ERROR": f_error}
+                "F": str(self.f), "DOWN": down, "API_TRIES": str(api_tries), "F_ERROR": f_error,
+                "CRASHING": crashing, "CRASHES": str(crashes), "ONCE": once}
 
     def git(self, folder: Path, *args) -> str:
         return subprocess.run(["git", *args], cwd=folder, env=self.env(), check=True,
@@ -319,6 +337,7 @@ class Deploy:
     def run(self, stop_at="", **how) -> tuple[subprocess.CompletedProcess, list[str]]:
         """The deploy, and what it asked of the stand-ins."""
         self.log.write_text("")
+        (self.state / "slept").write_text("")
         done = subprocess.run(["bash", str(self.script)], env=self.env(stop_at, **how),
                               capture_output=True, text=True, timeout=60)
         calls = self.log.read_text().splitlines()
@@ -338,6 +357,14 @@ class Deploy:
         """Each dump's name after the day, with the database's version in it."""
         return {p.name.removeprefix(f"apex-{DAY}"): p.read_text().strip() for p in self.f.glob("apex-*.dump")}
 
+    @property
+    def slept(self) -> int:
+        """How many seconds the last run waited on purpose."""
+        return sum(map(int, (self.state / "slept").read_text().split()))
+
+    def pull_by_hand(self):
+        self.git(self.live, "pull", "-q", "--ff-only", "origin", "main")
+
     def is_newest(self) -> bool:
         return self.git(self.live, "rev-parse", "HEAD") == self.git(self.work, "rev-parse", "HEAD")
 
@@ -354,7 +381,7 @@ def after_pull(calls: list[str]) -> list[str]:
 def assert_up_to_date(deploy):
     done, calls = deploy.run()
     assert done.returncode == 0 and done.stdout.startswith("Already up to date.")
-    assert calls == ["alembic upgrade head"]
+    assert calls == ["alembic current"] and deploy.slept == 0
 
 
 def test_a_deploy_of_everything(deploy):
@@ -425,13 +452,46 @@ def test_what_does_not_come_up_leaves_the_deploy_unfinished(deploy, how):
     deploy.merge({"src/main.py": "b"})
     done, _ = deploy.run(**how)
     assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
-    for unit in ("apex-api", "apex-bot", "apex-dashboard", "apex-forge-worker"):
+    for unit in UNITS:
         assert f"{unit}: {'activating' if unit == how.get('down') else 'active'}\n" in done.stdout
     assert ("The API doesn't answer" in done.stdout) == ("api_tries" in how)
     done, calls = deploy.run()
     assert done.returncode == 0, done.stderr
     assert "sudo /usr/bin/systemctl restart apex-api" in calls
     assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("unit", UNITS)
+def test_a_service_that_keeps_restarting_is_noticed(deploy, unit):
+    """Each time it is asked, systemd says active: it caught the service between two crashes."""
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(crashing=unit)
+    assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
+    for other in UNITS:
+        state = "active, but it keeps restarting" if other == unit else "active"
+        assert f"{other}: {state}\n" in done.stdout
+    assert deploy.slept == 60
+    done, calls = deploy.run()  # fixed: this finishes it
+    assert done.returncode == 0 and "stopped before it was done" in done.stdout
+    assert "sudo /usr/bin/systemctl restart apex-api" in calls
+    assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("crashes, seconds", [(1, 20), (2, 40), (3, 60)])
+def test_a_service_that_settles_is_fine(deploy, crashes, seconds):
+    """As when Austin crashed once or twice before the API answered. A healthy deploy waits 20 seconds."""
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(crashing="apex-bot", crashes=crashes)
+    assert done.returncode == 0 and "keeps restarting" not in done.stdout
+    assert deploy.slept == seconds
+    assert_up_to_date(deploy)
+
+
+def test_a_service_that_was_steady_is_not_asked_again(deploy):
+    """One that got through its 20 seconds isn't called restarting for something while another is watched."""
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(crashing="apex-bot", crashes=3, once="apex-dashboard")
+    assert done.returncode == 0 and "keeps restarting" not in done.stdout
 
 
 def test_a_newer_pr_after_the_stop_brings_both(deploy):
@@ -491,6 +551,117 @@ def test_going_back_by_hand_after_a_stop(deploy, older):
     assert {"sudo /usr/bin/systemctl restart apex-api", "npm run build"} <= set(after_pull(calls))
     worker = "sudo /usr/bin/systemctl restart apex-forge-worker"
     assert (worker in calls) == (older == 1)
+
+
+def test_code_pulled_by_hand_gets_a_backup_and_every_step(deploy):
+    deploy.merge({"README.md": "b"})
+    assert deploy.run()[0].returncode == 0  # leaves a backup for today
+    deploy.merge(EVERYTHING)
+    deploy.pull_by_hand()
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "changed by hand" in done.stdout and "Already up to date" not in done.stdout
+    assert calls[0] == "sudo /usr/bin/systemctl start apex-backup.service"
+    assert after_pull(calls) == AFTER_PULL
+    assert deploy.database == "rev2" and deploy.backups == {"-earlier-1.dump": "rev1", ".dump": "rev1"}
+    assert_up_to_date(deploy)
+
+
+def test_a_pull_by_hand_before_a_newer_pr_is_not_forgotten(deploy):
+    """The worker came by hand, so the services don't run that yet when the next PR is deployed."""
+    assert_up_to_date(deploy)
+    deploy.merge({"src/forge_worker/worker.py": "b"})
+    deploy.pull_by_hand()
+    deploy.merge({"src/dashboard/page.tsx": "b"})
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert {"sudo /usr/bin/systemctl restart apex-forge-worker", "npm run build"} <= set(after_pull(calls))
+    assert deploy.is_newest()
+    assert_up_to_date(deploy)
+
+
+def test_a_stop_after_a_pull_by_hand_is_finished(deploy):
+    assert_up_to_date(deploy)
+    deploy.merge(EVERYTHING)
+    deploy.pull_by_hand()
+    assert deploy.run(stop_at="npm ci")[0].returncode != 0
+    done, calls = deploy.run()
+    assert done.returncode == 0 and "stopped before it was done" in done.stdout
+    assert after_pull(calls) == AFTER_PULL and deploy.backups["-earlier-1.dump"] == "rev1"
+    assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("newer_pr", [False, True])
+def test_the_first_run_does_every_step_once(deploy, newer_pr):
+    """No deploy has left a note yet, so nothing tells what came by hand and what the services run."""
+    deploy.done_note.unlink()
+    deploy.merge({MIGRATION: "rev2", "src/forge_worker/worker.py": "b"})
+    deploy.pull_by_hand()
+    if newer_pr:
+        deploy.merge({"src/dashboard/page.tsx": "b"})
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "no note yet" in done.stdout
+    assert calls[0] == "sudo /usr/bin/systemctl start apex-backup.service"
+    assert after_pull(calls) == AFTER_PULL
+    assert deploy.is_newest() and deploy.database == "rev2" and deploy.backups == {".dump": "rev1"}
+    assert_up_to_date(deploy)
+
+
+def test_an_older_database_under_the_same_code_gets_a_backup_first(deploy):
+    """As after a backup was restored. The services already run this code."""
+    deploy.merge(EVERYTHING)
+    assert deploy.run()[0].returncode == 0
+    deploy.database = "rev1"
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "the database isn't" in done.stdout
+    assert calls[:2] == ["alembic current", "sudo /usr/bin/systemctl start apex-backup.service"]
+    assert after_pull(calls) == ["alembic upgrade head", "python -c"]
+    assert deploy.database == "rev2" and deploy.backups == {"-earlier-1.dump": "rev1", ".dump": "rev1"}
+    assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_a_pending_database_change_waits_for_a_good_backup(deploy, by_hand):
+    assert_up_to_date(deploy)
+    deploy.merge(EVERYTHING)
+    if by_hand:
+        deploy.pull_by_hand()
+    done, calls = deploy.run(stop_at="start apex-backup")
+    assert done.returncode != 0 and after_pull(calls) == [] and deploy.database == "rev1"
+    done, calls = deploy.run()
+    assert done.returncode == 0 and after_pull(calls) == AFTER_PULL
+
+
+def test_a_database_that_cant_be_read_changes_nothing(deploy):
+    done, calls = deploy.run(stop_at="alembic current")
+    assert done.returncode == 1 and "STOP: can't read which version the database is at" in done.stdout
+    assert calls == ["alembic current"]
+    assert_up_to_date(deploy)
+
+
+def test_going_back_by_hand_after_a_deploy_that_finished(deploy):
+    """Then main gets the old code back too. What was not put back by hand is done now."""
+    before = deploy.git(deploy.live, "rev-parse", "HEAD")
+    deploy.merge({"src/dashboard/page.tsx": "b"})
+    assert deploy.run()[0].returncode == 0
+    deploy.git(deploy.live, "switch", "-q", "--detach", before)
+    deploy.merge({"src/dashboard/page.tsx": "a"})
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert "npm run build" in after_pull(calls) and deploy.is_newest()
+    assert_up_to_date(deploy)
+
+
+@pytest.mark.parametrize("text", ["", "not a version\n"])
+def test_a_damaged_note_of_the_last_deploy_runs_every_step(deploy, text):
+    assert_up_to_date(deploy)
+    deploy.done_note.write_text(text)
+    done, calls = deploy.run()
+    assert done.returncode == 0, done.stderr
+    assert after_pull(calls) == AFTER_PULL
+    assert_up_to_date(deploy)
 
 
 @pytest.mark.parametrize("text", ["", "not a version\n"])

@@ -27,8 +27,21 @@ last deploy stopped, and does every step after Pull again for all that changed s
 what was merged since. That includes the restarts, so a build that the Forge worker is doing can be cut
 off. It makes a new backup too, and first renames that day's earlier one to `apex-DAY-earlier-1.dump` (then
 `-2` and so on), since that may be the only one from before a migration. Those go after 14 days as well. A
-service that you stopped on purpose also counts as not running. Only one deploy runs at a time. Two deploys that both finish on one day
-still leave only the second one's backup: copy the first to `keep` if you want both.
+service that you stopped on purpose also counts as not running. So does one that doesn't stay up for 20
+seconds in a row, in three tries: "active, but it keeps restarting". Only one deploy runs at a time. Two
+deploys that both finish on one day still leave only the second one's backup: copy the first to `keep` if
+you want both.
+
+Each deploy that finishes writes its version to `.git/apex-deploy-done`. When the folder holds another
+version the next time, someone changed it by hand (`git pull`, or going back a version), and the services
+may still run the old code. So `apex-deploy` says so, makes a backup, keeps that day's earlier one as
+above, and does every step for what changed since that note. Also when GitHub has nothing newer. With
+nothing to do, it only looks at the database's version. When a database change is waiting there, it makes
+a backup before it does that one too.
+
+Without that note, every step runs, once. That is so for the first deploy with this script. And it is the
+way to have the next deploy do everything: `rm ~/repos/apex-control/.git/apex-deploy-done`. Do that after
+going back a version and forward again to the same one, which `apex-deploy` can't see.
 
 ## Putting a changed script in place
 

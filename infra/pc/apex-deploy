@@ -10,23 +10,42 @@ flock -n 9 || { echo "STOP: another deploy is running"; exit 1; }
 # The version from before a deploy, kept from just before Pull until the services run again. While it is
 # there, the last deploy didn't finish. It sits in .git, where git status doesn't see it
 UNFINISHED=$(git rev-parse --git-path apex-deploy-unfinished)
+# The version that the last finished deploy left, which is what the services run. Anything else here was
+# put here by hand (git pull, or going back a version). Without the note, every step runs
+DONE=$(git rev-parse --git-path apex-deploy-done)
+HERE=$(git rev-parse HEAD)
 git fetch -q origin main 9>&-
 TARGET=$(git rev-parse origin/main)
+# From a version in a note. Or the one here now, when someone went back further by hand. Empty when the
+# note is damaged
+count_from() { FROM=$(git merge-base "$(cat "$1")" HEAD 2> /dev/null) || FROM=""; }
+KEEP_EARLIER=yes
 if [ -e "$UNFINISHED" ]; then
-  # Or the version here now, when someone went back further by hand. Empty when the note is damaged
-  FROM=$(git merge-base "$(cat "$UNFINISHED")" HEAD 2> /dev/null) || FROM=""
+  count_from "$UNFINISHED"
   echo "The last deploy stopped before it was done. Finishing it now: every step after Pull runs again."
+elif [ ! -e "$DONE" ]; then
+  FROM=""
+  echo "There is no note yet of what the last deploy left. Doing every step this once."
+elif [ "$(cat "$DONE")" != "$HERE" ]; then
+  count_from "$DONE"
+  echo "The code here was changed by hand since the last deploy. Doing every step for what changed since then."
 elif git diff --quiet HEAD "$TARGET"; then
-  echo "Already up to date."
-  echo "== Migrate (check)"; .venv/bin/alembic upgrade head
-  exit 0
+  # Only a look: a database change never runs without a backup first
+  AT=$(.venv/bin/alembic current) || { echo "STOP: can't read which version the database is at"; exit 1; }
+  if [[ "$AT" == *"(head)"* ]]; then
+    echo "Already up to date."
+    exit 0
+  fi
+  FROM=$HERE
+  echo "The code is up to date, but the database isn't. Changing it now, after a backup."
 else
-  FROM=$(git rev-parse HEAD)
+  FROM=$HERE KEEP_EARLIER=no
 fi
 echo "== Backup"
-# A second backup on a day replaces the first, and after a deploy that stopped, the first may be the only
-# one from before its migration. So it gets a name of its own, which the 14-day clean-up finds too
-if [ -e "$UNFINISHED" ]; then
+# A second backup on a day replaces the first, and after a deploy that stopped or a change by hand, the
+# first may be the only one from before its migration. So it gets a name of its own, which the 14-day
+# clean-up finds too
+if [ "$KEEP_EARLIER" = yes ]; then
   # From a list, because a look at one file that F: fails would read as "there is none"
   BACKUPS=$(ls /mnt/f/APEX-backups) || { echo "STOP: F: can't be read; run this again"; exit 1; }
   TODAY="apex-$(date +%F)"
@@ -67,18 +86,38 @@ if grep -q '^src/dashboard/' <<< "$CHANGED"; then
   (cd src/dashboard && npm ci --silent && npm run build --silent) 9>&-
   sudo /usr/bin/systemctl restart apex-dashboard
 fi
-sleep 6
 echo "== Status"
 RUNS=yes
+UNITS=(apex-api apex-bot apex-dashboard apex-forge-worker)
+# systemd gives a service a new ID at every start, also when it starts one that crashed again
+declare -A RUN
+run_id() { systemctl show "$1" -p InvocationID --value || true; }
+for unit in "${UNITS[@]}"; do RUN[$unit]=$(run_id "$unit"); done
 # The API gets a minute or two to answer. After that, one by one: is-active is content with any one of several
-for i in $(seq 1 12); do
+for i in $(seq 1 13); do
   if curl -sf -m 5 http://127.0.0.1:8001/health; then echo; break; fi
-  if [ "$i" = 12 ]; then echo "The API doesn't answer"; RUNS=no; else sleep 5; fi
+  if [ "$i" = 13 ]; then echo "The API doesn't answer"; RUNS=no; else sleep 5; fi
 done
-for unit in apex-api apex-bot apex-dashboard apex-forge-worker; do
+# A service that crashes every few seconds is active in between. So each has to get through 20 seconds in
+# one go. One that doesn't gets two more chances: it may have crashed once, before the API answered
+UNSTEADY=("${UNITS[@]}")
+for round in 1 2 3; do
+  sleep 20
+  AGAIN=()
+  for unit in "${UNSTEADY[@]}"; do
+    NOW=$(run_id "$unit")
+    if [ "$NOW" != "${RUN[$unit]}" ] || ! systemctl is-active -q "$unit"; then AGAIN+=("$unit"); fi
+    RUN[$unit]=$NOW
+  done
+  UNSTEADY=("${AGAIN[@]}")
+  [ "${#UNSTEADY[@]}" -gt 0 ] || break
+done
+for unit in "${UNITS[@]}"; do
   NOW=$(systemctl is-active "$unit") || RUNS=no
+  if [ "$NOW" = active ] && [[ " ${UNSTEADY[*]} " == *" $unit "* ]]; then NOW="active, but it keeps restarting"; RUNS=no; fi
   echo "$unit: $NOW"
 done
 [ "$RUNS" = yes ] || { echo "STOP: not everything runs. Once that is fixed, deploy again: it does these steps again"; exit 1; }
+git rev-parse HEAD > "$DONE"
 rm -f "$UNFINISHED"
 git log -1 --oneline
