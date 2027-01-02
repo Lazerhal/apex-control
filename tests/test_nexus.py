@@ -5,6 +5,7 @@ import importlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -278,9 +279,105 @@ async def test_links_are_counted_from_events(client, db):
     assert [t["what"] for t in found["recent"]] == [
         "note created", "change request created", "job failed", "job completed", "job completed"]
     assert found["recent"][0] | {"at": None} == {
-        "seq": found["seq"], "at": None, "sender": None, "receiver": "core", "what": "note created", "ok": True}
+        "seq": found["seq"], "at": None, "sender": None, "receiver": "core", "project": None, "what": "note created",
+        "ok": True}
     assert found["recent"][2]["ok"] is False
     assert "private words" not in res.text
+
+
+@pytest.fixture
+async def shop(client):
+    res = await client.post("/api/projects", json={"name": "Example Shop", "key": "EXS", "type": "saas"})
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+async def test_an_event_about_a_project_goes_on_to_it(client, db, shop):
+    node = "project:EXS"
+    await db.execute("delete from events")  # the project's own beginning
+    await emit("change_request.created", "api", module="forge", actor=USERNAME, project_id=UUID(shop["id"]))
+    await emit("forge.job_failed", "forge_worker", module="forge", status="error", project_id=UUID(shop["id"]))
+    await emit("change_request.created", "api", module="forge", actor=USERNAME)
+    await db.execute("update events set created_at = now() - interval '20 minutes' where kind = 'forge.job_failed'")
+    found = (await client.get("/api/nexus")).json()
+    links = {(link["sender"], link["receiver"]): link for link in found["links"]}
+    assert set(links) == {("nexus", "forge"), ("forge", node)}
+    # A dot for each event of the last 15 minutes, in its project's color
+    assert links["nexus", "forge"]["lately"] == {node: 1, "": 1}
+    assert (links["forge", node]["count"], links["forge", node]["errors"], links["forge", node]["lately"]) == (
+        2, 1, {node: 1})
+    assert [t["project"] for t in found["recent"]] == [None, node, node]
+    shown, = found["projects"]
+    assert (shown["id"], shown["events"], shown["state"]) == (node, 2, "fine")
+    numbers = found["numbers"]
+    assert (numbers["hour"], numbers["day"], numbers["errors"]) == (3, 3, 1)
+
+
+async def test_projects_keep_their_color_and_the_stalest_are_left_out(client, db):
+    for n in range(nexus.PROJECTS + 2):
+        await db.execute(
+            "insert into projects (id, apex_id, key, name, type, stage, owner, created_at, updated_at, deleted_at) "
+            "values (gen_random_uuid(), $1, $2, $2, 'saas', 'live', 'x', now() + make_interval(mins => $3), "
+            "now() - make_interval(mins => $3), $4)",
+            f"apx-{n}", f"P{chr(65 + n)}", n, datetime.now(timezone.utc) if n == 0 else None)
+    found = (await client.get("/api/nexus")).json()
+    assert [(p["key"], p["color"]) for p in found["projects"]] == [
+        # The first one made is deleted: its color is free again for the thirteenth
+        (f"P{chr(65 + n)}", n % nexus.PROJECTS) for n in range(1, nexus.PROJECTS + 1)]
+    assert found["projects_left_out"] == 1
+    # The second one changes no longer: the fourteenth takes its place, and the next free color
+    await db.execute("update projects set updated_at = now() - interval '1 day' where key = 'PB'")
+    found = (await client.get("/api/nexus")).json()
+    assert [(p["key"], p["color"]) for p in found["projects"]][-2:] == [("PM", 0), ("PN", 1)]
+    await db.execute("update projects set updated_at = now() - interval '1 day' where key in ('PC', 'PB')")
+    await db.execute("update projects set deleted_at = null, updated_at = now() where key = 'PA'")
+    found = (await client.get("/api/nexus")).json()
+    colors = {p["key"]: p["color"] for p in found["projects"]}
+    assert (colors["PA"], colors["PM"], colors["PN"]) == (0, 1, 2)  # PM's own is PA's now
+    # One that waits for an OK is never left out for one that only changed later
+    assert "PB" not in colors
+    res = await client.post("/api/approvals", json={"type": "newsletter.send", "title": "x", "description": "x",
+                                                    "project": "PB", "requested_by": "sentinel"})
+    assert res.status_code == 201, res.text
+    await db.execute("update projects set updated_at = now() - interval '1 day' where key = 'PB'")
+    found = (await client.get("/api/nexus")).json()
+    assert [w["node"] for w in found["waiting"]] == ["project:PB"]
+    assert (len(found["projects"]), found["projects_left_out"]) == (nexus.PROJECTS, 2)
+    assert next(p for p in found["projects"] if p["key"] == "PB")["state"] == "waiting"
+
+
+async def test_what_waits_for_an_ok_stands_at_its_project_or_who_asked(client, db, shop):
+    node = "project:EXS"
+    for body in ({"project": "EXS", "requested_by": "sentinel"}, {"requested_by": "sentinel"},
+                 {"requested_by": "someone"}):
+        res = await client.post("/api/approvals", json={
+            "type": "newsletter.send", "title": "Private title", "description": "x", **body})
+        assert res.status_code == 201, res.text
+    # A suggestion waits to be read, not for an OK
+    res = await client.post("/api/approvals", json={
+        "type": "oracle.finding", "title": "Private title", "description": "x", "project": "EXS",
+        "requested_by": "oracle"})
+    assert (res.status_code, res.json()["level"]) == (201, "L1"), res.text
+    await db.execute("update approval_requests set expires_at = now() - interval '1 minute' where requested_by = 'someone'")
+    res = await client.get("/api/nexus")
+    found = res.json()
+    assert [w["node"] for w in found["waiting"]] == [node, "sentinel"]
+    assert found["numbers"]["waiting"] == 2 and "Private title" not in res.text
+    assert next(m for m in found["modules"] if m["id"] == "sentinel")["waiting"] == 1
+    assert (found["projects"][0]["state"], found["projects"][0]["words"]) == ("waiting", "1 waits for your OK")
+
+
+def test_a_project_in_words():
+    project = nexus.OnMap("project:EXS", "EXS", "Example Shop", 0)
+    assert nexus.project_state(project, 0) == ("quiet", "Nothing logged in the last 24 hours")
+    assert nexus.project_state(project, 1) == ("fine", "1 event in the last 24 hours")
+    project.queued = 2
+    assert nexus.project_state(project, 0) == ("fine", "2 requests in the queue")
+    project.building = ["EXS-1"]
+    assert nexus.project_state(project, 1) == ("working", "Building EXS-1, 2 requests in the queue")
+    project.waiting = 3
+    assert nexus.project_state(project, 1) == (
+        "waiting", "Building EXS-1, 3 wait for your OK, 2 requests in the queue")
 
 
 async def test_only_the_newest_events_are_sent_along(client):
@@ -302,6 +399,17 @@ async def test_a_real_game_turns_the_3d_off(client, db):
     assert (await client.get("/api/nexus")).json()["pace"]["level"] == "full"
 
 
+async def test_a_job_under_way_runs_from_core_to_its_module(client, db):
+    for job in ("site-look", HEARTBEAT):  # Core's own goes nowhere
+        await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_result) "
+                         "values (gen_random_uuid(), $1, 'x', 'running')", job)
+    found = (await client.get("/api/nexus")).json()
+    link, = found["links"]
+    assert (link["sender"], link["receiver"], link["running"], link["count"], link["last_at"]) == (
+        "core", "oracle", True, 0, None)
+    assert found["numbers"]["jobs"] == 2
+
+
 async def test_a_running_model_makes_the_map_stand_still(client):
     async with gpu_broker.get_broker().job("gpt-oss:20b", gpu_broker.INTERACTIVE, "hermes.chat"):
         found = (await client.get("/api/nexus")).json()
@@ -317,7 +425,7 @@ async def test_states_come_from_what_apex_keeps(client, db, project):
     await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_run, last_result) values "
                      "(gen_random_uuid(), $1, 'Scheduler heartbeat', now(), 'ok'), "
                      "(gen_random_uuid(), 'scribe-sync', 'Project documents', now(), 'failed')", HEARTBEAT)
-    for source, sensor, value, minutes in (("windows", "fan.cpu.rpm", 900, 1), ("nvidia", "gpu0.util_pct", 95, 2),
+    for source, sensor, value, minutes in (("windows", "fan.cpu.rpm", 900, 1), ("nvidia", "gpu0.util_pct", 95, 2), ("linux", "cpu.util_pct", 3, 1),
                                            ("nvidia", "gpu0.util_pct", 10, 4)):
         await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                          "(now() - make_interval(mins => $4), $1, $2, $3)", source, sensor, value, minutes)
@@ -326,6 +434,14 @@ async def test_states_come_from_what_apex_keeps(client, db, project):
     assert words["forge"] == ("working", "Building DEM-1, 1 request waiting")
     assert words["scribe"] == ("trouble", "The job “Project documents” failed")
     assert words["core"][0] == "fine"
+    demo, = found["projects"]  # made without a key: its APEX id stands in
+    assert demo["id"] == f"project:{project['apex_id']}"
+    assert {link["sender"]: link["running"] for link in found["links"] if link["receiver"] == demo["id"]} == {
+        "core": False, "forge": True}  # making the project was Core's
+    assert demo["words"] == "Building DEM-1, 1 request in the queue"
+    numbers = found["numbers"]
+    assert (numbers["building"], numbers["queued"], numbers["gpu_pct"]) == (1, 1, 95)
+    assert numbers["cpu_pct"] is None  # WSL's own isn't the PC's
     assert words["morpheus"] == ("fine", "Sending its readings from Windows")
     assert found["pace"] == {"level": "still", "why": "the graphics card is busy"}  # by the newest reading
     assert next(m for m in found["modules"] if m["id"] == "scribe")["last_at"]  # its job's run, not an event

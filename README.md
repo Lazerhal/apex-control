@@ -32,7 +32,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
-- `src/nexus.py` — Nexus's map: every module, its state, and the traffic between them, for the Map page
+- `src/nexus.py` — Nexus's map: every module and project, its state, and the traffic between them, for the Map page
 - `src/ventures/` — Ventures: the business roles, and the drafts they prepare for your OK
 - `src/connector/` — The Claude connector: Claude sessions read APEX and, on this PC, propose changes
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
@@ -2394,14 +2394,26 @@ no round while it runs.
 
 ## The Nexus map
 
-The Map page (`/dashboard/map`) shows every module of APEX in 3D and the traffic between them, with the
-same in a list under it. Height says what a module is for: on top how you steer APEX (Austin, the
-dashboard), in the middle Core and what does the work, below what watches the sites and runs the PC.
+The Map page (`/dashboard/map`) shows every module of APEX in 3D, your projects around them and the traffic
+between them, with the same in a list under it. Core is the glass ball in the middle. Height says what a
+module is for: on top how you steer APEX (Austin, the dashboard), in the middle what does the work, below
+what watches the sites and runs the PC. Tap anything and the camera flies there; drag to turn the map.
+
+**Colors.** A project has its own color, by the order the projects were made in, and its events carry it.
+Orange says one thing: it waits for your OK (an open approval request, at its project, or at the module that
+asked; not an L1, which only suggests). Red needs a look. The modules are the color of glass. Twelve projects are shown at most: those
+being built or waiting for your OK first, then those that changed last.
+
+**Full screen** is made for a TV or a spare monitor: the map in the middle, and at the sides what waits for
+your OK, the work now, the events, the projects and the PC's readings. `/dashboard/map?full=1` opens it at
+once, for a bookmark. While 3D is off, the lists take the map's place. Requests show their number (A-31) and
+never their title, as it hangs in a room.
 
 **Traffic is events, and nothing else.** `GET /api/nexus` (`src/nexus.py`) reads the last 24 hours of the
 `events` table. Each event names the part that wrote it (`source`), the module it belongs to and, for some,
 who asked (`actor`); `travel()` turns those into "from this module to that one". An event that names
-only one end is that module's own work and draws no line. So two things are left out on purpose: requests
+only one end is that module's own work and draws no line. One that names a project goes on from its module
+to that project. So two things are left out on purpose: requests
 that don't say who made them, and the good runs of jobs that run many times a day, which write no event
 (the list still says when a module's jobs last ran). A payload never leaves the API.
 
@@ -2413,11 +2425,16 @@ queue stands still, a machine alert is open, or the readings from Windows stoppe
 runs. Working: a job or a build runs, or requests wait. Fine, or Quiet when nothing was logged for a day.
 
 **Live.** The page listens to the event stream (`/api/events/stream`), and asks for the map again when an
-event comes, at most twice a second, and once a minute besides. New events travel their line as a
-dot, red when they ended in an error. While the tab is hidden nothing runs, the stream included; what
+event comes, at most twice a second, and once a minute besides. A new event travels its line as a bright
+dot, red when it ended in an error. The smaller dots on a line are its events of the last 15 minutes, going
+round (24 at most), with ten more and twice as fast while work runs there: a build, or a scheduled job.
+The specks in the ball are the day's events, 600 at most. While the tab is hidden nothing runs, the stream included; what
 happened meanwhile, or while the PC slept, is in the counts and never travels late.
 
-**It gives way.** The map draws only when something changed, and how much it may draw follows the GPU broker:
+**It gives way.** The map turns slowly and is drawn 30 times a second at most, with no more pixels than a
+2560 by 1440 screen has. "Stand still" on the page stops that for good on that device: then it is drawn
+only when something changed. In a hidden tab, or scrolled away, it isn't drawn. How much it may do follows
+the GPU broker:
 
 | On the PC | The map |
 | --- | --- |
@@ -2426,7 +2443,8 @@ happened meanwhile, or while the PC slept, is in the counts and never travels la
 | Anything else | 3D, with events that travel |
 
 A device that asks for less motion gets the list first. One that can't run 3D, or only on its
-processor, gets the list. The 3D comes from three.js (MIT), about 140 KB, loaded only on this page.
+processor, gets the list. The 3D comes from three.js (MIT), about 140 KB, loaded only on this page. The glow is made of
+soft round pictures, with no shader and no pass over the finished frame.
 
 There is nothing to set up.
 
