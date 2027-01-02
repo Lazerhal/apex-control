@@ -16,14 +16,18 @@
     "/dashboard/findings": ["app/dashboard/findings/"],
     "/dashboard/forge": ["app/dashboard/forge/"],
     "/dashboard/ideas": ["app/dashboard/ideas/"],
+    "/dashboard/images": ["app/dashboard/images/"],
     "/dashboard/integrations": ["app/dashboard/integrations/"],
     "/dashboard/machine": ["app/dashboard/machine/"],
+    "/dashboard/map": ["app/dashboard/map/"],
     "/dashboard/projects": ["app/dashboard/projects/page.tsx"],
     "/dashboard/projects/example": ["app/dashboard/projects/[id]/"],
     "/dashboard/reports": ["app/dashboard/reports/"],
     "/dashboard/reuse": ["app/dashboard/reuse/"],
     "/dashboard/scout": ["app/dashboard/scout/"],
     "/dashboard/tasks": ["app/dashboard/tasks/"],
+    "/dashboard/ventures": ["app/dashboard/ventures/"],
+    "/dashboard/workflow": ["app/dashboard/workflow/"],
     "/login": ["app/login/"]
   }
 }

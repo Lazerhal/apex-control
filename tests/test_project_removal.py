@@ -120,7 +120,8 @@ async def everything(client, app):
 
 async def test_it_is_on_no_page_and_comes_back_as_it_was(client, app, db):
     ids = await made_up(client, db)
-    await client.post(f"{CRS}/EXS-1/cancel")
+    for number in (1, 2):
+        await client.post(f"{CRS}/EXS-{number}/cancel")
     shop = {"id": ids["project"]}
     before = await everything(client, app)
     named = {path for path, said in before.items() if "EXS" in said or shop["id"] in said}

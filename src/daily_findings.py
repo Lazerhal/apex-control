@@ -90,7 +90,9 @@ OTHERS = {
 }
 NAMES = {"sentry": "Sentry", "plausible": "Plausible", "posthog": "PostHog", "ledger": "Credit watchdog",
          "scribe": "Document freshness", "oracle": "Kill score",
-         "reuse": "Reuse suggestions", "look": "Live pages"}
+         "reuse": "Reuse suggestions", "look": "Live pages",
+         # Not in OTHERS: a scan is weeks old, so what it suggests is named once, not every day
+         "scout": "Scout"}
 # The second word of a ref that starts with "oracle", when it isn't the kill score's
 ORACLES = {"reuse": "reuse", "look": "look", "answer": "look"}
 

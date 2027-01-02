@@ -1,23 +1,38 @@
-"""Scout: research a question on the web and answer it with sources."""
+"""Scout: research a question on the web and answer it with sources, and the scans of the live
+projects (src/scout/scans.py).
+
+Reading the scans from other code or another module:
+
+- GET /api/scout/scans: the newest scan of each live project and kind, whole. ?project=KEY and
+  ?kind=growth|competitors narrow it down
+- GET /api/scout/scans/history: the earlier ones too, newest first
+- in Python: scans.latest(db, project_id, kind) and scans.history(db, project_id, kind, limit)
+
+A scan's fields are in src/scout/scan_rules.py (Scan). Every claim in it is a quote with its url, its
+page and read_on, the day it was read; fit, why a place fits, is the model's reading and no claim.
+"""
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from functools import lru_cache
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.routers.integrations import web_link
 from src.api.schemas import (
     ProjectKeyRef, ScoutReportDetail, ScoutReportItem, ScoutResearchRequest,
-    ScoutResearchResponse, ScoutSource, TaskBoardProject,
+    ScoutResearchResponse, ScoutScanRequest, ScoutSource, TaskBoardProject,
 )
 from src.auth import get_current_user_or_bot
 from src.config import get_settings
 from src.db.models import Project, ScoutReport
 from src.db.session import get_db
 from src.events import emit
+from src.scout import scans
 from src.scout.pipeline import Scout, ScoutError, may_ask_grok
 
 router = APIRouter(prefix="/api/scout", tags=["scout"])
@@ -151,3 +166,86 @@ async def get_report(report_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     report, project = row
     return ScoutReportDetail(**_item(report, project, whole=True), answer=report.answer,
                              sources=_sources(report.sources))
+
+
+# ── Scans of the live projects ────────────────────────────────────
+
+class ScanProject(BaseModel):
+    """A live project, and whether it can be scanned."""
+    key: str
+    name: str
+    by_itself: bool     # the daily job scans it too
+    why_not: str | None  # why it can't be scanned
+
+
+class ScanGoing(BaseModel):
+    project: str
+    kind: scans.Kind
+    since: datetime
+
+
+class ScanFailure(BaseModel):
+    """The newest scan of this kind gave nothing."""
+    project: str
+    kind: scans.Kind
+    at: datetime
+    error: str
+
+
+class ScansPage(BaseModel):
+    on: bool            # SCOUT_SCANS: whether the daily job scans
+    every_days: int     # SCOUT_SCAN_DAYS
+    going: ScanGoing | None
+    projects: list[ScanProject]
+    latest: list[scans.StoredScan]
+    failures: list[ScanFailure]
+
+
+@router.get("/scans", response_model=ScansPage)
+async def newest_scans(project: ProjectKeyRef | None = None, kind: scans.Kind | None = None,
+                       db: AsyncSession = Depends(get_db)):
+    """The newest scan of each live project and kind, whole, and how the scans are set."""
+    settings = get_settings()
+    live = [p for p in await scans.live_projects(db) if project in (None, p.key)]
+    pairs = [(p, one) for p in live for one in ([kind] if kind else scans.KINDS)]
+    found = [await scans.latest(db, p.id, one) for p, one in pairs]
+    failed = [(p, one, await scans.last_failure(db, p.id, one)) for p, one in pairs]
+    going = scans.running()
+    return ScansPage(
+        on=settings.scout_scans, every_days=settings.scout_scan_days,
+        going=going and ScanGoing(project=going.project, kind=going.kind, since=going.since),
+        projects=[ScanProject(key=p.key, name=p.name, by_itself=scans.by_itself(p), why_not=scans.refusal(p))
+                  for p in live],
+        latest=[one for one in found if one is not None],
+        failures=[ScanFailure(project=p.key, kind=one, at=why[0], error=why[1]) for p, one, why in failed if why])
+
+
+@router.get("/scans/history", response_model=list[scans.StoredScan])
+async def scan_history(project: ProjectKeyRef | None = None, kind: scans.Kind | None = None,
+                       limit: int = Query(20, ge=1, le=100), db: AsyncSession = Depends(get_db)):
+    """Every scan kept, newest first. `project` is a project's key."""
+    project_id = None
+    if project:
+        project_id = await db.scalar(select(Project.id).where(Project.key == project,
+                                                              Project.deleted_at.is_(None)))
+        if project_id is None:
+            raise HTTPException(status_code=404, detail=f"No project with key {project}")
+    return await scans.history(db, project_id, kind, limit)
+
+
+@router.post("/scans", response_model=ScanGoing, status_code=202)
+async def start_scan(data: ScoutScanRequest, db: AsyncSession = Depends(get_db),
+                     user: dict = Depends(get_current_user_or_bot)):
+    """Starts a scan and answers at once: it takes some minutes. 409 while another one is going."""
+    project = (await db.execute(select(Project).where(
+        Project.key == data.project, Project.deleted_at.is_(None)))).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"No project with key {data.project}")
+    db.expunge(project)  # the scan outlives this request's session
+    try:
+        scans.start(project, data.kind, str(user.get("sub") or "unknown"), tell=data.tell)
+    except scans.Busy as e:
+        raise HTTPException(status_code=409, detail=f"Scout does one scan at a time: {e}")
+    except scans.ScanError as e:
+        raise HTTPException(status_code=422, detail=f"Scout can't scan it: {e}")
+    return ScanGoing(project=project.key, kind=data.kind, since=datetime.now(timezone.utc))

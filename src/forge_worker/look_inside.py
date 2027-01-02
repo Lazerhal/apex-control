@@ -6,6 +6,7 @@ has Chrome take a picture of each page. Only the standard library: nothing of AP
 The site is code nobody has reviewed yet. It runs here with no network, no home folder and none of
 APEX's settings; what comes out is out/<n>.png and out/result.json, which pages.py takes as untrusted.
 """
+import base64
 import http.client
 import json
 import os
@@ -75,8 +76,9 @@ class Front(ThreadingHTTPServer):
     """What Chrome opens: the site, with the API's part of it answered here."""
     daemon_threads = True
 
-    def __init__(self, job: dict, answers: dict):
-        self.job, self.answers = job, answers
+    def __init__(self, job: dict, answers: dict, pictures: dict[str, str] | None = None):
+        """pictures: what the API would answer with a PNG, in base64."""
+        self.job, self.answers, self.pictures = job, answers, pictures or {}
         self.missing: set[str] = set()  # asked for and not kept, since the last page
         super().__init__(("127.0.0.1", job["front_port"]), Handler)
 
@@ -111,7 +113,10 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = handle_any
 
     def api(self, path: str):
-        found = answer_to(path, self.server.answers) if self.command in ("GET", "HEAD") else None
+        reads = self.command in ("GET", "HEAD")
+        if reads and (picture := answer_to(path, self.server.pictures)):
+            return self.say(200, base64.b64decode(picture), [("Content-Type", "image/png")])
+        found = answer_to(path, self.server.answers) if reads else None
         if found is None:
             self.server.missing.add(f"{self.command} {path}")
             return self.say(404, b'{"detail": "No made-up answer"}', [("Content-Type", "application/json")])
@@ -200,7 +205,7 @@ def look(job: dict, out: Path) -> list[dict]:
                 if site.poll() is not None or time.monotonic() > until:
                     raise Failed(f"The site did not start. Its last words:\n{last_words(said)}")
                 time.sleep(0.5)
-            with Front(job, answers) as front:
+            with Front(job, answers, kept.get("pictures")) as front:
                 threading.Thread(target=front.serve_forever, daemon=True).start()
                 for number, page in enumerate(job["pages"]):
                     front.missing = set()

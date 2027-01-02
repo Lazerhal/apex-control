@@ -1,12 +1,12 @@
 """The GPU broker: one queue for every job on this PC's GPU.
 
 Every call to a model on this PC goes through here first: the "local" model in LiteLLM (Scout, the
-local reviews, the overnight batch's drafts) and Hermes. A job says which Ollama model it needs and
-whether someone waits on it:
+local reviews, the overnight batch's drafts), Hermes, and image generation (src/images.py, which has
+its own program and not Ollama). A job says which model it needs and whether someone waits on it:
 
 - interactive: Austin's replies (Hermes, /scout private), voice memos, pictures and a semantic
   search. They go first.
-- batch: the overnight batch, the local reviews and the semantic index. They take turns behind
+- batch: the overnight batch, the local reviews, the semantic index and images. They take turns behind
   interactive jobs, and never take the last slot, so a question from Hunter does not wait behind
   them.
 
@@ -68,6 +68,9 @@ MODEL_BYTES = {
     "qwen3-vl:8b-instruct": int(10.5e9),
     # "embed" (src/semantic): num_ctx 4096. Not measured yet: its 0.64 GB file with room to spare
     "qwen3-embedding:0.6b": int(2e9),
+    # Image generation (src/images.py), in ComfyUI and not in Ollama. Not measured yet: the larger of
+    # its two models is 6.2 GB, with room to work on an image
+    "z-image-turbo": int(10e9),
 }
 HEADROOM_BYTES = 256 * 2**20  # left over for Windows' own changes while a model loads
 # How long a job waits for the GPU before it is given up, unless its caller says otherwise
