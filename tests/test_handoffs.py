@@ -39,3 +39,8 @@ async def test_list_returns_the_latest_ten(client, project):
 async def test_validation_and_not_found(client, project):
     assert (await client.post(f"/api/projects/{project['id']}/handoffs", json={})).status_code == 422
     assert (await client.post(f"/api/projects/{NOWHERE}/handoffs", json=BODY)).status_code == 404
+    assert (await client.get(f"/api/projects/{NOWHERE}/handoffs")).status_code == 404
+
+
+async def test_a_new_projects_list_is_empty(client, project):
+    assert (await client.get(f"/api/projects/{project['id']}/handoffs")).json() == []

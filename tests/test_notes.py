@@ -25,3 +25,8 @@ async def test_validation_and_not_found(client, project):
     assert (await client.post(f"/api/projects/{project['id']}/notes", json={})).status_code == 422
     res = await client.post(f"/api/projects/{NOWHERE}/notes", json={"content": "x"})
     assert res.status_code == 404
+    assert (await client.get(f"/api/projects/{NOWHERE}/notes")).status_code == 404
+
+
+async def test_a_new_projects_list_is_empty(client, project):
+    assert (await client.get(f"/api/projects/{project['id']}/notes")).json() == []
