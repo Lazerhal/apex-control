@@ -179,8 +179,9 @@ own. The Scout page shows them all.
 templates, workflows, configs and docs one project has and others can use. The Reuse page shows and
 edits it (`GET`/`POST /api/reuse`, `PATCH`/`DELETE /api/reuse/{id}`; projects named by
 key; module `oracle` events `reuse.asset.created`, `.updated`, `.deleted`). A path in the source
-project's repo links to that file on GitHub. Above the registry the page shows Oracle's
-cross-project suggestions (below). Under it is Scribe's [prompt archive](#prompt-archive): the texts
+project's repo links to that file on GitHub. Press an entry's name for its places in each project,
+its tags, and Edit and Delete. Above the registry the page shows Oracle's cross-project suggestions
+(below). Under it is Scribe's [prompt archive](#prompt-archive): the texts
 of prompts that worked, not entries of the registry.
 
 The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no model:
@@ -196,7 +197,7 @@ The hourly `reuse-check` job (`src/reuse/`) does three things, with git and no m
   checkout if it is on GitHub). Changing where an entry points clears its "last checked".
 
 It reads each project's main branch in its checkout on this PC (`local_path`), as last fetched: not
-the working folder, never an `.env`. A project without a checkout is named at the top of the page.
+the working folder, never an `.env`. A project without a checkout is named above the entries.
 Only paths are kept, in the database (`projects.metadata`), so nothing of a private repo comes into
 this one. To see it without waiting for the job:
 
@@ -2362,8 +2363,9 @@ sending, the open alerts), `GET /api/machine/history?sensor=gpu0.temp_c&sensor=c
 The dashboard's Machine page (`/dashboard/machine`) shows whether each source is sending, any open
 alert, the newest readings in groups (GPU, CPU, memory, disks, and the temperatures and fans once
 Windows sends them), history charts over 1 hour to 180 days with each alert limit drawn in, the
-GPU broker's queue and holds (`GET /api/gpu`), and the recent alerts and rules. It refreshes every
-minute. The sensors the Windows agent is expected to send (`EXPECTED` in `src/machine/windows.py`)
+GPU broker's queue and holds (`GET /api/gpu`), and the recent alerts and rules. What waits for you
+(an open alert, a power outage, a mode to approve, a fan curve to change) stands at its top, over links
+to each part. It refreshes every minute. The sensors the Windows agent is expected to send (`EXPECTED` in `src/machine/windows.py`)
 already have a group and a chart, matched by name in `src/dashboard/lib/machine.ts`. Any other
 sensor shows in the Now cards (in its GPU, disk or fan group by name, else under "Other readings")
 but gets a chart only once a pattern in `CHART_SPECS` there matches it.

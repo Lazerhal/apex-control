@@ -166,3 +166,12 @@ describe('the form', () => {
     assert.deepEqual(reuse.EFFORT_WORDS, JSON.parse(line));
   });
 });
+
+describe('the line over the registry', () => {
+  test('counts the entries and how far they reach, and leaves out what is none', () => {
+    const found = [APX, GGD].map(project => ({ project, places: [], more: 0 }));
+    assert.equal(reuse.summaryLine([asset()]), '1 entry');
+    assert.equal(reuse.summaryLine([asset({ found_in: found, used_by: [GGD] }), asset({ found_in: found.slice(1) })]),
+      '2 entries · 1 found in several projects · 1 used by another project');
+  });
+});

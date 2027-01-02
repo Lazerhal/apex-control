@@ -95,10 +95,9 @@ export function fanLightChoices(agent: AgentStatus | null): { fans: string[]; li
 }
 
 // The line under a mode about its fans and lights: which aren't set up on Windows yet, or ''
-export function extrasNote(mode: MachineMode, reachable: boolean): string {
+export function extrasNote(mode: MachineMode): string {
   const words = (e: ModeExtra) => `${e.action === 'fan_config' ? 'fans' : 'lights'} (${e.value})`;
   if (!mode.extras?.length) return '';
-  if (!reachable) return `Fans and lights join once Morpheus answers: ${mode.extras.map(words).join(', ')}.`;
   const missing = mode.extras.filter(e => e.set_up === false);
   if (!missing.length) return '';
   return `Not set up on Windows yet, so left out: ${missing.map(words).join(', ')}.`;
@@ -156,7 +155,7 @@ export function powerFiledNote(power: PowerAction, filed: ModeFiled): string {
   // After a failure the type drops to L1, where APEX only suggests. Only Hunter brings it back,
   // to L3 and never higher (approval_rules.BACK_FROM_L1)
   if (filed.level === 'L1') return `${filed.key} is only a suggestion (L1): ${power.kind} dropped to L1 after a failure, so APEX won't ${power.what}. Do it at the PC yourself, or bring it back to L3 with /promote ${power.kind} in Austin and ask again.`;
-  return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. APEX then sends it to the Windows agent at a once-a-minute round, after any older approved request. If APEX hasn't sent it 5 minutes after the confirm, it drops it. Windows gives its notice before it goes.`;
+  return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. APEX then sends it to Morpheus at a once-a-minute round, after any older approved request. If APEX hasn't sent it 5 minutes after the confirm, it drops it. Windows gives its notice before it goes.`;
 }
 
 // GET /api/machine/fans (src/machine/fan_check.py): how each Fan Control profile does, and the
@@ -202,6 +201,28 @@ export const FAN_VERDICT: Record<string, { label: string; color: string }> = {
   unsaved: { label: 'Not saved yet', color: 'var(--warning)' },
 };
 
+// ── What waits for Hunter: the lines at the top of the page, or null ──
+
+export function modeNeeds(modes: MachineModes): string | null {
+  const { waiting } = modes;
+  // One he already approved is on its way, and waits for nothing from him
+  if (!waiting || !['pending', 'awaiting_confirm'].includes(waiting.status)) return null;
+  return `The switch to ${waiting.label} ${waitingWords(waiting.status)} (${waiting.key}).`;
+}
+
+export function fanNeeds(fans: FanOverview): string | null {
+  const open = fans.enabled ? fans.advice.filter(a => a.state === 'open') : [];
+  if (!open.length) return null;
+  return `Fan curves to change: ${open.map(a => a.label).join(', ')}.`;
+}
+
+// A part's line for the top, when its last load failed too: what it said before may be over by now, and
+// saying nothing would read as all is well
+export function saidAtTop(line: string | null, error: string | null): string | null {
+  if (!error) return line;
+  return line ? `${line} This is what it said last: it could not be loaded again.` : error;
+}
+
 // The time spans the history charts offer. The API takes 1 hour to 180 days (store.HOURLY_DAYS)
 export const RANGES: { hours: number; label: string }[] = [
   { hours: 1, label: '1 hour' },
@@ -221,7 +242,7 @@ export const MAX_LINES = 4;
 export const SOURCE_LABELS: Record<string, { name: string; what: string }> = {
   nvidia: { name: 'GPU', what: 'nvidia-smi in WSL' },
   linux: { name: 'WSL', what: "WSL's CPU, memory and disks" },
-  windows: { name: 'Windows agent', what: 'Morpheus with LibreHardwareMonitor: CPU, board, drive and fan sensors' },
+  windows: { name: 'Morpheus', what: 'the Windows agent, with LibreHardwareMonitor: CPU, board, drive and fan sensors' },
 };
 
 // ── Sensor names ──────────────────────────────────────────────────
@@ -376,6 +397,13 @@ export function groupReadings(readings: MachineReading[]): { group: SensorGroup;
   }));
 }
 
+// True when a card of sleep timers has nothing to say but Never: there are timers, and every one is a
+// fresh 0, the guard's own count of timers it can't see included
+export function allNever(readings: MachineReading[], now: number = Date.now()): boolean {
+  return readings.some(r => isSleepTimer(r.sensor)) && readings.every(r =>
+    describeSensor(r.sensor).group === 'sleep' && r.value === 0 && !isStale(r.taken_at, now));
+}
+
 // ── Values ────────────────────────────────────────────────────────
 
 // True for a sleep or hibernate timer, where 0 means the plan never does it
@@ -458,6 +486,19 @@ export function alertTitle(alert: MachineAlert, rules: MachineRule[]): string {
 export function alertState(alert: MachineAlert): string {
   if (!alert.ended_at) return 'open';
   return alert.ended_why === 'stale' ? 'ended: no readings' : 'ended: back under';
+}
+
+// The newest alerts with every open one, as it is now: one that has been open for long may be older than
+// the newest 50, and the newest may be from an older load than the open ones
+export function withOpen(newest: MachineAlert[], open: MachineAlert[]): MachineAlert[] {
+  const there = new Set(newest.map(a => a.id));
+  const now = new Map(open.map(a => [a.id, a]));
+  return [...newest.map(a => now.get(a.id) ?? a), ...open.filter(a => !there.has(a.id))];
+}
+
+// How many of a sorted list show before Show all: never fewer than are open
+export function firstShown(alerts: MachineAlert[], few: number): number {
+  return Math.max(few, alerts.filter(a => !a.ended_at).length);
 }
 
 // Open alerts first, then newest first
@@ -675,6 +716,11 @@ export function summarize(points: MachinePoint[]): { min: number; avg: number; m
     avg: points.reduce((sum, p) => sum + p.avg, 0) / points.length,
     max: Math.max(...points.map(p => p.max)),
   };
+}
+
+// How many steps the time axis of a chart this wide has room for
+export function timeSteps(width: number): number {
+  return width < 360 ? 2 : width < 480 ? 3 : 4;
 }
 
 // Times along a chart's x axis: count + 1 evenly spaced moments from start to end

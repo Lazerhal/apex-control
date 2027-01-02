@@ -86,6 +86,9 @@ body {
 /* The readings at the line under the pointer, beside that line: app/dashboard/machine/page.tsx */
 .chart-readings { position: absolute; top: 44px; width: 240px; }
 
+/* A part of a long page that a link at its top goes to: app/dashboard/machine/page.tsx */
+.page-part { scroll-margin-top: 16px; }
+
 /* A phone. components/sidebar.tsx closes the phone's menu from the same width up */
 @media (width < 768px) {
   .app-frame { display: block; }
@@ -118,6 +121,16 @@ body {
   .day-bars > div { min-width: 1px; }
   /* Under the chart: beside the line there is no room, and over it they hide the point */
   .chart-readings { position: static; width: auto; margin-top: 6px; }
+
+  /* A table too wide for a phone: each row becomes a block, each cell a line that opens with its
+     column's name (data-label). Over the cells' own styles: app/dashboard/machine/page.tsx */
+  .phone-rows, .phone-rows tbody { display: block; }
+  .phone-rows thead { display: none; }
+  .phone-rows tr { display: block; padding: 10px 12px; }
+  .phone-rows tr + tr { border-top: 1px solid var(--border); }
+  .phone-rows td { display: block; padding: 2px 0 !important; border: 0 !important; text-align: left !important; white-space: normal !important; }
+  .phone-rows td[data-label]::before { content: attr(data-label) ': '; color: var(--text-muted); font-family: 'Inter', system-ui, sans-serif; }
+  .phone-rows td:empty { display: none; }
 
   /* The page behind an open menu stays where it is */
   html:has(.phone-menu[open]) { overflow: hidden; }
