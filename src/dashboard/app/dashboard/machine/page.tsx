@@ -393,7 +393,7 @@ function FanCurvesSection({ loadedAt }: { loadedAt: number }) {
                     </div>
                   </div>
                 ))}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(260px, 100%), 1fr))', gap: '12px' }}>
                   {state.profiles.map(p => {
                     const verdict = FAN_VERDICT[p.verdict] ?? FAN_VERDICT.watching;
                     return (
