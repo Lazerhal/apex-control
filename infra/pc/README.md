@@ -27,7 +27,7 @@ last deploy stopped, and does every step after Pull again for all that changed s
 what was merged since. That includes the restarts, so a build that the Forge worker is doing can be cut
 off. It makes a new backup too, and first renames that day's earlier one to `apex-DAY-earlier-1.dump` (then
 `-2` and so on), since that may be the only one from before a migration. Those go after 14 days as well. A
-service that you stopped on purpose also counts as not running. Two deploys that both finish on one day
+service that you stopped on purpose also counts as not running. Only one deploy runs at a time. Two deploys that both finish on one day
 still leave only the second one's backup: copy the first to `keep` if you want both.
 
 ## Putting a changed script in place

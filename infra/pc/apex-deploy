@@ -2,11 +2,15 @@
 set -euo pipefail
 export PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/local/bin:/usr/bin:/bin
 cd /home/lazerhal/repos/apex-control
+# One deploy at a time. What can leave something running behind it (git's tidying, npm) gets no part of
+# the lock (9>&-), or the next deploy would wait for that
+exec 9> "$(git rev-parse --git-path apex-deploy.lock)"
+flock -n 9 || { echo "STOP: another deploy is running"; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "STOP: live folder has local changes"; exit 1; }
 # The version from before a deploy, kept from just before Pull until the services run again. While it is
 # there, the last deploy didn't finish. It sits in .git, where git status doesn't see it
 UNFINISHED=$(git rev-parse --git-path apex-deploy-unfinished)
-git fetch -q origin main
+git fetch -q origin main 9>&-
 TARGET=$(git rev-parse origin/main)
 if [ -e "$UNFINISHED" ]; then
   # Or the version here now, when someone went back further by hand. Empty when the note is damaged
@@ -41,7 +45,7 @@ cp .env "/mnt/f/APEX-backups/env/apex-env-$(date +%F-%H%M)"
 find /mnt/f/APEX-backups/env -type f -mtime +30 -delete \
   || echo "Warning: old .env copies were not deleted (F: drive error)" >&2
 echo "$FROM" > "$UNFINISHED"
-echo "== Pull"; git merge -q --ff-only "$TARGET"
+echo "== Pull"; git merge -q --ff-only "$TARGET" 9>&-
 # Every file touched since then, also one that was changed and changed back: a stopped deploy may have
 # restarted something with it. All files when the note was damaged
 if [ -n "$FROM" ]; then CHANGED=$(git log -m --first-parent --no-renames --name-only --format= "$FROM..HEAD")
@@ -60,7 +64,7 @@ if grep -q '^src/forge_worker/' <<< "$CHANGED"; then
 fi
 if grep -q '^src/dashboard/' <<< "$CHANGED"; then
   echo "== Build dashboard"
-  (cd src/dashboard && npm ci --silent && npm run build --silent)
+  (cd src/dashboard && npm ci --silent && npm run build --silent) 9>&-
   sudo /usr/bin/systemctl restart apex-dashboard
 fi
 sleep 6

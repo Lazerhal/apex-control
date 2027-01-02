@@ -2,6 +2,7 @@
 
 Copies of them run here for real, with only their fixed paths changed. git is the real one; docker,
 sudo, systemctl, npm, curl and the live folder's Python programs are stand-ins."""
+import fcntl
 import os
 import signal
 import subprocess
@@ -511,6 +512,27 @@ def test_a_backup_folder_that_cant_be_read_is_not_taken_for_empty(deploy):
     done, calls = deploy.run(f_error="yes")
     assert done.returncode == 1 and "STOP: F: can't be read" in done.stdout and calls == []
     assert deploy.backups == {".dump": "rev1"}
+
+
+def test_only_one_deploy_at_a_time(deploy):
+    deploy.merge(EVERYTHING)
+    with open(deploy.live / ".git" / "apex-deploy.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        done, calls = deploy.run()
+    assert done.returncode == 1 and "STOP: another deploy is running" in done.stdout
+    assert calls == [] and not deploy.is_newest()
+    assert deploy.run()[0].returncode == 0
+
+
+def test_what_npm_leaves_running_does_not_hold_the_lock(deploy):
+    stand_in(deploy.bin / "npm", NOTE + "/bin/sleep 30 > /dev/null 2>&1 & echo $! >> $STATE/left")
+    deploy.merge(EVERYTHING)
+    try:
+        assert deploy.run()[0].returncode == 0
+        assert_up_to_date(deploy)
+    finally:
+        for pid in (deploy.state / "left").read_text().split():
+            os.kill(int(pid), signal.SIGTERM)
 
 
 def test_an_api_that_starts_slowly_is_waited_for(deploy):
