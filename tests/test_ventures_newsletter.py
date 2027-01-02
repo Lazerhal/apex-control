@@ -608,7 +608,8 @@ async def test_an_issue_is_never_filed_under_another_project_with_the_key(client
 
     class Slow(Model):
         async def complete(self, *args, **options):
-            await db.execute("update projects set deleted_at = now()")
+            # Without its key, which the API keeps for a removed project
+            await db.execute("update projects set deleted_at = now(), key = null")
             await live(client, db)
             return await super().complete(*args, **options)
     assert (await look(model=Slow())).none == {"GGD": "it isn't live any more"} and await drafted(client) == []
